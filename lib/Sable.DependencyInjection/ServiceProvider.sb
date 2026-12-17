@@ -58,18 +58,18 @@ public final class ServiceProvider {
 
     /// The service of this type, and this key. A scoped one is a scope's to
     /// give (`withScope`): here it is ServiceError.ScopedFromRoot.
-    public fn resolve<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> T {
+    public fn resolve<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> T {
         return try ServiceScope(self, isRoot: true).resolve(type, key: key)
     }
 
     /// The service of this type and this key; none when it is not registered.
-    public fn find<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> T? {
+    public fn find<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> T? {
         return try ServiceScope(self, isRoot: true).find(type, key: key)
     }
 
     /// Every registration of the type and the key, in the order they were
     /// added; none, if there are none.
-    public fn resolveAll<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> T[>..] {
+    public fn resolveAll<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> T[>..] {
         return try ServiceScope(self, isRoot: true).resolveAll(type, key: key)
     }
 
@@ -80,12 +80,12 @@ public final class ServiceProvider {
     }
 
     /// The service of a type known only as the program runs.
-    public fn resolve(_ type: Type, key: String? = none) throws(ServiceError) -> any Any {
+    public fn resolve(_ type: Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> any Any {
         return try ServiceScope(self, isRoot: true).resolve(type, key: key)
     }
 
     /// Whether the service is registered.
-    public fn contains(_ type: Type, key: String? = none) -> Bool {
+    public fn contains(_ type: Type, key: (any Hashable & Sendable)? = none) -> Bool {
         let found = (try? entries(ServiceKey(type, key: key))) ?? []
         return !found.isEmpty
     }
@@ -164,7 +164,11 @@ public final class ServiceProvider {
         }
 
         return state.withLock { (held: inout ProviderState) in
-            return held.closed[entry.key]?.contains(where: { $0 === entry }) ?? false
+            if held.closed[entry.key]?.contains(where: { $0 === entry }) ?? false {
+                return true
+            }
+
+            return held.answered[entry.key]?.contains(where: { $0 === entry }) ?? false
         }
     }
 
@@ -239,7 +243,8 @@ public final class ServiceProvider {
         return all
     }
 
-    // The one a service is: the last registered.
+    // The one a service is: the last registered with its key; else, for a
+    // keyed one, the last registered with AnyKey.
     fn entry(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry? {
         if let found = services[key] {
             return found
@@ -252,11 +257,46 @@ public final class ServiceProvider {
             }
         }
 
-        return try parent?.entry(key)
+        if let found = try parent?.exact(key) {
+            return found
+        }
+
+        if key.key == none {
+            return none
+        }
+
+        let answered = answering(key)
+        return answered.isEmpty ? none : answered[answered.count - 1]
     }
 
-    // A scope's own after the provider's they were added to.
+    // The last registered of the key itself, here or where this was added.
+    fn exact(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry? {
+        if let found = services[key] {
+            return found
+        }
+
+        if !generics.isEmpty {
+            let closed = try closed(key)
+            if !closed.isEmpty {
+                return closed[closed.count - 1]
+            }
+        }
+
+        return try parent?.exact(key)
+    }
+
+    // A scope's own after the provider's they were added to; for a key
+    // nothing is registered with, those registered with AnyKey.
     fn entries(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry[>..] {
+        let all = try registered(key)
+        if !all.isEmpty || key.key == none {
+            return all
+        }
+
+        return answering(key)
+    }
+
+    fn registered(_ key: ServiceKey) throws(ServiceError) -> ServiceEntry[>..] {
         var own: ServiceEntry[>..] = []
         if let found = entries[key] {
             own = found
@@ -268,7 +308,7 @@ public final class ServiceProvider {
             return own
         }
 
-        var all = try parent.entries(key)
+        var all = try parent.registered(key)
         if all.isEmpty {
             return own
         }
@@ -277,14 +317,14 @@ public final class ServiceProvider {
         return all
     }
 
-    // The keys of the type's keyed registrations, this one's and those of
-    // the provider it was added to.
-    fn keys(of type: Type) -> String[>..] {
-        var all = parent?.keys(of: type) ?? []
+    // The keys of the type's keyed registrations that are `K`s, this one's
+    // and those of the provider it was added to; not AnyKey.
+    fn keys<K: Hashable & Sendable>(of type: Type, _ kind: K.Type) -> K[>..] {
+        var all = parent?.keys(of: type, kind) ?? []
         for (key, _) in entries {
             if key.type == type {
-                if let name = key.key {
-                    if !all.contains(name) {
+                if let name = key.key as? K {
+                    if !all.contains(name) && !ServiceKey.isAny(name) {
                         all.append(name)
                     }
                 }
@@ -292,6 +332,41 @@ public final class ServiceProvider {
         }
 
         return all
+    }
+
+    // Those registered for the key's type with AnyKey, the nearest
+    // provider's, each made the key's the first time: one of each for each
+    // key, as a registration of that key would be.
+    fn answering(_ key: ServiceKey) -> ServiceEntry[>..] {
+        if ServiceKey.isAny(key.key) {
+            return []
+        }
+
+        let any = entries[ServiceKey(key.type, key: AnyKey())] ?? []
+        if any.isEmpty {
+            return parent?.answering(key) ?? []
+        }
+
+        if let found = state.withLock({ (held: inout ProviderState) in held.answered[key] }) {
+            return found
+        }
+
+        var made: ServiceEntry[>..] = []
+        for each in any {
+            let slot = numbering.slots.add(1)
+            let place = numbering.places.add(1)
+            made.append(ServiceEntry(key: key, lifetime: each.lifetime, dependencies: each.dependencies, slot: slot, place: place, firstLink: -1, owned: each.owned, maker: each.maker, tag: each.tag, metadata: each.metadata))
+        }
+
+        // Another thread's, if it was first.
+        return state.withLock { (held: inout ProviderState) in
+            if let found = held.answered[key] {
+                return found
+            }
+
+            held.answered[key] = made
+            return made
+        }
     }
 
     // The open generics' entries for a service, made the first time.
@@ -326,6 +401,9 @@ struct ProviderState {
 
     // The open generics' entries asked for so far.
     var closed: [ServiceKey: ServiceEntry[>..]] = [:]
+
+    // What is registered with AnyKey, made for each key asked for so far.
+    var answered: [ServiceKey: ServiceEntry[>..]] = [:]
 }
 
 // The next slot and place of a provider and the providers of its scopes.

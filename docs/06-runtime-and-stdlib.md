@@ -4547,7 +4547,7 @@ provider.withScope { scope in
   generic type is registered for every type it is asked for as. Nothing is
   called through reflection.
 - **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` and `T[>..]` (every
-  registration), `T?`, `@keyed("k")`, and a default value for what is not
+  registration), `T?`, `@keyed(key)`, and a default value for what is not
   registered. Anything else is an error where the parameter is (S3232).
 - **`@container`** (the same) is a Sendable struct or class. It has the
   package's `@injectable` types, the fragments it includes, and its own
@@ -4584,16 +4584,23 @@ provider.withScope { scope in
   all that is wrong; `buildAsync` also makes what is waited for. A closure's
   own dependencies are known only `from:` what it says, else as it runs, so
   `resolve` throws a `ServiceError` here.
-- **Keys.** A service is known by its `Type` and, for a keyed one, a string.
-  It is kept as an `any Any` and given as the type asked for, so one that only
-  the running program knows is a service like any other: `resolve(type)`.
-  Keys of any `Equatable` type, and .NET's `KeyedService.AnyKey` (one
-  registration answering every key), are not done (#608): Sable has no
-  literal protocols, so a key of a type of its own would make every
-  `key: "hot"` written today a `key: AnyKey("hot")`, and an enum's key is
-  its `rawValue` or its description, a string all the same; a registration
-  for any key would need the key asked for given to its closure, which the
-  provider's entries, made once per key, do not have.
+- **Keys.** A service is known by its `Type` and, for a keyed one, a key:
+  any Hashable, Sendable value, kept as an `(any Hashable & Sendable)?`, so
+  `key: "hot"`, `key: 8080` and `key: Region.West` are three keys, a literal
+  converting to the existential as any value does. Two keys are the same
+  where they are of one type and equal: the existential is opened (§6.2) and
+  the other cast to its type. A key is not itself an optional: a `String?`
+  converts to the existential as the optional, which is no string, and a
+  `ServiceKey` of one traps. `AnyKey()` is .NET's `KeyedService.AnyKey`: a
+  registration with it answers every key nothing is registered with, the
+  provider making an entry of it for each key the first time it is asked
+  for (so a singleton is one for each key), and its closure reads the key
+  it is made for in `scope.serviceKey`. `@injectable` and `@container` write
+  a key as the attribute writes it (`@keyed(Region.West)`), and a container
+  compares keys by that text: a key is written as it is named where the
+  container is. A service is kept as an `any Any` and given as the type
+  asked for, so one that only the running program knows is a service like
+  any other: `resolve(type)`.
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`
   takes two `GenericType`s (§6.2). Asked for `any Repository<Order>`, the
   provider reads the type arguments from its metadata, makes
@@ -4624,7 +4631,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
 | `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()` ends |
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
-| `IIndex<K, T>` | `scope.keyed(T.self)`: `keys`, `resolve(key)`, `find(key)` |
+| `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
 | `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[>..]`, as above |
 | `Named`, `Keyed` | `key:` |

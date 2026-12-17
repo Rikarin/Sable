@@ -11,6 +11,9 @@ in Docker.
 - `run_endpoint.sh`, `Dockerfile`: the endpoint's image, on the runner's
   `martenseemann/quic-network-simulator-endpoint`, built by the pinned
   released `sable` from this checkout's `lib/` and `runtime/`.
+- `results.py`: the runner's results (its `-j` files) as a Markdown
+  table of each pair Sable is one side of, failing unless every case asked
+  for passed both ways with each peer.
 - `run.py self`: the endpoint against itself over loopback, without
   Docker, for each case below: the files fetched whole, and what the case
   checks of the client (resumed, early data taken, the version, the suite,
@@ -20,10 +23,29 @@ in Docker.
 python3 -I tools/conformance/quic/run.py self [case ...]
 ```
 
-## Running the runner (not done by the repository's tools)
+## Running the runner
 
-The runner, Docker and the other implementations are not run by anything
-here; this is how to run them by hand, against quiche and quinn:
+[quic-interop.yml](../../../.github/workflows/quic-interop.yml) runs it on
+request, never on a push or a pull request (it runs the other
+implementations' latest images from Docker Hub):
+
+```bash
+gh workflow run quic-interop.yml --ref <branch>
+gh workflow run quic-interop.yml --ref <branch> -f cases=handshake,retry -f peers=quinn
+```
+
+It builds the image below from the branch, sets up the runner at the commit
+it pins (`RUNNER_COMMIT`, moved by hand) with tshark on Ubuntu 26.04 (the
+runner needs Docker Engine 28.1 and Wireshark 4.4 or later), adds `sable`
+to its implementations, and runs both ways, Sable's server with each peer's
+client and each peer's server with Sable's client: by default the cases
+#225 must pass (handshake, transfer, retry, resumption, zerortt, chacha20,
+multiplexing, connectionmigration) against quiche and quinn. The logs,
+qlog traces, pcaps and results are the run's artifact, its summary the
+table `results.py` prints, and a case asked for that did not pass with a
+peer either way, unsupported included, fails it.
+
+By hand, against quiche and quinn:
 
 ```bash
 docker build -f tools/conformance/quic/Dockerfile -t sable-quic-interop .

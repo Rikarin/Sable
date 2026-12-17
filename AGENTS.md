@@ -209,3 +209,6 @@ dispatch) to run everything; master runs everything after the merge.
 dispatched on a pushed branch (`gh workflow run <file> --ref <branch>`)
 before merging to master: dispatch coverage for library changes and
 benchmarks for changes that can move them, rather than waiting for the night.
+`quic-interop.yml` (Sable.Net.Quic in the QUIC interop runner against
+quiche and quinn, tools/conformance/quic/README.md) runs only when
+dispatched: dispatch it for changes to Sable.Net.Quic or its TLS.

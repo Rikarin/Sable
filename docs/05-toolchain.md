@@ -3515,7 +3515,7 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 to 6 built)
+## 5.8 LLVM in the compiler (a design, its stages 2 to 7 built)
 
 *Issue #926. The compiler still writes LLVM IR as text and runs the
 machine's clang on it. What exists is the builder that the emitter's files
@@ -4505,6 +4505,18 @@ units (text either way) are alike. A debug build of the compiler, whose
 with and without `-g`, and each library module's tests for the host with and
 without `-g` (336 modules): LLVM found nothing broken.
 
+Run again on stage 7's build, rebased on 0.19.0 (Windows x64): `compiler/` differs
+in one function dev and three release, the library's modules (to
+`Sable.Time`, where that run was stopped; the rest run module by module) in
+three, `targets` in one on each of the seven targets, `debug` in six of 1.1
+million, each the order of two lifetime markers or the address of a constant
+base above; the examples (each alone, 105 files), `c` and `plugins` are alike.
+The other differences of `debug`, in `Sable.Audio` and `Sable.Drawing`, were
+a phi first in a block started by name (an inline array's repeating loop,
+master's since), which the API gave no place in the source and the text
+does; now only a phi first in a block placed and opened has none, and both
+modules are alike, as text and through the API.
+
 The `tests/compiler` files that write IR (64, `tools/compiler-tests.py`
 run with each `sable` that writes IR to its output run again with the
 switch, the two compared as `--api` compares): of 303 modules, 200 alike,
@@ -4528,6 +4540,119 @@ them; what the text puts after an instruction went after the next one's
 `#dbg_declare`.
 
 
+### Stage 7: optimising, objects and the link in process
+
+With `SABLE_LLVM`, a unit's module is no longer printed (#1199,
+`CodeGen/LlvmCompile.sb`). The emitter hands it over as it is
+(`EmittedIr`, `LlvmEmitter.emitUnit`), and the task that compiled it with
+clang compiles it in the compiler's process: a separately compiled unit
+(`IncrementalBuild`), a whole program (`NativeBuild.build`, the module
+compiled whole), an object (`--emit obj`), a test, benchmark or
+package-test harness. Where the text is asked for (`--emit llvm-ir`, a
+vectorisation report, `sable bench --emit asm`, a library, the debugger's
+and the fuzzers' builds) it is printed as in stage 6, and clang compiles
+it. So does a build whose IR a comparison keeps
+(`SABLE_IR_OUT`, `compare-ir.py`'s stand-in for clang), which compares what
+stage 6 hands clang.
+
+**What clang did to the text, done to the module** (`LlvmCompile.prepare`):
+the target's processor and features on each function it defines where the
+runtime may be inlined into it (a function with features of its own keeps
+them, before the target's), `uwtable` on Linux and Windows,
+`"frame-pointer"="non-leaf"` on macOS, `optsize` and `minsize` at `-Os` and
+`-Oz`, a function's alignment where the build aligns code, the `PIC Level`
+module flag where the build is `-fPIC`, `source_filename` the unit's name,
+and an unoptimised Windows program's functions external, which a backtrace
+names. The module is verified (`LLVMVerifyModule`) as clang verifies what it
+reads: what breaks LLVM's rules, debug information among it, is the
+compiler's error rather than an object with no debug information.
+
+**What clang sets without being asked, set explicitly**
+(`LlvmCompileSettings`; clang 23's driver and `EmitAssemblyHelper`):
+
+| | clang | in process |
+|---|---|---|
+| Pipeline | `default<On>`; `thinlto-pre-link<On>` with `-flto=thin`, `lto-pre-link<On>` with `-flto`; O2's at `-Os` and `-Oz`, which LLVM 23 has no pipeline of its own for | `LLVMRunPasses` with that text |
+| Loop vectorisation | at -O2, -O3, -Os | `LLVMPassBuilderOptionsSetLoopVectorization` |
+| SLP vectorisation | at -O2, -O3, -Os, -Oz | `…SetSLPVectorization` |
+| Unrolling, interleaving | above -O1 | `…SetLoopUnrolling`, `…SetLoopInterleaving` |
+| Merging functions | `-Xclang -fmerge-functions` at -Os, -Oz | `…SetMergeFunctions` |
+| Code generator's level | None at -O0, Less at -O1, Default at -O2, -Os, -Oz, Aggressive at -O3 | the target machine's |
+| Relocation model | PIC for every triple here but WebAssembly's (static) | the shim's machine (PIC) on Linux and Windows, `LLVMTargetMachineOptionsSetRelocMode` elsewhere |
+| Sections per function and datum | `-ffunction-sections -fdata-sections` on Linux and Windows | the shim's `SableLlvmTargetMachine` |
+| Processor and features | the driver's default for the triple | the same, as `NativeTarget.describe` reads them from clang |
+| Instruction selection | `-fno-global-isel` (AArch64 macOS), `-mllvm -fast-isel=false` (WebAssembly) | `LLVMSetTargetMachineGlobalISel`, `LLVMSetTargetMachineFastISel` |
+| Loop alignment | `-falign-loops=32` at -O2, -O3 | `-align-loops=32` through `LLVMParseCommandLineOptions`, once a process |
+| ThinLTO's summary | `-flto=thin` | `SableLlvmThinBitcode` |
+| Code model | the target's default (small) | the same, unset |
+| Frame pointers | none asked but macOS's `non-leaf` | `"frame-pointer"="non-leaf"` on macOS's functions |
+
+What neither the C API nor the shim sets, and so differs from clang's
+object: `UseInitArray` (an ELF object's constructors go in `.ctors`, not
+`.init_array`: Linux's start-up, untried here, may not run them, and the
+shim must set it before stage 7 is tried there), `EmitAddrsig` (no
+`.llvm_addrsig`, which only identical-code folding reads), the debugger
+tuning, and on Windows the CodeView object name and command line clang
+writes (`-object-file-name`, `-gno-codeview-command-line`): an object's
+`S_OBJNAME` is empty.
+
+**The link.** A Windows program or DLL is linked by lld in the process
+(`SableLlvmLink`, `LlvmCompile.link`): the arguments clang's driver is given
+are made lld-link's as clang 23 makes them (`clang -###`: the output, the
+static C runtime's and `oldnames` default libraries, `-nologo`, `-debug`
+for `-g`, `-dll` and its import library, `-Wl,` taken off), and lld-link
+finds Visual Studio's libraries and the Windows SDK itself. Any argument it
+does not know leaves the link to clang. ThinLTO's link is lld's own, in
+the process. The link runs in its directory as before: one at a time, the
+process's directory changed for it and back, since lld reads relative paths
+from it and a PDB names it (#686). Linux, macOS and WebAssembly links stay
+clang's: lld has their drivers (`ld.lld`, `ld64.lld`, `wasm-ld`), but the
+C runtime's start files, the system's libraries and the SDK's paths clang
+finds would have to be found here first (stage 9).
+
+**Still clang's with the switch** (stage 9): the runtime's C, compiled once
+and cached; `clang --version`, which keys the cache; the probe that gives
+the target's data layout and processor (`NativeTarget.describe`); the
+builtins' path; a hot program's, a plugin's and a patch's units, whose text
+the passes of stage 5 still go over (they are not moved onto the module
+yet); and every non-Windows link.
+
+**Measured** (the release build of `compiler/` from nothing, `-j 8`,
+`--timings`, Windows x64, i7-13700K, runs interleaved, wall time):
+
+| | text (two runs) | in process (two runs) |
+|---|---:|---:|
+| Whole build | 193.5, 193.6 s | 189.8, 189.7 s |
+| emit | 36.4, 36.5 s | 27.5, 27.5 s |
+| compiling the units (summed over tasks) | 213.0, 212.9 s | 195.3, 195.6 s |
+| link (ThinLTO, lld) | 57.8, 57.7 s | 60.0, 60.2 s |
+| peak memory of `sable` | 4.76, 4.77 GB | 9.48, 9.57 GB |
+
+Each build makes the same `sable.exe` to the byte as the other of its kind.
+Emit is 9 s shorter (nothing printed); compiling 17 s less summed, the
+parse gone; the link 2 s longer in process. The peak doubles: `sable` now
+holds each unit's module until its task has compiled it, and the
+optimiser and lld run in it; the text build's figure leaves out its eight
+clangs and lld-link, which ran beside it.
+
+**The tests with the switch** (the `tests/compiler` files that read IR or
+debug information, and `cli/llvm-library-tests.sb`): what fails is what
+fails with stage 6's switch, 112 cases, each one whose expected text is
+the text implementation's IR (LLVM's printer names, orders and groups
+otherwise), to be written again in stage 8; and one more,
+`native-tests.sb`'s `a-big-programs-module-is-compiled-in-parts`, since a
+whole program's module is compiled whole in process, not split into parts
+for clangs (`NativeSplit` works on text). The programs those files run
+give the same output.
+
+**Benchmarks** (`sable bench --counters`, each built with and without the
+switch, interleaved twice; Windows gives cycles, not instructions): the
+same allocations, bytes, retains and releases, and times within the runs'
+spread: `sort` 69.2 and 70.9 ms without, 69.1 and 72.1 ms with;
+`base64` 43.9 and 43.2 ms, 43.2 and 43.1 ms; `binary-search` 196.4 and
+197.8 ms, 195.3 and 196.5 ms.
+
+
 ### Stages
 
 Each is an issue. Until stage 8 a build, CI and a release do what they do
@@ -4541,7 +4666,7 @@ today.
 | 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
 | 5 (built but for the passes over the text, each of which says above why it waits for 6) | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 (built; hot programs, plugins and patches stay text) | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
-| 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
+| 7 (built but for Linux's, macOS's and WebAssembly's links, and hot programs, plugins and patches) | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
 | 8 | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
 | 9 | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |
 

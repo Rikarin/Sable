@@ -249,13 +249,12 @@ T&                  // reference (machine address); the one way to write one
 T&<u32>             // relative reference, 4-byte offset from the field
 T&<u16 in pool>     // relative reference from a named pool base
 T&?                 // optional reference
-T[]                 // fixed-at-construction array
-T[8]                // fixed size, its elements inline where the array is;
+T[]                 // the array: on the heap, grows and shrinks, copy-on-write;
+                    // an array literal's type where nothing asks for another
+T[8]                // exactly 8, its elements inline where the array is;
                     // made from a literal of 8 or one value repeated, T[8](repeating: v)
-T[..]  T[..64]      // inline capacity, resizable within it, its elements inline
+T[..64]             // room for 64 inline, growing and shrinking within it
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
-T[>..]              // grow-only array
-T[>..<]             // grow/shrink array
 T[:]                // slice view
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
 (A, B, C)           // tuple
@@ -1220,9 +1219,16 @@ An array type has no name to write parameters after, so an extension of every
 array of a kind declares them after the keyword, as a generic function does
 after `fn`:
 
+`T[>..]` and `T[>..<]` are read as `T[]` until the pinned release (the
+compiler that builds compiler/, tools/bootstrap/release.txt) reads `T[]` as
+the heap's array: lib/ and compiler/ write `T[>..]` until then.
+`sable fix --warn old_array_spelling` rewrites both to `T[]`; the lint is off
+by default (S3342). `T[..]` with no capacity is an error (S3422), outside an
+array extension.
+
 ```sable
-// every grow-only array, whatever its element
-extension<Element> Element[>..] {
+// every array on the heap, whatever its element
+extension<Element> Element[] {
     mutating fn appendTwice(_ e: Element) { append(e); append(e) }
 }
 
@@ -1238,9 +1244,9 @@ extension<Element: Equatable> Element[:] {
 extension U8[:] { fn toString() -> String { } }
 ```
 
-- Each kind is extended on its own: `T[]` (every fixed size), `T[..]` (every
-  inline capacity), `T[>..]`, `T[>..<]`, `T[:]`. No size or capacity is written.
-  `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
+- Each kind is extended on its own: `T[]` (the heap's array), `T[..]` (every
+  inline capacity), `T[:]` (every array). No size or capacity is written; a
+  `T[k]` has what `T[:]` declares. `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
   `T[:]` called on one is lent the elements where they are, and one that
   changes them changes the array in place.
   What `T[:]` declares, every kind has; a kind's own member of the same name
@@ -1254,9 +1260,9 @@ extension U8[:] { fn toString() -> String { } }
   an array's own member as a slice is not passed instead to a protocol's
   extension that takes any sequence: `xs.append(contentsOf: ys)` is the array's.
 - Each parameter must appear in the array type.
-- An extension of every growable array of a kind, `T[>..]` or `T[>..<]`, may
-  declare initialisers, as such an array always has a value to begin from:
-  `self` starts as `[]`. `Int[>..](repeating: 0, count: 3)` calls one. An
+- An extension of the heap's array, `T[]`, may declare initialisers, as such
+  an array always has a value to begin from: `self` starts as `[]`.
+  `Int[](repeating: 0, count: 3)` calls one. An
   `init()` requirement is met by `[]` unless the extension declares one.
 - Its members are generic over the parameters and monomorphised per element
   type, like any generic. `Sable.Core` declares the array family's own members
@@ -1936,21 +1942,21 @@ itself.
 ### Metatypes
 
 `T.self` is the type `T` as a value. Any type may be written this way, not
-only a name: `Int?.self`, `Point[].self`, `Token[>..].self`,
+only a name: `Int?.self`, `Point[].self`, `Token[:].self`,
 `(Int, String).self`, `(Int) -> Bool.self`. A compound type is only read in
 expression position when `.self` follows it, so `xs[0]` stays an index and
 `p?.x` stays an optional chain — or, for a dictionary type and a growable
-array's, when it is called: `[String: Int]()`, `Int[>..]()` and
-`Int[>..<]()` call the type's `init()`, an empty one.
+array's, when it is called: `[String: Int]()` and `Int[]()` call the
+type's `init()`, an empty one.
 
 A static member is reached on a compound type as on a name, as Swift has
-it: `Int?.zero()`, `Int[>..].make()`, `Int[:].describe()`, `Int[].make()`,
+it: `Int?.zero()`, `Int[].make()`, `Int[:].describe()`, `Int[4].make()`,
 `[String: Int].empty`, `(Int, String).arity`, and so through the type
 written out, `Optional<Int>.zero()`. Where the type could be read as a
 value, what its parts name decides: `Int?.zero()` is the optional's static
 member because `Int` is a type, and `p?.x` an optional chain because `p`
 is a value; `[K: V]`, `(A, B)` and `T[]` are a type only where every part
-names one. `Int[>..]`, `Int[:]`, `Int[..]` and an `Int?` closing a bracket
+names one. `Int[:]`, `Int[..4]` and an `Int?` closing a bracket
 or before a comma are only ever types.
 
 The type of `T.self` is the metatype `T.Type` (written after a type's name,
@@ -2260,8 +2266,8 @@ protocol is written as its existential there: `x as? any Drawable`, not `x as?
 Drawable` (S3068, §4). `is Drawable` gives no value, and asks whether one
 conforms.
 
-`xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
-done, and back: the same elements, shared until either is changed.
+There is one array on the heap, `T[]`, so `as` converts no array to another
+kind; an array that must not change is a `let`.
 
 `as` and `unchecked as` convert between numeric types. `unchecked as` never
 traps: an integer keeps its low bits, and a float goes toward zero and stops
@@ -2285,7 +2291,7 @@ multi-line, leading indentation stripped to the closing delimiter
 [:]                        // empty dictionary
 ["a": 1, "b": 2]           // dictionary
 [String: Int]()            // empty dictionary, by its type's init()
-Int[>..]()                 // empty grow-only array, likewise; and Int[>..<]()
+Int[]()                    // empty array, likewise
 (1, "two", 3.0)            // tuple
 .Circle(radius: 1)         // inferred-context union case
 Point { x: 1, y: 2 }       // record literal; every field carries its value

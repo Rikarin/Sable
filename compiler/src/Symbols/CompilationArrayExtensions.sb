@@ -107,11 +107,10 @@ extension Compilation {
     /// What 'ArrayKind.ToString()' says.
     static fn kindName(_ kind: ArrayKind) -> String {
         return match kind {
-            case .Fixed      => "Fixed"
-            case .Inline     => "Inline"
-            case .Grow       => "Grow"
-            case .GrowShrink => "GrowShrink"
-            case .Slice      => "Slice"
+            case .Fixed  => "Fixed"
+            case .Inline => "Inline"
+            case .Grow   => "Grow"
+            case .Slice  => "Slice"
         }
     }
 
@@ -121,23 +120,28 @@ extension Compilation {
 
         // A capacity would make an extension of one size of array; the
         // members are every size's.
+        // 'T[]' extends the heap's array ('T[>..]' and 'T[>..<]' are it
+        // until the pinned release reads 'T[]' so, #1167), 'T[..]' every
+        // inline capacity, 'T[:]' every array.
         var size: ExpressionSyntax? = none
         var kind: ArrayKind = .Slice
+        var inlineElement: TypeSyntax? = none
         if let fixedSize = FixedSizeArrayTypeSyntax.cast(syntax.node) {
             size = fixedSize.size
-            kind = .Fixed
+            kind = .Grow
         } else if let inline = InlineArrayTypeSyntax.cast(syntax.node) {
             size = inline.capacity
             kind = .Inline
-        } else if let grow = GrowArrayTypeSyntax.cast(syntax.node) {
-            kind = grow.rangeToken.kind == SableKind.DotDotLessToken.raw ? .GrowShrink : .Grow
+            inlineElement = inline.elementType
+        } else if GrowArrayTypeSyntax.cast(syntax.node) != none {
+            kind = .Grow
         }
 
         if let written = size {
             reportDeclaration(
                 .ERR_MalformedArrayExtension,
                 written.node.span,
-                "an array extension is for every size of the array: write 'T[]' or 'T[..]', without one"
+                "an array extension is for every array of its kind: write 'T[]' or 'T[..]', without a size"
             )
         }
 
@@ -164,7 +168,16 @@ extension Compilation {
             carrier.typeParameters = made
         }
 
-        guard let array = typeBinder.bindType(syntax, carrier, scope) as? ArrayTypeSymbol else {
+        // 'T[..]' is written for no type but this: an inline array's type
+        // says its capacity.
+        var bound: TypeSymbol
+        if let element = inlineElement {
+            bound = ArrayTypeSymbol(typeBinder.bindType(element, carrier, scope), .Inline)
+        } else {
+            bound = typeBinder.bindType(syntax, carrier, scope)
+        }
+
+        guard let array = bound as? ArrayTypeSymbol else {
             return
         }
 
@@ -209,7 +222,7 @@ extension Compilation {
 
         // An initialiser, in an extension of every growable array of a
         // kind: such an array always has a value to begin from, '[]'.
-        let growable = extended.arrayKind == .Grow || extended.arrayKind == .GrowShrink
+        let growable = extended.arrayKind == .Grow
         for member in declaration.members {
             if !(growable && InitDeclarationSyntax.cast(member) != none) && rejectInExtension(member) {
                 continue

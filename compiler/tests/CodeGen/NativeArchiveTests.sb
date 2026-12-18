@@ -1,0 +1,86 @@
+module Main
+
+// The archives the compiler writes itself (CodeGen/NativeArchive.sb, docs/05
+// §5.8): their layout, as LLVM's 'llvm-ar' writes it. That a real library is
+// the same bytes as 'llvm-ar rcsD' makes of its objects was checked by hand;
+// these hold the format. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Sable.Testing
+import Sable.Text
+
+fn archiveText(_ bytes: U8[>..], _ from: Int, _ count: Int) -> String {
+    return .fromUtf8Lossy(bytes[from..<from + count])
+}
+
+fn archiveWord(_ bytes: U8[>..], _ at: Int, bigEndian: Bool) -> Int {
+    var value = 0
+    for i in 0..<4 {
+        value = value << 8 | Int(bytes[bigEndian ? at + i : at + 3 - i])
+    }
+
+    return value
+}
+
+@test
+fn aGnuArchiveIndexesEachMembersSymbolsAtItsHeader() {
+    let members: (name: String, data: U8[>..])[>..] = [(name: "a.o", data: [1, 2, 3]), (name: "a-long-member-name.o", data: [4, 5])]
+    let written = NativeArchive.write(members, .Gnu, defined: { data in data[0] == 1 ? ["one", "uno"] : ["two"] })
+    expect(archiveText(written, 0, 8) == "!<arch>\n")
+    // The symbol table '/': three symbols, then each one's member.
+    expect(archiveText(written, 8, 16) == "/               ")
+    expect(archiveText(written, 8 + 48, 10) == "28        ")
+    let table = 8 + 60
+    expect(archiveWord(written, table, bigEndian: true) == 3)
+    let first = archiveWord(written, table + 4, bigEndian: true)
+    let second = archiveWord(written, table + 12, bigEndian: true)
+    expect(archiveWord(written, table + 8, bigEndian: true) == first)
+    expect(archiveText(written, first, 16) == "a.o/            ")
+    // A name of 16 bytes or more is in the table of names '//'.
+    expect(archiveText(written, second, 16) == "/0              ")
+    expect(archiveText(written, first + 48, 10) == "3         ")
+    // Odd data is padded with a newline, so the next header is even.
+    expect(written[first + 60 + 3] == 0x0A)
+    expect(second % 2 == 0)
+}
+
+@test
+fn aDarwinArchiveNamesEveryMemberAfterItsHeaderAlignedTo8() {
+    let members: (name: String, data: U8[>..])[>..] = [(name: "a.o", data: [1, 2, 3])]
+    let written = NativeArchive.write(members, .Darwin, defined: { _ in ["_one"] })
+    expect(archiveText(written, 8, 3) == "#1/")
+    // '__.SYMDEF' and NULs to 8, then the table: its size, the entry, the strings.
+    let named = archiveText(written, 11, 13).trimmed().toInt()!
+    let table = 8 + 60 + named
+    expect(archiveText(written, 8 + 60, 9) == "__.SYMDEF")
+    expect(table % 8 == 0)
+    expect(archiveWord(written, table, bigEndian: false) == 8)
+    let member = archiveWord(written, table + 8, bigEndian: false)
+    expect(member % 8 == 0)
+    expect(archiveText(written, member, 3) == "#1/")
+    let memberName = archiveText(written, member + 3, 13).trimmed().toInt()!
+    expect(archiveText(written, member + 60, 3) == "a.o")
+    expect((member + 60 + memberName) % 8 == 0)
+    expect(written[member + 60 + memberName] == 1)
+}
+
+@test
+fn anArchiveOfMembersThatDefineNothingHasNoSymbolTable() {
+    let written = NativeArchive.write([(name: "a.o", data: [0])], .Gnu, defined: { _ in [] })
+    expect(archiveText(written, 8, 4) == "a.o/")
+}
+
+@test
+fn bitcodeIsKnownBareOrWrapped() {
+    expect(NativeArchive.isBitcode([0x42, 0x43, 0xC0, 0xDE, 0]))
+    expect(NativeArchive.isBitcode([0xDE, 0xC0, 0x17, 0x0B, 0]))
+    expect(!NativeArchive.isBitcode([0x7F, 0x45, 0x4C, 0x46]))
+}
+
+@test
+fn whatIsNotAnObjectDefinesNothingThatIsRead() {
+    expect(NativeArchive.elfSymbols([1, 2, 3]) == none)
+    expect(NativeArchive.machOSymbols([1, 2, 3]) == none)
+}

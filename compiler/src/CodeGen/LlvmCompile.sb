@@ -1008,6 +1008,13 @@ public struct LlvmCompile {
             return none
         }
 
+        return LlvmCompile.lld(api, lld, in: directory)
+    }
+
+    /// lld run in this process with 'arguments', its flavour the first's,
+    /// in 'directory': its status and what it said.
+    static fn lld(_ api: LlvmApi, _ arguments: String[>..], in directory: String) -> (Int, String) {
+        let lld = arguments
         return linking.withLock({ (_: inout Int) in
             let before = Process.currentDirectory()
             if !Process.changeDirectory(directory) {
@@ -1034,6 +1041,128 @@ public struct LlvmCompile {
                 return (Int(status), text)
             }
         })
+    }
+
+    /// Archives 'names', files of 'directory', as 'output' in this process,
+    /// as LLVM's archivers would: a Windows target's through lld's
+    /// 'llvm-lib' ('lld-link /lib'), which merges 'builtins' in as an
+    /// archive given it; an ELF or Mach-O target's by NativeArchive, which
+    /// indexes each member's symbols, its bitcode's read through LLVM. None
+    /// where it is not (WebAssembly's, and where LLVM is not in the
+    /// process), which is the archiver's to do.
+    public static fn archive(_ names: String[>..], in directory: String, _ output: String, _ target: NativeTarget, with builtins: String? = none) -> (Int, String)? {
+        guard LlvmCompile.inProcess, target.family != .Wasi, let api = LlvmLibrary.chosen() else {
+            return none
+        }
+
+        if target.platform == .Windows {
+            var arguments: String[>..] = ["lld-link", "/lib", "/out:" + output]
+            arguments.append(contentsOf: names)
+            if let found = builtins {
+                arguments.append(found)
+            }
+
+            return LlvmCompile.lld(api, arguments, in: directory)
+        }
+
+        let darwin = target.family == .MacOS
+        var members: (name: String, data: U8[>..])[>..] = []
+        for name in names {
+            guard let data = try? File.readBytes(Path.join(directory, name)) else {
+                return (1, "could not read '\(Path.join(directory, name))' to archive it")
+            }
+
+            members.append((name: name, data: data))
+        }
+
+        let written = NativeArchive.write(members, darwin ? .Darwin : .Gnu, defined: { data in
+            if NativeArchive.isBitcode(data) {
+                return LlvmCompile.bitcodeSymbols(api, data, darwin: darwin)
+            }
+
+            return (darwin ? NativeArchive.machOSymbols(data) : NativeArchive.elfSymbols(data)) ?? []
+        })
+
+        do {
+            try File.writeBytes(output, written)
+        } catch {
+            return (1, "could not write '\(output)': \(error)")
+        }
+
+        return (0, "")
+    }
+
+    /// What bitcode defines for other files to link to, as LLVM's
+    /// archivers index it: each function, variable and alias that is not a
+    /// declaration nor local, nor LLVM's own ('llvm.'); with Mach-O's
+    /// leading '_'.
+    static fn bitcodeSymbols(_ c: LlvmApi, _ data: U8[>..], darwin: Bool) -> String[>..] {
+        var found: String[>..] = []
+        let context = c.contextCreate()
+        defer {
+            c.contextDispose(context)
+        }
+
+        unsafe {
+            let bytes = RawPtr<U8>.allocate(count: data.count + 1)
+            for i in 0..<data.count {
+                bytes.store(data[i], at: i)
+            }
+
+            let buffer = "member".withCString { c.createMemoryBufferWithMemoryRangeCopy(bytes.cast(to: CChar.self), UInt(data.count), $0.pointer) }
+            bytes.deallocate()
+
+            let made = RawPtr<LlvmRef>.allocate(count: 1)
+            defer {
+                made.deallocate()
+            }
+
+            // The module, read lazily, owns the buffer from here; where it
+            // is not read the buffer is the caller's.
+            if c.getBitcodeModuleInContext2(context, buffer, made) != 0 {
+                c.disposeMemoryBuffer(buffer)
+                return found
+            }
+
+            let bitcode = made.load(at: 0)
+            let length = RawPtr<U64>.allocate(count: 1)
+            let take = { (value: LlvmRef) in
+                let linkage = c.getLinkage(value)
+                if c.isDeclaration(value) != 0 || linkage == LlvmCompile.internalLinkage || linkage == LlvmCompile.privateLinkage {
+                    return
+                }
+
+                let name = CStr.viewing(c.getValueName2(value, length)).string
+                if name.isEmpty || name.hasPrefix("llvm.") {
+                    return
+                }
+
+                found.append(name.hasPrefix("\u{1}") ? name.slice(from: 1, to: name.count) : darwin ? "_" + name : name)
+            }
+
+            var function = c.getFirstFunction(bitcode)
+            while !function.isNull {
+                take(function)
+                function = c.getNextFunction(function)
+            }
+
+            var variable = c.getFirstGlobal(bitcode)
+            while !variable.isNull {
+                take(variable)
+                variable = c.getNextGlobal(variable)
+            }
+
+            var aliased = c.getFirstGlobalAlias(bitcode)
+            while !aliased.isNull {
+                take(aliased)
+                aliased = c.getNextGlobalAlias(aliased)
+            }
+
+            length.deallocate()
+            c.disposeModule(bitcode)
+        }
+
+        return found
     }
 }
 

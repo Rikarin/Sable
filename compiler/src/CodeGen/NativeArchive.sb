@@ -1,0 +1,349 @@
+module Compiler.CodeGen
+
+// Static libraries written by the compiler itself (docs/05 §5.8, stage 8):
+// an archive of a Linux, Android, macOS or iOS target, as LLVM's 'llvm-ar'
+// writes one ('D', deterministic): the GNU format with its symbol table for
+// ELF, Darwin's (BSD's, members aligned to 8) for Mach-O. What each member
+// defines is read from it: an ELF or Mach-O object's symbol table, and
+// LLVM's bitcode through the library (LLVMGetBitcodeModuleInContext2), so
+// that bitcode of the LLVM the compiler builds with is indexed whatever the
+// system's archiver reads. Windows's archives are LLVM's 'llvm-lib's, which
+// lld runs in the process (LlvmCompile.archive); WebAssembly's stay the
+// archiver's of its SDK.
+
+import Sable.Collections
+import Sable.Interop
+import Sable.IO
+import Sable.Text
+
+/// An archive's format.
+public enum ArchiveFormat {
+    /// System V's, as GNU's and LLVM's ar write it: the symbol table '/',
+    /// its numbers big-endian, long names in '//'.
+    Gnu
+
+    /// BSD's as Apple's systems read it: every name '#1/<length>' after
+    /// the header, the symbol table '__.SYMDEF', its numbers little-endian,
+    /// each member's data aligned to 8.
+    Darwin
+}
+
+public struct NativeArchive {
+    /// The archive of 'members' (each a name and its bytes), in their
+    /// order, with the symbols 'defined' gives each.
+    public static fn write(_ members: (name: String, data: U8[>..])[>..], _ format: ArchiveFormat, defined: (U8[>..]) -> String[>..]) -> U8[>..] {
+        var symbols: (names: String[>..], member: Int)[>..] = []
+        for (i, member) in members.enumerated() {
+            symbols.append((names: defined(member.data), member: i))
+        }
+
+        return format == .Gnu ? NativeArchive.gnu(members, symbols) : NativeArchive.darwin(members, symbols)
+    }
+
+    // ---- GNU -------------------------------------------------------------
+
+    static fn gnu(_ members: (name: String, data: U8[>..])[>..], _ symbols: (names: String[>..], member: Int)[>..]) -> U8[>..] {
+        // Long names, each 'name/\n', in the table '//'.
+        var longNames: U8[>..] = []
+        var memberNames: String[>..] = []
+        for member in members {
+            if member.name.utf8Count >= 16 || member.name.contains("/") {
+                memberNames.append("/\(longNames.count)")
+                longNames.append(contentsOf: (member.name + "/\n").utf8Bytes())
+            } else {
+                memberNames.append(member.name + "/")
+            }
+        }
+
+        if longNames.count % 2 != 0 {
+            longNames.append(0x0A)
+        }
+
+        // The symbol table: its count, each symbol's member's offset, the names.
+        var strings: U8[>..] = []
+        var count = 0
+        for entry in symbols {
+            for name in entry.names {
+                strings.append(contentsOf: name.utf8Bytes())
+                strings.append(0)
+                count += 1
+            }
+        }
+
+        var tableSize = 4 + 4 * count + strings.count
+        let tablePadding = tableSize % 2
+        tableSize += tablePadding
+        var at = 8 + (count > 0 ? 60 + tableSize : 0) + (longNames.isEmpty ? 0 : 60 + longNames.count)
+        var offsets: Int[>..] = []
+        for member in members {
+            offsets.append(at)
+            at += 60 + member.data.count + member.data.count % 2
+        }
+
+        var written: U8[>..] = []
+        written.append(contentsOf: "!<arch>\n".utf8Bytes())
+        if count > 0 {
+            NativeArchive.header(&written, "/", mode: "0", size: tableSize)
+            NativeArchive.bigEndian(&written, count)
+            for entry in symbols {
+                for _ in entry.names {
+                    NativeArchive.bigEndian(&written, offsets[entry.member])
+                }
+            }
+
+            written.append(contentsOf: strings)
+            if tablePadding != 0 {
+                written.append(0)
+            }
+        }
+
+        if !longNames.isEmpty {
+            NativeArchive.padded(&written, "//", 48)
+            NativeArchive.padded(&written, "\(longNames.count)", 10)
+            written.append(contentsOf: "`\n".utf8Bytes())
+            written.append(contentsOf: longNames)
+        }
+
+        for (i, member) in members.enumerated() {
+            NativeArchive.header(&written, memberNames[i], mode: "644", size: member.data.count)
+            written.append(contentsOf: member.data)
+            if member.data.count % 2 != 0 {
+                written.append(0x0A)
+            }
+        }
+
+        return written
+    }
+
+    // ---- Darwin ------------------------------------------------------------
+
+    static fn darwin(_ members: (name: String, data: U8[>..])[>..], _ symbols: (names: String[>..], member: Int)[>..]) -> U8[>..] {
+        var strings: U8[>..] = []
+        var entries: (string: Int, member: Int)[>..] = []
+        for entry in symbols {
+            for name in entry.names {
+                entries.append((string: strings.count, member: entry.member))
+                strings.append(contentsOf: name.utf8Bytes())
+                strings.append(0)
+            }
+        }
+
+        // The table's size, padded to 8, as ld64 wants the members aligned.
+        var tableSize = 4 + 8 * entries.count + 4 + strings.count
+        let tablePadding = (8 - tableSize % 8) % 8
+        tableSize += tablePadding
+        let symbolName = "__.SYMDEF"
+        var at = 8
+        if !entries.isEmpty {
+            at += 60 + NativeArchive.darwinName(symbolName, at).count + tableSize
+        }
+
+        var offsets: Int[>..] = []
+        var names: U8[>..][>..] = []
+        for member in members {
+            offsets.append(at)
+            let name = NativeArchive.darwinName(member.name, at)
+            names.append(name)
+            at += 60 + name.count + member.data.count + (8 - member.data.count % 8) % 8
+        }
+
+        var written: U8[>..] = []
+        written.append(contentsOf: "!<arch>\n".utf8Bytes())
+        if !entries.isEmpty {
+            let name = NativeArchive.darwinName(symbolName, written.count)
+            NativeArchive.header(&written, "#1/\(name.count)", mode: "0", size: name.count + tableSize)
+            written.append(contentsOf: name)
+            NativeArchive.littleEndian(&written, 8 * entries.count)
+            for entry in entries {
+                NativeArchive.littleEndian(&written, entry.string)
+                NativeArchive.littleEndian(&written, offsets[entry.member])
+            }
+
+            NativeArchive.littleEndian(&written, strings.count)
+            written.append(contentsOf: strings)
+            for _ in 0..<tablePadding {
+                written.append(0)
+            }
+        }
+
+        for (i, member) in members.enumerated() {
+            let padding = (8 - member.data.count % 8) % 8
+            NativeArchive.header(&written, "#1/\(names[i].count)", mode: "644", size: names[i].count + member.data.count + padding)
+            written.append(contentsOf: names[i])
+            written.append(contentsOf: member.data)
+            for _ in 0..<padding {
+                written.append(0x0A)
+            }
+        }
+
+        return written
+    }
+
+    /// A name as it follows a BSD header at 'position', NULs after it so
+    /// that what follows is aligned to 8.
+    static fn darwinName(_ name: String, _ position: Int) -> U8[>..] {
+        var bytes = name.utf8Bytes()
+        while (position + 60 + bytes.count) % 8 != 0 {
+            bytes.append(0)
+        }
+
+        return bytes
+    }
+
+    // ---- Headers -----------------------------------------------------------
+
+    /// A member's header: its name, a time, owner and group of 0, its mode
+    /// and size.
+    static fn header(_ written: inout U8[>..], _ name: String, mode: String, size: Int) {
+        NativeArchive.padded(&written, name, 16)
+        NativeArchive.padded(&written, "0", 12)
+        NativeArchive.padded(&written, "0", 6)
+        NativeArchive.padded(&written, "0", 6)
+        NativeArchive.padded(&written, mode, 8)
+        NativeArchive.padded(&written, "\(size)", 10)
+        written.append(contentsOf: "`\n".utf8Bytes())
+    }
+
+    static fn padded(_ written: inout U8[>..], _ text: String, _ width: Int) {
+        let bytes = text.utf8Bytes()
+        written.append(contentsOf: bytes)
+        for _ in bytes.count..<width {
+            written.append(0x20)
+        }
+    }
+
+    static fn bigEndian(_ written: inout U8[>..], _ value: Int) {
+        written.append(((value >> 24) & 0xFF) unchecked as U8)
+        written.append(((value >> 16) & 0xFF) unchecked as U8)
+        written.append(((value >> 8) & 0xFF) unchecked as U8)
+        written.append(((value) & 0xFF) unchecked as U8)
+    }
+
+    static fn littleEndian(_ written: inout U8[>..], _ value: Int) {
+        written.append(((value) & 0xFF) unchecked as U8)
+        written.append(((value >> 8) & 0xFF) unchecked as U8)
+        written.append(((value >> 16) & 0xFF) unchecked as U8)
+        written.append(((value >> 24) & 0xFF) unchecked as U8)
+    }
+
+    // ---- What a member defines -----------------------------------------------
+
+    /// What an ELF object (32- or 64-bit, little-endian) defines for other
+    /// files to link to: its global and weak symbols that are not
+    /// undefined, the common ones among them, in its symbol table's order.
+    /// None for what is not one.
+    public static fn elfSymbols(_ data: U8[>..]) -> String[>..]? {
+        if data.count < 52 || data[0] != 0x7F || data[1] != 0x45 || data[2] != 0x4C || data[3] != 0x46 || data[5] != 1 {
+            return none
+        }
+
+        let wide = data[4] == 2
+        let sectionsAt = wide ? NativeArchive.word(data, 0x28, 8) : NativeArchive.word(data, 0x20, 4)
+        let sectionSize = NativeArchive.word(data, wide ? 0x3A : 0x2E, 2)
+        let sectionCount = NativeArchive.word(data, wide ? 0x3C : 0x30, 2)
+        var found: String[>..] = []
+        for s in 0..<sectionCount {
+            let section = sectionsAt + s * sectionSize
+            if section + sectionSize > data.count || NativeArchive.word(data, section + 4, 4) != 2 {
+                continue
+            }
+
+            let offset = NativeArchive.word(data, section + (wide ? 0x18 : 0x10), wide ? 8 : 4)
+            let size = NativeArchive.word(data, section + (wide ? 0x20 : 0x14), wide ? 8 : 4)
+            let link = NativeArchive.word(data, section + (wide ? 0x28 : 0x18), 4)
+            let entrySize = wide ? 24 : 16
+            let strings = sectionsAt + link * sectionSize
+            if strings + sectionSize > data.count {
+                return none
+            }
+
+            let stringsAt = NativeArchive.word(data, strings + (wide ? 0x18 : 0x10), wide ? 8 : 4)
+            var at = offset + entrySize
+            while at + entrySize <= offset + size && at + entrySize <= data.count {
+                let info = Int(data[at + (wide ? 4 : 12)])
+                let index = NativeArchive.word(data, at + (wide ? 6 : 14), 2)
+                let binding = info >> 4
+                let kind = info & 0xF
+                if (binding == 1 || binding == 2 || binding == 10) && index != 0 && kind != 3 && kind != 4 {
+                    found.append(NativeArchive.cString(data, stringsAt + NativeArchive.word(data, at, 4)))
+                }
+
+                at += entrySize
+            }
+        }
+
+        return found
+    }
+
+    /// What a 64-bit Mach-O object defines for other files to link to:
+    /// its external symbols that are not undefined, the common ones among
+    /// them, in its symbol table's order. None for what is not one.
+    public static fn machOSymbols(_ data: U8[>..]) -> String[>..]? {
+        if data.count < 32 || NativeArchive.word(data, 0, 4) != 0xFEEDFACF {
+            return none
+        }
+
+        let commands = NativeArchive.word(data, 16, 4)
+        var at = 32
+        var found: String[>..] = []
+        for _ in 0..<commands {
+            if at + 8 > data.count {
+                break
+            }
+
+            let command = NativeArchive.word(data, at, 4)
+            let size = NativeArchive.word(data, at + 4, 4)
+            if command == 2 && at + 24 <= data.count {
+                let symbolsAt = NativeArchive.word(data, at + 8, 4)
+                let count = NativeArchive.word(data, at + 12, 4)
+                let stringsAt = NativeArchive.word(data, at + 16, 4)
+                for i in 0..<count {
+                    let entry = symbolsAt + i * 16
+                    if entry + 16 > data.count {
+                        break
+                    }
+
+                    let type = Int(data[entry + 4])
+                    let value = NativeArchive.word(data, entry + 8, 8)
+                    let external = (type & 0x01) != 0
+                    let debugging = (type & 0xE0) != 0
+                    let undefined = (type & 0x0E) == 0 && value == 0
+                    if external && !debugging && !undefined {
+                        found.append(NativeArchive.cString(data, stringsAt + NativeArchive.word(data, entry, 4)))
+                    }
+                }
+            }
+
+            at += size == 0 ? data.count : size
+        }
+
+        return found
+    }
+
+    /// Whether the bytes are LLVM's bitcode, bare or in its wrapper.
+    public static fn isBitcode(_ data: U8[>..]) -> Bool {
+        return data.count >= 4 && ((data[0] == 0x42 && data[1] == 0x43 && data[2] == 0xC0 && data[3] == 0xDE) || (data[0] == 0xDE && data[1] == 0xC0 && data[2] == 0x17 && data[3] == 0x0B))
+    }
+
+    /// The little-endian number of 'bytes' bytes at 'at'.
+    static fn word(_ data: U8[>..], _ at: Int, _ bytes: Int) -> Int {
+        var value = 0
+        var i = bytes - 1
+        while i >= 0 {
+            value = value << 8 | (at + i < data.count ? Int(data[at + i]) : 0)
+            i -= 1
+        }
+
+        return value
+    }
+
+    /// The NUL-ended string at 'at'.
+    static fn cString(_ data: U8[>..], _ at: Int) -> String {
+        var end = at
+        while end < data.count && data[end] != 0 {
+            end += 1
+        }
+
+        return .fromUtf8Lossy(data[at..<end])
+    }
+}

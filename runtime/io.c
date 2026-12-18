@@ -75,6 +75,25 @@ static void standard_input_start(void) {
     mutex_init(&standard_input.lock);
 }
 
+// With SABLE_LINE_BUFFERED set (to anything but '0'), standard output is
+// written out as each line ends, as stdio does for a terminal, whatever it
+// is: a program on a pipe whose reader shows each line as it comes (an
+// editor's console; 'sable run --message-format json' sets it, docs/05
+// §5.1). Microsoft's C library buffers _IOLBF as _IOFBF, so there it is
+// not buffered at all: print writes a line in one call or two.
+static void standard_output_start(void) {
+    const char *lines = getenv("SABLE_LINE_BUFFERED");
+    if (lines == NULL || strcmp(lines, "0") == 0) {
+        return;
+    }
+
+#ifdef _WIN32
+    setvbuf(stdout, NULL, _IONBF, 0);
+#else
+    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
+#endif
+}
+
 // The next byte of standard input, or -1 at its end or on a failure; the
 // lock held.
 static int standard_input_byte(void) {

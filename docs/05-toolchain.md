@@ -64,6 +64,21 @@ human|json` (json: each diagnostic as one object a line on standard output —
 editors and CI), `-j <n>` and `--offline`; and `sable -V` prints the version.
 None of them changes what a build produces.
 
+**A program run for an editor** (#1175). With `--message-format json`,
+`sable run` writes the object `{"type":"run","executable":<path>,
+"arguments":[...]}` on standard output as the program starts: every line
+after it there is the program's, its first one too, whatever it looks like,
+and every line before it the toolchain's. Its standard error is the
+program's alone throughout, as the toolchain's messages are on standard
+output. The program is run with `SABLE_LINE_BUFFERED=1`, which has the
+runtime write standard output as each line ends, as it does to a terminal,
+rather than when its buffer fills or the program ends (on Windows, whose C
+library has no line buffering, not buffered at all): an editor's console on
+a pipe shows each line as it is made, with no pseudoterminal and no change
+to the program. Any program may be run so: `SABLE_LINE_BUFFERED` (set to
+anything but `0`) is the runtime's, and `Console.flush()` writes what is
+held back where it is not set.
+
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,
 which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,

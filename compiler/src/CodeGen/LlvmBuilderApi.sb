@@ -742,13 +742,53 @@ public final class LlvmNative {
     }
 
     /// The module as LLVM prints it (LLVMPrintModuleToString).
-    fn print() -> String {
+    ///
+    /// Led as the text is: by a comment that says what wrote it, with no
+    /// 'ModuleID' and no 'source_filename', which the build gives each unit
+    /// and part of its own (NativeBuild.withSourceFileName). LLVM's printer
+    /// escapes every byte that is not printable ASCII, so the text is UTF-8
+    /// as it is, and is copied unchecked.
+    fn print(heading: String) -> String {
         unsafe {
             let printed = c.printModuleToString(llvmModule)
-            let text = CStr.viewing(printed).string
+            let view = CStr.viewing(printed)
+            let count = view.count
+            let bytes = printed.cast(to: U8.self)
+            var start = 0
+            for prefix in ["; ModuleID = ", "source_filename = "] {
+                if LlvmNative.startsWith(bytes, start, count, prefix) {
+                    while start < count && bytes.load(at: start) != 0x0A {
+                        start += 1
+                    }
+
+                    start += 1
+                }
+            }
+
+            var text = ("; " + heading + "\n").utf8Bytes()
+            withForeignArray(bytes.advanced(by: start), count: count - start) { (rest: inout U8[>..]) in
+                text.append(contentsOf: rest)
+            }
+
             c.disposeMessage(printed)
-            return text
+            return String.fromUtf8Unchecked(text[0..<text.count])
         }
+    }
+
+    /// Whether the bytes at 'start' begin with the text.
+    static fn startsWith(_ bytes: RawPtr<U8>, _ start: Int, _ count: Int, _ text: String) -> Bool {
+        let wanted = text.utf8Bytes()
+        if start + wanted.count > count {
+            return false
+        }
+
+        for i in 0..<wanted.count {
+            if unsafe { bytes.load(at: start + i) } != wanted[i] {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// Frees the module and all it was made in.
@@ -1306,6 +1346,15 @@ extension LlvmBuilder {
 
     /// A part of an aggregate, a step at a time (LLVMBuildExtractValue).
     /// The name an instruction is to have, as 'nativeNamed' gives it.
+    /// A phi, with no place in the source of its own, as the text writes
+    /// it (LLVMBuildPhi, LLVMInstructionSetDebugLoc).
+    fn phiNatively(_ n: LlvmNative, _ type: LlvmType, _ name: LlvmName) -> LlvmValue {
+        let (b, c, phiType) = (f.building, self.c, n.type(type))
+        let made = nativeNamed(type, name) { c.buildPhi(b, phiType, $0) }
+        c.instructionSetDebugLoc(nativeRef(made), .null)
+        return made
+    }
+
     fn nativeName(_ name: LlvmName) -> String => match name {
         case .Next                 => "t\(temporaries)"
         case .Temporary(let taken) => "t\(taken)"
@@ -1625,23 +1674,9 @@ extension LlvmEmitter {
         }
         #endif
 
-        let text = native.print()
+        let text = native.print(heading: LlvmEmitter.moduleDescription)
         native.dispose()
-        return LlvmEmitter.headed(text)
-    }
-
-    /// The printed module led as the text is: by the comment that says what
-    /// wrote it, with no 'ModuleID' and no 'source_filename', which the
-    /// build gives each unit and part of its own (NativeBuild.withSourceFileName).
-    static fn headed(_ printed: String) -> String {
-        var start = 0
-        for prefix in ["; ModuleID = ", "source_filename = "] {
-            if LlvmLifetimes.find(printed, prefix, start) == start, let end = LlvmLifetimes.find(printed, "\n", start) {
-                start = end + 1
-            }
-        }
-
-        return "; " + LlvmEmitter.moduleDescription + "\n" + LlvmLifetimes.piece(printed, start, printed.utf8Count)
+        return text
     }
 }
 

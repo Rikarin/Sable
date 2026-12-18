@@ -170,6 +170,77 @@ extension LlvmEmitter {
             }
         }
 
+        hotTable(llvm, entries, slots, silModule)
+        output.append(stubs.print())
+        return output.build()
+    }
+
+    /// The same of a unit built through LLVM's API, on its module: each
+    /// function its files declare given its body's name, a stub of its own
+    /// name in its place, and every use of the body the stub's
+    /// (LLVMSetValueName2, LLVMReplaceAllUsesWith); then the table.
+    fn hotStubs(_ made: LlvmNative, _ silModule: SilModule) {
+        let c = made.c
+        var named: Dictionary<String, String> = [:]
+        for name in silModule.unit?.declared ?? Set() {
+            named[made.key(LlvmEmitter.global(name))] = name
+        }
+
+        var bodies: (name: String, function: LlvmRef)[>..] = []
+        var function = c.getFirstFunction(made.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0, let name = named[made.name(of: function)] {
+                bodies.append((name: name, function: function))
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        var slots: String[>..] = []
+        for (name, body) in bodies {
+            let symbol = LlvmEmitter.global(name)
+            guard let signature = made.signatures[made.key(symbol)] else {
+                fatalError("a hot program's function has no signature kept: \(name)")
+            }
+
+            let renamed = "\"\(LlvmEmitter.symbolPrefix)\(name)$hot\""
+            made.rename(body, from: symbol, to: renamed)
+            slots.append(name)
+            let (stub, given, _) = LlvmEmitter.begin(llvm, symbol, signature.result, signature.parameters, attributes: signature.attributes, linkage: .Hidden)
+            c.replaceAllUsesWith(body, made.global(symbol))
+            let target = stub.load(.pointer, stub.named(LlvmEmitter.hotSlot(name)), align: 8, as: .Given("body"))
+            LlvmEmitter.handOn(stub, target, signature, given)
+            stub.complete()
+            llvm.variable(LlvmEmitter.hotSlot(name), .pointer, linkage: .Hidden, align: 8).address(renamed)
+        }
+
+        // The table: its slots, with what their callers were checked to bear of
+        // each, the globals, and what of other units it calls, by name.
+        var entries: (name: String, address: String, slot: Bool)[>..] = []
+        for s in slots {
+            entries.append((name: "sable.\(s)", address: LlvmEmitter.hotSlot(s), slot: true))
+        }
+
+        for g in silModule.globals {
+            entries.append((name: "sable.global.\(g.name)", address: globalStorageName(g.name), slot: false))
+            if silModule.lazyGlobals.contains(g.name) {
+                entries.append((name: "sable.global.\(g.name)$once", address: globalTokenName(g.name), slot: false))
+            }
+        }
+
+        if let unit = silModule.unit {
+            for (name, _) in unit.external {
+                if made.globals[made.key(LlvmEmitter.global(name))] != none {
+                    entries.append((name: "sable.\(name)", address: LlvmEmitter.global(name), slot: false))
+                }
+            }
+        }
+
+        hotTable(llvm, entries, slots, silModule)
+    }
+
+    /// The table of a hot program's unit, and its manifest.
+    fn hotTable(_ llvm: LlvmModule, _ entries: (name: String, address: String, slot: Bool)[>..], _ slots: String[>..], _ silModule: SilModule) {
         for (i, entry) in entries.enumerated() {
             LlvmEmitter.hotText(llvm, "\"sablehot.name.\(i)\"", entry.name)
             if i < slots.count {
@@ -197,8 +268,6 @@ extension LlvmEmitter {
         table.close()
         LlvmEmitter.hotText(llvm, LlvmEmitter.hotManifestName, silModule.hotManifest ?? "")
         llvm.constant(LlvmEmitter.hotCount, .i64, linkage: .Private).integer(entries.count)
-        output.append(stubs.print())
-        return output.build()
     }
 
     static var hotTable: String => "\"sablehot.table\""
@@ -236,6 +305,14 @@ extension LlvmEmitter {
     /// A patch's own functions, by name, exported for the program to put in
     /// its slots: 'sable_hot_functions', and how many.
     fn hotExports(_ silModule: SilModule) -> String {
+        let llvm = LlvmModule()
+        hotExports(silModule, into: llvm)
+        return llvm.print()
+    }
+
+    /// The same, made in the module given: a unit built through LLVM's
+    /// API's own.
+    fn hotExports(_ silModule: SilModule, into llvm: LlvmModule) {
         var declared: String[>..] = []
         for name in silModule.unit?.declared ?? Set() {
             if let function = silModule.find(name), !function.blocks.isEmpty, reachable?.contains(name) ?? true {
@@ -245,7 +322,6 @@ extension LlvmEmitter {
 
         declared.sort()
         let linkage = windows ? LlvmLinkage.Exported : .External
-        let llvm = LlvmModule()
         for (i, name) in declared.enumerated() {
             LlvmEmitter.hotText(llvm, "\"sable.hot.export.\(i)\"", LlvmEmitter.symbolPrefix + name)
             promises(llvm, name, i, silModule)
@@ -263,6 +339,5 @@ extension LlvmEmitter {
 
         functions.close()
         llvm.constant("sable_hot_function_count", .i64, linkage: linkage).integer(declared.count)
-        return llvm.print()
     }
 }

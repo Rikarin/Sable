@@ -9,6 +9,7 @@ module Compiler.CodeGen
 
 import Compiler.SIL
 import Sable.Collections
+import Sable.Interop
 import Sable.Text
 
 /// A plugin's units (#243, docs/06 §6.3): code that runs in a program it
@@ -397,6 +398,319 @@ extension LlvmEmitter {
         return output.build()
     }
 
+    /// The same of a unit built through LLVM's API, on its module once it
+    /// is built: each runtime function it declares made the thunk, each
+    /// runtime variable code reads loaded from its slot where it is read
+    /// (an address of it computed as a constant expression built again
+    /// there as instructions), a thread-local one asked of the runtime
+    /// there, and each constant pointing at one pointed at its copy. With
+    /// 'patch', the patch's globals the same through their slots, and its
+    /// start filling them first.
+    fn pluginImports(_ made: LlvmNative, patch: SilModule? = none) {
+        let c = made.c
+        let given = made.givenNames(startingWith: LlvmEmitter.symbolPrefix)
+
+        // What the unit has of the runtime's, and of the patch's globals, in the module's order.
+        var variables: (name: String, global: LlvmRef)[>..] = []
+        var threadLocal: (name: String, global: LlvmRef)[>..] = []
+        var globals: (name: String, global: LlvmRef)[>..] = []
+        var global = c.getFirstGlobal(made.llvmModule)
+        while !global.isNull {
+            let name = made.name(of: global)
+            if c.isDeclaration(global) != 0 && name.hasPrefix("sable_") {
+                if c.isThreadLocal(global) != 0 {
+                    threadLocal.append((name: name, global: global))
+                } else {
+                    if !LlvmEmitter.pluginVariables.contains(name) {
+                        fatalError("a plugin reads the runtime's '\(name)', which LlvmEmitter.PluginVariables does not list")
+                    }
+
+                    variables.append((name: name, global: global))
+                }
+            } else if patch != none, let named = given[name], named.hasPrefix("sable.global.") {
+                globals.append((name: named, global: global))
+            }
+
+            global = c.getNextGlobal(global)
+        }
+
+        // The functions it declares of the runtime's, and a patch of other units'.
+        var declared: (name: String, function: LlvmRef)[>..] = []
+        var function = c.getFirstFunction(made.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) != 0 {
+                let name = made.name(of: function)
+                if name.hasPrefix("sable_") {
+                    declared.append((name: name, function: function))
+                } else if patch != none, let named = given[name], !named.hasPrefix("sable.global.") {
+                    declared.append((name: named, function: function))
+                }
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        let threadLocalAsk = "sable_plugin_thread_local"
+        if !threadLocal.isEmpty && !declared.contains(where: { $0.name == threadLocalAsk }) {
+            llvm.declare(threadLocalAsk, .pointer, [.pointer])
+            declared.append((name: threadLocalAsk, function: made.global("\"\(threadLocalAsk)\"")))
+        }
+
+        // What every unit of the plugin has one of.
+        LlvmEmitter.pluginShared(llvm, LlvmEmitter.pluginLookup, windows)
+        for (name, _) in variables {
+            LlvmEmitter.pluginShared(llvm, LlvmEmitter.pluginSlot(name), windows)
+        }
+
+        for (name, _) in globals {
+            LlvmEmitter.pluginShared(llvm, LlvmEmitter.pluginSlot(name), windows)
+        }
+
+        LlvmEmitter.pluginCopies(llvm, windows)
+        var named: String[>..] = []
+        var all = declared.map { $0.name }
+        all.append(contentsOf: threadLocal.map { $0.name })
+        all.append(contentsOf: globals.map { $0.name })
+        all.append(threadLocalAsk)
+        for name in all {
+            if !named.contains(name) {
+                named.append(name)
+            }
+        }
+
+        for name in named {
+            LlvmEmitter.pluginNameShared(llvm, name, windows)
+        }
+
+        // Code reads each where its slot says it is, or asks the runtime for a thread's.
+        let builder = c.createBuilderInContext(made.context)
+        for (name, read) in variables {
+            let slot = made.global(LlvmEmitter.pluginSlot(name))
+            LlvmEmitter.reroute(made, read, builder, name) { LlvmEmitter.loaded(made, $0, slot) }
+            if LlvmEmitter.isPointedAt(made, read) {
+                if !LlvmEmitter.pluginCopies.contains(where: { $0.name == name }) {
+                    fatalError("a plugin's constant points at the runtime's '\(name)', which has no copy")
+                }
+
+                c.replaceAllUsesWith(read, made.global(LlvmEmitter.pluginCopy(name)))
+            }
+
+            LlvmEmitter.drop(made, read)
+        }
+
+        for (name, read) in threadLocal {
+            let ask = made.global("\"\(threadLocalAsk)\"")
+            let asked = made.global(LlvmEmitter.pluginName(name))
+            LlvmEmitter.reroute(made, read, builder, name) { b in
+                c.buildCall2(b, c.globalGetValueType(ask), ask, made.list([asked]), 1, made.unnamed)
+            }
+
+            if LlvmEmitter.isPointedAt(made, read) {
+                fatalError("a plugin's constant points at the runtime's thread-local '\(name)'")
+            }
+
+            LlvmEmitter.drop(made, read)
+        }
+
+        for (name, read) in globals {
+            let slot = made.global(LlvmEmitter.pluginSlot(name))
+            LlvmEmitter.reroute(made, read, builder, name) { LlvmEmitter.loaded(made, $0, slot) }
+            if LlvmEmitter.isPointedAt(made, read) {
+                fatalError("a patch's constant points at a global: \(name)")
+            }
+
+            LlvmEmitter.drop(made, read)
+        }
+
+        // The runtime's functions, and a patch's of other units, as thunks.
+        for (name, function) in declared {
+            guard let signature = made.signatures[made.name(of: function)] else {
+                fatalError("a plugin calls '\(name)', whose signature is not kept")
+            }
+
+            thunk(name, signature, llvm)
+        }
+
+        // A patch's globals' slots, filled as its start begins: where the program keeps each.
+        if let unit = patch {
+            let (body, _, _) = LlvmEmitter.begin(llvm, LlvmEmitter.hotBind, .void, [])
+            let lookup = body.load(.pointer, body.named(LlvmEmitter.pluginLookup), align: 8, as: .Given("lookup"))
+            for (i, entry) in globals.enumerated() {
+                let found = body.call(lookup, .pointer, [body.named(LlvmEmitter.pluginName(entry.name))], as: .Given("g\(i)"))
+                body.store(found, body.named(LlvmEmitter.pluginSlot(entry.name)), align: 8)
+            }
+
+            body.returns()
+            body.complete()
+            let start = made.globals[made.key(LlvmEmitter.pluginStartName(unit.pluginUnit ?? ""))]
+            guard let started = start, c.isDeclaration(started) == 0 else {
+                fatalError("a patch's unit has no start")
+            }
+
+            let bind = made.global(LlvmEmitter.hotBind)
+            c.positionBuilderBefore(builder, c.getFirstInstruction(c.getEntryBasicBlock(started)))
+            _ = c.buildCall2(builder, c.globalGetValueType(bind), bind, made.list([]), 0, made.unnamed)
+        }
+
+        c.disposeBuilder(builder)
+    }
+
+    /// A load of the address a slot holds, where the builder is.
+    static fn loaded(_ made: LlvmNative, _ builder: LlvmRef, _ slot: LlvmRef) -> LlvmRef {
+        let load = made.c.buildLoad2(builder, made.pointer, slot, made.unnamed)
+        made.c.setAlignment(load, 8)
+        return load
+    }
+
+    /// Every use of 'global' in code given what 'value' builds just before
+    /// the instruction that uses it; a constant expression of it that code
+    /// uses is built there as instructions of that value. What is left is
+    /// constants'. A phi cannot be given an instruction before it.
+    static fn reroute(_ made: LlvmNative, _ global: LlvmRef, _ builder: LlvmRef, _ name: String, _ value: (LlvmRef) -> LlvmRef) {
+        let c = made.c
+        for user in LlvmEmitter.users(made, global) {
+            if !c.isAInstruction(user).isNull {
+                if c.getInstructionOpcode(user) == LlvmNativeLifetimes.phi {
+                    fatalError("a plugin's phi reads '\(name)'")
+                }
+
+                c.positionBuilderBefore(builder, user)
+                LlvmEmitter.replaceOperand(made, user, global, value(builder))
+            } else if !c.isAConstantExpr(user).isNull {
+                LlvmEmitter.rerouteConstant(made, user, global, builder, name, value)
+            }
+        }
+    }
+
+    /// The same of a constant expression of the global, for each
+    /// instruction that uses it, and each constant expression of it.
+    static fn rerouteConstant(_ made: LlvmNative, _ constant: LlvmRef, _ global: LlvmRef, _ builder: LlvmRef, _ name: String, _ value: (LlvmRef) -> LlvmRef) {
+        let c = made.c
+        for user in LlvmEmitter.users(made, constant) {
+            if !c.isAInstruction(user).isNull {
+                if c.getInstructionOpcode(user) == LlvmNativeLifetimes.phi {
+                    fatalError("a plugin's phi reads '\(name)'")
+                }
+
+                c.positionBuilderBefore(builder, user)
+                LlvmEmitter.replaceOperand(made, user, constant, LlvmEmitter.rebuilt(made, constant, global, builder, value))
+            } else if !c.isAConstantExpr(user).isNull {
+                LlvmEmitter.rerouteConstant(made, user, global, builder, name, value)
+            }
+        }
+    }
+
+    /// A constant expression that has the global in it, built as
+    /// instructions where the builder is, the global's place taken by what
+    /// 'value' builds: an address ('getelementptr'), a conversion, or
+    /// arithmetic.
+    static fn rebuilt(_ made: LlvmNative, _ constant: LlvmRef, _ global: LlvmRef, _ builder: LlvmRef, _ value: (LlvmRef) -> LlvmRef) -> LlvmRef {
+        let c = made.c
+        if constant.address == global.address {
+            return value(builder)
+        }
+
+        if c.isAConstantExpr(constant).isNull || !LlvmEmitter.contains(made, constant, global) {
+            return constant
+        }
+
+        var operands: LlvmRef[>..] = []
+        for i in 0..<Int(c.getNumOperands(constant)) {
+            operands.append(LlvmEmitter.rebuilt(made, c.getOperand(constant, CUnsignedInt(i)), global, builder, value))
+        }
+
+        let opcode = c.getConstOpcode(constant)
+        if opcode == LlvmEmitter.addressOpcode {
+            var indices: LlvmRef[>..] = []
+            for i in 1..<operands.count {
+                indices.append(operands[i])
+            }
+
+            let source = c.getGepSourceElementType(constant)
+            return c.isInBounds(constant) != 0
+                ? c.buildInBoundsGep2(builder, source, operands[0], made.list(indices), CUnsignedInt(indices.count), made.unnamed)
+                : c.buildGep2(builder, source, operands[0], made.list(indices), CUnsignedInt(indices.count), made.unnamed)
+        }
+
+        if opcode >= 30 && opcode <= 41 {
+            return c.buildCast(builder, opcode, operands[0], c.typeOf(constant), made.unnamed)
+        }
+
+        if opcode >= 8 && opcode <= 25 {
+            return c.buildBinOp(builder, opcode, operands[0], operands[1], made.unnamed)
+        }
+
+        fatalError("a plugin's code reads the runtime through a constant expression of opcode \(opcode)")
+    }
+
+    /// LLVMGetElementPtr.
+    static var addressOpcode: CInt => 29
+
+    /// Whether a constant expression has the global in it.
+    static fn contains(_ made: LlvmNative, _ constant: LlvmRef, _ global: LlvmRef) -> Bool {
+        let c = made.c
+        for i in 0..<Int(c.getNumOperands(constant)) {
+            let operand = c.getOperand(constant, CUnsignedInt(i))
+            if operand.address == global.address || (!c.isAConstantExpr(operand).isNull && LlvmEmitter.contains(made, operand, global)) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What uses a value, each once, as the uses are before any changes.
+    static fn users(_ made: LlvmNative, _ value: LlvmRef) -> LlvmRef[>..] {
+        let c = made.c
+        var found: LlvmRef[>..] = []
+        var seen = Set<Int>()
+        var use = c.getFirstUse(value)
+        while !use.isNull {
+            let user = c.getUser(use)
+            if seen.insert(user.address) {
+                found.append(user)
+            }
+
+            use = c.getNextUse(use)
+        }
+
+        return found
+    }
+
+    /// Each operand of an instruction that is 'old', 'new'.
+    static fn replaceOperand(_ made: LlvmNative, _ user: LlvmRef, _ old: LlvmRef, _ new: LlvmRef) {
+        let c = made.c
+        for i in 0..<Int(c.getNumOperands(user)) {
+            if c.getOperand(user, CUnsignedInt(i)).address == old.address {
+                c.setOperand(user, CUnsignedInt(i), new)
+            }
+        }
+    }
+
+    /// Whether what is left of a value's uses is a variable's value: a
+    /// constant expression or an aggregate nothing uses is left over.
+    static fn isPointedAt(_ made: LlvmNative, _ value: LlvmRef) -> Bool {
+        let c = made.c
+        for user in LlvmEmitter.users(made, value) {
+            if !c.isAGlobalValue(user).isNull || !c.isAInstruction(user).isNull || LlvmEmitter.isPointedAt(made, user) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Deletes a variable whose uses are gone, or left over in constants
+    /// nothing uses.
+    static fn drop(_ made: LlvmNative, _ global: LlvmRef) {
+        if !made.c.getFirstUse(global).isNull {
+            made.c.replaceAllUsesWith(global, made.c.constNull(made.c.typeOf(global)))
+        }
+
+        made.globals[made.name(of: global)] = none
+        made.c.deleteGlobal(global)
+    }
+
     /// A variable each unit of a plugin has one of, of no value yet: in a
     /// comdat of its own on Windows.
     static fn pluginShared(_ llvm: LlvmModule, _ name: String, _ windows: Bool, _ type: LlvmType = .pointer) {
@@ -607,8 +921,27 @@ extension LlvmEmitter {
     /// (the libraries' first, the plugin's own last). Exported, as the
     /// program finds them by name.
     public static fn pluginGlue(_ manifest: String, _ units: String[>..], _ target: NativeTarget) -> String {
-        let windows = target.platform == .Windows
         let glue = LlvmModule()
+        LlvmEmitter.pluginGlue(manifest, units, target, into: glue)
+        return SymbolNames.mangleIr(glue.print())
+    }
+
+    /// The same as a unit to compile, and what names it: built through
+    /// LLVM's API where the build compiles in process (LlvmCompile.inProcess),
+    /// else its text, which names it itself.
+    public static fn pluginGlueUnit(_ manifest: String, _ units: String[>..], _ target: NativeTarget) -> (ir: EmittedIr, key: String) {
+        guard LlvmCompile.inProcess, let library = LlvmLibrary.chosen() else {
+            let text = LlvmEmitter.pluginGlue(manifest, units, target)
+            return (ir: EmittedIr(text), key: text)
+        }
+
+        let made = LlvmNative(library, target, name: LlvmEmitter.moduleDescription)
+        LlvmEmitter.pluginGlue(manifest, units, target, into: LlvmModule(native: made))
+        return (ir: EmittedIr(native: made), key: "plugin glue\n\(target.triple)\n\(manifest)\n\(units.joined(separator: "\n"))")
+    }
+
+    static fn pluginGlue(_ manifest: String, _ units: String[>..], _ target: NativeTarget, into glue: LlvmModule) {
+        let windows = target.platform == .Windows
         let variables = glue.part()
         variables.define(RuntimeRecord.metadata)
         variables.define(RuntimeRecord.valueWitnesses)
@@ -657,6 +990,5 @@ extension LlvmEmitter {
         body.complete()
         llvm.space()
         llvm.add(body, spaced: false)
-        return SymbolNames.mangleIr(glue.print())
     }
 }

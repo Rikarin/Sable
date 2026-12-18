@@ -107,6 +107,13 @@ public final class LlvmNative {
     /// The builders of the module's functions, whose IR builders go before it.
     var builders: LlvmNativeFunction[>..] = []
 
+    /// What each function was declared or defined to take and give, by its
+    /// symbol, kept where the emitter asks (LlvmEmitter.keepsSignatures): a
+    /// hot program's stubs and a plugin's thunks are made of the same
+    /// signature as what they stand for.
+    var keepsSignatures: Bool = false
+    var signatures: Dictionary<String, LlvmSignature> = [:]
+
     init(_ c: LlvmApi, _ target: NativeTarget, name: String) {
         self.c = c
         context = c.contextCreate()
@@ -417,6 +424,32 @@ public final class LlvmNative {
         return made
     }
 
+    /// The name a function or a variable has in the module (LLVMGetValueName2).
+    fn name(of value: LlvmRef) -> String => unsafe { CStr.viewing(c.getValueName2(value, words)).string }
+
+    /// Gives a function or a variable another name, which the emitter's
+    /// names find it by from now on (LLVMSetValueName2).
+    fn rename(_ value: LlvmRef, from given: String, to other: String) {
+        let key = self.key(other)
+        key.withCString { self.c.setValueName2(value, $0.pointer, U64(key.utf8Count)) }
+        globals[self.key(given)] = none
+        globals[key] = value
+    }
+
+    /// What the emitter gave as the name that is this symbol, without its
+    /// quotes, for each symbol it gave one starting with 'start'.
+    fn givenNames(startingWith start: String) -> Dictionary<String, String> {
+        var found: Dictionary<String, String> = [:]
+        for (given, key) in keys {
+            let name = LlvmNative.unquoted(given)
+            if name.hasPrefix(start) {
+                found[key] = name
+            }
+        }
+
+        return found
+    }
+
     /// Replaces what stood for a name with what it is.
     fn adopt(_ given: String, _ stand: LlvmRef, _ made: LlvmRef, function: Bool) {
         let key = self.key(given)
@@ -687,6 +720,14 @@ public final class LlvmNative {
         let made = function(name, functionType(result, parameters, variadic: variadic))
         link(made, linkage)
         give(made, attributes, call: false)
+        if keepsSignatures && !variadic {
+            var given: (type: LlvmType, name: String)[>..] = []
+            for (i, type) in parameters.enumerated() {
+                given.append((type: type, name: "a\(i)"))
+            }
+
+            signatures[key(name)] = LlvmSignature(result: result, parameters: given, attributes: attributes)
+        }
     }
 
     /// LlvmModule.keep and LlvmModule.use: an array of the addresses, in the
@@ -1013,6 +1054,10 @@ extension LlvmBuilder {
         f.name = name
         n.link(function, linkage)
         n.give(function, attributes, call: false)
+        if n.keepsSignatures {
+            n.signatures[n.key(name)] = LlvmSignature(result: result, parameters: parameters, attributes: attributes)
+        }
+
         if let node = subprogram {
             c.setSubprogram(function, n.nodes[node.handle])
         }

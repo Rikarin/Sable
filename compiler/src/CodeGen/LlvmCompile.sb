@@ -51,6 +51,11 @@ public final class EmittedIr {
     /// The text's size in KB; none for a module.
     public var kilobytes: Int? => held.withLock { $0.native == none ? ($0.given?.utf8Count ?? 0) / 1024 : none }
 
+    /// Lets go of a module that is not to be compiled after all.
+    public fn discard() {
+        take()?.dispose()
+    }
+
     /// Hands over the module, which is the taker's to dispose of.
     fn take() -> LlvmNative? {
         return held.withLock({ (state: inout (native: LlvmNative?, given: String?)) in
@@ -118,7 +123,7 @@ public struct LlvmCompileSettings {
         let pipeline = match output {
             case .ThinBitcode => "thinlto-pre-link"
             case .Bitcode     => "lto-pre-link"
-            case .Object      => "default"
+            default           => "default"
         }
 
         // LLVM 23 has no pipeline for size: clang runs O2's, and the
@@ -139,6 +144,13 @@ public struct LlvmCompileSettings {
             addressSignificance: target.family == .Linux || target.family == .Windows,
             debuggerTuning: target.family == .MacOS ? 2 : 1
         )
+    }
+
+    /// The same, written as 'output': assembly or text after the
+    /// pipeline of a build that writes no bitcode ('default<On>').
+    fn writing(_ output: LlvmOutput) -> LlvmCompileSettings {
+        let pipeline = output == .Assembly && !passes.hasPrefix("default<") ? "default<" + passes.split("<", maxSplits: 1, omittingEmpty: false)[1] : passes
+        return LlvmCompileSettings(passes: pipeline, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: output, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
     }
 
     init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool, addressSignificance: Bool, debuggerTuning: Int) {
@@ -164,6 +176,12 @@ public enum LlvmOutput {
     Object
     ThinBitcode
     Bitcode
+
+    /// The target's assembly ('--emit asm').
+    Assembly
+
+    /// The module after the pipeline, printed by LLVM ('dump ir --after-llvm').
+    Text
 }
 
 /// Compiling and linking in this process, through the library SABLE_LLVM
@@ -359,7 +377,13 @@ public struct LlvmCompile {
     /// Compiles a unit to 'path' as the options' build would: optimised at
     /// their level and written as an object, or as bitcode for the link to
     /// optimise. A module is disposed of; text is clang's.
-    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false) -> NativeBuildResult {
+    ///
+    /// 'wanted' writes it otherwise: assembly or the optimised module's
+    /// text. 'remarks' is given each optimisation remark LLVM makes, as
+    /// clang words it ('<file>:<line>:<column>: remark: <text>
+    /// [-Rpass<kind>=<pass>]'), where LLVM is asked for them
+    /// (LlvmCompile.askRemarks).
+    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none) -> NativeBuildResult {
         guard let n = ir.take() else {
             return NativeObjects.compileIr(ir.text, path, options, unit: unit)
         }
@@ -374,7 +398,7 @@ public struct LlvmCompile {
         }
 
         let target = options.targetOrHost
-        let settings = LlvmCompileSettings.of(options)
+        let settings = wanted.map { LlvmCompileSettings.of(options).writing($0) } ?? LlvmCompileSettings.of(options)
         let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.triple, objectName: path)
         if machine.isNull {
             return NativeBuildResult(false, "error: \(problem)")
@@ -398,7 +422,30 @@ public struct LlvmCompile {
         c.passBuilderOptionsSetLoopUnrolling(given, settings.loopUnrolling ? 1 : 0)
         c.passBuilderOptionsSetLoopInterleaving(given, settings.loopUnrolling ? 1 : 0)
         c.passBuilderOptionsSetMergeFunctions(given, settings.mergeFunctions ? 1 : 0)
-        let failed = settings.passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+        var failed = LlvmRef.null
+        if let heard = remarks {
+            // LLVM calls it on this thread, as the passes run.
+            withCallback({ (info: RawPtr<Opaque>, context: RawPtr<Opaque>) in
+                let diagnostic = LlvmRef(address: info.address)
+                let said = c.getDiagInfoDescription(diagnostic)
+                let text = unsafe { CStr.viewing(said).string }
+                c.disposeMessage(said)
+                // A remark (LLVMDSRemark) of the vectoriser's; anything
+                // else LLVM says is said as it is.
+                if c.getDiagInfoSeverity(diagnostic) != 2 {
+                    heard(text)
+                } else if let remark = LlvmCompile.remark(text) {
+                    heard(remark)
+                }
+            }) { function, context in
+                c.contextSetDiagnosticHandler(n.context, function, context)
+                failed = settings.passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+                c.contextSetDiagnosticHandler(n.context, .null, .null)
+            }
+        } else {
+            failed = settings.passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+        }
+
         c.disposePassBuilderOptions(given)
         if let said = LlvmCompile.errorMessage(c, failed) {
             return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
@@ -418,8 +465,10 @@ public struct LlvmCompile {
                 case .ThinBitcode => temporary.withCString { t in
                     "".withCString { c.sableThinBitcode(n.llvmModule, machine, $0.pointer, t.pointer, said) }
                 }
-                case .Bitcode => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
-                case .Object  => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 1, said) }
+                case .Bitcode  => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+                case .Object   => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 1, said) }
+                case .Assembly => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 0, said) }
+                case .Text     => CInt((try? File.write(temporary, n.print(heading: ""))) == none ? 1 : 0)
             }
 
             let message = said.load(at: 0)
@@ -510,6 +559,43 @@ public struct LlvmCompile {
                     c.setComdat(global, comdat)
                 }
             }
+        }
+    }
+
+    /// The loop vectoriser's remark as clang words it, from LLVM's
+    /// description of it ('<file>:<line>:<column>: <text>'); none for
+    /// another pass's, which a handler of the C API is given too. Neither
+    /// the pass nor the kind is in the C API: both are read from the
+    /// vectoriser's words, 'vectorized loop' and 'interleaved loop' passed,
+    /// 'loop not vectorized' missed, 'loop not vectorized: <why>' an
+    /// analysis.
+    static fn remark(_ description: String) -> String? {
+        let parts = description.split(": ", maxSplits: 1, omittingEmpty: false)
+        let place = parts.count == 2 ? parts[0] : "<unknown>:0:0"
+        let text = parts.count == 2 ? parts[1] : description
+        if text.hasPrefix("vectorized loop") || text.hasPrefix("interleaved loop") {
+            return "\(place): remark: \(text) [-Rpass=loop-vectorize]"
+        }
+
+        if !text.hasPrefix("loop not vectorized") {
+            return none
+        }
+
+        let kind = text.hasPrefix("loop not vectorized:") ? "-analysis" : "-missed"
+        return "\(place): remark: \(text) [-Rpass\(kind)=loop-vectorize]"
+    }
+
+    /// Has LLVM make the loop vectoriser's remarks, of every kind, for the
+    /// rest of the process: asked by a process that makes a report of them
+    /// and nothing else, before it compiles anything.
+    public static fn askRemarks() {
+        guard let c = LlvmLibrary.chosen() else {
+            return
+        }
+
+        let arguments: String[>..] = ["sable", "-pass-remarks=loop-vectorize", "-pass-remarks-missed=loop-vectorize", "-pass-remarks-analysis=loop-vectorize"]
+        arguments.withCStrings { strings in
+            "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
         }
     }
 
@@ -920,7 +1006,7 @@ public struct LlvmCompile {
             return none
         }
 
-        return linking.withLock({ (_: inout Int) -> (Int, String) in
+        return linking.withLock({ (_: inout Int) in
             let before = Process.currentDirectory()
             if !Process.changeDirectory(directory) {
                 return (-1, "could not link in '\(directory)'")

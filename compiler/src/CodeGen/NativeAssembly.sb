@@ -19,12 +19,12 @@ extension NativeBuild {
     /// of the program; elsewhere (Apple's linker, ThinLTO, no link-time
     /// optimisation), the IR compiled whole ('compileToAssembly'). In what
     /// is given back where it succeeded.
-    public static fn linkedAssembly(_ llvmIr: String, _ options: NativeOptions) -> NativeBuildResult {
+    public static fn linkedAssembly(_ emitted: EmittedIr, _ options: NativeOptions) -> NativeBuildResult {
         let target = options.targetOrHost
         let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(target))
         let flags = NativeBuild.lldAssemblyFlags(target.family)
         if lto.isEmpty || options.lto != .Fat || flags.isEmpty {
-            return NativeBuild.compileToAssembly(llvmIr, options)
+            return NativeBuild.compileToAssembly(emitted, options)
         }
 
         guard let made = try? Scratch.directory(startingWith: "sable-assembly-") else {
@@ -36,7 +36,7 @@ extension NativeBuild {
         }
 
         let directory = "\(made.path)"
-        let built = NativeBuild.build(EmittedIr(llvmIr), Path.join(directory, "program.s"), options, none, [], assembly: flags)
+        let built = NativeBuild.build(emitted, Path.join(directory, "program.s"), options, none, [], assembly: flags)
         if !built.succeeded {
             return built
         }
@@ -72,7 +72,12 @@ extension NativeBuild {
 
     /// The program's IR as assembly, optimised as the options say; in what
     /// is given back where it succeeded. NativeBuild.CompileToAssembly.
-    public static fn compileToAssembly(_ llvmIr: String, _ options: NativeOptions) -> NativeBuildResult {
+    public static fn compileToAssembly(_ emitted: EmittedIr, _ options: NativeOptions) -> NativeBuildResult {
+        if emitted.isModule {
+            return NativeBuild.compiledInProcess(emitted, options, .Assembly)
+        }
+
+        let llvmIr = emitted.text
         let target = options.targetOrHost
         guard let directory = try? Scratch.directory(startingWith: "sable-assembly-") else {
             return NativeBuildResult(false, "cannot make a temporary directory")
@@ -115,7 +120,12 @@ extension NativeBuild {
     /// ('forTarget'); in what is given back where it succeeded. What LLVM
     /// made of the program, before any link-time optimisation: 'sable dump
     /// ir --after-llvm' (#687).
-    public static fn optimiseIr(_ llvmIr: String, _ options: NativeOptions) -> NativeBuildResult {
+    public static fn optimiseIr(_ emitted: EmittedIr, _ options: NativeOptions) -> NativeBuildResult {
+        if emitted.isModule {
+            return NativeBuild.compiledInProcess(emitted, options, .Text)
+        }
+
+        let llvmIr = emitted.text
         let target = options.targetOrHost
         guard let made = try? Scratch.directory(startingWith: "sable-ir-") else {
             return NativeBuildResult(false, "could not make a temporary directory")
@@ -150,6 +160,31 @@ extension NativeBuild {
 
         guard let text = try? File.read(Path.join(directory, "program.optimised.ll")) else {
             return NativeBuildResult(false, "could not read '\(Path.join(directory, "program.optimised.ll"))'")
+        }
+
+        return NativeBuildResult(true, text.replacing("\r\n", with: "\n"))
+    }
+
+    /// A module compiled in this process as 'wanted' says (LlvmCompile.compile),
+    /// and what it was written as, read back; in what is given back where it
+    /// succeeded.
+    static fn compiledInProcess(_ emitted: EmittedIr, _ options: NativeOptions, _ wanted: LlvmOutput, remarks: ((String) -> ())? = none) -> NativeBuildResult {
+        guard let made = try? Scratch.directory(startingWith: "sable-ir-") else {
+            return NativeBuildResult(false, "could not make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let output = Path.join("\(made.path)", "program.out")
+        let built = LlvmCompile.compile(emitted, output, options, unit: "program", namesFrames: !options.optimise, as: wanted, remarks: remarks)
+        if !built.succeeded || wanted == .Object {
+            return built
+        }
+
+        guard let text = try? File.read(output) else {
+            return NativeBuildResult(false, "could not read '\(output)'")
         }
 
         return NativeBuildResult(true, text.replacing("\r\n", with: "\n"))

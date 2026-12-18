@@ -594,7 +594,7 @@ final class BuildUnit {
 /// laid out, or why not. 'alone': the unit reported, alone, what the whole
 /// program's compilation may not: compile the program whole.
 struct LoweredUnit {
-    let ir: String?
+    let ir: EmittedIr?
     let abi: String
     let errors: String[>..]
     var alone: Bool = false
@@ -630,7 +630,7 @@ struct LoweredUnit {
         }
     }
 
-    init(_ ir: String?, _ abi: String, _ errors: String[>..], alone: Bool = false) {
+    init(_ ir: EmittedIr?, _ abi: String, _ errors: String[>..], alone: Bool = false) {
         self.ir = ir
         self.abi = abi
         self.errors = errors
@@ -921,17 +921,15 @@ struct IncrementalBuild {
 
         let target = settings.native.targetOrHost
         let emitting = BuildTimings.start(timings)
-        let llvmIr = settings.debugDirectory != none
-            ? LlvmEmitter.emitWithDebugInfo(silModule, settings.debugDirectory!, target: target, optimised: settings.optimise, sources: Pipeline.embedded)
-            : LlvmEmitter.emit(silModule, target: target)
+        let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: settings.debugDirectory, target: target, optimised: settings.optimise, sources: settings.debugDirectory != none ? Pipeline.embedded : none)
         BuildTimings.end(timings, "emit", emitting)
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
         let clang = BuildTimings.start(timings)
         var native = NativeBuildResult(false, "")
         if let kind = settings.library {
-            native = NativeBuild.buildLibrary(llvmIr, executable, kind, settings.native, cache: cache)
+            native = NativeBuild.buildLibrary(emitted.text, executable, kind, settings.native, cache: cache)
         } else {
-            native = NativeBuild.build(llvmIr, executable, settings.native, cache: cache)
+            native = NativeBuild.build(emitted, executable, settings.native, cache: cache)
         }
 
         BuildTimings.end(timings, "clang", clang)
@@ -1586,7 +1584,7 @@ struct IncrementalBuild {
                     }
 
                     var printed = BuildOutcome(true, [], "ir", 0, 0)
-                    printed.ir = lowered.ir!
+                    printed.ir = lowered.ir!.text
                     return printed
                 }
 
@@ -1633,7 +1631,7 @@ struct IncrementalBuild {
                     let asks = lowered.asks
                     let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
                     clangs.start(name, library: true, waitsForTasks: true) {
-                        kept.write(abi, asks, roots, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: name) }, target, files)
+                        kept.write(abi, asks, roots, { temporary in LlvmCompile.compile(ir, temporary, native, unit: name) }, target, files)
                     }
                 } else {
                     _ = try? File.write(unit.abiPath, lowered.abi)
@@ -1648,7 +1646,7 @@ struct IncrementalBuild {
 
                     let native = settings.native
                     let path = unit.objectPath
-                    clangs.start(name, library: false) { NativeObjects.compileIr(ir, path, native, unit: name) }
+                    clangs.start(name, library: false) { LlvmCompile.compile(ir, path, native, unit: name) }
                 }
             }
 
@@ -2538,17 +2536,21 @@ struct IncrementalBuild {
         // text in the debug information, the same for every program.
         started = BuildTimings.start(timings)
         let target = settings.native.targetOrHost
-        let ir = settings.debugDirectory != none
-            ? LlvmEmitter.emitWithDebugInfo(silModule, library ? LibraryUnit.debugDirectory : settings.debugDirectory!, target: target, optimised: settings.optimise, sources: embedded)
-            : LlvmEmitter.emit(silModule, target: target)
+        let debugDirectory = settings.debugDirectory != none ? library ? LibraryUnit.debugDirectory : settings.debugDirectory : none
+        let ir = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: settings.optimise, sources: embedded)
         BuildTimings.end(timings, "emit", started)
-        timings?.count("IR emitted (KB)", by: ir.utf8Count / 1024)
+        if let kilobytes = ir.kilobytes {
+            timings?.count("IR emitted (KB)", by: kilobytes)
+        }
+
         // Every type's metadata with its fields, not only a class's (#1145).
         if silModule.fieldDescriptors {
             timings?.count("units whose metadata carries fields")
         }
 
-        LlvmPrototype.run(silModule, target, ir)
+        if !ir.isModule {
+            LlvmPrototype.run(silModule, target, ir.text)
+        }
 
         var abi: String[>..] = []
         if let info = silModule.unit {
@@ -2689,7 +2691,7 @@ struct IncrementalBuild {
         let ir = lowered.ir!
         let native = settings.forLibrary.native
         let face = IncrementalBuild.interfaceFiles(IncrementalBuild.interfaceOf(compilation, "std", trees, lowered, settings, program.options), trees, program.options, lowered: compilation)
-        let written = unit.write(lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), { temporary in NativeObjects.compileIr(ir, temporary, native, unit: "std") }, target, face)
+        let written = unit.write(lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), { temporary in LlvmCompile.compile(ir, temporary, native, unit: "std") }, target, face)
         if !written.succeeded {
             return .failed(["internal error: compiling the standard library failed:\n\(written.output)"])
         }

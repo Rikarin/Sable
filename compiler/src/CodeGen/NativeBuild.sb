@@ -349,14 +349,21 @@ public struct NativeBuild {
     /// build cache the compiled runtime is kept in between builds
     /// ('runtime'); the user's when not given.
     public static fn build(_ llvmIr: String, _ outputPath: String, _ options: NativeOptions, cache: BuildCache? = none) -> NativeBuildResult {
-        return NativeBuild.build(llvmIr, outputPath, options, cache, [])
+        return NativeBuild.build(EmittedIr(llvmIr), outputPath, options, cache, [])
+    }
+
+    /// The same of what the emitter made: a module built through LLVM's API
+    /// is compiled in this process, whole (LlvmCompile.compile), and a
+    /// Windows program linked by lld in it.
+    public static fn build(_ emitted: EmittedIr, _ outputPath: String, _ options: NativeOptions, cache: BuildCache? = none) -> NativeBuildResult {
+        return NativeBuild.build(emitted, outputPath, options, cache, [])
     }
 
     /// 'linkKind': what the link is asked to make other than an executable:
     /// '-shared', with its name. 'assembly': the link's own flags
     /// ('lldAssemblyFlags') that have it write the assembly of the program
     /// it optimised in place of linking it ('linkedAssembly').
-    static fn build(_ llvmIr: String, _ outputPath: String, _ options: NativeOptions, _ cache: BuildCache?, _ linkKind: String[>..], assembly: String[>..] = []) -> NativeBuildResult {
+    static fn build(_ emitted: EmittedIr, _ outputPath: String, _ options: NativeOptions, _ cache: BuildCache?, _ linkKind: String[>..], assembly: String[>..] = []) -> NativeBuildResult {
         let target = options.targetOrHost
         if !target.hasRuntime {
             return NativeBuildResult(false, NativeBuild.noRuntime(target))
@@ -385,70 +392,89 @@ public struct NativeBuild {
         // same bytes (#686). Both in the directory, by the files' names.
         let directory = "\(made.path)"
         let objectName = "program" + (target.platform == .Windows ? ".obj" : ".o")
-        var ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: !lto.isEmpty, namesFrames: !options.optimise, extraAttributes: NativeBuild.levelAttributes(options))
-        if !NativeBuild.positionIndependentFlags(options).isEmpty {
-            ir = NativeBuild.withPicLevel(ir)
-        }
-
-        // A big program's module in parts compiled side by side (#742).
-        let splits = NativeBuild.splits(options, lto, linkKind) && !ir.contains("@\"sable.hot.register\"")
-        let wanted = NativeBuild.partsWanted(ir)
-        // Each part led by its own 'source_filename', written as it is cut
-        // rather than prepended to it after.
-        var headings: String[>..] = []
-        let named = ir.hasPrefix("source_filename = ") || ir.contains("\nsource_filename = ")
-        for p in 0..<(splits ? wanted : 0) {
-            headings.append(named ? "" : NativeBuild.withSourceFileName("", "program.\(p)"))
-        }
-
-        let parts = splits ? NativeSplit.split(ir, wanted, headings: headings) : [ir]
-        var names: (ir: String, object: String)[>..] = []
-        for p in 0..<parts.count {
-            let name = parts.count == 1 ? "program" : "program.\(p)"
-            let object = parts.count == 1 ? objectName : name + (target.platform == .Windows ? ".obj" : ".o")
-            names.append((ir: name + ".ll", object: object))
-            do {
-                try File.write(Path.join(directory, name + ".ll"), parts.count == 1 ? NativeBuild.withSourceFileName(parts[p], name) : parts[p])
-            } catch {
-                return NativeBuildResult(false, "could not write '\(Path.join(directory, name + ".ll"))': \(error)")
-            }
-        }
-
-        var compiling: String[>..] = []
-        compiling.append(contentsOf: target.clangFlags)
-        compiling.append(contentsOf: NativeBuild.sysrootFlags(options))
-        compiling.append(contentsOf: NativeBuild.compileFlags(options))
-        compiling.append(contentsOf: NativeBuild.mergeFlags(options))
-        compiling.append(contentsOf: NativeBuild.alignmentFlags(options))
-        compiling.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-        compiling.append(contentsOf: NativeObjects.bitcode(options))
-        compiling.append(contentsOf: target.irFlags)
-        let flags = compiling
-        let files = names
-        let compiled = NativeBuild.eachAtOnce(files.count) { p in
-            var arguments = flags
-            arguments.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: files[p].object))
-            arguments.append(contentsOf: ["-c", "-x", "ir", files[p].ir, "-o", files[p].object])
-            return NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory)
-        }
-
+        var splits = false
+        var wanted = 1
+        var inputs: String[>..] = []
         var said = ""
-        for done in compiled {
-            guard let (exitCode, partSaid) = done else {
-                return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+        if emitted.isModule {
+            // Compiled whole, in this process (docs/05 §5.8, stage 7).
+            let object = Path.join(directory, objectName)
+            let compiled = LlvmCompile.compile(emitted, object, options, unit: "program", namesFrames: !options.optimise)
+            if !compiled.succeeded {
+                return NativeBuild.explained(compiled, options)
             }
 
-            if exitCode != 0 {
-                return NativeBuild.explained(NativeBuildResult(false, partSaid), options)
+            inputs.append(object)
+        } else {
+            let llvmIr = emitted.text
+            var ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: !lto.isEmpty, namesFrames: !options.optimise, extraAttributes: NativeBuild.levelAttributes(options))
+            if !NativeBuild.positionIndependentFlags(options).isEmpty {
+                ir = NativeBuild.withPicLevel(ir)
             }
 
-            // Clang strips what its verifier rejects with only a warning
-            // (NativeObjects.compileIr).
-            if NativeObjects.droppedDebugInfo(partSaid) {
-                return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(partSaid))
+            // A big program's module in parts compiled side by side (#742).
+            splits = NativeBuild.splits(options, lto, linkKind) && !ir.contains("@\"sable.hot.register\"")
+            wanted = NativeBuild.partsWanted(ir)
+            // Each part led by its own 'source_filename', written as it is cut
+            // rather than prepended to it after.
+            var headings: String[>..] = []
+            let named = ir.hasPrefix("source_filename = ") || ir.contains("\nsource_filename = ")
+            for p in 0..<(splits ? wanted : 0) {
+                headings.append(named ? "" : NativeBuild.withSourceFileName("", "program.\(p)"))
             }
 
-            said += partSaid
+            let parts = splits ? NativeSplit.split(ir, wanted, headings: headings) : [ir]
+            var names: (ir: String, object: String)[>..] = []
+            for p in 0..<parts.count {
+                let name = parts.count == 1 ? "program" : "program.\(p)"
+                let object = parts.count == 1 ? objectName : name + (target.platform == .Windows ? ".obj" : ".o")
+                names.append((ir: name + ".ll", object: object))
+                do {
+                    try File.write(Path.join(directory, name + ".ll"), parts.count == 1 ? NativeBuild.withSourceFileName(parts[p], name) : parts[p])
+                } catch {
+                    return NativeBuildResult(false, "could not write '\(Path.join(directory, name + ".ll"))': \(error)")
+                }
+            }
+
+            var compiling: String[>..] = []
+            compiling.append(contentsOf: target.clangFlags)
+            compiling.append(contentsOf: NativeBuild.sysrootFlags(options))
+            compiling.append(contentsOf: NativeBuild.compileFlags(options))
+            compiling.append(contentsOf: NativeBuild.mergeFlags(options))
+            compiling.append(contentsOf: NativeBuild.alignmentFlags(options))
+            compiling.append(contentsOf: NativeBuild.positionIndependentFlags(options))
+            compiling.append(contentsOf: NativeObjects.bitcode(options))
+            compiling.append(contentsOf: target.irFlags)
+            let flags = compiling
+            let files = names
+            let compiled = NativeBuild.eachAtOnce(files.count) { p in
+                var arguments = flags
+                arguments.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: files[p].object))
+                arguments.append(contentsOf: ["-c", "-x", "ir", files[p].ir, "-o", files[p].object])
+                return NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory)
+            }
+
+            for done in compiled {
+                guard let (exitCode, partSaid) = done else {
+                    return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
+                }
+
+                if exitCode != 0 {
+                    return NativeBuild.explained(NativeBuildResult(false, partSaid), options)
+                }
+
+                // Clang strips what its verifier rejects with only a warning
+                // (NativeObjects.compileIr).
+                if NativeObjects.droppedDebugInfo(partSaid) {
+                    return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(partSaid))
+                }
+
+                said += partSaid
+            }
+
+            for name in names {
+                inputs.append(Path.join(directory, name.object))
+            }
         }
 
         var leading: String[>..] = []
@@ -464,11 +490,6 @@ public struct NativeBuild {
 
         leading.append(contentsOf: linkKind)
         leading.append(contentsOf: assembly)
-
-        var inputs: String[>..] = []
-        for name in names {
-            inputs.append(Path.join(directory, name.object))
-        }
 
         if let manifest = options.pluginHostManifest {
             let made = NativeBuild.pluginHostObject(options, manifest, cache ?? BuildCache.standard, directory)
@@ -508,7 +529,7 @@ public struct NativeBuild {
             if options.debugInfo && target.family == .MacOS {
                 _ = NativeBuild.run("dsymutil", [program])
             }
-        })
+        }, inProcessFor: target)
 
         guard let (exitCode, output) = linked else {
             return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
@@ -570,7 +591,7 @@ public struct NativeBuild {
         var options = given
         options.positionIndependent = true
         if kind == .Dynamic {
-            return NativeBuild.build(llvmIr, outputPath, options, cache, NativeBuild.sharedFlags(Path.fileName(outputPath), target))
+            return NativeBuild.build(EmittedIr(llvmIr), outputPath, options, cache, NativeBuild.sharedFlags(Path.fileName(outputPath), target))
         }
 
         options.lto = .Off
@@ -2347,7 +2368,7 @@ public struct NativeBuild {
     /// arguments of the inputs' names, the output's and the directory's
     /// ('relativeTo'). 'linked' is given the program where it was linked,
     /// before it is moved. None when clang cannot be started.
-    static fn linkIn(_ inputs: String[>..], _ outputPath: String, keeps: Bool, _ arguments: (String[>..], String, String) -> String[>..], linked: ((String) -> Void)? = none) -> (Int, String)? {
+    static fn linkIn(_ inputs: String[>..], _ outputPath: String, keeps: Bool, _ arguments: (String[>..], String, String) -> String[>..], linked: ((String) -> Void)? = none, inProcessFor target: NativeTarget? = none) -> (Int, String)? {
         let output = NativeBuild.fullPath(outputPath)
         let beside = Path.directory(output)
         // '-o dir/program' makes 'dir', as the program is moved into it.
@@ -2400,7 +2421,10 @@ public struct NativeBuild {
 
         let name = Path.fileName(output)
         let environment: (String, String)[>..] = keeps ? [("ZERO_AR_DATE", "1")] : []
-        guard let (exitCode, said) = NativeBuild.run(NativeBuild.compilerPath, arguments(names, name, root), in: root, environment: environment) else {
+        // Linked by lld in this process where the build compiles in it (LlvmCompile.link).
+        let given = arguments(names, name, root)
+        let inProcess = target.flatMap { LlvmCompile.link(given, in: root, $0) }
+        guard let (exitCode, said) = inProcess ?? NativeBuild.run(NativeBuild.compilerPath, given, in: root, environment: environment) else {
             return none
         }
 

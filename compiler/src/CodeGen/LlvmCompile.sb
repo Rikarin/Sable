@@ -1,0 +1,550 @@
+module Compiler.CodeGen
+
+// Stage 7 of docs/05 §5.8 (#1199): with SABLE_LLVM, a unit's module built
+// through LLVM's API is optimised and written as an object or as bitcode in
+// this process, and a Windows program is linked by lld in it, never printed
+// for clang. What clang decides for IR it is given without being told is
+// decided here explicitly (LlvmCompileSettings; §5.8 lists it). Without
+// SABLE_LLVM nothing here runs.
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// What the emitter made of a module: its text, or, built through LLVM's
+/// API for a build that compiles in process (LlvmCompile.inProcess), the
+/// module itself, printed only where text is asked for. Held by a lock, as
+/// the task that compiles it takes it from the one that emitted it.
+@immutable
+public final class EmittedIr {
+    let held: Mutex<(native: LlvmNative?, given: String?)>
+
+    public init(_ text: String) {
+        held = Mutex((native: none, given: text))
+    }
+
+    init(native: LlvmNative) {
+        held = Mutex((native: native, given: none))
+    }
+
+    /// Whether it is a module built through LLVM's API, not yet compiled or printed.
+    public var isModule: Bool => held.withLock { $0.native != none }
+
+    /// The text, as clang is given it: a module is printed, and disposed of.
+    public var text: String {
+        get {
+            return held.withLock({ (state: inout (native: LlvmNative?, given: String?)) in
+                if let made = state.native {
+                    state.native = none
+                    state.given = LlvmEmitter.printed(made)
+                }
+
+                return state.given ?? ""
+            })
+        }
+    }
+
+    /// The text's size in KB; none for a module.
+    public var kilobytes: Int? => held.withLock { $0.native == none ? ($0.given?.utf8Count ?? 0) / 1024 : none }
+
+    /// Hands over the module, which is the taker's to dispose of.
+    fn take() -> LlvmNative? {
+        return held.withLock({ (state: inout (native: LlvmNative?, given: String?)) in
+            let made = state.native
+            state.native = none
+            return made
+        })
+    }
+}
+
+/// How a module is compiled for a build's options: the pipeline clang runs
+/// for '-O<level>', and what clang's driver and code generator set without
+/// being asked (docs/05 §5.8).
+public struct LlvmCompileSettings {
+    /// The pipeline's text for LLVMRunPasses: 'default<On>', or before a
+    /// link that optimises the program 'thinlto-pre-link<On>' or
+    /// 'lto-pre-link<On>', as clang chooses for '-flto=thin' and '-flto';
+    /// O2's for -Os and -Oz.
+    public let passes: String
+
+    /// The code generator's level (LLVMCodeGenOptLevel): none at -O0, less
+    /// at -O1, the default at -O2, -Os and -Oz, aggressive at -O3.
+    public let codeGen: Int
+
+    /// What clang's driver turns on at the level: loop vectorisation at
+    /// -O2, -O3 and -Os; SLP vectorisation at those and -Oz; loops unrolled
+    /// and interleaved above -O1; and '-fmerge-functions' where the build
+    /// merges them (NativeBuild.mergeFlags).
+    public let loopVectorization: Bool
+    public let slpVectorization: Bool
+    public let loopUnrolling: Bool
+    public let mergeFunctions: Bool
+
+    /// What the module is written as.
+    public let output: LlvmOutput
+
+    /// A section for each function and datum (NativeBuild.sectionFlags).
+    public let sections: Bool
+
+    /// Position-independent code, as clang makes it by default for every
+    /// target's triple here but WebAssembly's, whose code is static.
+    public let positionIndependent: Bool
+
+    /// The instruction selectors clang chooses otherwise than LLVM would
+    /// (NativeTarget.irFlags): AArch64 macOS's SelectionDAG for unoptimised
+    /// code, not GlobalISel ('-fno-global-isel'), and WebAssembly's
+    /// ('-mllvm -fast-isel=false').
+    public let globalIsel: Bool?
+    public let fastIsel: Bool
+
+    public static fn of(_ options: NativeOptions) -> LlvmCompileSettings {
+        let target = options.targetOrHost
+        let unoptimised = options.debugInfo && !options.optimise
+        let level = unoptimised ? "0" : options.optLevel
+        let number = level == "s" || level == "z" ? 2 : level.toInt() ?? 2
+        let lto = unoptimised ? "" : NativeObjects.bitcode(options).first ?? ""
+        let output: LlvmOutput = lto == "-flto=thin" ? .ThinBitcode : lto == "-flto" ? .Bitcode : .Object
+        let pipeline = match output {
+            case .ThinBitcode => "thinlto-pre-link"
+            case .Bitcode     => "lto-pre-link"
+            case .Object      => "default"
+        }
+
+        // LLVM 23 has no pipeline for size: clang runs O2's, and the
+        // functions' 'optsize' and 'minsize' (NativeBuild.levelAttributes)
+        // say what to make smaller.
+        return LlvmCompileSettings(
+            passes: "\(pipeline)<O\(number)>",
+            codeGen: number >= 3 ? 3 : number,
+            loopVectorization: number >= 2 && level != "z",
+            slpVectorization: number >= 2,
+            loopUnrolling: number >= 2,
+            mergeFunctions: !unoptimised && NativeBuild.mergesFunctions(options),
+            output: output,
+            sections: !NativeBuild.sectionFlags(target).isEmpty,
+            positionIndependent: target.arch != "wasm32",
+            globalIsel: target.family == .MacOS && target.arch == "arm64" ? false : none,
+            fastIsel: target.arch != "wasm32"
+        )
+    }
+
+    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool) {
+        self.passes = passes
+        self.codeGen = codeGen
+        self.loopVectorization = loopVectorization
+        self.slpVectorization = slpVectorization
+        self.loopUnrolling = loopUnrolling
+        self.mergeFunctions = mergeFunctions
+        self.output = output
+        self.sections = sections
+        self.positionIndependent = positionIndependent
+        self.globalIsel = globalIsel
+        self.fastIsel = fastIsel
+    }
+}
+
+/// What a module compiled in process is written as: an object, ThinLTO's
+/// bitcode with its summary, or whole-program LTO's bitcode.
+public enum LlvmOutput {
+    Object
+    ThinBitcode
+    Bitcode
+}
+
+/// Compiling and linking in this process, through the library SABLE_LLVM
+/// loaded.
+public struct LlvmCompile {
+    /// Whether a build compiles its units in process: SABLE_LLVM is set,
+    /// and the build's IR is not being kept for a comparison
+    /// (tools/llvm/compare-ir.py's stand-in for clang keeps what it is
+    /// handed, SABLE_IR_OUT), which compares what stage 6 hands clang.
+    public static var inProcess: Bool => LlvmLibrary.asked != none && Environment.variable("SABLE_IR_OUT") == none
+
+    /// The targets made ready, each once a process, and '-align-loops' once
+    /// given (LLVM's own options are one set a process).
+    static let ready: Mutex<Set<String>> = Mutex(Set())
+
+    /// Readies the target's code generator, and gives LLVM what clang gives
+    /// it that the API has no setter for: loops aligned where the build
+    /// aligns code ('-falign-loops', LLVM's '-align-loops'). What could not
+    /// be, or none.
+    static fn prepareProcess(_ c: LlvmApi, _ options: NativeOptions) -> String? {
+        let arch = options.targetOrHost.arch
+        return ready.withLock({ (done: inout Set<String>) in
+            if !done.contains(arch) {
+                if let problem = c.initializeTarget(arch) {
+                    return problem
+                }
+
+                done.insert(arch)
+            }
+
+            if NativeBuild.alignsCode(options) && done.insert("-align-loops") {
+                let arguments: String[>..] = ["sable", "-align-loops=\(NativeBuild.loopAlignment)"]
+                arguments.withCStrings { strings in
+                    "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+                }
+            }
+
+            return none
+        })
+    }
+
+    /// The processor and features clang gives a C function for the target
+    /// (NativeTarget.describe): the target machine is made for them.
+    static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) {
+        let said = target.describe()?.functionAttributes ?? ""
+        return (cpu: LlvmCompile.quoted(said, "target-cpu") ?? "", features: LlvmCompile.quoted(said, "target-features") ?? "")
+    }
+
+    /// The value of '"key"="value"' in attributes as clang prints them.
+    static fn quoted(_ attributes: String, _ key: String) -> String? {
+        let start = "\"\(key)\"=\""
+        let at = RuntimeProfiles.find(attributes, start, 0)
+        if at < 0 {
+            return none
+        }
+
+        let from = at + start.utf8Count
+        return RuntimeProfiles.piece(attributes, from, RuntimeProfiles.find(attributes, "\"", from))
+    }
+
+    /// A target machine for the options' target, or what LLVM said.
+    static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String) -> (machine: LlvmRef, problem: String) {
+        let (cpu, features) = LlvmCompile.processor(options.targetOrHost)
+        var machine: LlvmRef = .null
+        var problem = ""
+        unsafe {
+            let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+            said.store(.null, at: 0)
+            if settings.sections {
+                // LLVMTargetMachineOptions has no sections: the shim's machine, position-independent.
+                machine = triple.withCString { t in
+                    cpu.withCString { p in
+                        features.withCString { f in c.sableTargetMachine(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), 1, 1, said) }
+                    }
+                }
+            } else {
+                let found = RawPtr<LlvmRef>.allocate(count: 1)
+                found.store(.null, at: 0)
+                if triple.withCString({ c.getTargetFromTriple($0.pointer, found, said) }) == 0 {
+                    let given = c.createTargetMachineOptions()
+                    cpu.withCString { c.targetMachineOptionsSetCpu(given, $0.pointer) }
+                    features.withCString { c.targetMachineOptionsSetFeatures(given, $0.pointer) }
+                    c.targetMachineOptionsSetCodeGenOptLevel(given, CInt(settings.codeGen))
+                    // LLVMRelocPIC (2), LLVMRelocStatic (1).
+                    c.targetMachineOptionsSetRelocMode(given, settings.positionIndependent ? 2 : 1)
+                    machine = triple.withCString { c.createTargetMachineWithOptions(found.load(at: 0), $0.pointer, given) }
+                    c.disposeTargetMachineOptions(given)
+                }
+
+                found.deallocate()
+            }
+
+            let message = said.load(at: 0)
+            if !message.isNull {
+                problem = CStr.viewing(message).string
+                c.disposeMessage(message)
+            }
+
+            said.deallocate()
+        }
+
+        if machine.isNull {
+            return (machine: machine, problem: problem.isEmpty ? "LLVM has no target '\(triple)'" : problem)
+        }
+
+        if let global = settings.globalIsel {
+            c.setTargetMachineGlobalIsel(machine, global ? 1 : 0)
+        }
+
+        if !settings.fastIsel {
+            c.setTargetMachineFastIsel(machine, 0)
+        }
+
+        return (machine: machine, problem: "")
+    }
+
+    /// What 'NativeBuild.forTarget', 'withPicLevel' and 'withSourceFileName'
+    /// do to a unit's text, done to its module: each function it defines
+    /// given the processor where the runtime may be inlined into it (one
+    /// with features of its own keeps them, before the target's), the
+    /// platform's attributes and the level's; marked position-independent
+    /// where the build asks; named after its unit.
+    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool) {
+        let c = n.c
+        let target = options.targetOrHost
+        unit.withCString { c.setSourceFileName(n.llvmModule, $0.pointer, U64(unit.utf8Count)) }
+        let inlinesRuntime = !NativeObjects.bitcode(options).isEmpty
+        let (cpu, features) = inlinesRuntime ? LlvmCompile.processor(target) : (cpu: "", features: "")
+        let unwinds = target.family == .Linux || target.family == .Windows
+        let alignment = NativeBuild.alignsCode(options) ? NativeBuild.functionAlignment : 0
+        let level = NativeBuild.levelAttributes(options) ?? ""
+        let everything = CUnsignedInt.truncating(-1)
+        var function = c.getFirstFunction(n.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0 {
+                // An unoptimised Windows program's functions external, which a backtrace names.
+                if namesFrames && target.platform == .Windows && c.getLinkage(function) == LlvmCompile.internalLinkage {
+                    c.setLinkage(function, 0)
+                }
+
+                if !cpu.isEmpty {
+                    c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-cpu", cpu)))
+                }
+
+                if !features.isEmpty {
+                    let own = n.stringAttribute(function, "target-features")
+                    c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-features", own.map { $0 + "," + features } ?? features)))
+                }
+
+                if target.family == .MacOS {
+                    c.addAttributeAtIndex(function, everything, n.attribute(.Named("frame-pointer", "non-leaf")))
+                }
+
+                if unwinds {
+                    // 'uwtable' as the text says it: asynchronous tables (2).
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("uwtable"), 2))
+                }
+
+                if level.contains("optsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("optsize"), 0))
+                }
+
+                if level.contains("minsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("minsize"), 0))
+                }
+
+                if alignment > 0 {
+                    c.setAlignment(function, CUnsignedInt(alignment))
+                }
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        if !NativeBuild.positionIndependentFlags(options).isEmpty {
+            // 'Min' (8), as 'withPicLevel' writes it.
+            let flag = n.node([n.constant(n.i32, 8), n.text("PIC Level"), n.constant(n.i32, 2)])
+            "llvm.module.flags".withCString { c.addNamedMetadataOperand(n.llvmModule, $0.pointer, c.metadataAsValue(n.context, flag)) }
+        }
+    }
+
+    /// Compiles a unit to 'path' as the options' build would: optimised at
+    /// their level and written as an object, or as bitcode for the link to
+    /// optimise. A module is disposed of; text is clang's.
+    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false) -> NativeBuildResult {
+        guard let n = ir.take() else {
+            return NativeObjects.compileIr(ir.text, path, options, unit: unit)
+        }
+
+        defer {
+            n.dispose()
+        }
+
+        let c = n.c
+        if let problem = LlvmCompile.prepareProcess(c, options) {
+            return NativeBuildResult(false, "error: SABLE_LLVM: \(problem)")
+        }
+
+        let target = options.targetOrHost
+        let settings = LlvmCompileSettings.of(options)
+        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.triple)
+        if machine.isNull {
+            return NativeBuildResult(false, "error: \(problem)")
+        }
+
+        defer {
+            c.disposeTargetMachine(machine)
+        }
+
+        n.finish()
+        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames)
+
+        // As clang verifies what it reads: what breaks LLVM's rules, debug
+        // information among it, is the compiler's error, not a crash.
+        if let broken = n.verify() {
+            return NativeBuildResult(false, "error: the module of unit '\(unit)' breaks LLVM's rules (a compiler bug):\n\(broken)")
+        }
+
+        let given = c.createPassBuilderOptions()
+        c.passBuilderOptionsSetLoopVectorization(given, settings.loopVectorization ? 1 : 0)
+        c.passBuilderOptionsSetSlpVectorization(given, settings.slpVectorization ? 1 : 0)
+        c.passBuilderOptionsSetLoopUnrolling(given, settings.loopUnrolling ? 1 : 0)
+        c.passBuilderOptionsSetLoopInterleaving(given, settings.loopUnrolling ? 1 : 0)
+        c.passBuilderOptionsSetMergeFunctions(given, settings.mergeFunctions ? 1 : 0)
+        let failed = settings.passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+        c.disposePassBuilderOptions(given)
+        if let said = LlvmCompile.errorMessage(c, failed) {
+            return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
+        }
+
+        let temporary = NativeObjects.temporaryFor(path)
+        var written: String? = none
+        unsafe {
+            let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+            said.store(.null, at: 0)
+            let status = match settings.output {
+                // With its summary; the pipeline has run.
+                case .ThinBitcode => temporary.withCString { t in
+                    "".withCString { c.sableThinBitcode(n.llvmModule, machine, $0.pointer, t.pointer, said) }
+                }
+                case .Bitcode => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+                case .Object  => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 1, said) }
+            }
+
+            let message = said.load(at: 0)
+            if status != 0 {
+                written = message.isNull ? "LLVM could not write '\(temporary)'" : CStr.viewing(message).string
+            }
+
+            if !message.isNull {
+                c.disposeMessage(message)
+            }
+
+            said.deallocate()
+        }
+
+        if let said = written {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, "error: \(said)")
+        }
+
+        do {
+            try NativeBuild.moveBuilt(from: temporary, to: path)
+        } catch {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, "could not move the object to '\(path)': \(error)")
+        }
+
+        return NativeBuildResult(true, "")
+    }
+
+    /// LLVMInternalLinkage.
+    static var internalLinkage: CInt => 8
+
+    /// An LLVMErrorRef's message, the error consumed; none for none.
+    static fn errorMessage(_ c: LlvmApi, _ error: LlvmRef) -> String? {
+        if error.isNull {
+            return none
+        }
+
+        return unsafe {
+            let message = c.getErrorMessage(error)
+            let text = CStr.viewing(message).string
+            c.disposeErrorMessage(message)
+            return text
+        }
+    }
+
+    // ---- Linking ------------------------------------------------------------
+
+    /// lld-link's arguments for what clang's driver is given to link a
+    /// Windows program or DLL, as clang 23 makes them ('clang -###'): the
+    /// output, the C runtime's default libraries, and the rest in order,
+    /// '-Wl,' taken off. None where an argument is one this does not know,
+    /// which clang links as before. lld-link finds Microsoft's libraries
+    /// and the Windows SDK itself, as clang finds them for it.
+    public static fn lldLinkArguments(_ given: String[>..]) -> String[>..]? {
+        var output: String? = none
+        var debug = false
+        var dll = false
+        var rest: String[>..] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-Xmicrosoft-windows-sys-root" && i < given.count {
+                rest.append("-winsysroot:" + given[i])
+                i += 1
+            } else if argument == "-g" {
+                debug = true
+            } else if argument == "-shared" {
+                dll = true
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") {
+                rest.append("-libpath:" + argument.slice(from: 2, to: argument.count))
+            } else if argument.hasPrefix("-l") {
+                rest.append(argument.slice(from: 2, to: argument.count) + ".lib")
+            } else if LlvmCompile.compileOnly(argument) {
+                continue
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output else {
+            return none
+        }
+
+        var arguments: String[>..] = ["lld-link", "-out:" + written, "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo"]
+        if debug {
+            arguments.append("-debug")
+        }
+
+        if dll {
+            arguments.append("-dll")
+            arguments.append("-implib:" + Path.withoutExtension(written) + ".lib")
+        }
+
+        arguments.append(contentsOf: rest)
+        return arguments
+    }
+
+    /// What clang's driver reads for a compile and not for a link of objects.
+    static fn compileOnly(_ argument: String) -> Bool {
+        return argument.hasPrefix("--target=") || argument.hasPrefix("-fms-runtime-lib=") || argument.hasPrefix("-O") || argument.hasPrefix("-flto")
+            || argument == "-fuse-ld=lld" || argument == "-ffunction-sections" || argument == "-fdata-sections"
+    }
+
+    /// One link at a time, in the directory it is to run in: lld reads
+    /// relative paths from the process's, and a PDB names it.
+    static let linking: Mutex<Int> = Mutex(0)
+
+    /// Links with lld in this process, in 'directory', as clang's driver
+    /// would with 'arguments' (lldLinkArguments): a Windows program or DLL.
+    /// None where it does not, which is clang's to link.
+    public static fn link(_ arguments: String[>..], in directory: String, _ target: NativeTarget) -> (Int, String)? {
+        guard target.platform == .Windows && LlvmCompile.inProcess, let api = LlvmLibrary.chosen(), let lld = LlvmCompile.lldLinkArguments(arguments) else {
+            return none
+        }
+
+        return linking.withLock({ (_: inout Int) -> (Int, String) in
+            let before = Process.currentDirectory()
+            if !Process.changeDirectory(directory) {
+                return (-1, "could not link in '\(directory)'")
+            }
+
+            defer {
+                _ = Process.changeDirectory(before)
+            }
+
+            return unsafe {
+                let again = RawPtr<CInt>.allocate(count: 1)
+                let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+                said.store(.null, at: 0)
+                let status = lld.withCStrings { api.sableLink($0, CInt(lld.count), again, said) }
+                let message = said.load(at: 0)
+                let text = message.isNull ? "" : CStr.viewing(message).string
+                if !message.isNull {
+                    api.disposeMessage(message)
+                }
+
+                again.deallocate()
+                said.deallocate()
+                return (Int(status), text)
+            }
+        })
+    }
+}

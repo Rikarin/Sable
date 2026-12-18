@@ -224,7 +224,7 @@ The library is Sable, in [lib/](lib/), one directory per module, embedded in
 the compiler (with `#embed`, by `compiler/src/Library.sb`: every `.sb` file
 of the directory). Its layout ([docs/06 §6.4](docs/06-runtime-and-stdlib.md)):
 
-- **One public type per file**, named after it: `lib/Sable.Collections/Stack.sb`.
+- **One public type per file**, named after it: `lib/Sable.Collections/Deque.sb`.
   A small helper type private to one type lives in its file; a family that is
   one concept (`Iterator` with `Sequence`, `Channel` with `ChannelIterator`)
   may share one; free functions go in a file named for what they do
@@ -270,7 +270,7 @@ module's LCOV is left in `target/stdlib-coverage/`, with a `report.tsv` that
 `tools/ci/coverage-report.py` prints as tables: the summary of CI's *Standard
 library coverage* runs. To see one file's lines
 not run, run the command above yourself: `sable test --cover
-lib/Sable.Collections/Stack.sb tests/lib/Sable.Collections/`.
+lib/Sable.Collections/Deque.sb tests/lib/Sable.Collections/`.
 
 ## Benchmarks
 

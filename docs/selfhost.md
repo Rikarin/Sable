@@ -2477,8 +2477,8 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 | .NET | Where | For | Sable |
 |---|---|---|---|
 | `ImmutableArray<T>` (~500 uses) | 57 files | the symbol model's, syntax's and SIL's lists | arrays are copy-on-write values: `T[]` |
-| `ImmutableDictionary`/`ImmutableHashSet`, `FrozenDictionary`/`FrozenSet` | `LanguageServer/Workspace.cs`, `Syntax/SyntaxFacts.cs` | LSP snapshots; the keyword table | Sable.Collections `ImmutableDictionary`, `ImmutableSet`, `FrozenDictionary`, `FrozenSet` |
-| `Dictionary`, `HashSet`, `List`, `Stack`, `Queue`, `Sorted*`, `PriorityQueue`, `LinkedList`, `BitArray` | everywhere | | Sable.Core `Dictionary`, arrays; Sable.Collections `Set`, `Stack`, `Queue`, `Deque`, `SortedDictionary`, `SortedSet`, `PriorityQueue`, `LinkedList`, `BitSet`, `OrderedDictionary` |
+| `ImmutableDictionary`/`ImmutableHashSet`, `FrozenDictionary`/`FrozenSet` | `LanguageServer/Workspace.cs`, `Syntax/SyntaxFacts.cs` | LSP snapshots; the keyword table | Sable.Core `Dictionary` and Sable.Collections `Set`, copy-on-write values; Sable.Collections `FrozenDictionary`, `FrozenSet` |
+| `Dictionary`, `HashSet`, `List`, `Stack`, `Queue`, `Sorted*`, `PriorityQueue`, `LinkedList`, `BitArray` | everywhere | | Sable.Core `Dictionary`, arrays; Sable.Collections `Set`, `Stack`, `Deque`, `SortedDictionary`, `SortedSet`, `PriorityQueue`, `BitSet`, `OrderedDictionary` |
 | `ReferenceEqualityComparer` (~170), `ReferenceEquals`, `RuntimeHelpers.GetHashCode` | 124 files: SIL 65, Symbols 38 | sets and maps keyed by object identity (SIL values, instructions, bound nodes) | `===` tests identity; **gap 3**: nothing hashes a class reference by identity |
 | `ConditionalWeakTable` | 15 files: SIL 10, `CodeGen/LlvmEmitter.Layout.cs`, `LanguageServer/LineIndex.cs` | caches attached to objects, dying with them | **Gap 4**: no weak table; keep the cache on the owner, or key by an id |
 

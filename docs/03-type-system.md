@@ -765,14 +765,14 @@ members, not conformances — SYNTAX.md §11):
   It also puts in or takes out one element anywhere, `insert(_:at:)` and
   `remove(at:)`, moving every element after the place up or down one.
   `T[>..<]` has the same.
-- **The rest of editing in the middle** — `insert(contentsOf:at:)`,
-  `removeAll(where:)`, `retain(where:)`, `dedup()`, `truncate(to:)`,
-  `drain`, `replaceSubrange`, `swapRemove(at:)` — is `List<Element>`'s
-  (Sable.Collections), a value that holds a `T[>..]` and converts to and
-  from one with no copy; its `insert(_:at:)` and `remove(at:)` are the
-  array's. (A growable array is a `RangeReplaceableCollection`,
-  so generic code can still replace a range of one: the protocol's default
-  `replaceSubrange` rebuilds the array, where List's moves elements in place.)
+- **The rest of editing in the middle** is `T[>..]`'s too
+  (Array+Editing.sb): `insert(contentsOf:at:)`, `removeAll(where:)`,
+  `retain(where:)`, `dedup()`, `truncate(to:)`, `drain`,
+  `replaceSubrange`, `swapRemove(at:)`, `popLast()`, `shrinkToFit()` and
+  `init(capacity:)`, each moving the elements after the change as they
+  are, not copying them. A growable array is a `RangeReplaceableCollection`,
+  and its own `replaceSubrange` is what generic code over the protocol
+  calls, in place, not the protocol's default, which rebuilds.
 
 ---
 

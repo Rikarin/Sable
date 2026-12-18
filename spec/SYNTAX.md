@@ -371,9 +371,9 @@ fn scale(v: inout Vec3, by f: F32) { v.x *= f; v.y *= f; v.z *= f }
 
 A default is worked out at each call that leaves it off, in the place it is
 written, so the names it uses are the declaration's; its generic parameters
-are what that call gives them. `fn count<E>(_ q: Queue<E> = Queue<E>())`
-called as `count()` on F64s makes a `Queue<F64>`, as does a stored field's
-initial value, `var q: Queue<E> = Queue<E>()`, left off an `S<F64>`'s
+are what that call gives them. `fn count<E>(_ q: Deque<E> = Deque<E>())`
+called as `count()` on F64s makes a `Deque<F64>`, as does a stored field's
+initial value, `var q: Deque<E> = Deque<E>()`, left off an `S<F64>`'s
 memberwise initialiser.
 
 ### Ownership modifiers
@@ -2391,7 +2391,7 @@ s[^4...]      // a String's last four, a Substring: a view of its bytes, not a c
 A range with either bound written `^n` is a `RelativeRange`, which the
 collection it slices resolves against its own end. Every bidirectional
 collection reads an element by a `FromEnd` — in constant time, `count - n`,
-on one with random access (every array, `List`, `Deque`), one step at a
+on one with random access (every array, `Deque`), one step at a
 time back from the end on a `String` — and every collection has one
 slicing subscript, which takes `some RangeExpression`: any range of its
 indices, or a `RelativeRange`. A String's gives a `Substring`, the
@@ -2399,9 +2399,9 @@ string's own bytes viewed, not copied (docs/03 §3.10). On an array, neither a `
 `RelativeRange` is made as the program runs: what is left after
 optimisation is arithmetic on the count, and the bounds check.
 
-A mutable collection (every array but a slice, `List`, `Deque`) is written
+A mutable collection (every array but a slice, `Deque`) is written
 through a `FromEnd` as well, and one that can replace a range of its
-elements (a growable array, `List`, `SmallVec`) through any range,
+elements (a growable array, `SmallVec`) through any range,
 `RelativeRange` among them; the elements stored may be more or fewer than
 the range's. Every other array, and a slice, stores a range element by
 element, as many as the range has or a trap, and a range of any array may

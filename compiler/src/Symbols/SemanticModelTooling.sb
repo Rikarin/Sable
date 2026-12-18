@@ -198,6 +198,79 @@ extension SemanticModel {
         return members
     }
 
+    /// The members a value of a type has here, as a call through it finds
+    /// them (#1202): of getMembersOf with every extension, each that a
+    /// lookup of its name in this file finds, the type's own first. Those
+    /// an extension of a module the file does not import gives, which a
+    /// lookup finds once that is imported, are 'unseen', with the module.
+    public fn getValueMembersOf(_ type: TypeSymbol) -> (seen: Symbol[>..], unseen: (member: Symbol, module: ModuleSymbol)[>..]) {
+        let scope = compilation.getFileScope(tree)
+        let binder = newBinder(scope, scope.moduleSymbol)
+        var found: (seen: Symbol[>..], unseen: (member: Symbol, module: ModuleSymbol)[>..]) = (seen: [], unseen: [])
+        var here: Dictionary<String, Symbol[>..]> = [:]
+        var anywhere: Dictionary<String, Symbol[>..]> = [:]
+        let instance: (Symbol) -> Bool = { !Binder.isStaticMember($0) }
+        compilation.typeBinder.forceAll()
+        var candidates: Symbol[>..] = []
+        var keys = Set<String>()
+        var visited: TypeSymbol[>..] = []
+        collectMembers(type, none, &visited, &keys, &candidates)
+
+        // An array's are its extensions', and what the protocols they
+        // conform it to give.
+        if let array = type as? ArrayTypeSymbol {
+            for carrier in compilation.arrayExtensions where !carrier.baseTypes.isEmpty && Compilation.matchArray(carrier, array) != none {
+                for proto in carrier.baseTypes {
+                    if let conformed = proto as? NamedTypeSymbol, Compilation.arrayConformance(array, conformed) != none {
+                        collectMembers(conformed, none, &visited, &keys, &candidates)
+                    }
+                }
+            }
+        }
+
+        for candidate in candidates where !Binder.isStaticMember(candidate) {
+            let name = candidate.name
+            if here[name] == none {
+                here[name] = binder.lookupMember(type, name, instance)?.members ?? []
+            }
+
+            if here[name]!.contains(where: { SemanticModel.sameSymbol($0, candidate) }) {
+                found.seen.append(candidate)
+                continue
+            }
+
+            guard let home = SemanticModel.moduleGiving(candidate), home !== scope.moduleSymbol else {
+                continue
+            }
+
+            if anywhere[name] == none {
+                binder.seesAll = true
+                anywhere[name] = binder.lookupMember(type, name, instance)?.members ?? []
+                binder.seesAll = false
+            }
+
+            if anywhere[name]!.contains(where: { SemanticModel.sameSymbol($0, candidate) }) {
+                found.unseen.append((member: candidate, module: home))
+            }
+        }
+
+        return found
+    }
+
+    /// The module whose import makes a member an extension gives seen: the
+    /// extension's, or an array extension's.
+    static fn moduleGiving(_ member: Symbol) -> ModuleSymbol? {
+        if let ext = member.containingSymbol as? ExtensionSymbol {
+            return ext.declaringModule
+        }
+
+        if let carrier = member.containingSymbol as? NamedTypeSymbol, carrier.extendedArray != none {
+            return carrier.containingSymbol as? ModuleSymbol
+        }
+
+        return none
+    }
+
     fn collectMembers(_ current: TypeSymbol, _ scope: FileScope?, _ visited: inout TypeSymbol[>..], _ seen: inout Set<String>, _ members: inout Symbol[>..]) {
         if visited.contains(where: { $0.equals(current) }) {
             return
@@ -228,6 +301,8 @@ extension SemanticModel {
                     members.append(member)
                 }
             }
+        } else if let optional = current as? OptionalTypeSymbol {
+            collectMembers(compilation.core.optional.construct([optional.underlyingType]), scope, &visited, &seen, &members)
         } else if let reference = current as? ReferenceTypeSymbol {
             collectMembers(reference.referencedType, scope, &visited, &seen, &members)
         } else if current is TypeParameterSymbol || current is DependentMemberTypeSymbol {

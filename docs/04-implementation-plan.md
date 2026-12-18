@@ -3190,7 +3190,10 @@ member at a time.
   command that lists them), and document links take an import to its
   module's first file and a URL in a comment to its page.
   `completionItem/resolve` adds a symbol's doc comment to the item shown.
-- Completion: members after `.` and `?.` (statics after a type name), the
+- Completion: members after `.` and `?.` (statics after a type name: after a
+  value, each member a lookup there finds, the type's own first, then what
+  its protocols and their extensions give; what an extension of a module the
+  file does not import gives comes last, with the import), the
   names in scope — locals declared before the caret, parameters, the enclosing
   types' members, the module, imports, `Sable.Core` — and keywords; module
   names after `import`. A function is written as a call with a placeholder per
@@ -3201,7 +3204,8 @@ member at a time.
   function's result). A public name of another module of the compilation that
   the file does not import is offered with the `import` it needs, and so is
   one of a library module nothing imports yet (every library module is
-  compiled once, in the background, for its names).
+  compiled once, in the background, for its names; until then a list of
+  names is marked incomplete, so that the editor asks again).
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred

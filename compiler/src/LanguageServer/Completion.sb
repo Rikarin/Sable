@@ -268,7 +268,8 @@ extension LanguageServer {
             keywords = false
             if let parent = LanguageServer.tokenParent(found) {
                 if let access = MemberAccessExpressionSyntax.cast(parent) {
-                    LanguageServer.addMembers(context.model, access, found.kind == SableKind.QuestionDotToken.raw, &items)
+                    _ = libraryReady()
+                    LanguageServer.addMembers(context.model, access, found.kind == SableKind.QuestionDotToken.raw, &items, context.analysis.compilation, libraryCompilation)
                 } else if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(parent), let expected = LanguageServer.expectedTypeOf(context.model, implicitMember) {
                     // '.Red' where a Color is wanted: the type's cases and statics.
                     LanguageServer.addStatics(context.model, expected, &items)
@@ -296,7 +297,24 @@ extension LanguageServer {
 
         lastCompletion = CompletionMemory(id: id, analysis: context.analysis, symbols: symbols)
         let useSnippets = snippets && !(offset < bytes.count && bytes[offset] == 0x28)
-        return LanguageServer.completionList(document, start, offset, typedName, items, labels, keywords, useSnippets, id)
+        let list = LanguageServer.completionList(document, start, offset, typedName, items, labels, keywords, useSnippets, id)
+
+        // Until the library's index is built, what a module not imported
+        // gives is not offered yet: the editor is to ask again (#1202).
+        guard library != none else {
+            return LanguageServer.markedIncomplete(list)
+        }
+
+        return list
+    }
+
+    static fn markedIncomplete(_ list: JsonValue) -> JsonValue {
+        var members = membersOf(list)
+        if let at = members.firstIndex(where: { $0.key == "isIncomplete" }) {
+            members[at] = member("isIncomplete", boolean(true))
+        }
+
+        return object(members)
     }
 
     /// In a 'package.sb' or 'workspace.sb', a string being written in a
@@ -799,7 +817,7 @@ extension LanguageServer {
         return object(item)
     }
 
-    static fn addMembers(_ model: SemanticModel, _ access: MemberAccessExpressionSyntax, _ optionalChain: Bool, _ items: inout Offer[>..]) {
+    static fn addMembers(_ model: SemanticModel, _ access: MemberAccessExpressionSyntax, _ optionalChain: Bool, _ items: inout Offer[>..], _ compilation: Compilation? = none, _ library: Compilation? = none) {
         let receiver = access.expression.node
         let bound = model.getBoundNode(receiver)
         let typeExpression = bound as? BoundTypeExpression
@@ -826,20 +844,65 @@ extension LanguageServer {
             return
         }
 
+        // What a call through it finds, the type's own first; then what an
+        // extension of a module not imported gives, with the import (#1202).
+        let (seen, unseen) = model.getValueMembersOf(type)
         var rank = 0
-        for member in model.getMembersOf(type) {
-            var offered = false
-            if let function = member as? FunctionSymbol, !function.isStatic && function.functionKind == .Ordinary {
-                offered = true
-            } else if let field = member as? FieldSymbol, !field.isStatic {
-                offered = true
-            }
+        for member in seen where LanguageServer.isValueMember(member) {
+            items.append(Offer(member, rank))
+            rank += 1
+        }
 
-            if offered {
-                items.append(Offer(member, rank))
-                rank += 1
+        for (member, home) in unseen where LanguageServer.isValueMember(member) {
+            items.append(Offer(member, rank, home.name))
+            rank += 1
+        }
+
+        // And what an extension of a library module the compilation does
+        // not have gives the type, read from the library's index: those
+        // that ask nothing more of it.
+        guard let index = library, let own = compilation, let named = type as? NamedTypeSymbol, let home = named.originalDefinition.containingSymbol as? ModuleSymbol else {
+            return
+        }
+
+        var compiled = Set<String>()
+        for each in own.modules {
+            compiled.insert(each.name)
+        }
+
+        var offered = Set<String>()
+        for item in items {
+            offered.insert(item.symbol.name)
+        }
+
+        let typeName = named.originalDefinition.name
+        for declaring in index.modules where declaring.name == home.name {
+            for counterpart in declaring.members {
+                guard let found = counterpart as? NamedTypeSymbol, found.name == typeName else {
+                    continue
+                }
+
+                for member in found.members where LanguageServer.isValueMember(member) && member.declaredAccessibility == .Public && !offered.contains(member.name) {
+                    if let ext = member.containingSymbol as? ExtensionSymbol, !ext.isConstrained, let giving = ext.declaringModule, !compiled.contains(giving.name) {
+                        items.append(Offer(member, rank, giving.name))
+                        rank += 1
+                    }
+                }
             }
         }
+    }
+
+    /// A method or a property, offered after a value and a dot.
+    static fn isValueMember(_ member: Symbol) -> Bool {
+        if let function = member as? FunctionSymbol {
+            return !function.isStatic && function.functionKind == .Ordinary
+        }
+
+        if let field = member as? FieldSymbol {
+            return !field.isStatic
+        }
+
+        return false
     }
 
     /// What a type offers after its name and a dot: its cases, statics and

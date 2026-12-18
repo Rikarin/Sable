@@ -57,7 +57,9 @@ API LLVMTargetMachineRef SableLlvmTargetMachine2(const char *triple, const char 
   const Target *target = TargetRegistry::lookupTarget(t, why);
   if (!target) { *error = said(why); return nullptr; }
   TargetOptions o;
-  o.FunctionSections = flags & 1; o.DataSections = flags & 2; o.UseInitArray = flags & 4; o.EmitAddrsig = flags & 8;
+  // Each a bit field of one bit: given 'flags & 4' it would keep only its low bit, 0.
+  o.FunctionSections = (flags & 1) != 0; o.DataSections = (flags & 2) != 0;
+  o.UseInitArray = (flags & 4) != 0; o.EmitAddrsig = (flags & 8) != 0;
   o.DebuggerTuning = static_cast<DebuggerKind>(tuning);
   o.ObjectFilenameForDebug = objectName;
   return reinterpret_cast<LLVMTargetMachineRef>(target->createTargetMachine(t, cpu, features, o,

@@ -3515,7 +3515,7 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 to 5 built, stage 6 begun)
+## 5.8 LLVM in the compiler (a design, its stages 2 to 6 built)
 
 *Issue #926. The compiler still writes LLVM IR as text and runs the
 machine's clang on it. What exists is the builder that the emitter's files
@@ -4255,7 +4255,10 @@ since a plugin's thunk promises what the runtime's function does.
 | `FuzzBuild`'s harness | the builder; see below |
 | the build cache's key over the describers' text | the hash of its input |
 
-Stage 5 leaves these on the text, each for a reason of its own:
+Stage 5 leaves these on the text, each for a reason of its own. Stage 6
+moves the first three onto the module built through the API; the text
+implementation keeps them as they are (*Stage 6* below says what moved and
+what did not):
 
 - **`SymbolNames.mangleIr`** shortens every name once the text is whole, and
   `hotStubs`, `pluginImports` and `externalDeclarations` before it find names
@@ -4273,7 +4276,10 @@ Stage 5 leaves these on the text, each for a reason of its own:
 - **`hotStubs` and `pluginImports`** rename and reroute what is defined and
   declared in a unit already written; what they add is the builder's. The
   renaming is `LLVMSetValueName2` and the rerouting `LLVMReplaceAllUsesWith`
-  on the module: stage 6.
+  on the module. Not moved in stage 6: a hot program's, a plugin's and a
+  patch's units are written as text with the library loaded, and these
+  passes run over that text as before; their move is left for stage 7,
+  where those units are compiled in process too.
 - **`NativeBuild.forTarget`**, **`NativeTarget.probe`**,
   **`compileAbsent`** and `RuntimeProfiles.absentStubs`, **`NativeSplit`**,
   **`NativeAssembly`**, **`VectorizationReport`**, **`FuzzBuild`**: what
@@ -4363,24 +4369,136 @@ What cannot be used stops the build with the reason and status 1:
 hand, and that every function of the C API the builder's files name is one
 sable-llvm exports (`tools/llvm/exports.txt`).
 
-**Not built yet:** the builder's second implementation. With a library
-loaded the module is still written as text. What is decided for it:
+**The second implementation** (`CodeGen/LlvmBuilderApi.sb`, #1171). With
+a library loaded, `LlvmModule`, `LlvmInitializer`, `LlvmBuilder` and
+`LlvmDebugBuilder` each go, at the top of a method, to `LlvmNative` (the
+module, its context, the types made, the globals by the emitter's name, the
+metadata by `LlvmMetadata`'s handle) or a function's `LlvmNativeFunction`
+(two IR builders, and LLVM's value and block of each handle). What the
+emitter asks of a value (its type, its name) is answered as before. Without
+the library nothing of this runs, and the text is the same to the byte
+(below).
 
-- Only the emitter's module is built through the API; its parts are one
-  module. A hot program's stubs, a plugin's imports and glue, and a patch,
-  which are passes over text until their own move, stay text.
-- Names are mangled as they are set (`"sable." + SymbolNames.mangle`), so
-  `mangleIr` does not run; what is called before it is declared is a global
-  of the call's type, replaced (`LLVMReplaceAllUsesWith`) where it is
-  declared or defined, and what is never defined is declared from the
-  unit's signatures, which takes `externalDeclarations`' place.
-- Types are made once each, a named struct by `LLVMStructCreateNamed`; a
-  slot goes after the entry block's last; a path of more than one step is
-  one `extractvalue` or `insertvalue` a step.
-- What the C API lacks (above) is a difference to explain, not to hide: a
-  `DIFile`'s source, `targetFuncName`, `dso_local`. The comparison prints
-  both modules through LLVM (`llvm-as`, `llvm-dis`) and compares them
-  function by function.
+- Only the emitter's module is built through the API, its parts one module
+  (`LlvmModule.part()` is the module). A hot program's stubs, a plugin's
+  imports and glue, and a patch, which are passes over text until their own
+  move, stay text: such a unit is written as text with the library loaded.
+- A name is mangled as it is set (`"sable." + SymbolNames.mangle`); other
+  quoted names are unquoted, `\XX` and all. `mangleIr` does not run.
+- What is called before it is declared is declared by the call, of the
+  call's type (`LLVMAddFunction`); what is named before it is made (a
+  variable's address in another's value) stands in as an unnamed `i8`
+  global. Where the name is declared or defined, a declaration of the same
+  type is kept, and anything else is replaced (`LLVMReplaceAllUsesWith`) and
+  deleted. What a unit never defines is declared from its signatures
+  (`externalDeclarations` over the names left, not a regular expression);
+  something named and never made stops the compiler.
+- Types are made once each; a named struct by `LLVMStructCreateNamed`, its
+  body with it. The data layout and triple are the target's, as clang gives
+  them, so that LLVM's builder aligns as clang reads the text.
+- A slot is made where the function starts, before an instruction that
+  stands in for the entry's own code (a `freeze`, erased when the function is
+  complete); what is built there before the entry is placed waits in a block
+  of its own and moves into it. A block placed at the end (`atEnd`) is in
+  the function from the start, as LLVM's builder asks a block's module for
+  the data layout, and moved to the end, in order, when it is complete.
+- A path of more than one step is an `extractvalue` or `insertvalue` a step
+  (the C API takes one index), the steps named after the instruction's own
+  name: `t5.e1`, `t5.i1`.
+- `LlvmLifetimes.mark` is on the module (`LlvmNativeLifetimes`): the same
+  analysis, over each instruction's uses (`LLVMGetFirstUse`) and each block's
+  successors instead of the text's lines, the same markers in the same
+  places. What empties a slot where its life starts is built in a block that
+  is never run, copied (`LLVMInstructionClone`) to each start and deleted.
+  LLVM 23's markers take the slot alone, as it reads the text's.
+- A module flag is a node added to `llvm.module.flags` by hand:
+  `LLVMAddModuleFlag` has no `Max`. DIBuilder lists every enumeration in the
+  unit's `enums`; the builder empties the list, as the text has none.
+- The describers' checksum is still of text: `checksum(of:)` writes its
+  function with a module of text of its own, so the names stay what they
+  were.
+- The module is printed (`LLVMPrintModuleToString`) and clang is given that
+  text until stage 7. In a debug build of the compiler it is first verified
+  (`LLVMVerifyModule`): what breaks a rule is said as the compiler's error
+  (`error: the module built through LLVM's API breaks its rules (a fault of
+  the compiler's)` and LLVM's reasons), status 1, before LLVM can crash on
+  it. Release builds do not verify.
+- `NativeBuild.withHostAttributes` reads a function's features from its
+  line or, as LLVM prints them, from a group the line names; the group of
+  the function's and the target's goes after it.
+
+**What differs, and why.** Each is the C API's, and none changes what the
+program does:
+
+- What LLVM's builder folds as it builds (an operation of constants) is a
+  constant; the text leaves it to the optimiser.
+- A path of more than one step, above.
+- A `DIFile` has no source (`LLVMDIBuilderCreateFile` takes none, and
+  `LLVMDIBuilderCreateFileWithChecksum` with a source crashes LLVM's
+  printer); a trampoline's subprogram has no `targetFuncName`; nothing is
+  `dso_local` (no setter). The shim can give each.
+- A pointer type says `dwarfAddressSpace: 0` and a subrange `lowerBound: 0`,
+  which DWARF says as the text's absence does not: the first adds
+  `DW_AT_address_class 0`.
+- `captures(none)` for `nocapture`, attribute groups, and the other
+  spellings of LLVM's printer: printing alone.
+- Where a slot's life ends at the same place as another's starts, and the
+  text has an instruction between the two that LLVM's builder folded away,
+  the two markers come in the other order: six functions in all below.
+
+**The comparison.** `tools/llvm/compare-ir.py --api <library> <sable>
+<sable>` builds each part both ways with the same compiler, the new side with
+`SABLE_LLVM`. Each module is read by the library, `instsimplify` run (for
+the builder's folding) and printed; a path of several steps in the text is
+written as the builder's steps first. The two are compared by what they
+define and declare, function by function, each attribute group and node
+written out in the place of its number. A function still unlike is compared
+again after `instcombine`, and counted apart if that makes it alike. The
+address space, the lower bound, a file's source and a trampoline's target
+are normalised away.
+
+**Emit time** (`--timings`, the release build of the compiler, Windows
+x64, an otherwise idle machine, wall time):
+
+| Built | Text: emit | API: emit | Text: peak | API: peak |
+|---|---:|---:|---:|---:|
+| `examples/06-shop.sb` (4,488 functions), three runs | 88–92 ms | 148–154 ms | 219 MB | 226 MB |
+| `examples/05-worker.sb` (23,052) | 569–590 ms | 754–776 ms | 781 MB | 788 MB |
+| `examples/11-openapi.sb` (62,806) | 6.15–6.26 s | 4.52–4.56 s | 1.48 GB | 1.59 GB |
+| `compiler/`, `--release -j 1` (15 units) | 37.0 s | 38.0 s | | |
+
+Building through the API costs some 30–70% more where the module is small,
+and less where it is large: there the text's own passes over the whole text
+(`mangleIr`, the lifetimes, the declarations) cost more than the calls. Of
+the 38 s of `compiler/`, printing the modules for clang
+(`LLVMPrintModuleToString`) is 8.4 s and marking lifetimes 5.0 s; printing
+goes in stage 7, where nothing is printed. The printed text is copied once
+and not checked: LLVM's printer escapes every byte that is not printable
+ASCII, so it is UTF-8 as it is (the first measurement, through `CStr.string`'s
+checked copy and a second copy to drop the module's heading, was 87 s). The
+estimate in the table of stages (emit to 20–40 s) was of building alone with
+nothing printed, and stands for stage 7.
+
+**What it found** (`compare-ir.py --api`, Windows x64, on the final
+build of this stage): `compiler/` built dev and release (15 units each) differs
+in one function and three functions, each the order of two lifetime markers
+above; the library's modules (`modules` and `targets`, each module's tests on
+all seven targets) in three functions, the same; the examples, as text and
+through the API, in none. The run was stopped before `debug`, `c` and
+`plugins`; of `debug`, an earlier build's run (before the phi's place and the
+order after an instruction were fixed) and checks of single programs after
+showed only the source and target above. Without the switch, every part is
+the same to the byte as before this stage (`compare-ir.py`, 523 files), and
+emit of `compiler/` the same (39.2 and 39.7 s dev, 37.4 and 36.5 s release).
+
+What the comparison found, and was fixed on the way: a C function declared
+under two spellings became `cbrt.1` and did not link; an unsigned type was
+`DW_ATE_unsigned_char`, so debuggers showed no unsigned values; every unit had
+LLVM's `source_filename` (the module's name), which merged a split build's
+parts into one file; phis had a place in the source the text does not give
+them; what the text puts after an instruction went after the next one's
+`#dbg_declare`.
+
 
 ### Stages
 
@@ -4394,7 +4512,7 @@ today.
 | 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
 | 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
 | 5 (built but for the passes over the text, each of which says above why it waits for 6) | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
-| 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
+| 6 (built; hot programs, plugins and patches stay text) | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
 | 8 | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
 | 9 | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |

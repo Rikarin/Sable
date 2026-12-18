@@ -1,0 +1,463 @@
+module Main
+
+// What a rename does besides the references the compilation has (#1181):
+// it is refused where the new name would make the program wrong — a
+// declaration it would clash with, a use that would come to name another
+// thing — found by compiling the packages with the rename made; it edits
+// the uses in the examples of doc comments, which 'sable test --doc'
+// compiles, and offers apart the names in backquotes in their prose; and
+// it says where a generator reads the name from a file it cannot edit.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A rename's edits in one document: where the old name is, in the
+/// document as it is.
+struct RenameEdits {
+    let document: LspDocument
+    var spans: TextSpan[>..]
+
+    /// Where an offset of the document is once the edits are made, each
+    /// edit's name 'grown' bytes longer.
+    fn toNew(_ offset: Int, _ grown: Int) -> Int {
+        var moved = offset
+        for span in spans {
+            if span.start < offset {
+                moved += grown
+            }
+        }
+
+        return moved
+    }
+
+    /// Where an offset of the renamed text was before.
+    fn toOld(_ offset: Int, _ grown: Int) -> Int {
+        var sorted = spans
+        sorted.sort(by: { $0.start < $1.start })
+        var moved = offset
+        for (i, span) in sorted.enumerated() {
+            if span.start + i * grown < offset {
+                moved -= grown
+            }
+        }
+
+        return moved
+    }
+
+    /// The text with the edits made.
+    fn renamed(_ newName: String) -> String {
+        var sorted = spans
+        sorted.sort(by: { $0.start < $1.start })
+        let bytes = document.text.utf8Bytes()
+        var made: U8[>..] = []
+        var at = 0
+        for span in sorted {
+            if span.start < at {
+                continue
+            }
+
+            made.append(contentsOf: bytes[at..<span.start])
+            made.append(contentsOf: newName.utf8Bytes())
+            at = span.end
+        }
+
+        made.append(contentsOf: bytes[at..<bytes.count])
+        return .fromUtf8Lossy(made)
+    }
+}
+
+extension LanguageServer {
+    /// Why renaming a symbol to 'newName' with these edits would make the
+    /// program wrong, or none: each package the edits touch (and the one
+    /// asked from) compiled again with them made, the documents that are
+    /// edited or name 'newName' already are held to what they were — no
+    /// error they had not, each renamed use naming the renamed declaration,
+    /// each use of 'newName' naming what it named.
+    fn renameCollision(
+        _ snapshot: LspSnapshot, _ keys: String[>..], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)?
+    ) throws(LspError) -> String? {
+        let grown = newName.utf8Count - symbol.name.utf8Count
+        var documents = snapshot.documents
+        var renamedFiles: Dictionary<String, RenameEdits> = [:]
+        for (key, edit) in edits {
+            let old = edit.document
+            let file = LspWorkspace.parse(old.file.path, edit.renamed(newName), old.file.options)
+            documents[key] = LspDocument(old.uri, file, old.version, old.isOpen)
+            renamedFiles[LspWorkspace.fullPath(old.file.path)] = edit
+        }
+
+        let trial = LspSnapshot(documents: documents, generation: snapshot.generation, layout: snapshot.layout)
+
+        // Where a symbol of either compilation is declared, as a place in
+        // the renamed texts.
+        let placeOf = { (analysis: Analysis, found: Symbol?, renamed: Bool) -> String? in
+            guard let known = found, let declaration = known.declarations.first, let tree = analysis.treeOf(declaration) else {
+                return none
+            }
+
+            let path = LspWorkspace.fullPath(tree.path)
+            var start = Symbol.nameTokenOf(known, declaration)?.span.start ?? declaration.span.start
+            if !renamed, let edit = renamedFiles[path] {
+                start = edit.toNew(start, grown)
+            }
+
+            return "\(path)\n\(start)"
+        }
+
+        for key in keys {
+            let before = try analysisOf(snapshot, key)
+            let input = analysisInput(trial, key)
+            let after = Analysis.build(trial, key, input.dependencies, input.generate, input.lints, input.machine)
+            for document in after.documents {
+                let edit = edits[LspWorkspace.keyOf(document.uri)]
+                if edit == none && !Analysis.containsWord(document.text, newName) {
+                    continue
+                }
+
+                guard let was = snapshot.find(document.uri), before.contains(was.file) else {
+                    continue
+                }
+
+                // No error it had not.
+                var had: Dictionary<String, Int> = [:]
+                for diagnostic in before.diagnosticsOf(was.file) where diagnostic.severity == .Error {
+                    had[diagnostic.id, default: 0] += 1
+                }
+
+                for diagnostic in after.diagnosticsOf(document.file) where diagnostic.severity == .Error {
+                    let left = had[diagnostic.id] ?? 0
+                    had[diagnostic.id] = left - 1
+                    if left <= 0 {
+                        let place = after.positionText(document.file, diagnostic.span.start)
+                        let clash = LanguageServer.clashOf(before, declared, newName)
+                        return "\(clash): \(Path.fileName(document.file.path)):\(place): error \(diagnostic.id): \(diagnostic.message)"
+                    }
+                }
+
+                let model = after.model(document.file)
+                let renamedHere = edit?.spans.map { edit!.toNew($0.start, grown) } ?? []
+
+                // Each renamed use names the renamed declaration.
+                if let (uri, start) = declared {
+                    let declaredPath = LspWorkspace.fullPath(LspWorkspace.pathOf(uri) ?? uri)
+                    let target = "\(declaredPath)\n\(renamedFiles[declaredPath]?.toNew(start, grown) ?? start)"
+                    for at in renamedHere {
+                        guard let now = model.getSymbolAt(at) else {
+                            continue
+                        }
+
+                        if placeOf(after, now, true) != target {
+                            return "the use at \(Path.fileName(document.file.path)):\(after.positionText(document.file, at)) would name \(LanguageServer.described(after, now))"
+                        }
+                    }
+                }
+
+                // Each use of the new name names what it did.
+                let oldModel = before.model(was.file)
+                for token in document.file.root.descendantTokens() {
+                    if token.text != newName || renamedHere.contains(token.span.start) {
+                        continue
+                    }
+
+                    let oldStart = edit?.toOld(token.span.start, grown) ?? token.span.start
+                    guard let then = oldModel.getSymbolAt(oldStart) else {
+                        continue
+                    }
+
+                    let now = model.getSymbolAt(token.span.start)
+                    if placeOf(before, then, false) != placeOf(after, now, true) {
+                        let place = "\(Path.fileName(document.file.path)):\(after.positionText(document.file, token.span.start))"
+                        return "'\(newName)' at \(place) names \(LanguageServer.described(before, then)), and would then name \(now.map { LanguageServer.described(after, $0) } ?? "nothing")"
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// What a new name clashes with: the declaration of that name in scope
+    /// where the renamed one is, if there is one.
+    static fn clashOf(_ analysis: Analysis, _ declared: (uri: String, start: Int)?, _ newName: String) -> String {
+        if let (uri, start) = declared, let owner = analysis.snapshot.find(uri), analysis.contains(owner.file) {
+            for symbol in analysis.model(owner.file).lookupSymbols(start) {
+                if symbol.name == newName {
+                    return "it would clash with \(LanguageServer.described(analysis, symbol))"
+                }
+            }
+        }
+
+        return "it would clash with what is there"
+    }
+
+    /// A symbol as a refusal names it: its signature, and where it is.
+    static fn described(_ analysis: Analysis, _ symbol: Symbol) -> String {
+        var place = ""
+        if let declaration = symbol.declarations.first, let tree = analysis.treeOf(declaration) {
+            let start = Symbol.nameTokenOf(symbol, declaration)?.span.start ?? declaration.span.start
+            place = " (\(Path.fileName(tree.path)):\(analysis.positionText(tree, start)))"
+        }
+
+        return "'\(SymbolDisplay.signature(symbol))'\(place)"
+    }
+
+    // Documentation
+    // -----------------------------------------------------------------------
+
+    /// The uses of a symbol in the examples of the doc comments of an
+    /// analysis's documents: each example compiled, as 'sable test --doc'
+    /// compiles it, with the package, and its names that name the symbol
+    /// found in the comment they were written in.
+    static fn exampleReferences(_ analysis: Analysis, _ symbol: Symbol) -> (document: LspDocument, span: TextSpan)[>..] {
+        var found: (document: LspDocument, span: TextSpan)[>..] = []
+        var examples: (document: LspDocument, tree: SourceFile)[>..] = []
+        var counts: Dictionary<String, Int> = [:]
+        for document in analysis.documents {
+            let text = document.text
+            if !text.contains("```sable") || !text.contains(symbol.name) {
+                continue
+            }
+
+            for tree in DocExamples.extract(document.file, &counts) {
+                if tree.text.contains(symbol.name) {
+                    examples.append((document: document, tree: tree))
+                }
+            }
+        }
+
+        if examples.isEmpty {
+            return found
+        }
+
+        var trees = analysis.compilation.syntaxTrees
+        var known = Set(trees)
+        let added = examples.map { $0.tree }
+        trees.append(contentsOf: added)
+        for tree in LspLibrary.forProgram(added, analysis.compilation.options) {
+            if known.insert(tree) && !trees.contains(where: { $0.path == tree.path }) {
+                trees.append(tree)
+            }
+        }
+
+        let compilation = Compilation(trees, analysis.compilation.options)
+        for (document, tree) in examples {
+            let model = compilation.getSemanticModel(tree)
+            let lines = SourceLines(tree.text)
+            let own = SourceLines(document.text)
+            for token in tree.root.descendantTokens() {
+                if token.text != symbol.name || !SemanticModel.sameSymbol(model.getSymbolAt(token.span.start), symbol) {
+                    continue
+                }
+
+                // The example's line is the comment's, without its '/// '.
+                let position = lines.linePosition(token.span.start)
+                let lineStart = own.position(position.line, 1)
+                let comment = own.lineText(position.line)
+                let column = token.span.start - lines.position(position.line, 1)
+                let start = lineStart + LanguageServer.docPrefixLength(comment) + column
+                let span = TextSpan(start: start, length: token.span.length)
+                if span.end <= document.text.utf8Count && span.of(document.text) == symbol.name {
+                    found.append((document: document, span: span))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// How many bytes of a doc comment's line come before its text: the
+    /// indentation, '///' and the space after it.
+    static fn docPrefixLength(_ line: String) -> Int {
+        let bytes = line.utf8Bytes()
+        var i = 0
+        while i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09) {
+            i += 1
+        }
+
+        i += 3
+        if i < bytes.count && bytes[i] == 0x20 {
+            i += 1
+        }
+
+        return i
+    }
+
+    /// The name in backquotes in the prose of the doc comments of an
+    /// analysis's documents — '`name`', '`Type.name`', '`name(_:)`' —
+    /// outside their examples: found by its text alone, so offered apart.
+    static fn proseReferences(_ analysis: Analysis, _ name: String) -> (document: LspDocument, span: TextSpan)[>..] {
+        var found: (document: LspDocument, span: TextSpan)[>..] = []
+        for document in analysis.documents {
+            let text = document.text
+            if !text.contains("`") || !text.contains(name) {
+                continue
+            }
+
+            let lines = SourceLines(text)
+            var fenced = false
+            for line in 1...lines.lineCount {
+                let content = lines.lineText(line)
+                if !DocExampleBlocks.isDocLine(content) {
+                    fenced = false
+                    continue
+                }
+
+                let prefix = LanguageServer.docPrefixLength(content)
+                var rest = ""
+                if content.utf8Count > prefix {
+                    rest = .fromUtf8Lossy(content.utf8Bytes()[prefix..<content.utf8Count])
+                }
+
+                if rest.trimmed().hasPrefix("```") {
+                    fenced = !fenced
+                    continue
+                }
+
+                if fenced {
+                    continue
+                }
+
+                let start = lines.position(line, 1) + prefix
+                for at in LanguageServer.quotedNames(rest, name) {
+                    found.append((document: document, span: TextSpan(start: start + at, length: name.utf8Count)))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Where a name stands in a text's backquoted code spans that are a
+    /// name, a dotted name or a call: as their last name, before any
+    /// parentheses.
+    static fn quotedNames(_ text: String, _ name: String) -> Int[>..] {
+        let bytes = text.utf8Bytes()
+        let wanted = name.utf8Bytes()
+        var found: Int[>..] = []
+        var i = 0
+        while i < bytes.count {
+            guard bytes[i] == 0x60 else {
+                i += 1
+                continue
+            }
+
+            var j = i + 1
+            while j < bytes.count && bytes[j] != 0x60 {
+                j += 1
+            }
+
+            if j >= bytes.count {
+                break
+            }
+
+            // The code's name: up to any '(' or '<', its last dotted part.
+            var end = i + 1
+            while end < j && bytes[end] != 0x28 && bytes[end] != 0x3C {
+                end += 1
+            }
+
+            var start = end
+            while start > i + 1 && bytes[start - 1] != 0x2E {
+                start -= 1
+            }
+
+            var whole = end - start == wanted.count
+            if whole {
+                for k in 0..<wanted.count {
+                    if bytes[start + k] != wanted[k] {
+                        whole = false
+                        break
+                    }
+                }
+            }
+
+            // The rest a dotted name of words.
+            if whole {
+                for k in i + 1..<start {
+                    if !(Analysis.isWordByte(bytes[k]) || bytes[k] == 0x2E) {
+                        whole = false
+                        break
+                    }
+                }
+            }
+
+            if whole {
+                found.append(start)
+            }
+
+            i = j + 1
+        }
+
+        return found
+    }
+
+    // Generators
+    // -----------------------------------------------------------------------
+
+    /// The files a package's generators read (its manifest's
+    /// 'generatorInputs') that write the name, where what the generators
+    /// wrote names the symbol: a rename cannot edit them, as nothing says
+    /// where in them each use is.
+    static fn generatorInputUses(_ analysis: Analysis, _ symbol: Symbol, _ project: LanguageProject?) -> String[>..] {
+        guard let known = project, !known.generatorInputs.isEmpty else {
+            return []
+        }
+
+        var named = false
+        for tree in analysis.generatedTrees {
+            if tree.text.contains(symbol.name) && !analysis.model(tree).findReferences(symbol).isEmpty {
+                named = true
+                break
+            }
+        }
+
+        if !named {
+            return []
+        }
+
+        var files: String[>..] = []
+        for input in known.generatorInputs {
+            if Directory.exists(input) {
+                do {
+                    for try entry in try Directory.glob(input, "**/*") {
+                        files.append("\(entry.path)")
+                    }
+                } catch {
+                    continue
+                }
+            } else if File.exists(input) {
+                files.append(input)
+            }
+        }
+
+        var found: String[>..] = []
+        for file in files {
+            guard let text = try? File.read(file) else {
+                continue
+            }
+
+            if Analysis.containsWord(text, symbol.name) {
+                found.append(LanguageServer.relativeTo(known.directory, file))
+            }
+        }
+
+        found.sort(by: { compareText($0, $1) < 0 })
+        return found
+    }
+
+    /// A path as it is from a directory, with '/', where it is under it.
+    static fn relativeTo(_ directory: String, _ path: String) -> String {
+        let root = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(directory)) + LspWorkspace.separator
+        let full = LspWorkspace.fullPath(path)
+        if full.hasPrefix(root) {
+            return full.slice(from: root.count, to: full.count).replacing("\\", with: "/")
+        }
+
+        return full
+    }
+}

@@ -276,8 +276,19 @@ extension LanguageServer {
     fn workspaceReferences(
         _ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ document: LspDocument, _ edits: BodyEdits?, strict: Bool
     ) throws(LspError) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[>..] {
+        var searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[>..] = []
+        return try workspaceReferences(snapshot, analysis, symbol, document, edits, strict: strict, &searched)
+    }
+
+    /// The same, saying which analyses were searched, each with the symbol
+    /// it has.
+    fn workspaceReferences(
+        _ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ document: LspDocument, _ edits: BodyEdits?, strict: Bool,
+        _ searched: inout (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[>..]
+    ) throws(LspError) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[>..] {
         var found = LanguageServer.referencesOf(analysis, symbol, document, edits)
         analyses.bound(analysis)
+        searched.append((analysis: analysis, symbol: symbol, edits: edits))
         // A parameter whose label is its name is named in calls, anywhere.
         var labelled = false
         if let parameter = symbol as? ParameterSymbol, parameter.label == none, let function = parameter.containingSymbol as? FunctionSymbol, function.functionKind != .Accessor {
@@ -367,6 +378,7 @@ extension LanguageServer {
             }
 
             analyses.bound(theirs)
+            searched.append((analysis: theirs, symbol: counterpart, edits: theirEdits))
         }
 
         return found
@@ -639,27 +651,141 @@ extension LanguageServer {
         let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol
         try LanguageServer.checkRenamable(analysis, symbol, edits)
 
-        // Grouped by document, in the order each is first met, as LINQ's
-        // GroupBy keeps them.
-        var uris: String[>..] = []
-        var renames: Dictionary<String, JsonValue[>..]> = [:]
-        let references = try workspaceReferences(snapshot, analysis, symbol!, document, edits, strict: true)
+        var searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[>..] = []
+        let references = try workspaceReferences(snapshot, analysis, symbol!, document, edits, strict: true, &searched)
+
+        // The examples of doc comments with the code; their prose's names
+        // apart (#1181). Each place once, in the document as it is.
+        var places = Set<String>()
+        var code: (document: LspDocument, span: TextSpan)[>..] = []
+        var declared: (uri: String, start: Int)? = none
         for found in references {
-            let uri = found.document.uri
+            if places.insert(LanguageServer.placeKey(found.document, found.span)) {
+                code.append((document: found.document, span: found.span))
+            }
+
+            if found.isDeclaration && declared == none {
+                declared = (uri: found.document.uri, start: found.span.start)
+            }
+        }
+
+        var prose: (document: LspDocument, span: TextSpan)[>..] = []
+        var unwritable: String[>..] = []
+        for (each, counterpart, theirEdits) in searched {
+            for (old, span) in LanguageServer.exampleReferences(each, counterpart) {
+                let now = LanguageServer.placeNow(old, span, theirEdits)
+                if places.insert(LanguageServer.placeKey(now.document, now.span)) {
+                    code.append(now)
+                }
+            }
+
+            for (old, span) in LanguageServer.proseReferences(each, counterpart.name) {
+                let now = LanguageServer.placeNow(old, span, theirEdits)
+                if places.insert(LanguageServer.placeKey(now.document, now.span)) {
+                    prose.append(now)
+                }
+            }
+
+            let project = snapshot.layout.projects.first(where: { $0.directory == each.key })
+            for file in LanguageServer.generatorInputUses(each, counterpart, project) {
+                if !unwritable.contains(file) {
+                    unwritable.append(file)
+                }
+            }
+        }
+
+        // Refused where it would make the program wrong.
+        var edited: Dictionary<String, RenameEdits> = [:]
+        var keys: String[>..] = [analysis.key]
+        for (owner, span) in [code, prose].flatMap({ $0 }) {
+            let key = LspWorkspace.keyOf(owner.uri)
+            if edited[key] == none {
+                edited[key] = RenameEdits(document: owner, spans: [])
+                let package = snapshot.keyOf(owner)
+                if !keys.contains(package) {
+                    keys.append(package)
+                }
+            }
+
+            edited[key]!.spans.append(span)
+        }
+
+        if let problem = try renameCollision(snapshot, keys, symbol!, newName, edited, declared) {
+            throw LspError(LspError.requestFailed, "'\(symbol!.name)' cannot be renamed to '\(newName)': \(problem)")
+        }
+
+        if !unwritable.isEmpty {
+            showOnce("rename", "\(symbol!.name) \(newName) \(unwritable.joined(separator: " "))",
+                "'\(symbol!.name)' is also written in files a generator reads, which a rename cannot edit: \(unwritable.joined(separator: ", ")). Rename it there by hand.")
+        }
+
+        return LanguageServer.renameEdit(code, prose, newName, changeAnnotations)
+    }
+
+    /// Where a place an analysis has is in the document as it is.
+    static fn placeNow(_ document: LspDocument, _ span: TextSpan, _ edits: BodyEdits?) -> (document: LspDocument, span: TextSpan) {
+        if let moved = edits?.ofOld(document) {
+            return (document: moved.document, span: moved.toNew(span))
+        }
+
+        return (document: document, span: span)
+    }
+
+    /// A rename's workspace edit: the code's edits by document, in the
+    /// order each document is first met, as LINQ's GroupBy keeps them; and
+    /// the names in prose among them, or apart, to be confirmed, where the
+    /// client takes annotated edits.
+    static fn renameEdit(_ code: (document: LspDocument, span: TextSpan)[>..], _ prose: (document: LspDocument, span: TextSpan)[>..], _ newName: String,
+        _ annotations: Bool) -> JsonValue {
+        var uris: String[>..] = []
+        var documents: Dictionary<String, LspDocument> = [:]
+        var renames: Dictionary<String, JsonValue[>..]> = [:]
+        let add = { (document: LspDocument, span: TextSpan, apart: Bool) in
+            let uri = document.uri
             if renames[uri] == none {
                 uris.append(uri)
                 renames[uri] = []
+                documents[uri] = document
             }
 
-            renames[uri, default: []].append(object([member("range", Lsp.range(found.document.lines.rangeOf(found.span))), member("newText", text(newName))]))
+            var edit: Member[>..] = [member("range", Lsp.range(document.lines.rangeOf(span))), member("newText", text(newName))]
+            if apart {
+                edit.append(member("annotationId", text("prose")))
+            }
+
+            renames[uri, default: []].append(object(edit))
         }
 
-        var changes: Member[>..] = []
+        for (document, span) in code {
+            add(document, span, false)
+        }
+
+        for (document, span) in prose {
+            add(document, span, annotations)
+        }
+
+        if !annotations || prose.isEmpty {
+            var changes: Member[>..] = []
+            for uri in uris {
+                changes.append(member(uri, array(renames[uri]!)))
+            }
+
+            return object([member("changes", object(changes))])
+        }
+
+        var edits: JsonValue[>..] = []
         for uri in uris {
-            changes.append(member(uri, array(renames[uri]!)))
+            let version = documents[uri]!.version.map { integer($0) } ?? null()
+            edits.append(object([member("textDocument", object([member("uri", text(uri)), member("version", version)])), member("edits", array(renames[uri]!))]))
         }
 
-        return object([member("changes", object(changes))])
+        return object([
+            member("documentChanges", array(edits)),
+            member("changeAnnotations", object([member("prose", object([
+                member("label", text("Names in documentation")), member("description", text("written in backquotes in a doc comment, found by their text")),
+                member("needsConfirmation", boolean(true)),
+            ]))])),
+        ])
     }
 
     // Document symbols

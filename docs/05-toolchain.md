@@ -4444,7 +4444,16 @@ program does:
   spellings of LLVM's printer: printing alone.
 - Where a slot's life ends at the same place as another's starts, and the
   text has an instruction between the two that LLVM's builder folded away,
-  the two markers come in the other order: six functions in all below.
+  the two markers come in the other order: the functions counted below.
+- An address of a constant base folded as it is built stays a constant
+  expression, which simplifying the module after does not fold again:
+  where the text's `getelementptr inbounds %SableArrayHeader, ptr null, i32
+  0, i32 3` is an instruction, which `instsimplify` makes `inttoptr (i64 32
+  to ptr)`, the API's is the `getelementptr` as an operand of the `load`.
+  The two are the same address. Both are the SIL's, not the builder's: an
+  element read of an array known to be nil, after a check of its count that
+  always traps, so never run; in `-g` builds alone, where the SIL is not
+  optimised enough to drop it (four functions below).
 
 **The comparison.** `tools/llvm/compare-ir.py --api <library> <sable>
 <sable>` builds each part both ways with the same compiler, the new side with
@@ -4484,10 +4493,29 @@ build of this stage): `compiler/` built dev and release (15 units each) differs
 in one function and three functions, each the order of two lifetime markers
 above; the library's modules (`modules` and `targets`, each module's tests on
 all seven targets) in three functions, the same; the examples, as text and
-through the API, in none. The run was stopped before `debug`, `c` and
-`plugins`; of `debug`, an earlier build's run (before the phi's place and the
-order after an instruction were fixed) and checks of single programs after
-showed only the source and target above. Without the switch, every part is
+through the API, in none. Of `debug`, `c` and `plugins` (release build), 274
+files are alike and 4 differ, in six functions of 1.2 million: the
+library's tests built with `-g` of `Sable.Core` and `Sable.Text` in one
+function each, the order of two lifetime markers, and of
+`Sable.Concurrency` and `Sable.Configuration` in three and one, the address
+of a constant base above. The C conventions on all twelve targets, every
+example with debug information on all seven, and the hot, plugin and patch
+units (text either way) are alike. A debug build of the compiler, whose
+`LLVMVerifyModule` runs, built through the API each example for every target
+with and without `-g`, and each library module's tests for the host with and
+without `-g` (336 modules): LLVM found nothing broken.
+
+The `tests/compiler` files that write IR (64, `tools/compiler-tests.py`
+run with each `sable` that writes IR to its output run again with the
+switch, the two compared as `--api` compares): of 303 modules, 200 alike,
+and the 103 others each `dump ir --function`, a fragment LLVM cannot read
+alone. Dumped whole instead (121 modules), 98 are alike and 23 differ, each
+`dump ir --after-llvm`: the module optimised by LLVM, whose passes, handed a
+module that differs as above (a constant folded, a step named), name what
+they make and order the blocks they move otherwise. Each of the 23's
+functions has the same instructions; only the names of values and blocks,
+the order of blocks in one (`a-vector-search-loop-checks-no-load`) and the
+numbers of attribute groups differ. Without the switch, every part is
 the same to the byte as before this stage (`compare-ir.py`, 523 files), and
 emit of `compiler/` the same (39.2 and 39.7 s dev, 37.4 and 36.5 s release).
 

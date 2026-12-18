@@ -4607,7 +4607,8 @@ noted on #1199). ThinLTO's and LTO's links are lld's, whose own options set
 `tools/llvm/shim.cpp` has `SableLlvmTargetMachine2` for the next
 sable-llvm: a target machine with sections, `UseInitArray`, `EmitAddrsig`,
 the relocation model, the debugger tuning (`llvm::DebuggerKind`: LLDB on
-Apple's systems, GDB elsewhere, as clang's driver chooses) and
+every target, as clang's `-glldb`, where clang's driver would choose GDB
+off Apple's systems; CodeView is not tuned, and Windows is given the same) and
 `ObjectFilenameForDebug` (the object's path). The compiler looks it up
 without needing it (`LlvmApi.sableTargetMachine2`): where the library has
 it, every target machine is made by it, address-significance tables on ELF

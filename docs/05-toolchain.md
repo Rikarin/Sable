@@ -4587,14 +4587,31 @@ compiler's error rather than an object with no debug information.
 | Code model | the target's default (small) | the same, unset |
 | Frame pointers | none asked but macOS's `non-leaf` | `"frame-pointer"="non-leaf"` on macOS's functions |
 
-What neither the C API nor the shim sets, and so differs from clang's
-object: `UseInitArray` (an ELF object's constructors go in `.ctors`, not
-`.init_array`: Linux's start-up, untried here, may not run them, and the
-shim must set it before stage 7 is tried there), `EmitAddrsig` (no
+What neither the C API nor sable-llvm 23.1.5-1's shim sets, and so
+differs from clang's object: `UseInitArray`, `EmitAddrsig` (no
 `.llvm_addrsig`, which only identical-code folding reads), the debugger
-tuning, and on Windows the CodeView object name and command line clang
-writes (`-object-file-name`, `-gno-codeview-command-line`): an object's
-`S_OBJNAME` is empty.
+tuning, and on Windows the CodeView object name clang writes
+(`-object-file-name`; its command line clang leaves out,
+`-gno-codeview-command-line`): an object's `S_OBJNAME` is empty. Without
+`UseInitArray` an ELF object's constructors go in `.ctors`, which neither
+glibc's start-up nor lld runs: tried in Docker (below), a program's
+conformances were never registered and it stopped at its first open
+service. So until the shim sets it, `LlvmCompile.constructorsInInitArray`
+does what LLVM's printer of objects would: each entry of
+`llvm.global_ctors` becomes a private pointer in `.init_array` (or
+`.init_array.<priority>`), in the comdat of what it is kept with, in
+priority order, on the optimised module of an ELF object (a workaround,
+noted on #1199). ThinLTO's and LTO's links are lld's, whose own options set
+`UseInitArray`.
+
+`tools/llvm/shim.cpp` has `SableLlvmTargetMachine2` for the next
+sable-llvm: a target machine with sections, `UseInitArray`, `EmitAddrsig`,
+the relocation model, the debugger tuning (`llvm::DebuggerKind`: LLDB on
+Apple's systems, GDB elsewhere, as clang's driver chooses) and
+`ObjectFilenameForDebug` (the object's path). The compiler looks it up
+without needing it (`LlvmApi.sableTargetMachine2`): where the library has
+it, every target machine is made by it, address-significance tables on ELF
+and COFF as clang's `-faddrsig`, and the workaround above is not done.
 
 **The link.** A Windows program or DLL is linked by lld in the process
 (`SableLlvmLink`, `LlvmCompile.link`): the arguments clang's driver is given
@@ -4605,17 +4622,61 @@ finds Visual Studio's libraries and the Windows SDK itself. Any argument it
 does not know leaves the link to clang. ThinLTO's link is lld's own, in
 the process. The link runs in its directory as before: one at a time, the
 process's directory changed for it and back, since lld reads relative paths
-from it and a PDB names it (#686). Linux, macOS and WebAssembly links stay
-clang's: lld has their drivers (`ld.lld`, `ld64.lld`, `wasm-ld`), but the
-C runtime's start files, the system's libraries and the SDK's paths clang
-finds would have to be found here first (stage 9).
+from it and a PDB names it (#686).
+
+A Linux program, shared library or relocatable link is lld's too
+(`ld.lld`, `LlvmCompile.ldLldArguments`), on a Linux machine or with a
+sysroot: as clang 23's Gnu toolchain makes them (`clang -###` against a
+sysroot laid out as Ubuntu's): the emulation, `-pie` and the dynamic linker
+for a program, `-shared` or `-r`, glibc's `Scrt1.o`, `crti.o` and `crtn.o`
+and GCC's `crtbeginS.o` and `crtendS.o`, the directories given then the
+system's, `-plugin-opt=` for the link's optimiser where `-flto` is given
+(its processor, level, ThinLTO and sections), the rest in order with
+`-Wl,` taken off, then `libgcc`, `libgcc_s`, `-lpthread` for `-pthread`
+and `libc`. What it needs is found as clang finds it
+(`LinuxLinkFiles.find`): the newest GCC of a triple clang knows for the
+architecture under `usr/lib/gcc` or `usr/lib64/gcc`, the start files in
+the multiarch directory or `lib64`, and the dynamic linker; where any is
+missing (musl's systems among them), or an argument is one it does not
+know (`-static`), clang links as before. A distribution's clang may add
+options of its own (Ubuntu's `-z relro --build-id`); upstream's are what
+it follows.
+
+Tried in a container (`ubuntu:24.04`, its clang 18 and lld 18, the
+Linux `sable-llvm` of the release, the compiler built from this checkout
+in it): with every linker of the system moved away (GNU ld, gold, lld),
+`02-shapes`, `06-shop` and `12-mediator` built and linked in process,
+unoptimised and `-O2`, and print what their text builds print, byte for
+byte; a new package's dev and release builds (units, the standard
+library's archive, the link) build and run. With lld back, `-O2` programs link through
+ThinLTO in process; the system's `ld.lld` ran only for the probe that asks
+whether clang can link through it. There, with the switch,
+`codegen/native-tests.sb`, `codegen/arc-tests.sb` and
+`cli/llvm-library-tests.sb` fail only where the expected text is the text
+implementation's IR (13 of `arc-tests.sb`'s, 9 of them on Windows: the kind below). A
+package's release build with lld there stops: its library units are ThinLTO bitcode of LLVM 23, which the
+system's `llvm-ar` (Ubuntu's 18) cannot read to archive, and so do the
+release builds of `packages/`'s cases with the switch there. The archive
+stays the system's until stage 9.
+
+A macOS link is written the same way (`ld64.lld`,
+`LlvmCompile.ld64LldArguments`), from clang's Darwin toolchain and its
+`-###` on Windows, and has never run: the architecture, `-platform_version
+macos` with the oldest version built for and the SDK's (its
+`SDKSettings.json`), `-syslibroot`, `-dylib` or `-r`, `-lSystem` and
+compiler-rt's builtins. The SDK is the one given, SDKROOT's, or the Command
+Line Tools' or Xcode's (`AppleLinkFiles.find`); with none, with `-g` (after
+which clang's driver runs dsymutil), or with an argument it does not know,
+clang links. It is used only on a Mac host. WebAssembly's link stays
+clang's.
 
 **Still clang's with the switch** (stage 9): the runtime's C, compiled once
 and cached; `clang --version`, which keys the cache; the probe that gives
 the target's data layout and processor (`NativeTarget.describe`); the
 builtins' path; a hot program's, a plugin's and a patch's units, whose text
 the passes of stage 5 still go over (they are not moved onto the module
-yet); and every non-Windows link.
+yet); archives (`llvm-ar`); WebAssembly's link, and Linux's and macOS's
+where what they need is not found.
 
 **Measured** (the release build of `compiler/` from nothing, `-j 8`,
 `--timings`, Windows x64, i7-13700K, runs interleaved, wall time):
@@ -4630,10 +4691,36 @@ yet); and every non-Windows link.
 
 Each build makes the same `sable.exe` to the byte as the other of its kind.
 Emit is 9 s shorter (nothing printed); compiling 17 s less summed, the
-parse gone; the link 2 s longer in process. The peak doubles: `sable` now
-holds each unit's module until its task has compiled it, and the
-optimiser and lld run in it; the text build's figure leaves out its eight
-clangs and lld-link, which ran beside it.
+parse gone; the link 2 s longer in process.
+
+**Where the memory goes.** The peak that seemed to double does not: the
+text build's figure is `sable`'s alone, and leaves out the clangs and
+lld-link it starts. Measured again on 0.20.0 with every process of the
+build counted (a job object sampled every 200 ms, its peak working set and
+commit), `-j 8`, interleaved, with a comparison of IR running beside them:
+
+| | text | in process, before | in process, now |
+|---|---:|---:|---:|
+| Whole build | 244.2, 225.4 s | 225.3, 219.0 s | 224.2, 219.2 s |
+| emit | 45.3, 43.4 s | 32.6, 31.4 s | 33.3, 32.2 s |
+| link | 68.4, 67.6 s | 71.9, 70.0 s | 70.4, 70.8 s |
+| peak of `sable` alone | 4.61, 4.43 GB | 9.50, 9.64 GB | 9.43, 9.39 GB |
+| peak of all its processes | 9.38, 9.53 GB | 9.50, 9.64 GB | 9.43, 9.39 GB |
+| peak commit of all of them | 9.23, 9.34 GB | 9.44, 9.55 GB | 9.36, 9.33 GB |
+
+The peak, both ways, is the link: ThinLTO's backends, one a core (16
+here), each with a module and what it imports, 6.3 GB in process and
+7.2 GB in lld-link's and clang's processes, over the 2.2 to 3 GB `sable`
+holds then. While the units are compiled, `sable` in process peaks at 6.1
+GB where the text build's processes together reach 7.2 GB: a unit's module
+in LLVM's memory is no bigger than clang's of its text, and the text is
+not made. What `sable` holds as the link starts is 0.8 GB more in process
+(3.0 against 2.2 GB); it is not free heap (`HeapCompact` gives nothing
+back), and was not found. A module handed over now lets go of its builders
+and its tables of names, nodes and types (`LlvmNative.handOver`), which
+`sable` held until its task ran: 0.1 to 0.25 GB off the peak. The link's
+peak would fall with fewer ThinLTO backends (lld's `/opt:lldltojobs`), at
+the link's time, which the text build does not do either.
 
 **The tests with the switch** (the `tests/compiler` files that read IR or
 debug information, and `cli/llvm-library-tests.sb`): what fails is what
@@ -4666,7 +4753,7 @@ today.
 | 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
 | 5 (built but for the passes over the text, each of which says above why it waits for 6) | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 (built; hot programs, plugins and patches stay text) | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
-| 7 (built but for Linux's, macOS's and WebAssembly's links, and hot programs, plugins and patches) | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
+| 7 (built but for WebAssembly's link, archives, and hot programs, plugins and patches; Linux's link tried only in Docker, macOS's written and never run) | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
 | 8 | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
 | 9 | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |
 

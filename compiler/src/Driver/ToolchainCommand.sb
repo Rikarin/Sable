@@ -14,7 +14,7 @@ struct ToolchainCommand {
         let action = parsed.subcommand ?? ""
         let version = parsed.value("version") ?? ""
         if action == "list" {
-            return ToolchainCommand.list(home)
+            return ToolchainCommand.list(home, available: parsed.flag("available"))
         }
 
         if action == "install", let build = parsed.value("from") {
@@ -81,26 +81,129 @@ struct ToolchainCommand {
         return ToolCommands.badUsage("toolchain")
     }
 
-    static fn list(_ home: String) -> Int {
+    /// 'sable toolchain list [--available]': the toolchains installed,
+    /// this one first, and those pinned or the default that are not; with
+    /// '--available', then those released at SABLE_RELEASES (#1178). Where
+    /// those cannot be listed (no network, '--offline') it says so, as a
+    /// warning, and lists what is installed. With '--message-format json',
+    /// each a JSON object (docs/05 §5.1).
+    static fn list(_ home: String, available: Bool = false) -> Int {
         let pinned = Toolchains.pin(".")
         let pin = pinned?.version
         let standard = Toolchains.defaultVersion(home)
         let running = Toolchains.runningVersion
         let installed = Toolchains.installed(home)
-        Lines.out("\(running) (\(ToolchainCommand.marks(running, "this one", standard, pin)))")
+        let json = GlobalOptions.current.messageFormat == "json"
+        var listed: String[>..] = []
+        let say = { (version: String, directory: String?, first: String?, note: String?) in
+            listed.append(version)
+            if json {
+                let line = JsonLine()
+                line.string("type", "toolchain")
+                line.string("version", version)
+                if let place = directory {
+                    line.string("directory", place)
+                } else {
+                    line.null("directory")
+                }
+
+                line.boolean("installed", directory != none)
+                line.boolean("running", version == running)
+                line.boolean("default", version == standard)
+                line.boolean("pinned", version == pin)
+                Lines.out(line.build())
+                return
+            }
+
+            var marks = ToolchainCommand.marks(version, first, standard, pin)
+            if let more = note {
+                marks += marks.isEmpty ? more : ", " + more
+            }
+
+            let place = directory == none || version == running ? "" : "  \(directory!)"
+            Lines.out("\(version)\(marks.isEmpty ? "" : " (\(marks))")\(place)")
+        }
+
+        say(running, Toolchains.runningDirectory, "this one", none)
         for toolchain in installed {
             if toolchain.version != running {
-                let marks = ToolchainCommand.marks(toolchain.version, none, standard, pin)
-                Lines.out("\(toolchain.version)\(marks.isEmpty ? "" : " (\(marks))")  \(toolchain.directory)")
+                say(toolchain.version, toolchain.directory, none, none)
             }
         }
 
         if let found = pinned, found.version != running, !installed.contains(where: { $0.version == found.version }) {
-            Lines.out("\(found.version) (pinned by \(found.file)\(found.version == standard ? ", default" : ""), not installed)")
+            if json {
+                say(found.version, none, none, none)
+            } else {
+                Lines.out("\(found.version) (pinned by \(found.file)\(found.version == standard ? ", default" : ""), not installed)")
+                listed.append(found.version)
+            }
         }
 
         if let version = standard, version != running, version != pin, !installed.contains(where: { $0.version == version }) {
-            Lines.out("\(version) (default, not installed)")
+            say(version, none, none, "not installed")
+        }
+
+        if !available {
+            return 0
+        }
+
+        let releases = Toolchains.releases
+        var released: ReleasedToolchain[>..] = []
+        do {
+            released = try Toolchains.available(releases)
+        } catch {
+            Lines.error("warning: the released toolchains cannot be listed: \(error.message)")
+            return 0
+        }
+
+        if !json {
+            Lines.out("")
+            Lines.out("Released at \(releases):")
+        }
+
+        let platform = Toolchains.releasePlatform ?? "this platform"
+        for release in released {
+            let isInstalled = release.version == running || installed.contains(where: { $0.version == release.version })
+            if json {
+                let line = JsonLine()
+                line.string("type", "release")
+                line.string("version", release.version)
+                if let date = release.date {
+                    line.string("date", date)
+                } else {
+                    line.null("date")
+                }
+
+                line.boolean("build", release.hasBuild)
+                line.string("platform", platform)
+                if let notes = release.notes {
+                    line.string("notes", notes)
+                } else {
+                    line.null("notes")
+                }
+
+                line.boolean("installed", isInstalled)
+                Lines.out(line.build())
+                continue
+            }
+
+            var parts: String[>..] = [release.version]
+            if let date = release.date {
+                parts.append(date.utf8Count >= 10 ? date.slice(from: 0, to: 10) : date)
+            }
+
+            if isInstalled {
+                parts.append("installed")
+            } else if !release.hasBuild {
+                parts.append("no build for this platform")
+            }
+
+            if let notes = release.notes {
+                parts.append(notes)
+            }
+
+            Lines.out(parts.joined(separator: "  "))
         }
 
         return 0

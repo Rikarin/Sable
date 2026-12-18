@@ -76,31 +76,44 @@ struct ProgressDisplay {
 
 /// The line 'sable build' draws while its units compile: each unit a step
 /// once its clang is done, the binding of the program one before them; the
-/// unit being lowered and how many clangs run, after the counts.
+/// unit being lowered and how many clangs run, after the counts. Where
+/// messages are JSON, each step is an object instead (#1176):
+/// '{"type":"progress","what":"build","done":n,"total":m,"unit":...}'.
 @immutable
 final class BuildProgress {
-    let bar: ProgressBar
+    let bar: ProgressBar?
+    let total: Int
+    let done: Atomic<Int>
     let lowering: Mutex<String>
     let running: Atomic<Int>
 
-    init(_ bar: ProgressBar) {
+    init(_ bar: ProgressBar?, total: Int) {
         self.bar = bar
+        self.total = total
+        done = Atomic(0)
         lowering = Mutex("checking")
         running = Atomic(0)
     }
 
-    /// The line for a build of so many units, where one is drawn.
+    /// The line for a build of so many units, where one is drawn, or the
+    /// objects where messages are JSON.
     static fn start(units: Int) -> BuildProgress? {
+        if GlobalOptions.current.messageFormat == "json" {
+            let progress = BuildProgress(none, total: units + 1)
+            progress.say(0)
+            return progress
+        }
+
         guard let bar = ProgressDisplay.start(total: units + 1, label: "Building", message: "checking") else {
             return none
         }
 
-        return BuildProgress(bar)
+        return BuildProgress(bar, total: units + 1)
     }
 
     /// The program bound and checked.
     fn checked() {
-        bar.advance()
+        step()
     }
 
     /// A unit's lowering begun.
@@ -118,14 +131,38 @@ final class BuildProgress {
     /// A unit's clang ended: a step done.
     fn clangEnded() {
         running.subtract(1)
-        bar.advance()
+        step()
         refresh()
     }
 
+    fn step() {
+        let now = done.add(1) + 1
+        if let drawn = bar {
+            drawn.advance()
+        } else {
+            say(now)
+        }
+    }
+
     fn refresh() {
+        guard let drawn = bar else {
+            return
+        }
+
         let unit = lowering.withLock { $0 }
         let clangs = running.load()
-        bar.setMessage(clangs == 0 ? unit : "\(unit), clang \(clangs)")
+        drawn.setMessage(clangs == 0 ? unit : "\(unit), clang \(clangs)")
+    }
+
+    /// The object of a step.
+    fn say(_ count: Int) {
+        let json = JsonLine()
+        json.string("type", "progress")
+        json.string("what", "build")
+        json.number("done", count)
+        json.number("total", total)
+        json.string("unit", lowering.withLock { $0 })
+        Lines.out(json.build())
     }
 }
 

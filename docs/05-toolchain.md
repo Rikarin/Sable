@@ -21,12 +21,13 @@ sable check [--deny-warnings]      type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
-sable add <pkg>[@<ver>] [--dev]    add a dependency, update the lock
+sable add <pkg>[@<ver>] [--dev] [--path|--git] add a dependency, update the lock
 sable remove <pkg>
-sable update [pkg]                 re-resolve within semver bounds
+sable update [pkg] [--dry-run]     re-resolve within semver bounds
+sable outdated                     each dependency: locked, newest allowed, newest there is
 sable tree [--json] [--locked]     print the resolved dependency graph; with --json, for an editor
 sable publish [--dry-run]          publish to the registry
-sable search <query> [--json]      search the registry
+sable search <query> [--json]      search the registry; --versions: a package's every version
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin
@@ -59,10 +60,69 @@ refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 Every command also takes, before or after its name: `-q` (no status lines),
 `-v` (also the commands run, and why a build fell back to the whole program),
 `--color auto|always|never` (`auto` honours `NO_COLOR`), `--message-format
-human|json` (json: each diagnostic as one object a line on standard output —
-`severity`, `code`, `message`, `file`, `line`, `column`, `rendered` — for
-editors and CI), `-j <n>` and `--offline`; and `sable -V` prints the version.
+human|json` (json: every line on standard output one JSON object — each
+diagnostic, status line and line of the command's own output — for editors
+and CI; "JSON messages" below), `-j <n>` and `--offline`; and `sable -V` prints the version.
 None of them changes what a build produces.
+
+**A program run for an editor** (#1175). With `--message-format json`,
+`sable run` writes the object `{"type":"run","executable":<path>,
+"arguments":[...]}` on standard output as the program starts: every line
+after it there is the program's, its first one too, whatever it looks like,
+and every line before it the toolchain's. Its standard error is the
+program's alone throughout, as the toolchain's messages are on standard
+output. The program is run with `SABLE_LINE_BUFFERED=1`, which has the
+runtime write standard output as each line ends, as it does to a terminal,
+rather than when its buffer fills or the program ends (on Windows, whose C
+library has no line buffering, not buffered at all): an editor's console on
+a pipe shows each line as it is made, with no pseudoterminal and no change
+to the program. Any program may be run so: `SABLE_LINE_BUFFERED` (set to
+anything but `0`) is the runtime's, and `Console.flush()` writes what is
+held back where it is not set.
+
+**JSON messages** (#1176). With `--message-format json`, every line a
+command writes on standard output is one JSON object (or, for a command
+given `--json` whose answer is one document, that document on one line:
+`tree`, `search`, which `--message-format json` gives as if `--json` were
+given), and every line it would write to standard error is one too, on
+standard output: an editor reads one stream. `sable run`'s program is the
+exception after `{"type":"run",...}` (above); `sable test` writes its run's
+events, as `--json -` does (below); `dump`, `interpret`, `lsp`, `repl` and
+`debug` write what is theirs, as their help says. Each object has a `type`; a
+reader passes over a type, and a member, it does not know. What is added —
+a type, a member — is not a breaking change; what is renamed, removed or
+given another meaning is, and is said in the release's notes. The types:
+
+| `type` | from | members |
+|---|---|---|
+| `diagnostic` | any command | `severity` (`error`, `warning`, `info`, `note`), `code` (`S1234`, or null for one of the toolchain's own), `message`, `file`, `line`, `column`, and for the compiler's, `endLine`, `endColumn`, `related` (`[{file, line, column, endLine, endColumn, message}]`, the other places in its file it is about) and `fixes` (`[{title, edits: [{line, column, endLine, endColumn, text}]}]`, the changes that answer it, in its file); `rendered`, the text a person reads. Lines and columns from 1, columns in UTF-16 units, the end past the last character |
+| `message` | any command | `text`: a status line (`Compiling`, `Finished`) or a note |
+| `output` | any command | `text`: a line of a command's own output that has no shape of its own |
+| `progress` | `build`, `check`, `toolchain install` | `what` (`build`, `check`, `download <file>`), `done`, `total` (null where not known), and for `build`, `unit`, the one being compiled; units of a build, members checked, bytes downloaded |
+| `artifact` | `build`, `run` | `kind` (`executable`, `library`), `package`, `name`, `path` (whole), `profile`: what a build made, for an editor to run or debug |
+| `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
+| `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
+| `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
+| `target` | `target list` | `triple`, `release` (null for a sysroot no pin names), `state` (`installed`, `not installed`, `another sysroot`, `provided`), `directory` (or null) |
+| `tool` | `tool list` | `name`, `package`, `version`, `path` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `directory` |
+| `lint` | `lint --list` | `name`, `level` (the default), `code`, `description` |
+| `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
+| `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
+| `unformatted` | `fmt --check` | `file` |
+| `dependency` | `outdated` | §5.2.7 |
+| `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name); a line each `--refresh` |
+| `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `cancelled`, `calls` (`[{function, await}]`) |
+| `heap`, `retainer` | `diag heap` | a type's `typeName`, `objects`, `bytes`; with `--retained`, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
+
+`sable tree --json` adds `profiles` (`[{name, optLevel, debug}]`: `dev`,
+`release`, then the workspace's own) and, for each package,
+`declaredFeatures` (`[{name, enables}]`, each feature it declares) beside
+`features`, those turned on. A diagnostic a build kept from an earlier run
+(a unit's warnings, said again) carries what its text says, but neither its
+end nor its related places nor its fixes when that run's messages were
+human; a related place in another file is left out of `related`, as its
+file is not known where the text is made.
 
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,
@@ -626,7 +686,21 @@ Windows, where a link needs developer mode or an administrator, it is
 `bin/sable` beside it does the same in `sh`, for Git Bash, MSYS2 and
 Cygwin, which run no `.cmd` by its bare name.
 `uninstall` refuses the default, which would leave `bin/sable` running
-nothing. `pin` writes `sable-toolchain` at the workspace root, after which
+nothing. `list --available` (#1178) lists, after what is installed, each
+toolchain released where `install` downloads from, the newest first: its
+date, whether it has a build for this platform, and its notes' address, so
+that an editor can offer them. Where `$SABLE_RELEASES` is GitHub's (the
+default) they are read from GitHub's API for the repository's releases;
+from another server, its `releases.json`; from a directory, its
+`releases.json` or else its `v<version>` directories (with neither date
+nor notes). `releases.json` is a list in the shape GitHub's API writes
+(`tag_name`, `published_at`, `html_url`, `draft`, `assets` with each one's
+`name`; drafts are left out). Where they cannot be listed — no network,
+`--offline`, no such directory — a warning says why and what is installed
+is listed still, with exit status 0. With `--message-format json`, `list`
+writes an object for each toolchain and `install` one for each step of
+its download (§5.1, "JSON messages").
+`pin` writes `sable-toolchain` at the workspace root, after which
 the `sable` on the path hands every command there to the pinned toolchain —
 or stops, naming how to install it. A version that is not installed is an
 error naming `sable toolchain install <version>`, for `default` as for a
@@ -1018,6 +1092,41 @@ record. `sable remove` takes the entry out, with its line. When the
 list is not a literal (computed by a function, or concatenated), `sable add`
 does not guess: it prints the entry to add and the line of the expression that
 builds the list.
+
+`sable add util --git <url>` (#1177) writes `.git("util", "<url>")`, at the
+tip of the repository's default branch, or with `--tag`, `--branch` or
+`--rev` (one of them) `.git("util", "<url>", tag: "v1.2")`; `@<requirement>`
+adds `version:`. The lock file pins the commit, as for any git dependency
+(§5.2.4); `sable update util` moves a branch's (or the default branch's) to
+its tip now, saying `Updating util v0.1.0 (0ad5dffb -> ac3423e6)` where the
+version stays, and `sable add` again with another `--rev` or `--tag`
+replaces the entry; `sable remove util` takes it out. `sable update
+--dry-run` resolves as `update` does and says what would change, but writes
+no lock file.
+
+`sable search <package> --versions` lists every version the registry has of
+a package, the newest first, each yanked one marked; with `--json`, an array
+of `{"name", "version", "yanked"}`. `sable outdated` says, of each
+dependency of the package (or of every member, in a workspace at its root;
+`-p` names one), what its requirement asks for, what is locked, the newest
+version the requirement allows (`compatible`) and the newest there is
+(`latest`), yanked versions left out and a pre-release counted only where
+there is nothing else; of a git dependency, the commit locked and the one
+its branch or tag names now (both `compatible` and `latest`); of a path
+dependency, the version locked. The lock file is brought up to date first,
+as a build would. Where the registry cannot be reached, a warning says so
+and what is not known is `?`. With `--message-format json`, each dependency
+is an object (§5.1, "JSON messages"):
+
+```json
+{"type":"dependency","member":"app","name":"mathy","kind":"normal","source":"registry","requirement":"0.1","locked":"0.1.0","compatible":"0.1.5","latest":"0.2.0"}
+{"type":"dependency","member":"app","name":"util","kind":"normal","source":"git","git":"https://example.invalid/util","reference":"branch=main","locked":"0ad5dffb…","compatible":"ac3423e6…","latest":"ac3423e6…"}
+```
+
+`kind` is `normal`, `dev` or `build`; `source` is `registry`, `git` or
+`path`; `locked`, `compatible` and `latest` are null where they are not
+known (not locked, not reached, a path's), and `reference` (`tag=…`,
+`branch=…`, `rev=…`) where the manifest names none.
 
 ### 5.2.8 `Sable.Build` and editions
 

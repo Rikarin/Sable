@@ -1,0 +1,224 @@
+//@ run: lsp
+//@ stdin: lsp
+//@ view: lsp
+// Where a name is used, and renaming it, across a workspace and within a
+// package: every member that uses a package is searched (#1180).
+
+//=== references-and-rename-reach-every-member-of-a-workspace
+// 'app' depends on 'core'. Nothing is opened: the members are read from
+// disk. From core's declaration, app's uses are found; from app's use,
+// core's tests, benches and examples, which only core compiles.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}/ws","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+{"id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/ws/core/src/lib.sb"},"position":{"line":2,"character":10},"context":{"includeDeclaration":true}}}
+{"id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/ws/core/src/lib.sb"},"position":{"line":2,"character":10},"newName":"isTiny"}}
+{"id":4,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/ws/app/src/main.sb"},"position":{"line":6,"character":10},"context":{"includeDeclaration":true}}}
+{"id":5,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/ws/app/src/main.sb"},"position":{"line":6,"character":10},"newName":"isTiny"}}
+{"id":6,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/ws/core/src/lib.sb"},"position":{"line":6,"character":14},"context":{"includeDeclaration":false}}}
+{"id":7,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/ws/app/src/main.sb"},"position":{"line":5,"character":16},"newName":"Box"}}
+//--- ws/workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["core", "app"] }
+//--- ws/core/package.sb
+import Sable.Build
+
+let manifest = Package { name: "core", version: "0.1.0" }
+//--- ws/core/src/lib.sb
+module Core
+
+public fn isSmall(_ x: Int) -> Bool {
+    return x < 10
+}
+
+public struct Crate {
+    public let size: Int
+}
+//--- ws/core/tests/core-tests.sb
+module CoreTests
+
+import Core
+import Sable.Testing
+
+@test fn smallCrates() {
+    expect(isSmall(Crate(size: 1).size))
+}
+//--- ws/core/benches/small.sb
+module CoreBenches
+
+import Core
+
+fn measured() -> Bool {
+    return isSmall(Crate(size: 2).size)
+}
+//--- ws/core/examples/demo.sb
+import Core
+
+print(isSmall(Crate(size: 4).size))
+//--- ws/app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("core", "../core")] }
+//--- ws/app/src/main.sb
+module App
+
+import Core
+
+fn main() {
+    let crate = Crate(size: 3)
+    print(isSmall(crate.size))
+}
+
+//=== a-rename-that-would-make-the-program-wrong-is-refused
+// (#1181) 'isSmall' to 'both' would declare 'both(_:)' twice; the local
+// 'sum' to 'offset' would make 'offset' in its return name the local, not
+// the field, though it compiles. A free name is taken, its uses in a doc
+// comment's example and in its prose edited too.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open checks.sb
+{"id":2,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/checks.sb"},"position":{"line":8,"character":3},"newName":"both"}}
+{"id":3,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/checks.sb"},"position":{"line":20,"character":12},"newName":"offset"}}
+{"id":4,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/checks.sb"},"position":{"line":8,"character":3},"newName":"isLittle"}}
+{"id":5,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/checks.sb"},"position":{"line":20,"character":12},"newName":"running"}}
+//--- checks.sb
+module Checks
+
+/// Whether a number is small: `isSmall(_:)` says below ten, as
+/// `Checks.isSmall` and `isSmallish` do not.
+///
+/// ```sable
+/// assert(isSmall(3))
+/// ```
+fn isSmall(_ x: Int) -> Bool {
+    return x < 10
+}
+
+fn both(_ x: Int) -> Bool {
+    return x > 0 && isSmall(x)
+}
+
+struct Totals {
+    let offset: Int
+
+    fn total(_ values: Int[>..]) -> Int {
+        var sum = 0
+        for value in values {
+            sum += value
+        }
+
+        return sum + offset
+    }
+}
+
+//=== a-renames-names-in-prose-are-offered-apart
+// A client that takes annotated edits is given the names in prose to
+// confirm.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{"workspace":{"workspaceEdit":{"documentChanges":true,"changeAnnotationSupport":{"groupsOnLabel":true}}}}}} | -
+open prose.sb
+{"id":2,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/prose.sb"},"position":{"line":3,"character":3},"newName":"isLittle"}}
+//--- prose.sb
+module Prose
+
+/// Whether a number is small, as `isSmall(_:)` says.
+fn isSmall(_ x: Int) -> Bool {
+    return x < 10
+}
+
+//=== a-rename-says-what-a-generator-reads-that-it-cannot-edit
+// (#1181) The package's generator writes a function of the type its input
+// file names: the generated code names 'Report', but where in the input it
+// came from nothing says, so the rename says so.
+{"id":1,"method":"initialize","params":{"processId":null,"rootUri":"{case-uri}/app","capabilities":{}}} | -
+{"method":"initialized","params":{}}
+open app/src/main.sb
+wait {"method":"textDocument/publishDiagnostics","params":{"uri":"{case-uri}/app/src/main.sb","version":1}}
+{"id":2,"method":"textDocument/rename","params":{"textDocument":{"uri":"{case-uri}/app/src/main.sb"},"position":{"line":2,"character":14},"newName":"Summary"}}
+wait {"method":"window/showMessage"}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", generatorInputs: ["views"] }
+//--- app/views/row.view
+Report
+//--- app/src/main.sb
+module App
+
+public struct Report {
+    public let lines: Int
+}
+
+fn main() {
+    print(shown(Report(lines: 2)))
+}
+//--- app/generators/views.sb
+module Views
+
+import Sable.Generators
+import Sable.Text
+
+@generator("views", always: true)
+fn views(_ pkg: Package, into output: inout Output) {
+    let t = TextBuilder()
+    for input in pkg.inputs {
+        t.appendLine("public fn shown(_ value: \(input.text.trimmed())) -> Int => 1")
+    }
+
+    output.add(file: "Views.sb", t.build())
+}
+
+//=== go-to-type-and-the-implementations-of-a-requirement
+// (#1200) The type of a name, written or inferred, generic or not; the
+// references of a requirement with what implements it, when asked
+// ('context.implementations'), and those of an implementation with the
+// requirement; an outgoing call to the standard library says so.
+{"id":1,"method":"initialize","params":{"processId":null,"capabilities":{}}} | -
+open shapes.sb
+{"id":2,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":21,"character":8}}}
+{"id":3,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":22,"character":8}}}
+{"id":4,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":23,"character":8}}}
+{"id":5,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":3,"character":7},"context":{"includeDeclaration":true}}}
+{"id":6,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":3,"character":7},"context":{"includeDeclaration":true,"implementations":true}}}
+{"id":9,"method":"textDocument/references","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":9,"character":7},"context":{"includeDeclaration":false,"implementations":true},"workDoneToken":"refs-1"}}
+wait {"method":"$/progress","params":{"token":"refs-1","value":{"kind":"begin"}}}
+wait {"method":"$/progress","params":{"token":"refs-1","value":{"kind":"end"}}}
+// A local declared in a closure, used or not, written its type or not.
+{"id":10,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":29,"character":12}}}
+{"id":11,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":30,"character":12}}}
+{"id":7,"method":"textDocument/prepareCallHierarchy","params":{"textDocument":{"uri":"{case-uri}/shapes.sb"},"position":{"line":20,"character":3}}} | -
+{"id":8,"method":"callHierarchy/outgoingCalls","params":{"item":"{{7:result[0]}}"}} | result[].to.(name,detail,data)
+//--- shapes.sb
+module Shapes
+
+protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    let side: Int
+
+    fn area() -> Int => side * side
+}
+
+struct Box<T> {
+    let held: T
+}
+
+struct Circle: Shape {
+    fn area() -> Int => 3
+}
+
+fn main() {
+    let shape = Square(side: 2)
+    let boxed: Box<Square> = Box(held: shape)
+    let shapes = [shape]
+    print(shape.area() + boxed.held.area() + Circle().area() + shapes.count)
+}
+
+fn later() -> Int {
+    let make = { () -> Int in
+        let unused: Box<Circle> = Box(held: Circle())
+        let other = Circle()
+        return 1
+    }
+    return make()
+}

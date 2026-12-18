@@ -78,6 +78,7 @@ struct LanguageProjects {
             project.generate = { trees, others in PackageGenerators.forEditor(graph, name, trees, others) }
             project.generatorAttributes = attributes.types
             project.generatorMemberAttributes = attributes.members
+            project.generatorInputs = member.manifest.generatorInputs.map { Path.join(member.directory, $0) }
             // Nothing of lib/ is built by a command, so no other lints it.
             project.linted = PackageLints.own(member).isEmpty ? none : PackageFiles(member)
             projects.append(project)
@@ -146,6 +147,67 @@ struct LanguageProjects {
                     projects.append(snapshot)
                 }
             }
+        }
+
+        projects.append(contentsOf: LanguageProjects.dependenciesOf(workspace, graph))
+        return projects
+    }
+
+    /// The packages the members depend on, path, registry or git, each a
+    /// project of the files under its 'src/' (#1172): a file of one the
+    /// editor opens (definition leads there) is compiled with the rest of
+    /// its package and what that depends on, as its dependents compile it,
+    /// so that the names of its other files resolve.
+    static fn dependenciesOf(_ workspace: Workspace, _ graph: PackageGraph) -> LanguageProject[>..] {
+        var memberNames = Set<String>()
+        for member in workspace.members {
+            memberNames.insert(member.name)
+        }
+
+        var names: String[>..] = []
+        for (name, _) in graph.packages {
+            if !memberNames.contains(name) {
+                names.append(name)
+            }
+        }
+
+        names.sort(by: { compareText($0, $1) < 0 })
+        var projects: LanguageProject[>..] = []
+        for name in names {
+            let own = graph.packages[name]!
+            let attributes = PackageGenerators.attributesFor(graph, own)
+            let features = LanguageProjects.ordered(own.features)
+            let sources = own.pkg.librarySources()
+            var files = sources.map { LanguageProjectFile($0, features, attributes.types, attributes.members) }
+            var seen = Set([name])
+            for start in own.dependencies {
+                for pkg in graph.closure(start) {
+                    if !seen.insert(pkg.name) {
+                        continue
+                    }
+
+                    let (types, members) = PackageGenerators.attributesFor(graph, pkg)
+                    for path in pkg.pkg.librarySources() {
+                        files.append(LanguageProjectFile(path, LanguageProjects.ordered(pkg.features), types, members))
+                    }
+                }
+            }
+
+            let project = LanguageProject(name, own.pkg.directory, features, files)
+            project.isDependency = true
+            project.claims = Path.join(own.pkg.directory, "src")
+            project.generatorAttributes = attributes.types
+            project.generatorMemberAttributes = attributes.members
+            let library = Set(sources.map { LspWorkspace.fullPath($0) })
+            project.generate = { trees, others in
+                let mine = others.filter { other in
+                    library.contains(LspWorkspace.fullPath(other.path)) && !trees.contains(where: { $0 === other })
+                }
+
+                return PackageGenerators.forEditor(graph, name, [trees, mine].flatMap { $0 }, others)
+            }
+
+            projects.append(project)
         }
 
         return projects

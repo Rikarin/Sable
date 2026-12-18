@@ -32,6 +32,10 @@ struct PendingDiagnostic {
     var column: Int = 0
     var rendered: String[>..] = []
 
+    /// What its text does not say (LibraryGenerators.places): the members
+    /// of a JSON object.
+    var places: String? = none
+
     init(_ severity: String, _ code: String, _ message: String) {
         self.severity = severity
         self.code = code
@@ -105,6 +109,16 @@ final class LineWriter {
                 return
             }
 
+            if line.hasPrefix(LibraryGenerators.jsonMarker) {
+                let object = line.slice(from: LibraryGenerators.jsonMarker.utf8Count, to: line.utf8Count)
+                if object.utf8Count > 2 {
+                    pendingLine.places = object.slice(from: 1, to: object.utf8Count - 1)
+                }
+
+                diagnostic = pendingLine
+                return
+            }
+
             if JsonMessageWriter.isExcerpt(line) || line.hasPrefix("   = ") {
                 pendingLine.rendered.append(line)
                 diagnostic = pendingLine
@@ -122,8 +136,19 @@ final class LineWriter {
             return
         }
 
+        // The command's own output: a line of JSON as it is, one of text an
+        // object of type "output" (#1176), so that every line is one; an
+        // empty one is left out.
         if passThrough {
-            LineWriter.writeOut(line)
+            if JsonMessageWriter.isJson(line) {
+                LineWriter.writeOut(line)
+            } else if !line.isEmpty {
+                let output = JsonLine()
+                output.string("type", "output")
+                output.string("text", line)
+                LineWriter.writeOut(output.build())
+            }
+
             return
         }
 
@@ -166,6 +191,9 @@ final class LineWriter {
             json.string("file", file)
             json.number("line", pendingLine.line)
             json.number("column", pendingLine.column)
+            if let more = pendingLine.places {
+                json.members(more)
+            }
         }
 
         var rendered = ""
@@ -213,6 +241,36 @@ final class JsonLine {
     fn null(_ name: String) {
         key(name)
         text += "null"
+    }
+
+    fn boolean(_ name: String, _ value: Bool) {
+        key(name)
+        text += value ? "true" : "false"
+    }
+
+    /// An array of strings.
+    fn strings(_ name: String, _ values: String[:]) {
+        key(name)
+        text += "["
+        for (i, value) in values.enumerated() {
+            text += (i == 0 ? "" : ",") + JsonText.relaxedQuoted(value)
+        }
+
+        text += "]"
+    }
+
+    /// Members of an object written as JSON already, without its braces.
+    fn members(_ json: String) {
+        if !json.isEmpty {
+            text += (text == "{" ? "" : ",") + json
+        }
+    }
+
+    /// A value written as JSON already: an object or an array a JsonLine
+    /// or JsonText made.
+    fn raw(_ name: String, _ json: String) {
+        key(name)
+        text += json
     }
 
     fn build() -> String {
@@ -305,6 +363,12 @@ struct JsonMessageWriter {
         }
 
         return none
+    }
+
+    /// Whether a line is JSON a command wrote: an object, or an array
+    /// ('search --json'), on one line.
+    static fn isJson(_ line: String) -> Bool {
+        return (line.hasPrefix("{") && line.hasSuffix("}")) || (line.hasPrefix("[") && line.hasSuffix("]"))
     }
 
     /// '^\s*--> (.+):(\d+):(\d+)$'
@@ -501,5 +565,64 @@ struct TextScan {
         }
 
         return value
+    }
+}
+
+/// The steps of something long, where messages are JSON (#1176, #1178):
+/// '{"type":"progress","what":...,"done":n,"total":m}', for an editor's
+/// progress bar, 'total' null where it is not known. Of bytes, a step is
+/// said once it is a hundredth of the total on (a MiB where none is known),
+/// and the last always; of units, each. Nothing is said in human messages,
+/// where ProgressDisplay draws a bar on a terminal.
+final class ProgressMessages {
+    let what: String
+    let total: Int?
+    let bytes: Bool
+    let on: Bool
+    var said: Int = -1
+
+    init(_ what: String, total: Int?, bytes: Bool = true) {
+        self.what = what
+        self.total = total
+        self.bytes = bytes
+        on = GlobalOptions.current.messageFormat == "json"
+    }
+
+    /// So much done.
+    fn done(_ count: Int) {
+        if !on {
+            return
+        }
+
+        var step = 1
+        if bytes {
+            step = total.map { $0 / 100 > 1 ? $0 / 100 : 1 } ?? 1 << 20
+        }
+
+        if said < 0 || count - said >= step {
+            say(count)
+        }
+    }
+
+    /// All of it done: 'count', said unless it was.
+    fn end(_ count: Int) {
+        if on && said != count {
+            say(count)
+        }
+    }
+
+    fn say(_ count: Int) {
+        said = count
+        let json = JsonLine()
+        json.string("type", "progress")
+        json.string("what", what)
+        json.number("done", count)
+        if let all = total {
+            json.number("total", all)
+        } else {
+            json.null("total")
+        }
+
+        Lines.out(json.build())
     }
 }

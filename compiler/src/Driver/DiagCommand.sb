@@ -204,13 +204,32 @@ struct DiagCommand {
     static fn counters(_ pid: Int, _ refresh: F64?) throws(DiagUnavailable) -> Int {
         while true {
             let counters = DiagCommand.parseCounters(try DiagCommand.ask(pid, "counters"))
-            Lines.out("Sable program \(pid)")
-            DiagCommand.writeCounters(counters)
+            let json = GlobalOptions.current.messageFormat == "json"
+            if json {
+                // A line each time (#1176): the counters by name.
+                let values = JsonLine()
+                for counter in counters {
+                    values.number(counter.name, counter.value)
+                }
+
+                let line = JsonLine()
+                line.string("type", "counters")
+                line.number("pid", pid)
+                line.raw("counters", values.build())
+                Lines.out(line.build())
+            } else {
+                Lines.out("Sable program \(pid)")
+                DiagCommand.writeCounters(counters)
+            }
+
             guard let seconds = refresh else {
                 return 0
             }
 
-            Lines.out("")
+            if !json {
+                Lines.out("")
+            }
+
             Thread.sleep(.seconds(seconds))
         }
     }
@@ -245,7 +264,44 @@ struct DiagCommand {
     }
 
     static fn tasks(_ pid: Int) throws(DiagUnavailable) -> Int {
-        DiagCommand.writeTasks(DiagCommand.parseTasks(try DiagCommand.ask(pid, "tasks")))
+        let tasks = DiagCommand.parseTasks(try DiagCommand.ask(pid, "tasks"))
+        if GlobalOptions.current.messageFormat != "json" {
+            DiagCommand.writeTasks(tasks)
+            return 0
+        }
+
+        // An object a task (#1176): 'number' -1 is main's; 'parent' and
+        // 'waitsFor' null for none; its calls, innermost first.
+        for task in tasks {
+            let line = JsonLine()
+            line.string("type", "task")
+            line.number("number", task.number)
+            if task.parent == -2 {
+                line.null("parent")
+            } else {
+                line.number("parent", task.parent)
+            }
+
+            line.string("state", task.state)
+            if task.waitsFor == -2 {
+                line.null("waitsFor")
+            } else {
+                line.number("waitsFor", task.waitsFor)
+            }
+
+            line.boolean("cancelled", task.cancelled)
+            var calls: String[>..] = []
+            for (function, at) in task.calls {
+                let call = JsonLine()
+                call.string("function", function)
+                call.number("await", at)
+                calls.append(call.build())
+            }
+
+            line.raw("calls", "[" + calls.joined(separator: ",") + "]")
+            Lines.out(line.build())
+        }
+
         return 0
     }
 
@@ -401,8 +457,62 @@ struct DiagCommand {
             return 1
         }
 
-        DiagCommand.writeHeap(answer)
+        if GlobalOptions.current.messageFormat == "json" {
+            DiagCommand.writeHeapJson(answer)
+        } else {
+            DiagCommand.writeHeap(answer)
+        }
+
         return 0
+    }
+
+    /// The heap as objects (#1176): '{"type":"heap","typeName":...,
+    /// "objects":n,"bytes":n}' a type, then with '--retained' '{"type":
+    /// "retainer","retained":n,"own":n,"path":[{"typeName":...,"field":
+    /// ...}]}' for each object that keeps the most alive.
+    static fn writeHeapJson(_ answer: String) {
+        var lines: String[>..][>..] = []
+        for line in answer.split(separator: '\n') {
+            if !line.isEmpty {
+                lines.append(line.split(separator: '\t'))
+            }
+        }
+
+        var bytes: Dictionary<String, Int> = [:]
+        for parts in lines {
+            if parts.count == 3 && parts[0] == "bytes" {
+                bytes[parts[1]] = DiagCommand.parseSigned(parts[2]) ?? 0
+            }
+        }
+
+        for parts in lines {
+            if parts.count == 3 && parts[0] == "type" {
+                let line = JsonLine()
+                line.string("type", "heap")
+                line.string("typeName", parts[2])
+                line.number("objects", DiagCommand.parseSigned(parts[1]) ?? 0)
+                line.number("bytes", bytes[parts[2]] ?? 0)
+                Lines.out(line.build())
+            } else if parts.count >= 5 && parts[0] == "retainer" {
+                var steps: String[>..] = []
+                var step = 3
+                while step < parts.count {
+                    let place = JsonLine()
+                    place.string("typeName", parts[step])
+                    let field = step + 1 < parts.count ? parts[step + 1] : ""
+                    PackageOperations.optional(place, "field", field.isEmpty ? none : field)
+                    steps.append(place.build())
+                    step += 2
+                }
+
+                let line = JsonLine()
+                line.string("type", "retainer")
+                line.number("retained", DiagCommand.parseSigned(parts[1]) ?? 0)
+                line.number("own", DiagCommand.parseSigned(parts[2]) ?? 0)
+                line.raw("path", "[" + steps.joined(separator: ",") + "]")
+                Lines.out(line.build())
+            }
+        }
     }
 
     static fn writeHeap(_ answer: String) {

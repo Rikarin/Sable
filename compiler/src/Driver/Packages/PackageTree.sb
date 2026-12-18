@@ -17,7 +17,8 @@ struct PackageTree {
         options.locked = parsed.flag("locked")
         do {
             let workspace = try PackageCommand.loadWorkspace()
-            let text = parsed.flag("json") ? try PackageTree.json(workspace, members, options) : try PackageTree.tree(workspace, members, options)
+            let json = parsed.flag("json") || GlobalOptions.current.messageFormat == "json"
+            let text = json ? try PackageTree.json(workspace, members, options) : try PackageTree.tree(workspace, members, options)
             var output = StandardOutput()
             output.write(text)
             return 0
@@ -58,10 +59,36 @@ struct PackageTree {
     /// graph, with what it depends on, so a dependency can be expanded.
     static fn json(_ workspace: Workspace, _ packageNames: String[>..], _ options: ResolveOptions = ResolveOptions()) throws(PackageError) -> String {
         let graph = try PackageGraph.resolve(workspace, options)
-        let json = JsonText()
+        let json = JsonText(compact: GlobalOptions.current.messageFormat == "json")
         json.startObject()
         json.string("root", workspace.root)
         json.string("lock", workspace.lockPath)
+
+        // The profiles a build may be asked for (#1176): 'dev' and
+        // 'release', then the workspace's own, by name.
+        json.startArray("profiles")
+        var profiles: Profile[>..] = [workspace.rootManifest.dev, workspace.rootManifest.release]
+        var named: String[>..] = []
+        for (name, _) in workspace.rootManifest.profiles {
+            if name != "dev" && name != "release" {
+                named.append(name)
+            }
+        }
+
+        named.sort()
+        for name in named {
+            profiles.append(workspace.rootManifest.profiles[name]!)
+        }
+
+        for profile in profiles {
+            json.startObject()
+            json.string("name", profile.name)
+            json.string("optLevel", profile.optLevel)
+            json.boolean("debug", profile.debug)
+            json.endObject()
+        }
+
+        json.endArray()
         json.startArray("members")
         for member in try PackageBuilder.selected(workspace, packageNames) {
             let root = graph.packages[member.name]!
@@ -109,6 +136,29 @@ struct PackageTree {
             json.startArray("features")
             for feature in resolved.features {
                 json.stringValue(feature)
+            }
+
+            json.endArray()
+
+            // Each feature the package declares and what it turns on
+            // (#1176), by name: 'features' above are those turned on.
+            json.startArray("declaredFeatures")
+            var declared: String[>..] = []
+            for (feature, _) in resolved.pkg.manifest.features {
+                declared.append(feature)
+            }
+
+            declared.sort()
+            for feature in declared {
+                json.startObject()
+                json.string("name", feature)
+                json.startArray("enables")
+                for enabled in resolved.pkg.manifest.features[feature] ?? [] {
+                    json.stringValue(enabled)
+                }
+
+                json.endArray()
+                json.endObject()
             }
 
             json.endArray()

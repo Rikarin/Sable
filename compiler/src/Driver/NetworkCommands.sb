@@ -16,7 +16,7 @@ import Sable.IO
 struct NetworkCommands {
     /// The command's exit code; none for a command that is not one of these.
     static fn dispatch(_ name: String, _ parsed: ParsedArguments) -> Int? {
-        let ours = ["new", "init", "add", "remove", "update", "vendor", "publish", "yank", "search", "login", "logout", "owner", "install", "uninstall", "registry"]
+        let ours = ["new", "init", "add", "remove", "update", "outdated", "vendor", "publish", "yank", "search", "login", "logout", "owner", "install", "uninstall", "registry"]
         if !ours.contains(name) {
             return none
         }
@@ -67,9 +67,31 @@ struct NetworkCommands {
             let wanted = parsed.value("dependency") ?? ""
             let dev = parsed.flag("dev")
             let path = parsed.value("path")
+            // '--tag', '--branch' or '--rev': one, and only with '--git'.
+            let references = parsed.occurrences(["tag", "branch", "rev"])
+            if references.count > 1 || (!references.isEmpty && !parsed.contains("git")) {
+                return none
+            }
+
+            let reference = references.first.map { GitReference(kind: $0.name, value: $0.value ?? "") }
+            let git = parsed.value("git").map { (url: $0, reference: reference) }
             return NetworkCommands.guarded {
                 let workspace = try PackageCommand.loadWorkspace()
-                try PackageOperations.add(workspace, try PackageOperations.member(workspace, member), wanted, dev, path)
+                try PackageOperations.add(workspace, try PackageOperations.member(workspace, member), wanted, dev, path, git: git)
+            }
+        }
+
+        if name == "outdated" {
+            return NetworkCommands.guarded {
+                let workspace = try PackageCommand.loadWorkspace()
+                var members = workspace.members
+                if let named = member {
+                    members = [try workspace.member(named)]
+                } else if let current = workspace.current {
+                    members = [current]
+                }
+
+                try PackageOperations.outdated(workspace, members)
             }
         }
 
@@ -83,9 +105,14 @@ struct NetworkCommands {
 
         if name == "update" {
             let named = parsed.values("packages")
+            let dryRun = parsed.flag("dry-run")
             return NetworkCommands.guarded {
-                if (try PackageOperations.update(try PackageCommand.loadWorkspace(), named)).isEmpty {
+                if (try PackageOperations.update(try PackageCommand.loadWorkspace(), named, dryRun: dryRun)).isEmpty {
                     Lines.error("    Nothing to update")
+                }
+
+                if dryRun {
+                    Lines.error("    Dry run: \(Workspace.lockName) was not written")
                 }
             }
         }
@@ -138,16 +165,47 @@ struct NetworkCommands {
             }
 
             let query = parsed.values("query").joined(separator: " ")
-            let json = parsed.flag("json")
+            let json = parsed.flag("json") || GlobalOptions.current.messageFormat == "json"
+            let versions = parsed.flag("versions")
             return NetworkCommands.guarded {
                 let registry = try NetworkCommands.registryHere(location)
                 if !registry.isAvailable {
                     throw PackageError(registry.whyUnavailable)
                 }
 
+                if versions {
+                    var all = try registry.entries(query)
+                    if all.isEmpty {
+                        throw PackageError("the registry has no package called '\(query)'")
+                    }
+
+                    all.sort(by: { $0.version > $1.version })
+                    if json {
+                        let written = JsonText(compact: GlobalOptions.current.messageFormat == "json")
+                        written.open(none, "[")
+                        for entry in all {
+                            written.startObject()
+                            written.string("name", entry.name)
+                            written.string("version", entry.version.toString())
+                            written.boolean("yanked", entry.yanked)
+                            written.endObject()
+                        }
+
+                        written.endArray()
+                        Lines.out(written.text.build())
+                        return
+                    }
+
+                    for entry in all {
+                        Lines.out("\(entry.name) = \"\(entry.version)\"\(entry.yanked ? "    # yanked" : "")")
+                    }
+
+                    return
+                }
+
                 let hits = try registry.search(query, limit)
                 if json {
-                    let written = JsonText()
+                    let written = JsonText(compact: GlobalOptions.current.messageFormat == "json")
                     written.open(none, "[")
                     for hit in hits {
                         written.startObject()

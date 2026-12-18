@@ -55,10 +55,11 @@ struct PackageOperations {
         throw PackageError("this is a workspace of several packages: say which with -p <member>")
     }
 
-    /// 'sable add <pkg>[@<req>] [--dev] [--path <dir>]': writes the
-    /// dependency into the manifest, and resolves to bring the lock file up
-    /// to date. Undone when it does not resolve.
-    static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ dev: Bool, _ path: String?) throws(PackageError) {
+    /// 'sable add <pkg>[@<req>] [--dev] [--path <dir> | --git <url>
+    /// [--tag|--branch|--rev <name>]]': writes the dependency into the
+    /// manifest, and resolves to bring the lock file up to date, which pins
+    /// a git dependency's commit. Undone when it does not resolve.
+    static fn add(_ workspace: Workspace, _ member: LocalPackage, _ specification: String, _ dev: Bool, _ path: String?, git: (url: String, reference: GitReference?)? = none) throws(PackageError) {
         let (name, requirementText) = PackageOperations.splitSpecification(specification)
         if !Manifest.isValidPackageName(name) {
             throw PackageError("'\(name)' is not a package name")
@@ -74,7 +75,17 @@ struct PackageOperations {
         }
 
         var element = ""
-        if let given = path {
+        if let repository = git {
+            if path != none {
+                throw PackageError("a dependency is at a path or in a git repository, not both: give --path or --git")
+            }
+
+            if !GitSource.isUrl(repository.url) {
+                throw PackageError("'\(repository.url)' is not a git repository: a URL (https://, ssh://, git://, file://) or user@host:path")
+            }
+
+            element = SableManifestEditor.gitElement(name, repository.url, repository.reference, requirement?.text)
+        } else if let given = path {
             let directory = NativeBuild.fullPath(Path.join(member.directory, given))
             if !ManifestFiles.exists(directory) {
                 throw PackageError("there is no \(ManifestFiles.packageFile) in '\(directory)'")
@@ -136,7 +147,14 @@ struct PackageOperations {
             throw error
         }
 
-        GlobalOptions.status("      Adding \(name) \(path != none ? "(path \(path!))" : requirement!.text) to \(dev ? "dev-dependencies" : "dependencies")")
+        var what = requirement?.text ?? ""
+        if let repository = git {
+            what = "(git \(repository.url)\(repository.reference.map { " \($0.kind) \($0.value)" } ?? ""))"
+        } else if let given = path {
+            what = "(path \(given))"
+        }
+
+        GlobalOptions.status("      Adding \(name) \(what) to \(dev ? "dev-dependencies" : "dependencies")")
     }
 
     /// 'sable remove <pkg>': takes the dependency out of the manifest and
@@ -165,21 +183,25 @@ struct PackageOperations {
         }
     }
 
-    /// 'sable update [pkg]': re-resolves within the manifests' bounds,
-    /// ignoring what the lock file chose. Returns the changes.
-    static fn update(_ workspace: Workspace, _ packages: String[>..]) throws(PackageError) -> String[>..] {
+    /// 'sable update [pkg] [--dry-run]': re-resolves within the manifests'
+    /// bounds, ignoring what the lock file chose, and with '--dry-run'
+    /// writes no lock file. Returns the changes: a version, or a git
+    /// dependency's commit.
+    static fn update(_ workspace: Workspace, _ packages: String[>..], dryRun: Bool = false) throws(PackageError) -> String[>..] {
         let before = try LockFile.load(workspace.lockPath)
         var wanted = Set<String>()
         for name in packages {
             wanted.insert(name)
         }
 
-        let graph = try PackageGraph.resolve(workspace, ResolveOptions(update: wanted))
+        let graph = try PackageGraph.resolve(workspace, ResolveOptions(update: wanted, dryRun: dryRun))
         var changes: String[>..] = []
         var old: Dictionary<String, Version> = [:]
+        var oldSources: Dictionary<String, String> = [:]
         if let held = before {
             for pkg in held.packages {
                 old[pkg.name] = pkg.version
+                oldSources[pkg.name] = pkg.source
             }
         }
 
@@ -187,6 +209,8 @@ struct PackageOperations {
             if let version = old[pkg.name] {
                 if version != pkg.version {
                     changes.append("    Updating \(pkg.name) v\(version) -> v\(pkg.version)")
+                } else if let was = oldSources[pkg.name].flatMap({ GitCheckout.parse($0) }), let now = GitCheckout.parse(pkg.source), was.commit != now.commit {
+                    changes.append("    Updating \(pkg.name) v\(version) (\(PackageOperations.short(was.commit)) -> \(PackageOperations.short(now.commit)))")
                 }
             } else {
                 changes.append("      Adding \(pkg.name) v\(pkg.version)")
@@ -210,6 +234,161 @@ struct PackageOperations {
         }
 
         return changes
+    }
+
+    /// A commit as people read one.
+    static fn short(_ commit: String) -> String => commit.utf8Count <= 8 ? commit : commit.slice(from: 0, to: 8)
+
+    /// 'sable outdated' (#1177): for each dependency of the members, what
+    /// is locked beside the newest its requirement allows and the newest
+    /// there is (yanked versions left out, a pre-release only where there
+    /// is nothing else); for a git dependency, the commit locked beside the
+    /// one its branch or tag (or default branch) names now. The lock file is
+    /// brought up to date first, as a build would. A line each, or with
+    /// '--message-format json' an object each (docs/05 §5.1).
+    static fn outdated(_ workspace: Workspace, _ members: LocalPackage[>..]) throws(PackageError) {
+        let graph = try PackageGraph.resolve(workspace)
+        let registry = try PackageEnvironment.registryFor(workspace)
+        let git = GitCheckouts(PackageEnvironment.cacheDirectory, none, Set())
+        let json = GlobalOptions.current.messageFormat == "json"
+        var rows: String[][>..] = []
+        var unreachable: String? = none
+        for member in members {
+            let kinds = [("normal", member.manifest.dependencies), ("dev", member.manifest.devDependencies), ("build", member.manifest.buildDependencies)]
+            for (kind, dependencies) in kinds {
+                for dependency in dependencies {
+                    let locked = graph.lock.find(dependency.name)
+                    let line = JsonLine()
+                    line.string("type", "dependency")
+                    line.string("member", member.name)
+                    line.string("name", dependency.name)
+                    line.string("kind", kind)
+                    var row = [member.name, dependency.name, "", "", "", ""]
+                    if let url = dependency.git {
+                        line.string("source", "git")
+                        line.string("git", url)
+                        if let reference = dependency.reference {
+                            line.string("reference", reference.description)
+                        } else {
+                            line.null("reference")
+                        }
+
+                        let commit = locked.flatMap { GitCheckout.parse($0.source) }?.commit
+                        var newest: String? = none
+                        do {
+                            newest = try git.resolve(dependency.name, url, dependency.reference)
+                        } catch {
+                            unreachable = unreachable ?? error.message
+                        }
+
+                        PackageOperations.optional(line, "locked", commit)
+                        PackageOperations.optional(line, "compatible", newest)
+                        PackageOperations.optional(line, "latest", newest)
+                        row[2] = dependency.reference?.description ?? "default branch"
+                        row[3] = commit.map { PackageOperations.short($0) } ?? "-"
+                        row[4] = newest.map { PackageOperations.short($0) } ?? "?"
+                        row[5] = row[4]
+                    } else if dependency.path != none {
+                        line.string("source", "path")
+                        PackageOperations.optional(line, "requirement", dependency.version?.text)
+                        PackageOperations.optional(line, "locked", locked.map { "\($0.version)" })
+                        line.null("compatible")
+                        line.null("latest")
+                        row[2] = "path"
+                        row[3] = locked.map { "\($0.version)" } ?? "-"
+                        row[4] = "-"
+                        row[5] = "-"
+                    } else {
+                        line.string("source", "registry")
+                        let requirement = dependency.requirement
+                        line.string("requirement", requirement.text)
+                        var compatible: Version? = none
+                        var latest: Version? = none
+                        if registry.isAvailable {
+                            let entries = try registry.entries(dependency.name)
+                            compatible = PackageOperations.newest(entries.filter { requirement.matches($0.version) })
+                            latest = PackageOperations.newest(entries)
+                        } else {
+                            unreachable = unreachable ?? registry.whyUnavailable
+                        }
+
+                        PackageOperations.optional(line, "locked", locked.map { "\($0.version)" })
+                        PackageOperations.optional(line, "compatible", compatible.map { "\($0)" })
+                        PackageOperations.optional(line, "latest", latest.map { "\($0)" })
+                        row[2] = requirement.text
+                        row[3] = locked.map { "\($0.version)" } ?? "-"
+                        row[4] = compatible.map { "\($0)" } ?? "?"
+                        row[5] = latest.map { "\($0)" } ?? "?"
+                    }
+
+                    if json {
+                        Lines.out(line.build())
+                    } else {
+                        rows.append(row)
+                    }
+                }
+            }
+        }
+
+        if let why = unreachable {
+            Lines.error("warning: what is newest is not known of every dependency: \(why)")
+        }
+
+        if json || rows.isEmpty {
+            return
+        }
+
+        // A table, its columns as wide as their widest cell: the member's
+        // only where there are several.
+        var table: String[][>..] = [["member", "name", "requirement", "locked", "compatible", "latest"]]
+        table.append(contentsOf: rows)
+        let first = members.count > 1 ? 0 : 1
+        var widths: Int[>..] = [0, 0, 0, 0, 0, 0]
+        for cells in table {
+            for i in first..<6 {
+                widths[i] = cells[i].count > widths[i] ? cells[i].count : widths[i]
+            }
+        }
+
+        for cells in table {
+            var text = ""
+            for i in first..<6 {
+                text += i == 5 ? cells[i] : LintCommand.padded(cells[i], widths[i] + 2)
+            }
+
+            Lines.out(text)
+        }
+    }
+
+    /// The newest version of the entries that is not yanked: a release
+    /// where there is one, else a pre-release.
+    static fn newest(_ entries: IndexEntry[:]) -> Version? {
+        var release: Version? = none
+        var any: Version? = none
+        for entry in entries {
+            if entry.yanked {
+                continue
+            }
+
+            if any == none || entry.version > any! {
+                any = entry.version
+            }
+
+            if !entry.version.isPreRelease && (release == none || entry.version > release!) {
+                release = entry.version
+            }
+        }
+
+        return release ?? any
+    }
+
+    /// A member that is a string, or null.
+    static fn optional(_ line: JsonLine, _ name: String, _ value: String?) {
+        if let text = value {
+            line.string(name, text)
+        } else {
+            line.null(name)
+        }
     }
 
     /// What 'sable publish' uploads: the package's files in a deterministic

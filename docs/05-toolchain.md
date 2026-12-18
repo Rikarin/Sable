@@ -21,12 +21,13 @@ sable check [--deny-warnings]      type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
-sable add <pkg>[@<ver>] [--dev]    add a dependency, update the lock
+sable add <pkg>[@<ver>] [--dev] [--path|--git] add a dependency, update the lock
 sable remove <pkg>
-sable update [pkg]                 re-resolve within semver bounds
+sable update [pkg] [--dry-run]     re-resolve within semver bounds
+sable outdated                     each dependency: locked, newest allowed, newest there is
 sable tree [--json] [--locked]     print the resolved dependency graph; with --json, for an editor
 sable publish [--dry-run]          publish to the registry
-sable search <query> [--json]      search the registry
+sable search <query> [--json]      search the registry; --versions: a package's every version
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin
@@ -1047,6 +1048,41 @@ record. `sable remove` takes the entry out, with its line. When the
 list is not a literal (computed by a function, or concatenated), `sable add`
 does not guess: it prints the entry to add and the line of the expression that
 builds the list.
+
+`sable add util --git <url>` (#1177) writes `.git("util", "<url>")`, at the
+tip of the repository's default branch, or with `--tag`, `--branch` or
+`--rev` (one of them) `.git("util", "<url>", tag: "v1.2")`; `@<requirement>`
+adds `version:`. The lock file pins the commit, as for any git dependency
+(§5.2.4); `sable update util` moves a branch's (or the default branch's) to
+its tip now, saying `Updating util v0.1.0 (0ad5dffb -> ac3423e6)` where the
+version stays, and `sable add` again with another `--rev` or `--tag`
+replaces the entry; `sable remove util` takes it out. `sable update
+--dry-run` resolves as `update` does and says what would change, but writes
+no lock file.
+
+`sable search <package> --versions` lists every version the registry has of
+a package, the newest first, each yanked one marked; with `--json`, an array
+of `{"name", "version", "yanked"}`. `sable outdated` says, of each
+dependency of the package (or of every member, in a workspace at its root;
+`-p` names one), what its requirement asks for, what is locked, the newest
+version the requirement allows (`compatible`) and the newest there is
+(`latest`), yanked versions left out and a pre-release counted only where
+there is nothing else; of a git dependency, the commit locked and the one
+its branch or tag names now (both `compatible` and `latest`); of a path
+dependency, the version locked. The lock file is brought up to date first,
+as a build would. Where the registry cannot be reached, a warning says so
+and what is not known is `?`. With `--message-format json`, each dependency
+is an object (§5.1, "JSON messages"):
+
+```json
+{"type":"dependency","member":"app","name":"mathy","kind":"normal","source":"registry","requirement":"0.1","locked":"0.1.0","compatible":"0.1.5","latest":"0.2.0"}
+{"type":"dependency","member":"app","name":"util","kind":"normal","source":"git","git":"https://example.invalid/util","reference":"branch=main","locked":"0ad5dffb…","compatible":"ac3423e6…","latest":"ac3423e6…"}
+```
+
+`kind` is `normal`, `dev` or `build`; `source` is `registry`, `git` or
+`path`; `locked`, `compatible` and `latest` are null where they are not
+known (not locked, not reached, a path's), and `reference` (`tag=…`,
+`branch=…`, `rev=…`) where the manifest names none.
 
 ### 5.2.8 `Sable.Build` and editions
 

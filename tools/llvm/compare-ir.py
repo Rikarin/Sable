@@ -42,6 +42,7 @@ A program that neither compiles for a target is counted apart.
 
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import pathlib
 import re
@@ -399,6 +400,10 @@ def entities(text, depth=4):
     # pointer's address space and a subrange's lower bound, each 0.
     text = text.replace(b", dwarfAddressSpace: 0", b"")
     text = re.sub(rb"(!DISubrange\(count: [^,)]+), lowerBound: 0\)", rb"\1)", text)
+    # And what the C API cannot give: a file's source (DWARF 5's, which
+    # LLVMDIBuilderCreateFile takes none of) and a trampoline's target.
+    text = re.sub(rb', source: "[^"]*"', b"", text)
+    text = re.sub(rb', targetFuncName: "[^"]*"', b"", text)
     # A subprogram's empty list of what it keeps is as none.
     empty = set(re.findall(rb"^!(\d+) = !\{\}$", text, re.M))
     text = re.sub(rb", retainedNodes: !(\d+)(?=[,)])", lambda m: b"" if m.group(1) in empty else m.group(0), text)
@@ -426,28 +431,45 @@ def entities(text, depth=4):
         pieces = line.split(b'"')
         return b'"'.join(outside(p) if i % 2 == 0 else p for i, p in enumerate(pieces))
 
-    found = {}
+    # Each entity kept as a digest of what it is written out as, and the
+    # lines it is made of, written out again where it is to be shown: a
+    # module with debug information written out whole does not fit in memory.
+    found, made = Entities(), {}
     lines = text.split(b"\n")
     i = 0
     while i < len(lines):
         line = lines[i]
         i += 1
         if line.startswith(b"define "):
-            body = [line]
+            start = i - 1
             while i < len(lines) and lines[i] != b"}":
-                body.append(lines[i])
                 i += 1
+            body = range(start, i)
             i += 1
             name = re.search(rb"@(\"[^\"]*\"|[^\s(]+)\(", line)
-            found[b"define " + (name.group(1) if name else line)] = b"\n".join(written(l) for l in body)
+            key = b"define " + (name.group(1) if name else line)
         elif line.startswith(b"declare "):
             name = re.search(rb"@(\"[^\"]*\"|[^\s(]+)\(", line)
-            found[b"declare " + (name.group(1) if name else line)] = written(line)
-        elif line.startswith((b"@", b"%", b"$")):
-            found[line.split(b" = ")[0]] = written(line)
-        elif line.startswith(b"!") and not line[1:2].isdigit():
-            found[line.split(b" = ")[0]] = written(line)
+            key, body = b"declare " + (name.group(1) if name else line), range(i - 1, i)
+        elif line.startswith((b"@", b"%", b"$")) or (line.startswith(b"!") and not line[1:2].isdigit()):
+            key, body = line.split(b" = ")[0], range(i - 1, i)
+        else:
+            continue
+        digest = hashlib.blake2b(digest_size=16)
+        for k in body:
+            digest.update(written(lines[k]))
+            digest.update(b"\n")
+        found[key] = digest.digest()
+        made[key] = body
+        if len(memo) > 200000:
+            memo.clear()
+    found.text = lambda key: b"\n".join(written(lines[k]) for k in made[key]) if key in made else None
     return found
+
+
+class Entities(dict):
+    """What 'entities' finds: a digest by key, and 'text(key)' written out."""
+    text = None
 
 
 class Comparison:
@@ -551,7 +573,7 @@ class Comparison:
             self.unlike.setdefault(key, []).append(name)
         print(f"  {name}: {len(unlike)} unlike, as {', '.join(k.decode('utf8', 'replace')[:80] for k in unlike[:4])}")
         key = unlike[0]
-        x, y = (one.get(key) or b"(none)").split(b"\n"), (other.get(key) or b"(none)").split(b"\n")
+        x, y = (one.text(key) or b"(none)").split(b"\n"), (other.text(key) or b"(none)").split(b"\n")
         at = next((i for i, (l, r) in enumerate(zip(x, y)) if l != r), min(len(x), len(y)))
         for side, lines in (("old", x), ("new", y)):
             print(f"    {side}: {lines[at][:300].decode('utf8', 'replace') if at < len(lines) else '(no line)'}")

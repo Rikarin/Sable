@@ -1152,8 +1152,10 @@ extension LlvmBuilder {
             setLocation(.null)
         }
 
+        let wasOpened = inOpened
         start(block)
         body()
+        inOpened = wasOpened
         c.positionBuilderAtEnd(f.ir, back)
         setLocation(location)
         self.current = current
@@ -1345,16 +1347,36 @@ extension LlvmBuilder {
     }
 
     /// A part of an aggregate, a step at a time (LLVMBuildExtractValue).
-    /// The name an instruction is to have, as 'nativeNamed' gives it.
-    /// A phi, with no place in the source of its own, as the text writes
-    /// it (LLVMBuildPhi, LLVMInstructionSetDebugLoc).
-    fn phiNatively(_ n: LlvmNative, _ type: LlvmType, _ name: LlvmName) -> LlvmValue {
+    /// A phi (LLVMBuildPhi). One whose values come later, first in a block
+    /// placed and opened (not one started by name, whose label the text
+    /// writes first), has no place in the source, as the text writes it
+    /// then (LLVMInstructionSetDebugLoc).
+    fn phiNatively(_ n: LlvmNative, _ type: LlvmType, _ name: LlvmName, later: Bool) -> LlvmValue {
         let (b, c, phiType) = (f.building, self.c, n.type(type))
+        let first = later && inOpened && f.building.address == f.ir.address && onlyPhis(c.getInsertBlock(b))
         let made = nativeNamed(type, name) { c.buildPhi(b, phiType, $0) }
-        c.instructionSetDebugLoc(nativeRef(made), .null)
+        if first {
+            c.instructionSetDebugLoc(nativeRef(made), .null)
+        }
+
         return made
     }
 
+    /// Whether the block holds nothing but phis, or nothing.
+    fn onlyPhis(_ block: LlvmRef) -> Bool {
+        var instruction = c.getFirstInstruction(block)
+        while !instruction.isNull {
+            if c.getInstructionOpcode(instruction) != LlvmNativeLifetimes.phi {
+                return false
+            }
+
+            instruction = c.getNextInstruction(instruction)
+        }
+
+        return true
+    }
+
+    /// The name an instruction is to have, as 'nativeNamed' gives it.
     fn nativeName(_ name: LlvmName) -> String => match name {
         case .Next                 => "t\(temporaries)"
         case .Temporary(let taken) => "t\(taken)"
@@ -1894,8 +1916,10 @@ struct LlvmNativeLifetimes {
                 write(builder, items, starting, ending, type)
             }
 
+            // After one, before the next and the variables described there:
+            // the text's line after the instruction's.
             if let items = after[i], i + 1 < instructions.count {
-                c.positionBuilderBefore(builder, instructions[i + 1])
+                c.positionBuilderBeforeInstrAndDbgRecords(builder, instructions[i + 1])
                 c.setCurrentDebugLocation2(builder, .null)
                 write(builder, items, starting, ending, type)
             }

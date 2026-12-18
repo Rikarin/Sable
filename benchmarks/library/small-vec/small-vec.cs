@@ -1,6 +1,6 @@
 // Port of small-vec.sb: .NET has no small vector, so each list is an
 // [InlineArray(8)] buffer and a count, kept on the stack — what a SmallVec,
-// an ArrayVec and an InlineArray are within their room.
+// an Int[..8] and an Int[8] are within their room.
 using System.Runtime.CompilerServices;
 
 [Benchmark("library/small-vec")]

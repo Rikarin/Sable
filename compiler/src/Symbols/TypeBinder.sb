@@ -1967,12 +1967,22 @@ public final class TypeBinder {
             return reference.questionToken == none ? result : OptionalTypeSymbol(result)
         }
 
+        // 'T[]' is the heap's array; 'T[k]' holds exactly k where it is.
         if let array = FixedSizeArrayTypeSyntax.cast(node) {
-            return ArrayTypeSymbol(bindValueType(array.elementType, context, scope), .Fixed, capacity: capacityOf(array.size, context, scope), capacityParameter: capacityParameterOf(array.size, context, scope))
+            guard let size = array.size else {
+                return ArrayTypeSymbol(bindValueType(array.elementType, context, scope), .Grow)
+            }
+
+            return ArrayTypeSymbol(bindValueType(array.elementType, context, scope), .Fixed, capacity: capacityOf(size, context, scope), capacityParameter: capacityParameterOf(size, context, scope))
         }
 
         if let array = InlineArrayTypeSyntax.cast(node) {
-            return ArrayTypeSymbol(bindValueType(array.elementType, context, scope), .Inline, capacity: capacityOf(array.capacity, context, scope), capacityParameter: capacityParameterOf(array.capacity, context, scope))
+            let element = bindValueType(array.elementType, context, scope)
+            guard let capacity = array.capacity else {
+                return inlineCapacityMissing(array)
+            }
+
+            return ArrayTypeSymbol(element, .Inline, capacity: capacityOf(capacity, context, scope), capacityParameter: capacityParameterOf(capacity, context, scope))
         }
 
         // 'Buf<Int, 4>': a value for a value generic parameter.
@@ -1984,11 +1994,11 @@ public final class TypeBinder {
             return error(.ERR_ValueGenericArgument, literal.node.span, "'\(literal.token.text)' is not a whole number a value generic parameter can be given")
         }
 
+        // 'T[>..]' and 'T[>..<]' are 'T[]', written so until the pinned
+        // release reads 'T[]' as it (#1167); the lint 'old_array_spelling'
+        // rewrites them.
         if let array = GrowArrayTypeSyntax.cast(node) {
-            return ArrayTypeSymbol(
-                bindValueType(array.elementType, context, scope),
-                array.rangeToken.kind == SableKind.DotDotLessToken.raw ? .GrowShrink : .Grow
-            )
+            return ArrayTypeSymbol(bindValueType(array.elementType, context, scope), .Grow)
         }
 
         if let slice = SliceTypeSyntax.cast(node) {
@@ -3273,4 +3283,35 @@ public final class TypeBinder {
 final class AliasBinding {
     var recursive: RecursiveUnionTypeSymbol? = none
     var constrained: Bool = false
+}
+
+extension TypeBinder {
+    /// 'T[..]' outside an array extension: an inline array's type says its
+    /// capacity (S3422). Where it is a declaration's, given an array
+    /// literal, the fix writes the literal's count, the least that holds
+    /// it.
+    fn inlineCapacityMissing(_ array: InlineArrayTypeSyntax) -> TypeSymbol {
+        let message = "an inline array's type says its capacity, 'T[..k]'; an array on the heap is 'T[]'"
+        let diagnostic = SableDiagnostic.error(.ERR_ArrayCapacity, array.node.span, message)
+        if let count = TypeBinder.literalCountFor(array.node) {
+            let at = TextSpan(start: array.dotDotToken.span.end, length: 0)
+            diagnosticBag.add(QuickFixes.withFix(diagnostic, "Write the capacity, \(count)", [TextChange(at, "\(count)")]))
+        } else {
+            diagnosticBag.add(diagnostic)
+        }
+
+        return ErrorTypeSymbol.instance
+    }
+
+    /// How many elements the array literal a declaration of this type
+    /// begins with holds: 'let xs: Int[..] = [1, 2]' gives 2.
+    static fn literalCountFor(_ type: SyntaxNode) -> Int? {
+        guard let annotation = Compilation.syntaxParent(type).flatMap({ TypeAnnotationSyntax.cast($0) }),
+            let declarator = Compilation.syntaxParent(annotation.node).flatMap({ VariableDeclaratorSyntax.cast($0) }),
+            let literal = declarator.initializer.flatMap({ ArrayExpressionSyntax.cast($0.value.node) }), !literal.elements.isEmpty else {
+            return none
+        }
+
+        return literal.elements.count
+    }
 }

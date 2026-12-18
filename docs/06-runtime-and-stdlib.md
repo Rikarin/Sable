@@ -717,7 +717,7 @@ reference passed as it is; any method may change self's fields. One whose
 stored fields hold its type parameters' values only behind references —
 arrays and slices of them, plain generic structs that do (`[Key: Int]`),
 other such classes — is laid out alike whatever its arguments (`Stack`,
-`Queue`, `Deque`, `OrderedDictionary`). One with no deinit may hold them by
+`Deque`, `OrderedDictionary`). One with no deinit may hold them by
 value too, laid out as an optional's or a tuple's fields are: its fields are
 where the class's metadata says (`sable_field_address`). That metadata is
 made at run time from the fields' and the type arguments' metadata
@@ -1053,7 +1053,7 @@ recursion through it, S7003); and
 these it met (`2` also says each instance a unit makes).
 
 - *Value parameters, and what is laid out by them*: `SIMD<T, N>`,
-  `SIMDMask`, `ArrayVec<T, N>`, `SmallVec`, `T[=N]`. Their layout — a
+  `SIMDMask`, `SmallVec`, `T[=N]`. Their layout — a
   register, a frame's bytes — is what they are for; code that took it from
   metadata would be slower than the array it stands in for. A search of an
   array by vectors is among them, but every type it can be given is known
@@ -1395,14 +1395,11 @@ Sable.Core          ── always linked, no dependencies
   System.Version: OS, file and protocol versions of two to four numbers)
   and MemoryStatistics
 
-Sable.Collections   List Dictionary Set Deque OrderedDictionary
-                    PriorityQueue BitSet InlineArray SmallVec ArrayVec,
+Sable.Collections   Dictionary Set Deque OrderedDictionary
+                    PriorityQueue BitSet SmallVec,
                     SortedDictionary SortedSet (B-trees, range queries),
-                    LinkedList (an arena of nodes, constant-time handles,
-                    order-maintained comparable positions),
-                    FrozenDictionary FrozenSet, ImmutableList
-                    ImmutableDictionary ImmutableSet
-                    ImmutableSortedDictionary ImmutableSortedSet (below)
+                    OrderedSet, FrozenDictionary FrozenSet,
+                    WeakKeyDictionary (below)
 Sable.Collections.Archetypes
                     an entity component system's storage (below):
                     ColumnLayout (columns of run-time types in 16 KB
@@ -2200,10 +2197,11 @@ beside the collections (#598):
 - **Progress:** `Progress<T>`, a closure behind `report(_:)`, run on the
   thread that reports. There is no synchronisation context for it to post
   to, as .NET's has: the closure hands the value on where it must.
-- **Ignore-case comparers:** `Comparator<String>.ignoringCase()` and
-  `Hashing<String>.ignoringCase()` (Sable.Collections), both by
-  `compare(_:options: .IgnoringCase)`'s simple case folding. The hash
-  folds as it goes and allocates nothing for a key.
+- **Ignore-case comparers:** `Comparator<String>.ignoringCase()` orders,
+  and a key type of the program's own hashing by
+  `String.hashIgnoringCase(into:)` tells apart (Dictionary's doc comment has
+  one), both by `compare(_:options: .IgnoringCase)`'s simple case folding.
+  The hash folds as it goes and allocates nothing for a key.
 - **The default random source:** `ThreadRandomNumberGenerator`, each
   thread's xoshiro256** (.NET's `Random.Shared`'s algorithm), seeded from
   the system the first time the thread draws: every `random` function
@@ -2394,11 +2392,12 @@ through its `Sequence` conformance like any other type's. There is one hashed
 map; `Sable.Collections.HashMap` is gone, and `Set` (a value, with union,
 intersection and the subset tests, which use the hashes it keeps) is a
 dictionary to nothing underneath.
-`InlineArray<T, N>` is the built-in `T[N]` by that name, `ArrayVec<T, N>` holds
-up to `N` in a `T[..N]` and no more, and `SmallVec<T, N>` keeps `N` elements
-inline in a `T[..N]` before it moves to the heap. Inline arrays' elements are
-where the value is (docs/02 §2.5), so none of the three allocates within its
-room (`benchmarks/library/small-vec`).
+The built-in `T[N]` holds exactly `N` elements inline and `T[..N]` up to `N`
+and no more; `SmallVec<T, N>` keeps `N` elements inline in a `T[..N]` before
+it moves to the heap. Inline arrays' elements are where the value is (docs/02
+§2.5), so none of the three allocates within its room
+(`benchmarks/library/small-vec`). There is no `List`, `Stack`, `ArrayVec` or
+`InlineArray` type: the arrays are them (#1168).
 
 - **Layout.** An array of entries (key, value, the key's full hash) in the
   order keys were added, none where one was removed, and beside it an index:
@@ -2475,14 +2474,70 @@ protocol meets the requirement itself. Each type's own file
 (`Int.sb`, `U8.sb`, `F64.sb`, …) says only what differs: its limits and
 constants.
 
-### Frozen and persistent collections
+### The collections
 
-Two kinds of collection that do not change, in `Sable.Collections` (#26).
-Both are values. A list that is made once and read is neither's: that is an
-array, `T[>..]`, which is .NET's `ImmutableArray` and, while it is made, its
-builder.
+`Sable.Collections` gives one type for each capability the built-in arrays
+and `[Key: Value]` (Sable.Core) do not (#1168). Parity with .NET, Rust and
+Swift is of the capability, not of the types: where one type, or an array,
+already gives a capability, no other type gives it again under another
+name.
 
-**Frozen.** `FrozenDictionary` and `FrozenSet` are made once, from a sequence,
+| Type | What it gives |
+|---|---|
+| `Set` | distinct values by hash, in the order they were added |
+| `Deque` | adding and taking at both ends in constant time: a queue, at either end |
+| `PriorityQueue` | the least (or, by a `Comparator`, the first) element out first; `Prioritized` for elements that are not Comparable |
+| `SortedSet`, `SortedDictionary` | keys in their order: ranges, ranks, the next above or below (B-trees) |
+| `OrderedSet`, `OrderedDictionary` | the order of insertion kept whatever is removed, and positions |
+| `FrozenDictionary`, `FrozenSet` | made once, then quicker lookups (below; `FrozenTable` is theirs) |
+| `SmallVec` | elements inline up to a count, spilling to the heap past it |
+| `BitSet` | a set of small integers, a bit each |
+| `WeakKeyDictionary` | values for objects that the table does not keep alive |
+
+Keys told apart other than by their own equality — .NET's
+`IEqualityComparer`, Rust's `BuildHasher` — are Swift's way here: the key's
+own `Hashable` conformance says how, on a small key type of the program's
+own wrapping the value, so no table carries a hashing of its own or pays a
+test for one:
+
+```sable
+struct Header: Hashable {
+    let name: String
+    fn hash(into hasher: inout Hasher) {
+        name.hashIgnoringCase(into: &hasher)
+    }
+    operator == (lhs: Header, rhs: Header) -> Bool => lhs.name.equals(rhs.name, ignoringCase: true)
+}
+
+var headers: [Header: String] = [:]
+headers[Header(name: "Content-Type")] = "text/plain"
+assert(headers[Header(name: "content-type")] == "text/plain")
+```
+
+What was here and went, each for what gives its capability:
+
+- `Queue`: `Deque` does all it did, at both ends (`append`, `removeFirst`,
+  `first`).
+- `Heap`, a min-max heap: nothing used it, and `PriorityQueue` gives the
+  first out; an array's `makeHeap`/`pushHeap`/`popHeap` give a heap in place.
+- `Hashing`, `HashingDictionary`, `HashingSet`, `FrozenHashingDictionary`
+  and `FrozenHashingSet`, tables whose keys were told apart by a hash and
+  an equality given them: the key's own `Hashable` conformance does that
+  (above). A Hashing as an option of `Dictionary`, `Set` and the frozen
+  tables was tried, and cost the tables without one 9–28% more
+  instructions, and retains, for the test of it.
+- `ImmutableList`, `ImmutableDictionary`, `ImmutableSet`,
+  `ImmutableSortedDictionary` and `ImmutableSortedSet`, persistent trees:
+  the collections are copy-on-write values, so a copy already cannot change
+  under the one holding it. What went is cheap structural sharing when many
+  copies of one large collection each change, which nothing relied on; a
+  persistent map can come back if a real need appears.
+- `LinkedList`: its one capability of its own was inserting in constant
+  time at a node held, and nothing used it.
+
+#### Frozen collections
+
+`FrozenDictionary` and `FrozenSet` are made once, from a sequence,
 taking longer over it than `[Key: Value]` does, and are then only looked up.
 Their order is the order their keys were given. A key finds its place by a
 strategy chosen as the table is made (`FrozenTable.sb`):
@@ -2504,7 +2559,7 @@ own slots, of as many as 64 tried, so that a lookup compares one key. The
 hashes are the same in every run, which lets a table be made while compiling
 and means that its keys, though not what is looked up, must be trusted.
 `FrozenDictionary(ignoringAsciiCase:)` folds ASCII's letters eight bytes at a
-time; `FrozenHashingDictionary` and `FrozenHashingSet` take any `Hashing`.
+time.
 A `Substring` is looked up by its own bytes. Which strategies there can be is
 known by the key's type where that is known: the tests of `Key.self` are
 constants, and code compiled once for every type asks them of the metadata.
@@ -2515,40 +2570,6 @@ made in the compiler's interpreter, and its arrays are written as constant
 arrays are (`array_literal`). A constant with more than 256 elements in it is
 kept in a global, stored once as the program starts, and any other is written
 wherever it is read. A `static let` is made as the program starts, as ever.
-
-**Persistent.** `ImmutableList`, `ImmutableDictionary`, `ImmutableSet`,
-`ImmutableSortedDictionary` and `ImmutableSortedSet` share with the copies
-made of them all but what is changed: each keeps a tree, and a change copies
-the few nodes on the way to it.
-
-- **Nodes are structs of arrays**, not objects, and so are shared, changed in
-  place and counted as any array is: an array nothing else holds is changed
-  where it is, and one something does is copied first. So a list, or a
-  dictionary, that is held once is built and changed in place by its
-  `mutating` methods, with no builder beside it (a `var` is one); and one that
-  is shared, or crosses to another task, has the path copied. They are
-  Sendable when what they hold is, and nothing about them is unsafe. A lookup
-  goes down without counting a reference: the element a lent array's element
-  is of is read in place across a call (`TryBorrowedElement`), as what is
-  lent cannot change.
-- **`ImmutableList`** is a relaxed radix balanced tree of 32 ways
-  (`ListTreeNode.sb`): an index is five bits a level where the nodes before
-  are full, and looked for among the node's sizes from there where they are
-  not. Nodes but those at the right edge are kept half full, as a B-tree's
-  are, so that cutting, joining, inserting and removing anywhere are O(log n)
-  and leave it balanced. The last 32 elements at most are beside the tree, so
-  that appending is an array's.
-- **`ImmutableDictionary`** and **`ImmutableSet`** are a compressed
-  hash-array mapped trie (CHAMP, `HashTrieNode.sb`), five bits of the hash a
-  level, the hashes kept. Its shape is the keys' alone: equality compares
-  nodes in step and passes over those the two share, and `union`, `merge`,
-  `intersection`, `subtracting` and `changes(from:)` take time by what is not
-  shared. Keys whose whole hashes are equal are in a node of their own, and
-  looked through. The order is by hash: the same for equal dictionaries, but
-  not from one run to the next.
-- **`ImmutableSortedDictionary`** and **`ImmutableSortedSet`** are such a list
-  in order of the keys, searched by the last element of each node: a range of
-  keys is cut out of it, sharing the nodes.
 
 ### Archetype storage
 
@@ -6210,7 +6231,7 @@ boxes in Jolt Physics with nothing but its headers bound.
 
 Each module is a directory of `lib/` (`lib/Sable.Collections/`), its files
 all declaring `module Sable.Collections`, and each holds **one public type**,
-named after it: `Stack.sb`, `Deque.sb`. Helpers private to a type live in
+named after it: `Deque.sb`, `BitSet.sb`. Helpers private to a type live in
 its file; a family that is one concept shares one (`Sequence.sb` has
 `Iterator`, `Sequence` and their async forms, `Collection.sb` the
 collection protocols; `Channel.sb` has

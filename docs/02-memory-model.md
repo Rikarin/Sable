@@ -613,17 +613,28 @@ because the largest node is usually much larger than the median node.
 
 ### The array family
 
-Borrowed wholesale from Goose, because the taxonomy is correct:
+Four spellings, one for each place the elements can be (#1167):
 
-| Type | Meaning | Resizable | Stable refs |
-|---|---|---|---|
-| `T[k]` | fixed size `k`, known at compile time; elements inline | no | yes |
-| `T[]` | size fixed at construction | no | yes |
-| `T[..k]` | inline capacity `k`, grows and shrinks within it; elements inline | within cap | yes |
-| `T[..]` | inline capacity, inferred | within cap | yes |
-| `T[>..]` | **grow-only** — the common case | yes | yes |
-| `T[>..<]` | grow and shrink — stacks, queues, heaps | yes | no |
-| `T[:]` | non-copying slice view | no | shares the array's buffer |
+| Type | Meaning | Resizable |
+|---|---|---|
+| `T[]` | **the array**: on the heap, grows and shrinks, copy-on-write; an array literal's type where nothing asks for another | yes |
+| `T[k]` | exactly `k`, known at compile time; elements inline | no |
+| `T[..k]` | inline capacity `k`, grows and shrinks within it; elements inline | within cap |
+| `T[:]` | non-copying slice view of any of them | no |
+
+An array that must not change size is a `let`: there is no kind for it.
+`var a = [8, 9]` is a `T[]`, so `a.append(1)` compiles. What a reference into
+an array may do is the root and exclusivity rules' (§2.4), whatever the kind:
+a `T[]` moves its elements when it grows, so a reference into one is checked
+as one into any value it owns is.
+
+`T[>..]` and `T[>..<]`, the old spellings of the growable heap arrays, are
+read as `T[]` until the pinned release (tools/bootstrap/release.txt), which
+builds compiler/ against lib/, reads `T[]` so; lib/ and compiler/ write
+`T[>..]` until then, and `sable fix --warn old_array_spelling` (S3342, off by
+default) rewrites them. `T[..]`, an inline capacity left out, is an error
+(S3422) whose fix writes the count of the literal it is given; it is written
+only as an array extension's type, for every inline capacity.
 
 A slice is a view of a run of an array's elements — the array's buffer, where
 the run starts and how many elements it has — and taking one copies nothing:
@@ -652,8 +663,8 @@ a local, which is the frame's, in a struct's field, in a union's payload, a
 class's field, a closure's capture, an async function's frame, a global.
 `T[k]` is laid out as `k` elements one after another, `[k x T]`; `T[..k]` as
 its count, an Int, then room for `k`, of which the first count are elements.
-So `SmallVec<Int, 8>` and `ArrayVec<Int, 8>`, each built on an `Element[..N]`,
-cost no allocation while they are within their room. An inline array is a
+So `Int[..8]`, and `SmallVec<Int, 8>` built on an `Element[..N]`, cost no
+allocation while they are within their room. An inline array is a
 value as a struct is: copying one copies its elements (retaining what they
 refer to), destroying it destroys them, and there is no copy on write because
 nothing is shared. Its size is part of its type, and generic code that holds
@@ -735,14 +746,10 @@ reference into what a value owns (§2.4, "References into what a value
 owns"), held to its root by root inference and to its root's exclusive
 access until its last use.
 
-`String` is `U8[>..]` with a UTF-8 invariant. `List<T>` in the standard library
-(Sable.Collections) is the growable array that also inserts and removes
-anywhere, which `T[>..]` does not (docs/03 §3.9). It is a struct holding a
-`T[>..]` — a value, as Swift's `Array` is, not a Tier 2 object — so it is
-copy-on-write by the array it holds: copying a list shares the buffer until
-one copy changes, and a list made from an array, or an array taken from one,
-copies nothing while only one of them is used. A class would have given it
-identity and a second heap object, which nothing about a list needs.
+`String` is `U8[>..]` with a UTF-8 invariant. There is no list type beside
+the growable array: `T[>..]` inserts, removes and replaces runs anywhere
+(docs/03 §3.9), as .NET's `List<T>` and Rust's `Vec<T>` do, and is a value,
+as Swift's `Array` is, not a Tier 2 object.
 
 ---
 
@@ -872,9 +879,9 @@ runs every test with it set, `--release` too.
    form is simpler to check. *Leaning: a value with a `region` type that cannot
    be stored in Tier 2 storage.*
 2. **COW containers vs inline arrays.** Two growable-array stories is one too
-   many. Can `List<T>` just be `T[>..]` in a Tier 2 box? *Settled: it is a
-   `T[>..]` in a struct — a value, not a box — which converts to and from one
-   with no copy (§2.5).*
+   many. Can `List<T>` just be `T[>..]` in a Tier 2 box? *Settled: there is
+   no `List<T>`; `T[>..]` has its members, and is a value, not a box
+   (§2.5, #1168).*
 3. **Does `@inline_layout` compose with generics?** A `Box<T>` where `T` is
    variable-size needs layout to be computed per instantiation. Monomorphisation
    handles it, but `any P` cannot hold a variable-size value. *Restriction:

@@ -32,6 +32,10 @@ struct PendingDiagnostic {
     var column: Int = 0
     var rendered: String[>..] = []
 
+    /// What its text does not say (LibraryGenerators.places): the members
+    /// of a JSON object.
+    var places: String? = none
+
     init(_ severity: String, _ code: String, _ message: String) {
         self.severity = severity
         self.code = code
@@ -105,6 +109,16 @@ final class LineWriter {
                 return
             }
 
+            if line.hasPrefix(LibraryGenerators.jsonMarker) {
+                let object = line.slice(from: LibraryGenerators.jsonMarker.utf8Count, to: line.utf8Count)
+                if object.utf8Count > 2 {
+                    pendingLine.places = object.slice(from: 1, to: object.utf8Count - 1)
+                }
+
+                diagnostic = pendingLine
+                return
+            }
+
             if JsonMessageWriter.isExcerpt(line) || line.hasPrefix("   = ") {
                 pendingLine.rendered.append(line)
                 diagnostic = pendingLine
@@ -122,8 +136,19 @@ final class LineWriter {
             return
         }
 
+        // The command's own output: a line of JSON as it is, one of text an
+        // object of type "output" (#1176), so that every line is one; an
+        // empty one is left out.
         if passThrough {
-            LineWriter.writeOut(line)
+            if JsonMessageWriter.isJson(line) {
+                LineWriter.writeOut(line)
+            } else if !line.isEmpty {
+                let output = JsonLine()
+                output.string("type", "output")
+                output.string("text", line)
+                LineWriter.writeOut(output.build())
+            }
+
             return
         }
 
@@ -166,6 +191,9 @@ final class LineWriter {
             json.string("file", file)
             json.number("line", pendingLine.line)
             json.number("column", pendingLine.column)
+            if let more = pendingLine.places {
+                json.members(more)
+            }
         }
 
         var rendered = ""
@@ -229,6 +257,13 @@ final class JsonLine {
         }
 
         text += "]"
+    }
+
+    /// Members of an object written as JSON already, without its braces.
+    fn members(_ json: String) {
+        if !json.isEmpty {
+            text += (text == "{" ? "" : ",") + json
+        }
     }
 
     /// A value written as JSON already: an object or an array a JsonLine
@@ -328,6 +363,12 @@ struct JsonMessageWriter {
         }
 
         return none
+    }
+
+    /// Whether a line is JSON a command wrote: an object, or an array
+    /// ('search --json'), on one line.
+    static fn isJson(_ line: String) -> Bool {
+        return (line.hasPrefix("{") && line.hasSuffix("}")) || (line.hasPrefix("[") && line.hasSuffix("]"))
     }
 
     /// '^\s*--> (.+):(\d+):(\d+)$'

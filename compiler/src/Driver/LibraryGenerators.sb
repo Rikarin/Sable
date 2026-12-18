@@ -142,7 +142,70 @@ struct LibraryGenerators {
         let width = length < room ? length : room
         let caret = LibraryGenerators.repeated("^", width > 1 ? width : 1)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
-        return "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(caretPad)\(caret)"
+        let text = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(caretPad)\(caret)"
+        if GlobalOptions.current.messageFormat != "json" {
+            return text
+        }
+
+        return text + "\n" + LibraryGenerators.jsonMarker + LibraryGenerators.places(diagnostic, tree, lines, spanEnd)
+    }
+
+    /// The line a diagnostic's text ends with where messages are JSON
+    /// (#1176): what its text does not say, for JsonMessageWriter to put in
+    /// its object, never shown (Lines leaves it out of text written
+    /// otherwise, one a build kept from a JSON run among them).
+    static let jsonMarker: String = "   = json: "
+
+    /// Where a diagnostic ends, the other places it is about in its own
+    /// file, and the changes that would answer it, as a JSON object: its
+    /// lines and columns from 1, columns in UTF-16 units as the start's.
+    static fn places(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ lines: SourceLines, _ end: Int) -> String {
+        let json = JsonLine()
+        let (endLine, endColumn) = lines.linePosition(end)
+        json.number("endLine", endLine)
+        json.number("endColumn", endColumn)
+        var related: String[>..] = []
+        for location in diagnostic.related {
+            if location.anchor != none && location.anchor?.root != tree.root {
+                continue
+            }
+
+            let place = JsonLine()
+            place.string("file", tree.path)
+            LibraryGenerators.span(place, lines, location.span.start, location.span.start + location.span.length)
+            place.string("message", location.message)
+            related.append(place.build())
+        }
+
+        json.raw("related", "[" + related.joined(separator: ",") + "]")
+        var fixes: String[>..] = []
+        for fix in diagnostic.fixes {
+            var edits: String[>..] = []
+            for change in fix.changes {
+                let edit = JsonLine()
+                LibraryGenerators.span(edit, lines, change.span.start, change.span.start + change.span.length)
+                edit.string("text", change.newText)
+                edits.append(edit.build())
+            }
+
+            let written = JsonLine()
+            written.string("title", fix.title)
+            written.raw("edits", "[" + edits.joined(separator: ",") + "]")
+            fixes.append(written.build())
+        }
+
+        json.raw("fixes", "[" + fixes.joined(separator: ",") + "]")
+        return json.build()
+    }
+
+    /// A span's 'line', 'column', 'endLine' and 'endColumn'.
+    static fn span(_ json: JsonLine, _ lines: SourceLines, _ start: Int, _ end: Int) {
+        let (line, column) = lines.linePosition(start)
+        let (endLine, endColumn) = lines.linePosition(end)
+        json.number("line", line)
+        json.number("column", column)
+        json.number("endLine", endLine)
+        json.number("endColumn", endColumn)
     }
 
     /// How many UTF-16 units the UTF-8 bytes from 'start' to 'end' are:

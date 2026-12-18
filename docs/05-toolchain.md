@@ -60,9 +60,9 @@ refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 Every command also takes, before or after its name: `-q` (no status lines),
 `-v` (also the commands run, and why a build fell back to the whole program),
 `--color auto|always|never` (`auto` honours `NO_COLOR`), `--message-format
-human|json` (json: each diagnostic as one object a line on standard output —
-`severity`, `code`, `message`, `file`, `line`, `column`, `rendered` — for
-editors and CI), `-j <n>` and `--offline`; and `sable -V` prints the version.
+human|json` (json: every line on standard output one JSON object — each
+diagnostic, status line and line of the command's own output — for editors
+and CI; "JSON messages" below), `-j <n>` and `--offline`; and `sable -V` prints the version.
 None of them changes what a build produces.
 
 **A program run for an editor** (#1175). With `--message-format json`,
@@ -79,6 +79,50 @@ a pipe shows each line as it is made, with no pseudoterminal and no change
 to the program. Any program may be run so: `SABLE_LINE_BUFFERED` (set to
 anything but `0`) is the runtime's, and `Console.flush()` writes what is
 held back where it is not set.
+
+**JSON messages** (#1176). With `--message-format json`, every line a
+command writes on standard output is one JSON object (or, for a command
+given `--json` whose answer is one document, that document on one line:
+`tree`, `search`, which `--message-format json` gives as if `--json` were
+given), and every line it would write to standard error is one too, on
+standard output: an editor reads one stream. `sable run`'s program is the
+exception after `{"type":"run",...}` (above); `sable test` writes its run's
+events, as `--json -` does (below); `dump`, `interpret`, `lsp`, `repl` and
+`debug` write what is theirs, as their help says. Each object has a `type`; a
+reader passes over a type, and a member, it does not know. What is added —
+a type, a member — is not a breaking change; what is renamed, removed or
+given another meaning is, and is said in the release's notes. The types:
+
+| `type` | from | members |
+|---|---|---|
+| `diagnostic` | any command | `severity` (`error`, `warning`, `info`, `note`), `code` (`S1234`, or null for one of the toolchain's own), `message`, `file`, `line`, `column`, and for the compiler's, `endLine`, `endColumn`, `related` (`[{file, line, column, endLine, endColumn, message}]`, the other places in its file it is about) and `fixes` (`[{title, edits: [{line, column, endLine, endColumn, text}]}]`, the changes that answer it, in its file); `rendered`, the text a person reads. Lines and columns from 1, columns in UTF-16 units, the end past the last character |
+| `message` | any command | `text`: a status line (`Compiling`, `Finished`) or a note |
+| `output` | any command | `text`: a line of a command's own output that has no shape of its own |
+| `progress` | `build`, `check`, `toolchain install` | `what` (`build`, `check`, `download <file>`), `done`, `total` (null where not known), and for `build`, `unit`, the one being compiled; units of a build, members checked, bytes downloaded |
+| `artifact` | `build`, `run` | `kind` (`executable`, `library`), `package`, `name`, `path` (whole), `profile`: what a build made, for an editor to run or debug |
+| `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
+| `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
+| `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
+| `target` | `target list` | `triple`, `release` (null for a sysroot no pin names), `state` (`installed`, `not installed`, `another sysroot`, `provided`), `directory` (or null) |
+| `tool` | `tool list` | `name`, `package`, `version`, `path` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `directory` |
+| `lint` | `lint --list` | `name`, `level` (the default), `code`, `description` |
+| `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
+| `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
+| `unformatted` | `fmt --check` | `file` |
+| `dependency` | `outdated` | §5.2.7 |
+| `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name); a line each `--refresh` |
+| `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `cancelled`, `calls` (`[{function, await}]`) |
+| `heap`, `retainer` | `diag heap` | a type's `typeName`, `objects`, `bytes`; with `--retained`, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
+
+`sable tree --json` adds `profiles` (`[{name, optLevel, debug}]`: `dev`,
+`release`, then the workspace's own) and, for each package,
+`declaredFeatures` (`[{name, enables}]`, each feature it declares) beside
+`features`, those turned on. A diagnostic a build kept from an earlier run
+(a unit's warnings, said again) carries what its text says, but neither its
+end nor its related places nor its fixes when that run's messages were
+human; a related place in another file is left out of `related`, as its
+file is not known where the text is made.
 
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,

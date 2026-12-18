@@ -101,6 +101,13 @@ public struct LlvmCompileSettings {
     public let globalIsel: Bool?
     public let fastIsel: Bool
 
+    /// What clang sets that only the shim's second machine takes
+    /// (SableLlvmTargetMachine2): address-significance tables on ELF and
+    /// COFF ('-faddrsig'), and the debugger the DWARF is tuned for, LLDB on
+    /// Apple's systems and GDB elsewhere (llvm::DebuggerKind, 2 and 1).
+    public let addressSignificance: Bool
+    public let debuggerTuning: Int
+
     public static fn of(_ options: NativeOptions) -> LlvmCompileSettings {
         let target = options.targetOrHost
         let unoptimised = options.debugInfo && !options.optimise
@@ -128,11 +135,13 @@ public struct LlvmCompileSettings {
             sections: !NativeBuild.sectionFlags(target).isEmpty,
             positionIndependent: target.arch != "wasm32",
             globalIsel: target.family == .MacOS && target.arch == "arm64" ? false : none,
-            fastIsel: target.arch != "wasm32"
+            fastIsel: target.arch != "wasm32",
+            addressSignificance: target.family == .Linux || target.family == .Windows,
+            debuggerTuning: target.family == .MacOS ? 2 : 1
         )
     }
 
-    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool) {
+    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool, addressSignificance: Bool, debuggerTuning: Int) {
         self.passes = passes
         self.codeGen = codeGen
         self.loopVectorization = loopVectorization
@@ -144,6 +153,8 @@ public struct LlvmCompileSettings {
         self.positionIndependent = positionIndependent
         self.globalIsel = globalIsel
         self.fastIsel = fastIsel
+        self.addressSignificance = addressSignificance
+        self.debuggerTuning = debuggerTuning
     }
 }
 
@@ -214,14 +225,25 @@ public struct LlvmCompile {
     }
 
     /// A target machine for the options' target, or what LLVM said.
-    static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String) -> (machine: LlvmRef, problem: String) {
+    /// 'objectName': the object's path, which CodeView names it by.
+    static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String, objectName: String) -> (machine: LlvmRef, problem: String) {
         let (cpu, features) = LlvmCompile.processor(options.targetOrHost)
         var machine: LlvmRef = .null
         var problem = ""
         unsafe {
             let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
             said.store(.null, at: 0)
-            if settings.sections {
+            if let made = c.sableTargetMachine2 {
+                // Sections (1, 2), constructors in .init_array (4), address-significance tables (8), position-independent (16).
+                let flags = (settings.sections ? 3 : 0) | 4 | (settings.addressSignificance ? 8 : 0) | (settings.positionIndependent ? 16 : 0)
+                machine = triple.withCString { t in
+                    cpu.withCString { p in
+                        features.withCString { f in
+                            objectName.withCString { o in made(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), CInt(flags), CInt(settings.debuggerTuning), o.pointer, said) }
+                        }
+                    }
+                }
+            } else if settings.sections {
                 // LLVMTargetMachineOptions has no sections: the shim's machine, position-independent.
                 machine = triple.withCString { t in
                     cpu.withCString { p in
@@ -353,7 +375,7 @@ public struct LlvmCompile {
 
         let target = options.targetOrHost
         let settings = LlvmCompileSettings.of(options)
-        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.triple)
+        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.triple, objectName: path)
         if machine.isNull {
             return NativeBuildResult(false, "error: \(problem)")
         }
@@ -382,7 +404,7 @@ public struct LlvmCompile {
             return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
         }
 
-        if settings.output == .Object && target.family == .Linux {
+        if settings.output == .Object && target.family == .Linux && c.sableTargetMachine2 == none {
             LlvmCompile.constructorsInInitArray(n)
         }
 
@@ -437,8 +459,9 @@ public struct LlvmCompile {
     /// printer of objects lays them out; the list goes. Done to the
     /// optimised module, which no pass sees after.
     ///
-    /// A workaround for what the shim cannot set yet (#1199): once
-    /// SableLlvmTargetMachine sets UseInitArray, this goes.
+    /// A workaround for what sable-llvm 23.1.5-1's shim cannot set (#1199):
+    /// not done where the library has SableLlvmTargetMachine2, which sets
+    /// UseInitArray, and gone once every library has it.
     static fn constructorsInInitArray(_ n: LlvmNative) {
         let c = n.c
         let list = "llvm.global_ctors".withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }

@@ -42,6 +42,28 @@ API LLVMTargetMachineRef SableLlvmTargetMachine(const char *triple, const char *
       static_cast<CodeGenOptLevel>(level)));
 }
 
+// A target machine with every option clang 23 sets that LLVMTargetMachineOptions
+// has no setter for (docs/05 §5.8, stage 7). 'flags': 1 a section per function,
+// 2 per datum, 4 constructors in .init_array (UseInitArray; clang's
+// -fuse-init-array), 8 address-significance tables (EmitAddrsig; clang's
+// -faddrsig on ELF and COFF), 16 position-independent (else static). 'tuning':
+// llvm::DebuggerKind, 0 for the default (1 GDB, 2 LLDB, 3 SCE, 4 DBX), as
+// clang's -debugger-tuning. 'objectName': CodeView's S_OBJNAME (clang's
+// -object-file-name), none for "". CodeView's command line is left out, as
+// clang leaves it out by default (-gno-codeview-command-line).
+API LLVMTargetMachineRef SableLlvmTargetMachine2(const char *triple, const char *cpu, const char *features, int level, int flags,
+                                                int tuning, const char *objectName, char **error) {
+  std::string why; Triple t(triple);
+  const Target *target = TargetRegistry::lookupTarget(t, why);
+  if (!target) { *error = said(why); return nullptr; }
+  TargetOptions o;
+  o.FunctionSections = flags & 1; o.DataSections = flags & 2; o.UseInitArray = flags & 4; o.EmitAddrsig = flags & 8;
+  o.DebuggerTuning = static_cast<DebuggerKind>(tuning);
+  o.ObjectFilenameForDebug = objectName;
+  return reinterpret_cast<LLVMTargetMachineRef>(target->createTargetMachine(t, cpu, features, o,
+      (flags & 16) ? Reloc::PIC_ : Reloc::Static, std::nullopt, static_cast<CodeGenOptLevel>(level)));
+}
+
 // Runs 'passes' (none for "") and writes ThinLTO's bitcode, the summary with it.
 API int SableLlvmThinBitcode(LLVMModuleRef module, LLVMTargetMachineRef machine, const char *passes, const char *path, char **error) {
   Module &m = *unwrap(module);

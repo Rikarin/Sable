@@ -382,6 +382,10 @@ public struct LlvmCompile {
             return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
         }
 
+        if settings.output == .Object && target.family == .Linux {
+            LlvmCompile.constructorsInInitArray(n)
+        }
+
         let temporary = NativeObjects.temporaryFor(path)
         var written: String? = none
         unsafe {
@@ -422,6 +426,72 @@ public struct LlvmCompile {
 
         return NativeBuildResult(true, "")
     }
+
+    /// An ELF object's constructors in '.init_array', as clang has LLVM
+    /// put them (TargetOptions.UseInitArray), not in '.ctors', where the
+    /// target machine the C API and the shim make puts them and which
+    /// neither glibc's start-up nor lld runs: each entry of
+    /// 'llvm.global_ctors' a pointer of its own in '.init_array', or
+    /// '.init_array.<priority>' for a priority other than the default, in
+    /// the comdat of what it is kept with, in the list's order, as LLVM's
+    /// printer of objects lays them out; the list goes. Done to the
+    /// optimised module, which no pass sees after.
+    ///
+    /// A workaround for what the shim cannot set yet (#1199): once
+    /// SableLlvmTargetMachine sets UseInitArray, this goes.
+    static fn constructorsInInitArray(_ n: LlvmNative) {
+        let c = n.c
+        let list = "llvm.global_ctors".withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
+        if list.isNull {
+            return
+        }
+
+        let entries = c.getInitializer(list)
+        var made: (priority: U64, function: LlvmRef, kept: LlvmRef)[>..] = []
+        if !entries.isNull && c.isNull(entries) == 0 {
+            for i in 0..<Int(c.getNumOperands(entries)) {
+                let entry = c.getOperand(entries, CUnsignedInt(i))
+                let function = c.getOperand(entry, 1)
+                if c.isNull(function) == 0 {
+                    made.append((priority: c.constIntGetZExtValue(c.getOperand(entry, 0)), function: function, kept: c.getOperand(entry, 2)))
+                }
+            }
+        }
+
+        c.deleteGlobal(list)
+        // Stable by priority, as LLVM's printer sorts them.
+        var ordered: (priority: U64, function: LlvmRef, kept: LlvmRef)[>..] = []
+        var placed = Set<Int>()
+        while ordered.count < made.count {
+            var first = -1
+            for i in 0..<made.count {
+                if !placed.contains(i) && (first < 0 || made[i].priority < made[first].priority) {
+                    first = i
+                }
+            }
+
+            placed.insert(first)
+            ordered.append(made[first])
+        }
+
+        for entry in ordered {
+            let section = entry.priority == 65535 ? ".init_array" : ".init_array.\(entry.priority)"
+            let global = "".withCString { c.addGlobal(n.llvmModule, n.pointer, $0.pointer) }
+            c.setInitializer(global, entry.function)
+            c.setLinkage(global, LlvmCompile.privateLinkage)
+            c.setAlignment(global, 8)
+            section.withCString { c.setSection(global, $0.pointer) }
+            if !entry.kept.isNull && c.isNull(entry.kept) == 0 {
+                let comdat = c.getComdat(entry.kept)
+                if !comdat.isNull {
+                    c.setComdat(global, comdat)
+                }
+            }
+        }
+    }
+
+    /// LLVMPrivateLinkage.
+    static var privateLinkage: CInt => 9
 
     /// LLVMInternalLinkage.
     static var internalLinkage: CInt => 8
@@ -508,15 +578,322 @@ public struct LlvmCompile {
             || argument == "-fuse-ld=lld" || argument == "-ffunction-sections" || argument == "-fdata-sections"
     }
 
+    /// The level clang's driver gives the link's optimiser for '-O<level>'
+    /// ('-plugin-opt=O<n>'): 's' and 'z' are 2, 'g' 1, past 3 is 3.
+    static fn ltoLevel(_ level: String) -> String {
+        if level == "s" || level == "z" {
+            return "2"
+        }
+
+        if level == "g" || level.isEmpty {
+            return "1"
+        }
+
+        if level == "fast" {
+            return "3"
+        }
+
+        guard let number = level.toInt() else {
+            return "2"
+        }
+
+        return number > 3 ? "3" : "\(number)"
+    }
+
+    /// ld.lld's arguments for what clang's driver is given to link for
+    /// Linux with glibc, as clang 23 makes them ('clang -###', its Gnu
+    /// toolchain): the emulation, '-pie' and the dynamic linker for a
+    /// program, '-shared' or '-r', the C runtime's start and end files and
+    /// GCC's, the system's library directories after those given, the
+    /// link-time optimiser's level, processor and sections where '-flto' is
+    /// given, and the rest in order, '-Wl,' taken off. None where an
+    /// argument is one this does not know, which clang links as before.
+    /// 'cpu' is the processor clang names for the target ('-plugin-opt=mcpu').
+    public static fn ldLldArguments(_ given: String[>..], _ target: NativeTarget, _ files: LinuxLinkFiles, cpu: String) -> String[>..]? {
+        let emulation = match target.arch {
+            case "x86_64" => "elf_x86_64"
+            case "arm64"  => "aarch64linux"
+            default       => ""
+        }
+
+        if emulation.isEmpty || target.platform != .Linux {
+            return none
+        }
+
+        var output: String? = none
+        var sysroot: String? = none
+        var shared = false
+        var relocatable = false
+        var standard = true
+        var threads = false
+        var lto = ""
+        var level = "2"
+        var functionSections = false
+        var dataSections = false
+        var searched: String[>..] = []
+        var rest: String[>..] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-Xlinker" && i < given.count {
+                rest.append(given[i])
+                i += 1
+            } else if argument.hasPrefix("--sysroot=") {
+                sysroot = argument.slice(from: 10, to: argument.count)
+            } else if argument == "-g" || argument == "-fuse-ld=lld" || argument.hasPrefix("--target=") {
+                continue
+            } else if argument == "-shared" {
+                shared = true
+            } else if argument == "-r" {
+                relocatable = true
+            } else if argument == "-nostdlib" {
+                standard = false
+            } else if argument == "-pthread" {
+                threads = true
+            } else if argument == "-rdynamic" {
+                rest.append("--export-dynamic")
+            } else if argument == "-flto" || argument == "-flto=full" {
+                lto = "full"
+            } else if argument == "-flto=thin" {
+                lto = "thin"
+            } else if argument.hasPrefix("-O") {
+                level = LlvmCompile.ltoLevel(argument.slice(from: 2, to: argument.count))
+            } else if argument == "-ffunction-sections" {
+                functionSections = true
+            } else if argument == "-fdata-sections" {
+                dataSections = true
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") {
+                searched.append(argument)
+            } else if argument.hasPrefix("-l") {
+                rest.append(argument)
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output else {
+            return none
+        }
+
+        var arguments: String[>..] = ["ld.lld"]
+        if let root = sysroot {
+            arguments.append("--sysroot=" + root)
+        }
+
+        arguments.append(contentsOf: ["--hash-style=gnu", "--eh-frame-hdr", "-m", emulation])
+        if relocatable {
+            arguments.append("-r")
+        } else if shared {
+            arguments.append("-shared")
+        } else {
+            arguments.append(contentsOf: ["-pie", "-dynamic-linker", files.dynamicLinker])
+        }
+
+        arguments.append(contentsOf: ["-o", written])
+        let runtime = standard && !relocatable
+        if runtime {
+            if !shared {
+                arguments.append(Path.join(files.startFiles, "Scrt1.o"))
+            }
+
+            arguments.append(Path.join(files.startFiles, "crti.o"))
+            arguments.append(Path.join(files.gcc, "crtbeginS.o"))
+        }
+
+        arguments.append(contentsOf: searched)
+        if !relocatable {
+            for directory in files.searched {
+                arguments.append("-L" + directory)
+            }
+        }
+
+        if !lto.isEmpty {
+            arguments.append("-plugin-opt=mcpu=" + cpu)
+            arguments.append("-plugin-opt=O" + level)
+            if lto == "thin" {
+                arguments.append("-plugin-opt=thinlto")
+            }
+
+            if functionSections {
+                arguments.append("-plugin-opt=-function-sections=1")
+            }
+
+            if dataSections {
+                arguments.append("-plugin-opt=-data-sections=1")
+            }
+        }
+
+        arguments.append(contentsOf: rest)
+        if runtime {
+            arguments.append(contentsOf: ["-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed"])
+            if threads {
+                arguments.append("-lpthread")
+            }
+
+            arguments.append(contentsOf: ["-lc", "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed"])
+            arguments.append(Path.join(files.gcc, "crtendS.o"))
+            arguments.append(Path.join(files.startFiles, "crtn.o"))
+        }
+
+        return arguments
+    }
+
+    /// ld64.lld's arguments for what clang's driver is given to link for
+    /// macOS, as clang 23 makes them ('clang -###', its Darwin toolchain):
+    /// the architecture, the system's oldest version and the SDK's, the SDK,
+    /// '-dylib' or '-r', and the rest in order, '-Wl,' taken off, then
+    /// libSystem and compiler-rt's builtins where 'files' has them. None
+    /// where an argument is one this does not know, and for '-g', after
+    /// which clang's driver runs dsymutil: both are clang's to link.
+    ///
+    /// Written from clang's driver and its '-###' on Windows; never run on
+    /// macOS (#1199).
+    public static fn ld64LldArguments(_ given: String[>..], _ target: NativeTarget, _ files: AppleLinkFiles) -> String[>..]? {
+        guard target.platform == .MacOS && (target.arch == "x86_64" || target.arch == "arm64"), let minimum = target.minimumOs else {
+            return none
+        }
+
+        var output: String? = none
+        var dylib = false
+        var relocatable = false
+        var standard = true
+        var rest: String[>..] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-Xlinker" && i < given.count {
+                rest.append(given[i])
+                i += 1
+            } else if (argument == "-isysroot" || argument == "-arch") && i < given.count {
+                // The SDK is 'files'' to give; the architecture the target's.
+                i += 1
+            } else if argument.hasPrefix("--sysroot=") || argument.hasPrefix("--target=") || argument == "-fuse-ld=lld" || LlvmCompile.compileOnly(argument) {
+                continue
+            } else if argument == "-shared" || argument == "-dynamiclib" {
+                dylib = true
+            } else if argument == "-r" {
+                relocatable = true
+            } else if argument == "-nostdlib" {
+                standard = false
+            } else if argument == "-pthread" {
+                continue
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") || argument.hasPrefix("-l") || argument.hasPrefix("-F") {
+                rest.append(argument)
+            } else if argument == "-framework" && i < given.count {
+                rest.append(contentsOf: [argument, given[i]])
+                i += 1
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output else {
+            return none
+        }
+
+        let oldest = "\(minimum.major).\(minimum.minor).\(minimum.build > 0 ? minimum.build : 0)"
+        var arguments: String[>..] = ["ld64.lld", "-demangle", "-dynamic"]
+        if dylib {
+            arguments.append("-dylib")
+        }
+
+        arguments.append(contentsOf: ["-arch", target.arch, "-platform_version", "macos", oldest, files.sdkVersion ?? oldest, "-syslibroot", files.sdk])
+        arguments.append(contentsOf: ["-mllvm", "-enable-linkonceodr-outlining", "-o", written])
+        arguments.append(contentsOf: rest)
+        if relocatable {
+            arguments.append("-r")
+        } else if standard {
+            arguments.append("-lSystem")
+            if let builtins = files.builtins {
+                arguments.append(builtins)
+            }
+        }
+
+        return arguments
+    }
+
+    /// lld's arguments, its flavour first, for what clang's driver is given
+    /// to link for 'target': lld-link's for Windows, ld.lld's for Linux on a
+    /// Linux machine or with a sysroot given, ld64.lld's for macOS; none for
+    /// any other, or where what the link needs is not found, which clang
+    /// links as before.
+    static fn lldArguments(_ given: String[>..], _ target: NativeTarget) -> String[>..]? {
+        if target.platform == .Windows {
+            return LlvmCompile.lldLinkArguments(given)
+        }
+
+        if target.platform == .Linux {
+            var root = NativeBuild.host == .Linux ? "/" : none
+            for argument in given {
+                if argument.hasPrefix("--sysroot=") {
+                    root = argument.slice(from: 10, to: argument.count)
+                }
+            }
+
+            guard let system = root, let files = LinuxLinkFiles.find(system, target) else {
+                return none
+            }
+
+            return LlvmCompile.ldLldArguments(given, target, files, cpu: LlvmCompile.processor(target).cpu)
+        }
+
+        if target.platform == .MacOS && NativeBuild.host == .MacOS {
+            var sdk: String? = none
+            var i = 0
+            while i + 1 < given.count {
+                if given[i] == "-isysroot" {
+                    sdk = given[i + 1]
+                }
+
+                i += 1
+            }
+
+            for argument in given {
+                if argument.hasPrefix("--sysroot=") {
+                    sdk = argument.slice(from: 10, to: argument.count)
+                }
+            }
+
+            guard let files = AppleLinkFiles.find(sdk, target) else {
+                return none
+            }
+
+            return LlvmCompile.ld64LldArguments(given, target, files)
+        }
+
+        return none
+    }
+
     /// One link at a time, in the directory it is to run in: lld reads
     /// relative paths from the process's, and a PDB names it.
     static let linking: Mutex<Int> = Mutex(0)
 
     /// Links with lld in this process, in 'directory', as clang's driver
-    /// would with 'arguments' (lldLinkArguments): a Windows program or DLL.
-    /// None where it does not, which is clang's to link.
+    /// would with 'arguments' (lldArguments): a Windows program or DLL, a
+    /// Linux or macOS program, shared library or relocatable object. None
+    /// where it does not, which is clang's to link.
     public static fn link(_ arguments: String[>..], in directory: String, _ target: NativeTarget) -> (Int, String)? {
-        guard target.platform == .Windows && LlvmCompile.inProcess, let api = LlvmLibrary.chosen(), let lld = LlvmCompile.lldLinkArguments(arguments) else {
+        guard LlvmCompile.inProcess, let api = LlvmLibrary.chosen(), let lld = LlvmCompile.lldArguments(arguments, target) else {
             return none
         }
 
@@ -546,5 +923,170 @@ public struct LlvmCompile {
                 return (Int(status), text)
             }
         })
+    }
+}
+
+/// Where a Linux system with glibc keeps what clang's driver gives ld.lld
+/// for a program (its Gnu toolchain, as 'clang -###' shows it): the C
+/// runtime's start files, GCC's beside them, the dynamic linker a program
+/// names, and the directories searched for libraries, in clang's order.
+public struct LinuxLinkFiles {
+    /// Where 'Scrt1.o', 'crti.o' and 'crtn.o' are.
+    public let startFiles: String
+
+    /// GCC's directory for the target, with 'crtbeginS.o' and 'crtendS.o'.
+    public let gcc: String
+
+    /// The dynamic linker as the program names it, not under the sysroot.
+    public let dynamicLinker: String
+
+    /// '-L' each, after those given.
+    public let searched: String[>..]
+
+    public init(startFiles: String, gcc: String, dynamicLinker: String, searched: String[>..]) {
+        self.startFiles = startFiles
+        self.gcc = gcc
+        self.dynamicLinker = dynamicLinker
+        self.searched = searched
+    }
+
+    /// What 'root' ('/' or a sysroot) has for the target, as clang's
+    /// driver finds it: the newest GCC of a triple clang knows for the
+    /// architecture, the start files in the multiarch directory or
+    /// lib64; none where any is missing (musl's systems among them), which
+    /// leaves the link to clang.
+    public static fn find(_ root: String, _ target: NativeTarget) -> LinuxLinkFiles? {
+        let (multiarch, triples, dynamicLinker, wide) = match target.arch {
+            case "x86_64" => ("x86_64-linux-gnu", ["x86_64-linux-gnu", "x86_64-pc-linux-gnu", "x86_64-redhat-linux", "x86_64-unknown-linux-gnu", "x86_64-suse-linux"], "/lib64/ld-linux-x86-64.so.2", true)
+            case "arm64"  => ("aarch64-linux-gnu", ["aarch64-linux-gnu", "aarch64-redhat-linux", "aarch64-unknown-linux-gnu", "aarch64-suse-linux"], "/lib/ld-linux-aarch64.so.1", false)
+            default       => ("", [], "", false)
+        }
+
+        if multiarch.isEmpty || !File.exists(LinuxLinkFiles.under(root, dynamicLinker)) {
+            return none
+        }
+
+        var gcc: String? = none
+        var newest: Int[>..] = []
+        for libraries in ["usr/lib/gcc", "usr/lib64/gcc"] {
+            for triple in triples {
+                let directory = LinuxLinkFiles.under(root, libraries + "/" + triple)
+                guard let versions = try? Directory.list(directory) else {
+                    continue
+                }
+
+                for version in versions {
+                    let candidate = Path.join(directory, version)
+                    let numbers = LinuxLinkFiles.versionNumbers(version)
+                    if !numbers.isEmpty && File.exists(Path.join(candidate, "crtbeginS.o")) && LinuxLinkFiles.newer(numbers, than: newest) {
+                        gcc = candidate
+                        newest = numbers
+                    }
+                }
+            }
+        }
+
+        var places: String[>..] = ["lib/" + multiarch, "usr/lib/" + multiarch]
+        if wide {
+            places.append(contentsOf: ["lib64", "usr/lib64"])
+        }
+
+        places.append(contentsOf: ["lib", "usr/lib"])
+        var startFiles: String? = none
+        for place in ["usr/lib/" + multiarch, "usr/lib64", "usr/lib", "lib/" + multiarch, "lib64"] {
+            let directory = LinuxLinkFiles.under(root, place)
+            if startFiles == none && File.exists(Path.join(directory, "Scrt1.o")) && File.exists(Path.join(directory, "crti.o")) {
+                startFiles = directory
+            }
+        }
+
+        guard let found = gcc, let start = startFiles else {
+            return none
+        }
+
+        var searched: String[>..] = [found]
+        for place in places {
+            let directory = LinuxLinkFiles.under(root, place)
+            if Directory.exists(directory) {
+                searched.append(directory)
+            }
+        }
+
+        return LinuxLinkFiles(startFiles: start, gcc: found, dynamicLinker: dynamicLinker, searched: searched)
+    }
+
+    /// 'path' (relative, or absolute as the system names it) under 'root'.
+    static fn under(_ root: String, _ path: String) -> String {
+        let relative = path.hasPrefix("/") ? path.slice(from: 1, to: path.count) : path
+        return root == "/" ? "/" + relative : Path.join(root, relative)
+    }
+
+    /// A GCC directory's version, '13' or '11.4.0', as numbers; empty for
+    /// a name that is not one.
+    static fn versionNumbers(_ name: String) -> Int[>..] {
+        var numbers: Int[>..] = []
+        for part in name.split(separator: '.') {
+            guard let number = String(part).toInt() else {
+                return []
+            }
+
+            numbers.append(number)
+        }
+
+        return numbers
+    }
+
+    /// Whether version 'a' is newer than 'b' (empty is older than any).
+    static fn newer(_ a: Int[>..], than b: Int[>..]) -> Bool {
+        var i = 0
+        while i < a.count && i < b.count {
+            if a[i] != b[i] {
+                return a[i] > b[i]
+            }
+
+            i += 1
+        }
+
+        return a.count > b.count
+    }
+}
+
+/// What ld64.lld is given for a macOS link that clang's driver finds
+/// itself: the SDK, its version (SDKSettings.json), and compiler-rt's
+/// builtins for macOS where clang has them. Written from clang's driver;
+/// never run on macOS (#1199).
+public struct AppleLinkFiles {
+    public let sdk: String
+    public let sdkVersion: String?
+    public let builtins: String?
+
+    public init(sdk: String, sdkVersion: String?, builtins: String?) {
+        self.sdk = sdk
+        self.sdkVersion = sdkVersion
+        self.builtins = builtins
+    }
+
+    /// The SDK given, else SDKROOT's, else the Command Line Tools' or
+    /// Xcode's; none where none is, which leaves the link to clang.
+    public static fn find(_ given: String?, _ target: NativeTarget) -> AppleLinkFiles? {
+        var candidates: String[>..] = []
+        if let sdk = given {
+            candidates.append(sdk)
+        }
+
+        if let sdk = Environment.variable("SDKROOT"), !sdk.isEmpty {
+            candidates.append(sdk)
+        }
+
+        candidates.append("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+        candidates.append("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk")
+        guard let sdk = candidates.first(where: { Directory.exists(Path.join($0, "usr/lib")) }) else {
+            return none
+        }
+
+        let settings = try? File.read(Path.join(sdk, "SDKSettings.json"))
+        let version = settings.flatMap { LlvmCompile.quoted($0, "Version") }
+        let builtins = NativeBuild.clangsBuiltins(target).flatMap { File.exists($0) ? $0 : none }
+        return AppleLinkFiles(sdk: sdk, sdkVersion: version, builtins: builtins)
     }
 }

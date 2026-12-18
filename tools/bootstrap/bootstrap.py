@@ -3,6 +3,8 @@
 
     python -I tools/bootstrap/bootstrap.py fetch [--into <directory>] [--pin <file>]
     python -I tools/bootstrap/bootstrap.py pin <version> [--pin <file>]
+    python -I tools/bootstrap/bootstrap.py fetch-llvm [--into <directory>] [--pin <file>]
+    python -I tools/bootstrap/bootstrap.py pin-llvm <version> [--pin <file>]
     python -I tools/bootstrap/bootstrap.py stages [--bootstrap <sable>] [--stages <n>] [--release]
                                                   [--jobs <n>] [--into <directory>] [--lock <command>]
                                                   [--clean]
@@ -28,6 +30,25 @@ pin      writes release.txt for another release: its version and the
          refused until it is pinned again. --pin writes that file instead,
          keeping its comments.
 
+fetch-llvm
+         downloads the shared library sable-llvm that tools/llvm/release.txt
+         pins, for this machine, from the release v<version> of
+         SableLang/LLVM (its archive sable-llvm-<LLVM's version>-<rid>.tar.xz,
+         the version without its '-<n>'), checks it as fetch checks the
+         compiler, and unpacks the library (sable-llvm.dll, .so or .dylib)
+         and its licenses/ into <directory> (default
+         $SABLE_HOME/llvm/<version>/, SABLE_HOME being ~/.sable unless set),
+         replacing only what the archive holds; it prints the library's
+         path. A compiler built from compiler/ emits code through it (#926),
+         and looks for it in SABLE_LLVM_LIBRARY, then beside itself, then
+         in that default directory: run once, it serves every build of the
+         checkout. Already there and checked, it is not downloaded again.
+         The released compiler fetch gives needs none, or has its own
+         beside it (tools/release/package.sh puts it in the package).
+
+pin-llvm writes tools/llvm/release.txt for another release of
+         SableLang/LLVM, as pin writes release.txt.
+
 stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          the one fetch gives), then with stage 1 (stage 2), then with stage 2
          (stage 3), each a dev build (`sable build` in compiler/), each kept
@@ -52,7 +73,12 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          debug information) has them moved to <directory>/stage<n>/objects,
          so that when stages 2 and 3 differ, so can theirs be compared; the
          first few that differ are copied to <directory>/differing/ (which
-         ci.yml uploads with the two programs).
+         ci.yml uploads with the two programs). The stages after the
+         bootstrap compiler emit code through sable-llvm: stages runs
+         fetch-llvm (its default directory) first, unless SABLE_LLVM_LIBRARY
+         names the library, and copies the library beside each stage's
+         sable, where it is found even under another SABLE_HOME (as tests
+         set one).
 
          --release builds every stage with --release, as a release is
          built (.github/workflows/release.yml, #705): stage 1, built by the
@@ -97,6 +123,8 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PIN = os.path.join(ROOT, "tools", "bootstrap", "release.txt")
 DEFAULT_INTO = os.path.join(ROOT, "target", "bootstrap")
+LLVM_PIN = os.path.join(ROOT, "tools", "llvm", "release.txt")
+LLVM_REPOSITORY = "SableLang/LLVM"
 EXE = ".exe" if os.name == "nt" else ""
 
 
@@ -113,7 +141,7 @@ def repository():
     return os.environ.get("SABLE_REPOSITORY") or "Rikarin/Sable"
 
 
-def rid():
+def rid(what="sable"):
     """The release's name for this machine, as install.sh and install.ps1 choose it."""
     system = platform.system()
     machine = platform.machine().lower()
@@ -125,6 +153,8 @@ def rid():
         return "osx-arm64"
     if system == "Windows" and x64:
         return "win-x64"
+    if what != "sable":
+        fail(f"there is no release of {what} for {system} on {machine}: set SABLE_LLVM_LIBRARY to a build of your own")
     fail(f"there is no release of sable for {system} on {machine}: build compiler/ with a sable of your own (stages --bootstrap <sable>)")
 
 
@@ -179,6 +209,40 @@ def parse_sums(path):
     return sums
 
 
+def unpack(archive, into):
+    """Unpacks a .tar.gz or .tar.xz into a directory, refusing a member that
+    would land outside it, a link and anything but a file or a directory."""
+    name = os.path.basename(archive)
+    root = os.path.realpath(into)
+    with tarfile.open(archive, "r:*") as tar:
+        members = tar.getmembers()
+        for member in members:
+            where = os.path.realpath(os.path.join(root, member.name))
+            try:
+                inside = os.path.commonpath([root, where]) == root
+            except ValueError:  # another drive
+                inside = False
+            if os.path.isabs(member.name) or not inside or not (member.isfile() or member.isdir()):
+                fail(f"{name} holds '{member.name}': not unpacked")
+        try:
+            tar.extractall(into, members, filter="data")
+        except TypeError:  # a Python without extraction filters
+            tar.extractall(into, members)
+
+
+def check_downloads(base, archive, temporary, expected, pinned_in):
+    """Downloads an archive and the release's SHA256SUMS into a directory and
+    checks the archive against both them and the pin."""
+    download(f"{base}/{archive}", os.path.join(temporary, archive))
+    download(f"{base}/SHA256SUMS", os.path.join(temporary, "SHA256SUMS"))
+    published = parse_sums(os.path.join(temporary, "SHA256SUMS")).get(archive)
+    actual = sha256(os.path.join(temporary, archive))
+    if published != expected:
+        fail(f"the release's SHA256SUMS gives {archive} {published}, but {pinned_in} pins {expected}: the release changed; pin it again if that is meant")
+    if actual != expected:
+        fail(f"{archive} is {actual}, not the pinned {expected}: not used")
+
+
 def fetch(into, pinned_in=PIN):
     version, pinned = read_pin(pinned_in)
     name = f"sable-{version}-{rid()}"
@@ -200,24 +264,10 @@ def fetch(into, pinned_in=PIN):
     base = f"https://github.com/{repository()}/releases/download/v{version}"
     with tempfile.TemporaryDirectory(prefix="sable-bootstrap-", dir=into) as temporary:
         say(f"Downloading {archive} from {base}")
-        download(f"{base}/{archive}", os.path.join(temporary, archive))
-        download(f"{base}/SHA256SUMS", os.path.join(temporary, "SHA256SUMS"))
-        published = parse_sums(os.path.join(temporary, "SHA256SUMS")).get(archive)
-        actual = sha256(os.path.join(temporary, archive))
-        if published != expected:
-            fail(f"the release's SHA256SUMS gives {archive} {published}, but {pinned_in} pins {expected}: the release changed; pin it again if that is meant")
-        if actual != expected:
-            fail(f"{archive} is {actual}, not the pinned {expected}: not used")
+        check_downloads(base, archive, temporary, expected, pinned_in)
 
         unpacked = os.path.join(temporary, "unpacked")
-        with tarfile.open(os.path.join(temporary, archive), "r:gz") as tar:
-            try:
-                tar.extractall(unpacked, filter="data")
-            except TypeError:  # a Python without extraction filters
-                for member in tar.getmembers():
-                    if member.name.startswith(("/", "..")) or "/../" in member.name or member.issym() or member.islnk():
-                        fail(f"{archive} holds '{member.name}': not unpacked")
-                tar.extractall(unpacked)
+        unpack(os.path.join(temporary, archive), unpacked)
         if not os.path.isfile(os.path.join(unpacked, name, "sable" + EXE)):
             fail(f"{archive} has no {name}/sable{EXE} in it")
         with open(os.path.join(unpacked, name, ".checked"), "w", encoding="utf-8", newline="\n") as file:
@@ -231,22 +281,116 @@ def fetch(into, pinned_in=PIN):
 
 def pin(version, pinned_in=PIN):
     version = version.removeprefix("v")
-    base = f"https://github.com/{repository()}/releases/download/v{version}"
+    write_pin(f"https://github.com/{repository()}/releases/download/v{version}", version, f"sable-{version}-", ".tar.gz", pinned_in)
+
+
+def write_pin(base, version, prefix, suffix, pinned_in):
+    """Writes a pin file for the release at 'base': the version and the
+    checksum of each archive of its SHA256SUMS named prefix...suffix, the
+    file's comments kept."""
     with tempfile.TemporaryDirectory(prefix="sable-bootstrap-") as temporary:
         download(f"{base}/SHA256SUMS", os.path.join(temporary, "SHA256SUMS"))
         sums = parse_sums(os.path.join(temporary, "SHA256SUMS"))
-    archives = sorted(name for name in sums if name.startswith(f"sable-{version}-") and name.endswith(".tar.gz"))
+    archives = sorted(name for name in sums if name.startswith(prefix) and name.endswith(suffix))
     if not archives:
         fail(f"the SHA256SUMS of v{version} lists no archive")
 
-    with open(pinned_in, encoding="utf-8") as file:
-        header = [line for line in file if line.startswith("#")]
+    header = []
+    if os.path.isfile(pinned_in):
+        with open(pinned_in, encoding="utf-8") as file:
+            header = [line for line in file if line.startswith("#")]
     with open(pinned_in, "w", encoding="utf-8", newline="\n") as file:
         file.writelines(header)
         file.write(f"version {version}\n")
         for archive in archives:
             file.write(f"sha256 {sums[archive]} {archive}\n")
     say(f"pinned {version} ({len(archives)} archives) in {pinned_in}")
+
+
+def llvm_version(version):
+    """LLVM's own version in a release of sable-llvm's: 23.1.5 of 23.1.5-1,
+    the '-<n>' counting builds of one LLVM."""
+    head, dash, build = version.rpartition("-")
+    return head if dash and build.isdigit() else version
+
+
+def llvm_archive(version, platform_name):
+    return f"sable-llvm-{llvm_version(version)}-{platform_name}.tar.xz"
+
+
+def llvm_library(system=None):
+    """The library's file name on a system (platform.system()'s name)."""
+    system = system or platform.system()
+    if system == "Windows":
+        return "sable-llvm.dll"
+    if system == "Darwin":
+        return "sable-llvm.dylib"
+    return "sable-llvm.so"
+
+
+def sable_home():
+    return os.environ.get("SABLE_HOME") or os.path.join(os.path.expanduser("~"), ".sable")
+
+
+def llvm_default_into(version):
+    """Where the compiler looks for the library after SABLE_LLVM_LIBRARY and
+    its own directory: $SABLE_HOME/llvm/<version>/."""
+    return os.path.join(sable_home(), "llvm", version)
+
+
+def fetch_llvm(into=None, pinned_in=LLVM_PIN):
+    version, pinned = read_pin(pinned_in)
+    archive = llvm_archive(version, rid("sable-llvm"))
+    expected = pinned.get(archive)
+    if expected is None:
+        fail(f"{pinned_in} has no checksum for {archive}: run 'bootstrap.py pin-llvm {version}'")
+
+    into = os.path.abspath(into or llvm_default_into(version))
+    library = os.path.join(into, llvm_library())
+    marker = os.path.join(into, ".checked")
+    if os.path.isfile(library) and os.path.isfile(marker):
+        with open(marker, encoding="utf-8") as file:
+            if file.read().strip() == expected:
+                say(f"sable-llvm {version} is already in {into}")
+                return library
+
+    os.makedirs(into, exist_ok=True)
+    base = f"https://github.com/{LLVM_REPOSITORY}/releases/download/v{version}"
+    with tempfile.TemporaryDirectory(prefix="sable-llvm-", dir=into) as temporary:
+        say(f"Downloading {archive} from {base}")
+        check_downloads(base, archive, temporary, expected, pinned_in)
+        unpacked = os.path.join(temporary, "unpacked")
+        unpack(os.path.join(temporary, archive), unpacked)
+        install_llvm(os.path.join(unpacked, archive.removesuffix(".tar.xz")), into, archive)
+        with open(marker, "w", encoding="utf-8", newline="\n") as file:
+            file.write(expected + "\n")
+
+    say(f"sable-llvm {version} is in {into}")
+    return library
+
+
+def install_llvm(unpacked, into, archive):
+    """Moves what an unpacked archive's directory holds (the library and
+    licenses/) into 'into', replacing those entries and nothing else there;
+    the check's marker is removed first, and written only once all is in."""
+    if not os.path.isfile(os.path.join(unpacked, llvm_library())):
+        fail(f"{archive} has no {os.path.basename(unpacked)}/{llvm_library()} in it")
+    marker = os.path.join(into, ".checked")
+    if os.path.exists(marker):
+        os.remove(marker)
+    for name in sorted(os.listdir(unpacked)):
+        target = os.path.join(into, name)
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target)
+        elif os.path.lexists(target):
+            os.remove(target)
+        os.replace(os.path.join(unpacked, name), target)
+
+
+def pin_llvm(version, pinned_in=LLVM_PIN):
+    version = version.removeprefix("v")
+    write_pin(f"https://github.com/{LLVM_REPOSITORY}/releases/download/v{version}", version,
+              f"sable-llvm-{llvm_version(version)}-", ".tar.xz", pinned_in)
 
 
 def first_difference(a, b):
@@ -719,6 +863,9 @@ def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
     if os.path.exists(target) and not clean:
         fail(f"{target} exists: each stage is built from nothing, which deletes it; pass --clean to let it")
     os.makedirs(into, exist_ok=True)
+    # The stages built from compiler/ emit code through sable-llvm (#926),
+    # found beside each of them.
+    library = os.environ.get("SABLE_LLVM_LIBRARY") or fetch_llvm()
     previous = os.path.abspath(bootstrap)
     environment = dict(os.environ)
     # Only stage 1's compiler may read the checkout's library: the later
@@ -751,6 +898,7 @@ def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
         os.makedirs(directory)
         previous = os.path.join(directory, "sable" + EXE)
         shutil.copy2(built, previous)
+        shutil.copy2(library, os.path.join(directory, llvm_library()))
         # A macOS build with debug information keeps the objects its debug
         # map names beside it ('.sable.objects'): the next stage deletes
         # them with target/, so they move beside the program, to compare.
@@ -785,6 +933,12 @@ def main():
     pinning = commands.add_parser("pin")
     pinning.add_argument("version")
     pinning.add_argument("--pin", default=PIN)
+    fetching_llvm = commands.add_parser("fetch-llvm")
+    fetching_llvm.add_argument("--into")
+    fetching_llvm.add_argument("--pin", default=LLVM_PIN)
+    pinning_llvm = commands.add_parser("pin-llvm")
+    pinning_llvm.add_argument("version")
+    pinning_llvm.add_argument("--pin", default=LLVM_PIN)
     staging = commands.add_parser("stages")
     staging.add_argument("--bootstrap")
     staging.add_argument("--stages", type=int, default=3, choices=[1, 2, 3])
@@ -802,6 +956,10 @@ def main():
         print(fetch(os.path.abspath(arguments.into), os.path.abspath(arguments.pin)))
     elif arguments.command == "pin":
         pin(arguments.version, os.path.abspath(arguments.pin))
+    elif arguments.command == "fetch-llvm":
+        print(fetch_llvm(arguments.into and os.path.abspath(arguments.into), os.path.abspath(arguments.pin)))
+    elif arguments.command == "pin-llvm":
+        pin_llvm(arguments.version, os.path.abspath(arguments.pin))
     elif arguments.command == "compare":
         difference = same_program(arguments.first, arguments.second)
         if difference is not None and islands_alone(arguments.first, arguments.second) is None:

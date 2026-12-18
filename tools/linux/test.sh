@@ -3,7 +3,8 @@
 # docs/04 §2.5's "hello world links and runs on Linux x64", and everything
 # else with it. The compiler is built in the container by the release
 # tools/bootstrap/release.txt pins (bootstrap.py fetch, then stage 1: a dev
-# build of compiler/), and runs tools/compiler-tests.py and
+# build of compiler/, with the LLVM library tools/llvm/release.txt pins
+# beside it, which stages fetches), and runs tools/compiler-tests.py and
 # tools/library-tests.py.
 #
 #     tools/linux/test.sh [extra tools/compiler-tests.py arguments]

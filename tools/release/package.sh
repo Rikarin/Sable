@@ -3,12 +3,15 @@
 #
 #     tools/release/package.sh <output-directory> --sable <built sable>
 #                              [--rid <rid>] [--archive <file.tar.gz>]
-#                              [--modules] [--targets "<triple> ..."]
+#                              [--llvm <directory>] [--modules]
+#                              [--targets "<triple> ..."]
 #
 # Copies the compiler (compiler/ built with --release, as release.yml builds
 # it from the released compiler tools/bootstrap/release.txt pins) into
 # <output-directory>: it carries the library and the runtime in itself, so
-# the package is sable (sable.exe) and its cache. Then prebuilds the host's
+# the package is sable (sable.exe), the library it emits code through
+# (sable-llvm.so, .dylib or .dll, #926) beside it with its licences in
+# licenses/llvm/, and its cache. Then prebuilds the host's
 # build-cache entries into <output-directory>/cache — the C runtime's
 # archive and the standard library's, for the dev profile — with `sable
 # cache warm --into`. The compiler reads cache/ beside itself as prebuilt,
@@ -28,6 +31,11 @@
 # warmed by the `sable` they ship with: never copy a cache/ from another
 # build, and package each platform on that platform.
 #
+# --llvm names a directory bootstrap.py fetch-llvm filled (the library and
+# licenses/); without it, fetch-llvm downloads the library
+# tools/llvm/release.txt pins into a temporary directory. It is in the
+# package before the cache is warmed, which emits code through it.
+#
 # The machine it is installed on needs only clang (sable compiles through
 # it). On Windows it runs under Git Bash (as release.yml runs it), and the
 # toolchain's program is sable.exe.
@@ -45,7 +53,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 <output-directory> --sable <built sable> [--rid <rid>] [--archive <file.tar.gz>] [--modules] [--targets \"<triple> ...\"]" >&2
+    echo "usage: $0 <output-directory> --sable <built sable> [--rid <rid>] [--archive <file.tar.gz>] [--llvm <directory>] [--modules] [--targets \"<triple> ...\"]" >&2
     exit 2
 }
 
@@ -56,6 +64,7 @@ rid=""
 archive=""
 targets=""
 built=""
+llvm=""
 imports=(--import Sable.Core)
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -64,6 +73,7 @@ while [[ $# -gt 0 ]]; do
         --targets) targets=${2:?}; shift 2 ;;
         --modules) imports=(); shift ;;
         --sable) built=${2:?}; shift 2 ;;
+        --llvm) llvm=${2:?}; shift 2 ;;
         *) usage ;;
     esac
 done
@@ -85,17 +95,38 @@ fi
 if command -v cygpath >/dev/null 2>&1; then
     output=$(cygpath -u "$output")
     built=$(cygpath -u "$built")
+    [[ -z $llvm ]] || llvm=$(cygpath -u "$llvm")
 fi
 [[ -f $built ]] || { echo "$0: no sable at '$built'" >&2; exit 2; }
 
 case $rid in
-    win-*) sable="$output/sable.exe" ;;
-    *) sable="$output/sable" ;;
+    win-*) sable="$output/sable.exe"; library=sable-llvm.dll ;;
+    osx-*) sable="$output/sable"; library=sable-llvm.dylib ;;
+    *) sable="$output/sable"; library=sable-llvm.so ;;
 esac
 
+# The temporary directories, removed on the way out.
+temporaries=()
+trap 'rm -rf ${temporaries[@]+"${temporaries[@]}"}' EXIT
+
+if [[ -z $llvm ]]; then
+    root=$(cd "$(dirname "$0")/../.." && pwd)
+    python=""
+    for candidate in python3 python; do
+        if "$candidate" -c "import sys" >/dev/null 2>&1; then python=$candidate; break; fi
+    done
+    [[ -n $python ]] || { echo "$0: no Python to fetch sable-llvm with: pass --llvm" >&2; exit 2; }
+    llvm=$(mktemp -d)
+    temporaries+=("$llvm")
+    "$python" -I "$root/tools/bootstrap/bootstrap.py" fetch-llvm --into "$llvm" >/dev/null
+fi
+[[ -f $llvm/$library && -d $llvm/licenses ]] || { echo "$0: no $library and licenses/ in '$llvm'" >&2; exit 2; }
+
 rm -rf "$output"
-mkdir -p "$output"
+mkdir -p "$output/licenses/llvm"
 cp "$built" "$sable"
+cp "$llvm/$library" "$output/$library"
+cp "$llvm"/licenses/* "$output/licenses/llvm/"
 
 "$sable" cache warm --profile dev ${imports[@]+"${imports[@]}"} --into "$output/cache"
 for target in $targets; do
@@ -108,7 +139,7 @@ echo "packaged $("$sable" --version) for $rid in $output"
 
 if [[ -n $archive ]]; then
     staging=$(mktemp -d)
-    trap 'rm -rf "$staging"' EXIT
+    temporaries+=("$staging")
     name="sable-$version-$rid"
     cp -R "$output" "$staging/$name"
     mkdir -p "$(dirname "$archive")"

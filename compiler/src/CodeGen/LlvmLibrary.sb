@@ -1,10 +1,11 @@
 module Compiler.CodeGen
 
-// The library of LLVM that the builder's second implementation calls
-// (docs/05 §5.8, stage 6): 'sable-llvm' of github.com/SableLang/LLVM, LLVM's
-// C API and a shim, loaded beside 'sable' when SABLE_LLVM asks for it and
-// never linked into it. Without SABLE_LLVM nothing here is loaded, and the
-// builder writes text as it always has.
+// The library of LLVM the compiler builds, optimises, writes and links
+// through (docs/05 §5.8): 'sable-llvm' of github.com/SableLang/LLVM, LLVM's C
+// API and a shim, loaded when the compiler first emits code and never linked
+// into it. A release has it beside 'sable'; a compiler built from compiler/
+// finds the one 'bootstrap.py fetch-llvm' put in $SABLE_HOME/llvm/<version>/
+// (tools/llvm/release.txt pins it).
 
 import Sable.Collections
 import Sable.Interop
@@ -18,52 +19,81 @@ public struct LlvmLibrary {
     /// called as this one has them.
     public static var major: Int => 23
 
-    /// The library's file, as each system names a shared library.
+    /// The build of sable-llvm tools/llvm/release.txt pins, whose directory
+    /// under $SABLE_HOME/llvm/ the library is looked for in.
+    public static var pinned: String => "23.1.5-1"
+
+    /// The library's file, as each system names a shared library, and as
+    /// SableLang/LLVM's archives have it.
     public static var fileName: String {
         get {
             #if os(windows)
             return "sable-llvm.dll"
             #elseif os(macos)
-            return "libsable-llvm.dylib"
+            return "sable-llvm.dylib"
             #else
-            return "libsable-llvm.so"
+            return "sable-llvm.so"
             #endif
         }
     }
 
-    /// Where the library is looked for, by what SABLE_LLVM says: none, when
-    /// it is not set, is empty or is '0' (text, as always); beside the
-    /// running compiler, when it is '1'; else the file it names.
-    public static fn path(_ setting: String?, beside executable: String) -> String? {
-        guard let said = setting, !said.isEmpty, said != "0" else {
-            return none
+    /// Where the library is looked for, in order: the file SABLE_LLVM_LIBRARY
+    /// names, where it is set; beside the running compiler (a release's
+    /// layout), the link it was started by followed; and the pinned build's
+    /// directory under 'home' ($SABLE_HOME), where 'bootstrap.py fetch-llvm'
+    /// puts it for a compiler built from compiler/.
+    public static fn candidates(_ setting: String?, beside executable: String, home: String) -> String[>..] {
+        if let said = setting, !said.isEmpty {
+            return [said]
         }
 
-        if said == "1" {
-            let directory = executable.isEmpty ? "." : Path.directory(executable)
-            return Path.join(directory, LlvmLibrary.fileName)
+        var found: String[>..] = []
+        var directory = executable.isEmpty ? "." : Path.directory(executable)
+        #if !os(windows)
+        // A link to a release's 'sable' (Homebrew's, a package's) is
+        // followed to the directory the library is in.
+        if !executable.isEmpty, let real = try? FilePath(executable).canonical() {
+            directory = Path.directory("\(real)")
         }
+        #endif
 
-        return said
+        found.append(Path.join(directory, LlvmLibrary.fileName))
+        found.append(Path.join(Path.join(Path.join(home, "llvm"), LlvmLibrary.pinned), LlvmLibrary.fileName))
+        return found
     }
 
-    /// What SABLE_LLVM asks for in this process.
-    public static var asked: String? => LlvmLibrary.path(Environment.variable("SABLE_LLVM"), beside: Runtime.executablePath())
+    /// The first of 'candidates' that is there; the first where none is,
+    /// which 'load' says is missing.
+    public static fn path(_ candidates: String[>..], exists: (String) -> Bool = { File.exists($0) }) -> String {
+        for candidate in candidates {
+            if exists(candidate) {
+                return candidate
+            }
+        }
 
-    /// The library SABLE_LLVM asks for, loaded once a process, and what was
-    /// wrong where it is not there or not the one it should be.
-    static let loaded: (api: LlvmApi?, problem: String?) = LlvmLibrary.load(LlvmLibrary.asked)
+        return candidates[0]
+    }
+
+    /// The library this process loads.
+    public static var chosenPath: String {
+        get {
+            let looked = LlvmLibrary.candidates(Environment.variable("SABLE_LLVM_LIBRARY"), beside: Runtime.executablePath(), home: NativeBuild.sableHome)
+            return LlvmLibrary.path(looked)
+        }
+    }
+
+    /// The library, loaded once a process, and what was wrong where it is
+    /// not there or not the one it should be.
+    static let loaded: (api: LlvmApi?, problem: String?) = LlvmLibrary.load(LlvmLibrary.chosenPath)
 
     /// Loads the library at the path, or says why it cannot be used.
     public static fn check(_ path: String) -> String? => LlvmLibrary.load(path).problem
 
-    static fn load(_ path: String?) -> (api: LlvmApi?, problem: String?) {
-        guard let file = path else {
-            return (api: none, problem: none)
-        }
-
+    static fn load(_ file: String) -> (api: LlvmApi?, problem: String?) {
         if !File.exists(file) {
-            return (api: none, problem: "SABLE_LLVM: there is no LLVM library at '\(file)'; it is \(LlvmLibrary.fileName) of github.com/SableLang/LLVM, for LLVM \(LlvmLibrary.major)")
+            let looked = LlvmLibrary.candidates(Environment.variable("SABLE_LLVM_LIBRARY"), beside: Runtime.executablePath(), home: NativeBuild.sableHome)
+            let places = looked.map { "'\($0)'" }.joined(separator: ", ")
+            return (api: none, problem: "LLVM's library \(LlvmLibrary.fileName) is not where it is looked for (\(places)): it is sable-llvm \(LlvmLibrary.pinned) of github.com/SableLang/LLVM, which a release has beside sable; for a compiler built from compiler/, 'python -I tools/bootstrap/bootstrap.py fetch-llvm' installs it, or SABLE_LLVM_LIBRARY names it")
         }
 
         do {
@@ -71,29 +101,28 @@ public struct LlvmLibrary {
             let api = try LlvmApi(Path.isAbsolute(file) ? file : Path.join(Runtime.currentDirectory(), file))
             let version = api.version()
             if version.major != LlvmLibrary.major {
-                return (api: none, problem: "SABLE_LLVM: '\(file)' is LLVM \(version.major).\(version.minor).\(version.patch), not \(LlvmLibrary.major)")
+                return (api: none, problem: "'\(file)' is LLVM \(version.major).\(version.minor).\(version.patch), not \(LlvmLibrary.major)")
             }
 
             return (api: api, problem: none)
         } catch .NotLoaded(_, let reason) {
-            return (api: none, problem: "SABLE_LLVM: '\(file)' could not be loaded: \(reason)")
+            return (api: none, problem: "LLVM's library '\(file)' could not be loaded: \(reason)")
         } catch .NoSymbol(let name, _) {
-            return (api: none, problem: "SABLE_LLVM: '\(file)' is not sable-llvm: it has no '\(name)'")
+            return (api: none, problem: "'\(file)' is not sable-llvm: it has no '\(name)'")
         }
     }
 
-    /// The library to build through, or none for text; where SABLE_LLVM asks
-    /// for one that cannot be used, the compiler says why and stops, as it
-    /// cannot build what was asked.
-    static fn chosen() -> LlvmApi? {
+    /// The library to build through; where it cannot be used, the compiler
+    /// says why and stops, as it cannot build without it.
+    static fn chosen() -> LlvmApi {
         let (api, problem) = LlvmLibrary.loaded
-        if let said = problem {
+        guard let found = api else {
             var errors = StandardError()
-            errors.write("error: \(said)\n")
+            errors.write("error: \(problem ?? "LLVM's library could not be loaded")\n")
             Process.exit(1)
         }
 
-        return api
+        return found
     }
 }
 

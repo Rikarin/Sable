@@ -641,7 +641,21 @@ Windows, where a link needs developer mode or an administrator, it is
 `bin/sable` beside it does the same in `sh`, for Git Bash, MSYS2 and
 Cygwin, which run no `.cmd` by its bare name.
 `uninstall` refuses the default, which would leave `bin/sable` running
-nothing. `pin` writes `sable-toolchain` at the workspace root, after which
+nothing. `list --available` (#1178) lists, after what is installed, each
+toolchain released where `install` downloads from, the newest first: its
+date, whether it has a build for this platform, and its notes' address, so
+that an editor can offer them. Where `$SABLE_RELEASES` is GitHub's (the
+default) they are read from GitHub's API for the repository's releases;
+from another server, its `releases.json`; from a directory, its
+`releases.json` or else its `v<version>` directories (with neither date
+nor notes). `releases.json` is a list in the shape GitHub's API writes
+(`tag_name`, `published_at`, `html_url`, `draft`, `assets` with each one's
+`name`; drafts are left out). Where they cannot be listed — no network,
+`--offline`, no such directory — a warning says why and what is installed
+is listed still, with exit status 0. With `--message-format json`, `list`
+writes an object for each toolchain and `install` one for each step of
+its download (§5.1, "JSON messages").
+`pin` writes `sable-toolchain` at the workspace root, after which
 the `sable` on the path hands every command there to the pinned toolchain —
 or stops, naming how to install it. A version that is not installed is an
 error naming `sable toolchain install <version>`, for `default` as for a

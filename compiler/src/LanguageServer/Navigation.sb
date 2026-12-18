@@ -387,12 +387,55 @@ extension LanguageServer {
     /// A place in a document, to tell one found twice.
     static fn placeKey(_ document: LspDocument, _ span: TextSpan) -> String => "\(LspWorkspace.keyOf(document.uri))\n\(span.start)\n\(span.length)"
 
+    /// 'textDocument/references'. With 'context.implementations' (#1200),
+    /// those of what implements a protocol's requirement, or of the
+    /// requirement an implementation meets, and of the others that meet
+    /// it, are given too. Where the client gave a 'workDoneToken', the
+    /// search says it is working, the analyses it waits for included.
     fn references(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let token = Lsp.get(parameters, "workDoneToken")
+        if let given = token, progressShown.insert(Lsp.keyOf(given)) {
+            notify("$/progress", object([
+                member("token", given), member("value", object([member("kind", text("begin")), member("title", text("Finding references")), member("cancellable", boolean(false))])),
+            ]))
+        }
+
+        do {
+            let found = try findReferences(snapshot, parameters)
+            endProgress(token)
+            return found
+        } catch {
+            if error.code != LspError.pending {
+                endProgress(token)
+            }
+
+            throw error
+        }
+    }
+
+    /// Ends the progress a request's token began, once.
+    fn endProgress(_ token: JsonValue?) {
+        guard let given = token, progressShown.contains(Lsp.keyOf(given)) else {
+            return
+        }
+
+        progressShown.remove(Lsp.keyOf(given))
+        notify("$/progress", object([member("token", given), member("value", object([member("kind", text("end"))]))]))
+    }
+
+    fn findReferences(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
         let (analysis, edits) = try referenceAnalysis(snapshot, document)
         var includeDeclaration = true
-        if let context = Lsp.get(parameters, "context"), let given = Lsp.get(context, "includeDeclaration"), let on = asBool(given) {
-            includeDeclaration = on
+        var implementations = false
+        if let context = Lsp.get(parameters, "context") {
+            if let given = Lsp.get(context, "includeDeclaration"), let on = asBool(given) {
+                includeDeclaration = on
+            }
+
+            if let given = Lsp.get(context, "implementations"), let on = asBool(given) {
+                implementations = on
+            }
         }
 
         guard let symbol = LanguageServer.symbolAt(analysis, document, offset, edits).symbol else {
@@ -400,14 +443,88 @@ extension LanguageServer {
         }
 
         var locations: JsonValue[>..] = []
-        let references = try workspaceReferences(snapshot, analysis, symbol, document, edits, strict: false)
-        for found in references {
-            if includeDeclaration || !found.isDeclaration {
-                locations.append(object([member("uri", text(found.document.uri)), member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
+        var places = Set<String>()
+        for each in implementations ? LanguageServer.relatives(analysis, symbol) : [symbol] {
+            for found in try workspaceReferences(snapshot, analysis, each, document, edits, strict: false) {
+                if (includeDeclaration || !found.isDeclaration) && places.insert(LanguageServer.placeKey(found.document, found.span)) {
+                    locations.append(object([member("uri", text(found.document.uri)), member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
+                }
             }
         }
 
         return array(locations)
+    }
+
+    /// A member with the protocol requirements it is or meets, and the
+    /// members of the analysis's types that meet those (#1200): the
+    /// member first.
+    static fn relatives(_ analysis: Analysis, _ symbol: Symbol) -> Symbol[>..] {
+        var family: Symbol[>..] = [symbol]
+        guard symbol is FunctionSymbol || symbol is FieldSymbol else {
+            return family
+        }
+
+        var owner = symbol.containingSymbol as? NamedTypeSymbol
+        if owner == none, let extended = symbol.containingSymbol as? ExtensionSymbol {
+            owner = extended.extendedType
+        }
+
+        guard let type = owner?.originalDefinition else {
+            return family
+        }
+
+        let add = { (found: Symbol) in
+            if !found.declarations.isEmpty && !family.contains(where: { SemanticModel.sameSymbol($0, found) }) {
+                family.append(found)
+            }
+        }
+
+        // The requirements: the member itself, of a protocol; else those
+        // of its name in the protocols its type conforms to, however
+        // indirectly.
+        var requirements: Symbol[>..] = []
+        if type.typeKind == .Protocol {
+            requirements.append(symbol)
+        } else {
+            var pending = LanguageServer.supertypes(type)
+            var seen: NamedTypeSymbol[>..] = []
+            while !pending.isEmpty {
+                let next = pending.removeLast()
+                if seen.contains(where: { $0 === next }) {
+                    continue
+                }
+
+                seen.append(next)
+                pending.append(contentsOf: LanguageServer.supertypes(next))
+                if next.typeKind != .Protocol {
+                    continue
+                }
+
+                for member in next.members where member.name == symbol.name && member.kind == symbol.kind {
+                    requirements.append(member)
+                }
+            }
+        }
+
+        guard let tree = analysis.documents.first?.file else {
+            return family
+        }
+
+        let model = analysis.model(tree)
+        for requirement in requirements {
+            add(requirement)
+            guard let proto = requirement.containingSymbol as? NamedTypeSymbol else {
+                continue
+            }
+
+            for subtype in LanguageServer.subtypes(analysis, proto, transitively: true) {
+                for candidate in model.getMembersOf(subtype, in: none) where candidate.name == symbol.name && candidate.kind == symbol.kind {
+                    add(candidate)
+                }
+            }
+        }
+
+        return family
     }
 
     /// The token at an offset of a document as it is, and the symbol it names.
@@ -1005,7 +1122,36 @@ extension LanguageServer {
             }
         }
 
+        // A name declared with its type written, which nothing bound gives
+        // (#1200): the type written.
+        if LanguageServer.namedTypeIn(type) == none, let written = LanguageServer.annotationOf(token), let first = written.firstToken,
+            let named = model.getSymbolOfToken(first) as? TypeSymbol {
+            type = named
+        }
+
         return LanguageServer.namedTypeIn(type)
+    }
+
+    /// The type written for the name a token declares: 'let x: T', a
+    /// field's, a parameter's.
+    static fn annotationOf(_ token: SyntaxToken) -> SyntaxNode? {
+        var at = token.parent
+        for _ in 0..<3 {
+            guard let node = at else {
+                return none
+            }
+
+            for child in LanguageServer.childNodes(node) {
+                // Its colon the token just after the name.
+                if let annotation = TypeAnnotationSyntax.cast(child), let next = token.next, next == annotation.colonToken {
+                    return annotation.type.node
+                }
+            }
+
+            at = node.parent
+        }
+
+        return none
     }
 
     /// The declared type a type is about: through optionals, references

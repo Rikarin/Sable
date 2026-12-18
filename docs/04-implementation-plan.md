@@ -3156,11 +3156,15 @@ member at a time.
   completion, bound speculatively against the newest compilation), definition
   (into a copy of the library file when it lands there), references (a
   parameter whose label is its name is also named by each argument's label, in
-  any file), rename
+  any file; with `"implementations": true` in the request's `context`, those
+  of the protocol requirement a member is or meets and of every member that
+  meets it, declarations included; work done progress where the request has
+  a `workDoneToken`), rename
   with `prepareRename` (refused for anything the library or the compiler
   declares, and for keywords), document symbols, signature help.
 - Declaration (the definition), type definition (through optionals,
-  references and arrays), implementation (the workspace's types conforming to a
+  references and arrays; of a name declared with its type written, the type
+  written), implementation (the workspace's types conforming to a
   protocol or inheriting from a class, however indirectly, and their members
   of a requirement's name), document highlights (the declaration as a write),
   workspace symbols (syntax alone, by the query's letters in order), folding
@@ -3169,7 +3173,8 @@ member at a time.
   (full and range: types by kind, parameters, locals, fields, cases,
   functions and methods; declaration, readonly, static and library
   modifiers), call hierarchy (callers by the references' enclosing members,
-  callees by the bound calls) and type hierarchy (supertypes from the
+  callees by the bound calls; an item the standard library declares has
+  `library: true` in its `data` and says so in its detail) and type hierarchy (supertypes from the
   declaration, conforming extensions and `@derive`; subtypes in the
   workspace). Quick fixes for the lints: what each message suggests (`_` before
   an unused name, a parameter renamed keeping its label, the import removed,

@@ -132,6 +132,14 @@ A generator is given the declarations that carry its attribute:
 - functions at the top level of a file, and methods in a type or an
   extension.
 
+A doc example's code is the body of a test function (`sable test --doc`), so
+what it declares is local, and a local declaration is given to no generator
+(S3093). A declaration with a generator's attribute that has its lines to
+itself in an example is the exception: it is lifted out of the example's
+test to the top level of the example's module, on the lines it was written
+on, and given to the declaration generators as a test file's would be. A
+package generator, run over the package's own files, is not given it.
+
 If two generators visible to one package share a name, that is an error
 (S3230). It is also an error for a generator to take the name of a built-in
 attribute (`derive`, `inline`, `test`, and the others in SYNTAX.md §22),

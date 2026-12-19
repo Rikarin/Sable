@@ -1,0 +1,236 @@
+module Main
+
+// What a package's generators are kept by before their declarations are
+// described (docs/08 §8.6, #1241): each file's text with every body the
+// description cannot read left out, so that a build whose changes are all
+// inside such bodies takes the package's generated files from what was
+// kept without describing a declaration, and parses only the files it
+// changed.
+//
+// The description (GeneratorRequests) reads declarations bound without
+// their bodies: names, attributes, modifiers, signatures, fields and their
+// initial values, cases, conformances, imports and the module, and the
+// written text of types and values. What it reads is outside the bodies
+// left out here, whitespace and comments included, so the print keeps
+// all of the text but those bodies. A body is kept wherever what the
+// declaration is could depend on it: a function with '=>' and no written
+// return type, whose type is the expression's; 'some' in a signature; a
+// 'const' or 'comptime' declaration; an accessor of a property whose type
+// is not written. 'SABLE_CHECK_GENERATOR_KEYS=1' describes the
+// declarations of a package whose output was kept anyway and says where
+// what they are given changed under the same key.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Crypto
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+struct GeneratorFrontKey {
+    /// Whether a package's kept output is checked against its description
+    /// ('SABLE_CHECK_GENERATOR_KEYS=1'), as the tests of the key do.
+    static var checks: Bool => Environment.variable("SABLE_CHECK_GENERATOR_KEYS") == "1"
+
+    /// What the files of a package are parsed with, as text: a file's
+    /// print is of its text parsed so.
+    static fn optionsText(_ options: ParseOptions) -> String {
+        var parts = ["os=\(options.targetOs)", "arch=\(options.targetArch)"]
+        parts.append("symbols=" + GeneratorFrontKey.sorted(options.symbols))
+        parts.append("features=" + GeneratorFrontKey.sorted(options.features))
+        parts.append("attributes=" + GeneratorFrontKey.sorted(options.generatorAttributes))
+        parts.append("members=" + GeneratorFrontKey.sorted(options.generatorMemberAttributes))
+        if let minimum = options.minimumOs {
+            parts.append("minimum=\(minimum)")
+        }
+
+        return parts.joined(separator: "\n")
+    }
+
+    static fn sorted(_ names: Set<String>) -> String {
+        var all: String[] = []
+        for name in names {
+            all.append(name)
+        }
+
+        all.sort()
+        return all.joined(separator: ",")
+    }
+
+    /// Each file's print, in order: taken from what was kept for a file
+    /// of the same text, and worked out, parsing it, for the others.
+    /// 'record' is what the package's prints are kept under; 'parsed'
+    /// counts the files parsed for it.
+    static fn prints(_ files: GeneratorPackageFile[], _ record: String, _ parsed: inout Int) -> String[] {
+        var known: Dictionary<String, KeptPrint> = [:]
+        if let kept = GeneratorRuns.readPrints(record) {
+            for entry in kept.files {
+                known[entry.path] = entry
+            }
+        }
+
+        var prints: String[] = []
+        var entries: KeptPrint[] = []
+        var changed = false
+        for file in files {
+            let text = CacheKey.checksum(file.tree.text)
+            if let entry = known[file.tree.path], entry.text == text {
+                prints.append(entry.print)
+                entries.append(entry)
+                continue
+            }
+
+            let print = GeneratorFrontKey.print(file.tree)
+            parsed += 1
+            prints.append(print)
+            entries.append(KeptPrint(path: file.tree.path, text: text, print: print))
+            changed = true
+        }
+
+        if changed || entries.count != known.count {
+            GeneratorRuns.writePrints(record, KeptPrints(files: entries))
+        }
+
+        return prints
+    }
+
+    /// A file's print: the checksum of its text with each body the
+    /// description does not read left out, as '{…}'.
+    static fn print(_ tree: SourceFile) -> String {
+        var bodies: (start: Int, end: Int)[] = []
+        GeneratorFrontKey.walk(tree.root, &bodies)
+        let bytes = tree.text.utf8Bytes()
+        var kept: U8[] = []
+        kept.reserveCapacity(bytes.count)
+        var at = 0
+        for body in bodies {
+            while at < body.start {
+                kept.append(bytes[at])
+                at += 1
+            }
+
+            // '{…}': what was there is not, but that something was is.
+            kept.append(0x7B)
+            kept.append(0xE2)
+            kept.append(0x80)
+            kept.append(0xA6)
+            kept.append(0x7D)
+            at = body.end
+        }
+
+        while at < bytes.count {
+            kept.append(bytes[at])
+            at += 1
+        }
+
+        return "\(HashAlgorithm.Sha256.digest(of: kept))"
+    }
+
+    /// The bodies left out under 'node', in the order they are written.
+    static fn walk(_ node: SyntaxNode, _ bodies: inout (start: Int, end: Int)[]) {
+        let body = GeneratorFrontKey.bodyOf(node)
+        for child in node.children {
+            guard let inner = child.node else {
+                continue
+            }
+
+            if InterfaceFingerprint.same(inner, body) {
+                bodies.append((start: inner.span.start, end: inner.span.start + inner.span.length))
+            } else {
+                GeneratorFrontKey.walk(inner, &bodies)
+            }
+        }
+    }
+
+    /// The body of a function, initialiser, deinit, operator, subscript or
+    /// accessor that what it declares does not depend on, or none.
+    static fn bodyOf(_ node: SyntaxNode) -> SyntaxNode? {
+        if let f = FunctionDeclarationSyntax.cast(node) {
+            if GeneratorFrontKey.evaluated(f.modifiers, f.attributes) {
+                return none
+            }
+
+            // 'fn f() => e' returns what 'e' is.
+            let body = f.body?.node ?? (f.returnClause != none ? f.expressionBody?.node : none)
+            return GeneratorFrontKey.unlessOpaque(node, body)
+        }
+
+        if let i = InitDeclarationSyntax.cast(node) {
+            return GeneratorFrontKey.evaluated(i.modifiers, i.attributes) ? none : i.body?.node
+        }
+
+        if let d = DeinitDeclarationSyntax.cast(node) {
+            return d.body.node
+        }
+
+        if let o = OperatorDeclarationSyntax.cast(node) {
+            if GeneratorFrontKey.evaluated(o.modifiers, o.attributes) {
+                return none
+            }
+
+            return GeneratorFrontKey.unlessOpaque(node, o.body?.node ?? o.expressionBody?.node)
+        }
+
+        if let s = SubscriptDeclarationSyntax.cast(node) {
+            return GeneratorFrontKey.evaluated(s.modifiers, s.attributes) ? none : GeneratorFrontKey.unlessOpaque(node, s.expressionBody?.node)
+        }
+
+        if let a = AccessorSyntax.cast(node) {
+            guard let body = a.body?.node ?? a.expressionBody?.node else {
+                return none
+            }
+
+            // The property's or subscript's type is written, and is not 'some'.
+            guard let list = InterfaceFingerprint.parentOf(node), list.kind == SableKind.AccessorList.raw, let owner = InterfaceFingerprint.parentOf(list) else {
+                return none
+            }
+
+            if let field = FieldDeclarationSyntax.cast(owner) {
+                if field.declarator.typeAnnotation == none || GeneratorFrontKey.evaluated(field.modifiers, field.attributes) {
+                    return none
+                }
+            } else if let s = SubscriptDeclarationSyntax.cast(owner) {
+                if GeneratorFrontKey.evaluated(s.modifiers, s.attributes) {
+                    return none
+                }
+            } else {
+                return none
+            }
+
+            return InterfaceFingerprint.anyToken(owner, list, SableKind.SomeKeyword.raw) ? none : body
+        }
+
+        return none
+    }
+
+    /// The body, unless the signature says 'some': an opaque type is the
+    /// body's.
+    static fn unlessOpaque(_ node: SyntaxNode, _ body: SyntaxNode?) -> SyntaxNode? {
+        guard let found = body else {
+            return none
+        }
+
+        return InterfaceFingerprint.anyToken(node, found, SableKind.SomeKeyword.raw) ? none : found
+    }
+
+    /// Whether the declaration may be run while the program compiles
+    /// ('const', 'comptime'): what it gives could be part of what another
+    /// declaration is.
+    static fn evaluated(_ modifiers: SyntaxTokenList, _ attributes: SyntaxList<AttributeSyntax>) -> Bool {
+        for modifier in modifiers {
+            if modifier.kind == SableKind.ConstKeyword.raw || modifier.kind == SableKind.ComptimeKeyword.raw {
+                return true
+            }
+        }
+
+        for attribute in attributes {
+            if attribute.name.node.text.trimmed() == "comptime" {
+                return true
+            }
+        }
+
+        return false
+    }
+}

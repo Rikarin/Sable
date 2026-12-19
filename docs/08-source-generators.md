@@ -331,8 +331,8 @@ type-checks anything. The steps are:
 5. Parse what comes back with the package's features. Add the files after
    the package's own and compile the whole program.
 
-A run's output is kept, its messages with its files, keyed by all that
-can change it:
+A run's output is kept, its messages with its files and their mappings
+(§8.4), keyed by all that can change it:
 
 - the generator program: its files, by path and text, the source of
   `Sable.Generators` it is compiled with, and the compiler's identity
@@ -368,13 +368,36 @@ ran out of steps (S3231) is not kept, and is made again by the next build.
 taken from what was kept (`generator runs kept`).
 
 What a package's generators wrote over all its files, when they reported
-nothing, is kept besides: keyed by the generators, the package's files and
-inputs, and the same of the packages it depends on, so a build given the
-same — another project using the dependency, or the same one again —
-neither runs them nor parses the package's files for them (docs/05 §5.4,
-#471). The standard library's generators (`LibraryGenerators`) are kept as
-a package's are, so a build with nothing new to generate does not compile
-them.
+nothing, is kept besides, its files' mappings with them, under the
+package's front key (#471, #1241):
+the generators it can see, its inputs, how its files are parsed (target,
+profile, features, the generators' attributes), each file's path and its
+text with every function body the description does not read left out, and
+the front keys of the packages it depends on. A build whose package has
+the same front key — another project using the dependency, the same one
+again, or one whose edits are all inside such bodies — takes what was kept
+and neither describes the package's declarations nor parses its files for
+them: a file's print is kept by its text, so only a file that changed is
+parsed, for its print. A mapping points into an input file, whose text is
+in the key, so an edit elsewhere leaves it where it was. The description
+binds declarations without their bodies, so what it reads is outside
+them; a body is left out of the print only where what the declaration is
+cannot depend on it, so these are kept in: a function's `=> e` with no
+return type written (its type is `e`'s), the body of a declaration whose
+signature says `some`, of a `const` or `comptime` one, and an accessor of a
+property whose type is not written.
+Comments and spacing outside those bodies are in the print, as the
+description gives types and values as written. `sable build --timings`
+counts the files parsed for the generators (`generator files parsed`) and
+the packages described (`generator packages described`), and splits
+`generate` into reading the files, the key (`generate: key`), parsing,
+describing, compiling the programs and running them. With
+`SABLE_CHECK_GENERATOR_KEYS=1` a package whose output was kept is
+described anyway, and a description other than the one kept with it is
+an error: the tests of the cache run with it, so a print that missed
+something the description reads shows there. The standard library's
+generators (`LibraryGenerators`) are kept as a package's are, so a build
+with nothing new to generate does not compile them.
 
 The language server keeps a package's runs for the life of its process, by
 the same key, and writes them to no disk (the standard library's it reads

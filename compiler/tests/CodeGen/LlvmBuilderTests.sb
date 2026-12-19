@@ -1,0 +1,727 @@
+module Compiler.CodeGen
+
+// What the emitter builds IR with (CodeGen/LlvmBuilder.sb), through LLVM's
+// C API as sable-llvm exports it: what LLVM prints of each instruction. Run
+// from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.IO
+import Sable.Math
+import Sable.Testing
+import Sable.Text
+
+/// A module for this machine, built through LLVM's API.
+fn testModule() -> LlvmModule => LlvmModule(native: LlvmNative(LlvmLibrary.chosen(), .host, name: "test"))
+
+/// The module as LLVM prints it, which is let go of, without its target's
+/// lines, its comments and its blank lines.
+fn printed(_ module_: LlvmModule) -> String {
+    module_.native.finish()
+    let text = module_.native.print(heading: "")
+    module_.native.dispose()
+    let lines = TextBuilder()
+    for line in text.split("\n", maxSplits: .max, omittingEmpty: true) {
+        if line.hasPrefix("target ") || line.hasPrefix(";") {
+            continue
+        }
+
+        // A block's label, with what LLVM says of its predecessors after it.
+        let comment = RuntimeProfiles.find(line, "  ;", 0)
+        lines.append(comment > 0 && !line.hasPrefix(" ") ? RuntimeProfiles.piece(line, 0, comment).trimmedEnd() : line)
+        lines.append("\n")
+    }
+
+    return lines.build()
+}
+
+/// The definition of the function the builder built, as LLVM prints it.
+fn printed(_ builder: LlvmBuilder) -> String {
+    let text = printed(builder.owner)
+    var lines: String[] = []
+    var within = false
+    for line in text.split("\n", maxSplits: .max, omittingEmpty: false) {
+        if line.hasPrefix("define ") {
+            within = true
+        }
+
+        if within {
+            lines.append(line)
+        }
+
+        if within && line == "}" {
+            break
+        }
+    }
+
+    return lines.joined(separator: "\n") + "\n"
+}
+
+/// What 'body' builds in a function of parameters 'p0', 'p1' ... of the
+/// types, as LLVM prints it: the lines after the entry's label.
+fn built(_ types: LlvmType[] = [], _ body: (LlvmBuilder, LlvmValue[]) -> ()) -> String {
+    let builder = LlvmBuilder(testModule())
+    var parameters: (type: LlvmType, name: String)[] = []
+    for i in 0..<types.count {
+        parameters.append((type: types[i], name: "p\(i)"))
+    }
+
+    let given = builder.define("f", .void, parameters)
+    let entry = builder.block(named: "entry")
+    builder.place(entry)
+    builder.open(entry)
+    body(builder, given)
+    builder.complete()
+    let text = printed(builder)
+    let start = RuntimeProfiles.find(text, "entry:\n", 0)
+    let end = RuntimeProfiles.find(text, "\n}", 0)
+    return start < 0 || end < 0 ? text : RuntimeProfiles.piece(text, start + 7, end + 1)
+}
+
+@test
+fn typesAreSpeltAsLlvmDoes() {
+    expect(LlvmType.integer(64) === LlvmType.i64)
+    expect(LlvmType.integer(24).spelling == "i24")
+    expect(LlvmType.structure([.i8, .array(4, .pointer)]).spelling == "{ i8, [4 x ptr] }")
+    expect(LlvmType.packed([.i8, .double]).spelling == "<{ i8, double }>")
+    expect(LlvmType.vector(4, .float) == LlvmType.vector(4, .float))
+    expect(LlvmType.structure([.i8, .array(4, .pointer)]).part(1).part(3) == .pointer)
+}
+
+@test
+fn arithmetic() {
+    let text = built([.i32, .i32, .double]) { b, p in
+        let sum = b.binary(.Add, p[0], p[1], wraps: .NoSigned)
+        let less = b.compare(.SignedLess, sum, b.integer(.i32, 7))
+        let wide = b.convert(.ZeroExtend, sum, to: .i64)
+        _ = b.select(less, wide, b.zero(.i64))
+        _ = b.compareFloats(.Unordered, p[2], b.negateFloat(p[2]))
+        _ = b.binary(.FloatMultiply, p[2], b.freeze(p[2]))
+    }
+
+    expect(text == "  %t0 = add nsw i32 %p0, %p1\n  %t1 = icmp slt i32 %t0, 7\n  %t2 = zext i32 %t0 to i64\n  %t3 = select i1 %t1, i64 %t2, i64 0\n  %t4 = fneg double %p2\n  %t5 = fcmp uno double %p2, %t4\n  %t6 = freeze double %p2\n  %t7 = fmul double %p2, %t6\n", text)
+}
+
+/// An integer past what an Int holds, a half by its bits, and a chain of
+/// floats that may be added in any order.
+@test
+fn numbersOfAnyWidth() {
+    let wide = LlvmType.integer(129)
+    let text = built([wide, .half, .float]) { b, p in
+        b.owner.declareVariable("sable_empty_array_count", .i64)
+        let under = b.compare(.SignedLess, p[0], b.integer(wide, wide: -(BigInt(1) << 127)))
+        _ = b.select(under, b.half(bits: 0xFC00), p[1])
+        _ = b.binary(.FloatAdd, p[2], p[2], reassociates: true)
+        expect(b.isVariable(b.named("sable_empty_array_count")) && !b.isVariable(p[0]) && !b.isVariable(under) && !b.isVariable(b.null()))
+    }
+
+    expect(text == "  %t0 = icmp slt i129 %p0, -170141183460469231731687303715884105728\n  %t1 = select i1 %t0, half -inf, half %p1\n  %t2 = fadd reassoc float %p2, %p2\n")
+}
+
+@test
+fn vectorsAndAggregates() {
+    let lanes = LlvmType.vector(4, .i32)
+    let pair = LlvmType.structure([.i64, .structure([.pointer, .i1])])
+    let text = built([lanes, pair]) { b, p in
+        let one = b.lane(p[0], at: 1)
+        _ = b.setLane(p[0], at: 2, one)
+        _ = b.shuffle(p[0], b.poison(lanes), [3, 2])
+        _ = b.splat(lanes, one)
+        let flag = b.part(p[1], [1, 1])
+        _ = b.setPart(b.undefined(pair), [1, 1], flag)
+        _ = b.compare(.Equal, p[0], b.zero(lanes))
+        _ = b.binary(.And, p[0], b.vector(lanes, every: b.integer(.i32, -7)))
+    }
+
+    expect(text == "  %t0 = extractelement <4 x i32> %p0, i64 1\n  %t1 = insertelement <4 x i32> %p0, i32 %t0, i64 2\n  %t2 = shufflevector <4 x i32> %p0, <4 x i32> poison, <2 x i32> <i32 3, i32 2>\n  %t3 = insertelement <4 x i32> poison, i32 %t0, i64 0\n  %t4 = shufflevector <4 x i32> %t3, <4 x i32> poison, <4 x i32> zeroinitializer\n  %t5.e1 = extractvalue { i64, { ptr, i1 } } %p1, 1\n  %t5 = extractvalue { ptr, i1 } %t5.e1, 1\n  %t6.i1 = insertvalue { ptr, i1 } undef, i1 %t5, 1\n  %t6 = insertvalue { i64, { ptr, i1 } } undef, { ptr, i1 } %t6.i1, 1\n  %t7 = icmp eq <4 x i32> %p0, zeroinitializer\n  %t8 = and <4 x i32> %p0, splat (i32 -7)\n")
+}
+
+/// A slot is made where the function starts, wherever it is asked for, but
+/// for one asked for here.
+@test
+fn memory() {
+    let pair = LlvmType.structure([.i64, .pointer])
+    let text = built([.pointer, .i64]) { b, p in
+        let held = b.load(.pointer, p[0], align: 1, facts: [.NonNull, .Storage(.Reference)])
+        let slot = b.slot(pair, align: 16)
+        b.store(held, b.partAddress(slot, pair, [1]))
+        _ = b.load(.i8, b.advance(p[0], by: p[1], .i8))
+        _ = b.load(.i64, p[0], align: 8, ordering: .Acquire)
+        b.store(p[1], p[0], align: 8, ordering: .Release)
+        b.change(p[0], .Add, p[1], .Monotonic, align: 8)
+        _ = b.part(b.compareExchange(p[0], p[1], b.integer(.i64, 0), .AcquireRelease, .Acquire, align: 8, mayFail: true), [1])
+        b.fence(.SequentiallyConsistent)
+        b.store(p[1], b.slotHere(.i64, align: 8))
+    }
+
+    expect(text == "  %t1 = alloca { i64, ptr }, align 16\n  %t0 = load ptr, ptr %p0, align 1, !tbaa !0, !nonnull !4\n  %t2 = getelementptr inbounds { i64, ptr }, ptr %t1, i32 0, i32 1\n  store ptr %t0, ptr %t2, align 8\n  %t3 = getelementptr inbounds i8, ptr %p0, i64 %p1\n  %t4 = load i8, ptr %t3, align 1\n  %t5 = load atomic i64, ptr %p0 acquire, align 8\n  store atomic i64 %p1, ptr %p0 release, align 8\n  %t6 = atomicrmw add ptr %p0, i64 %p1 monotonic, align 8\n  %t7 = cmpxchg weak ptr %p0, i64 %p1, i64 0 acq_rel acquire, align 8\n  %t8 = extractvalue { i64, i1 } %t7, 1\n  fence seq_cst\n  %t9 = alloca i64, align 8\n  store i64 %p1, ptr %t9, align 8\n")
+}
+
+@test
+fn calls() {
+    let text = built([.pointer, .i8]) { b, p in
+        b.call("sable_release", .void, [p[0]])
+        let found = b.call("strlen", .i64, [p[0]], attributes: LlvmAttributes(function: [.NoBuiltin], result: [.NoUndefined], parameters: [[.NonNull, .Aligned(8)]]))
+        b.call(p[0], .i1, [found, p[1]])
+        b.call("sable_retain", .void, [p[0]], tail: true, attributes: LlvmAttributes(parameters: [[.NoCapture]]))
+        b.call(p[0], .pointer, [p[0]], tail: true, attributes: LlvmAttributes(result: [.NoAlias], parameters: [[.Returned]]))
+    }
+
+    expect(text == "  call void @sable_release(ptr %p0)\n  %t0 = call noundef i64 @strlen(ptr nonnull align 8 %p0) #0\n  %t1 = call i1 %p0(i64 %t0, i8 %p1)\n  tail call void @sable_retain(ptr captures(none) %p0)\n  %t2 = tail call noalias ptr %p0(ptr returned %p0)\n")
+}
+
+/// Sizes, offsets and distances are constants the target settles.
+@test
+fn constantsTheTargetSettles() {
+    let pair = LlvmType.structure([.i8, .array(4, .pointer)])
+    let text = built([.pointer]) { b, p in
+        b.owner.declareVariable("there", .i8)
+        b.owner.declareVariable("here", .i8)
+        b.store(b.offsetOf(pair, [1, 2]), p[0])
+        b.store(b.difference(b.sizeOf(pair), b.offsetOf(pair, [1])), p[0])
+        b.store(b.difference(b.named("there"), b.named("here")), p[0])
+        b.store(b.structure([b.integer(.i8, 3), b.named("there")]), p[0])
+        b.store(b.integer(.i128, wide: BigInt(1) << 100), p[0])
+        b.store(b.integer(.i128, wide: BigInt(-4)), p[0])
+    }
+
+    expect(text == "  store i64 ptrtoint (ptr getelementptr ({ i8, [4 x ptr] }, ptr null, i32 0, i32 1, i32 2) to i64), ptr %p0, align 8\n  store i64 sub (i64 ptrtoint (ptr getelementptr ({ i8, [4 x ptr] }, ptr null, i32 1) to i64), i64 ptrtoint (ptr getelementptr ({ i8, [4 x ptr] }, ptr null, i32 0, i32 1) to i64)), ptr %p0, align 8\n  store i64 sub (i64 ptrtoint (ptr @there to i64), i64 ptrtoint (ptr @here to i64)), ptr %p0, align 8\n  store { i8, ptr } { i8 3, ptr @there }, ptr %p0, align 8\n  store i128 1267650600228229401496703205376, ptr %p0, align 16\n  store i128 -4, ptr %p0, align 16\n")
+}
+
+/// What empties a slot goes where its life starts, and its element's address
+/// is one step.
+@test
+fn slotsEmptiedAsTheirLifeStarts() {
+    let row = LlvmType.structure([.i64, .array(4, .pointer)])
+    let builder = LlvmBuilder(testModule())
+    let given = builder.define("f", .void, [(type: .i64, name: "p0")])
+    let entry = builder.block(named: "bb0")
+    builder.place(entry)
+    builder.open(entry)
+    let slot = builder.slot(row, whereUsed: true)
+    builder.atStart(of: slot) { builder.clear(slot, row) }
+    builder.call("first", .void, [])
+    _ = builder.load(.pointer, builder.partAddress(slot, row, [1], element: given[0]))
+    builder.returns()
+    builder.complete()
+    let written = printed(builder)
+    expect(written == "define internal void @f(i64 %p0) {\nbb0:\n  %t0 = alloca { i64, [4 x ptr] }, align 8\n  call void @first()\n  call void @llvm.lifetime.start.p0(ptr %t0)\n  store { i64, [4 x ptr] } zeroinitializer, ptr %t0, align 8\n  %t1 = getelementptr inbounds { i64, [4 x ptr] }, ptr %t0, i32 0, i32 1, i64 %p0\n  %t2 = load ptr, ptr %t1, align 8\n  ret void\n}\n")
+}
+
+/// An intrinsic is declared once, by the first call of it.
+@test
+fn intrinsicsAreDeclaredByTheirCalls() {
+    let builder = LlvmBuilder(testModule())
+    let module_ = builder.owner
+    _ = builder.define("f", .void, [])
+    let entry = builder.block(named: "entry")
+    builder.place(entry)
+    builder.open(entry)
+    for _ in 0..<2 {
+        builder.callIntrinsic("llvm.ctpop.i64", .i64, [builder.integer(.i64, 5)])
+    }
+
+    builder.returns()
+    builder.complete()
+    module_.declare("sin", .double, [.double], attributes: LlvmAttributes(function: [.NoUnwind, .NoMemory]))
+    expect(module_.declares("sin") && !module_.declares("cos"))
+    let text = printed(module_)
+    expect(text == "define internal void @f() {\nentry:\n  %t0 = call i64 @llvm.ctpop.i64(i64 5)\n  %t1 = call i64 @llvm.ctpop.i64(i64 5)\n  ret void\n}\ndeclare i64 @llvm.ctpop.i64(i64) #0\ndeclare double @sin(double) #1\nattributes #0 = { nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none) }\nattributes #1 = { nounwind memory(none) }\n")
+}
+
+/// A phi's value comes from the block that was being written, and a block
+/// put at the end leaves where one was as it was.
+@test
+fn blocks() {
+    let text = built([.i1, .i64]) { b, p in
+        let yes = b.block("yes")
+        let done = b.block("done")
+        let trap = b.block("trap")
+        b.start(b.block("start"))
+        let start = b.here()
+        b.branch(if: p[0], yes, done, facts: [.Weights(1, 99)])
+        b.start(yes)
+        b.atEnd(trap) { b.unreachable() }
+        let next = b.binary(.Add, p[1], b.integer(.i64, 1))
+        b.branch(on: next, [(value: 3, target: trap)], otherwise: done)
+        b.start(done)
+        b.returns(b.phi(.i64, [(value: p[1], from: start), (value: next, from: yes)]))
+    }
+
+    expect(text == "start3:\n  br i1 %p0, label %yes0, label %done1, !prof !0\nyes0:\n  %t0 = add i64 %p1, 1\n  switch i64 %t0, label %done1 [\n    i64 3, label %trap2\n  ]\ndone1:\n  %t1 = phi i64 [ %p1, %start3 ], [ %t0, %yes0 ]\n  ret i64 %t1\ntrap2:\n  unreachable\n")
+}
+
+@test
+fn namesAreTakenBeforehandOrGiven() {
+    let text = built([.i8]) { b, p in
+        let last = b.name()
+        let one = b.binary(.Add, p[0], p[0])
+        _ = b.binary(.Or, one, p[0], as: last)
+        _ = b.binary(.And, one, p[0], as: .Given("held"))
+    }
+
+    expect(text == "  %t1 = add i8 %p0, %p0\n  %t0 = or i8 %t1, %p0\n  %held = and i8 %t1, %p0\n", text)
+}
+
+/// A function is its parameters and its blocks, which are placed in one
+/// order and written in another; what is known of it last is said of it last,
+/// and one the linker keeps one of is in a COMDAT of its name.
+@test
+fn functions() {
+    let builder = LlvmBuilder(testModule())
+    let given = builder.define(
+        "$f",
+        .i64,
+        [(type: .pointer, name: "place"), (type: .i64, name: "p0")],
+        attributes: LlvmAttributes(function: [.NoUnwind], result: [.NoUndefined], parameters: [[.NoAlias]]),
+        linkage: .HiddenOnce
+    )
+    let first = builder.block(named: "bb0")
+    let last = builder.block(named: "bb1")
+    builder.place(last)
+    builder.place(first)
+    builder.open(first)
+    builder.store(given[1], given[0])
+    builder.branch(last)
+    builder.open(last)
+    builder.returns(given[1])
+    builder.complete(attributes: [.NoInline, .Cold, .Named("target-features", "+avx2")], inComdat: true)
+    let written = printed(builder.owner)
+    expect(written == "$\"$f\" = comdat any\ndefine linkonce_odr hidden noundef i64 @\"$f\"(ptr noalias %place, i64 %p0) #0 comdat {\nbb1:\n  ret i64 %p0\nbb0:\n  store i64 %p0, ptr %place, align 8\n  br label %bb1\n}\nattributes #0 = { cold noinline nounwind \"target-features\"=\"+avx2\" }\n", written)
+}
+
+/// A phi made before its values: first in a block placed, and in one
+/// started there, its values in the order they are given.
+@test
+fn phisWhoseValuesComeLater() {
+    let builder = LlvmBuilder(testModule())
+    let given = builder.define("f", .void, [(type: .i1, name: "p0")])
+    let entry = builder.block(named: "bb0")
+    let loop = builder.block(named: "bb1")
+    builder.place(entry)
+    builder.place(loop)
+    builder.open(loop)
+    let turn = builder.phi(.i64, as: .Given("turn"))
+    let zero = builder.integer(.i64, 0)
+    builder.open(entry)
+    builder.addIncoming(turn, zero, from: entry)
+    builder.branch(loop)
+    builder.open(loop)
+    let inner = builder.block("inner")
+    let before = builder.here()
+    builder.branch(inner)
+    builder.start(inner)
+    let count = builder.phi(.i64)
+    builder.addIncoming(count, turn, from: before)
+    let more = builder.binary(.Add, count, builder.integer(.i64, 1))
+    builder.addIncoming(count, more, from: inner)
+    builder.addIncoming(turn, more, from: inner)
+    builder.branch(if: given[0], inner, loop)
+    builder.complete()
+    let written = printed(builder)
+    expect(written == "define internal void @f(i1 %p0) {\nbb0:\n  br label %bb1\nbb1:\n  %turn = phi i64 [ 0, %bb0 ], [ %t1, %inner0 ]\n  br label %inner0\ninner0:\n  %t0 = phi i64 [ %turn, %bb1 ], [ %t1, %inner0 ]\n  %t1 = add i64 %t0, 1\n  br i1 %p0, label %inner0, label %bb1\n}\n", written)
+}
+
+/// What C's calling conventions ask for: a struct on the stack, a function
+/// of any arguments, one a Windows DLL exports, and those kept for the link.
+@test
+fn functionsOfCs() {
+    let owner = testModule()
+    let pair = LlvmType.structure([.i64, .i8])
+    let first = LlvmAttributes(result: [.SignExtended], parameters: [[.ByValue(pair), .Aligned(8)]])
+    owner.declare("\"c_log\"", .i8, [.pointer, .i32], variadic: true, attributes: first)
+    owner.declare("c_any", .void, [], variadic: true)
+    owner.declare("\"frame\"", .void, [])
+    owner.declare("\"draw\"", .void, [])
+    owner.keep(["\"frame\"", "\"draw\""])
+    expect(owner.declares("c_any"))
+    let builder = LlvmBuilder(owner)
+    let given = builder.define("e", .i8, [(type: .pointer, name: "c0")], attributes: first, linkage: .Exported)
+    let entry = builder.block(named: "entry")
+    builder.place(entry)
+    builder.open(entry)
+    let made = builder.callVariadic("\"c_log\"", .i8, [given[0], builder.integer(.i32, 1), builder.float(.double, 1.5)], fixed: 2, attributes: LlvmAttributes(parameters: first.parameters))
+    builder.callVariadic("c_any", .void, [], fixed: 0)
+    builder.returns(made)
+    builder.complete()
+    let text = printed(owner)
+    expect(text == "@llvm.compiler.used = appending global [2 x ptr] [ptr @frame, ptr @draw], section \"llvm.metadata\"\ndeclare signext i8 @c_log(ptr byval({ i64, i8 }) align 8, i32, ...)\ndeclare void @c_any(...)\ndeclare void @frame()\ndeclare void @draw()\ndefine dllexport signext i8 @e(ptr byval({ i64, i8 }) align 8 %c0) {\nentry:\n  %t0 = call i8 (ptr, i32, ...) @c_log(ptr byval({ i64, i8 }) align 8 %c0, i32 1, double 1.500000e+00)\n  call void (...) @c_any()\n  ret i8 %t0\n}\n")
+}
+
+/// A builder that has completed a function builds another, which has nothing
+/// of the first.
+@test
+fn oneFunctionAfterAnother() {
+    let builder = LlvmBuilder(testModule())
+    for name in ["first", "second"] {
+        let given = builder.define(name, .i64, [(type: .i1, name: "p0")])
+        let entry = builder.block("bb")
+        let there = builder.block("bb")
+        builder.place(entry)
+        builder.place(there)
+        builder.open(there)
+        let value = builder.phi(.i64)
+        builder.returns(value)
+        builder.open(entry)
+        let slot = builder.slot(.i64)
+        let loaded = builder.load(.i64, slot)
+        builder.branch(if: given[0], there, there)
+        builder.addIncoming(value, loaded, from: entry)
+        builder.complete()
+    }
+
+    var expected = ""
+    for name in ["first", "second"] {
+        expected += "define internal i64 @\(name)(i1 %p0) {\nbb0:\n  %t1 = alloca i64, align 8\n  %t2 = load i64, ptr %t1, align 8\n  br i1 %p0, label %bb1, label %bb1\nbb1:\n  %t0 = phi i64 [ %t2, %bb0 ]\n  ret i64 %t0\n}\n"
+    }
+
+    let written = printed(builder.owner)
+    expect(written == expected, written)
+}
+
+/// Storage whose size is known as the function starts, and a step that may
+/// leave the storage it starts in.
+@test
+fn storageSizedAtRunTime() {
+    let text = built([.pointer, .i64]) { b, p in
+        let room = b.slot(bytes: b.atEntry { b.binary(.Multiply, p[1], b.integer(.i64, 4), wraps: .Never) }, align: 16)
+        b.store(b.float(.double, 1.5), room)
+        _ = b.advance(p[0], by: p[1], .i8, inBounds: false)
+        _ = b.partAddress(p[0], .structure([.i8, .i64]), after: p[1], [1])
+    }
+
+    expect(text == "  %t0 = mul nuw nsw i64 %p1, 4\n  %t1 = alloca i8, i64 %t0, align 16\n  store double 1.500000e+00, ptr %t1, align 8\n  %t2 = getelementptr i8, ptr %p0, i64 %p1\n  %t3 = getelementptr inbounds { i8, i64 }, ptr %p0, i64 %p1, i32 1\n")
+}
+
+/// A float by its bits, and by a decimal for the bounds that are written so.
+@test
+fn floatsByTheirBitsAndInDecimal() {
+    let text = built([.double]) { b, p in
+        _ = b.compareFloats(.Less, p[0], b.float(.double, 0.5))
+        _ = b.compareFloats(.Less, p[0], b.float(.double, decimal: "9.2233720368547758e18"))
+    }
+
+    expect(text == "  %t0 = fcmp olt double %p0, 5.000000e-01\n  %t1 = fcmp olt double %p0, f0x43E0000000000000\n")
+}
+
+/// A block put at the end while another is written there comes after it.
+@test
+fn blocksPutAtTheEnd() {
+    let text = built { b, _ in
+        let outer = b.block("outer")
+        let inner = b.block("inner")
+        b.atEnd(outer, placed: false) {
+            b.call("f", .void, [])
+            b.atEnd(inner) { b.unreachable() }
+            b.branch(inner)
+        }
+
+        b.branch(outer, placed: false)
+        b.branch(on: b.integer(.i8, 1), [], otherwise: outer)
+    }
+
+    expect(text == "  br label %outer0\n  switch i8 1, label %outer0 [\n  ]\nouter0:\n  call void @f()\n  br label %inner1\ninner1:\n  unreachable\n")
+}
+
+/// A variable is its name, its type and its value, whose parts' types are
+/// the variable's, and what is said of it after.
+@test
+fn variables() {
+    let module_ = testModule()
+    let pair = LlvmType.named("Pair", [.pointer, .i32])
+    module_.declareVariable("first", .i8)
+    module_.declare("puts", .i32, [.pointer])
+    module_.declare("\"sable.Main.run\"", .void, [])
+    let table = module_.constant("\"a.table\"", .structure([.i64, pair, .array(3, .pointer), .array(0, .i8)]), linkage: .HiddenOnce, inComdat: true)
+    table.open()
+    table.integer(-1)
+    table.open()
+    table.address("first")
+    table.zero()
+    table.close()
+    table.open()
+    table.zero()
+    table.address("puts")
+    table.function("Main.run")
+    table.close()
+    table.zero()
+    table.close()
+    let sizes = module_.constant("sizes", .packed([.i64, .i64]), linkage: .Internal)
+    sizes.open()
+    sizes.sizeOf(pair)
+    sizes.alignOf(pair)
+    sizes.close()
+    module_.variable("count", .i64, linkage: .External).zero()
+    let written = printed(module_)
+    expect(written == "%Pair = type { ptr, i32 }\n$a.table = comdat any\n@first = external global i8\n@a.table = linkonce_odr hidden constant { i64, %Pair, [3 x ptr], [0 x i8] } { i64 -1, %Pair { ptr @first, i32 0 }, [3 x ptr] [ptr null, ptr @puts, ptr @sable.Main.run], [0 x i8] zeroinitializer }, comdat\n@sizes = internal constant <{ i64, i64 }> <{ i64 ptrtoint (ptr getelementptr (%Pair, ptr null, i32 1) to i64), i64 ptrtoint (ptr getelementptr ({ i8, %Pair }, ptr null, i32 0, i32 1) to i64) }>\n@count = global i64 0\ndeclare i32 @puts(ptr)\ndeclare void @sable.Main.run()\n")
+}
+
+/// One that many units have is aligned after it is said that the linker
+/// keeps one.
+@test
+fn variablesTheLinkerKeepsOneOf() {
+    let module_ = testModule()
+    module_.variable("slot", .pointer, linkage: .HiddenOnce, align: 8, inComdat: true).zero()
+    module_.comdat("slot")
+    let written = printed(module_)
+    expect(written == "$slot = comdat any\n@slot = linkonce_odr hidden global ptr null, comdat, align 8\n")
+}
+
+/// A part may say how far something is from itself, wherever in the variable
+/// it is, and where a part of a type is.
+@test
+fn variablesThatSayDistances() {
+    let module_ = testModule()
+    let each = LlvmType.structure([.i64, .i64])
+    module_.declareVariable("first", .i8)
+    module_.declareVariable("second", .i8)
+    let list = module_.constant("list", .array(2, each), linkage: .Internal)
+    list.open()
+    for at in ["first", "second"] {
+        list.open()
+        list.offsetOf(each, [1])
+        list.distance(to: at)
+        list.close()
+    }
+
+    list.close()
+    let record = module_.constant("record", .structure([.i64, .array(1, .i64)]), linkage: .HiddenKept)
+    record.open()
+    record.distance(to: "list")
+    record.open()
+    record.distance(to: "list")
+    record.close()
+    record.close()
+    let offset = "i64 ptrtoint (ptr getelementptr ({ i64, i64 }, ptr null, i32 0, i32 1) to i64)"
+    let from = { (name: String, place: String) in
+        "i64 sub (i64 ptrtoint (ptr @\(name) to i64), i64 ptrtoint (ptr getelementptr inbounds (\(place)) to i64))"
+    }
+
+    let first = "{ i64, i64 } { \(offset), \(from("first", "[2 x { i64, i64 }], ptr @list, i64 0, i64 0, i32 1")) }"
+    let second = "{ i64, i64 } { \(offset), \(from("second", "[2 x { i64, i64 }], ptr @list, i64 0, i64 1, i32 1")) }"
+    let alone = "i64 sub (i64 ptrtoint (ptr @list to i64), i64 ptrtoint (ptr @record to i64))"
+    let within = from("list", "{ i64, [1 x i64] }, ptr @record, i32 0, i32 1, i64 0")
+    let written = printed(module_)
+    expect(written == "@first = external global i8\n@second = external global i8\n@list = internal constant [2 x { i64, i64 }] [\(first), \(second)]\n@record = weak_odr hidden constant { i64, [1 x i64] } { \(alone), [1 x i64] [\(within)] }\n", written)
+}
+
+/// A module: what it declares, its functions, its types and its variables.
+@test
+fn modules() {
+    let module_ = testModule()
+    module_.declare("f", .void, [], linkage: .Hidden)
+    let body = LlvmBuilder(module_)
+    _ = body.define("g", .void, [])
+    let entry = body.block(named: "entry")
+    body.place(entry)
+    body.open(entry)
+    body.call("f", .void, [])
+    body.returns()
+    body.complete()
+    let pair = LlvmType.named("Pair", [.pointer, .i32])
+    module_.define(pair)
+    module_.declareConstant("given", pair)
+    module_.variable("list", .array(1, .i32), linkage: .Appending).zero()
+    let text = printed(module_)
+    expect(text == "%Pair = type { ptr, i32 }\n@given = external constant %Pair\n@list = appending global [1 x i32] zeroinitializer\ndeclare hidden void @f()\ndefine internal void @g() {\nentry:\n  call void @f()\n  ret void\n}\n")
+}
+
+/// A text is its bytes, those a quoted one cannot have as their digits.
+@test
+fn textsAsVariables() {
+    let module_ = testModule()
+    for (name, text, bytes) in [("t0", "plain", 6), ("t1", "a\"b\\\n\u{E9}", 8)] {
+        module_.constant(name, .array(bytes, .i8), linkage: .Private, unnamed: true, align: 1).string(text, terminated: true)
+    }
+
+    let written = printed(module_)
+    expect(written == "@t0 = private unnamed_addr constant [6 x i8] c\"plain\\00\", align 1\n@t1 = private unnamed_addr constant [8 x i8] c\"a\\22b\\\\\\0A\\C3\\A9\\00\", align 1\n")
+}
+
+/// An array of a builder's constants is one constant for the module, and a
+/// variable's value.
+@test
+fn constantsOfABuilder() {
+    let module_ = testModule()
+    let first = LlvmBuilder(module_)
+    let second = LlvmBuilder(module_)
+    let one = first.array(.i64, [first.integer(.i64, 1), first.integer(.i64, 2)])
+    let same = second.array(.i64, [second.integer(.i64, 1), second.integer(.i64, 2)])
+    let narrow = second.array(.i32, [second.integer(.i32, 1), second.integer(.i32, 2)])
+    expect(first.identity(one) == second.identity(same))
+    expect(first.identity(one) != second.identity(narrow))
+    expect(!first.isNamed(one, ".str."))
+    module_.constant("a", .array(2, .i64), linkage: .Private, align: 8).value(one, of: first)
+    let written = printed(module_)
+    expect(written == "@a = private constant [2 x i64] [i64 1, i64 2], align 8\n", written)
+    // Names asked of a module of their own, never printed: one named and
+    // never declared stops its printing, and the printed one is disposed
+    // of (asked of it after, LLVMAddGlobal read a freed module, and crashed
+    // on Linux).
+    let names = LlvmBuilder(testModule())
+    expect(names.isNamed(names.named(".str.4"), ".str."))
+    expect(!names.isNamed(names.named("puts"), ".str."))
+}
+
+/// A function another unit defines is declared as that unit defines it.
+@test
+fn declarationsOfOtherUnits() {
+    let module_ = testModule()
+    module_.declare("f", .i1, [.pointer, .i8], attributes: LlvmAttributes(result: [.NoUndefined], parameters: [[.NoAlias]]), linkage: .Hidden)
+    let text = printed(module_)
+    expect(text == "declare hidden noundef i1 @f(ptr noalias, i8)\n")
+}
+
+/// Assembly: what it says in quotes, as the IR writes them.
+@test
+fn assembly() {
+    let text = built([.pointer, .i64]) { b, p in
+        b.callAssembly("", constraints: "r,~{memory}", .void, [p[0]], hasSideEffects: true)
+        let same = b.callAssembly("", constraints: "=r,0", .i64, [p[1]])
+        expect(b.type(of: same) == .i64)
+        b.callAssembly("say \"a\\b\"", constraints: "", .void, [])
+    }
+
+    expect(text == "  call void asm sideeffect \"\", \"r,~{memory}\"(ptr %p0)\n  %t0 = call i64 asm \"\", \"=r,0\"(i64 %p1)\n  call void asm \"say \\22a\\\\b\\22\", \"\"()\n")
+}
+
+/// Debug information: a subprogram made again is another, being distinct, a
+/// type that refers to itself reserved and made as that, and the unit made
+/// complete with the variables described.
+@test
+fn debugInformation() {
+    let module_ = testModule()
+    let debug = LlvmDebugBuilder()
+    debug.native = module_.native
+    let file = debug.file("a.sb", directory: "d\\e")
+    let unit = debug.compileUnit(file, producer: "sable", optimised: false)
+    let int = debug.basicType("int64_t", bits: 64, .Signed)
+    let node = debug.reserve()
+    let next = debug.member("next", debug.pointerType(to: node), bits: 64, offset: 0)
+    let made = debug.structure("Node", bits: 64, [next], as: node)
+    expect(made.handle == node.handle)
+    let function = debug.function("f", file: file, line: 3, type: debug.subroutine([int, none]), scopeLine: 3, artificial: false)
+    expect(debug.function("f", file: file, line: 3, type: debug.subroutine([int, none]), scopeLine: 3, artificial: false).handle != function.handle)
+    _ = debug.location(line: 4, column: 2, function)
+    _ = debug.globalVariable("g", unit, file: file, line: 0, type: int, local: true)
+    debug.flag(.Most, "Dwarf Version", 5)
+    debug.finalize()
+    let text = printed(module_)
+    expect(text == "!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!6}\n!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: \"sable\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, globals: !2)\n!1 = !DIFile(filename: \"a.sb\", directory: \"d\\\\e\")\n!2 = !{!3}\n!3 = !DIGlobalVariableExpression(var: !4, expr: !DIExpression())\n!4 = distinct !DIGlobalVariable(name: \"g\", scope: !0, file: !1, type: !5, isLocal: true, isDefinition: true)\n!5 = !DIBasicType(name: \"int64_t\", size: 64, encoding: DW_ATE_signed)\n!6 = !{i32 7, !\"Dwarf Version\", i32 5}\n")
+}
+
+/// A unit made ready for its build gives each function it defines what its
+/// platform's backtraces need, as clang gives C's: macOS's and iOS's keep
+/// their frame pointers, Linux's, Android's and Windows' have unwind tables;
+/// and what the build asks to add, a fuzz harness's sanitizer.
+@test(arguments: [
+    ("arm64-apple-darwin", "\"frame-pointer\"=\"non-leaf-no-reserve\""),
+    ("arm64-apple-ios-simulator", "\"frame-pointer\"=\"non-leaf-no-reserve\""),
+    ("x86_64-apple-darwin", "\"frame-pointer\"=\"all\""),
+    ("aarch64-linux-android", "uwtable"),
+    ("x86_64-unknown-linux-gnu", "uwtable"),
+    ("x86_64-pc-windows-msvc", "uwtable"),
+])
+fn functionsTakeWhatTheirBuildAsksFor(_ triple: String, _ platforms: String) {
+    var options = NativeOptions.of(false, false)
+    options.target = .of(triple)
+    let module_ = LlvmModule(native: LlvmNative(LlvmLibrary.chosen(), options.target, name: "test"))
+    let builder = LlvmBuilder(module_)
+    _ = builder.define("f", .void, [], linkage: .External)
+    let entry = builder.block(named: "entry")
+    builder.place(entry)
+    builder.open(entry)
+    builder.returns()
+    builder.complete()
+    module_.native.finish()
+    LlvmCompile.prepare(module_.native, options, unit: "u", namesFrames: false, adding: FuzzBuild.programAttributes)
+    let text = printed(module_)
+    let attributes = text.split("\n").first(where: { $0.hasPrefix("attributes #0 = ") }) ?? ""
+    expect(attributes.contains(platforms), text)
+    expect(attributes.contains("sanitize_address") && attributes.contains("optforfuzzing"), text)
+}
+
+/// Every function of LLVM's C API that the builder's comments name is one
+/// sable-llvm has.
+@test
+fn everyInstructionIsOneOfTheCApis() {
+    var exported = try! File.readLines("tools/llvm/exports.txt")
+    exported.append(contentsOf: ["LLVMValueRef", "LLVMBasicBlockRef", "LLVMChecksumKind", "LLVMMetadataRef", "LLVMOpcode", "LLVMIntPredicate", "LLVMRealPredicate", "LLVMAtomicOrdering", "LLVMAtomicRMWBinOp", "LLVMDWARFTypeEncoding", "LLVMModuleFlagBehavior"])
+    var named = 0
+    for file in ["LlvmBuilder", "LlvmBuilderApi", "LlvmBuilderDebug", "LlvmLibrary"] {
+        for line in try! File.readLines("compiler/src/CodeGen/\(file).sb") {
+            for word in line.split(maxSplits: .max, omittingEmpty: true, where: { !$0.isLetter && !$0.isDigit }) {
+                if word.hasPrefix("LLVM") && word.count > 4 {
+                    named += 1
+                    expect(exported.contains("\(word)"), "\(word)")
+                }
+            }
+        }
+    }
+
+    expect(named > 80, "\(named) names")
+}
+
+/// Where the library is looked for: the file SABLE_LLVM_LIBRARY names, if
+/// it is set; else beside the compiler, then in the pinned build's directory
+/// under $SABLE_HOME; the first that is there.
+@test
+fn theLibraryIsLookedForBesideTheCompilerThenUnderSableHome() {
+    let home = Path.join("home", ".sable")
+    let pinned = Path.join(Path.join(Path.join(home, "llvm"), LlvmLibrary.pinned), LlvmLibrary.fileName)
+    let beside = Path.join("bin", LlvmLibrary.fileName)
+    expect(LlvmLibrary.candidates("lib/llvm.so", beside: "bin/sable", home: home) == ["lib/llvm.so"])
+    expect(LlvmLibrary.candidates(none, beside: "bin/sable", home: home) == [beside, pinned])
+    expect(LlvmLibrary.candidates("", beside: "bin/sable", home: home) == [beside, pinned])
+    expect(LlvmLibrary.path([beside, pinned], exists: { $0 == pinned }) == pinned)
+    expect(LlvmLibrary.path([beside, pinned], exists: { _ in true }) == beside)
+    expect(LlvmLibrary.path([beside, pinned], exists: { _ in false }) == beside)
+}
+
+/// A program the compiler builds into a temporary directory and runs (a
+/// test harness of compiler/, whose tests emit code) is told where the
+/// library the compiler loads is, absolute, as none is beside it; not where
+/// SABLE_LLVM_LIBRARY is set already, nor where there is no library.
+@test
+fn aProgramRunFromATemporaryDirectoryIsToldWhereTheLibraryIs() {
+    let chosen = Path.join(Path.join("home", "bin"), LlvmLibrary.fileName)
+    let told = LlvmLibrary.environment(none, chosen: chosen, exists: { _ in true })
+    require(told.count == 1)
+    expect(told[0].0 == "SABLE_LLVM_LIBRARY")
+    expect(Path.isAbsolute(told[0].1), told[0].1)
+    expect(told[0].1.hasSuffix(chosen), told[0].1)
+    expect(LlvmLibrary.environment("", chosen: chosen, exists: { _ in true }).count == 1)
+    expect(LlvmLibrary.environment("lib/llvm.so", chosen: chosen, exists: { _ in true }).isEmpty)
+    expect(LlvmLibrary.environment(none, chosen: chosen, exists: { _ in false }).isEmpty)
+}
+
+/// The build the compiler looks for under $SABLE_HOME is the one
+/// tools/llvm/release.txt pins, which 'bootstrap.py fetch-llvm' installs.
+@test
+fn theLibrarysPinIsTheReleasesOwn() throws {
+    let pin = try File.read("tools/llvm/release.txt")
+    expect(pin.contains("\nversion \(LlvmLibrary.pinned)\n"), pin)
+}
+
+/// A library that is not there, or not one, is said to be so, with no
+/// library of LLVM at hand.
+@test
+fn aMissingOrWrongLibraryIsReported() {
+    let missing = LlvmLibrary.check("compiler/tests/CodeGen/no-such-library")
+    expect(missing?.contains("is not where it is looked for") == true, "\(missing ?? "")")
+    let wrong = LlvmLibrary.check("compiler/tests/CodeGen/LlvmBuilderTests.sb")
+    expect(wrong?.contains("could not be loaded") == true, "\(wrong ?? "")")
+}
+
+/// A name the emitter gives as IR spells it is a symbol as LLVM is given
+/// it: a Sable symbol's mangled (SymbolNames.mangle), another's quotes and
+/// escapes taken off, a bare one as it is.
+@test
+fn namesAreMangledAsTheyAreSet() {
+    expect(LlvmNative.symbol("\"sable.Main.main\"") == "sable." + SymbolNames.mangle("Main.main"))
+    expect(LlvmNative.symbol("sable_retain") == "sable_retain")
+    expect(LlvmNative.symbol("\"a b\\22c\"") == "a b\"c")
+    expect(LlvmNative.unquoted("\"plain\"") == "plain")
+}

@@ -1,10 +1,11 @@
 module Compiler.CodeGen
 
 // src/Sable.CodeGen/RuntimeProfile.cs: which parts of the runtime a program
-// links, and the stubs of what a smaller profile leaves out. The C#'s
-// regular expressions are scanned for by hand.
+// links, and the stubs of what a smaller profile leaves out, made from the
+// runtime's bitcode in this process.
 
 import Sable.Collections
+import Sable.Interop
 import Sable.Text
 
 /// Which parts of the runtime a program links (docs/06 §6.1): 'runtime =
@@ -77,246 +78,132 @@ public struct RuntimeProfiles {
         return ["-DSABLE_RUNTIME_PROFILE=\(RuntimeProfiles.number(profile))"]
     }
 
-    /// LLVM IR defining a stub for each function the full runtime exports
-    /// and the profile's does not — each traps, naming itself, through
+    /// A module of a stub for each function the full runtime exports and
+    /// the profile's does not — each traps, naming itself, through
     /// 'sable_runtime_absent' — and a zeroed variable for each such
     /// variable: what a program, and the standard library compiled whole
     /// into an archive, may refer to without reaching it, so that every link
     /// of a smaller runtime succeeds wherever the full one's does. Both are
-    /// the runtime compiled to IR for the same target.
-    public static fn absentStubs(_ fullIr: String, _ profileIr: String) -> String {
+    /// the runtime's bitcode for the same target (NativeBuild.runtimeBitcode),
+    /// read in this process; the stubs are made in their context, with the
+    /// full one's signatures, triple and data layout. The module, or what
+    /// LLVM said of a file it could not read.
+    static fn absentStubs(_ c: LlvmApi, full fullPath: String, profile profilePath: String) -> (stubs: LlvmNative?, problem: String?) {
+        let context = c.contextCreate()
+        let (full, fullProblem) = LlvmNative.reading(c, fullPath, into: context)
+        if let problem = fullProblem {
+            c.contextDispose(context)
+            return (stubs: none, problem: "'\(fullPath)': \(problem)")
+        }
+
+        let (profile, profileProblem) = LlvmNative.reading(c, profilePath, into: context)
+        if let problem = profileProblem {
+            c.disposeModule(full)
+            c.contextDispose(context)
+            return (stubs: none, problem: "'\(profilePath)': \(problem)")
+        }
+
         var defined = Set<String>()
-        for exported in RuntimeProfiles.exported(profileIr) {
+        for exported in RuntimeProfiles.exported(c, profile) {
             defined.insert(exported.name)
         }
 
-        let stubs = TextBuilder()
-        for line in fullIr.split(separator: '\n') {
-            // The module's own: its target, and the types a signature names.
-            if line.hasPrefix("target ") || RuntimeProfiles.isTypeDefinition(line) {
-                stubs.append(line)
-                stubs.append("\n")
-            }
-        }
-
-        stubs.append("declare void @sable_runtime_absent(ptr) noreturn\n")
+        let llvmModule = "sable_runtime_absent".withCString { c.moduleCreateWithNameInContext($0.pointer, context) }
+        let stubs = LlvmNative(c, context: context, llvmModule: llvmModule)
+        "sable_runtime_absent".withCString { c.setSourceFileName(llvmModule, $0.pointer, 20) }
+        c.setDataLayout(llvmModule, c.getDataLayoutStr(full))
+        c.setTarget(llvmModule, c.getTarget(full))
+        let absentType = c.functionType(stubs.void, stubs.list([stubs.pointer]), 1, 0)
+        let absent = "sable_runtime_absent".withCString { c.addFunction(llvmModule, $0.pointer, absentType) }
+        c.addAttributeAtIndex(absent, .truncating(-1), c.createEnumAttribute(context, stubs.kind("noreturn"), 0))
+        let builder = c.createBuilderInContext(context)
         var index = 0
-        for exported in RuntimeProfiles.exported(fullIr) {
+        for exported in RuntimeProfiles.exported(c, full) {
             if defined.contains(exported.name) {
                 continue
             }
 
+            let type = c.globalGetValueType(exported.value)
             if exported.function {
-                let header = RuntimeProfiles.withoutAttributeGroups(exported.line).trimmedEnd()
-                let length = exported.name.utf8Count
-                stubs.append("@.absent.\(index) = private unnamed_addr constant [\(length + 1) x i8] c\"\(exported.name)\\00\"\n")
-                stubs.append(header)
-                stubs.append("\n")
-                stubs.append("  call void @sable_runtime_absent(ptr @.absent.\(index))\n  unreachable\n}\n")
+                let text = exported.name.withCString { c.constStringInContext2(context, $0.pointer, U64(exported.name.utf8Count), 0) }
+                let named = ".absent.\(index)".withCString { c.addGlobal(llvmModule, c.typeOf(text), $0.pointer) }
+                c.setInitializer(named, text)
+                c.setLinkage(named, LlvmCompile.privateLinkage)
+                c.setGlobalConstant(named, 1)
+                // LLVMGlobalUnnamedAddr.
+                c.setUnnamedAddress(named, 2)
+                let stub = exported.name.withCString { c.addFunction(llvmModule, $0.pointer, type) }
+                c.setVisibility(stub, c.getVisibility(exported.value))
+                c.setFunctionCallConv(stub, c.getFunctionCallConv(exported.value))
+                let block = "".withCString { c.createBasicBlockInContext(context, $0.pointer) }
+                c.appendExistingBasicBlock(stub, block)
+                c.positionBuilderAtEnd(builder, block)
+                _ = "".withCString { c.buildCall2(builder, absentType, absent, stubs.list([named]), 1, $0.pointer) }
+                _ = c.buildUnreachable(builder)
                 index += 1
             } else {
-                stubs.append(RuntimeProfiles.zeroedVariable(exported.line))
-                stubs.append("\n")
+                let variable = exported.name.withCString { c.addGlobal(llvmModule, type, $0.pointer) }
+                c.setInitializer(variable, c.constNull(type))
+                c.setVisibility(variable, c.getVisibility(exported.value))
+                c.setThreadLocalMode(variable, c.getThreadLocalMode(exported.value))
+                c.setAlignment(variable, c.getAlignment(exported.value))
             }
         }
 
-        return stubs.build()
+        c.disposeBuilder(builder)
+        c.disposeModule(full)
+        c.disposeModule(profile)
+        return (stubs: stubs, problem: none)
     }
 
-    /// Each function and variable a module of IR defines that another can
-    /// link to: its name, its line, and whether it is a function.
-    static fn exported(_ ir: String) -> (name: String, line: String, function: Bool)[] {
-        var found: (name: String, line: String, function: Bool)[] = []
-        for raw in ir.split(separator: '\n') {
-            let line = raw.hasSuffix("\r") ? RuntimeProfiles.piece(raw, 0, raw.utf8Count - 1) : raw
-            if line.hasPrefix("define ") {
-                let at = RuntimeProfiles.find(line, "@", 0)
-                if at >= 0 && !RuntimeProfiles.isLocal(RuntimeProfiles.piece(line, 0, at)) {
-                    if let name = RuntimeProfiles.functionName(line) {
-                        found.append((name: name, line: line, function: true))
-                    }
+    /// Each function and variable a module defines that another can link
+    /// to, as an archive indexes it: not a declaration, nor the module's
+    /// own (internal, private), nor another's copy (available_externally,
+    /// linkonce), nor LLVM's ('llvm.'). Its name, the value, whether it is
+    /// a function, and whether a variable is a thread's.
+    static fn exported(_ c: LlvmApi, _ llvmModule: LlvmRef) -> (name: String, value: LlvmRef, function: Bool, threadLocal: Bool)[] {
+        var found: (name: String, value: LlvmRef, function: Bool, threadLocal: Bool)[] = []
+        unsafe {
+            let length = RawPtr<U64>.allocate(count: 1)
+            let take = { (value: LlvmRef, function: Bool) in
+                if c.isDeclaration(value) != 0 || RuntimeProfiles.isLocal(c.getLinkage(value)) {
+                    return
                 }
-            } else if let (name, linkage) = RuntimeProfiles.variableDefinition(line) {
-                if !RuntimeProfiles.isLocal(linkage) {
-                    found.append((name: name, line: line, function: false))
+
+                let name = CStr.viewing(c.getValueName2(value, length)).string
+                if name.isEmpty || name.hasPrefix("llvm.") {
+                    return
                 }
+
+                found.append((name: name, value: value, function: function, threadLocal: !function && c.isThreadLocal(value) != 0))
             }
+
+            var function = c.getFirstFunction(llvmModule)
+            while !function.isNull {
+                take(function, true)
+                function = c.getNextFunction(function)
+            }
+
+            var variable = c.getFirstGlobal(llvmModule)
+            while !variable.isNull {
+                take(variable, false)
+                variable = c.getNextGlobal(variable)
+            }
+
+            length.deallocate()
         }
 
         return found
     }
 
-    /// Whether linkage words say a definition is the module's own, or
-    /// someone else's.
-    static fn isLocal(_ words: String) -> Bool {
-        for word in words.split(separator: ' ') {
-            if word == "internal" || word == "private" || word == "available_externally" || word == "external" || word == "extern_weak" || word == "linkonce_odr" || word == "linkonce" {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    /// A variable's definition, its value zero: what the runtime's parts are
-    /// given of one whose part is left out.
-    static fn zeroedVariable(_ line: String) -> String {
-        var keyword = RuntimeProfiles.find(line, " global ", 0)
-        var length = " global ".utf8Count
-        let constant = RuntimeProfiles.find(line, " constant ", 0)
-        if constant >= 0 && (keyword < 0 || constant < keyword) {
-            keyword = constant
-            length = " constant ".utf8Count
-        }
-
-        let start = keyword + length
-        let end = RuntimeProfiles.typeEnd(line, start)
-        var align = ""
-        let at = RuntimeProfiles.lastFind(line, ", align ")
-        if at >= 0 && RuntimeProfiles.allDigits(RuntimeProfiles.piece(line, at + ", align ".utf8Count, line.utf8Count)) {
-            align = RuntimeProfiles.piece(line, at, line.utf8Count)
-        }
-
-        return RuntimeProfiles.piece(line, 0, end) + " zeroinitializer" + align
-    }
-
-    /// Where the type that starts at 'start' ends: brackets balanced, or the
-    /// first space.
-    static fn typeEnd(_ line: String, _ start: Int) -> Int {
-        let bytes = line.utf8
-        var depth = 0
-        var i = start
-        while i < bytes.count {
-            let c = bytes[i]
-            if c == 0x7B || c == 0x5B || c == 0x3C || c == 0x28 {
-                depth += 1
-            } else if c == 0x7D || c == 0x5D || c == 0x3E || c == 0x29 {
-                depth -= 1
-            } else if c == 0x20 && depth == 0 {
-                return i
-            }
-
-            i += 1
-        }
-
-        return bytes.count
-    }
-
-    /// '^%[\w.$"]+ = type '.
-    static fn isTypeDefinition(_ line: String) -> Bool {
-        let bytes = line.utf8
-        if bytes.isEmpty || bytes[0] != 0x25 {
-            return false
-        }
-
-        var i = 1
-        while i < bytes.count && (RuntimeProfiles.isWord(bytes[i]) || bytes[i] == 0x2E || bytes[i] == 0x24 || bytes[i] == 0x22) {
-            i += 1
-        }
-
-        return i > 1 && RuntimeProfiles.piece(line, i, line.utf8Count).hasPrefix(" = type ")
-    }
-
-    /// '@([A-Za-z_$][\w.$]*)\(': the first such name in the line.
-    static fn functionName(_ line: String) -> String? {
-        let bytes = line.utf8
-        var at = 0
-        while at < bytes.count {
-            if bytes[at] == 0x40 && at + 1 < bytes.count && (RuntimeProfiles.isLetter(bytes[at + 1]) || bytes[at + 1] == 0x5F || bytes[at + 1] == 0x24) {
-                var i = at + 2
-                while i < bytes.count && (RuntimeProfiles.isWord(bytes[i]) || bytes[i] == 0x2E || bytes[i] == 0x24) {
-                    i += 1
-                }
-
-                if i < bytes.count && bytes[i] == 0x28 {
-                    return RuntimeProfiles.piece(line, at + 1, i)
-                }
-            }
-
-            at += 1
-        }
-
-        return none
-    }
-
-    /// '^@([A-Za-z_$][\w.$]*) = ([^"=]*?)\b(global|constant) ': the name and
-    /// the words between it and the keyword.
-    static fn variableDefinition(_ line: String) -> (String, String)? {
-        let bytes = line.utf8
-        if bytes.count < 2 || bytes[0] != 0x40 || !(RuntimeProfiles.isLetter(bytes[1]) || bytes[1] == 0x5F || bytes[1] == 0x24) {
-            return none
-        }
-
-        var i = 2
-        while i < bytes.count && (RuntimeProfiles.isWord(bytes[i]) || bytes[i] == 0x2E || bytes[i] == 0x24) {
-            i += 1
-        }
-
-        let name = RuntimeProfiles.piece(line, 1, i)
-        if !RuntimeProfiles.piece(line, i, line.utf8Count).hasPrefix(" = ") {
-            return none
-        }
-
-        let start = i + 3
-        var j = start
-        while j < bytes.count && bytes[j] != 0x22 && bytes[j] != 0x3D {
-            let atBoundary = j == start || !RuntimeProfiles.isWord(bytes[j - 1])
-            let rest = RuntimeProfiles.piece(line, j, line.utf8Count)
-            if atBoundary && (rest.hasPrefix("global ") || rest.hasPrefix("constant ")) {
-                return (name, RuntimeProfiles.piece(line, start, j))
-            }
-
-            j += 1
-        }
-
-        return none
-    }
-
-    /// The line without its attribute groups (' #\d+').
-    static fn withoutAttributeGroups(_ line: String) -> String {
-        let bytes = line.utf8
-        let kept = TextBuilder()
-        var from = 0
-        var i = 0
-        while i + 2 < bytes.count + 1 {
-            if i + 1 < bytes.count && bytes[i] == 0x20 && bytes[i + 1] == 0x23 && i + 2 < bytes.count && RuntimeProfiles.isDigit(bytes[i + 2]) {
-                var end = i + 2
-                while end < bytes.count && RuntimeProfiles.isDigit(bytes[end]) {
-                    end += 1
-                }
-
-                kept.append(RuntimeProfiles.piece(line, from, i))
-                from = end
-                i = end
-                continue
-            }
-
-            i += 1
-        }
-
-        kept.append(RuntimeProfiles.piece(line, from, bytes.count))
-        return kept.build()
+    /// Whether a linkage (LLVMLinkage) says a definition is the module's
+    /// own, or a copy of someone else's: available_externally (1),
+    /// linkonce (2, 3), internal (8), private (9), extern_weak (12).
+    static fn isLocal(_ linkage: CInt) -> Bool {
+        return linkage == 1 || linkage == 2 || linkage == 3 || linkage == 8 || linkage == 9 || linkage == 12
     }
 
     static fn isDigit(_ c: U8) -> Bool => c >= 0x30 && c <= 0x39
-
-    static fn isLetter(_ c: U8) -> Bool => (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
-
-    static fn isWord(_ c: U8) -> Bool => RuntimeProfiles.isLetter(c) || RuntimeProfiles.isDigit(c) || c == 0x5F
-
-    static fn allDigits(_ text: String) -> Bool {
-        if text.isEmpty {
-            return false
-        }
-
-        for c in text.utf8 {
-            if !RuntimeProfiles.isDigit(c) {
-                return false
-            }
-        }
-
-        return true
-    }
 
     /// The text from byte 'start' to byte 'end'.
     static fn piece(_ text: String, _ start: Int, _ end: Int) -> String =>

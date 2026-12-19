@@ -1,0 +1,235 @@
+module Compiler.CodeGen
+
+// What builds a module's debug information (docs/05 §5.8): the nodes a
+// debugger reads, each a call that names the function of LLVM's C API that
+// makes it (LlvmBuilderTests.sb checks that sable-llvm exports them), as
+// LlvmBuilder.sb's do; DebugInfo (LlvmEmitterDebug.sb) knows nothing of how.
+
+import Sable.Interop
+
+/// How a basic type's bits are read (LLVMDWARFTypeEncoding).
+public enum LlvmDwarfEncoding {
+    Signed
+    Unsigned
+    SignedChar
+    UnsignedChar
+    Boolean
+    Float
+
+    /// A Unicode scalar.
+    Utf
+}
+
+/// What a module flag says where two modules that are linked disagree
+/// (LLVMModuleFlagBehavior).
+public enum LlvmFlagBehavior {
+    /// Warns, and keeps the first's.
+    Warning
+
+    /// Keeps the larger.
+    Most
+}
+
+/// Builds the debug information of a module (LLVMCreateDIBuilder): nodes, of
+/// which each is a word only it can read, as LlvmBuilder's values are. A node
+/// made again with the same parts is the one made first, but for those that
+/// are 'distinct' (a function, a lexical block, a variable of the module), as
+/// LLVM's are. A type that refers to itself is 'reserve'd first, and made as
+/// the reserved one once its parts are.
+public final class LlvmDebugBuilder {
+    /// The compile unit, once it is asked for.
+    var unit: LlvmMetadata? = none
+
+    /// The module, set as the emitter makes it (LlvmEmitter.emitModule).
+    var native: LlvmNative? = none
+
+    public init() { }
+
+    // ---- The program's places --------------------------------------------
+
+    /// A file of the source, in the directory, and its text where the line
+    /// table carries it (LLVMDIBuilderCreateFile; with the text,
+    /// LLVMDIBuilderCreateFileWithChecksum and the text's MD5).
+    public fn file(_ name: String, directory: String, source: String? = none) -> LlvmMetadata {
+        let n = native!
+        return nativeFile(n, name, directory, source)
+    }
+
+    /// The compile unit, of the file, which every function and variable
+    /// described names: a C unit, whose variables of the module are those
+    /// described, made complete by 'finalize' (LLVMDIBuilderCreateCompileUnit).
+    public fn compileUnit(_ file: LlvmMetadata, producer: String, optimised: Bool) -> LlvmMetadata {
+        let n = native!
+        let made = nativeCompileUnit(n, file, producer, optimised)
+        unit = made
+        return made
+    }
+
+    /// A function defined here, in the file and the builder's unit
+    /// (LLVMDIBuilderCreateFunction). 'linkageName': the name it is linked
+    /// by, where a debugger is to show another. 'scopeLine': where its code
+    /// starts. 'target': what it forwards to, where it is a trampoline a
+    /// debugger steps through (DW_AT_trampoline), which only the shim's
+    /// SableLlvmDIBuilderCreateTrampoline takes: where the library has none
+    /// (sable-llvm 23.1.5-1, #1233), it is left out.
+    public fn function(_ name: String, linkageName: String? = none, file: LlvmMetadata, line: Int, type: LlvmMetadata, scopeLine: Int, artificial: Bool, target: String? = none) -> LlvmMetadata {
+        let n = native!
+        return nativeFunction(n, name, linkageName, file, line, type, scopeLine, artificial, target)
+    }
+
+    /// A lexical block, in its scope (LLVMDIBuilderCreateLexicalBlock).
+    public fn lexicalBlock(_ scope: LlvmMetadata, file: LlvmMetadata, line: Int, column: Int) -> LlvmMetadata {
+        let n = native!
+        return n.handle(n.c.diBuilderCreateLexicalBlock(n.debugging(), n.nodes[scope.handle], n.nodes[file.handle], CUnsignedInt(line), CUnsignedInt(column)))
+    }
+
+    /// A place in the source, in a scope, and where the code there was
+    /// inlined at, if it was (LLVMDIBuilderCreateDebugLocation).
+    public fn location(line: Int, column: Int, _ scope: LlvmMetadata, inlinedAt: LlvmMetadata? = none) -> LlvmMetadata {
+        let n = native!
+        return n.handle(n.c.diBuilderCreateDebugLocation(n.context, CUnsignedInt(line), CUnsignedInt(column), n.nodes[scope.handle], n.node(of: inlinedAt)))
+    }
+
+    /// A variable of the module, defined here, and how it is read: what a
+    /// variable's '!dbg' is (LLVMDIBuilderCreateGlobalVariableExpression).
+    /// 'local': its symbol is the unit's alone.
+    public fn globalVariable(_ name: String, _ scope: LlvmMetadata, file: LlvmMetadata, line: Int, type: LlvmMetadata, local: Bool) -> LlvmMetadata {
+        let n = native!
+        return nativeGlobalVariable(n, name, scope, file, line, type, local)
+    }
+
+    /// A local variable, or the function's parameter of that number from 1
+    /// where 'argument' is one (LLVMDIBuilderCreateAutoVariable,
+    /// LLVMDIBuilderCreateParameterVariable). 'artificial': the compiler's,
+    /// which a debugger leaves out of what it shows.
+    public fn variable(_ name: String, argument: Int = 0, _ scope: LlvmMetadata, file: LlvmMetadata, line: Int, type: LlvmMetadata, artificial: Bool = false) -> LlvmMetadata {
+        let n = native!
+        return nativeVariable(n, name, argument, scope, file, line, type, artificial)
+    }
+
+    // ---- Types ------------------------------------------------------------
+
+    /// LLVMDIBuilderCreateBasicType.
+    public fn basicType(_ name: String, bits: Int, _ encoding: LlvmDwarfEncoding) -> LlvmMetadata {
+        let n = native!
+        return nativeNamed(n, name) { n.c.diBuilderCreateBasicType(n.debugging(), $0, $1, U64(bits), LlvmDebugBuilder.encoding(encoding), 0) }
+    }
+
+    /// A pointer of 64 bits to a type, or to nothing described
+    /// (LLVMDIBuilderCreatePointerType).
+    public fn pointerType(to target: LlvmMetadata?) -> LlvmMetadata {
+        let n = native!
+        return n.handle(n.c.diBuilderCreatePointerType(n.debugging(), n.node(of: target), 64, 0, 0, n.unnamed, 0))
+    }
+
+    /// Another name for a type, or for nothing described
+    /// (LLVMDIBuilderCreateTypedef). 'reserved': made as that node.
+    public fn typedef(_ name: String, _ target: LlvmMetadata?, as reserved: LlvmMetadata? = none) -> LlvmMetadata {
+        let n = native!
+        return nativeMade(n, nativeNamed(n, name) { n.c.diBuilderCreateTypedef(n.debugging(), n.node(of: target), $0, $1, .null, 0, .null, 0) }, reserved)
+    }
+
+    /// A member of a struct or a union, its size and where it is in bits
+    /// (LLVMDIBuilderCreateMemberType). 'artificial': the compiler's.
+    public fn member(_ name: String, _ type: LlvmMetadata?, bits: Int, offset: Int, artificial: Bool = false) -> LlvmMetadata {
+        let n = native!
+        return nativeNamed(n, name) { n.c.diBuilderCreateMemberType(n.debugging(), .null, $0, $1, .null, 0, U64(bits), 0, U64(offset), artificial ? 64 : 0, n.node(of: type)) }
+    }
+
+    /// A struct of its members, or a union of them where they are 'overlapping'
+    /// (LLVMDIBuilderCreateStructType, LLVMDIBuilderCreateUnionType).
+    /// 'reserved': made as that node.
+    public fn structure(_ name: String, bits: Int, _ members: LlvmMetadata[], overlapping: Bool = false, as reserved: LlvmMetadata? = none) -> LlvmMetadata {
+        let n = native!
+        let elements = nativeList(n, members)
+        let count = CUnsignedInt(elements.count)
+        let made = nativeNamed(n, name) { named, length in
+            if overlapping {
+                return n.c.diBuilderCreateUnionType(n.debugging(), .null, named, length, .null, 0, U64(bits), 0, 0, n.list(elements), count, 0, n.unnamed, 0)
+            }
+
+            return n.c.diBuilderCreateStructType(n.debugging(), .null, named, length, .null, 0, U64(bits), 0, 0, .null, n.list(elements), count, 0, .null, n.unnamed, 0)
+        }
+
+        return nativeMade(n, made, reserved)
+    }
+
+    /// A C array of the type's elements, of a size in bits where it has one
+    /// (LLVMDIBuilderCreateArrayType), its count the subrange's.
+    public fn array(of element: LlvmMetadata, bits: Int? = none, _ subrange: LlvmMetadata) -> LlvmMetadata {
+        let n = native!
+        return n.handle(n.c.diBuilderCreateArrayType(n.debugging(), U64(bits ?? 0), 0, n.nodes[element.handle], n.list([n.nodes[subrange.handle]]), 1))
+    }
+
+    /// A vector of the processor's, as C's vector types are
+    /// (LLVMDIBuilderCreateVectorType).
+    public fn vector(of element: LlvmMetadata?, bits: Int, _ subrange: LlvmMetadata) -> LlvmMetadata {
+        let n = native!
+        return n.handle(n.c.diBuilderCreateVectorType(n.debugging(), U64(bits), 0, n.node(of: element), n.list([n.nodes[subrange.handle]]), 1))
+    }
+
+    /// How many elements an array has, -1 for as many as it may
+    /// (LLVMDIBuilderGetOrCreateSubrange).
+    public fn subrange(count: Int) -> LlvmMetadata {
+        let n = native!
+        return n.handle(n.c.diBuilderGetOrCreateSubrange(n.debugging(), 0, I64(count)))
+    }
+
+    /// An enumeration of the values named, of the bits of the base type
+    /// (LLVMDIBuilderCreateEnumerationType).
+    public fn enumeration(_ name: String, bits: Int, base: LlvmMetadata, _ enumerators: LlvmMetadata[]) -> LlvmMetadata {
+        let n = native!
+        let elements = nativeList(n, enumerators)
+        return nativeNamed(n, name) { n.c.diBuilderCreateEnumerationType(n.debugging(), .null, $0, $1, .null, 0, U64(bits), 0, n.list(elements), CUnsignedInt(elements.count), n.nodes[base.handle]) }
+    }
+
+    /// LLVMDIBuilderCreateEnumerator.
+    public fn enumerator(_ name: String, _ value: Int) -> LlvmMetadata {
+        let n = native!
+        return nativeNamed(n, name) { n.c.diBuilderCreateEnumerator(n.debugging(), $0, $1, I64(value), 0) }
+    }
+
+    /// A function's type: what it gives, then what it takes, none where
+    /// nothing describes it (LLVMDIBuilderCreateSubroutineType).
+    public fn subroutine(_ types: LlvmMetadata?[]) -> LlvmMetadata {
+        let n = native!
+        let given = types.map { n.node(of: $0) }
+        return n.handle(n.c.diBuilderCreateSubroutineType(n.debugging(), .null, n.list(given), CUnsignedInt(given.count), 0))
+    }
+
+    /// A node to be made later, which others may refer to before it is
+    /// (LLVMDIBuilderCreateReplaceableCompositeType): a type that refers to
+    /// itself.
+    public fn reserve() -> LlvmMetadata {
+        let n = native!
+        return n.handle(n.c.diBuilderCreateReplaceableCompositeType(n.debugging(), 0x13, n.unnamed, 0, .null, .null, 0, 0, 0, 0, 0, n.unnamed, 0))
+    }
+
+    /// Makes a reserved node what another is: its uses use that
+    /// (LLVMMetadataReplaceAllUsesWith).
+    public fn replace(_ reserved: LlvmMetadata, with made: LlvmMetadata) {
+        let n = native!
+        _ = nativeMade(n, made, reserved)
+    }
+
+    // ---- The module -------------------------------------------------------
+
+    /// A flag of the module's, of a number (LLVMAddModuleFlag).
+    public fn flag(_ behavior: LlvmFlagBehavior, _ key: String, _ value: Int) {
+        let n = native!
+        nativeFlag(n, behavior, key, value)
+    }
+
+    /// Makes what is said of the module complete: the compile unit, with the
+    /// variables described (LLVMDIBuilderFinalize).
+    public fn finalize() {
+        let n = native!
+        n.c.diBuilderFinalize(n.debugging())
+
+        // DIBuilder lists every enumeration in the unit's 'enums': none
+        // are, each reached from where it is used.
+        if let made = unit {
+            n.c.replaceMdNodeOperandWith(n.c.metadataAsValue(n.context, n.nodes[made.handle]), 4, .null)
+        }
+    }
+}

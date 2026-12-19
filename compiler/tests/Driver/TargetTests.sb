@@ -60,8 +60,11 @@ fn theHostIsBuiltWithoutATargetFlag() {
 
     expect(host.os == Library.hostOs(), host.os)
     expect(host.arch == Library.hostArch(), host.arch)
-    expect(NativeTarget.of("x86_64-unknown-linux-gnu").clangFlags == ["--target=x86_64-unknown-linux-gnu"])
-    expect(NativeTarget.of("aarch64-pc-windows-msvc").clangFlags == ["--target=aarch64-pc-windows-msvc", "-fms-runtime-lib=dll"], "\(NativeTarget.of("aarch64-pc-windows-msvc").clangFlags)")
+    // Another machine's, not this one's (which has none).
+    let linux = host.platform == .Linux && host.arch == "x86_64" ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu"
+    expect(NativeTarget.of(linux).clangFlags == ["--target=\(linux)"], "\(NativeTarget.of(linux).clangFlags)")
+    let windows = host.platform == .Windows && host.arch == "arm64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc"
+    expect(NativeTarget.of(windows).clangFlags == ["--target=\(windows)", "-fms-runtime-lib=dll"], "\(NativeTarget.of(windows).clangFlags)")
 }
 
 /// WASI has threads where its triple says so (wasi-threads): compiled with
@@ -86,8 +89,8 @@ fn wasiHasThreadsWhereItsTripleSaysSo(_ triple: String, _ threads: Bool) {
     let link = NativeBuild.crossLinkFlags(target, options)
     expect(link.contains("-Wl,--import-memory") == wasiThreads, "\(link)")
     expect(link.contains("-Wl,--max-memory=4294967296") == wasiThreads, "\(link)")
-    if target.platform == .Wasi && NativeBuild.isAvailable(), let attributes = target.describe()?.functionAttributes {
-        expect(attributes.contains("+atomics") == threads, attributes)
+    if target.platform == .Wasi, let described = target.describe() {
+        expect(described.features.contains("+atomics") == threads, described.features)
     }
 }
 
@@ -148,7 +151,7 @@ fn aWindowsSysrootIsLinkedThroughLldLink() throws {
     options.sysroot = root
     expect(NativeBuild.sysrootFlags(options) == ["-Xmicrosoft-windows-sys-root", root], "\(NativeBuild.sysrootFlags(options))")
     expect(options.key.contains("|" + root + "|"), options.key)
-    expect(NativeBuild.linksBitcodeFor(target))
+    expect(NativeBuild.linksBitcodeFor(options))
     expect(NativeBuild.windowsBuiltins(target, root) == builtins, NativeBuild.windowsBuiltins(target, root) ?? "none")
     let cross = NativeBuild.crossLinkFlags(target, options)
     // The target's builtins alone, not this machine's.
@@ -240,6 +243,34 @@ fn aWindowsLinkWithoutTheTargetsBuiltinsSaysWhatIsMissing() throws {
 fn aThinLtoLinkIsGivenItsCacheAsItsLinkerSpellsIt(_ triple: String, _ flags: String[]) {
     let made = NativeBuild.thinLtoCacheFlags("cache", .of(triple), files: 300)
     expect(made == flags, "\(made)")
+}
+
+/// A link another LLVM makes (the NDK's clang for Android, wasi-sdk's
+/// wasm-ld, Xcode's linker for iOS) is handed objects: it cannot read the
+/// bitcode LLVM 23 writes. So an optimised build for those targets has no
+/// link-time optimisation's flags, and its units and runtime are compiled
+/// to objects (NativeObjects.bitcode empty). Windows' link is the
+/// compiler's lld-link from any machine, and takes bitcode.
+@test(arguments: [
+    ("aarch64-linux-android", false),
+    ("x86_64-linux-android", false),
+    ("wasm32-wasip1", false),
+    ("wasm32-wasip1-threads", false),
+    ("wasm32-browser", false),
+    ("arm64-apple-ios", false),
+    ("arm64-apple-ios-simulator", false),
+    ("x86_64-pc-windows-msvc", true),
+    ("aarch64-pc-windows-msvc", true),
+])
+fn onlyTheCompilersOwnLinkIsHandedBitcode(_ triple: String, _ takes: Bool) {
+    var options = NativeOptions.of(true, false)
+    options.target = .of(triple)
+    let modes: LtoMode[] = [.Thin, .Fat]
+    for mode in modes {
+        options.lto = mode
+        expect(NativeBuild.linksBitcodeFor(options) == takes, triple)
+        expect(NativeObjects.bitcode(options).isEmpty != takes, "\(triple): \(NativeObjects.bitcode(options))")
+    }
 }
 
 @test

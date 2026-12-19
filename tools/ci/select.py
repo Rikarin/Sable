@@ -29,14 +29,15 @@ affected-tests.py's end_to_end_of). Then:
 
 Platforms (#773): macOS and Windows run only for a change that reaches
 platform-sensitive code: a file of PLATFORM_PATHS (the runtime, the
-compiler's native build and link, the toolchain's discovery, the bootstrap),
+compiler's native build and link, the toolchain's discovery, the bootstrap,
+the LLVM library's pin),
 a source file with an '#if os(...)' or named for a system ('+Windows',
 '_posix'), or a test the selection says is for some systems alone. Any other
 change runs Linux's jobs only, and macOS's and Windows' are not started.
 
 Everything runs, as on master, when --full says why (a push, a dispatch, the
 'ci:full' label), when the change touches CI's own workings (.github/, the
-test scripts, the bootstrap), when there is no merge base, and when the
+test scripts, the bootstrap, the LLVM library's pin), when there is no merge base, and when the
 selection cannot be made (no `sable`, or it fails): the reason is written.
 
 Shards: the full run's counts on each OS, cut in proportion to the weight
@@ -72,7 +73,8 @@ CLANG20_CASE = "tests/compiler/codegen/vectorization-tests.sb"
 
 # What CI is run by: a change here runs everything.
 CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools/library-tests.py",
-             "tools/affected-tests.py", "tools/sable_executable.py", "tools/bootstrap/", "action.yml")
+             "tools/affected-tests.py", "tools/sable_executable.py", "tools/bootstrap/", "action.yml",
+             "tools/llvm/release.txt")
 
 # The jobs that run only some of the library's tests, by the modules they run.
 WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "Sable.Concurrency",
@@ -87,7 +89,7 @@ CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")
 # of these runs macOS's and Windows' jobs too. The one list of them; a
 # source file is also sensitive by what it says (PLATFORM_NAME, '#if os(').
 PLATFORM_PATHS = (
-    "runtime/", "tools/bootstrap/", ".github/", "tools/lldb/", "tools/gdb/", "tools/android/",
+    "runtime/", "tools/bootstrap/", "tools/llvm/release.txt", ".github/", "tools/lldb/", "tools/gdb/", "tools/android/",
     "compiler/src/CodeGen/Native", "compiler/src/CodeGen/StaticObjects.sb", "compiler/src/CodeGen/LlvmEmitterCAbi.sb",
     "compiler/src/CodeGen/DeviceRun.sb", "compiler/src/Driver/Toolchains.sb", "compiler/src/Driver/Sysroots.sb",
     "compiler/src/Driver/MinimumOs.sb", "compiler/src/Driver/Build/ClangPool.sb",

@@ -1,0 +1,1373 @@
+module Compiler.CodeGen
+
+// What builds the LLVM module (docs/05 §5.8): the emitter says what it wants
+// in calls here, each naming the functions of LLVM's C API that do it
+// (LlvmBuilderTests.sb checks that sable-llvm exports them), and knows no
+// more of how it is done (LlvmBuilderApi.sb).
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Interop
+import Sable.Math
+import Sable.Text
+
+// ---- What the emitter says it with --------------------------------------
+
+/// A value of the function being built, or a constant: a word that only the
+/// builder that gave it can read (LLVMValueRef).
+public struct LlvmValue {
+    let handle: Int
+}
+
+/// A block of the function being built (LLVMBasicBlockRef).
+public struct LlvmBlock {
+    let handle: Int
+}
+
+/// A node of the module's metadata (LLVMMetadataRef).
+public struct LlvmMetadata {
+    let handle: Int
+}
+
+/// What a value is called where the IR is printed, and nothing more: by
+/// default the next of the function's temporaries.
+public union LlvmName {
+    Next
+
+    /// A temporary's number, taken before its instruction (LlvmBuilder.name).
+    Temporary(Int)
+    Given(String)
+
+    /// The name of a step on the way to the value this names: '%t5.bits' on
+    /// the way to '%t5'.
+    public fn step(_ suffix: String) -> LlvmName => match self {
+        case .Next                  => .Next
+        case .Temporary(let number) => .Given("t\(number)\(suffix)")
+        case .Given(let given)      => .Given(given + suffix)
+    }
+}
+
+/// An instruction of two operands of one type (LLVMOpcode).
+public enum LlvmBinary {
+    Add
+    Subtract
+    Multiply
+    DivideSigned
+    DivideUnsigned
+    RemainderSigned
+    RemainderUnsigned
+    ShiftLeft
+    ShiftRightLogical
+    ShiftRightArithmetic
+    And
+    Or
+    Xor
+    FloatAdd
+    FloatSubtract
+    FloatMultiply
+    FloatDivide
+    FloatRemainder
+}
+
+/// What integer arithmetic is known not to do, so that LLVM need not allow
+/// for it (LLVMSetNUW, LLVMSetNSW).
+public enum LlvmWrap {
+    Wraps
+    NoSigned
+    NoUnsigned
+    Never
+}
+
+/// How two integers or pointers compare (LLVMIntPredicate).
+public enum LlvmComparison {
+    Equal
+    NotEqual
+    SignedLess
+    SignedLessOrEqual
+    SignedGreater
+    SignedGreaterOrEqual
+    UnsignedLess
+    UnsignedLessOrEqual
+    UnsignedGreater
+    UnsignedGreaterOrEqual
+}
+
+/// How two floats compare: where either is a NaN false, but for those named
+/// 'Unordered', true there (LLVMRealPredicate).
+public enum LlvmFloatComparison {
+    Equal
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+    Ordered
+    Unordered
+    UnorderedEqual
+    UnorderedNotEqual
+}
+
+/// How a value becomes one of another type (LLVMOpcode's casts).
+public enum LlvmConversion {
+    Truncate
+    ZeroExtend
+    SignExtend
+    FloatTruncate
+    FloatExtend
+    FloatToSigned
+    FloatToUnsigned
+    SignedToFloat
+    UnsignedToFloat
+    PointerToInteger
+    IntegerToPointer
+
+    /// The same bits seen as another type.
+    Bits
+}
+
+/// How an access is ordered among other threads' (LLVMAtomicOrdering).
+public enum LlvmOrdering {
+    /// Not atomic.
+    Plain
+    Unordered
+    Monotonic
+    Acquire
+    Release
+    AcquireRelease
+    SequentiallyConsistent
+}
+
+/// What an atomic change puts in memory, of what is there and the operand
+/// (LLVMAtomicRMWBinOp).
+public enum LlvmAtomicChange {
+    Exchange
+    Add
+    Subtract
+    And
+    Or
+    Xor
+    MinimumSigned
+    MaximumSigned
+    MinimumUnsigned
+    MaximumUnsigned
+}
+
+/// What storage an access is of, so that LLVM knows which accesses cannot be
+/// of the same (LlvmEmitter.aliasTypes): the module has a node of each
+/// (LLVMMDNodeInContext2).
+public enum LlvmStorage {
+    ArrayHeader
+    ReferenceCount
+    Value
+    Number
+    Reference
+}
+
+/// What is known of an instruction: its metadata, attached in the order
+/// given (LLVMGetMDKindIDInContext, LLVMSetMetadata).
+public union LlvmFact {
+    Storage(LlvmStorage)
+    AliasScope(LlvmMetadata)
+    NoAlias(LlvmMetadata)
+
+    /// What is read never changes.
+    InvariantLoad
+    InvariantGroup
+    NonNull
+    NoUndefined
+
+    /// The integer read is at least the first and less than the second.
+    Range(LlvmType, Int, Int)
+    Aligned(Int)
+    Dereferenceable(Int)
+
+    /// How often a branch goes to its first target, and to its second.
+    Weights(Int, Int)
+    Unpredictable
+}
+
+/// What is promised of a function, of what it gives or of a parameter
+/// (LLVMCreateEnumAttribute, LLVMCreateTypeAttribute).
+public union LlvmAttribute {
+    AlwaysInline
+    NoInline
+
+    /// Seldom called.
+    Cold
+
+    /// Never returns.
+    NoReturn
+    NoUnwind
+    WillReturn
+
+    /// Neither reads nor writes memory.
+    NoMemory
+
+    /// Reads memory and writes none.
+    ReadsMemory
+
+    /// Reads only what its arguments point to, and writes nothing.
+    ReadsArguments
+
+    /// Frees no memory.
+    NoFree
+
+    /// Waits for no other thread.
+    NoSync
+
+    /// What it gives is new memory of the size its parameter of that number
+    /// says, from 0.
+    AllocationSize(Int)
+
+    /// The argument is a constant.
+    Immediate
+
+    /// A call of a function LLVM knows by its name, left as it is.
+    NoBuiltin
+    ZeroExtended
+    SignExtended
+    NoAlias
+    NonNull
+    NoUndefined
+    ReadOnly
+
+    /// The function keeps no copy of the address.
+    NoCapture
+
+    /// The function gives this parameter back.
+    Returned
+    Aligned(Int)
+    Dereferenceable(Int)
+
+    /// The parameter is where the result, of the type, is to be written.
+    ResultPlace(LlvmType)
+
+    /// The parameter is a value of the type, which a call copies onto the
+    /// stack, and the function has the address of the copy ('byval').
+    ByValue(LlvmType)
+
+    /// One LLVM's own code has no number for, and its value: a target's, as
+    /// 'target-features' (LLVMCreateStringAttribute).
+    Named(String, String)
+}
+
+/// The attributes of a call or a declaration: the function's, its result's,
+/// and its first parameters', as far as any has one
+/// (LLVMAddCallSiteAttribute, LLVMAddAttributeAtIndex).
+public struct LlvmAttributes {
+    let function: LlvmAttribute[]
+    let result: LlvmAttribute[]
+    let parameters: LlvmAttribute[][]
+
+    public init(function: LlvmAttribute[] = [], result: LlvmAttribute[] = [], parameters: LlvmAttribute[][] = []) {
+        self.function = function
+        self.result = result
+        self.parameters = parameters
+    }
+}
+
+/// Who a definition is for (LLVMSetLinkage, LLVMSetVisibility,
+/// LLVMSetDLLStorageClass).
+public enum LlvmLinkage {
+    External
+
+    /// What loads the Windows DLL it is in too, which finds nothing there
+    /// that is not marked so ('dllexport').
+    Exported
+
+    /// The program's other units', and nobody's outside it.
+    Hidden
+
+    /// One of several units' alike, of which the linker keeps one.
+    Once
+
+    /// The same, hidden too.
+    HiddenOnce
+    Internal
+
+    /// The program's, never another library's that it loads: an exported
+    /// global of a program not in units. The C API sets no 'dso_local': the
+    /// shim's (GlobalValue::setDSOLocal, docs/05 §5.8).
+    Local
+
+    /// The same of one that the units may leave unused, and is kept.
+    HiddenKept
+
+    /// The module's alone, with no symbol even in its object file: a
+    /// constant's.
+    Private
+
+    /// An array the linker puts after the other modules' of its name: of
+    /// LLVM's own, as 'llvm.global_ctors', and no other.
+    Appending
+}
+
+/// A step a debugger takes from what a variable's slot holds to the
+/// variable (LLVMDIBuilderCreateExpression).
+public union LlvmDebugStep {
+    /// To what the address reached points at.
+    Dereference
+    Offset(Int)
+}
+
+// ---- The module ---------------------------------------------------------
+
+/// The module being built through LLVM's API (LlvmBuilderApi.sb): what its
+/// functions share, functions declared, and variables.
+public final class LlvmModule {
+    /// The functions declared, by name.
+    var declared: Set<String> = Set()
+
+    /// The COMDATs made, by name.
+    var comdats: Set<String> = Set()
+
+    /// Writes the variables.
+    let initializer: LlvmInitializer
+
+    /// The module, to which each method goes.
+    let native: LlvmNative
+
+    init(native: LlvmNative) {
+        self.native = native
+        initializer = LlvmInitializer(native)
+    }
+
+    /// The module as LLVM prints it (LLVMPrintModuleToString), led by a
+    /// comment that says what made it.
+    public fn print() -> String => native.print(heading: LlvmEmitter.moduleDescription)
+
+    /// Declares a function that is called here and defined elsewhere
+    /// (LLVMFunctionType, LLVMAddFunction, LLVMSetVisibility). 'variadic': it
+    /// takes any arguments after those.
+    public fn declare(_ name: String, _ result: LlvmType, _ parameters: LlvmType[], variadic: Bool = false, attributes: LlvmAttributes = LlvmAttributes(), linkage: LlvmLinkage = .External) {
+        declared.insert(name)
+        let n = native
+        n.declare(name, result, parameters, variadic, attributes, linkage)
+    }
+
+    public fn declares(_ name: String) -> Bool => declared.contains(name)
+
+    /// The COMDAT of the name, of which the linker keeps one of each name,
+    /// made once (LLVMGetOrInsertComdat, LLVMSetComdatSelectionKind).
+    public fn comdat(_ name: String) {
+        if comdats.insert(name) {
+            let n = native
+            _ = LlvmNative.symbol(name).withCString { n.c.getOrInsertComdat(n.llvmModule, $0.pointer) }
+        }
+    }
+
+    /// Keeps the functions of these names until they are linked, though
+    /// nothing in the module seems to use them: their addresses are in
+    /// 'llvm.compiler.used'. Said once (LLVMAddGlobal, LLVMSetLinkage,
+    /// LLVMSetSection, LLVMConstArray2, LLVMSetInitializer).
+    public fn keep(_ names: String[]) {
+        let n = native
+        n.keep("llvm.compiler.used", names)
+    }
+
+    /// Defines a struct of the module by its name, which is what the runtime
+    /// calls it (LLVMStructCreateNamed, LLVMStructSetBody).
+    public fn define(_ type: LlvmType) {
+        let n = native
+        _ = n.type(type)
+    }
+
+    /// Declares a variable that is defined elsewhere and never changes
+    /// (LLVMAddGlobal, LLVMSetGlobalConstant).
+    public fn declareConstant(_ name: String, _ type: LlvmType) {
+        let n = native
+        n.declareVariable(name, type, constant: true, threadLocal: false, hidden: false)
+    }
+
+    /// A scope of its own, in the one domain of the module's, of storage that
+    /// nothing else in a loop reads, and the list of it that an access's
+    /// '!alias.scope' and '!noalias' name (LLVMMDStringInContext2,
+    /// LLVMMDNodeInContext2).
+    public fn aliasScope() -> LlvmMetadata {
+        let n = native
+        return n.aliasScope()
+    }
+
+    /// Declares a variable that is defined elsewhere (LLVMAddGlobal):
+    /// 'threadLocal', each thread's own (LLVMSetThreadLocal); 'hidden', by
+    /// the program's other units (LLVMSetVisibility).
+    public fn declareVariable(_ name: String, _ type: LlvmType, threadLocal: Bool = false, hidden: Bool = false) {
+        let n = native
+        n.declareVariable(name, type, constant: false, threadLocal: threadLocal, hidden: hidden)
+    }
+
+    /// Defines a variable that never changes: its name, as C has it, and its
+    /// type, its value to be said to what this gives (LLVMAddGlobal,
+    /// LLVMSetGlobalConstant, LLVMSetLinkage, LLVMSetVisibility). All that
+    /// the value refers to is made before, as one variable is not begun
+    /// within another. 'unnamed': nothing asks for its address but to read
+    /// it, so that equal ones may be one (LLVMSetUnnamedAddress). 'align':
+    /// the bytes it is aligned to, or 0 for the type's own
+    /// (LLVMSetAlignment). 'inComdat' as a function's
+    /// (LlvmBuilder.complete). 'section': the object file's section it goes
+    /// in, where it is not the linker's to choose (LLVMSetSection). 'debug':
+    /// what a debugger knows it as (LLVMGlobalSetMetadata).
+    public fn constant(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, unnamed: Bool = false, align: Int = 0, inComdat: Bool = false, section: String? = none, debug: LlvmMetadata? = none) -> LlvmInitializer {
+        initializer.nativeBegin(name, type, linkage, constant: true, unnamed: unnamed, align, inComdat)
+        initializer.section = section
+        initializer.debug = debug
+        return initializer
+    }
+
+    /// The same of one that may change, whose value is what it starts with.
+    public fn variable(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, align: Int = 0, inComdat: Bool = false, section: String? = none, debug: LlvmMetadata? = none) -> LlvmInitializer {
+        initializer.nativeBegin(name, type, linkage, constant: false, unnamed: false, align, inComdat)
+        initializer.section = section
+        initializer.debug = debug
+        return initializer
+    }
+
+    /// Keeps the functions and variables of these names in the object file
+    /// though nothing seems to use them: their addresses are in 'llvm.used'.
+    /// Said once (LLVMAddGlobal, LLVMSetLinkage, LLVMSetSection,
+    /// LLVMConstArray2, LLVMSetInitializer).
+    public fn use(_ names: String[]) {
+        let list = variable("llvm.used", .array(names.count, .pointer), linkage: .Appending, section: "llvm.metadata")
+        list.open()
+        for name in names {
+            list.address(name)
+        }
+
+        list.close()
+    }
+}
+
+/// The value of a variable of the module, said part by part: 'open' a struct
+/// or an array, say each of its parts in order, and 'close' it. What type a
+/// part is of, the variable's says, and the variable is complete with its
+/// value (LLVMSetInitializer).
+///
+/// Nothing is made of a part, no value and no string, so a long table costs
+/// what is written of it. Over the C API the parts wait in one array of
+/// LLVMValueRef, whose last each 'close' makes one of.
+public final class LlvmInitializer {
+    /// The variable being defined, and what is said of it after its value.
+    var name: String = ""
+    var type: LlvmType? = none
+    var align: Int = 0
+    var inComdat: Bool = false
+    var section: String? = none
+    var debug: LlvmMetadata? = none
+
+    /// The structs and arrays open, each in the one before, and how many
+    /// parts of each there are.
+    var types: LlvmType[] = []
+    var counts: Int[] = []
+
+    /// The module, the parts of each struct or array open, and the variable.
+    let native: LlvmNative
+    var nativeParts: LlvmRef[][] = []
+    var nativeGlobal: LlvmRef = .null
+
+    init(_ native: LlvmNative) {
+        self.native = native
+    }
+
+    /// The next part is a struct or an array, whose parts follow.
+    public fn open() {
+        types.append(nativeNext())
+        counts.append(0)
+        nativeParts.append([])
+    }
+
+    /// Its parts are all there (LLVMConstStructInContext,
+    /// LLVMConstNamedStruct, LLVMConstArray2).
+    public fn close() {
+        nativeClose()
+    }
+
+    /// LLVMConstInt.
+    public fn integer(_ value: Int) {
+        let n = native
+        nativePut(n.c.constInt(n.type(nativeNext()), .truncating(value), 1))
+    }
+
+    /// All bits zero, and null for a pointer (LLVMConstNull).
+    public fn zero() {
+        let n = native
+        nativePut(n.c.constNull(n.type(nativeNext())))
+    }
+
+    /// All bits zero, as 'zero', which the text spells as an aggregate's
+    /// whatever the type: a global's start (LLVMConstNull).
+    public fn zeroes() {
+        let n = native
+        nativePut(n.c.constNull(n.type(nativeNext())))
+    }
+
+    /// The address of a function or a variable of the module, by the name C
+    /// has for it (LLVMGetNamedFunction, LLVMGetNamedGlobal).
+    public fn address(_ name: String) {
+        let n = native
+        _ = nativeNext()
+        nativePut(n.global(name))
+    }
+
+    /// How far from this part a function or a variable of the module is, an
+    /// 'i64' the linker settles: nothing is left for the loader to do
+    /// (LLVMConstSub, LLVMConstPtrToInt, LLVMConstInBoundsGEP2).
+    public fn distance(to name: String) {
+        nativeDistance(name)
+    }
+
+    /// The address of a Sable function, by its SIL name
+    /// (LLVMGetNamedFunction): 'address' of LlvmEmitter.global's, with no
+    /// string made of it.
+    public fn function(_ name: String) {
+        let n = native
+        _ = nativeNext()
+        nativePut(n.global("\"\(LlvmEmitter.symbolPrefix)\(name)\""))
+    }
+
+    /// The bytes a value of the type takes, an 'i64' the target settles
+    /// (LLVMSizeOf).
+    public fn sizeOf(_ type: LlvmType) {
+        let n = native
+        _ = nativeNext()
+        nativePut(n.offset(type, [1]))
+    }
+
+    /// The bytes LLVM aligns the type to, an 'i64' (LLVMAlignOf): where it
+    /// is after a byte.
+    public fn alignOf(_ type: LlvmType) {
+        let n = native
+        _ = nativeNext()
+        nativePut(n.offset(.structure([.i8, type]), [0, 1]))
+    }
+
+    /// Where a part of the type is, or a part of that: the path's, in bytes,
+    /// an 'i64' (LlvmBuilder.offsetOf).
+    public fn offsetOf(_ type: LlvmType, _ path: Int[]) {
+        let n = native
+        _ = nativeNext()
+        nativePut(n.offset(type, LlvmBuilder.prefixed(0, path)))
+    }
+
+    /// The text's bytes in UTF-8, the part an array of them, and a NUL after
+    /// them where it is 'terminated' (LLVMConstStringInContext2).
+    public fn string(_ text: String, terminated: Bool = false) {
+        nativeString(text, terminated)
+    }
+
+    /// A constant that a function's builder made.
+    public fn value(_ constant: LlvmValue, of builder: LlvmBuilder) {
+        _ = nativeNext()
+        nativePut(builder.nativeRef(constant))
+    }
+}
+
+// ---- The builder --------------------------------------------------------
+
+/// Builds one function, and when it is complete another, whose values and
+/// blocks are its own: each instruction goes at the end of the block being
+/// written (LLVMPositionBuilderAtEnd).
+///
+/// 'define' comes first, then the blocks in the order they are printed in
+/// ('place'), which may be written in any other ('open'), and 'complete'
+/// last.
+///
+/// An instruction's name is the last parameter, 'as:', and given only where
+/// the order the temporaries are numbered in has to be another than that of
+/// the instructions.
+public final class LlvmBuilder {
+    let owner: LlvmModule
+
+    /// The module, and what this builds with there (LlvmBuilderApi.sb).
+    let native: LlvmNative
+    let nativeFunction: LlvmNativeFunction
+
+    /// The values given, by their handles.
+    var values: LlvmText[] = []
+
+    /// The blocks, by their handles.
+    var blocks: LlvmLabel[] = []
+
+    /// How many blocks are placed.
+    var runs: Int = 0
+
+    /// Which of those is being written, or -1.
+    var opened: Int = -1
+
+    /// Whether code goes where a block placed was opened, not one started
+    /// since.
+    var inOpened = false
+
+    /// The label of the block being written.
+    var current: String = ""
+
+    /// Whether a block of the function's end is being written ('atEnd').
+    var ending: Bool = false
+
+    /// How many temporaries and blocks the function has.
+    var temporaries: Int = 0
+    var labels: Int = 0
+
+    /// The place in the source of what is written from here on, or none
+    /// (LLVMSetCurrentDebugLocation2).
+    public var place: LlvmMetadata? = none {
+        didSet {
+            setLocation(native.node(of: place))
+        }
+    }
+
+    public init(_ owner: LlvmModule) {
+        self.owner = owner
+        native = owner.native
+        values.append(LlvmText(.pointer, .Written, text: "null"))
+        nativeFunction = LlvmNativeFunction(native)
+        native.builders.append(nativeFunction)
+    }
+
+    // ---- The function ---------------------------------------------------
+
+    /// Starts the function: its name, as C has it, what it gives, its
+    /// parameters, whose values these are, and what is promised of it and
+    /// them (LLVMFunctionType, LLVMAddFunction, LLVMGetParam,
+    /// LLVMSetValueName2, LLVMAddAttributeAtIndex). 'subprogram': what a
+    /// debugger knows it as (LLVMSetSubprogram).
+    public fn define(_ name: String, _ result: LlvmType, _ parameters: (type: LlvmType, name: String)[], attributes: LlvmAttributes = LlvmAttributes(), linkage: LlvmLinkage = .Internal, subprogram: LlvmMetadata? = none) -> LlvmValue[] {
+        return defineNatively(name, result, parameters, attributes, linkage, subprogram)
+    }
+
+    /// Ends the function: gives the phis their values, and says of it what
+    /// is known only now that its code is (LLVMAddAttributeAtIndex).
+    /// 'inComdat': the linker keeps one of those of its name
+    /// (LLVMGetOrInsertComdat, LLVMSetComdat).
+    public fn complete(attributes: LlvmAttribute[] = [], inComdat: Bool = false) {
+        completeNatively(attributes, inComdat)
+    }
+
+    // ---- Constants ------------------------------------------------------
+
+    /// LLVMConstInt.
+    public fn integer(_ type: LlvmType, _ value: Int) -> LlvmValue => made(LlvmText(type, .Integer, number: value), c.constInt(native.type(type), .truncating(value), 1))
+
+    /// The same of one that an Int may not hold (LLVMConstIntOfString).
+    public fn integer(_ type: LlvmType, wide value: BigInt) -> LlvmValue {
+        let text = "\(value)"
+        let n = native
+        return writtenNatively(type, text, text.withCString { n.c.constIntOfString(n.type(type), $0.pointer, 10) })
+    }
+
+    /// LLVMConstInt, of an 'i1'.
+    public fn boolean(_ value: Bool) -> LlvmValue {
+        let n = native
+        return writtenNatively(.i1, value ? "true" : "false", n.c.constInt(n.i1, value ? 1 : 0, 0))
+    }
+
+    /// LLVMConstPointerNull.
+    public fn null() -> LlvmValue => LlvmValue(handle: 0)
+
+    /// All bits zero, whatever the type (LLVMConstNull).
+    public fn zero(_ type: LlvmType) -> LlvmValue {
+        if type.kind == .Integer {
+            return integer(type, 0)
+        }
+
+        if type.kind == .Pointer {
+            return null()
+        }
+
+        let n = native
+        return writtenNatively(type, "zeroinitializer", n.c.constNull(n.type(type)))
+    }
+
+    /// All bits zero, written 'zeroinitializer' whatever the type, as the
+    /// text of code that stores a value of any type's zero writes it.
+    public fn zeroInitializer(_ type: LlvmType) -> LlvmValue {
+        let n = native
+        return writtenNatively(type, "zeroinitializer", n.c.constNull(n.type(type)))
+    }
+
+    /// A float of the type, which has the value exactly (LLVMConstReal).
+    public fn float(_ type: LlvmType, _ value: F64) -> LlvmValue {
+        let n = native
+        return writtenNatively(type, "", n.c.constReal(n.type(type), value))
+    }
+
+    /// A float written in decimal, rounded to the type's nearest
+    /// (LLVMConstRealOfString).
+    public fn float(_ type: LlvmType, decimal: String) -> LlvmValue {
+        let n = native
+        return writtenNatively(type, "", decimal.withCString { n.c.constRealOfString(n.type(type), $0.pointer) })
+    }
+
+    /// The half of these bits (LLVMConstInt, LLVMConstBitCast).
+    public fn half(bits: U16) -> LlvmValue {
+        let n = native
+        return writtenNatively(.half, "", n.c.constBitCast(n.c.constInt(n.i16, U64(bits), 0), n.half))
+    }
+
+    /// LLVMGetPoison.
+    public fn poison(_ type: LlvmType) -> LlvmValue {
+        let n = native
+        return writtenNatively(type, "poison", n.c.getPoison(n.type(type)))
+    }
+
+    /// LLVMGetUndef.
+    public fn undefined(_ type: LlvmType) -> LlvmValue {
+        let n = native
+        return writtenNatively(type, "undef", n.c.getUndef(n.type(type)))
+    }
+
+    /// The bytes a value of the type takes, an 'i64' the target settles
+    /// (LLVMConstGEP2 of null, LLVMConstPtrToInt).
+    public fn sizeOf(_ type: LlvmType) -> LlvmValue {
+        let n = native
+        return writtenNatively(.i64, "", n.offset(type, [1]))
+    }
+
+    /// How far into a value of the type a part of it is, or a part of that:
+    /// the path's, in bytes, as 'sizeOf' is (LLVMConstGEP2 of null,
+    /// LLVMConstPtrToInt).
+    public fn offsetOf(_ type: LlvmType, _ path: Int[]) -> LlvmValue {
+        let n = native
+        return writtenNatively(.i64, "", n.offset(type, LlvmBuilder.prefixed(0, path)))
+    }
+
+    /// A constant less another: of two sizes or offsets, or of two
+    /// addresses, how far the first is from the second, an 'i64'
+    /// (LLVMConstSub, LLVMConstPtrToInt).
+    public fn difference(_ left: LlvmValue, _ right: LlvmValue) -> LlvmValue {
+        return writtenNatively(.i64, "", c.constSub(nativeNumber(left), nativeNumber(right)))
+    }
+
+    /// A constant struct of these parts (LLVMConstStructInContext).
+    public fn structure(_ parts: LlvmValue[]) -> LlvmValue {
+        let n = native
+        let given = parts.map { self.nativeRef($0) }
+        return writtenNatively(.structure(parts.map { self.values[$0.handle].type }), "", c.constStructInContext(n.context, n.list(given), CUnsignedInt(given.count), 0))
+    }
+
+    /// The address of a function or a variable of the module, by the name C
+    /// has for it (LLVMGetNamedFunction, LLVMGetNamedGlobal).
+    public fn named(_ name: String) -> LlvmValue => made(LlvmText(.pointer, .Global, text: name), native.global(name))
+
+    /// Whether the value is the address of a function or a variable of the
+    /// module whose name starts so (LLVMIsAGlobalValue, LLVMGetValueName2).
+    public fn isNamed(_ value: LlvmValue, _ stem: String) -> Bool {
+        let known = values[value.handle]
+        return known.kind == .Global && known.text.hasPrefix(stem)
+    }
+
+    /// An array of constants (LLVMConstArray2).
+    public fn array(_ element: LlvmType, _ elements: LlvmValue[]) -> LlvmValue {
+        let n = native
+        // An empty one is what LLVM reads the text's '[]' as: poison.
+        let given = elements.map { self.nativeRef($0) }
+        let made = given.isEmpty ? c.getPoison(n.type(.array(0, element))) : c.constArray2(n.type(element), n.list(given), U64(given.count))
+        return writtenNatively(.array(elements.count, element), "", made)
+    }
+
+    /// A constant vector of the type, the constant in every lane
+    /// (LLVMConstVector).
+    public fn vector(_ type: LlvmType, every constant: LlvmValue) -> LlvmValue {
+        let n = native
+        var given: LlvmRef[] = []
+        for _ in 0..<type.count {
+            given.append(nativeRef(constant))
+        }
+
+        return writtenNatively(type, "", c.constVector(n.list(given), CUnsignedInt(given.count)))
+    }
+
+    /// The number that constants of one type and one value have in common,
+    /// in whichever functions of the module they were made: LLVM has one of
+    /// each (LLVMValueRef itself). A value that is no constant has a number
+    /// too, its function's alone.
+    public fn identity(_ constant: LlvmValue) -> Int {
+        let n = native
+        let key = nativeRef(constant).address
+        if let number = n.identities[key] {
+            return number
+        }
+
+        let number = n.identities.count
+        n.identities[key] = number
+        return number
+    }
+
+    /// The integer a value is, where it is a constant one
+    /// (LLVMIsAConstantInt, LLVMConstIntGetSExtValue).
+    public fn integerValue(_ value: LlvmValue) -> Int? {
+        let known = values[value.handle]
+        return known.kind == .Integer ? known.number : known.kind == .Written ? try? Int.parse(known.text) : none
+    }
+
+    /// Whether two values are one (LLVMValueRef itself): constants of one
+    /// type and one value are.
+    public fn same(_ value: LlvmValue, _ other: LlvmValue) -> Bool => nativeRef(value).address == nativeRef(other).address
+
+    /// What type a value is of (LLVMTypeOf).
+    public fn type(of value: LlvmValue) -> LlvmType => values[value.handle].type
+
+    /// The value as one of the type, which is how it is written: a value
+    /// that SIL gives one type and the code made of another (LLVM's are the
+    /// same type where the text's spellings differ, as an opaque struct's).
+    public fn retyped(_ value: LlvmValue, _ type: LlvmType) -> LlvmValue {
+        let known = values[value.handle]
+        if known.type == type {
+            return value
+        }
+
+        return made(LlvmText(type, known.kind, number: known.number, text: known.text), nativeRef(value))
+    }
+
+    /// Whether the value is known to be all zeros (LLVMIsNull): the null
+    /// pointer.
+    public fn isNull(_ value: LlvmValue) -> Bool => value.handle == 0 || values[value.handle].kind == .Written && values[value.handle].text == "null"
+
+    /// Whether the value is the address of a variable of the module, as no
+    /// function's is asked (LLVMIsAGlobalVariable).
+    public fn isVariable(_ value: LlvmValue) -> Bool => isNamed(value, "")
+
+    // ---- Arithmetic -----------------------------------------------------
+
+    /// The name of the next temporary, for an instruction built later
+    /// ('as:').
+    public fn name() -> LlvmName {
+        let number = temporaries
+        temporaries += 1
+        return .Temporary(number)
+    }
+
+    /// The name of a step on the way to, or of what goes with, a value made
+    /// already: '%t5.debug' for '%t5' (LLVMGetValueName2).
+    public fn name(_ value: LlvmValue, _ suffix: String) -> LlvmName => match values[value.handle].kind {
+        case .Temporary => .Given("t\(values[value.handle].number)\(suffix)")
+        case .Local     => .Given(values[value.handle].text + suffix)
+        default         => .Given(String(values[value.handle].text.dropFirst(1)) + suffix)
+    }
+
+    /// LLVMBuildBinOp. 'reassociates': a chain of such operations on floats
+    /// may be computed in any order (LLVMSetFastMathFlags).
+    public fn binary(_ operation: LlvmBinary, _ left: LlvmValue, _ right: LlvmValue, wraps: LlvmWrap = .Wraps, reassociates: Bool = false, as name: LlvmName = .Next) -> LlvmValue {
+        return binaryNatively(operation, left, right, wraps, reassociates, name)
+    }
+
+    /// LLVMBuildICmp: an 'i1', or a vector of them.
+    public fn compare(_ comparison: LlvmComparison, _ left: LlvmValue, _ right: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, l, r, code) = (f.building, self.c, nativeRef(left), nativeRef(right), LlvmBuilder.predicate(comparison))
+        return nativeNamed(compared(values[left.handle].type), name) { c.buildICmp(b, code, l, r, $0) }
+    }
+
+    /// What a comparison of the type gives.
+    fn compared(_ type: LlvmType) -> LlvmType => type.kind == .Vector ? .vector(type.count, .i1) : .i1
+
+    /// LLVMBuildFCmp.
+    public fn compareFloats(_ comparison: LlvmFloatComparison, _ left: LlvmValue, _ right: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, l, r, code) = (f.building, self.c, nativeRef(left), nativeRef(right), LlvmBuilder.predicate(comparison))
+        return nativeNamed(compared(values[left.handle].type), name) { c.buildFCmp(b, code, l, r, $0) }
+    }
+
+    /// LLVMBuildFNeg.
+    public fn negateFloat(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, v) = (f.building, self.c, nativeRef(value))
+        return nativeNamed(values[value.handle].type, name) { c.buildFNeg(b, v, $0) }
+    }
+
+    /// LLVMBuildFreeze.
+    public fn freeze(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, v) = (f.building, self.c, nativeRef(value))
+        return nativeNamed(values[value.handle].type, name) { c.buildFreeze(b, v, $0) }
+    }
+
+    /// LLVMBuildCast.
+    public fn convert(_ conversion: LlvmConversion, _ value: LlvmValue, to type: LlvmType, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let (b, c, v, code, to) = (f.building, self.c, nativeRef(value), LlvmBuilder.opcode(conversion), n.type(type))
+        return nativeNamed(type, name) { c.buildCast(b, code, v, to, $0) }
+    }
+
+    /// LLVMBuildSelect: by one condition, or by a vector's, lane by lane.
+    public fn select(_ condition: LlvmValue, _ chosen: LlvmValue, _ other: LlvmValue, facts: LlvmFact[] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let (b, c, test, yes, no) = (f.building, self.c, nativeRef(condition), nativeRef(chosen), nativeRef(other))
+        let made = nativeNamed(values[chosen.handle].type, name) { c.buildSelect(b, test, yes, no, $0) }
+        n.attach(nativeRef(made), facts)
+        return made
+    }
+
+    // ---- Vectors and aggregates -----------------------------------------
+
+    /// LLVMBuildExtractElement.
+    public fn lane(_ vector: LlvmValue, _ index: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, v, i) = (f.building, self.c, nativeRef(vector), nativeRef(index))
+        return nativeNamed(values[vector.handle].type.element, name) { c.buildExtractElement(b, v, i, $0) }
+    }
+
+    public fn lane(_ vector: LlvmValue, at index: Int, as name: LlvmName = .Next) -> LlvmValue => lane(vector, integer(.i64, index), as: name)
+
+    /// The vector with one lane replaced (LLVMBuildInsertElement).
+    public fn setLane(_ vector: LlvmValue, _ index: LlvmValue, _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, v, i, x) = (f.building, self.c, nativeRef(vector), nativeRef(index), nativeRef(value))
+        return nativeNamed(values[vector.handle].type, name) { c.buildInsertElement(b, v, x, i, $0) }
+    }
+
+    public fn setLane(_ vector: LlvmValue, at index: Int, _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => setLane(vector, integer(.i64, index), value, as: name)
+
+    /// The lanes the mask names of two vectors', the second's numbered
+    /// after the first's (LLVMBuildShuffleVector).
+    public fn shuffle(_ first: LlvmValue, _ second: LlvmValue, _ mask: Int[], as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let lanes = mask.map { n.c.constInt(n.i32, .truncating($0), 1) }
+        let (b, c, one, two, picked) = (f.building, self.c, nativeRef(first), nativeRef(second), n.c.constVector(n.list(lanes), CUnsignedInt(lanes.count)))
+        return nativeNamed(.vector(mask.count, values[first.handle].type.element), name) { c.buildShuffleVector(b, one, two, picked, $0) }
+    }
+
+    /// A vector of the type with the value in every lane: put in the first,
+    /// and shuffled into the rest (LLVMBuildInsertElement,
+    /// LLVMBuildShuffleVector).
+    public fn splat(_ type: LlvmType, _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let single = nativeRef(setLane(poison(type), at: 0, value))
+        let (b, c, empty, mask) = (f.building, self.c, n.c.getPoison(n.type(type)), n.c.constNull(n.type(.vector(type.count, .i32))))
+        return nativeNamed(type, name) { c.buildShuffleVector(b, single, empty, mask, $0) }
+    }
+
+    /// A part of a struct or an array, or of a part of it: the path's. The
+    /// C API takes a path of one step (LLVMBuildExtractValue): a longer one
+    /// is an instruction a step there, or one through the shim.
+    public fn part(_ aggregate: LlvmValue, _ path: Int[], as name: LlvmName = .Next) -> LlvmValue {
+        var type = values[aggregate.handle].type
+        for index in path {
+            type = type.part(index)
+        }
+
+        return nativePart(nativeRef(aggregate), path, type, name)
+    }
+
+    /// The aggregate with one part replaced (LLVMBuildInsertValue, of a path
+    /// as 'part' is).
+    public fn setPart(_ aggregate: LlvmValue, _ path: Int[], _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, whole, part, index) = (f.building, self.c, nativeRef(aggregate), nativeRef(value), CUnsignedInt(path[0]))
+        let inner = path.count == 1 ? part : nativeSetPart(whole, path, from: 0, part, nativeName(name))
+        return nativeNamed(values[aggregate.handle].type, name) { c.buildInsertValue(b, whole, inner, index, $0) }
+    }
+
+    // ---- Memory ---------------------------------------------------------
+
+    /// Storage for a value of the type in the function's frame, made once,
+    /// where the function starts (LLVMBuildAlloca). 'align': the bytes it is
+    /// aligned to, or 0 for the type's own. 'whereUsed': it is live from its
+    /// first use to its last, so that those never live at once share memory
+    /// (LlvmNativeLifetimes: calls of 'llvm.lifetime.start' and 'end',
+    /// LLVMBuildCall2).
+    public fn slot(_ type: LlvmType, align: Int = 0, whereUsed: Bool = false, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        nativeEntry()
+        let (b, c, stored) = (f.prelude, self.c, n.type(type))
+
+        let made = nativeNamed(.pointer, name) { c.buildAlloca(b, stored, $0) }
+        if align != 0 {
+            c.setAlignment(nativeRef(made), CUnsignedInt(align))
+        }
+
+        if whereUsed {
+            f.lifetimes.append(nativeRef(made))
+        }
+
+        return made
+    }
+
+    /// Storage for a value of the type made where this is built, anew each
+    /// time it is reached (LLVMBuildAlloca).
+    public fn slotHere(_ type: LlvmType, align: Int = 0) -> LlvmValue {
+        let n = native
+        let (b, c, stored) = (f.building, self.c, n.type(type))
+        let made = nativeNamed(.pointer, .Next) { c.buildAlloca(b, stored, $0) }
+        if align != 0 {
+            c.setAlignment(nativeRef(made), CUnsignedInt(align))
+        }
+
+        return made
+    }
+
+    /// Storage of so many bytes, known only as the function starts
+    /// (LLVMBuildArrayAlloca): the count is made there too ('atEntry').
+    public fn slot(bytes: LlvmValue, align: Int, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        nativeEntry()
+        let (b, c, count) = (f.prelude, self.c, nativeRef(bytes))
+        let made = nativeNamed(.pointer, name) { c.buildArrayAlloca(b, n.i8, count, $0) }
+        if align != 0 {
+            c.setAlignment(nativeRef(made), CUnsignedInt(align))
+        }
+
+        return made
+    }
+
+    /// LLVMBuildLoad2, LLVMSetAlignment, LLVMSetOrdering. 'align': the bytes
+    /// the address is known to be aligned to, or 0 for the type's own; an
+    /// atomic access gives it.
+    public fn load(_ type: LlvmType, _ address: LlvmValue, align: Int = 0, ordering: LlvmOrdering = .Plain, facts: LlvmFact[] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let (b, c, loaded, from) = (f.building, self.c, n.type(type), nativeRef(address))
+        let made = nativeNamed(type, name) { c.buildLoad2(b, loaded, from, $0) }
+        nativeAccess(nativeRef(made), align, ordering, facts)
+        return made
+    }
+
+    /// LLVMBuildStore, 'align' and 'ordering' as a load's.
+    public fn store(_ value: LlvmValue, _ address: LlvmValue, align: Int = 0, ordering: LlvmOrdering = .Plain, facts: LlvmFact[] = []) {
+        nativeAccess(c.buildStore(f.building, nativeRef(value), nativeRef(address)), align, ordering, facts)
+    }
+
+    /// Leaves storage for a value of the type all zeros (LLVMConstNull,
+    /// LLVMBuildStore), 'align' as a load's.
+    public fn clear(_ address: LlvmValue, _ type: LlvmType, align: Int = 0, facts: LlvmFact[] = []) {
+        let n = native
+        nativeAccess(c.buildStore(f.building, c.constNull(n.type(type)), nativeRef(address)), align, .Plain, facts)
+    }
+
+    /// Builds what empties a slot live only where it is used: 'body', where
+    /// the slot's life starts and not here, at no place of the source
+    /// (LLVMPositionBuilderBefore).
+    public fn atStart(of slot: LlvmValue, _ body: () -> ()) {
+        atStartNatively(slot, body)
+    }
+
+    /// The address so many values of the type on, in the same storage
+    /// (LLVMBuildInBoundsGEP2), or, not 'inBounds', wherever that is
+    /// (LLVMBuildGEP2).
+    public fn advance(_ address: LlvmValue, by count: LlvmValue, _ type: LlvmType, inBounds: Bool = true, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let (b, c, stepped, from, steps) = (f.building, self.c, n.type(type), nativeRef(address), nativeRef(count))
+        return nativeNamed(.pointer, name) { text in
+            let indices = n.list([steps])
+            return inBounds ? c.buildInBoundsGep2(b, stepped, from, indices, 1, text) : c.buildGep2(b, stepped, from, indices, 1, text)
+        }
+    }
+
+    /// The address of a part of the value of the type at the address, or of
+    /// a part of it: the path's (LLVMBuildInBoundsGEP2). 'after': of the
+    /// value so many on from there. 'element': of the array's the path
+    /// leads to, by its index.
+    public fn partAddress(_ address: LlvmValue, _ type: LlvmType, after count: LlvmValue? = none, _ path: Int[], element: LlvmValue? = none, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        var indices = [count.map { self.nativeRef($0) } ?? n.c.constInt(n.i32, 0, 0)]
+        for index in path {
+            indices.append(n.c.constInt(n.i32, U64(index), 0))
+        }
+
+        if let last = element {
+            indices.append(nativeRef(last))
+        }
+
+        let (b, c, stepped, from) = (f.building, self.c, n.type(type), nativeRef(address))
+        return nativeNamed(.pointer, name) { c.buildInBoundsGep2(b, stepped, from, n.list(indices), CUnsignedInt(indices.count), $0) }
+    }
+
+    /// LLVMBuildAtomicRMW: gives what was there.
+    @discardable
+    public fn change(_ address: LlvmValue, _ change: LlvmAtomicChange, _ operand: LlvmValue, _ ordering: LlvmOrdering, align: Int, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, at, given, code, order) = (f.building, self.c, nativeRef(address), nativeRef(operand), LlvmBuilder.change(change), LlvmBuilder.ordering(ordering))
+        let made = nativeNamedAfter(values[operand.handle].type, name) { c.buildAtomicRmw(b, code, at, given, order, 0) }
+        nativeAccess(nativeRef(made), align, .Plain, [])
+        return made
+    }
+
+    /// LLVMBuildAtomicCmpXchg: gives what was there, and whether it was
+    /// replaced, as '{ T, i1 }'. 'mayFail': it may not be though what was
+    /// there is what was expected (LLVMSetWeak).
+    public fn compareExchange(_ address: LlvmValue, _ expected: LlvmValue, _ desired: LlvmValue, _ success: LlvmOrdering, _ failure: LlvmOrdering, align: Int, mayFail: Bool = false, as name: LlvmName = .Next) -> LlvmValue {
+        let (b, c, at, old, new) = (f.building, self.c, nativeRef(address), nativeRef(expected), nativeRef(desired))
+        let (good, bad) = (LlvmBuilder.ordering(success), LlvmBuilder.ordering(failure))
+        let made = nativeNamedAfter(.structure([values[expected.handle].type, .i1]), name) { c.buildAtomicCmpXchg(b, at, old, new, good, bad, 0) }
+        if mayFail {
+            c.setWeak(nativeRef(made), 1)
+        }
+
+        nativeAccess(nativeRef(made), align, .Plain, [])
+        return made
+    }
+
+    /// LLVMBuildFence.
+    public fn fence(_ ordering: LlvmOrdering) {
+        let n = native
+        _ = c.buildFence(f.building, LlvmBuilder.ordering(ordering), 0, n.unnamed)
+    }
+
+    // ---- Calls ----------------------------------------------------------
+
+    /// Calls a function of the module by the name C has for it, its type the
+    /// result's and the arguments' (LLVMGetNamedFunction, LLVMFunctionType,
+    /// LLVMBuildCall2). Where the result is 'void' what it gives is no value.
+    /// 'tail': nothing called reads this function's stack, so that what it
+    /// takes may be given back before the call, which the target makes a jump
+    /// where it can (LLVMSetTailCall).
+    @discardable
+    public fn call(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[], tail: Bool = false, attributes: LlvmAttributes? = none, facts: LlvmFact[] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let type = n.functionType(result, arguments.map { self.values[$0.handle].type })
+        return callNatively(n.callee(function, type), type, result, arguments, tail, attributes, facts, name)
+    }
+
+    /// Calls the function at an address.
+    @discardable
+    public fn call(_ function: LlvmValue, _ result: LlvmType, _ arguments: LlvmValue[], tail: Bool = false, attributes: LlvmAttributes? = none, facts: LlvmFact[] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let type = n.functionType(result, arguments.map { self.values[$0.handle].type })
+        return callNatively(nativeRef(function), type, result, arguments, tail, attributes, facts, name)
+    }
+
+    /// Calls a piece of assembly: its code, and its constraints as LLVM
+    /// writes them, what it gives, is given and changes (LLVMGetInlineAsm,
+    /// LLVMBuildCall2). One with side effects is kept, and stays where it
+    /// is, whether or not what it gives is used.
+    @discardable
+    public fn callAssembly(_ code: String, constraints: String, _ result: LlvmType, _ arguments: LlvmValue[], hasSideEffects: Bool = false, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let type = n.functionType(result, arguments.map { self.values[$0.handle].type })
+        let assembly = code.withCString { text in
+            constraints.withCString { said in n.c.getInlineAsm(type, text.pointer, U64(code.utf8Count), said.pointer, U64(constraints.utf8Count), hasSideEffects ? 1 : 0, 0, 0, 0) }
+        }
+
+        return callNatively(assembly, type, result, arguments, false, none, [], name)
+    }
+
+    /// Calls a function that takes any arguments after its 'fixed' first
+    /// ones, whose types are these (LLVMFunctionType, LLVMBuildCall2).
+    @discardable
+    public fn callVariadic(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[], fixed: Int, attributes: LlvmAttributes? = none, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        var given: LlvmType[] = []
+        for i in 0..<fixed {
+            given.append(values[arguments[i].handle].type)
+        }
+
+        let type = n.functionType(result, given, variadic: true)
+        return callNatively(n.callee(function, type), type, result, arguments, false, attributes, [], name)
+    }
+
+    /// Calls an intrinsic, which the first call of it declares
+    /// (LLVMAddFunction: LLVM gives it its attributes by its name).
+    @discardable
+    public fn callIntrinsic(_ intrinsic: String, _ result: LlvmType, _ arguments: LlvmValue[], as name: LlvmName = .Next) -> LlvmValue {
+        owner.declared.insert(intrinsic)
+        return call(intrinsic, result, arguments, as: name)
+    }
+
+    // ---- Blocks ---------------------------------------------------------
+
+    /// A new block, not placed yet, its label the stem and a number
+    /// (LLVMCreateBasicBlockInContext).
+    public fn block(_ stem: String) -> LlvmBlock {
+        let label = "\(stem)\(labels)"
+        labels += 1
+        return block(named: label)
+    }
+
+    /// The same, its label the name alone.
+    public fn block(named label: String) -> LlvmBlock {
+        blocks.append(LlvmLabel(label))
+        return LlvmBlock(handle: blocks.count - 1)
+    }
+
+    /// Places the block at the function's end, its code to be written when
+    /// it is opened (LLVMAppendExistingBasicBlock). The first is where the
+    /// function starts.
+    public fn place(_ block: LlvmBlock) {
+        blocks[block.handle].run = runs
+        runs += 1
+        placeNatively(block)
+    }
+
+    /// Goes on in a block placed, or in the last of those started from it
+    /// (LLVMPositionBuilderAtEnd).
+    public fn open(_ block: LlvmBlock) {
+        opened = blocks[block.handle].run
+        current = blocks[block.handle].label
+        inOpened = true
+        openNatively(opened)
+    }
+
+    /// The block being written (LLVMGetInsertBlock): where a value made just
+    /// now comes to a phi from, whatever block was started last by name.
+    public fn here() -> LlvmBlock {
+        let made = block(named: current)
+        hereNatively(made)
+        return made
+    }
+
+    /// Places the block after the one being written, which has ended, and
+    /// goes on in it (LLVMInsertExistingBasicBlockAfterInsertBlock,
+    /// LLVMPositionBuilderAtEnd).
+    public fn start(_ block: LlvmBlock) {
+        current = blocks[block.handle].label
+        inOpened = false
+        startNatively(block)
+    }
+
+    /// Places the block at the function's end (LLVMAppendExistingBasicBlock),
+    /// builds in it what 'body' does, and comes back. 'placed': at the place
+    /// in the source, or at none.
+    public fn atEnd(_ block: LlvmBlock, placed: Bool = true, _ body: () -> ()) {
+        atEndNatively(block, placed, body)
+    }
+
+    /// Builds what 'body' does where the function starts, before the entry
+    /// block's own code and after what was built there, at no place of the
+    /// source (LLVMPositionBuilderBefore).
+    public fn atEntry<T>(_ body: () -> T) -> T {
+        return atEntryNatively(body)
+    }
+
+    /// LLVMBuildBr. 'placed' as for 'unreachable'.
+    public fn branch(_ target: LlvmBlock, placed: Bool = true) {
+        let (b, to) = (f.building, nativeBlock(target))
+        if placed {
+            _ = c.buildBr(b, to)
+        } else {
+            unplaced { _ = self.c.buildBr(b, to) }
+        }
+    }
+
+    /// LLVMBuildCondBr.
+    public fn branch(if condition: LlvmValue, _ yes: LlvmBlock, _ no: LlvmBlock, facts: LlvmFact[] = []) {
+        let n = native
+        n.attach(c.buildCondBr(f.building, nativeRef(condition), nativeBlock(yes), nativeBlock(no)), facts)
+    }
+
+    /// Branches by an integer (LLVMBuildSwitch, LLVMAddCase).
+    public fn branch(on value: LlvmValue, _ cases: (value: Int, target: LlvmBlock)[], otherwise: LlvmBlock) {
+        let n = native
+        let chosen = c.buildSwitch(f.building, nativeRef(value), nativeBlock(otherwise), CUnsignedInt(cases.count))
+        let type = n.type(values[value.handle].type)
+        for each in cases {
+            c.addCase(chosen, c.constInt(type, .truncating(each.value), 1), nativeBlock(each.target))
+        }
+    }
+
+    /// The value that came with control, first in a block (LLVMBuildPhi,
+    /// LLVMAddIncoming).
+    public fn phi(_ type: LlvmType, _ incoming: (value: LlvmValue, from: LlvmBlock)[], as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        let made = phiNatively(n, type, name, later: false)
+        for way in incoming {
+            addIncoming(made, way.value, from: way.from)
+        }
+
+        return made
+    }
+
+    /// The same, its values to be given as they are made ('addIncoming').
+    public fn phi(_ type: LlvmType, as name: LlvmName = .Next) -> LlvmValue {
+        let n = native
+        return phiNatively(n, type, name, later: true)
+    }
+
+    /// One more value of a phi whose values come later, and where it comes
+    /// from (LLVMAddIncoming).
+    public fn addIncoming(_ phi: LlvmValue, _ value: LlvmValue, from: LlvmBlock) {
+        let n = native
+        let (to, given, source) = (nativeRef(phi), nativeRef(value), nativeBlock(from))
+        c.addIncoming(to, n.list([given]), n.secondList([source]), 1)
+    }
+
+    /// LLVMBuildRet, or LLVMBuildRetVoid where there is nothing to return.
+    public fn returns(_ value: LlvmValue? = none) {
+        if let given = value {
+            _ = c.buildRet(f.building, nativeRef(given))
+        } else {
+            _ = c.buildRetVoid(f.building)
+        }
+    }
+
+    /// LLVMBuildUnreachable. 'placed': at the place in the source, or at
+    /// none, after a call that does not come back.
+    public fn unreachable(placed: Bool = true) {
+        let b = f.building
+        if placed {
+            _ = c.buildUnreachable(b)
+        } else {
+            unplaced { _ = self.c.buildUnreachable(b) }
+        }
+    }
+
+    // ---- For a debugger -------------------------------------------------
+
+    /// Says that a variable is what the steps lead to from the slot, from
+    /// here on (LLVMDIBuilderInsertDeclareRecordAtEnd).
+    public fn declareVariable(_ variable: LlvmMetadata, _ slot: LlvmValue, _ steps: LlvmDebugStep[] = [], at place: LlvmMetadata?) {
+        declareVariableNatively(variable, slot, steps, place)
+    }
+}
+
+// ---- What the builder keeps of a value -----------------------------------
+
+/// What a value is: a temporary, as nearly all are, or an integer, with no
+/// string made of it; what has a name, in the function or in the module, by
+/// that; a constant by what it is ('true', 'zeroinitializer', a wide
+/// integer's digits).
+enum LlvmTextKind {
+    Temporary
+    Integer
+    Local
+    Global
+    Written
+}
+
+/// A block's label, and which of the builder's placed blocks it is, or -1.
+struct LlvmLabel {
+    let label: String
+    var run: Int
+
+    init(_ label: String) {
+        self.label = label
+        run = -1
+    }
+}
+
+/// What the builder knows of a value without asking LLVM: its type, what it
+/// is, and its name or number, which the emitter asks of it.
+struct LlvmText {
+    let type: LlvmType
+    let kind: LlvmTextKind
+    let number: Int
+    let text: String
+
+    init(_ type: LlvmType, _ kind: LlvmTextKind, number: Int = 0, text: String = "") {
+        self.type = type
+        self.kind = kind
+        self.number = number
+        self.text = text
+    }
+
+    /// An attribute as LLVM prints it, which keys the attributes made
+    /// (LlvmNative.attribute).
+    static fn of(_ attribute: LlvmAttribute) -> String => match attribute {
+        case .AlwaysInline               => "alwaysinline"
+        case .NoInline                   => "noinline"
+        case .Cold                       => "cold"
+        case .NoReturn                   => "noreturn"
+        case .NoUnwind                   => "nounwind"
+        case .WillReturn                 => "willreturn"
+        case .NoMemory                   => "memory(none)"
+        case .ReadsMemory                => "memory(read)"
+        case .ReadsArguments             => "memory(argmem: read)"
+        case .NoFree                     => "nofree"
+        case .NoSync                     => "nosync"
+        case .AllocationSize(let index)  => "allocsize(\(index))"
+        case .Immediate                  => "immarg"
+        case .NoBuiltin                  => "nobuiltin"
+        case .ZeroExtended               => "zeroext"
+        case .SignExtended               => "signext"
+        case .NoAlias                    => "noalias"
+        case .NonNull                    => "nonnull"
+        case .NoUndefined                => "noundef"
+        case .ReadOnly                   => "readonly"
+        case .NoCapture                  => "nocapture"
+        case .Returned                   => "returned"
+        case .Aligned(let bytes)         => "align \(bytes)"
+        case .Dereferenceable(let bytes) => "dereferenceable(\(bytes))"
+        case .ResultPlace(let type)      => "sret(\(type.spelling))"
+        case .ByValue(let type)          => "byval(\(type.spelling))"
+        case .Named(let name, let value) => "\"\(name)\"=\"\(value)\""
+    }
+}

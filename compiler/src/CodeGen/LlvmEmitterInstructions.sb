@@ -45,40 +45,36 @@ extension FunctionEmitter {
         return none
     }
 
-    fn instruction(_ builtin: BuiltinInst, _ operands: String[], _ result: () -> String) {
+    fn instruction(_ builtin: BuiltinInst) -> LlvmValue {
         let op = SimdBuiltins.op(builtin.name)
         let family = SimdBuiltins.instructionFamily(builtin.name, builtin.operands.map { $0.type })!
         let arch = emitter.arch
         let ownArch = SimdBuiltins.instructionArch(builtin.name)
         guard let features = FunctionEmitter.featuresOf(family, arch), ownArch == none || ownArch! == arch else {
-            trapIf("true", "the target has no instruction for '\(op)': \(ownArch ?? "x86-64 and AArch64")'s, of ProcessorInstructions.\(family)")
-            names[builtin] = builtin.type is VectorType ? "zeroinitializer" : "0"
-            return
+            trapIf(builder.boolean(true), "the target has no instruction for '\(op)': \(ownArch ?? "x86-64 and AArch64")'s, of ProcessorInstructions.\(family)")
+            return builder.zero(LlvmEmitter.llvmType(builtin.type))
         }
 
         for feature in features {
             instructionFeatures.insert(feature)
         }
 
-        if arch == "x86_64" {
-            x86Instruction(op, builtin, operands, result)
-        } else {
-            armInstruction(op, builtin, operands, result)
-        }
+        let operands = builtin.operands.map { self.value($0) }
+        return arch == "x86_64" ? x86Instruction(op, builtin, operands) : armInstruction(op, builtin, operands)
     }
 
-    fn x86Instruction(_ op: String, _ builtin: BuiltinInst, _ operands: String[], _ result: () -> String) {
-        let words = "<2 x i64>"
-        let lanes = "<4 x i32>"
+    fn x86Instruction(_ op: String, _ builtin: BuiltinInst, _ operands: LlvmValue[]) -> LlvmValue {
+        let words = LlvmType.vector(2, .i64)
+        let lanes = LlvmType.vector(4, .i32)
+        let bytes = LlvmType.vector(16, .i8)
         // AES's rounds and the carry-less product of 256 or 512 bits are
         // VAES's and VPCLMULQDQ's, their intrinsics named for the width.
         let blocks = (builtin.operands[0].type as? VectorType).map { $0.count * SilType.integerInfo($0.element)!.bits / 128 } ?? 1
         let suffix = blocks == 1 ? "" : ".\(128 * blocks)"
-        let wide = "<\(2 * blocks) x i64>"
         match op {
             case "carryless_multiply_low", "carryless_multiply_high" => {
-                let selector = op == "carryless_multiply_low" ? 0x00 : 0x11
-                line("\(result()) = call \(wide) \(intrinsic("llvm.x86.pclmulqdq\(suffix)", wide, [wide, wide, "i8"]))(\(wide) \(operands[0]), \(wide) \(operands[1]), i8 \(selector))")
+                let selector = builder.integer(.i8, op == "carryless_multiply_low" ? 0x00 : 0x11)
+                return builder.callIntrinsic("llvm.x86.pclmulqdq\(suffix)", .vector(2 * blocks, .i64), [operands[0], operands[1], selector])
             }
 
             case "aes_encrypt", "aes_encrypt_last", "aes_decrypt", "aes_decrypt_last" => {
@@ -89,60 +85,54 @@ extension FunctionEmitter {
                     default                 => "aesdeclast"
                 }
 
-                let found = fresh()
-                line("\(found) = call \(wide) \(intrinsic("llvm.x86.aesni.\(name)\(suffix)", wide, [wide, wide]))(\(wide) \(asWords(operands[0], blocks)), \(wide) \(asWords(operands[1], blocks)))")
-                line("\(result()) = bitcast \(wide) \(found) to <\(16 * blocks) x i8>")
+                let first = builder.name()
+                let state = asWords(operands[0], blocks)
+                let key = asWords(operands[1], blocks)
+                let found = builder.callIntrinsic("llvm.x86.aesni.\(name)\(suffix)", .vector(2 * blocks, .i64), [state, key], as: first)
+                return builder.convert(.Bits, found, to: .vector(16 * blocks, .i8))
             }
 
             case "aes_inverse_mix_columns" => {
-                let found = fresh()
-                line("\(found) = call \(words) \(intrinsic("llvm.x86.aesni.aesimc", words, [words]))(\(words) \(asWords(operands[0])))")
-                line("\(result()) = bitcast \(words) \(found) to <16 x i8>")
+                let first = builder.name()
+                let found = builder.callIntrinsic("llvm.x86.aesni.aesimc", words, [asWords(operands[0])], as: first)
+                return builder.convert(.Bits, found, to: bytes)
             }
 
             // The round constant is the instruction's immediate where it is
             // one as this is compiled; otherwise 0, and added after.
             case "aes_key_assist" => {
-                let found = fresh()
-                let callee = intrinsic("llvm.x86.aesni.aeskeygenassist", words, [words, "i8"])
-                if let constant = FunctionEmitter.literal(operands[1]) {
-                    line("\(found) = call \(words) \(callee)(\(words) \(asWords(operands[0])), i8 \(constant))")
-                    line("\(result()) = bitcast \(words) \(found) to <16 x i8>")
-                    return
+                let constant = builder.integerValue(operands[1])
+                let first = builder.name()
+                let found = builder.callIntrinsic("llvm.x86.aesni.aeskeygenassist", words, [asWords(operands[0]), builder.integer(.i8, constant ?? 0)], as: first)
+                let assisted = builder.convert(.Bits, found, to: bytes)
+                if constant != none {
+                    return assisted
                 }
 
-                line("\(found) = call \(words) \(callee)(\(words) \(asWords(operands[0])), i8 0)")
-                let bytes = fresh()
-                line("\(bytes) = bitcast \(words) \(found) to <16 x i8>")
-                line("\(result()) = xor <16 x i8> \(bytes), \(roundConstantBytes(operands[1]))")
+                let last = builder.name()
+                return builder.binary(.Xor, assisted, roundConstantBytes(operands[1]), as: last)
             }
 
             // Its function, 0 to 3, is the immediate: where it is not a
             // constant as this is compiled, each of the four, one chosen.
             case "sha1_rounds4" => {
-                let callee = intrinsic("llvm.x86.sha1rnds4", lanes, [lanes, lanes, "i8"])
-                if let constant = FunctionEmitter.literal(operands[2]) {
-                    line("\(result()) = call \(lanes) \(callee)(\(lanes) \(operands[0]), \(lanes) \(operands[1]), i8 \(constant & 3))")
-                    return
+                let rounds = { (function: Int) in
+                    self.builder.callIntrinsic("llvm.x86.sha1rnds4", lanes, [operands[0], operands[1], self.builder.integer(.i8, function)])
                 }
 
-                let function = fresh()
-                line("\(function) = and i64 \(operands[2]), 3")
-                var chosen = ""
-                for f in 0..<4 {
-                    let each = fresh()
-                    line("\(each) = call \(lanes) \(callee)(\(lanes) \(operands[0]), \(lanes) \(operands[1]), i8 \(f))")
-                    if f == 0 {
-                        chosen = each
-                        continue
-                    }
-
-                    let isThis = fresh()
-                    let picked = f == 3 ? result() : fresh()
-                    line("\(isThis) = icmp eq i64 \(function), \(f)")
-                    line("\(picked) = select i1 \(isThis), \(lanes) \(each), \(lanes) \(chosen)")
-                    chosen = picked
+                if let constant = builder.integerValue(operands[2]) {
+                    return rounds(constant & 3)
                 }
+
+                let function = builder.binary(.And, operands[2], builder.integer(.i64, 3))
+                var chosen = rounds(0)
+                for f in 1..<4 {
+                    let each = rounds(f)
+                    let isThis = builder.compare(.Equal, function, builder.integer(.i64, f))
+                    chosen = builder.select(isThis, each, chosen)
+                }
+
+                return chosen
             }
 
             case "sha1_next_e", "sha1_message1", "sha1_message2", "sha256_message1", "sha256_message2" => {
@@ -154,50 +144,42 @@ extension FunctionEmitter {
                     default                => "sha256msg2"
                 }
 
-                line("\(result()) = call \(lanes) \(intrinsic("llvm.x86.\(name)", lanes, [lanes, lanes]))(\(lanes) \(operands[0]), \(lanes) \(operands[1]))")
+                return builder.callIntrinsic("llvm.x86.\(name)", lanes, operands)
             }
 
             case "multiply_add52_low", "multiply_add52_high" => {
                 let name = "llvm.x86.avx512.vpmadd52\(op == "multiply_add52_low" ? "l" : "h").uq.512"
-                let eight = "<8 x i64>"
-                line("\(result()) = call \(eight) \(intrinsic(name, eight, [eight, eight, eight]))(\(eight) \(operands[0]), \(eight) \(operands[1]), \(eight) \(operands[2]))")
+                return builder.callIntrinsic(name, .vector(8, .i64), operands)
             }
 
             case "sha256_rounds2" => {
-                line("\(result()) = call \(lanes) \(intrinsic("llvm.x86.sha256rnds2", lanes, [lanes, lanes, lanes]))(\(lanes) \(operands[0]), \(lanes) \(operands[1]), \(lanes) \(operands[2]))")
+                return builder.callIntrinsic("llvm.x86.sha256rnds2", lanes, operands)
             }
 
             default => {
                 // crc32c, of a word or a byte.
                 if builtin.operands[1].type == .u8 {
-                    line("\(result()) = call i32 \(intrinsic("llvm.x86.sse42.crc32.32.8", "i32", ["i32", "i8"]))(i32 \(operands[0]), i8 \(operands[1]))")
-                    return
+                    return builder.callIntrinsic("llvm.x86.sse42.crc32.32.8", .i32, operands)
                 }
 
-                let checksum = fresh()
-                let found = fresh()
-                line("\(checksum) = zext i32 \(operands[0]) to i64")
-                line("\(found) = call i64 \(intrinsic("llvm.x86.sse42.crc32.64.64", "i64", ["i64", "i64"]))(i64 \(checksum), i64 \(operands[1]))")
-                line("\(result()) = trunc i64 \(found) to i32")
+                let wide = builder.convert(.ZeroExtend, operands[0], to: .i64)
+                let found = builder.callIntrinsic("llvm.x86.sse42.crc32.64.64", .i64, [wide, operands[1]])
+                return builder.convert(.Truncate, found, to: .i32)
             }
         }
     }
 
-    fn armInstruction(_ op: String, _ builtin: BuiltinInst, _ operands: String[], _ result: () -> String) {
-        let words = "<2 x i64>"
-        let lanes = "<4 x i32>"
-        let bytes = "<16 x i8>"
+    fn armInstruction(_ op: String, _ builtin: BuiltinInst, _ operands: LlvmValue[]) -> LlvmValue {
+        let words = LlvmType.vector(2, .i64)
+        let lanes = LlvmType.vector(4, .i32)
+        let bytes = LlvmType.vector(16, .i8)
         match op {
             // pmull of the lanes' halves: LLVM makes it pmull2 of high ones.
             case "carryless_multiply_low", "carryless_multiply_high" => {
                 let lane = op == "carryless_multiply_low" ? 0 : 1
-                let a = fresh()
-                let b = fresh()
-                let found = fresh()
-                line("\(a) = extractelement \(words) \(operands[0]), i64 \(lane)")
-                line("\(b) = extractelement \(words) \(operands[1]), i64 \(lane)")
-                line("\(found) = call \(bytes) \(intrinsic("llvm.aarch64.neon.pmull64", bytes, ["i64", "i64"]))(i64 \(a), i64 \(b))")
-                line("\(result()) = bitcast \(bytes) \(found) to \(words)")
+                let a = builder.lane(operands[0], at: lane)
+                let b = builder.lane(operands[1], at: lane)
+                return builder.convert(.Bits, builder.callIntrinsic("llvm.aarch64.neon.pmull64", bytes, [a, b]), to: words)
             }
 
             // aese is the key added, then SubBytes and ShiftRows; x86-64's
@@ -207,35 +189,31 @@ extension FunctionEmitter {
             case "aes_encrypt", "aes_encrypt_last", "aes_decrypt", "aes_decrypt_last" => {
                 let encrypt = op == "aes_encrypt" || op == "aes_encrypt_last"
                 let last = op == "aes_encrypt_last" || op == "aes_decrypt_last"
-                let substituted = fresh()
-                line("\(substituted) = call \(bytes) \(intrinsic("llvm.aarch64.crypto.\(encrypt ? "aese" : "aesd")", bytes, [bytes, bytes]))(\(bytes) \(operands[0]), \(bytes) zeroinitializer)")
-                var mixed = substituted
+                var mixed = builder.callIntrinsic("llvm.aarch64.crypto.\(encrypt ? "aese" : "aesd")", bytes, [operands[0], builder.zero(bytes)])
                 if !last {
-                    mixed = fresh()
-                    line("\(mixed) = call \(bytes) \(intrinsic("llvm.aarch64.crypto.\(encrypt ? "aesmc" : "aesimc")", bytes, [bytes]))(\(bytes) \(substituted))")
+                    mixed = builder.callIntrinsic("llvm.aarch64.crypto.\(encrypt ? "aesmc" : "aesimc")", bytes, [mixed])
                 }
 
-                line("\(result()) = xor \(bytes) \(mixed), \(operands[1])")
+                return builder.binary(.Xor, mixed, operands[1])
             }
 
             case "aes_inverse_mix_columns" => {
-                line("\(result()) = call \(bytes) \(intrinsic("llvm.aarch64.crypto.aesimc", bytes, [bytes]))(\(bytes) \(operands[0]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.aesimc", bytes, operands)
             }
 
             // aese of no key is ShiftRows of SubBytes: the bytes of words 1
             // and 3 substituted are where ShiftRows put them, picked out
             // with RotWord's too, and the round constant added.
             case "aes_key_assist" => {
-                let substituted = fresh()
-                let picked = fresh()
-                line("\(substituted) = call \(bytes) \(intrinsic("llvm.aarch64.crypto.aese", bytes, [bytes, bytes]))(\(bytes) \(operands[0]), \(bytes) zeroinitializer)")
-                line("\(picked) = \(FunctionEmitter.shuffle(VectorType(.u8, 16), substituted, "poison", [4, 1, 14, 11, 1, 14, 11, 4, 12, 9, 6, 3, 9, 6, 3, 12]))")
-                line("\(result()) = xor \(bytes) \(picked), \(roundConstantBytes(operands[1]))")
+                let substituted = builder.callIntrinsic("llvm.aarch64.crypto.aese", bytes, [operands[0], builder.zero(bytes)])
+                let picked = builder.shuffle(substituted, builder.poison(bytes), [4, 1, 14, 11, 1, 14, 11, 4, 12, 9, 6, 3, 9, 6, 3, 12])
+                let last = builder.name()
+                return builder.binary(.Xor, picked, roundConstantBytes(operands[1]), as: last)
             }
 
             case "sha1_choose", "sha1_parity", "sha1_majority" => {
                 let name = op == "sha1_choose" ? "sha1c" : op == "sha1_parity" ? "sha1p" : "sha1m"
-                line("\(result()) = call \(lanes) \(intrinsic("llvm.aarch64.crypto.\(name)", lanes, [lanes, "i32", lanes]))(\(lanes) \(operands[0]), i32 \(operands[1]), \(lanes) \(operands[2]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.\(name)", lanes, operands)
             }
 
             case "sha1_schedule0", "sha256_hash1", "sha256_hash2", "sha256_schedule1" => {
@@ -246,82 +224,65 @@ extension FunctionEmitter {
                     default               => "sha256su1"
                 }
 
-                line("\(result()) = call \(lanes) \(intrinsic("llvm.aarch64.crypto.\(name)", lanes, [lanes, lanes, lanes]))(\(lanes) \(operands[0]), \(lanes) \(operands[1]), \(lanes) \(operands[2]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.\(name)", lanes, operands)
             }
 
             case "sha1_schedule1", "sha256_schedule0" => {
                 let name = op == "sha1_schedule1" ? "sha1su1" : "sha256su0"
-                line("\(result()) = call \(lanes) \(intrinsic("llvm.aarch64.crypto.\(name)", lanes, [lanes, lanes]))(\(lanes) \(operands[0]), \(lanes) \(operands[1]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.\(name)", lanes, operands)
             }
 
             case "sha512_hash1", "sha512_hash2", "sha512_schedule1" => {
                 let name = op == "sha512_hash1" ? "sha512h" : op == "sha512_hash2" ? "sha512h2" : "sha512su1"
-                line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.\(name)", words, [words, words, words]))(\(words) \(operands[0]), \(words) \(operands[1]), \(words) \(operands[2]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.\(name)", words, operands)
             }
 
             case "sha512_schedule0" => {
-                line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.sha512su0", words, [words, words]))(\(words) \(operands[0]), \(words) \(operands[1]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.sha512su0", words, operands)
             }
 
             case "sha3_xor3", "sha3_bit_clear_xor" => {
                 let name = op == "sha3_xor3" ? "eor3u.v2i64" : "bcaxu.v2i64"
-                line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.\(name)", words, [words, words, words]))(\(words) \(operands[0]), \(words) \(operands[1]), \(words) \(operands[2]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.\(name)", words, operands)
             }
 
             case "sha3_rotate_xor" => {
-                line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.rax1", words, [words, words]))(\(words) \(operands[0]), \(words) \(operands[1]))")
+                return builder.callIntrinsic("llvm.aarch64.crypto.rax1", words, operands)
             }
 
             // xar's rotation is its immediate: where it is not a constant as
             // this is compiled, the two lanes' sum rotated by LLVM's funnel
             // shift, which is what xar is.
             case "sha3_xor_rotate" => {
-                if let constant = FunctionEmitter.literal(operands[2]) {
-                    line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.xar", words, [words, words, "i64"]))(\(words) \(operands[0]), \(words) \(operands[1]), i64 \(constant & 63))")
-                    return
+                if let constant = builder.integerValue(operands[2]) {
+                    return builder.callIntrinsic("llvm.aarch64.crypto.xar", words, [operands[0], operands[1], builder.integer(.i64, constant & 63)])
                 }
 
-                let sum = fresh()
-                let count = fresh()
-                let counts = fresh()
-                line("\(sum) = xor \(words) \(operands[0]), \(operands[1])")
-                line("\(count) = insertelement \(words) poison, i64 \(operands[2]), i64 0")
-                line("\(counts) = shufflevector \(words) \(count), \(words) poison, <2 x i32> zeroinitializer")
-                line("\(result()) = call \(words) \(intrinsic("llvm.fshr.v2i64", words, [words, words, words]))(\(words) \(sum), \(words) \(sum), \(words) \(counts))")
+                let sum = builder.binary(.Xor, operands[0], operands[1])
+                let counts = builder.splat(words, operands[2])
+                return builder.callIntrinsic("llvm.fshr.v2i64", words, [sum, sum, counts])
             }
 
             default => {
                 // crc32 and crc32c, of a word or a byte.
                 let name = op == "crc32" ? "crc32" : "crc32c"
                 if builtin.operands[1].type == .u8 {
-                    let byte = fresh()
-                    line("\(byte) = zext i8 \(operands[1]) to i32")
-                    line("\(result()) = call i32 \(intrinsic("llvm.aarch64.\(name)b", "i32", ["i32", "i32"]))(i32 \(operands[0]), i32 \(byte))")
-                    return
+                    let byte = builder.convert(.ZeroExtend, operands[1], to: .i32)
+                    return builder.callIntrinsic("llvm.aarch64.\(name)b", .i32, [operands[0], byte])
                 }
 
-                line("\(result()) = call i32 \(intrinsic("llvm.aarch64.\(name)x", "i32", ["i32", "i64"]))(i32 \(operands[0]), i64 \(operands[1]))")
+                return builder.callIntrinsic("llvm.aarch64.\(name)x", .i32, operands)
             }
         }
     }
 
     /// Sixteen bytes, or so many blocks of them, as the 64-bit lanes
     /// x86-64's AES intrinsics take.
-    fn asWords(_ value: String, _ blocks: Int = 1) -> String {
-        let cast = fresh()
-        line("\(cast) = bitcast <\(16 * blocks) x i8> \(value) to <\(2 * blocks) x i64>")
-        return cast
-    }
+    fn asWords(_ value: LlvmValue, _ blocks: Int = 1) -> LlvmValue => builder.convert(.Bits, value, to: .vector(2 * blocks, .i64))
 
     /// The round constant in bytes 4 and 12, as aeskeygenassist adds it.
-    fn roundConstantBytes(_ constant: String) -> String {
-        let once = fresh()
-        let twice = fresh()
-        line("\(once) = insertelement <16 x i8> zeroinitializer, i8 \(constant), i64 4")
-        line("\(twice) = insertelement <16 x i8> \(once), i8 \(constant), i64 12")
-        return twice
+    fn roundConstantBytes(_ constant: LlvmValue) -> LlvmValue {
+        let once = builder.setLane(builder.zero(.vector(16, .i8)), at: 4, constant)
+        return builder.setLane(once, at: 12, constant)
     }
-
-    /// An operand that is an integer constant as it is written, or none.
-    static fn literal(_ operand: String) -> Int? => try? Int.parse(operand)
 }

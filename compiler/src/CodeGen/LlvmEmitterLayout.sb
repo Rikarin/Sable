@@ -1,7 +1,7 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/LlvmEmitter.Layout.cs: where the parts of a struct, a
-// tuple and an object are in memory, as LLVM is given them.
+// src/Sable.CodeGen/LlvmEmitter.Layout.cs: what type LLVM is given for a SIL
+// one, and where the parts of a struct, a tuple and an object are in memory.
 //
 // The C# keeps each aggregate's layout in a ConditionalWeakTable, by the
 // type object; here it is kept on the type, as
@@ -33,7 +33,301 @@ import Compiler.SIL
 import Sable.Concurrency
 import Sable.Text
 
+/// The runtime's records, as the module names them.
+public struct RuntimeRecord {
+    @immortal
+    static let objectHeader: LlvmType = .named("SableObjectHeader", [.pointer, .i32, .i32])
+
+    @immortal
+    static let stringHeader: LlvmType = .named("SableStringHeader", [RuntimeRecord.objectHeader, .i64, .i64])
+
+    @immortal
+    static let arrayHeader: LlvmType = .named("SableArrayHeader", [RuntimeRecord.objectHeader, .i64, .i64, .pointer])
+
+    /// An object's or an array's metadata, a class's with its vtable after
+    /// it (LlvmEmitter.llvmMetadataType).
+    @immortal
+    static let metadata: LlvmType = .named("SableMetadata", [.pointer, .pointer, .i64, .pointer, .pointer, .i64, .i64, .pointer, .pointer])
+
+    /// A field of an inline struct (InlineLayout.Slot).
+    @immortal
+    static let inlineSlot: LlvmType = .named("SableInlineSlot", [.i32, .i32, .i32, .i32, .i32, .i32, .i32, .pointer])
+
+    /// An inline array's count, and the start of its elements.
+    @immortal
+    static let inlineHead: LlvmType = .structure([.i64, .pointer])
+
+    /// An object's, which its first word is the address of: its size is the
+    /// sixth. A class's has its methods after it (classRecord).
+    @immortal
+    static let objectMetadata: LlvmType = .named("SableMetadata", [.pointer, .pointer, .i64, .pointer, .pointer, .i64, .i64, .pointer, .pointer])
+
+    /// The same, not by its name.
+    @immortal
+    static let objectMetadataHead: LlvmType = .structure(RuntimeRecord.objectMetadata.parts)
+
+    /// What a value of a type is copied, moved, assigned, destroyed and
+    /// visited by: code, so by addresses on every target.
+    @immortal
+    static let valueWitnesses: LlvmType = .named("SableValueWitnesses", [.pointer, .pointer, .pointer, .pointer, .pointer, .pointer])
+
+    /// The same, not by its name.
+    @immortal
+    static let witnessFunctions: LlvmType = .structure(RuntimeRecord.valueWitnesses.parts)
+
+    /// A thread's accesses in progress (runtime/exclusivity.c): where they
+    /// are, how many, and how many there is room for.
+    @immortal
+    static let accesses: LlvmType = .structure([.pointer, .i64, .i64])
+
+    /// One of them: its storage, the bytes, and whether it changes them.
+    @immortal
+    static let access: LlvmType = .structure([.pointer, .i64, .i32])
+}
+
+/// The runtime's records of types and of what they conform to, whose
+/// pointers to data ('SableRef') are addresses on some targets and distances
+/// on others (LlvmEmitter.relative, runtime/objects.c).
+final class MetadataRecords {
+    /// A pointer to data.
+    let data: LlvmType
+
+    /// A type's metadata.
+    let type: LlvmType
+
+    /// One of its fields: its name, its type's, where it is, its kind, and
+    /// its type's metadata.
+    let field: LlvmType
+
+    /// One of its conformances: the protocol, and the witness table.
+    let conformance: LlvmType
+
+    /// A protocol: its name.
+    let protocolDescriptor: LlvmType
+
+    /// A conformance's witness table up to its requirements.
+    let witnessTable: LlvmType
+
+    /// What a type argument or an associated type, by its number, must
+    /// conform to.
+    let requirement: LlvmType
+
+    /// What a generic type's instances are made from at run time
+    /// (LlvmEmitter.aggregateShapeName), and one of its conformances: the
+    /// protocol, how many requirements it has, and those.
+    let shape: LlvmType
+    let shapeConformance: LlvmType
+
+    /// What a generic type's argument must be, for a conformance of it
+    /// (SableShapeRequirement): the argument, whether it is a type (-2),
+    /// another argument (its number) or conforms (-1), and the protocol or
+    /// type.
+    let shapeRequirement: LlvmType
+
+    /// What arrays, slices, optionals and unions conform to: the protocol,
+    /// the witness table, the kind of type, how many requirements it has,
+    /// and those.
+    let structural: LlvmType
+
+    init(_ data: LlvmType) {
+        self.data = data
+        type = .named("SableTypeMetadata", [.i64, .i64, data, .i64, data, data, .i64, .i64, .i64, .i64, .pointer, .i64, data, data])
+        field = .structure([data, data, .i64, .i64, data])
+        conformance = .structure([data, data])
+        protocolDescriptor = .structure([data])
+        witnessTable = .structure([data, .i64, data, .i64, data, .i64, data, .i64])
+        requirement = .structure([.i64, data])
+        shape = .structure([.i64, .i64, data, data, .i64, .i64, data, data, .i64, data, .pointer])
+        shapeConformance = .structure([data, .i64, data])
+        shapeRequirement = .structure([.i32, .i32, data])
+        structural = .structure([data, data, .i64, .i64, data])
+    }
+
+    @immortal
+    static let addressed: MetadataRecords = MetadataRecords(.pointer)
+
+    @immortal
+    static let relative: MetadataRecords = MetadataRecords(.i64)
+
+    /// A witness table, with so many requirements after it.
+    fn witnessTable(requirements: Int) -> LlvmType {
+        var parts = witnessTable.parts
+        parts.append(.array(requirements, .pointer))
+        return .structure(parts)
+    }
+}
+
 extension LlvmEmitter {
+    /// What storage of the type is in LLVM, and a value of it where one is
+    /// held in a register (llvmValueType).
+    static fn llvmType(_ type: SilType) -> LlvmType {
+        if type == .int {
+            return .i64
+        }
+
+        if type == .bool {
+            return .i1
+        }
+
+        if type == .f64 {
+            return .double
+        }
+
+        if type == .f32 {
+            return .float
+        }
+
+        // An F16 on wasm32 is its bits (#625), as a BF16 is everywhere.
+        if type == .f16 {
+            return LlvmEmitter.halfBits ? .i16 : .half
+        }
+
+        if type == .bf16 {
+            return .i16
+        }
+
+        if let info = SilType.integerInfo(type) {
+            return .integer(info.bits)
+        }
+
+        if type == .char {
+            return .i32
+        }
+
+        if type == .string {
+            return .pointer
+        }
+
+        if type == .unit {
+            return .void
+        }
+
+        if type is AddressType || type is FunctionType || type is ClassType || type is ArrayType {
+            return .pointer
+        }
+
+        if let inline = type as? StructType, inline.isInline {
+            return .pointer
+        }
+
+        if type is InlinePointerType {
+            return .pointer
+        }
+
+        if type == .object || type == .regionType {
+            return .pointer
+        }
+
+        if SilType.isIndirect(type) {
+            return .pointer
+        }
+
+        if type == .metadata || type == .witnessTable {
+            return .pointer
+        }
+
+        if type is ThickFunctionType {
+            return .closure
+        }
+
+        if let vector = type as? VectorType {
+            return .vector(vector.count, LlvmEmitter.llvmType(vector.element))
+        }
+
+        if type is WeakStorageType || type is UnownedStorageType {
+            return .pointer
+        }
+
+        if let structType = type as? StructType {
+            return LlvmEmitter.layoutOf(structType).llvm
+        }
+
+        if let tuple = type as? TupleType {
+            return LlvmEmitter.layoutOf(tuple).llvm
+        }
+
+        if let slice = type as? SliceType {
+            return LlvmEmitter.llvmType(slice.parts)
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            let elements = LlvmType.array(fixedArray.count, LlvmEmitter.llvmPartType(fixedArray.element))
+            return fixedArray.isBounded ? .structure([.i64, elements]) : elements
+        }
+
+        if let enumType = type as? EnumType {
+            if let known = TypeLayout.keeping.withLock({ _ in enumType.llvmKept }) {
+                return known
+            }
+
+            let made = LlvmEmitter.llvmEnumType(enumType)
+            TypeLayout.keeping.withLock({ _ in enumType.llvmKept = made })
+            return made
+        }
+
+        fatalError("no LLVM type for \(type.description)")
+    }
+
+    static fn llvmEnumType(_ type: EnumType) -> LlvmType {
+        if LlvmEmitter.isNullable(type) {
+            return .pointer
+        }
+
+        if let niche = LlvmEmitter.niche(type) {
+            return .integer(niche.bytes * 8)
+        }
+
+        // In its payload's tag's spare values: the payload's own type.
+        if let niche = LlvmEmitter.tagNiche(type) {
+            return LlvmEmitter.llvmType(niche.payload)
+        }
+
+        let tag = LlvmType.integer(LlvmEmitter.tagBytes(type) * 8)
+        let area = LlvmEmitter.area(type)
+        return .structure(area.count > 0 ? [tag, .array(area.count, .integer(area.unit * 8))] : [tag])
+    }
+
+    /// A value's LLVM type as a part of an aggregate: a unit part is the
+    /// empty struct, which takes no storage, where LLVM allows no 'void'.
+    static fn llvmPartType(_ type: SilType) -> LlvmType => type == .unit ? .empty : LlvmEmitter.llvmType(type)
+
+    /// What a value of the type is in LLVM: the address of its storage for
+    /// one held in memory.
+    static fn llvmValueType(_ type: SilType) -> LlvmType => LlvmEmitter.held(type) ? .pointer : LlvmEmitter.llvmType(type)
+
+    static fn isPointer(_ type: SilType) -> Bool => LlvmEmitter.llvmType(type).kind == .Pointer
+
+    /// The integer type a niche-held enum is, or the tag whose spare values hold one.
+    static fn llvmNicheType(_ niche: TypeLayout.NicheLayout) -> LlvmType => .integer(niche.bytes * 8)
+
+    /// An object's fields alone, as one made in the frame with no header is
+    /// (StackHeaders): the parts after the header, which LLVM lays out from
+    /// the first field's offset as it does the whole.
+    static fn llvmFieldsType(_ type: ClassType) -> LlvmType {
+        let parts = TypeLayout.objectParts(type)
+        var fields: LlvmType[] = []
+        for i in 3..<parts.count {
+            fields.append(LlvmEmitter.llvmPartType(parts[i]))
+        }
+
+        return .structure(fields)
+    }
+
+    /// A class's metadata: the runtime's record, then its vtable, as
+    /// metadataType writes it.
+    fn classRecord(_ type: ClassType) -> LlvmType {
+        let methods = type.vTable.count
+        if let known = classRecords[methods] {
+            return known
+        }
+
+        var parts = RuntimeRecord.objectMetadata.parts
+        parts.append(.array(methods, .pointer))
+        let made = LlvmType.structure(parts)
+        classRecords[methods] = made
+        return made
+    }
+
     /// The bytes of a pointer on the target: 4 on WebAssembly, 8 elsewhere
     /// (TypeLayout.pointerBytes).
     static var pointerBytes: Int => TypeLayout.pointerBytes
@@ -81,34 +375,33 @@ extension LlvmEmitter {
     /// padding written out as byte arrays.
     static fn written(_ parts: SilType[], _ layout: TypeLayout.Aggregate) -> AggregateLayout {
         var slots: Int[] = []
+        var elements: LlvmType[] = []
         if !layout.isExplicit {
-            var types: String[] = []
             for i in 0..<parts.count {
                 slots.append(i)
-                types.append(LlvmEmitter.partType(parts[i]))
+                elements.append(LlvmEmitter.llvmPartType(parts[i]))
             }
 
-            return AggregateLayout("{ \(types.joined(separator: ", ")) }", slots, layout.offsets, layout.size, layout.align, false)
+            return AggregateLayout(.structure(elements), slots, layout.offsets, layout.size, layout.align, false)
         }
 
-        var elements: String[] = []
         var end = 0
         for i in 0..<parts.count {
             let at = layout.offsets[i]
             if at > end {
-                elements.append("[\(at - end) x i8]")
+                elements.append(.array(at - end, .i8))
             }
 
             slots.append(elements.count)
-            elements.append(LlvmEmitter.partType(parts[i]))
+            elements.append(LlvmEmitter.llvmPartType(parts[i]))
             end = at + LlvmEmitter.size(parts[i])
         }
 
         if layout.size > end {
-            elements.append("[\(layout.size - end) x i8]")
+            elements.append(.array(layout.size - end, .i8))
         }
 
-        return AggregateLayout("<{ \(elements.joined(separator: ", ")) }>", slots, layout.offsets, layout.size, layout.align, true)
+        return AggregateLayout(.packed(elements), slots, layout.offsets, layout.size, layout.align, true)
     }
 
     /// How the runtime aligns every block it allocates.
@@ -146,17 +439,17 @@ extension LlvmEmitter {
     }
 
     /// What an access of a value of the type through the address says of
-    /// its alignment: nothing, when LLVM's assumption for the type holds;
+    /// its alignment: 0, when LLVM's assumption for the type holds;
     /// otherwise the alignment the address is known to have.
-    static fn accessAlign(_ address: SilValue, _ type: SilType) -> String {
+    static fn accessAlign(_ address: SilValue, _ type: SilType) -> Int {
         // A vector wider than a heap block's alignment may be in one (an
         // array's element, an object's field) at no more than that: said
         // so, so that the target uses loads that do not need more.
         let known = type is VectorType ? LlvmEmitter.addressAlign(address).min(other: LlvmEmitter.heapAlign) : LlvmEmitter.addressAlign(address)
-        return known < LlvmEmitter.llvmAlign(type) ? ", align \(known)" : ""
+        return known < LlvmEmitter.llvmAlign(type) ? known : 0
     }
 
     /// The alignment storage for a value of the type is given, when LLVM
-    /// would give it less.
-    static fn storageAlign(_ type: SilType) -> String => LlvmEmitter.llvmAlign(type) < LlvmEmitter.align(type) ? ", align \(LlvmEmitter.align(type))" : ""
+    /// would give it less; otherwise 0.
+    static fn storageAlign(_ type: SilType) -> Int => LlvmEmitter.llvmAlign(type) < LlvmEmitter.align(type) ? LlvmEmitter.align(type) : 0
 }

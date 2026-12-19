@@ -1,21 +1,22 @@
 module Compiler.CodeGen
 
 // src/Sable.CodeGen/NativeObjects.cs: separate compilation's native steps —
-// a unit's IR to an object file, the runtime to one, and objects linked
-// into an executable or a library — and the C compiler's identity, which
-// keys the build cache. A temporary name's Guid is a UUID here.
+// objects linked into an executable or a library (a unit's module and the
+// runtime are LlvmCompile.compile's) — and the C compiler's identity, which
+// keys what clang makes. A temporary name's Guid is a UUID here.
 
 import Sable.IO
 import Sable.Process
 
-/// Compiles the IR of one unit, and links the objects of many.
+/// Compiles the runtime, and links the objects of many units.
 public struct NativeObjects {
     static let identityAsked: OnceCell<String> = OnceCell()
 
-    /// What 'clang --version' says, asked once per process, by whichever of
-    /// the threads compiling objects asks first (the C#'s Lazy): part of
-    /// what a cached object is keyed by, since another compiler would make
-    /// another.
+    /// What 'clang --version' says, asked once per process, by whichever
+    /// thread asks first (the C#'s Lazy): part of what is keyed by what
+    /// clang made — the runtime's bitcode where none is shipped
+    /// (NativeBuild.runtimeBitcode), a fuzz build — since another compiler
+    /// would make another. Asked only where clang is to be run.
     public static var compilerIdentity: String {
         get {
             return NativeObjects.identityAsked.getOrInit({
@@ -58,7 +59,7 @@ public struct NativeObjects {
     /// linker's: what makes an object bitcode.
     public static fn bitcode(_ options: NativeOptions) -> String[] {
         var flags: String[] = []
-        for flag in NativeBuild.ltoFlags(options, options.targetOrHost.platform, NativeBuild.linksBitcodeFor(options.targetOrHost)) {
+        for flag in NativeBuild.ltoFlags(options, options.targetOrHost.platform, NativeBuild.linksBitcodeFor(options)) {
             if flag.hasPrefix("-flto") {
                 flags.append(flag)
             }
@@ -71,51 +72,6 @@ public struct NativeObjects {
     static fn temporaryFor(_ path: String) -> String {
         let unique = "\(UUID.random())".replacing("-", with: "")
         return path + ".\(Process.id()).\(unique).tmp"
-    }
-
-    /// Compiles one unit's IR to an object file for the options' target,
-    /// written whole or not at all. 'unit': the unit's name, which the
-    /// object is named by within itself, rather than by the temporary files
-    /// it is compiled from and to, so that it is the same bytes wherever it
-    /// is compiled (#686); the object file's name when not given.
-    public static fn compileIr(_ llvmIr: String, _ objectPath: String, _ options: NativeOptions, unit: String? = none) -> NativeBuildResult {
-        let target = options.targetOrHost
-        let temporary = NativeObjects.temporaryFor(objectPath)
-        let irPath = temporary + ".ll"
-        let name = unit ?? Path.withoutExtension(Path.fileName(objectPath))
-        let ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: !NativeObjects.bitcode(options).isEmpty, extraAttributes: NativeBuild.levelAttributes(options))
-        do {
-            try File.write(irPath, NativeBuild.withSourceFileName(!NativeBuild.positionIndependentFlags(options).isEmpty ? NativeBuild.withPicLevel(ir) : ir, name))
-        } catch {
-            return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
-        }
-
-        var arguments = target.clangFlags
-        arguments.append(contentsOf: NativeObjects.flags(options))
-        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-        arguments.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: name + (target.platform == .Windows ? ".obj" : ".o")))
-        arguments.append(contentsOf: target.irFlags)
-        arguments.append(contentsOf: ["-c", "-x", "ir", irPath, "-o", temporary])
-        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
-        _ = try? File.remove(irPath)
-        if exitCode != 0 {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, output)
-        }
-
-        if NativeObjects.droppedDebugInfo(output) {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(output))
-        }
-
-        do {
-            try NativeBuild.moveBuilt(from: temporary, to: objectPath)
-        } catch {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
-        }
-
-        return NativeBuildResult(true, output)
     }
 
     /// Whether clang said it dropped a unit's debug information: what its IR
@@ -131,42 +87,6 @@ public struct NativeObjects {
     /// is the compiler's fault, and clang's reason.
     static fn droppedDebugInfoMessage(_ clangOutput: String) -> String =>
         "error: the compiler wrote debug information clang could not use, and clang dropped all of it from the object (a compiler bug):\n\(clangOutput)"
-
-    /// Compiles the runtime's C source to an object file for the options'
-    /// target.
-    public static fn compileRuntime(_ objectPath: String, _ options: NativeOptions) -> NativeBuildResult {
-        let target = options.targetOrHost
-        if !target.hasRuntime {
-            return NativeBuildResult(false, NativeBuild.noRuntime(target))
-        }
-
-        let temporary = NativeObjects.temporaryFor(objectPath)
-        let sources = temporary + ".src"
-        guard let source = try? NativeBuild.writeRuntime(sources) else {
-            return NativeBuildResult(false, "could not write the runtime's source")
-        }
-
-        var arguments = target.clangFlags
-        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
-        arguments.append(contentsOf: NativeObjects.flags(options))
-        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-        arguments.append(contentsOf: ["-c", source, "-o", temporary])
-        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
-        _ = try? Directory.remove(sources, recursive: true)
-        if exitCode != 0 {
-            _ = try? File.remove(temporary)
-            return NativeBuild.explained(NativeBuildResult(false, output), options)
-        }
-
-        do {
-            try NativeBuild.moveBuilt(from: temporary, to: objectPath)
-        } catch {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
-        }
-
-        return NativeBuildResult(true, output)
-    }
 
     /// Links objects into an executable for the options' target, which
     /// replaces the one there only once it is whole. Objects that are
@@ -185,7 +105,7 @@ public struct NativeObjects {
     /// that makes a program, which a relocatable link must not have.
     static fn link(_ objects: String[], _ outputPath: String, _ options: NativeOptions, _ thinLtoCache: String?, _ kind: String[], asProgram: Bool) -> NativeBuildResult {
         let target = options.targetOrHost
-        let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(target))
+        let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(options))
         var leading = target.clangFlags
         leading.append(contentsOf: NativeBuild.sysrootFlags(options))
         if !lto.isEmpty {
@@ -222,7 +142,7 @@ public struct NativeObjects {
 
             arguments.append(contentsOf: NativeBuild.crossLinkFlags(target, options))
             return arguments
-        })
+        }, inProcessFor: target)
 
         let (exitCode, output) = linked ?? (-1, NativeBuild.missingCompilerMessage)
         if exitCode != 0 {

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Tests of bootstrap.py's comparison of two programs: which differences in
-the branch islands of Apple's linker are none (islands_alone, #1133).
+"""Tests of bootstrap.py: its comparison of two programs, which differences
+in the branch islands of Apple's linker are none (islands_alone, #1133); and
+fetch-llvm's pin, names, destination and unpacking (#926), with no network.
 
     python -I tools/bootstrap/bootstrap_tests.py
 """
 
 import importlib.util
+import io
 import os
 import struct
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("bootstrap", os.path.join(HERE, "bootstrap.py"))
@@ -97,6 +101,106 @@ class IslandsAlone(unittest.TestCase):
         programs = program(["_f", "_g"]), program(["_g", "_f"])
         self.assertIn("a.o differs", self.compare(*programs, objects=(b"o", b"p")))
         self.assertIn("no objects", self.compare(*programs, objects=(b"o", None)))
+
+
+def tarball(path, entries):
+    """A .tar.xz of entries (name, bytes for a file, None for a directory, or
+    ('link', target) for a symbolic link)."""
+    with tarfile.open(path, "w:xz") as tar:
+        for name, content in entries:
+            member = tarfile.TarInfo(name)
+            if content is None:
+                member.type = tarfile.DIRTYPE
+                tar.addfile(member)
+            elif isinstance(content, tuple):
+                member.type, member.linkname = tarfile.SYMTYPE, content[1]
+                tar.addfile(member)
+            else:
+                member.size = len(content)
+                tar.addfile(member, io.BytesIO(content))
+
+
+class FetchLlvm(unittest.TestCase):
+    def test_the_pin_names_an_archive_for_each_platform(self):
+        version, sums = bootstrap.read_pin(bootstrap.LLVM_PIN)
+        self.assertRegex(version, r"^\d+\.\d+\.\d+-\d+$")
+        names = {bootstrap.llvm_archive(version, rid) for rid in ("linux-arm64", "linux-x64", "osx-arm64", "win-x64")}
+        self.assertEqual(set(sums), names)
+        for checksum in sums.values():
+            self.assertRegex(checksum, r"^[0-9a-f]{64}$")
+
+    def test_the_archive_is_named_for_llvm_s_own_version(self):
+        self.assertEqual(bootstrap.llvm_version("23.1.5-1"), "23.1.5")
+        self.assertEqual(bootstrap.llvm_version("23.1.5"), "23.1.5")
+        self.assertEqual(bootstrap.llvm_archive("23.1.5-12", "win-x64"), "sable-llvm-23.1.5-win-x64.tar.xz")
+
+    def test_the_library_is_named_for_the_system(self):
+        self.assertEqual(bootstrap.llvm_library("Windows"), "sable-llvm.dll")
+        self.assertEqual(bootstrap.llvm_library("Darwin"), "sable-llvm.dylib")
+        self.assertEqual(bootstrap.llvm_library("Linux"), "sable-llvm.so")
+
+    def test_the_default_destination_is_under_sable_home(self):
+        with mock.patch.dict(os.environ, {"SABLE_HOME": os.path.join("somewhere", "home")}):
+            self.assertEqual(bootstrap.llvm_default_into("23.1.5-1"), os.path.join("somewhere", "home", "llvm", "23.1.5-1"))
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SABLE_HOME", None)
+            self.assertEqual(bootstrap.llvm_default_into("23.1.5-1"),
+                             os.path.join(os.path.expanduser("~"), ".sable", "llvm", "23.1.5-1"))
+
+    def test_an_archive_unpacks_into_its_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = os.path.join(directory, "a.tar.xz")
+            tarball(archive, [("a", None), ("a/lib", b"library"), ("a/licenses/LLVM.txt", b"licence")])
+            bootstrap.unpack(archive, os.path.join(directory, "out"))
+            with open(os.path.join(directory, "out", "a", "licenses", "LLVM.txt"), "rb") as file:
+                self.assertEqual(file.read(), b"licence")
+
+    def test_an_archive_reaching_out_of_its_directory_is_not_unpacked(self):
+        for entries in ([("../escaped", b"x")], [("a/../../escaped", b"x")], [("/escaped", b"x")],
+                        [("a/link", ("link", "../../escaped"))]):
+            with self.subTest(entries=entries), tempfile.TemporaryDirectory() as directory:
+                archive = os.path.join(directory, "a.tar.xz")
+                tarball(archive, entries)
+                with mock.patch.object(bootstrap, "say"), self.assertRaises(SystemExit), \
+                        mock.patch("sys.stderr", io.StringIO()):
+                    bootstrap.unpack(archive, os.path.join(directory, "out", "in"))
+                self.assertFalse(os.path.exists(os.path.join(directory, "escaped")))
+                self.assertFalse(os.path.exists(os.path.join(directory, "out", "escaped")))
+
+    def test_installing_replaces_only_what_the_archive_holds(self):
+        library = bootstrap.llvm_library()
+        with tempfile.TemporaryDirectory() as directory:
+            unpacked, into = os.path.join(directory, "unpacked"), os.path.join(directory, "into")
+            os.makedirs(os.path.join(unpacked, "licenses"))
+            os.makedirs(os.path.join(into, "licenses"))
+            for path, content in ((os.path.join(unpacked, library), "new"), (os.path.join(unpacked, "licenses", "LLVM.txt"), "licence"),
+                                  (os.path.join(into, library), "old"), (os.path.join(into, "licenses", "old.txt"), "old"),
+                                  (os.path.join(into, "sable"), "compiler"), (os.path.join(into, ".checked"), "old sum")):
+                with open(path, "w", encoding="utf-8") as file:
+                    file.write(content)
+            bootstrap.install_llvm(unpacked, into, "a.tar.xz")
+            self.assertEqual(sorted(os.listdir(into)), sorted([library, "licenses", "sable"]))
+            self.assertEqual(os.listdir(os.path.join(into, "licenses")), ["LLVM.txt"])
+            with open(os.path.join(into, library), encoding="utf-8") as file:
+                self.assertEqual(file.read(), "new")
+
+    def test_a_library_already_there_and_checked_is_not_downloaded_again(self):
+        version, sums = bootstrap.read_pin(bootstrap.LLVM_PIN)
+        archive = bootstrap.llvm_archive(version, "linux-x64")
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(bootstrap, "rid", lambda what="sable": "linux-x64"), \
+                mock.patch.object(bootstrap, "download", side_effect=AssertionError("downloaded")), \
+                mock.patch.object(bootstrap, "say"):
+            with open(os.path.join(directory, bootstrap.llvm_library()), "wb") as file:
+                file.write(b"library")
+            with open(os.path.join(directory, ".checked"), "w", encoding="utf-8") as file:
+                file.write(sums[archive] + "\n")
+            self.assertEqual(bootstrap.fetch_llvm(directory), os.path.join(directory, bootstrap.llvm_library()))
+            # Checked for another archive: downloaded again.
+            with open(os.path.join(directory, ".checked"), "w", encoding="utf-8") as file:
+                file.write("0" * 64 + "\n")
+            with self.assertRaisesRegex(AssertionError, "downloaded"):
+                bootstrap.fetch_llvm(directory)
 
 
 if __name__ == "__main__":

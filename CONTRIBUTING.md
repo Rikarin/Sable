@@ -11,8 +11,14 @@ the debugger tests need `lldb`. No .NET.
 
 ```bash
 python -I tools/bootstrap/bootstrap.py fetch             # the release tools/bootstrap/release.txt pins, into target/bootstrap/
+python -I tools/bootstrap/bootstrap.py fetch-llvm        # once: the LLVM library tools/llvm/release.txt pins, into ~/.sable/llvm/
 python -I tools/bootstrap/bootstrap.py stages --stages 1 # compiler/ built by it: target/stages/stage1/sable
 ```
+
+A compiler built from compiler/ emits code through that library
+(`sable-llvm`, #926), loaded as it runs: it looks for it in
+`$SABLE_LLVM_LIBRARY`, then beside itself, then in
+`$SABLE_HOME/llvm/<version>/` (`~/.sable`), where `fetch-llvm` puts it.
 
 Stage 1 is built against this checkout's `lib/` and `runtime/`, and embeds
 them, so it compiles what the checkout says. From then on the compiler
@@ -111,7 +117,8 @@ compiler by stage 1 (stage 2). Stage 2 builds compiler/ again with `--release` (
 must be the same program (`bootstrap.py stages --release`), and a slice of
 `tests/compiler` and of the library's tests runs on stage 2; either failing
 fails the release. It packages it (`tools/release/package.sh`, with the standard library's
-build cache prewarmed), installs each package with `tools/release/install.sh`
+build cache prewarmed and the LLVM library `tools/llvm/release.txt` pins
+beside `sable`), installs each package with `tools/release/install.sh`
 (`install.ps1` on Windows) and builds a program with it, and puts the
 archives, `SHA256SUMS`, `install.sh` and `install.ps1` on the GitHub release
 and the Linux archives as `ghcr.io/rikarin/sable:<version>` and `:latest`.
@@ -136,6 +143,13 @@ hand, should the job not have run:
 
 ```bash
 python -I tools/bootstrap/bootstrap.py pin <version>   # writes tools/bootstrap/release.txt
+```
+
+A new build of the LLVM library (a release of SableLang/LLVM) is pinned
+the same way, by hand:
+
+```bash
+python -I tools/bootstrap/bootstrap.py pin-llvm <version>   # writes tools/llvm/release.txt
 ```
 
 ## The tests

@@ -6,29 +6,28 @@ module Compiler.CodeGen
 // traps if any lane overflows — so that the interpreter, which computes them
 // lane by lane, agrees.
 //
-// The module's set of vector intrinsics, 'simdDeclarations', is declared
-// with LlvmEmitter's fields (LlvmEmitter.sb). The C#'s 'params string[]'
-// parameters are arrays here, and its Enumerable.Range is 'lanes(_:_:)'. The
-// most negative integer of a width, which the C# makes with BigInteger, is
-// 'smallest(_:)'.
+// The C#'s Enumerable.Range is 'lanes(_:_:)'. The most negative integer of a
+// width, which the C# makes with BigInteger, is 'smallest(_:)'.
 
 import Compiler.SIL
 import Sable.Collections
 import Sable.Text
 
 extension FunctionEmitter {
-    fn simd(_ builtin: BuiltinInst, _ operands: String[], _ result: () -> String) {
+    fn simd(_ builtin: BuiltinInst) {
         if SimdBuiltins.instructionFamily(builtin.name) != none {
-            instruction(builtin, operands, result)
+            define(builtin, instruction(builtin))
             return
         }
 
+        let builder = self.builder
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
         let op = SimdBuiltins.op(builtin.name)
         let first = builtin.operands[0].type as? VectorType
         match op {
             case "splat" => {
-                let vector = builtin.type as! VectorType
-                line("\(result()) = \(splatOf(vector, operands[0]))")
+                let name = builder.name()
+                define(builtin, builder.splat(LlvmEmitter.llvmType(builtin.type), given(0), as: name))
                 return
             }
 
@@ -36,29 +35,29 @@ extension FunctionEmitter {
             // load, at the element's alignment.
             case "load" => {
                 let vector = builtin.type as! VectorType
-                let start = sliceElement(operands[0], operands[1], builtin.operands[0].type as! SliceType, elements: vector.count)
-                line("\(result()) = load \(LlvmEmitter.type(vector)), ptr \(start), align \(TypeLayout.align(vector.element))")
+                let start = sliceElement(given(0), given(1), builtin.operands[0].type as! SliceType, elements: vector.count)
+                define(builtin, builder.load(LlvmEmitter.llvmType(vector), start, align: TypeLayout.align(vector.element)))
                 return
             }
 
             case "store" => {
                 let vector = builtin.operands[1].type as! VectorType
-                negativeOffsetTraps(operands[2])
-                let lastIndex = fresh()
-                line("\(lastIndex) = add i64 \(operands[2]), \(vector.count - 1)")
+                let slot = given(0)
+                let index = given(2)
+                negativeOffsetTraps(index)
+                let lastIndex = builder.binary(.Add, index, builder.integer(.i64, vector.count - 1))
                 // An array's element is reached inline when the array is
                 // its buffer's only reference; a slice's through the runtime.
                 let pointee = (builtin.operands[0].type as! AddressType).pointee
-                var last: String
+                var last: LlvmValue
                 if let array = pointee as? ArrayType {
-                    last = mutableElement(operands[0], lastIndex, array)
+                    last = mutableElement(slot, lastIndex, array)
                 } else {
-                    last = sliceMutableElement(operands[0], lastIndex, pointee as! SliceType)
+                    last = sliceMutableElement(slot, lastIndex, pointee as! SliceType)
                 }
 
-                let start = fresh()
-                line("\(start) = getelementptr inbounds \(LlvmEmitter.type(vector.element)), ptr \(last), i64 \(1 - vector.count)")
-                line("store \(LlvmEmitter.type(vector)) \(operands[1]), ptr \(start), align \(TypeLayout.align(vector.element))")
+                let start = builder.advance(last, by: builder.integer(.i64, 1 - vector.count), LlvmEmitter.llvmType(vector.element))
+                builder.store(given(1), start, align: TypeLayout.align(vector.element))
                 return
             }
 
@@ -67,34 +66,32 @@ extension FunctionEmitter {
             case "store_unique" => {
                 let vector = builtin.operands[1].type as! VectorType
                 let stored = (builtin.operands[0].type as! AddressType).pointee
-                let held = fresh()
-                line("\(held) = load \(LlvmEmitter.type(stored)), ptr \(operands[0])")
-                var start: String
+                let held = builder.load(LlvmEmitter.llvmType(stored), given(0))
+                var start: LlvmValue
                 if let slice = stored as? SliceType {
-                    start = sliceElement(held, operands[2], slice, elements: vector.count)
+                    start = sliceElement(held, given(2), slice, elements: vector.count)
                 } else {
-                    start = inlineElement(held, operands[2], (stored as! ArrayType).element, elements: vector.count)
+                    start = inlineElement(held, given(2), (stored as! ArrayType).element, elements: vector.count)
                 }
 
-                line("store \(LlvmEmitter.type(vector)) \(operands[1]), ptr \(start), align \(TypeLayout.align(vector.element))")
+                builder.store(given(1), start, align: TypeLayout.align(vector.element))
                 return
             }
 
             case "extract" => {
-                laneIndexTraps(operands[1], first!.count)
-                line("\(result()) = extractelement \(LlvmEmitter.type(first!)) \(operands[0]), i64 \(operands[1])")
+                laneIndexTraps(given(1), first!.count)
+                define(builtin, builder.lane(given(0), given(1)))
                 return
             }
 
             case "insert" => {
-                laneIndexTraps(operands[2], first!.count)
-                line("\(result()) = insertelement \(LlvmEmitter.type(first!)) \(operands[0]), \(LlvmEmitter.type(first!.element)) \(operands[1]), i64 \(operands[2])")
+                laneIndexTraps(given(2), first!.count)
+                define(builtin, builder.setLane(given(0), given(2), given(1)))
                 return
             }
 
             case "select" => {
-                let chosen = builtin.operands[1].type as! VectorType
-                line("\(result()) = select \(LlvmEmitter.type(first!)) \(operands[0]), \(LlvmEmitter.type(chosen)) \(operands[1]), \(LlvmEmitter.type(chosen)) \(operands[2])")
+                define(builtin, builder.select(given(0), given(1), given(2)))
                 return
             }
 
@@ -102,60 +99,51 @@ extension FunctionEmitter {
             // with indices known as it is compiled, LLVM makes the
             // chain one shuffle.
             case "swizzle" => {
-                let indices = builtin.operands[1].type as! VectorType
-                let outside = fresh()
-                line("\(outside) = icmp uge \(LlvmEmitter.type(indices)) \(operands[1]), \(FunctionEmitter.constant(indices, "\(first!.count)"))")
-                trapIf(any(outside, indices.count), "SIMD lane index out of range")
-                let resultType = builtin.type as! VectorType
-                var built = "poison"
-                for i in 0..<resultType.count {
-                    let index = fresh()
-                    let lane = fresh()
-                    line("\(index) = extractelement \(LlvmEmitter.type(indices)) \(operands[1]), i64 \(i)")
-                    line("\(lane) = extractelement \(LlvmEmitter.type(first!)) \(operands[0]), \(LlvmEmitter.type(indices.element)) \(index)")
-                    let nextLane = i == resultType.count - 1 ? result() : fresh()
-                    line("\(nextLane) = insertelement \(LlvmEmitter.type(resultType)) \(built), \(LlvmEmitter.type(resultType.element)) \(lane), i64 \(i)")
-                    built = nextLane
+                let vector = given(0)
+                let indices = given(1)
+                trapIf(any(builder.compare(.UnsignedGreaterOrEqual, indices, everyLane(indices, first!.count))), "SIMD lane index out of range")
+                let type = LlvmEmitter.llvmType(builtin.type)
+                var built = builder.poison(type)
+                for i in 0..<type.count {
+                    let index = builder.lane(indices, at: i)
+                    built = builder.setLane(built, at: i, builder.lane(vector, index))
                 }
 
+                define(builtin, built)
                 return
             }
 
             case "multiply_add_adjacent" => {
-                names[builtin] = multiplyAddAdjacent(first!, builtin.operands[1].type as! VectorType, builtin.type as! VectorType, operands[0], operands[1])
+                define(builtin, multiplyAddAdjacent(LlvmEmitter.llvmType(builtin.type), given(0), given(1)))
                 return
             }
 
             case "sum_absolute_differences" => {
-                names[builtin] = sumAbsoluteDifferences(first!, builtin.type as! VectorType, operands[0], operands[1])
+                define(builtin, sumAbsoluteDifferences(LlvmEmitter.llvmType(builtin.type), given(0), given(1)))
                 return
             }
 
             case "lookup" => {
-                names[builtin] = lookup(first!, builtin.type as! VectorType, operands[0], operands[1])
+                define(builtin, lookup(given(0), given(1)))
                 return
             }
 
             // A bit a lane: the first lane's the lowest, as every target
             // here is little-endian (x86's movemask, WebAssembly's bitmask).
             case "mask_bits" => {
-                let bits = first!.count == 64 ? result() : fresh()
-                line("\(bits) = bitcast \(LlvmEmitter.type(first!)) \(operands[0]) to i\(first!.count)")
-                if first!.count < 64 {
-                    line("\(result()) = zext i\(first!.count) \(bits) to i64")
-                }
-
+                let bits = builder.convert(.Bits, given(0), to: .integer(first!.count))
+                define(builtin, first!.count < 64 ? builder.convert(.ZeroExtend, bits, to: .i64) : bits)
                 return
             }
 
             case "concat" => {
-                line("\(result()) = \(FunctionEmitter.shuffle(first!, operands[0], operands[1], FunctionEmitter.lanes(0, first!.count * 2)))")
+                define(builtin, builder.shuffle(given(0), given(1), FunctionEmitter.lanes(0, first!.count * 2)))
                 return
             }
 
             case "low_half", "high_half" => {
                 let half = first!.count / 2
-                line("\(result()) = \(FunctionEmitter.shuffle(first!, operands[0], "poison", FunctionEmitter.lanes(op == "low_half" ? 0 : half, half)))")
+                define(builtin, picked(given(0), FunctionEmitter.lanes(op == "low_half" ? 0 : half, half)))
                 return
             }
 
@@ -168,7 +156,7 @@ extension FunctionEmitter {
                     mask.append(n + from + i)
                 }
 
-                line("\(result()) = \(FunctionEmitter.shuffle(first!, operands[0], operands[1], mask))")
+                define(builtin, builder.shuffle(given(0), given(1), mask))
                 return
             }
 
@@ -180,24 +168,20 @@ extension FunctionEmitter {
                     mask.append(2 * i + parity)
                 }
 
-                line("\(result()) = \(FunctionEmitter.shuffle(first!, operands[0], operands[1], mask))")
+                define(builtin, builder.shuffle(given(0), given(1), mask))
                 return
             }
 
             // One instruction's worth of bits seen as other lanes; a
             // BF16's lane is its bits already.
             case "reinterpret" => {
-                if LlvmEmitter.type(first!) == LlvmEmitter.type(builtin.type) {
-                    names[builtin] = operands[0]
-                } else {
-                    line("\(result()) = bitcast \(LlvmEmitter.type(first!)) \(operands[0]) to \(LlvmEmitter.type(builtin.type))")
-                }
-
+                let type = LlvmEmitter.llvmType(builtin.type)
+                define(builtin, LlvmEmitter.llvmType(first!) == type ? given(0) : builder.convert(.Bits, given(0), to: type))
                 return
             }
 
             case "convert" => {
-                names[builtin] = convertLanes(first!, builtin.type as! VectorType, operands[0])
+                define(builtin, convertLanes(first!, builtin.type as! VectorType, given(0)))
                 return
             }
 
@@ -205,20 +189,21 @@ extension FunctionEmitter {
         }
 
         if SimdBuiltins.reductions.contains(op) {
-            names[builtin] = reduce(op, first!, operands[0])
+            define(builtin, reduce(op, first!, given(0)))
             return
         }
 
-        names[builtin] = laneWise(op, first!, operands)
+        define(builtin, laneWise(op, first!, builtin.operands.map { self.value($0) }))
     }
 
     /// Two neighbours' products added (SimdBuiltins): on x86-64 pmaddwd,
     /// which SSE2 has, or pmaddubsw, which the baseline lacks (it is
     /// SSSE3's) and the AVX2 and AVX-512 builds have, a register at a time;
     /// elsewhere the lanes multiplied, widened, and added.
-    fn multiplyAddAdjacent(_ left: VectorType, _ right: VectorType, _ resultType: VectorType, _ a: String, _ b: String) -> String {
+    fn multiplyAddAdjacent(_ type: LlvmType, _ a: LlvmValue, _ b: LlvmValue) -> LlvmValue {
+        let left = builder.type(of: a)
         let words = left.element == .i16
-        if let bytes = onRegisters(left.count * SimdBuiltins.laneBits(left.element) / 8, words ? 16 : 32) {
+        if let bytes = onRegisters(left.count * left.element.count / 8, words ? 16 : 32) {
             var name = "llvm.x86.avx512.pmaddubs.w.512"
             if bytes == 16 && words {
                 name = "llvm.x86.sse2.pmadd.wd"
@@ -232,79 +217,56 @@ extension FunctionEmitter {
                 name = "llvm.x86.avx2.pmadd.ub.sw"
             }
 
-            return byRegisters(left, right, resultType, a, b, bytes, name)
+            return byRegisters(type, a, b, bytes, name)
         }
 
-        let wide = VectorType(resultType.element, resultType.count)
-        fn half(_ of: VectorType, _ value: String, _ parity: Int, _ signed: Bool) -> String {
-            let picked = fresh()
-            let widened = fresh()
+        let builder = self.builder
+        fn half(_ value: LlvmValue, _ parity: Int, _ signed: Bool) -> LlvmValue {
             var mask: Int[] = []
-            for i in 0..<resultType.count {
+            for i in 0..<type.count {
                 mask.append(2 * i + parity)
             }
 
-            line("\(picked) = \(FunctionEmitter.shuffle(of, value, "poison", mask))")
-            line("\(widened) = \(signed ? "sext" : "zext") \(LlvmEmitter.type(VectorType(of.element, resultType.count))) \(picked) to \(LlvmEmitter.type(wide))")
-            return widened
+            return builder.convert(signed ? .SignExtend : .ZeroExtend, self.picked(value, mask), to: type)
         }
 
-        let even = fresh()
-        let odd = fresh()
-        line("\(even) = mul \(LlvmEmitter.type(wide)) \(half(left, a, 0, words)), \(half(right, b, 0, true))")
-        line("\(odd) = mul \(LlvmEmitter.type(wide)) \(half(left, a, 1, words)), \(half(right, b, 1, true))")
-        if !words {
-            // A byte's product is within sixteen bits; the two's sum saturates.
-            return callLanes("llvm.sadd.sat", wide, [even, odd])
-        }
+        let evenName = builder.name()
+        let oddName = builder.name()
+        let even = builder.binary(.Multiply, half(a, 0, words), half(b, 0, true), as: evenName)
+        let odd = builder.binary(.Multiply, half(a, 1, words), half(b, 1, true), as: oddName)
 
-        let sum = fresh()
-        line("\(sum) = add \(LlvmEmitter.type(wide)) \(even), \(odd)")
-        return sum
+        // A byte's product is within sixteen bits; the two's sum saturates.
+        return words ? builder.binary(.Add, even, odd) : callLanes("llvm.sadd.sat", [even, odd])
     }
 
     /// Of each eight bytes the sum of their absolute differences: psadbw a
     /// register at a time on x86-64; elsewhere the differences, widened,
     /// added eight by eight.
-    fn sumAbsoluteDifferences(_ bytes: VectorType, _ resultType: VectorType, _ a: String, _ b: String) -> String {
-        if let size = onRegisters(bytes.count, 16) {
-            let name = size == 16 ? "llvm.x86.sse2.psad.bw" : size == 32 ? "llvm.x86.avx2.psad.bw" : "llvm.x86.avx512.psad.bw.512"
-            return byRegisters(bytes, bytes, resultType, a, b, size, name)
+    fn sumAbsoluteDifferences(_ type: LlvmType, _ a: LlvmValue, _ b: LlvmValue) -> LlvmValue {
+        let count = builder.type(of: a).count
+        if let size = onRegisters(count, 16) {
+            return byRegisters(type, a, b, size, size == 16 ? "llvm.x86.sse2.psad.bw" : size == 32 ? "llvm.x86.avx2.psad.bw" : "llvm.x86.avx512.psad.bw.512")
         }
 
-        let words = VectorType(.i16, bytes.count)
-        let longs = VectorType(.u64, bytes.count)
-        let x = fresh()
-        let y = fresh()
-        let difference = fresh()
-        let wide = fresh()
-        line("\(x) = zext \(LlvmEmitter.type(bytes)) \(a) to \(LlvmEmitter.type(words))")
-        line("\(y) = zext \(LlvmEmitter.type(bytes)) \(b) to \(LlvmEmitter.type(words))")
-        line("\(difference) = sub \(LlvmEmitter.type(words)) \(x), \(y)")
-        let absolute = fresh()
-        let wordsType = LlvmEmitter.type(words)
-        line("\(absolute) = call \(wordsType) \(intrinsic("llvm.abs.\(FunctionEmitter.suffix(words))", wordsType, [wordsType, "i1"]))(\(wordsType) \(difference), i1 false)")
-        line("\(wide) = zext \(wordsType) \(absolute) to \(LlvmEmitter.type(longs))")
-        var sum = ""
+        let words = LlvmType.vector(count, .i16)
+        let x = builder.convert(.ZeroExtend, a, to: words)
+        let y = builder.convert(.ZeroExtend, b, to: words)
+        let difference = builder.binary(.Subtract, x, y)
+        let wideName = builder.name()
+        let absolute = builder.callIntrinsic("llvm.abs.\(FunctionEmitter.suffix(words))", words, [difference, builder.boolean(false)])
+        let wide = builder.convert(.ZeroExtend, absolute, to: .vector(count, .i64), as: wideName)
+        var sum: LlvmValue? = none
         for k in 0..<8 {
-            let part = fresh()
             var mask: Int[] = []
-            for i in 0..<resultType.count {
+            for i in 0..<type.count {
                 mask.append(8 * i + k)
             }
 
-            line("\(part) = \(FunctionEmitter.shuffle(longs, wide, "poison", mask))")
-            if k == 0 {
-                sum = part
-                continue
-            }
-
-            let added = fresh()
-            line("\(added) = add \(LlvmEmitter.type(resultType)) \(sum), \(part)")
-            sum = added
+            let part = picked(wide, mask)
+            sum = sum.map { self.builder.binary(.Add, $0, part) } ?? part
         }
 
-        return sum
+        return sum!
     }
 
     /// The size of the x86-64 registers an operation of this many bytes is
@@ -327,153 +289,111 @@ extension FunctionEmitter {
 
     /// An x86 intrinsic of two operands applied a register's worth of bytes
     /// at a time, the results put side by side.
-    fn byRegisters(_ left: VectorType, _ right: VectorType, _ resultType: VectorType, _ a: String, _ b: String, _ bytes: Int, _ intrinsicName: String) -> String {
-        let leftBits = SimdBuiltins.laneBits(left.element)
-        let parts = left.count * leftBits / 8 / bytes
-        let inLeft = bytes * 8 / leftBits
-        let inRight = bytes * 8 / SimdBuiltins.laneBits(right.element)
-        let outPart = resultType.count / parts
-        let leftPart = VectorType(left.element, inLeft)
-        let rightPart = VectorType(right.element, inRight)
-        let resultPart = VectorType(resultType.element, outPart)
-        let callee = intrinsic(intrinsicName, LlvmEmitter.type(resultPart), [LlvmEmitter.type(leftPart), LlvmEmitter.type(rightPart)])
-        var results: String[] = []
-        for p in 0..<parts {
-            var x = a
-            var y = b
-            if parts > 1 {
-                x = fresh()
-                y = fresh()
-                line("\(x) = \(FunctionEmitter.shuffle(left, a, "poison", FunctionEmitter.lanes(p * inLeft, inLeft)))")
-                line("\(y) = \(FunctionEmitter.shuffle(right, b, "poison", FunctionEmitter.lanes(p * inRight, inRight)))")
-            }
-
-            let r = fresh()
-            line("\(r) = call \(LlvmEmitter.type(resultPart)) \(callee)(\(LlvmEmitter.type(leftPart)) \(x), \(LlvmEmitter.type(rightPart)) \(y))")
-            results.append(r)
+    fn byRegisters(_ type: LlvmType, _ a: LlvmValue, _ b: LlvmValue, _ bytes: Int, _ intrinsic: String) -> LlvmValue {
+        let left = builder.type(of: a)
+        let parts = left.count * left.element.count / 8 / bytes
+        if parts == 1 {
+            return builder.callIntrinsic(intrinsic, type, [a, b])
         }
 
-        // Side by side, two at a time.
-        var type = resultPart
+        let inLeft = left.count / parts
+        let inRight = builder.type(of: b).count / parts
+        let resultPart = LlvmType.vector(type.count / parts, type.element)
+        var results: LlvmValue[] = []
+        for p in 0..<parts {
+            let x = picked(a, FunctionEmitter.lanes(p * inLeft, inLeft))
+            let y = picked(b, FunctionEmitter.lanes(p * inRight, inRight))
+            results.append(builder.callIntrinsic(intrinsic, resultPart, [x, y]))
+        }
+
+        return sideBySide(results)
+    }
+
+    /// Vectors of one type put side by side, two at a time.
+    fn sideBySide(_ vectors: LlvmValue[]) -> LlvmValue {
+        var results = vectors
         while results.count > 1 {
-            var joined: String[] = []
+            let mask = FunctionEmitter.lanes(0, builder.type(of: results[0]).count * 2)
+            var joined: LlvmValue[] = []
             var i = 0
             while i < results.count {
-                let j = fresh()
-                line("\(j) = \(FunctionEmitter.shuffle(type, results[i], results[i + 1], FunctionEmitter.lanes(0, type.count * 2)))")
-                joined.append(j)
+                joined.append(builder.shuffle(results[i], results[i + 1], mask))
                 i += 2
             }
 
             results = joined
-            type = VectorType(type.element, type.count * 2)
         }
 
         return results[0]
     }
 
-    /// The mask of a shuffle that widens a vector of 'count' lanes to 16
-    /// with a vector of zeros beside it: its lanes, then the zeros' first.
-    static fn padded(_ count: Int) -> String {
-        var lanes: String[] = []
-        for i in 0..<16 {
-            lanes.append("i32 \(i < count ? i : count)")
+    /// The vector made 'count' lanes by zeros after its own.
+    fn padded(_ vector: LlvmValue, _ count: Int) -> LlvmValue {
+        let type = builder.type(of: vector)
+        var mask = FunctionEmitter.lanes(0, type.count)
+        for _ in type.count..<count {
+            mask.append(type.count)
         }
 
-        return lanes.joined(separator: ", ")
+        return builder.shuffle(vector, builder.zero(type), mask)
     }
 
     /// Each byte replaced by the table's entry it numbers, or zero where the
     /// table has none: NEON's tbl of up to four registers; on x86-64, in a
     /// function that has SSSE3, its pshufb ('shuffleLookup'); and elsewhere
     /// — SSE2, the baseline, has no such shuffle — a lane at a time.
-    fn lookup(_ table: VectorType, _ resultType: VectorType, _ entries: String, _ indices: String) -> String {
-        if let found = shuffleLookup(table, resultType, entries, indices) {
+    fn lookup(_ entries: LlvmValue, _ indices: LlvmValue) -> LlvmValue {
+        if let found = shuffleLookup(entries, indices) {
             return found
         }
 
-        let block = VectorType(.u8, 16)
-        let tableFits = table.count <= 16 || table.count == 32 || table.count == 64
-        let resultFits = resultType.count <= 16 || resultType.count == 32 || resultType.count == 64
+        let builder = self.builder
+        let type = builder.type(of: indices)
+        let count = type.count
+        let tableCount = builder.type(of: entries).count
+        let tableFits = tableCount <= 16 || tableCount == 32 || tableCount == 64
+        let resultFits = count <= 16 || count == 32 || count == 64
         if emitter.arch == "arm64" && tableFits && resultFits {
-            if resultType.count < 16 {
+            if count < 16 {
                 // Fewer indices than a register's: looked up as 16, the
                 // lanes past them dropped.
-                let wide = fresh()
-                line("\(wide) = shufflevector \(LlvmEmitter.type(resultType)) \(indices), \(LlvmEmitter.type(resultType)) zeroinitializer, <16 x i32> <\(FunctionEmitter.padded(resultType.count))>")
-                let found = lookup(table, block, entries, wide)
-                let narrow = fresh()
-                line("\(narrow) = \(FunctionEmitter.shuffle(block, found, "poison", FunctionEmitter.lanes(0, resultType.count)))")
-                return narrow
+                return picked(lookup(entries, padded(indices, 16)), FunctionEmitter.lanes(0, count))
             }
 
-            if table.count < 16 {
+            if tableCount < 16 {
                 // A smaller table is a register's with zeros past it: tbl
                 // gives zero there, as for an index past the register.
-                let wide = fresh()
-                line("\(wide) = shufflevector \(LlvmEmitter.type(table)) \(entries), \(LlvmEmitter.type(table)) zeroinitializer, <16 x i32> <\(FunctionEmitter.padded(table.count))>")
-                return lookup(block, resultType, wide, indices)
+                return lookup(padded(entries, 16), indices)
             }
 
-            if resultType.count > 16 {
+            if count > 16 {
                 // A wider vector of indices by halves.
-                let half = VectorType(.u8, resultType.count / 2)
-                var parts: String[] = []
-                for i in 0..<2 {
-                    let part = fresh()
-                    line("\(part) = \(FunctionEmitter.shuffle(resultType, indices, "poison", FunctionEmitter.lanes(i * half.count, half.count)))")
-                    parts.append(lookup(table, half, entries, part))
-                }
-
-                let whole = fresh()
-                line("\(whole) = \(FunctionEmitter.shuffle(half, parts[0], parts[1], FunctionEmitter.lanes(0, resultType.count)))")
-                return whole
+                let half = count / 2
+                let low = lookup(entries, picked(indices, FunctionEmitter.lanes(0, half)))
+                let high = lookup(entries, picked(indices, FunctionEmitter.lanes(half, half)))
+                return builder.shuffle(low, high, FunctionEmitter.lanes(0, count))
             }
 
-            var blocks: String[] = []
-            for i in 0..<(table.count / 16) {
-                var part = entries
-                if table.count > 16 {
-                    part = fresh()
-                    line("\(part) = \(FunctionEmitter.shuffle(table, entries, "poison", FunctionEmitter.lanes(i * 16, 16)))")
-                }
-
-                blocks.append(part)
+            var arguments: LlvmValue[] = []
+            for i in 0..<(tableCount / 16) {
+                arguments.append(tableCount > 16 ? picked(entries, FunctionEmitter.lanes(i * 16, 16)) : entries)
             }
 
-            let t = LlvmEmitter.type(block)
-            let found = fresh()
-            var parameters: String[] = []
-            var arguments: String[] = []
-            for b in blocks {
-                parameters.append(t)
-                arguments.append("\(t) \(b)")
-            }
-
-            parameters.append(t)
-            let callee = intrinsic("llvm.aarch64.neon.tbl\(blocks.count).v16i8", t, parameters)
-            line("\(found) = call \(t) \(callee)(\(arguments.joined(separator: ", ")), \(t) \(indices))")
-            return found
+            arguments.append(indices)
+            return builder.callIntrinsic("llvm.aarch64.neon.tbl\(tableCount / 16).v16i8", type, arguments)
         }
 
-        let masked = fresh()
-        let inside = fresh()
-        let kept = fresh()
-        line("\(masked) = and \(LlvmEmitter.type(resultType)) \(indices), \(FunctionEmitter.constant(resultType, "\(table.count - 1)"))")
-        var built = "poison"
-        for i in 0..<resultType.count {
-            let index = fresh()
-            let lane = fresh()
-            let nextLane = fresh()
-            line("\(index) = extractelement \(LlvmEmitter.type(resultType)) \(masked), i64 \(i)")
-            line("\(lane) = extractelement \(LlvmEmitter.type(table)) \(entries), i8 \(index)")
-            line("\(nextLane) = insertelement \(LlvmEmitter.type(resultType)) \(built), i8 \(lane), i64 \(i)")
-            built = nextLane
+        let masked = builder.binary(.And, indices, everyLane(indices, tableCount - 1))
+        let insideName = builder.name()
+        let keptName = builder.name()
+        var built = builder.poison(type)
+        for i in 0..<count {
+            let index = builder.lane(masked, at: i)
+            built = builder.setLane(built, at: i, builder.lane(entries, index))
         }
 
-        line("\(inside) = icmp ult \(LlvmEmitter.type(resultType)) \(indices), \(FunctionEmitter.constant(resultType, "\(table.count)"))")
-        line("\(kept) = select <\(resultType.count) x i1> \(inside), \(LlvmEmitter.type(resultType)) \(built), \(LlvmEmitter.type(resultType)) zeroinitializer")
-        return kept
+        let inside = builder.compare(.UnsignedLess, indices, everyLane(indices, tableCount), as: insideName)
+        return builder.select(inside, built, builder.zero(type), as: keptName)
     }
 
     /// Whether the function is compiled for SSSE3 on x86-64: a build of a
@@ -515,9 +435,15 @@ extension FunctionEmitter {
     /// is made sixteen by zeros, and fewer indices than sixteen fill one
     /// register. Without AVX-512's VBMI (which the AVX-512 build does not
     /// promise) there is no vpermb to look up 64 at once.
-    fn shuffleLookup(_ table: VectorType, _ resultType: VectorType, _ entries: String, _ indices: String) -> String? {
-        let count = resultType.count
-        if !hasSsse3 || table.count > 64 || count > 64 || (count & (count - 1)) != 0 {
+    fn shuffleLookup(_ entries: LlvmValue, _ indices: LlvmValue) -> LlvmValue? {
+        if !hasSsse3 {
+            return none
+        }
+
+        let builder = self.builder
+        let tableCount = builder.type(of: entries).count
+        let count = builder.type(of: indices).count
+        if tableCount > 64 || count > 64 || (count & (count - 1)) != 0 {
             return none
         }
 
@@ -525,187 +451,76 @@ extension FunctionEmitter {
         let width = count < 16 ? 16 : count < registers ? count : registers
         if count > width {
             // A register of indices at a time, the results side by side.
-            let part = VectorType(.u8, width)
-            var results: String[] = []
+            var results: LlvmValue[] = []
             for p in 0..<(count / width) {
-                let piece = fresh()
-                line("\(piece) = \(FunctionEmitter.shuffle(resultType, indices, "poison", FunctionEmitter.lanes(p * width, width)))")
-                results.append(shuffleLookup(table, part, entries, piece)!)
+                results.append(shuffleLookup(entries, picked(indices, FunctionEmitter.lanes(p * width, width)))!)
             }
 
-            var type = part
-            while results.count > 1 {
-                var joined: String[] = []
-                var i = 0
-                while i < results.count {
-                    let j = fresh()
-                    line("\(j) = \(FunctionEmitter.shuffle(type, results[i], results[i + 1], FunctionEmitter.lanes(0, type.count * 2)))")
-                    joined.append(j)
-                    i += 2
-                }
-
-                results = joined
-                type = VectorType(.u8, type.count * 2)
-            }
-
-            return results[0]
+            return sideBySide(results)
         }
 
-        let register = VectorType(.u8, width)
-        let t = LlvmEmitter.type(register)
-        var wanted = indices
-        if count < width {
-            wanted = fresh()
-            var mask = FunctionEmitter.lanes(0, count)
-            for _ in count..<width {
-                mask.append(count)
-            }
-
-            line("\(wanted) = \(FunctionEmitter.shuffle(resultType, indices, "zeroinitializer", mask))")
-        }
-
-        let block = VectorType(.u8, 16)
-        let name = width == 16 ? "llvm.x86.ssse3.pshuf.b.128" : width == 32 ? "llvm.x86.avx2.pshuf.b" : "llvm.x86.avx512.pshuf.b.512"
-        let callee = intrinsic(name, t, [t, t])
-        var found: String? = none
-        for k in 0..<(table.count < 16 ? 1 : table.count / 16) {
-            var entriesOfBlock = entries
-            if table.count < 16 {
-                entriesOfBlock = fresh()
-                var mask = FunctionEmitter.lanes(0, table.count)
-                for _ in table.count..<16 {
-                    mask.append(table.count)
-                }
-
-                line("\(entriesOfBlock) = \(FunctionEmitter.shuffle(table, entries, "zeroinitializer", mask))")
-            } else if table.count > 16 {
-                entriesOfBlock = fresh()
-                line("\(entriesOfBlock) = \(FunctionEmitter.shuffle(table, entries, "poison", FunctionEmitter.lanes(k * 16, 16)))")
+        let wanted = count < width ? padded(indices, width) : indices
+        let type = builder.type(of: wanted)
+        let intrinsic = width == 16 ? "llvm.x86.ssse3.pshuf.b.128" : width == 32 ? "llvm.x86.avx2.pshuf.b" : "llvm.x86.avx512.pshuf.b.512"
+        var found: LlvmValue? = none
+        for k in 0..<(tableCount < 16 ? 1 : tableCount / 16) {
+            var block = entries
+            if tableCount < 16 {
+                block = padded(entries, 16)
+            } else if tableCount > 16 {
+                block = picked(entries, FunctionEmitter.lanes(k * 16, 16))
             }
 
             if width > 16 {
-                let copies = fresh()
                 var mask: Int[] = []
                 for _ in 0..<(width / 16) {
                     mask.append(contentsOf: FunctionEmitter.lanes(0, 16))
                 }
 
-                line("\(copies) = \(FunctionEmitter.shuffle(block, entriesOfBlock, "poison", mask))")
-                entriesOfBlock = copies
+                block = picked(block, mask)
             }
 
-            var moved = wanted
-            if k > 0 {
-                moved = fresh()
-                line("\(moved) = sub \(t) \(wanted), \(FunctionEmitter.constant(register, "\(k * 16)"))")
-            }
-
-            let clamped = callLanes("llvm.uadd.sat", register, [moved, FunctionEmitter.constant(register, "112")])
-            let shuffled = fresh()
-            line("\(shuffled) = call \(t) \(callee)(\(t) \(entriesOfBlock), \(t) \(clamped))")
-            if let before = found {
-                let both = fresh()
-                line("\(both) = or \(t) \(before), \(shuffled)")
-                found = both
-            } else {
-                found = shuffled
-            }
+            let moved = k > 0 ? builder.binary(.Subtract, wanted, everyLane(wanted, k * 16)) : wanted
+            let clamped = callLanes("llvm.uadd.sat", [moved, everyLane(wanted, 112)])
+            let shuffled = builder.callIntrinsic(intrinsic, type, [block, clamped])
+            found = found.map { self.builder.binary(.Or, $0, shuffled) } ?? shuffled
         }
 
-        if count < width {
-            let narrowed = fresh()
-            line("\(narrowed) = \(FunctionEmitter.shuffle(register, found!, "poison", FunctionEmitter.lanes(0, count)))")
-            return narrowed
-        }
-
-        return found!
+        return count < width ? picked(found!, FunctionEmitter.lanes(0, count)) : found!
     }
 
     /// A lane's index outside 0..<count traps.
-    fn laneIndexTraps(_ index: String, _ count: Int) {
-        let outside = fresh()
-        line("\(outside) = icmp uge i64 \(index), \(count)")
-        trapIf(outside, "SIMD lane index out of range")
+    fn laneIndexTraps(_ index: LlvmValue, _ count: Int) {
+        trapIf(builder.compare(.UnsignedGreaterOrEqual, index, builder.integer(.i64, count)), "SIMD lane index out of range")
     }
 
     /// Whether any lane of a mask is true: an i1.
-    fn any(_ mask: String, _ count: Int) -> String {
-        let found = fresh()
-        line("\(found) = call i1 \(intrinsic("llvm.vector.reduce.or.v\(count)i1", "i1", ["<\(count) x i1>"]))(<\(count) x i1> \(mask))")
-        return found
-    }
-
-    /// An intrinsic's name, declared for the module the first time it is
-    /// called: the callee, '@' and all.
-    fn intrinsic(_ name: String, _ resultType: String, _ parameters: String[]) -> String {
-        emitter.simdDeclarations.insert("declare \(resultType) @\(name)(\(parameters.joined(separator: ", ")))")
-        return "@\(name)"
-    }
+    fn any(_ mask: LlvmValue) -> LlvmValue => builder.callIntrinsic("llvm.vector.reduce.or.\(FunctionEmitter.suffix(builder.type(of: mask)))", .i1, [mask])
 
     /// A call of an intrinsic on vectors of one type, each operand of it:
     /// '@llvm.smin.v4i32'.
-    fn callLanes(_ intrinsicName: String, _ vector: VectorType, _ operands: String[]) -> String {
-        let t = LlvmEmitter.type(vector)
-        let called = fresh()
-        var parameters: String[] = []
-        var arguments: String[] = []
-        for o in operands {
-            parameters.append(t)
-            arguments.append("\(t) \(o)")
-        }
-
-        let callee = intrinsic("\(intrinsicName).\(FunctionEmitter.suffix(vector))", t, parameters)
-        line("\(called) = call \(t) \(callee)(\(arguments.joined(separator: ", ")))")
-        return called
+    fn callLanes(_ intrinsic: String, _ operands: LlvmValue[]) -> LlvmValue {
+        let type = builder.type(of: operands[0])
+        return builder.callIntrinsic("\(intrinsic).\(FunctionEmitter.suffix(type))", type, operands)
     }
 
-    /// An intrinsic's type suffix for a vector: 'v4f32', 'v8i16', 'v2bf16'.
-    static fn suffix(_ vector: VectorType) -> String => "v\(vector.count)\(FunctionEmitter.elementSuffix(vector.element))"
-
-    static fn elementSuffix(_ element: SilType) -> String {
-        if element == .bf16 {
-            return "bf16"
-        }
-
-        if let bits = SilType.floatBits(element) {
-            return "f\(bits)"
-        }
-
-        if element == .bool {
-            return "i1"
-        }
-
-        return "i\(SilType.integerInfo(element)!.bits)"
+    /// An intrinsic's type suffix for a vector: 'v4f32', 'v8i16', 'v2i1'.
+    static fn suffix(_ vector: LlvmType) -> String => match vector.element.kind {
+        case .Half   => "v\(vector.count)f16"
+        case .Float  => "v\(vector.count)f32"
+        case .Double => "v\(vector.count)f64"
+        default      => "v\(vector.count)i\(vector.element.count)"
     }
 
-    /// A constant vector of one value in every lane.
-    static fn constant(_ vector: VectorType, _ value: String) -> String {
-        var lanes: String[] = []
-        let lane = "\(LlvmEmitter.type(vector.element)) \(value)"
-        for _ in 0..<vector.count {
-            lanes.append(lane)
-        }
-
-        return "<\(lanes.joined(separator: ", "))>"
+    /// The integer in every lane of a constant vector, of the type of the
+    /// one given.
+    fn everyLane(_ vector: LlvmValue, _ value: Int) -> LlvmValue {
+        let type = builder.type(of: vector)
+        return builder.vector(type, every: builder.integer(type.element, value))
     }
 
-    /// The instruction that makes a vector of one value in every lane.
-    fn splatOf(_ vector: VectorType, _ value: String) -> String {
-        let single = fresh()
-        line("\(single) = insertelement \(LlvmEmitter.type(vector)) poison, \(LlvmEmitter.type(vector.element)) \(value), i64 0")
-        return "shufflevector \(LlvmEmitter.type(vector)) \(single), \(LlvmEmitter.type(vector)) poison, <\(vector.count) x i32> zeroinitializer"
-    }
-
-    /// A shuffle of two vectors' lanes (the second's numbered after the
-    /// first's) into as many as the mask has.
-    static fn shuffle(_ vector: VectorType, _ a: String, _ b: String, _ mask: Int[]) -> String {
-        var lanes: String[] = []
-        for i in mask {
-            lanes.append("i32 \(i)")
-        }
-
-        return "shufflevector \(LlvmEmitter.type(vector)) \(a), \(LlvmEmitter.type(vector)) \(b), <\(mask.count) x i32> <\(lanes.joined(separator: ", "))>"
-    }
+    /// The lanes of one vector that the mask names.
+    fn picked(_ vector: LlvmValue, _ mask: Int[]) -> LlvmValue => builder.shuffle(vector, builder.poison(builder.type(of: vector)), mask)
 
     /// The C#'s Enumerable.Range: 'count' numbers from 'start'.
     static fn lanes(_ start: Int, _ count: Int) -> Int[] {
@@ -717,8 +532,8 @@ extension FunctionEmitter {
         return numbers
     }
 
-    /// The most negative integer of a width, as text.
-    static fn smallest(_ bits: Int) -> String => bits == 64 ? "\(Int.min)" : "\(-(1 << (bits - 1)))"
+    /// The most negative integer of a width.
+    static fn smallest(_ bits: Int) -> Int => bits == 64 ? .min : -(1 << (bits - 1))
 
     /// A lane-wise builtin: the scalar's instruction, or its intrinsic, on
     /// the whole vector. A BF16's are computed in wider floats and rounded
@@ -726,178 +541,136 @@ extension FunctionEmitter {
     /// IEEE operations, so that each rounds as the interpreter's lane does.
     /// So are an F16's on wasm32, whose lanes are their bits too
     /// (LlvmEmitter.halfBits).
-    fn laneWise(_ op: String, _ vector: VectorType, _ operands: String[]) -> String {
+    fn laneWise(_ op: String, _ vector: VectorType, _ operands: LlvmValue[]) -> LlvmValue {
+        let builder = self.builder
         let element = vector.element
-        let t = LlvmEmitter.type(vector)
         let half = element == .f16 && LlvmEmitter.halfBits
         if element == .bf16 || half {
             let arithmetic = op == "add" || op == "sub" || op == "mul" || op == "div" || op == "rem" || op == "neg" || op == "abs" || op == "min" || op == "max" || op.hasPrefix("cmp_")
-            let wide = VectorType(arithmetic ? .f32 : .f64, vector.count)
-            var widened: String[] = []
+            let wide: LlvmType = arithmetic ? .float : .double
+            var widened: LlvmValue[] = []
             for o in operands {
-                widened.append(half ? halfLanesWidened(wide, o) : arithmetic ? bf16LanesToFloat(vector.count, o) : bf16LanesToDouble(vector.count, o))
+                widened.append(half ? halfLanesWidened(wide, o) : arithmetic ? bf16LanesToFloat(o) : bf16LanesToDouble(o))
             }
 
-            let computed = laneWise(op, wide, widened)
+            let computed = laneWise(op, VectorType(arithmetic ? .f32 : .f64, vector.count), widened)
             if op.hasPrefix("cmp_") {
                 return computed
             }
 
-            return half ? halfLanesNarrowed(wide, computed) : arithmetic ? floatLanesToBf16(vector.count, computed) : doubleLanesToBf16(vector.count, computed)
+            return half ? halfLanesNarrowed(computed) : arithmetic ? floatLanesToBf16(computed) : doubleLanesToBf16(computed)
         }
 
-        let result = fresh()
+        // The result's, though a checked operation or an intrinsic leaves
+        // it unused.
+        let name = builder.name()
+        let left = operands[0]
         if SilType.isFloat(element) {
             match op {
-                case "add", "sub", "mul", "div", "rem" => {
-                    line("\(result) = f\(op) \(t) \(operands[0]), \(operands[1])")
-                    return result
-                }
-
-                case "neg" => {
-                    line("\(result) = fneg \(t) \(operands[0])")
-                    return result
-                }
-
-                case "abs"                                                                              => return callLanes("llvm.fabs", vector, [operands[0]])
-                case "min", "max"                                                                       => return callLanes(op == "min" ? "llvm.minnum" : "llvm.maxnum", vector, operands)
-                case "sqrt", "floor", "ceil", "trunc", "round", "copysign", "minimum", "maximum", "fma" => return callLanes("llvm.\(op)", vector, operands)
+                case "add"                                                                              => return builder.binary(.FloatAdd, left, operands[1], as: name)
+                case "sub"                                                                              => return builder.binary(.FloatSubtract, left, operands[1], as: name)
+                case "mul"                                                                              => return builder.binary(.FloatMultiply, left, operands[1], as: name)
+                case "div"                                                                              => return builder.binary(.FloatDivide, left, operands[1], as: name)
+                case "rem"                                                                              => return builder.binary(.FloatRemainder, left, operands[1], as: name)
+                case "neg"                                                                              => return builder.negateFloat(left, as: name)
+                case "abs"                                                                              => return callLanes("llvm.fabs", operands)
+                case "min", "max"                                                                       => return callLanes(op == "min" ? "llvm.minnum" : "llvm.maxnum", operands)
+                case "sqrt", "floor", "ceil", "trunc", "round", "copysign", "minimum", "maximum", "fma" => return callLanes("llvm.\(op)", operands)
                 // To nearest, ties to even, as the scalar's: 'nearbyint' (LlvmEmitter's NumericIntrinsic says why).
-                case "round_even" => return callLanes("llvm.nearbyint", vector, [operands[0]])
+                case "round_even" => return callLanes("llvm.nearbyint", operands)
                 default           => { }
             }
 
-            let relation = op.slice(from: 4, to: op.count)
-            let predicate = match relation {
-                case "eq" => "oeq"
-                case "ne" => "une"
-                case "lt" => "olt"
-                case "le" => "ole"
-                case "gt" => "ogt"
-                default   => "oge"
+            let comparison: LlvmFloatComparison = match op {
+                case "cmp_eq" => .Equal
+                case "cmp_ne" => .UnorderedNotEqual
+                case "cmp_lt" => .Less
+                case "cmp_le" => .LessOrEqual
+                case "cmp_gt" => .Greater
+                default       => .GreaterOrEqual
             }
 
-            line("\(result) = fcmp \(predicate) \(t) \(operands[0]), \(operands[1])")
-            return result
+            return builder.compareFloats(comparison, left, operands[1], as: name)
         }
 
-        if element == .bool {
-            match op {
-                case "and", "or", "xor" => {
-                    line("\(result) = \(op) \(t) \(operands[0]), \(operands[1])")
-                    return result
-                }
-
-                case "not" => {
-                    line("\(result) = xor \(t) \(operands[0]), \(FunctionEmitter.constant(vector, "true"))")
-                    return result
-                }
-
-                default => {
-                    line("\(result) = icmp \(op.slice(from: 4, to: op.count)) \(t) \(operands[0]), \(operands[1])")
-                    return result
-                }
-            }
+        match op {
+            case "and" => return builder.binary(.And, left, operands[1], as: name)
+            case "or"  => return builder.binary(.Or, left, operands[1], as: name)
+            case "xor" => return builder.binary(.Xor, left, operands[1], as: name)
+            case "not" => return builder.binary(.Xor, left, element == .bool ? builder.vector(builder.type(of: left), every: builder.boolean(true)) : everyLane(left, -1), as: name)
+            default    => { }
         }
 
-        let info = SilType.integerInfo(element)!
-        let bits = info.bits
-        let signed = info.signed
+        let info = SilType.integerInfo(element)
+        let signed = info?.signed ?? false
         let s = signed ? "s" : "u"
         match op {
-            case "add", "sub", "mul" => return checkedLanes("\(s)\(op)", vector, operands[0], operands[1])
-            case "neg"               => return checkedLanes("\(s)sub", vector, "zeroinitializer", operands[0])
-            case "wrapping_add", "wrapping_sub", "wrapping_mul" => {
-                line("\(result) = \(op.slice(from: 9, to: op.count)) \(t) \(operands[0]), \(operands[1])")
-                return result
-            }
-
-            case "wrapping_neg" => {
-                line("\(result) = sub \(t) zeroinitializer, \(operands[0])")
-                return result
-            }
-
+            case "add", "sub", "mul" => return checkedLanes("\(s)\(op)", left, operands[1])
+            case "neg"               => return checkedLanes("\(s)sub", builder.zero(builder.type(of: left)), left)
+            case "wrapping_add"      => return builder.binary(.Add, left, operands[1], as: name)
+            case "wrapping_sub"      => return builder.binary(.Subtract, left, operands[1], as: name)
+            case "wrapping_mul"      => return builder.binary(.Multiply, left, operands[1], as: name)
+            case "wrapping_neg"      => return builder.binary(.Subtract, builder.zero(builder.type(of: left)), left, as: name)
             case "div", "rem" => {
-                let zero = fresh()
-                line("\(zero) = icmp eq \(t) \(operands[1]), zeroinitializer")
-                trapIf(any(zero, vector.count), "division by zero")
+                let right = operands[1]
+                trapIf(any(builder.compare(.Equal, right, builder.zero(builder.type(of: right)))), "division by zero")
                 if signed {
-                    let isMin = fresh()
-                    let isMinusOne = fresh()
-                    let both = fresh()
-                    line("\(isMin) = icmp eq \(t) \(operands[0]), \(FunctionEmitter.constant(vector, FunctionEmitter.smallest(bits)))")
-                    line("\(isMinusOne) = icmp eq \(t) \(operands[1]), \(FunctionEmitter.constant(vector, "-1"))")
-                    line("\(both) = and <\(vector.count) x i1> \(isMin), \(isMinusOne)")
-                    trapIf(any(both, vector.count), "integer overflow")
+                    let isMin = builder.compare(.Equal, left, everyLane(left, FunctionEmitter.smallest(info!.bits)))
+                    let isMinusOne = builder.compare(.Equal, right, everyLane(right, -1))
+                    trapIf(any(builder.binary(.And, isMin, isMinusOne)), "integer overflow")
                 }
 
-                line("\(result) = \(s)\(op) \(t) \(operands[0]), \(operands[1])")
-                return result
+                let operation: LlvmBinary = op == "div" ? (signed ? .DivideSigned : .DivideUnsigned) : signed ? .RemainderSigned : .RemainderUnsigned
+                return builder.binary(operation, left, right, as: name)
             }
 
             case "shl", "shr" => {
-                let outside = fresh()
-                line("\(outside) = icmp uge \(t) \(operands[1]), \(FunctionEmitter.constant(vector, "\(bits)"))")
-                trapIf(any(outside, vector.count), "shift out of range")
-                line("\(result) = \(op == "shl" ? "shl" : signed ? "ashr" : "lshr") \(t) \(operands[0]), \(operands[1])")
-                return result
-            }
-
-            case "and", "or", "xor" => {
-                line("\(result) = \(op) \(t) \(operands[0]), \(operands[1])")
-                return result
-            }
-
-            case "not" => {
-                line("\(result) = xor \(t) \(operands[0]), \(FunctionEmitter.constant(vector, "-1"))")
-                return result
+                trapIf(any(builder.compare(.UnsignedGreaterOrEqual, operands[1], everyLane(left, info!.bits))), "shift out of range")
+                return builder.binary(op == "shl" ? .ShiftLeft : signed ? .ShiftRightArithmetic : .ShiftRightLogical, left, operands[1], as: name)
             }
 
             case "abs" => {
-                let isMin = fresh()
-                line("\(isMin) = icmp eq \(t) \(operands[0]), \(FunctionEmitter.constant(vector, FunctionEmitter.smallest(bits)))")
-                trapIf(any(isMin, vector.count), "integer overflow")
-                let negated = fresh()
-                let negative = fresh()
-                line("\(negated) = sub \(t) zeroinitializer, \(operands[0])")
-                line("\(negative) = icmp slt \(t) \(operands[0]), zeroinitializer")
-                line("\(result) = select <\(vector.count) x i1> \(negative), \(t) \(negated), \(t) \(operands[0])")
-                return result
+                trapIf(any(builder.compare(.Equal, left, everyLane(left, FunctionEmitter.smallest(info!.bits)))), "integer overflow")
+                let zero = builder.zero(builder.type(of: left))
+                let negated = builder.binary(.Subtract, zero, left)
+                let negative = builder.compare(.SignedLess, left, zero)
+                return builder.select(negative, negated, left, as: name)
             }
 
-            case "min", "max"                       => return callLanes("llvm.\(s)\(op)", vector, operands)
-            case "add_saturating", "sub_saturating" => return callLanes("llvm.\(s)\(op.slice(from: 0, to: 3)).sat", vector, operands)
-            default                                 => { }
+            case "min", "max"     => return callLanes("llvm.\(s)\(op)", operands)
+            case "add_saturating" => return callLanes("llvm.\(s)add.sat", operands)
+            case "sub_saturating" => return callLanes("llvm.\(s)sub.sat", operands)
+            default               => { }
         }
 
-        let relation = op.slice(from: 4, to: op.count)
-        let integerPredicate = relation == "eq" || relation == "ne" ? relation : s + relation
-        line("\(result) = icmp \(integerPredicate) \(t) \(operands[0]), \(operands[1])")
-        return result
+        let comparison: LlvmComparison = match op {
+            case "cmp_eq" => .Equal
+            case "cmp_ne" => .NotEqual
+            case "cmp_lt" => signed ? .SignedLess : .UnsignedLess
+            case "cmp_le" => signed ? .SignedLessOrEqual : .UnsignedLessOrEqual
+            case "cmp_gt" => signed ? .SignedGreater : .UnsignedGreater
+            default       => signed ? .SignedGreaterOrEqual : .UnsignedGreaterOrEqual
+        }
+
+        return builder.compare(comparison, left, operands[1], as: name)
     }
 
     /// Checked arithmetic on every lane: a trap if any overflows.
-    fn checkedLanes(_ intrinsicName: String, _ vector: VectorType, _ left: String, _ right: String) -> String {
-        let t = LlvmEmitter.type(vector)
-        let pair = "{ \(t), <\(vector.count) x i1> }"
-        let called = fresh()
-        let overflowed = fresh()
-        let result = fresh()
-        let callee = intrinsic("llvm.\(intrinsicName).with.overflow.\(FunctionEmitter.suffix(vector))", pair, [t, t])
-        line("\(called) = call \(pair) \(callee)(\(t) \(left), \(t) \(right))")
-        line("\(overflowed) = extractvalue \(pair) \(called), 1")
-        trapIf(any(overflowed, vector.count), "integer overflow")
-        line("\(result) = extractvalue \(pair) \(called), 0")
-        return result
+    fn checkedLanes(_ operation: String, _ left: LlvmValue, _ right: LlvmValue) -> LlvmValue {
+        let type = builder.type(of: left)
+        let called = builder.callIntrinsic("llvm.\(operation).with.overflow.\(FunctionEmitter.suffix(type))", .structure([type, .vector(type.count, .i1)]), [left, right])
+        let overflowed = builder.part(called, [1])
+        let name = builder.name()
+        trapIf(any(overflowed), "integer overflow")
+        return builder.part(called, [0], as: name)
     }
 
     /// Every lane combined into one. An integer's are LLVM's reductions,
     /// which no order changes; a float's are halved and added (or compared)
     /// pairwise, lane i with lane i + N/2, down to one — the order the
     /// interpreter computes them in — and three lanes are (a + b) + c.
-    fn reduce(_ op: String, _ vector: VectorType, _ value: String) -> String {
+    fn reduce(_ op: String, _ vector: VectorType, _ value: LlvmValue) -> LlvmValue {
         let element = vector.element
-        let t = LlvmEmitter.type(element)
         if !SilType.isFloat(element) {
             let signed = SilType.integerInfo(element)?.signed ?? false
             let kind = match op {
@@ -907,44 +680,32 @@ extension FunctionEmitter {
                 default           => op.slice(from: 7, to: op.count)
             }
 
-            let reduced = fresh()
-            let callee = intrinsic("llvm.vector.reduce.\(kind).\(FunctionEmitter.suffix(vector))", t, [LlvmEmitter.type(vector)])
-            line("\(reduced) = call \(t) \(callee)(\(LlvmEmitter.type(vector)) \(value))")
-            return reduced
+            let type = builder.type(of: value)
+            return builder.callIntrinsic("llvm.vector.reduce.\(kind).\(FunctionEmitter.suffix(type))", type.element, [value])
         }
 
         let lane = op == "reduce_add" ? "add" : op == "reduce_min" ? "min" : "max"
         if (vector.count & (vector.count - 1)) != 0 {
             let one = VectorType(element, 1)
-            var accumulated = fresh()
-            line("\(accumulated) = \(FunctionEmitter.shuffle(vector, value, "poison", [0]))")
+            var accumulated = picked(value, [0])
             for i in 1..<vector.count {
-                let following = fresh()
-                line("\(following) = \(FunctionEmitter.shuffle(vector, value, "poison", [i]))")
-                accumulated = laneWise(lane, one, [accumulated, following])
+                accumulated = laneWise(lane, one, [accumulated, picked(value, [i])])
             }
 
-            let single = fresh()
-            line("\(single) = extractelement \(LlvmEmitter.type(one)) \(accumulated), i64 0")
-            return single
+            return builder.lane(accumulated, at: 0)
         }
 
         var current = value
         var count = vector.count
         while count > 1 {
-            let whole = VectorType(element, count)
             let half = count / 2
-            let low = fresh()
-            let high = fresh()
-            line("\(low) = \(FunctionEmitter.shuffle(whole, current, "poison", FunctionEmitter.lanes(0, half)))")
-            line("\(high) = \(FunctionEmitter.shuffle(whole, current, "poison", FunctionEmitter.lanes(half, half)))")
+            let low = picked(current, FunctionEmitter.lanes(0, half))
+            let high = picked(current, FunctionEmitter.lanes(half, half))
             current = laneWise(lane, VectorType(element, half), [low, high])
             count = half
         }
 
-        let result = fresh()
-        line("\(result) = extractelement <1 x \(t)> \(current), i64 0")
-        return result
+        return builder.lane(current, at: 0)
     }
 
     /// Each lane converted as 'unchecked as' converts it (the scalar 'wrap_'
@@ -952,111 +713,84 @@ extension FunctionEmitter {
     /// toward zero and saturates, NaN giving zero; to a float rounds once. A
     /// BF16 goes through a double, as the scalar does; an integer to an F16
     /// too.
-    fn convertLanes(_ from: VectorType, _ to: VectorType, _ given: String) -> String {
-        var value = given
+    fn convertLanes(_ from: VectorType, _ to: VectorType, _ value: LlvmValue) -> LlvmValue {
+        let builder = self.builder
         let a = from.element
         let b = to.element
+        let type = LlvmEmitter.llvmType(to)
+
         // An integer kept as it is; a BF16's lanes, an i16 each, are not an
         // I16's, nor an F16's on wasm32.
-        if a == b || !SilType.isFloat(a) && !SilType.isFloat(b) && LlvmEmitter.type(a) == LlvmEmitter.type(b) {
+        if a == b || !SilType.isFloat(a) && !SilType.isFloat(b) && builder.type(of: value) == type {
             return value
         }
 
-        let result = fresh()
+        // The result's, though one made through doubles leaves it unused.
+        let name = builder.name()
         let wide = VectorType(.f64, from.count)
         if a == .bf16 {
-            return convertLanes(wide, to, bf16LanesToDouble(from.count, value))
+            return convertLanes(wide, to, bf16LanesToDouble(value))
         }
 
         if b == .bf16 {
-            return doubleLanesToBf16(to.count, a == .f64 ? value : convertLanes(from, wide, value))
+            return doubleLanesToBf16(convertLanes(from, wide, value))
         }
 
         // An F16 on wasm32 the same way, a lane at a time.
         if LlvmEmitter.halfBits && a == .f16 {
-            return convertLanes(wide, to, halfLanesWidened(wide, value))
+            return convertLanes(wide, to, halfLanesWidened(.double, value))
         }
 
         if LlvmEmitter.halfBits && b == .f16 {
-            return halfLanesNarrowed(wide, a == .f64 ? value : convertLanes(from, wide, value))
+            return halfLanesNarrowed(convertLanes(from, wide, value))
         }
 
         if b == .f16 && SilType.isInteger(a) {
-            let asDouble = a == .f64 ? value : convertLanes(from, wide, value)
-            line("\(result) = fptrunc \(LlvmEmitter.type(wide)) \(asDouble) to \(LlvmEmitter.type(to))")
-            return result
+            return builder.convert(.FloatTruncate, convertLanes(from, wide, value), to: type, as: name)
         }
 
-        let fromInteger = SilType.integerInfo(a)
         let toInteger = SilType.integerInfo(b)
-        if let fromInfo = fromInteger, let toInfo = toInteger {
-            line("\(result) = \(toInfo.bits < fromInfo.bits ? "trunc" : fromInfo.signed ? "sext" : "zext") \(LlvmEmitter.type(from)) \(value) to \(LlvmEmitter.type(to))")
-            return result
-        }
+        if let fromInfo = SilType.integerInfo(a) {
+            if let toInfo = toInteger {
+                return builder.convert(toInfo.bits < fromInfo.bits ? .Truncate : fromInfo.signed ? .SignExtend : .ZeroExtend, value, to: type, as: name)
+            }
 
-        if let fromInfo = fromInteger {
-            line("\(result) = \(fromInfo.signed ? "sitofp" : "uitofp") \(LlvmEmitter.type(from)) \(value) to \(LlvmEmitter.type(to))")
-            return result
+            return builder.convert(fromInfo.signed ? .SignedToFloat : .UnsignedToFloat, value, to: type, as: name)
         }
 
         if let toInfo = toInteger {
             // A half is widened first, exactly, for the saturating conversion.
-            var source = from
-            if a == .f16 {
-                source = VectorType(.f32, from.count)
-                let widened = fresh()
-                line("\(widened) = fpext \(LlvmEmitter.type(from)) \(value) to \(LlvmEmitter.type(source))")
-                value = widened
-            }
-
-            let callee = intrinsic("llvm.\(toInfo.signed ? "fptosi" : "fptoui").sat.\(FunctionEmitter.suffix(to)).\(FunctionEmitter.suffix(source))", LlvmEmitter.type(to), [LlvmEmitter.type(source)])
-            line("\(result) = call \(LlvmEmitter.type(to)) \(callee)(\(LlvmEmitter.type(source)) \(value))")
-            return result
+            let source = a == .f16 ? builder.convert(.FloatExtend, value, to: .vector(from.count, .float)) : value
+            let intrinsic = "llvm.\(toInfo.signed ? "fptosi" : "fptoui").sat.\(FunctionEmitter.suffix(type)).\(FunctionEmitter.suffix(builder.type(of: source)))"
+            return builder.callIntrinsic(intrinsic, type, [source], as: name)
         }
 
-        let fromWidth = SilType.floatBits(a)!
-        let toWidth = SilType.floatBits(b)!
-        line("\(result) = \(toWidth > fromWidth ? "fpext" : "fptrunc") \(LlvmEmitter.type(from)) \(value) to \(LlvmEmitter.type(to))")
-        return result
+        return builder.convert(SilType.floatBits(b)! > SilType.floatBits(a)! ? .FloatExtend : .FloatTruncate, value, to: type, as: name)
     }
 
     /// F16 lanes on wasm32, their bits (LlvmEmitter.halfBits), widened
-    /// exactly to the floats or doubles of 'wide', a lane at a time as the
-    /// scalar is: 'llvm.convert.from.fp16' has no vector form, and wasm32
-    /// no vector of halves.
-    fn halfLanesWidened(_ wide: VectorType, _ value: String) -> String {
-        let element = LlvmEmitter.type(wide.element)
-        var built = "poison"
-        for i in 0..<wide.count {
-            let lane = fresh()
-            let next = fresh()
-            line("\(lane) = extractelement <\(wide.count) x i16> \(value), i64 \(i)")
-            let widened = wide.element == .f64 ? halfToDouble(lane) : halfToFloat(lane)
-            line("\(next) = insertelement <\(wide.count) x \(element)> \(built), \(element) \(widened), i64 \(i)")
-            built = next
+    /// exactly to floats or doubles, as 'wide' says, a lane at a time as the
+    /// scalar is: wasm32 has no vector of halves.
+    fn halfLanesWidened(_ wide: LlvmType, _ value: LlvmValue) -> LlvmValue {
+        let type = LlvmType.vector(builder.type(of: value).count, wide)
+        var built = builder.poison(type)
+        for i in 0..<type.count {
+            let lane = builder.lane(value, at: i)
+            let name = builder.name()
+            built = builder.setLane(built, at: i, wide == .double ? halfToDouble(lane) : halfToFloat(lane), as: name)
         }
 
         return built
     }
 
-    /// The floats or doubles of 'wide' each rounded once to the nearest
-    /// F16's bits, as the scalar is.
-    fn halfLanesNarrowed(_ wide: VectorType, _ value: String) -> String {
-        let element = LlvmEmitter.type(wide.element)
-        var built = "poison"
+    /// Floats or doubles each rounded once to the nearest F16's bits, as the
+    /// scalar is.
+    fn halfLanesNarrowed(_ value: LlvmValue) -> LlvmValue {
+        let wide = builder.type(of: value)
+        var built = builder.poison(.vector(wide.count, .i16))
         for i in 0..<wide.count {
-            let lane = fresh()
-            let narrowed = fresh()
-            let next = fresh()
-            line("\(lane) = extractelement <\(wide.count) x \(element)> \(value), i64 \(i)")
-            if wide.element == .f64 {
-                doubleToHalf(lane, narrowed)
-            } else {
-                floatToHalf(lane, narrowed)
-            }
-
-            line("\(next) = insertelement <\(wide.count) x i16> \(built), i16 \(narrowed), i64 \(i)")
-            built = next
+            let lane = builder.lane(value, at: i)
+            built = builder.setLane(built, at: i, wide.element == .double ? doubleToHalf(lane) : floatToHalf(lane))
         }
 
         return built
@@ -1066,98 +800,64 @@ extension FunctionEmitter {
     // Bf16ToFloat says why): these are the scalar's widening and
     // narrowing, lane by lane, so a lane rounds as the scalar does.
 
-    /// A constant vector of one i32 in every lane.
-    static fn i32Lanes(_ count: Int, _ value: String) -> String => FunctionEmitter.constant(VectorType(.i32, count), value)
-
     /// The floats BF16 lanes widen to exactly: each one's bits, the float's
     /// top sixteen.
-    fn bf16LanesToFloat(_ count: Int, _ value: String) -> String {
-        let wide = fresh()
-        let shifted = fresh()
-        let result = fresh()
-        line("\(wide) = zext <\(count) x i16> \(value) to <\(count) x i32>")
-        line("\(shifted) = shl <\(count) x i32> \(wide), \(FunctionEmitter.i32Lanes(count, "16"))")
-        line("\(result) = bitcast <\(count) x i32> \(shifted) to <\(count) x float>")
-        return result
+    fn bf16LanesToFloat(_ value: LlvmValue) -> LlvmValue {
+        let count = builder.type(of: value).count
+        let wide = builder.convert(.ZeroExtend, value, to: .vector(count, .i32))
+        let shifted = builder.binary(.ShiftLeft, wide, everyLane(wide, 16))
+        return builder.convert(.Bits, shifted, to: .vector(count, .float))
     }
 
     /// The doubles BF16 lanes widen to exactly.
-    fn bf16LanesToDouble(_ count: Int, _ value: String) -> String {
-        let result = fresh()
-        line("\(result) = fpext <\(count) x float> \(bf16LanesToFloat(count, value)) to <\(count) x double>")
-        return result
+    fn bf16LanesToDouble(_ value: LlvmValue) -> LlvmValue {
+        let name = builder.name()
+        return builder.convert(.FloatExtend, bf16LanesToFloat(value), to: .vector(builder.type(of: value).count, .double), as: name)
     }
 
     /// Each float rounded to the nearest BF16, ties to even; a NaN stays
     /// one, made quiet.
-    fn floatLanesToBf16(_ count: Int, _ value: String) -> String {
-        let i = "<\(count) x i32>"
-        let bits = fresh()
-        let high = fresh()
-        let odd = fresh()
-        let bias = fresh()
-        let rounded = fresh()
-        let roundedHigh = fresh()
-        let quiet = fresh()
-        let isNaN = fresh()
-        let chosen = fresh()
-        let result = fresh()
-        line("\(bits) = bitcast <\(count) x float> \(value) to \(i)")
-        line("\(high) = lshr \(i) \(bits), \(FunctionEmitter.i32Lanes(count, "16"))")
-        line("\(odd) = and \(i) \(high), \(FunctionEmitter.i32Lanes(count, "1"))")
-        line("\(bias) = add \(i) \(odd), \(FunctionEmitter.i32Lanes(count, "32767"))")
-        line("\(rounded) = add \(i) \(bits), \(bias)")
-        line("\(roundedHigh) = lshr \(i) \(rounded), \(FunctionEmitter.i32Lanes(count, "16"))")
-        line("\(quiet) = or \(i) \(high), \(FunctionEmitter.i32Lanes(count, "64"))")
-        line("\(isNaN) = fcmp uno <\(count) x float> \(value), \(value)")
-        line("\(chosen) = select <\(count) x i1> \(isNaN), \(i) \(quiet), \(i) \(roundedHigh)")
-        line("\(result) = trunc \(i) \(chosen) to <\(count) x i16>")
-        return result
+    fn floatLanesToBf16(_ value: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let count = builder.type(of: value).count
+        let bits = builder.convert(.Bits, value, to: .vector(count, .i32))
+        let high = builder.binary(.ShiftRightLogical, bits, everyLane(bits, 16))
+        let odd = builder.binary(.And, high, everyLane(bits, 1))
+        let bias = builder.binary(.Add, odd, everyLane(bits, 32767))
+        let rounded = builder.binary(.Add, bits, bias)
+        let roundedHigh = builder.binary(.ShiftRightLogical, rounded, everyLane(bits, 16))
+        let quiet = builder.binary(.Or, high, everyLane(bits, 64))
+        let isNaN = builder.compareFloats(.Unordered, value, value)
+        let chosen = builder.select(isNaN, quiet, roundedHigh)
+        return builder.convert(.Truncate, chosen, to: .vector(count, .i16))
     }
 
     /// Each double rounded once to the nearest BF16: through a float rounded
     /// to odd, as the scalar's DoubleToBf16, so the second rounding never
     /// lands on a tie the first made. A NaN is the quiet one.
-    fn doubleLanesToBf16(_ count: Int, _ value: String) -> String {
-        let f = "<\(count) x float>"
-        let d = "<\(count) x double>"
-        let i = "<\(count) x i32>"
-        let single = fresh()
-        let back = fresh()
-        let inexact = fresh()
-        let magnitude = fresh()
-        let finite = fresh()
-        let adjust = fresh()
-        let bits = fresh()
-        let backMagnitude = fresh()
-        let valueMagnitude = fresh()
-        let away = fresh()
-        let down = fresh()
-        let towardZero = fresh()
-        let odd = fresh()
-        let adjusted = fresh()
-        let oddSingle = fresh()
-        let isNaN = fresh()
-        let result = fresh()
-        let infinity = FunctionEmitter.constant(VectorType(.f32, count), "0x7FF0000000000000")
-        line("\(single) = fptrunc \(d) \(value) to \(f)")
-        line("\(back) = fpext \(f) \(single) to \(d)")
-        line("\(inexact) = fcmp one \(d) \(back), \(value)")
-        line("\(magnitude) = call \(f) \(intrinsic("llvm.fabs.v\(count)f32", f, [f]))(\(f) \(single))")
-        line("\(finite) = fcmp one \(f) \(magnitude), \(infinity)")
-        line("\(adjust) = and <\(count) x i1> \(inexact), \(finite)")
-        line("\(bits) = bitcast \(f) \(single) to \(i)")
-        line("\(backMagnitude) = call \(d) \(intrinsic("llvm.fabs.v\(count)f64", d, [d]))(\(d) \(back))")
-        line("\(valueMagnitude) = call \(d) \(intrinsic("llvm.fabs.v\(count)f64", d, [d]))(\(d) \(value))")
-        line("\(away) = fcmp ogt \(d) \(backMagnitude), \(valueMagnitude)")
-        line("\(down) = sub \(i) \(bits), \(FunctionEmitter.i32Lanes(count, "1"))")
-        line("\(towardZero) = select <\(count) x i1> \(away), \(i) \(down), \(i) \(bits)")
-        line("\(odd) = or \(i) \(towardZero), \(FunctionEmitter.i32Lanes(count, "1"))")
-        line("\(adjusted) = select <\(count) x i1> \(adjust), \(i) \(odd), \(i) \(bits)")
-        line("\(oddSingle) = bitcast \(i) \(adjusted) to \(f)")
-        let narrowed = floatLanesToBf16(count, oddSingle)
-        line("\(isNaN) = fcmp uno \(d) \(value), \(value)")
-        line("\(result) = select <\(count) x i1> \(isNaN), <\(count) x i16> \(FunctionEmitter.constant(VectorType(.bf16, count), "32704")), <\(count) x i16> \(narrowed)")
-        return result
+    fn doubleLanesToBf16(_ value: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let doubles = builder.type(of: value)
+        let floats = LlvmType.vector(doubles.count, .float)
+        let single = builder.convert(.FloatTruncate, value, to: floats)
+        let back = builder.convert(.FloatExtend, single, to: doubles)
+        let inexact = builder.compareFloats(.NotEqual, back, value)
+        let magnitude = callLanes("llvm.fabs", [single])
+        let finite = builder.compareFloats(.NotEqual, magnitude, builder.vector(floats, every: builder.float(.float, .infinity)))
+        let adjust = builder.binary(.And, inexact, finite)
+        let bits = builder.convert(.Bits, single, to: .vector(doubles.count, .i32))
+        let backMagnitude = callLanes("llvm.fabs", [back])
+        let valueMagnitude = callLanes("llvm.fabs", [value])
+        let away = builder.compareFloats(.Greater, backMagnitude, valueMagnitude)
+        let down = builder.binary(.Subtract, bits, everyLane(bits, 1))
+        let towardZero = builder.select(away, down, bits)
+        let odd = builder.binary(.Or, towardZero, everyLane(bits, 1))
+        let adjusted = builder.select(adjust, odd, bits)
+        let oddSingle = builder.convert(.Bits, adjusted, to: floats)
+        let isNaNName = builder.name()
+        let name = builder.name()
+        let narrowed = floatLanesToBf16(oddSingle)
+        let isNaN = builder.compareFloats(.Unordered, value, value, as: isNaNName)
+        return builder.select(isNaN, everyLane(narrowed, 32704), narrowed, as: name)
     }
 }

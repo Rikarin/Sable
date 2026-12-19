@@ -22,8 +22,10 @@ no .cmd by its bare name). A workspace that pins another
 installed version (`sable toolchain pin`) is still built with that one. The
 download is checked against the release's SHA256SUMS.
 
-sable compiles through clang, which is not part of the toolchain: the script
-says how to install it when there is none.
+sable ships its runtime compiled and links in its own process: a C compiler
+is needed only for C a package brings and for 'sable fuzz'. A link needs
+Visual Studio's C runtime and the Windows SDK: the script says how to install
+what is missing.
 
 .PARAMETER Version
 Install that version, not the latest.
@@ -232,12 +234,17 @@ param(
         Say "and open a new terminal."
     }
 
+    $kits = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Lib"
+    if (-not (Test-Path $kits)) {
+        Say ""
+        Say "warning: a program links with Visual Studio's C runtime and the Windows SDK, and there is no SDK here:"
+        Say "    winget install Microsoft.VisualStudio.2022.BuildTools --override `"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive`""
+    }
+
     $compiler = if ($env:CC) { $env:CC } else { "clang" }
     if (-not (Get-Command $compiler -ErrorAction SilentlyContinue)) {
         Say ""
-        Say "warning: sable compiles through clang, and there is no '$compiler' here:"
+        Say "note: there is no '$compiler' here: a package's own C sources and 'sable fuzz' need one:"
         Say "    winget install LLVM.LLVM"
-        Say "and Visual Studio's C++ build tools, for the Windows SDK and C runtime clang links with:"
-        Say "    winget install Microsoft.VisualStudio.2022.BuildTools --override `"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive`""
     }
 }

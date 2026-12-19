@@ -1,0 +1,1580 @@
+module Compiler.CodeGen
+
+// Stage 7 of docs/05 §5.8 (#1199): a unit's module built through LLVM's API
+// is optimised and written as an object or as bitcode in this process, and
+// a program is linked by lld in it, never printed for clang. What clang
+// decides for IR it is given without being told is decided here explicitly
+// (LlvmCompileSettings; §5.8 lists it).
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// What the emitter made of a module: the module built through LLVM's API,
+/// printed only where text is asked for. Held by a lock, as the task that
+/// compiles it takes it from the one that emitted it.
+@immutable
+public final class EmittedIr {
+    let held: Mutex<LlvmNative?>
+
+    init(_ native: LlvmNative) {
+        native.handOver()
+        held = Mutex(native)
+    }
+
+    /// The module as LLVM prints it, which lets go of it: for what reads IR
+    /// as text ('dump ir', a fuzz harness clang compiles). Empty once the
+    /// module is taken.
+    public var text: String => take().map { LlvmEmitter.printed($0) } ?? ""
+
+    /// Whether the module defines a function of the name, a body and all;
+    /// false once it is taken.
+    public fn defines(_ name: String) -> Bool {
+        return held.withLock({ (state: inout LlvmNative?) in
+            guard let n = state else {
+                return false
+            }
+
+            let function = name.withCString { n.c.getNamedFunction(n.llvmModule, $0.pointer) }
+            return !function.isNull && n.c.isDeclaration(function) == 0
+        })
+    }
+
+    /// Whether the module was taken already: compiled, or printed.
+    public var isTaken: Bool => held.withLock { $0 == none }
+
+    /// Lets go of a module that is not to be compiled after all.
+    public fn discard() {
+        take()?.dispose()
+    }
+
+    /// Hands over the module, which is the taker's to dispose of.
+    fn take() -> LlvmNative? {
+        return held.withLock({ (state: inout LlvmNative?) in
+            let made = state
+            state = none
+            return made
+        })
+    }
+}
+
+/// How a module is compiled for a build's options: the pipeline clang runs
+/// for '-O<level>', and what clang's driver and code generator set without
+/// being asked (docs/05 §5.8).
+public struct LlvmCompileSettings {
+    /// The pipeline's text for LLVMRunPasses: 'default<On>', or before a
+    /// link that optimises the program 'thinlto-pre-link<On>' or
+    /// 'lto-pre-link<On>', as clang chooses for '-flto=thin' and '-flto';
+    /// O2's for -Os and -Oz.
+    public let passes: String
+
+    /// The code generator's level (LLVMCodeGenOptLevel): none at -O0, less
+    /// at -O1, the default at -O2, -Os and -Oz, aggressive at -O3.
+    public let codeGen: Int
+
+    /// What clang's driver turns on at the level: loop vectorisation at
+    /// -O2, -O3 and -Os; SLP vectorisation at those and -Oz; loops unrolled
+    /// and interleaved above -O1; and '-fmerge-functions' where the build
+    /// merges them (NativeBuild.mergeFlags).
+    public let loopVectorization: Bool
+    public let slpVectorization: Bool
+    public let loopUnrolling: Bool
+    public let mergeFunctions: Bool
+
+    /// What the module is written as.
+    public let output: LlvmOutput
+
+    /// A section for each function and datum (NativeBuild.sectionFlags).
+    public let sections: Bool
+
+    /// Position-independent code, as clang makes it by default for every
+    /// target's triple here but WebAssembly's, whose code is static.
+    public let positionIndependent: Bool
+
+    /// The instruction selectors clang chooses otherwise than LLVM would
+    /// (NativeTarget.irFlags): AArch64 macOS's SelectionDAG for unoptimised
+    /// code, not GlobalISel ('-fno-global-isel'), and WebAssembly's
+    /// ('-mllvm -fast-isel=false').
+    public let globalIsel: Bool?
+    public let fastIsel: Bool
+
+    /// What clang sets that only the shim's second machine takes
+    /// (SableLlvmTargetMachine2): address-significance tables on ELF and
+    /// COFF ('-faddrsig'), and the debugger the DWARF is tuned for: LLDB on
+    /// every target (llvm::DebuggerKind's 2, clang's '-glldb'), as 'sable
+    /// debug' runs LLDB first everywhere; Windows's CodeView is not tuned,
+    /// so it is given the same.
+    public let addressSignificance: Bool
+    public let debuggerTuning: Int
+
+    public static fn of(_ options: NativeOptions) -> LlvmCompileSettings {
+        let target = options.targetOrHost
+        let unoptimised = options.debugInfo && !options.optimise
+        let level = unoptimised ? "0" : options.optLevel
+        let number = level == "s" || level == "z" ? 2 : level.toInt() ?? 2
+        let lto = unoptimised ? "" : NativeObjects.bitcode(options).first ?? ""
+        let output: LlvmOutput = lto == "-flto=thin" ? .ThinBitcode : lto == "-flto" ? .Bitcode : .Object
+        let pipeline = match output {
+            case .ThinBitcode => "thinlto-pre-link"
+            case .Bitcode     => "lto-pre-link"
+            default           => "default"
+        }
+
+        // LLVM 23 has no pipeline for size: clang runs O2's, and the
+        // functions' 'optsize' and 'minsize' (NativeBuild.levelAttributes)
+        // say what to make smaller.
+        return LlvmCompileSettings(
+            passes: "\(pipeline)<O\(number)>",
+            codeGen: number >= 3 ? 3 : number,
+            loopVectorization: number >= 2 && level != "z",
+            slpVectorization: number >= 2,
+            loopUnrolling: number >= 2,
+            mergeFunctions: !unoptimised && NativeBuild.mergesFunctions(options),
+            output: output,
+            sections: !NativeBuild.sectionFlags(target).isEmpty,
+            positionIndependent: target.arch != "wasm32",
+            globalIsel: target.family == .MacOS && target.arch == "arm64" ? false : none,
+            fastIsel: target.arch != "wasm32",
+            addressSignificance: target.family == .Linux || target.family == .Windows,
+            debuggerTuning: 2
+        )
+    }
+
+    /// The same, written as 'output': assembly or text after the
+    /// pipeline of a build that writes no bitcode ('default<On>').
+    fn writing(_ output: LlvmOutput) -> LlvmCompileSettings {
+        let pipeline = output == .Assembly && !passes.hasPrefix("default<") ? "default<" + passes.split("<", maxSplits: 1, omittingEmpty: false)[1] : passes
+        return LlvmCompileSettings(passes: pipeline, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: output, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
+    }
+
+    init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool, addressSignificance: Bool, debuggerTuning: Int) {
+        self.passes = passes
+        self.codeGen = codeGen
+        self.loopVectorization = loopVectorization
+        self.slpVectorization = slpVectorization
+        self.loopUnrolling = loopUnrolling
+        self.mergeFunctions = mergeFunctions
+        self.output = output
+        self.sections = sections
+        self.positionIndependent = positionIndependent
+        self.globalIsel = globalIsel
+        self.fastIsel = fastIsel
+        self.addressSignificance = addressSignificance
+        self.debuggerTuning = debuggerTuning
+    }
+}
+
+/// What a module compiled in process is written as: an object, ThinLTO's
+/// bitcode with its summary, or whole-program LTO's bitcode.
+public enum LlvmOutput {
+    Object
+    ThinBitcode
+    Bitcode
+
+    /// The target's assembly ('--emit asm').
+    Assembly
+
+    /// The module after the pipeline, printed by LLVM ('dump ir --after-llvm').
+    Text
+}
+
+/// Compiling and linking in this process, through LLVM's library
+/// (LlvmLibrary.chosen).
+public struct LlvmCompile {
+    /// The targets made ready, each once a process, and '-align-loops' once
+    /// given (LLVM's own options are one set a process).
+    static let ready: Mutex<Set<String>> = Mutex(Set())
+
+    /// Readies the target's code generator for the architecture, once a
+    /// process: what LLVM's library lacks for it, or none.
+    static fn initialize(_ c: LlvmApi, _ arch: String) -> String? {
+        return ready.withLock({ (done: inout Set<String>) in
+            if done.contains(arch) {
+                return none
+            }
+
+            if let problem = c.initializeTarget(arch) {
+                return problem
+            }
+
+            done.insert(arch)
+            return none
+        })
+    }
+
+    /// Readies the target's code generator, and gives LLVM what clang gives
+    /// it that the API has no setter for: loops aligned where the build
+    /// aligns code ('-falign-loops', LLVM's '-align-loops'). What could not
+    /// be, or none.
+    static fn prepareProcess(_ c: LlvmApi, _ options: NativeOptions) -> String? {
+        if let problem = LlvmCompile.initialize(c, options.targetOrHost.arch) {
+            return problem
+        }
+
+        return ready.withLock({ (done: inout Set<String>) in
+            if NativeBuild.alignsCode(options) && done.insert("-align-loops") {
+                let arguments = ["sable", "-align-loops=\(NativeBuild.loopAlignment)"]
+                arguments.withCStrings { strings in
+                    "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+                }
+            }
+
+            return none
+        })
+    }
+
+    /// Gives LLVM, once a process, its options of what instruments a
+    /// program as clang's '-fsanitize=fuzzer,address' asks (clang's
+    /// SanitizerArgs and BackendUtil): SanitizerCoverage's edges with
+    /// indirect calls (level 4), its 8-bit counters inline and its table
+    /// of the blocks' addresses, comparisons traced, and on Linux the
+    /// stack's depth; AddressSanitizer's checks of a variable used out of
+    /// its scope. The passes themselves are in the pipeline
+    /// ('sancov-module', 'asan'); only these have no other way in. They
+    /// change nothing else the process compiles: no other pipeline has
+    /// those passes.
+    static fn askSanitizers(_ c: LlvmApi, _ target: NativeTarget) {
+        ready.withLock({ (done: inout Set<String>) in
+            if !done.insert("-sanitizer-coverage") {
+                return
+            }
+
+            var arguments = [
+                "sable", "-sanitizer-coverage-level=4", "-sanitizer-coverage-inline-8bit-counters", "-sanitizer-coverage-pc-table",
+                "-sanitizer-coverage-trace-compares", "-asan-use-after-scope",
+            ]
+            if target.family == .Linux {
+                arguments.append("-sanitizer-coverage-stack-depth")
+            }
+
+            arguments.withCStrings { strings in
+                "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+            }
+        })
+    }
+
+    /// What every function of a program instrumented for ThreadSanitizer is
+    /// given, as clang's '-fsanitize=thread' gives C's.
+    public static let threadSanitizerAttributes: String[] = ["sanitize_thread"]
+
+    /// The passes clang runs after its pipeline for '-fsanitize=thread'
+    /// (BackendUtil, at the optimiser's last point): the module's, then
+    /// each function's.
+    public static let threadSanitizerPasses: String[] = ["tsan-module", "function(tsan)"]
+
+    /// The unit compiled in this process into the object 'path' with
+    /// ThreadSanitizer's instrumentation ('sable build --emit obj
+    /// --sanitize thread'): what clang's '-fsanitize=thread' does to C, so
+    /// that clang only links it with the runtime compiled with it
+    /// (tools/tsan/run.sh) and reads no IR of LLVM 23's.
+    public static fn compileForThreadSanitizer(_ emitted: EmittedIr, _ path: String, _ options: NativeOptions, unit: String) -> NativeBuildResult {
+        return LlvmCompile.compile(emitted, path, options, unit: unit, adding: LlvmCompile.threadSanitizerAttributes, instrumenting: LlvmCompile.threadSanitizerPasses)
+    }
+
+    /// The processor and features the target machine is made for, and a
+    /// function given where the runtime may be inlined into it
+    /// (NativeTarget.processor).
+    static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) => NativeTarget.processor(target)
+
+    /// The value of '"key"="value"' in attributes as clang prints them.
+    static fn quoted(_ attributes: String, _ key: String) -> String? {
+        let start = "\"\(key)\"=\""
+        let at = RuntimeProfiles.find(attributes, start, 0)
+        if at < 0 {
+            return none
+        }
+
+        let from = at + start.utf8Count
+        return RuntimeProfiles.piece(attributes, from, RuntimeProfiles.find(attributes, "\"", from))
+    }
+
+    /// A target machine for the options' target, or what LLVM said.
+    /// 'objectName': the object's path, which CodeView names it by.
+    static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String, objectName: String) -> (machine: LlvmRef, problem: String) {
+        let (cpu, features) = LlvmCompile.processor(options.targetOrHost)
+        var machine: LlvmRef = .null
+        var problem = ""
+        unsafe {
+            let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+            said.store(.null, at: 0)
+            if let made = c.sableTargetMachine2 {
+                // Sections (1, 2), constructors in .init_array (4), address-significance tables (8), position-independent (16).
+                let flags = (settings.sections ? 3 : 0) | 4 | (settings.addressSignificance ? 8 : 0) | (settings.positionIndependent ? 16 : 0)
+                machine = triple.withCString { t in
+                    cpu.withCString { p in
+                        features.withCString { f in
+                            objectName.withCString { o in made(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), CInt(flags), CInt(settings.debuggerTuning), o.pointer, said) }
+                        }
+                    }
+                }
+            } else if settings.sections {
+                // LLVMTargetMachineOptions has no sections: the shim's machine, position-independent.
+                machine = triple.withCString { t in
+                    cpu.withCString { p in
+                        features.withCString { f in c.sableTargetMachine(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), 1, 1, said) }
+                    }
+                }
+            } else {
+                let found = RawPtr<LlvmRef>.allocate(count: 1)
+                found.store(.null, at: 0)
+                if triple.withCString({ c.getTargetFromTriple($0.pointer, found, said) }) == 0 {
+                    let given = c.createTargetMachineOptions()
+                    cpu.withCString { c.targetMachineOptionsSetCpu(given, $0.pointer) }
+                    features.withCString { c.targetMachineOptionsSetFeatures(given, $0.pointer) }
+                    c.targetMachineOptionsSetCodeGenOptLevel(given, CInt(settings.codeGen))
+                    // LLVMRelocPIC (2), LLVMRelocStatic (1).
+                    c.targetMachineOptionsSetRelocMode(given, settings.positionIndependent ? 2 : 1)
+                    machine = triple.withCString { c.createTargetMachineWithOptions(found.load(at: 0), $0.pointer, given) }
+                    c.disposeTargetMachineOptions(given)
+                }
+
+                found.deallocate()
+            }
+
+            let message = said.load(at: 0)
+            if !message.isNull {
+                problem = CStr.viewing(message).string
+                c.disposeMessage(message)
+            }
+
+            said.deallocate()
+        }
+
+        if machine.isNull {
+            return (machine: machine, problem: problem.isEmpty ? "LLVM has no target '\(triple)'" : problem)
+        }
+
+        if let global = settings.globalIsel {
+            c.setTargetMachineGlobalIsel(machine, global ? 1 : 0)
+        }
+
+        if !settings.fastIsel {
+            c.setTargetMachineFastIsel(machine, 0)
+        }
+
+        return (machine: machine, problem: "")
+    }
+
+    /// A unit's module made ready for the options' build: each function it
+    /// defines given the processor where the runtime may be inlined into it
+    /// (one with features of its own keeps them, before the target's), the
+    /// platform's attributes, the level's and those 'adding' names; marked
+    /// position-independent where the build asks; named after its unit.
+    ///
+    /// The platform's are what a trap's backtrace (and the system's crash
+    /// reports) needs to see past a function, as clang gives C's: macOS's
+    /// backtrace() walks the frame-pointer chain, kept in every function
+    /// that calls; glibc's, and Windows' CaptureStackBackTrace, walk the
+    /// unwind tables, which LLVM writes for a function that cannot throw
+    /// only when asked to.
+    ///
+    /// 'namesFrames': an unoptimised build, whose trap's backtrace names
+    /// every frame. A whole program's functions are internal, which the
+    /// symbol table a backtrace reads on Windows (a PDB's public symbols)
+    /// leaves out: there they are made external. Nothing else links with
+    /// the program, so no name can clash.
+    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool, adding: String[] = [], foreign: Bool = false) {
+        let c = n.c
+        let target = options.targetOrHost
+        unit.withCString { c.setSourceFileName(n.llvmModule, $0.pointer, U64(unit.utf8Count)) }
+        if foreign {
+            LlvmCompile.prepareForeign(n, options)
+            return
+        }
+
+        let inlinesRuntime = !NativeObjects.bitcode(options).isEmpty
+        let (cpu, features) = inlinesRuntime ? LlvmCompile.processor(target) : (cpu: "", features: "")
+        let unwinds = target.family == .Linux || target.family == .Windows
+        let alignment = NativeBuild.alignsCode(options) ? NativeBuild.functionAlignment : 0
+        let level = NativeBuild.levelAttributes(options) ?? ""
+        let everything = CUnsignedInt.truncating(-1)
+        var function = c.getFirstFunction(n.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0 {
+                // An unoptimised Windows program's functions external, which a backtrace names.
+                if namesFrames && target.platform == .Windows && c.getLinkage(function) == LlvmCompile.internalLinkage {
+                    c.setLinkage(function, 0)
+                }
+
+                if !cpu.isEmpty {
+                    c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-cpu", cpu)))
+                }
+
+                if !features.isEmpty {
+                    let own = n.stringAttribute(function, "target-features")
+                    c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-features", own.map { $0 + "," + features } ?? features)))
+                }
+
+                if target.family == .MacOS {
+                    c.addAttributeAtIndex(function, everything, n.attribute(.Named("frame-pointer", LlvmCompile.appleFramePointers(target))))
+                }
+
+                if unwinds {
+                    // 'uwtable': asynchronous tables (2), as clang asks for C's.
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("uwtable"), 2))
+                }
+
+                if level.contains("optsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("optsize"), 0))
+                }
+
+                if level.contains("minsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("minsize"), 0))
+                }
+
+                for name in adding {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind(name), 0))
+                }
+
+                if alignment > 0 {
+                    c.setAlignment(function, CUnsignedInt(alignment))
+                }
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        if !NativeBuild.positionIndependentFlags(options).isEmpty {
+            // 'Min' (8), as clang marks a C file compiled '-fPIC': a
+            // relocatable link ('-r', a static library's) of bitcode takes
+            // the model from it.
+            let flag = n.node([n.constant(n.i32, 8), n.text("PIC Level"), n.constant(n.i32, 2)])
+            "llvm.module.flags".withCString { c.addNamedMetadataOperand(n.llvmModule, $0.pointer, c.metadataAsValue(n.context, flag)) }
+        }
+    }
+
+    /// The frame pointers an Apple target's functions keep, as clang 23's
+    /// driver asks for them ('-mframe-pointer'): an arm64 function's where it
+    /// calls (its register free in a leaf), every x86_64 function's.
+    public static fn appleFramePointers(_ target: NativeTarget) -> String => target.arch == "x86_64" ? "all" : "non-leaf-no-reserve"
+
+    /// A module clang's front end made (the runtime's bitcode,
+    /// NativeBuild.runtimeBitcode) made ready for the options' build: the
+    /// target's triple and data layout as LLVM gives them; each function's
+    /// processor and features the target's (NativeTarget.processor), as the
+    /// program's are, whatever clang made it with — a function with
+    /// features of its own ('__attribute__((target))') keeps those beyond
+    /// the module's common ones; and the level's attributes and alignment,
+    /// as clang gives a C function at that level. Its unwind tables, frame
+    /// pointers and position-independence are the front end's already.
+    static fn prepareForeign(_ n: LlvmNative, _ options: NativeOptions) {
+        let c = n.c
+        let target = options.targetOrHost
+        if let description = target.describe() {
+            description.dataLayout.withCString { c.setDataLayout(n.llvmModule, $0.pointer) }
+            description.triple.withCString { c.setTarget(n.llvmModule, $0.pointer) }
+        }
+
+        let (cpu, features) = LlvmCompile.processor(target)
+        let wanted = features.split(separator: ',').map { String($0) }
+        // The features most of the module's functions share: the target's
+        // as the front end had them.
+        var counts: Dictionary<String, Int> = [:]
+        var function = c.getFirstFunction(n.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0, let own = n.stringAttribute(function, "target-features") {
+                counts[own] = (counts[own] ?? 0) + 1
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        var common = ""
+        var most = 0
+        for (said, count) in counts {
+            if count > most || (count == most && said < common) {
+                common = said
+                most = count
+            }
+        }
+
+        let commonSet = Set(common.split(separator: ',').map { String($0) })
+        let alignment = NativeBuild.alignsCode(options) ? NativeBuild.functionAlignment : 0
+        let level = NativeBuild.levelAttributes(options) ?? ""
+        let everything = CUnsignedInt.truncating(-1)
+        function = c.getFirstFunction(n.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0 {
+                c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-cpu", cpu)))
+                var given = wanted
+                if let own = n.stringAttribute(function, "target-features") {
+                    for feature in own.split(separator: ',') {
+                        let named = String(feature)
+                        if !commonSet.contains(named) && !given.contains(named) {
+                            given.append(named)
+                        }
+                    }
+                }
+
+                c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-features", given.joined(separator: ","))))
+                // Xcode's clang probes a big frame's stack by calling a
+                // function the attribute names ("probe-stack"=
+                // "__chkstk_darwin"), which LLVM's own AArch64 cannot do: it
+                // stops with "Unsupported stack probing method". LLVM's
+                // clang 23 asks for no probe on any target here but with
+                // -fstack-clash-protection ("inline-asm"), kept.
+                if let probe = n.stringAttribute(function, "probe-stack"), probe != "inline-asm" {
+                    for key in ["probe-stack", "stack-probe-size"] {
+                        key.withCString { c.removeStringAttributeAtIndex(function, everything, $0.pointer, CUnsignedInt(key.utf8Count)) }
+                    }
+                }
+
+                if level.contains("optsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("optsize"), 0))
+                }
+
+                if level.contains("minsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("minsize"), 0))
+                }
+
+                if alignment > 0 {
+                    c.setAlignment(function, CUnsignedInt(alignment))
+                }
+            }
+
+            function = c.getNextFunction(function)
+        }
+    }
+
+    /// Compiles a unit to 'path' as the options' build would: optimised at
+    /// their level and written as an object, or as bitcode for the link to
+    /// optimise. The module is disposed of. Where SABLE_IR_OUT names a
+    /// directory, the module is written there first as LLVM prints it, as
+    /// '<unit>.ll', before any pass runs (LlvmCompile.keep).
+    ///
+    /// 'wanted' writes it otherwise: assembly or the optimised module's
+    /// text. 'remarks' is given each optimisation remark LLVM makes, as
+    /// clang words it ('<file>:<line>:<column>: remark: <text>
+    /// [-Rpass<kind>=<pass>]'), where LLVM is asked for them
+    /// (LlvmCompile.askRemarks).
+    ///
+    /// 'foreign': the module is clang's, not the emitter's: the runtime's
+    /// bitcode (prepareForeign). 'adding' names attributes every function
+    /// it defines is given, and 'instrumenting' passes run after the
+    /// level's pipeline, as clang runs a sanitizer's at the pipeline's end
+    /// (a fuzz harness's, FuzzBuild.compileHarness); 'framePointers' keeps
+    /// every function's frame pointer ('-fno-omit-frame-pointer').
+    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none, foreign: Bool = false, adding: String[] = [], framePointers: Bool = false, instrumenting: String[] = []) -> NativeBuildResult {
+        guard let n = ir.take() else {
+            return NativeBuildResult(false, "error: the module of unit '\(unit)' was compiled already (a compiler bug)")
+        }
+
+        defer {
+            n.dispose()
+        }
+
+        let c = n.c
+        if let problem = LlvmCompile.prepareProcess(c, options) {
+            return NativeBuildResult(false, "error: LLVM: \(problem)")
+        }
+
+        let target = options.targetOrHost
+        let settings = wanted.map { LlvmCompileSettings.of(options).writing($0) } ?? LlvmCompileSettings.of(options)
+        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.llvmTriple, objectName: path)
+        if machine.isNull {
+            return NativeBuildResult(false, "error: \(problem)")
+        }
+
+        defer {
+            c.disposeTargetMachine(machine)
+        }
+
+        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames, adding: adding, foreign: foreign)
+        if framePointers {
+            var function = c.getFirstFunction(n.llvmModule)
+            while !function.isNull {
+                if c.isDeclaration(function) == 0 {
+                    c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.Named("frame-pointer", "all")))
+                }
+
+                function = c.getNextFunction(function)
+            }
+        }
+
+        // As clang verifies what it reads: what breaks LLVM's rules, debug
+        // information among it, is the compiler's error, not a crash.
+        if let broken = n.verify() {
+            return NativeBuildResult(false, "error: the module of unit '\(unit)' breaks LLVM's rules (a compiler bug):\n\(broken)")
+        }
+
+        LlvmCompile.keep(n, unit: unit)
+
+        let given = c.createPassBuilderOptions()
+        c.passBuilderOptionsSetLoopVectorization(given, settings.loopVectorization ? 1 : 0)
+        c.passBuilderOptionsSetSlpVectorization(given, settings.slpVectorization ? 1 : 0)
+        c.passBuilderOptionsSetLoopUnrolling(given, settings.loopUnrolling ? 1 : 0)
+        c.passBuilderOptionsSetLoopInterleaving(given, settings.loopUnrolling ? 1 : 0)
+        c.passBuilderOptionsSetMergeFunctions(given, settings.mergeFunctions ? 1 : 0)
+        var failed = LlvmRef.null
+        var pipeline = [settings.passes]
+        pipeline.append(contentsOf: instrumenting)
+        let passes = pipeline.joined(separator: ",")
+        if let heard = remarks {
+            // LLVM calls it on this thread, as the passes run.
+            withCallback({ (info: RawPtr<Opaque>, context: RawPtr<Opaque>) in
+                let diagnostic = LlvmRef(address: info.address)
+                let said = c.getDiagInfoDescription(diagnostic)
+                let text = unsafe { CStr.viewing(said).string }
+                c.disposeMessage(said)
+                // A remark (LLVMDSRemark) of the vectoriser's; anything
+                // else LLVM says is said as it is.
+                if c.getDiagInfoSeverity(diagnostic) != 2 {
+                    heard(text)
+                } else if let remark = LlvmCompile.remark(text) {
+                    heard(remark)
+                }
+            }) { function, context in
+                c.contextSetDiagnosticHandler(n.context, function, context)
+                failed = passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+                c.contextSetDiagnosticHandler(n.context, .null, .null)
+            }
+        } else {
+            failed = passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+        }
+
+        c.disposePassBuilderOptions(given)
+        if let said = LlvmCompile.errorMessage(c, failed) {
+            return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
+        }
+
+        if settings.output == .Object && target.family == .Linux && c.sableTargetMachine2 == none {
+            LlvmCompile.structorsInArrays(n, "llvm.global_ctors", ".init_array")
+            LlvmCompile.structorsInArrays(n, "llvm.global_dtors", ".fini_array")
+        }
+
+        if settings.output == .Object && target.platform == .Windows && c.sableTargetMachine2 == none {
+            LlvmCompile.constructorsReversed(n)
+        }
+
+        let temporary = NativeObjects.temporaryFor(path)
+        var written: String? = none
+        unsafe {
+            let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+            said.store(.null, at: 0)
+            let status = match settings.output {
+                // With its summary; the pipeline has run.
+                case .ThinBitcode => temporary.withCString { t in
+                    "".withCString { c.sableThinBitcode(n.llvmModule, machine, $0.pointer, t.pointer, said) }
+                }
+                case .Bitcode  => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+                case .Object   => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 1, said) }
+                case .Assembly => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 0, said) }
+                case .Text     => CInt((try? File.write(temporary, n.print(heading: ""))) == none ? 1 : 0)
+            }
+
+            let message = said.load(at: 0)
+            if status != 0 {
+                written = message.isNull ? "LLVM could not write '\(temporary)'" : CStr.viewing(message).string
+            }
+
+            if !message.isNull {
+                c.disposeMessage(message)
+            }
+
+            said.deallocate()
+        }
+
+        if let said = written {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, "error: \(said)")
+        }
+
+        do {
+            try NativeBuild.moveBuilt(from: temporary, to: path)
+        } catch {
+            _ = try? File.remove(temporary)
+            return NativeBuildResult(false, "could not move the object to '\(path)': \(error)")
+        }
+
+        return NativeBuildResult(true, "")
+    }
+
+    /// An ELF object's constructors in '.init_array', as clang has LLVM
+    /// put them (TargetOptions.UseInitArray), not in '.ctors', where the
+    /// target machine the C API and the shim make puts them and which
+    /// neither glibc's start-up nor lld runs: each entry of
+    /// 'llvm.global_ctors' a pointer of its own in '.init_array', or
+    /// '.init_array.<priority>' for a priority other than the default, in
+    /// the comdat of what it is kept with, in the list's order, as LLVM's
+    /// printer of objects lays them out; the list goes. Done to the
+    /// optimised module, which no pass sees after. Its destructors the same,
+    /// in '.fini_array' for '.dtors' (the runtime's C has them: the coverage
+    /// counts, the terminal put back, written as a program ends), which
+    /// glibc ran no more than '.ctors'.
+    ///
+    /// A workaround for what sable-llvm 23.1.5-1's shim cannot set (#1199):
+    /// not done where the library has SableLlvmTargetMachine2, which sets
+    /// UseInitArray, and gone once every library has it.
+    /// A COFF object's constructors in the order LLVM writes them in reverse
+    /// where its target machine is not told 'UseInitArray' (the library's
+    /// first machine, SableLlvmTargetMachine, cannot be): it writes them as
+    /// for '.ctors', last first, and a library's start then ran before the
+    /// describers it reads were registered. Reversed here, they come out in
+    /// the module's order, as clang's do (its target machine is told). A
+    /// workaround until the library has SableLlvmTargetMachine2 (#1224).
+    static fn constructorsReversed(_ n: LlvmNative) {
+        let c = n.c
+        let list = "llvm.global_ctors".withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
+        if list.isNull {
+            return
+        }
+
+        let entries = c.getInitializer(list)
+        if entries.isNull || c.isNull(entries) != 0 {
+            return
+        }
+
+        let count = Int(c.getNumOperands(entries))
+        if count < 2 {
+            return
+        }
+
+        var reversed: LlvmRef[] = []
+        for i in 0..<count {
+            reversed.append(c.getOperand(entries, CUnsignedInt(count - 1 - i)))
+        }
+
+        c.setInitializer(list, c.constArray2(c.typeOf(reversed[0]), n.list(reversed), U64(count)))
+    }
+
+    static fn structorsInArrays(_ n: LlvmNative, _ name: String, _ stem: String) {
+        let c = n.c
+        let list = name.withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
+        if list.isNull {
+            return
+        }
+
+        let entries = c.getInitializer(list)
+        var made: (priority: U64, function: LlvmRef, kept: LlvmRef)[] = []
+        if !entries.isNull && c.isNull(entries) == 0 {
+            for i in 0..<Int(c.getNumOperands(entries)) {
+                let entry = c.getOperand(entries, CUnsignedInt(i))
+                let function = c.getOperand(entry, 1)
+                if c.isNull(function) == 0 {
+                    made.append((priority: c.constIntGetZExtValue(c.getOperand(entry, 0)), function: function, kept: c.getOperand(entry, 2)))
+                }
+            }
+        }
+
+        c.deleteGlobal(list)
+        // Stable by priority, as LLVM's printer sorts them.
+        var ordered: (priority: U64, function: LlvmRef, kept: LlvmRef)[] = []
+        var placed = Set<Int>()
+        while ordered.count < made.count {
+            var first = -1
+            for i in 0..<made.count {
+                if !placed.contains(i) && (first < 0 || made[i].priority < made[first].priority) {
+                    first = i
+                }
+            }
+
+            placed.insert(first)
+            ordered.append(made[first])
+        }
+
+        for entry in ordered {
+            let section = entry.priority == 65535 ? stem : "\(stem).\(entry.priority)"
+            let global = "".withCString { c.addGlobal(n.llvmModule, n.pointer, $0.pointer) }
+            c.setInitializer(global, entry.function)
+            c.setLinkage(global, LlvmCompile.privateLinkage)
+            c.setAlignment(global, 8)
+            section.withCString { c.setSection(global, $0.pointer) }
+            if !entry.kept.isNull && c.isNull(entry.kept) == 0 {
+                let comdat = c.getComdat(entry.kept)
+                if !comdat.isNull {
+                    c.setComdat(global, comdat)
+                }
+            }
+        }
+    }
+
+    /// The loop vectoriser's remark as clang words it, from LLVM's
+    /// description of it ('<file>:<line>:<column>: <text>'); none for
+    /// another pass's, which a handler of the C API is given too. Neither
+    /// the pass nor the kind is in the C API: both are read from the
+    /// vectoriser's words, 'vectorized loop' and 'interleaved loop' passed,
+    /// 'loop not vectorized' missed, 'loop not vectorized: <why>' an
+    /// analysis.
+    static fn remark(_ description: String) -> String? {
+        let parts = description.split(": ", maxSplits: 1, omittingEmpty: false)
+        let place = parts.count == 2 ? parts[0] : "<unknown>:0:0"
+        let text = parts.count == 2 ? parts[1] : description
+        if text.hasPrefix("vectorized loop") || text.hasPrefix("interleaved loop") {
+            return "\(place): remark: \(text) [-Rpass=loop-vectorize]"
+        }
+
+        if !text.hasPrefix("loop not vectorized") {
+            return none
+        }
+
+        let kind = text.hasPrefix("loop not vectorized:") ? "-analysis" : "-missed"
+        return "\(place): remark: \(text) [-Rpass\(kind)=loop-vectorize]"
+    }
+
+    /// Has LLVM make the loop vectoriser's remarks, of every kind, for the
+    /// rest of the process: asked by a process that makes a report of them
+    /// and nothing else, before it compiles anything.
+    public static fn askRemarks() {
+        let c = LlvmLibrary.chosen()
+        let arguments = ["sable", "-pass-remarks=loop-vectorize", "-pass-remarks-missed=loop-vectorize", "-pass-remarks-analysis=loop-vectorize"]
+        arguments.withCStrings { strings in
+            "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+        }
+    }
+
+    /// LLVMPrivateLinkage.
+    static var privateLinkage: CInt => 9
+
+    /// LLVMInternalLinkage.
+    static var internalLinkage: CInt => 8
+
+    /// An LLVMErrorRef's message, the error consumed; none for none.
+    static fn errorMessage(_ c: LlvmApi, _ error: LlvmRef) -> String? {
+        if error.isNull {
+            return none
+        }
+
+        return unsafe {
+            let message = c.getErrorMessage(error)
+            let text = CStr.viewing(message).string
+            c.disposeErrorMessage(message)
+            return text
+        }
+    }
+
+    // ---- Linking ------------------------------------------------------------
+
+    /// lld-link's arguments for what clang's driver is given to link a
+    /// Windows program or DLL, as clang 23 makes them ('clang -###'): the
+    /// output, the C runtime's default libraries, and the rest in order,
+    /// '-Wl,' taken off. None where an argument is one this does not know,
+    /// which clang links as before. lld-link finds Microsoft's libraries
+    /// and the Windows SDK itself, as clang finds them for it.
+    public static fn lldLinkArguments(_ given: String[]) -> String[]? {
+        var output: String? = none
+        var debug = false
+        var dll = false
+        var rest: String[] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-Xmicrosoft-windows-sys-root" && i < given.count {
+                rest.append("-winsysroot:" + given[i])
+                i += 1
+            } else if argument == "-g" {
+                debug = true
+            } else if argument == "-shared" {
+                dll = true
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") {
+                rest.append("-libpath:" + argument.slice(from: 2, to: argument.count))
+            } else if argument.hasPrefix("-l") {
+                rest.append(argument.slice(from: 2, to: argument.count) + ".lib")
+            } else if LlvmCompile.compileOnly(argument) {
+                continue
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output else {
+            return none
+        }
+
+        var arguments = ["lld-link", "-out:" + written, "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo"]
+        if debug {
+            arguments.append("-debug")
+        }
+
+        if dll {
+            arguments.append("-dll")
+            arguments.append("-implib:" + Path.withoutExtension(written) + ".lib")
+        }
+
+        arguments.append(contentsOf: rest)
+        return arguments
+    }
+
+    /// What clang's driver reads for a compile and not for a link of objects.
+    static fn compileOnly(_ argument: String) -> Bool {
+        return argument.hasPrefix("--target=") || argument.hasPrefix("-fms-runtime-lib=") || argument.hasPrefix("-O") || argument.hasPrefix("-flto")
+            || argument == "-fuse-ld=lld" || argument == "-ffunction-sections" || argument == "-fdata-sections" || argument == "-fPIC"
+    }
+
+    /// The level clang's driver gives the link's optimiser for '-O<level>'
+    /// ('-plugin-opt=O<n>'): 's' and 'z' are 2, 'g' 1, past 3 is 3.
+    static fn ltoLevel(_ level: String) -> String {
+        if level == "s" || level == "z" {
+            return "2"
+        }
+
+        if level == "g" || level.isEmpty {
+            return "1"
+        }
+
+        if level == "fast" {
+            return "3"
+        }
+
+        guard let number = level.toInt() else {
+            return "2"
+        }
+
+        return number > 3 ? "3" : "\(number)"
+    }
+
+    /// ld.lld's arguments for what clang's driver is given to link for
+    /// Linux with glibc, as clang 23 makes them ('clang -###', its Gnu
+    /// toolchain): the emulation, '-pie' and the dynamic linker for a
+    /// program, '-shared' or '-r', the C runtime's start and end files and
+    /// GCC's, the system's library directories after those given, the
+    /// link-time optimiser's level, processor and sections where '-flto' is
+    /// given, and the rest in order, '-Wl,' taken off. None where an
+    /// argument is one this does not know, which clang links as before.
+    /// 'cpu' is the processor clang names for the target ('-plugin-opt=mcpu').
+    public static fn ldLldArguments(_ given: String[], _ target: NativeTarget, _ files: LinuxLinkFiles, cpu: String) -> String[]? {
+        let emulation = match target.arch {
+            case "x86_64" => "elf_x86_64"
+            case "arm64"  => "aarch64linux"
+            default       => ""
+        }
+
+        if emulation.isEmpty || target.platform != .Linux {
+            return none
+        }
+
+        var output: String? = none
+        var sysroot: String? = none
+        var shared = false
+        var relocatable = false
+        var standard = true
+        var threads = false
+        var lto = ""
+        var level = "2"
+        var functionSections = false
+        var dataSections = false
+        var searched: String[] = []
+        var rest: String[] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-Xlinker" && i < given.count {
+                rest.append(given[i])
+                i += 1
+            } else if argument.hasPrefix("--sysroot=") {
+                sysroot = argument.slice(from: 10, to: argument.count)
+            } else if argument == "-g" || argument == "-fuse-ld=lld" || argument == "-fPIC" || argument.hasPrefix("--target=") {
+                continue
+            } else if argument == "-shared" {
+                shared = true
+            } else if argument == "-r" {
+                relocatable = true
+            } else if argument == "-nostdlib" {
+                standard = false
+            } else if argument == "-pthread" {
+                threads = true
+            } else if argument == "-rdynamic" {
+                rest.append("--export-dynamic")
+            } else if argument == "-flto" || argument == "-flto=full" {
+                lto = "full"
+            } else if argument == "-flto=thin" {
+                lto = "thin"
+            } else if argument.hasPrefix("-O") {
+                level = LlvmCompile.ltoLevel(argument.slice(from: 2, to: argument.count))
+            } else if argument == "-ffunction-sections" {
+                functionSections = true
+            } else if argument == "-fdata-sections" {
+                dataSections = true
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") {
+                searched.append(argument)
+            } else if argument.hasPrefix("-l") {
+                rest.append(argument)
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output else {
+            return none
+        }
+
+        var arguments = ["ld.lld"]
+        if let root = sysroot {
+            arguments.append("--sysroot=" + root)
+        }
+
+        arguments.append(contentsOf: ["--hash-style=gnu", "--eh-frame-hdr", "-m", emulation])
+        if relocatable {
+            arguments.append("-r")
+        } else if shared {
+            arguments.append("-shared")
+        } else {
+            arguments.append(contentsOf: ["-pie", "-dynamic-linker", files.dynamicLinker])
+        }
+
+        arguments.append(contentsOf: ["-o", written])
+        let runtime = standard && !relocatable
+        if runtime {
+            if !shared {
+                arguments.append(Path.join(files.startFiles, "Scrt1.o"))
+            }
+
+            arguments.append(Path.join(files.startFiles, "crti.o"))
+            arguments.append(Path.join(files.gcc, "crtbeginS.o"))
+        }
+
+        arguments.append(contentsOf: searched)
+        if !relocatable {
+            for directory in files.searched {
+                arguments.append("-L" + directory)
+            }
+        }
+
+        if !lto.isEmpty {
+            arguments.append("-plugin-opt=mcpu=" + cpu)
+            arguments.append("-plugin-opt=O" + level)
+            if lto == "thin" {
+                arguments.append("-plugin-opt=thinlto")
+            }
+
+            if functionSections {
+                arguments.append("-plugin-opt=-function-sections=1")
+            }
+
+            if dataSections {
+                arguments.append("-plugin-opt=-data-sections=1")
+            }
+        }
+
+        arguments.append(contentsOf: rest)
+        if runtime {
+            arguments.append(contentsOf: ["-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed"])
+            if threads {
+                arguments.append("-lpthread")
+            }
+
+            arguments.append(contentsOf: ["-lc", "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed"])
+            arguments.append(Path.join(files.gcc, "crtendS.o"))
+            arguments.append(Path.join(files.startFiles, "crtn.o"))
+        }
+
+        return arguments
+    }
+
+    /// ld64.lld's arguments for what clang's driver is given to link for
+    /// macOS, as clang 23 makes them ('clang -###', its Darwin toolchain):
+    /// the architecture, the system's oldest version and the SDK's, the SDK,
+    /// '-dylib' or '-r', and the rest in order, '-Wl,' taken off, then
+    /// libSystem and compiler-rt's builtins where 'files' has them. None
+    /// where an argument is one this does not know, which is clang's to
+    /// link. '-g' asks nothing of the link: the build runs dsymutil after
+    /// it, as clang's driver would (NativeBuild.build).
+    ///
+    /// Written from clang's driver and its '-###' on Windows; never run on
+    /// macOS (#1199).
+    public static fn ld64LldArguments(_ given: String[], _ target: NativeTarget, _ files: AppleLinkFiles) -> String[]? {
+        guard target.platform == .MacOS && (target.arch == "x86_64" || target.arch == "arm64"), let minimum = target.minimumOs else {
+            return none
+        }
+
+        var output: String? = none
+        var dylib = false
+        var relocatable = false
+        var standard = true
+        var rest: String[] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-Xlinker" && i < given.count {
+                rest.append(given[i])
+                i += 1
+            } else if (argument == "-isysroot" || argument == "-arch") && i < given.count {
+                // The SDK is 'files'' to give; the architecture the target's.
+                i += 1
+            } else if argument.hasPrefix("--sysroot=") || argument.hasPrefix("--target=") || argument == "-fuse-ld=lld" || argument == "-g" || LlvmCompile.compileOnly(argument) {
+                continue
+            } else if argument == "-shared" || argument == "-dynamiclib" {
+                dylib = true
+            } else if argument == "-r" {
+                relocatable = true
+            } else if argument == "-nostdlib" {
+                standard = false
+            } else if argument == "-pthread" {
+                continue
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") || argument.hasPrefix("-l") || argument.hasPrefix("-F") {
+                rest.append(argument)
+            } else if argument == "-framework" && i < given.count {
+                rest.append(contentsOf: [argument, given[i]])
+                i += 1
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output else {
+            return none
+        }
+
+        let oldest = "\(minimum.major).\(minimum.minor).\(minimum.build > 0 ? minimum.build : 0)"
+        var arguments = ["ld64.lld", "-demangle", "-dynamic"]
+        if dylib {
+            arguments.append("-dylib")
+        }
+
+        arguments.append(contentsOf: ["-arch", target.arch, "-platform_version", "macos", oldest, files.sdkVersion ?? oldest, "-syslibroot", files.sdk])
+        arguments.append(contentsOf: ["-mllvm", "-enable-linkonceodr-outlining", "-o", written])
+        arguments.append(contentsOf: rest)
+        if relocatable {
+            arguments.append("-r")
+        } else if standard {
+            arguments.append("-lSystem")
+            if let builtins = files.builtins {
+                arguments.append(builtins)
+            }
+        }
+
+        return arguments
+    }
+
+    /// lld's arguments, its flavour first, for what clang's driver is given
+    /// to link for 'target': lld-link's for Windows, ld.lld's for Linux on a
+    /// Linux machine or with a sysroot given, ld64.lld's for macOS; none for
+    /// any other, or where what the link needs is not found, which clang
+    /// links as before.
+    static fn lldArguments(_ given: String[], _ target: NativeTarget) -> String[]? {
+        if target.platform == .Windows {
+            return LlvmCompile.lldLinkArguments(given)
+        }
+
+        if target.platform == .Linux {
+            var root = NativeBuild.host == .Linux ? "/" : none
+            for argument in given {
+                if argument.hasPrefix("--sysroot=") {
+                    root = argument.slice(from: 10, to: argument.count)
+                }
+            }
+
+            guard let system = root, let files = LinuxLinkFiles.find(system, target) else {
+                return none
+            }
+
+            return LlvmCompile.ldLldArguments(given, target, files, cpu: LlvmCompile.processor(target).cpu)
+        }
+
+        if target.platform == .MacOS && NativeBuild.host == .MacOS {
+            var sdk: String? = none
+            var i = 0
+            while i + 1 < given.count {
+                if given[i] == "-isysroot" {
+                    sdk = given[i + 1]
+                }
+
+                i += 1
+            }
+
+            for argument in given {
+                if argument.hasPrefix("--sysroot=") {
+                    sdk = argument.slice(from: 10, to: argument.count)
+                }
+            }
+
+            guard let files = AppleLinkFiles.find(sdk, target) else {
+                return none
+            }
+
+            return LlvmCompile.ld64LldArguments(given, target, files)
+        }
+
+        return none
+    }
+
+    /// Writes the module, as LLVM prints it, to '<SABLE_IR_OUT>/<unit>.ll',
+    /// where SABLE_IR_OUT is set: the IR a build hands LLVM's passes, to
+    /// read or to compare. A unit's name may hold what a file's may not
+    /// ('/' of a module path); each such character is written '_'.
+    static fn keep(_ n: LlvmNative, unit: String) {
+        guard let directory = Environment.variable("SABLE_IR_OUT"), !directory.isEmpty else {
+            return
+        }
+
+        let name = unit.replacing("/", with: "_").replacing("\\", with: "_").replacing(":", with: "_")
+
+        do {
+            try Directory.create(directory, recursive: true)
+            try File.write(Path.join(directory, name + ".ll"), n.print(heading: LlvmEmitter.moduleDescription))
+        } catch {
+            var errors = StandardError()
+            errors.write("warning: SABLE_IR_OUT: \(error)\n")
+        }
+    }
+
+    /// One link at a time, in the directory it is to run in: lld reads
+    /// relative paths from the process's, and a PDB names it.
+    static let linking: Mutex<Int> = Mutex(0)
+
+    /// Links with lld in this process, in 'directory', as clang's driver
+    /// would with 'arguments' (lldArguments): a Windows program or DLL, a
+    /// Linux or macOS program, shared library or relocatable object. None
+    /// where it does not, which is clang's to link.
+    public static fn link(_ arguments: String[], in directory: String, _ target: NativeTarget) -> (Int, String)? {
+        guard let lld = LlvmCompile.lldArguments(arguments, target) else {
+            return none
+        }
+
+        let api = LlvmLibrary.chosen()
+
+        return LlvmCompile.lld(api, lld, in: directory)
+    }
+
+    /// lld run in this process with 'arguments', its flavour the first's,
+    /// in 'directory': its status and what it said.
+    static fn lld(_ api: LlvmApi, _ arguments: String[], in directory: String) -> (Int, String) {
+        let lld = arguments
+        return linking.withLock({ (_: inout Int) in
+            let before = Process.currentDirectory()
+            if !Process.changeDirectory(directory) {
+                return (-1, "could not link in '\(directory)'")
+            }
+
+            defer {
+                _ = Process.changeDirectory(before)
+            }
+
+            return unsafe {
+                let again = RawPtr<CInt>.allocate(count: 1)
+                let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+                said.store(.null, at: 0)
+                let status = lld.withCStrings { api.sableLink($0, CInt(lld.count), again, said) }
+                let message = said.load(at: 0)
+                let text = message.isNull ? "" : CStr.viewing(message).string
+                if !message.isNull {
+                    api.disposeMessage(message)
+                }
+
+                again.deallocate()
+                said.deallocate()
+                return (Int(status), text)
+            }
+        })
+    }
+
+    /// Archives 'names', files of 'directory', as 'output' in this process,
+    /// as LLVM's archivers would: a Windows target's through lld's
+    /// 'llvm-lib' ('lld-link /lib'), which merges 'builtins' in as an
+    /// archive given it; an ELF or Mach-O target's by NativeArchive, which
+    /// indexes each member's symbols, its bitcode's read through LLVM. None
+    /// where it is not (WebAssembly's), which is the archiver's to do.
+    public static fn archive(_ names: String[], in directory: String, _ output: String, _ target: NativeTarget, with builtins: String? = none) -> (Int, String)? {
+        guard target.family != .Wasi else {
+            return none
+        }
+
+        let api = LlvmLibrary.chosen()
+
+        if target.platform == .Windows {
+            var arguments = ["lld-link", "/lib", "/out:" + output]
+            arguments.append(contentsOf: names)
+            if let found = builtins {
+                arguments.append(found)
+            }
+
+            return LlvmCompile.lld(api, arguments, in: directory)
+        }
+
+        let darwin = target.family == .MacOS
+        var members: (name: String, data: U8[])[] = []
+        for name in names {
+            guard let data = try? File.readBytes(Path.join(directory, name)) else {
+                return (1, "could not read '\(Path.join(directory, name))' to archive it")
+            }
+
+            members.append((name: name, data: data))
+        }
+
+        let written = NativeArchive.write(members, darwin ? .Darwin : .Gnu, defined: { data in
+            if NativeArchive.isBitcode(data) {
+                return LlvmCompile.bitcodeSymbols(api, data, darwin: darwin)
+            }
+
+            return (darwin ? NativeArchive.machOSymbols(data) : NativeArchive.elfSymbols(data)) ?? []
+        })
+
+        do {
+            try File.writeBytes(output, written)
+        } catch {
+            return (1, "could not write '\(output)': \(error)")
+        }
+
+        return (0, "")
+    }
+
+    /// What bitcode defines for other files to link to, as LLVM's
+    /// archivers index it: each function, variable and alias that is not a
+    /// declaration nor local, nor LLVM's own ('llvm.'); with Mach-O's
+    /// leading '_'.
+    static fn bitcodeSymbols(_ c: LlvmApi, _ data: U8[], darwin: Bool) -> String[] {
+        var found: String[] = []
+        let context = c.contextCreate()
+        defer {
+            c.contextDispose(context)
+        }
+
+        unsafe {
+            let bytes = RawPtr<U8>.allocate(count: data.count + 1)
+            for i in 0..<data.count {
+                bytes.store(data[i], at: i)
+            }
+
+            let buffer = "member".withCString { c.createMemoryBufferWithMemoryRangeCopy(bytes.cast(to: CChar.self), UInt(data.count), $0.pointer) }
+            bytes.deallocate()
+
+            let made = RawPtr<LlvmRef>.allocate(count: 1)
+            defer {
+                made.deallocate()
+            }
+
+            // The module, read lazily, owns the buffer from here; where it
+            // is not read the buffer is the caller's.
+            if c.getBitcodeModuleInContext2(context, buffer, made) != 0 {
+                c.disposeMemoryBuffer(buffer)
+                return found
+            }
+
+            let bitcode = made.load(at: 0)
+            let length = RawPtr<U64>.allocate(count: 1)
+            let take = { (value: LlvmRef) in
+                let linkage = c.getLinkage(value)
+                if c.isDeclaration(value) != 0 || linkage == LlvmCompile.internalLinkage || linkage == LlvmCompile.privateLinkage {
+                    return
+                }
+
+                let name = CStr.viewing(c.getValueName2(value, length)).string
+                if name.isEmpty || name.hasPrefix("llvm.") {
+                    return
+                }
+
+                found.append(name.hasPrefix("\u{1}") ? name.slice(from: 1, to: name.count) : darwin ? "_" + name : name)
+            }
+
+            var function = c.getFirstFunction(bitcode)
+            while !function.isNull {
+                take(function)
+                function = c.getNextFunction(function)
+            }
+
+            var variable = c.getFirstGlobal(bitcode)
+            while !variable.isNull {
+                take(variable)
+                variable = c.getNextGlobal(variable)
+            }
+
+            var aliased = c.getFirstGlobalAlias(bitcode)
+            while !aliased.isNull {
+                take(aliased)
+                aliased = c.getNextGlobalAlias(aliased)
+            }
+
+            length.deallocate()
+            c.disposeModule(bitcode)
+        }
+
+        return found
+    }
+}
+
+/// Where a Linux system with glibc keeps what clang's driver gives ld.lld
+/// for a program (its Gnu toolchain, as 'clang -###' shows it): the C
+/// runtime's start files, GCC's beside them, the dynamic linker a program
+/// names, and the directories searched for libraries, in clang's order.
+public struct LinuxLinkFiles {
+    /// Where 'Scrt1.o', 'crti.o' and 'crtn.o' are.
+    public let startFiles: String
+
+    /// GCC's directory for the target, with 'crtbeginS.o' and 'crtendS.o'.
+    public let gcc: String
+
+    /// The dynamic linker as the program names it, not under the sysroot.
+    public let dynamicLinker: String
+
+    /// '-L' each, after those given.
+    public let searched: String[]
+
+    public init(startFiles: String, gcc: String, dynamicLinker: String, searched: String[]) {
+        self.startFiles = startFiles
+        self.gcc = gcc
+        self.dynamicLinker = dynamicLinker
+        self.searched = searched
+    }
+
+    /// What 'root' ('/' or a sysroot) has for the target, as clang's
+    /// driver finds it: the newest GCC of a triple clang knows for the
+    /// architecture, the start files in the multiarch directory or
+    /// lib64; none where any is missing (musl's systems among them), which
+    /// leaves the link to clang.
+    public static fn find(_ root: String, _ target: NativeTarget) -> LinuxLinkFiles? {
+        let (multiarch, triples, dynamicLinker, wide) = match target.arch {
+            case "x86_64" => ("x86_64-linux-gnu", ["x86_64-linux-gnu", "x86_64-pc-linux-gnu", "x86_64-redhat-linux", "x86_64-unknown-linux-gnu", "x86_64-suse-linux"], "/lib64/ld-linux-x86-64.so.2", true)
+            case "arm64"  => ("aarch64-linux-gnu", ["aarch64-linux-gnu", "aarch64-redhat-linux", "aarch64-unknown-linux-gnu", "aarch64-suse-linux"], "/lib/ld-linux-aarch64.so.1", false)
+            default       => ("", [], "", false)
+        }
+
+        if multiarch.isEmpty || !File.exists(LinuxLinkFiles.under(root, dynamicLinker)) {
+            return none
+        }
+
+        var gcc: String? = none
+        var newest: Int[] = []
+        for libraries in ["usr/lib/gcc", "usr/lib64/gcc"] {
+            for triple in triples {
+                let directory = LinuxLinkFiles.under(root, libraries + "/" + triple)
+                guard let versions = try? Directory.list(directory) else {
+                    continue
+                }
+
+                for version in versions {
+                    let candidate = Path.join(directory, version)
+                    let numbers = LinuxLinkFiles.versionNumbers(version)
+                    if !numbers.isEmpty && File.exists(Path.join(candidate, "crtbeginS.o")) && LinuxLinkFiles.newer(numbers, than: newest) {
+                        gcc = candidate
+                        newest = numbers
+                    }
+                }
+            }
+        }
+
+        var places = ["lib/" + multiarch, "usr/lib/" + multiarch]
+        if wide {
+            places.append(contentsOf: ["lib64", "usr/lib64"])
+        }
+
+        places.append(contentsOf: ["lib", "usr/lib"])
+        var startFiles: String? = none
+        for place in ["usr/lib/" + multiarch, "usr/lib64", "usr/lib", "lib/" + multiarch, "lib64"] {
+            let directory = LinuxLinkFiles.under(root, place)
+            if startFiles == none && File.exists(Path.join(directory, "Scrt1.o")) && File.exists(Path.join(directory, "crti.o")) {
+                startFiles = directory
+            }
+        }
+
+        guard let found = gcc, let start = startFiles else {
+            return none
+        }
+
+        var searched = [found]
+        for place in places {
+            let directory = LinuxLinkFiles.under(root, place)
+            if Directory.exists(directory) {
+                searched.append(directory)
+            }
+        }
+
+        return LinuxLinkFiles(startFiles: start, gcc: found, dynamicLinker: dynamicLinker, searched: searched)
+    }
+
+    /// 'path' (relative, or absolute as the system names it) under 'root'.
+    static fn under(_ root: String, _ path: String) -> String {
+        let relative = path.hasPrefix("/") ? path.slice(from: 1, to: path.count) : path
+        return root == "/" ? "/" + relative : Path.join(root, relative)
+    }
+
+    /// A GCC directory's version, '13' or '11.4.0', as numbers; empty for
+    /// a name that is not one.
+    static fn versionNumbers(_ name: String) -> Int[] {
+        var numbers: Int[] = []
+        for part in name.split(separator: '.') {
+            guard let number = String(part).toInt() else {
+                return []
+            }
+
+            numbers.append(number)
+        }
+
+        return numbers
+    }
+
+    /// Whether version 'a' is newer than 'b' (empty is older than any).
+    static fn newer(_ a: Int[], than b: Int[]) -> Bool {
+        var i = 0
+        while i < a.count && i < b.count {
+            if a[i] != b[i] {
+                return a[i] > b[i]
+            }
+
+            i += 1
+        }
+
+        return a.count > b.count
+    }
+}
+
+/// What ld64.lld is given for a macOS link that clang's driver finds
+/// itself: the SDK, its version (SDKSettings.json), and compiler-rt's
+/// builtins for macOS where clang has them. Written from clang's driver;
+/// never run on macOS (#1199).
+public struct AppleLinkFiles {
+    public let sdk: String
+    public let sdkVersion: String?
+    public let builtins: String?
+
+    public init(sdk: String, sdkVersion: String?, builtins: String?) {
+        self.sdk = sdk
+        self.sdkVersion = sdkVersion
+        self.builtins = builtins
+    }
+
+    /// The SDK given, else SDKROOT's, else the Command Line Tools' or
+    /// Xcode's; none where none is, which leaves the link to clang.
+    public static fn find(_ given: String?, _ target: NativeTarget) -> AppleLinkFiles? {
+        var candidates: String[] = []
+        if let sdk = given {
+            candidates.append(sdk)
+        }
+
+        if let sdk = Environment.variable("SDKROOT"), !sdk.isEmpty {
+            candidates.append(sdk)
+        }
+
+        candidates.append("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+        candidates.append("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk")
+        guard let sdk = candidates.first(where: { Directory.exists(Path.join($0, "usr/lib")) }) else {
+            return none
+        }
+
+        let settings = try? File.read(Path.join(sdk, "SDKSettings.json"))
+        let version = settings.flatMap { LlvmCompile.quoted($0, "Version") }
+        let builtins = NativeBuild.clangsBuiltins(target).flatMap { File.exists($0) ? $0 : none }
+        return AppleLinkFiles(sdk: sdk, sdkVersion: version, builtins: builtins)
+    }
+}

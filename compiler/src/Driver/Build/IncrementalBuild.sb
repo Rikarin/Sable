@@ -222,7 +222,7 @@ struct BuildSettings {
                 "debug-assertions=\(IncrementalBuild.capital(debugAssertions))",
                 "optimised-program=\(IncrementalBuild.capital(optimisedProgram))",
                 "clang=\(clang.joined(separator: " "))",
-                "cc=\(CacheKey.checksum(NativeObjects.compilerIdentity))",
+                "llvm=\(LlvmLibrary.identity)",
             ]
             if plugin {
                 options.append("plugin=True")
@@ -594,7 +594,7 @@ final class BuildUnit {
 /// laid out, or why not. 'alone': the unit reported, alone, what the whole
 /// program's compilation may not: compile the program whole.
 struct LoweredUnit {
-    let ir: String?
+    let ir: EmittedIr?
     let abi: String
     let errors: String[]
     var alone: Bool = false
@@ -630,7 +630,7 @@ struct LoweredUnit {
         }
     }
 
-    init(_ ir: String?, _ abi: String, _ errors: String[], alone: Bool = false) {
+    init(_ ir: EmittedIr?, _ abi: String, _ errors: String[], alone: Bool = false) {
         self.ir = ir
         self.abi = abi
         self.errors = errors
@@ -657,10 +657,10 @@ struct LoweredUnit {
 struct IncrementalBuild {
     static let toolchainHash: OnceCell<String> = OnceCell()
 
-    /// The toolchain's identity: the compiler's own, the C compiler's
-    /// version, and the machine's. Worked out once, by whichever thread
+    /// The toolchain's identity: the compiler's own, LLVM's library's, and
+    /// the machine's. Worked out once, by whichever thread
     /// asks first (the C#'s Lazy).
-    static var toolchain: String => IncrementalBuild.toolchainHash.getOrInit({ IncrementalBuild.hash(CompilerIdentity.current + NativeObjects.compilerIdentity + "\(Library.hostOs())|\(Library.hostArch())") })
+    static var toolchain: String => IncrementalBuild.toolchainHash.getOrInit({ IncrementalBuild.hash(CompilerIdentity.current + LlvmLibrary.identity + "\(Library.hostOs())|\(Library.hostArch())") })
 
     /// Format version of the cache: bump when what is cached, or how it is
     /// keyed, changes meaning.
@@ -921,17 +921,15 @@ struct IncrementalBuild {
 
         let target = settings.native.targetOrHost
         let emitting = BuildTimings.start(timings)
-        let llvmIr = settings.debugDirectory != none
-            ? LlvmEmitter.emitWithDebugInfo(silModule, settings.debugDirectory!, target: target, optimised: settings.optimise, sources: Pipeline.embedded)
-            : LlvmEmitter.emit(silModule, target: target)
+        let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: settings.debugDirectory, target: target, optimised: settings.optimise, sources: settings.debugDirectory != none ? Pipeline.embedded : none)
         BuildTimings.end(timings, "emit", emitting)
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
         let clang = BuildTimings.start(timings)
         var native = NativeBuildResult(false, "")
         if let kind = settings.library {
-            native = NativeBuild.buildLibrary(llvmIr, executable, kind, settings.native, cache: cache)
+            native = NativeBuild.buildLibrary(emitted, executable, kind, settings.native, cache: cache)
         } else {
-            native = NativeBuild.build(llvmIr, executable, settings.native, cache: cache)
+            native = NativeBuild.build(emitted, executable, settings.native, cache: cache)
         }
 
         BuildTimings.end(timings, "clang", clang)
@@ -1586,7 +1584,7 @@ struct IncrementalBuild {
                     }
 
                     var printed = BuildOutcome(true, [], "ir", 0, 0)
-                    printed.ir = lowered.ir!
+                    printed.ir = lowered.ir!.text
                     return printed
                 }
 
@@ -1633,7 +1631,7 @@ struct IncrementalBuild {
                     let asks = lowered.asks
                     let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
                     clangs.start(name, library: true, waitsForTasks: true) {
-                        kept.write(abi, asks, roots, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: name) }, target, files)
+                        kept.write(abi, asks, roots, { temporary in LlvmCompile.compile(ir, temporary, native, unit: name) }, target, files)
                     }
                 } else {
                     _ = try? File.write(unit.abiPath, lowered.abi)
@@ -1648,7 +1646,7 @@ struct IncrementalBuild {
 
                     let native = settings.native
                     let path = unit.objectPath
-                    clangs.start(name, library: false) { NativeObjects.compileIr(ir, path, native, unit: name) }
+                    clangs.start(name, library: false) { LlvmCompile.compile(ir, path, native, unit: name) }
                 }
             }
 
@@ -1696,7 +1694,7 @@ struct IncrementalBuild {
 
         // The runtime, as an archive of its own.
         started = BuildTimings.start(timings)
-        let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(target)), cache, profile: settings.profile)
+        let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(settings.native)), cache, profile: settings.profile)
         BuildTimings.end(timings, "clang (wait)", started)
         if !runtime.result.succeeded {
             let failed = NativeBuild.explained(runtime.result, settings.native)
@@ -1730,11 +1728,13 @@ struct IncrementalBuild {
             }
 
             names.append(own[0].name)
-            let glue = LlvmEmitter.pluginGlue(manifest, names, target)
-            let gluePath = Path.join(objects, "plugin-" + IncrementalBuild.hash(glue).slice(from: 0, to: 16) + (target.platform == .Windows ? ".obj" : ".o"))
+            let glue = LlvmEmitter.pluginGlueUnit(manifest, names, target)
+            let gluePath = Path.join(objects, "plugin-" + IncrementalBuild.hash(glue.key).slice(from: 0, to: 16) + (target.platform == .Windows ? ".obj" : ".o"))
             var compiledGlue = NativeBuildResult(true, "")
             if !File.exists(gluePath) {
-                compiledGlue = NativeObjects.compileIr(glue, gluePath, settings.native, unit: "plugin")
+                compiledGlue = LlvmCompile.compile(glue.ir, gluePath, settings.native, unit: "plugin")
+            } else {
+                glue.ir.discard()
             }
 
             if !compiledGlue.succeeded {
@@ -2538,11 +2538,10 @@ struct IncrementalBuild {
         // text in the debug information, the same for every program.
         started = BuildTimings.start(timings)
         let target = settings.native.targetOrHost
-        let ir = settings.debugDirectory != none
-            ? LlvmEmitter.emitWithDebugInfo(silModule, library ? LibraryUnit.debugDirectory : settings.debugDirectory!, target: target, optimised: settings.optimise, sources: embedded)
-            : LlvmEmitter.emit(silModule, target: target)
+        let debugDirectory = settings.debugDirectory != none ? library ? LibraryUnit.debugDirectory : settings.debugDirectory : none
+        let ir = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: settings.optimise, sources: embedded)
         BuildTimings.end(timings, "emit", started)
-        timings?.count("IR emitted (KB)", by: ir.utf8Count / 1024)
+
         // Every type's metadata with its fields, not only a class's (#1145).
         if silModule.fieldDescriptors {
             timings?.count("units whose metadata carries fields")
@@ -2655,7 +2654,7 @@ struct IncrementalBuild {
         let program = SourceFile("warm.sb", .parse(text.build(), options))
         let trees = Library.forProgram([program], options)
         let unit = LibraryUnit(cache, IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, trees, "none"), settings.profile, "std", target)
-        let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(target)), cache, profile: settings.profile)
+        let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(settings.native)), cache, profile: settings.profile)
         if !runtime.result.succeeded {
             return .failed([NativeBuild.explained(runtime.result, settings.native).report])
         }
@@ -2687,7 +2686,7 @@ struct IncrementalBuild {
         let ir = lowered.ir!
         let native = settings.forLibrary.native
         let face = IncrementalBuild.interfaceFiles(IncrementalBuild.interfaceOf(compilation, "std", trees, lowered, settings, program.options), trees, program.options, lowered: compilation)
-        let written = unit.write(lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), { temporary in NativeObjects.compileIr(ir, temporary, native, unit: "std") }, target, face)
+        let written = unit.write(lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), { temporary in LlvmCompile.compile(ir, temporary, native, unit: "std") }, target, face)
         if !written.succeeded {
             return .failed(["internal error: compiling the standard library failed:\n\(written.output)"])
         }
@@ -2835,13 +2834,14 @@ struct IncrementalBuild {
             registrations = []
         }
 
-        let ir = LlvmEmitter.describersStart(registrations, library: library)
-        let path = Path.join(objects, IncrementalBuild.hash("\(NativeObjects.flags(settings.native))\n\(ir)") + ".describers.o")
+        let ir = LlvmEmitter.describersUnit(registrations, library: library, settings.native.targetOrHost)
+        let path = Path.join(objects, IncrementalBuild.hash("\(NativeObjects.flags(settings.native))\n\(ir.key)") + ".describers.o")
         if File.exists(path) {
+            ir.ir.discard()
             return (result: NativeBuildResult(true, ""), path: path)
         }
 
-        return (result: NativeObjects.compileIr(ir, path, settings.native, unit: "describers"), path: path)
+        return (result: LlvmCompile.compile(ir.ir, path, settings.native, unit: "describers"), path: path)
     }
 
     /// A type two units laid out differently, or none when they all agree.

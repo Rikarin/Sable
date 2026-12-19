@@ -66,6 +66,14 @@ struct CompletionMemory {
 
 /// A symbol offered, ranked; 'importing' names the module whose import the
 /// item adds, for a symbol not yet in scope.
+/// What a keyword's item says besides its label: its kind, detail and
+/// documentation (an attribute's, a derivable protocol's).
+struct KeywordDetail {
+    let kind: Int
+    let detail: String
+    let documentation: String?
+}
+
 struct Offer {
     let symbol: Symbol
     let rank: Int
@@ -402,11 +410,225 @@ extension LanguageServer {
     /// Whether a symbol names a type.
     static fn isType(_ symbol: Symbol) -> Bool => symbol is TypeSymbol || symbol is AliasSymbol
 
+    /// The modifiers a declaration may have before its keyword.
+    static var declarationModifiers: String[] =>
+        ["public", "private", "internal", "package", "open", "static", "final", "abstract", "override", "mutating", "nonmutating", "unsafe", "async", "lazy",
+            "weak", "unowned", "indirect", "nonisolated", "required", "convenience", "using"]
+
+    /// The attributes that may go where the caret is (#1240), each with
+    /// what its item says: before 'struct' those for a struct, before 'fn'
+    /// those for a function, and so on (after '@', on the line after it
+    /// too); where no declaration is written
+    /// after it yet, those of any declaration of a file's top level, or
+    /// of a type's members. The compiler's, then the generators' the file
+    /// may use: the standard library's its imports make visible, and its
+    /// package's and dependencies' ('sets'), with their documentation.
+    static fn attributeOffers(_ root: SyntaxNode, _ bytes: U8[], _ start: Int, _ offset: Int, _ sets: GeneratorSet[], afterAt: Bool) -> (name: String, detail: KeywordDetail)[] {
+        var targets = Compilation.attributeTargets(inMember: LanguageServer.braceDepth(bytes, start) > 0)
+        if let next = LanguageServer.declarationAfter(root, bytes, offset, lines: afterAt ? 1 : 0), let wanted = Compilation.attributeTargets(ofKeyword: next) {
+            targets = wanted
+        }
+
+        var offers: (name: String, detail: KeywordDetail)[] = []
+        for (name, place) in Compilation.knownAttributes(on: targets) {
+            offers.append((name: name, detail: KeywordDetail(kind: 14, detail: "attribute of \(place)", documentation: none)))
+        }
+
+        let (declarations, members) = Compilation.generatorAttributeTargets
+        for generatorSet in sets {
+            for generator in generatorSet.generators {
+                var names: String[] = []
+                if (targets & declarations) != 0 {
+                    names.append(generator.name)
+                    names.append(contentsOf: generator.with)
+                }
+
+                if (targets & members) != 0 {
+                    names.append(contentsOf: generator.members)
+                }
+
+                let documentation = SymbolDisplay.docComment(generator.declaration.node)
+                for name in names where !name.isEmpty && !offers.contains(where: { $0.name == name }) {
+                    let from = generatorSet.isLibrary ? "the standard library" : "package '\(generatorSet.packageName)'"
+                    offers.append((name: name, detail: KeywordDetail(kind: 14, detail: "generator '\(generator.name)' of \(from)", documentation: documentation)))
+                }
+            }
+        }
+
+        return offers
+    }
+
+    /// The keyword of the declaration that starts after an offset, past
+    /// its modifiers and other attributes; none where none does.
+    static fn declarationAfter(_ root: SyntaxNode, _ bytes: U8[], _ offset: Int, lines allowed: Int) -> String? {
+        // Past the name the caret is in, what follows it at once included.
+        var at = root.token(at: offset)
+        while let token = at, token.span.start < offset || token.span.length == 0 || (token.span.start == offset && (token.kind as SableKind) == .IdentifierToken) {
+            if (token.kind as SableKind) == .EndOfFile {
+                return none
+            }
+
+            at = token.next
+        }
+
+        // A declaration past a blank line is not the attribute's; where no
+        // '@' is written yet, only one on the caret's line is.
+        if let first = at {
+            var lines = 0
+            for i in offset..<first.span.start.min(other: bytes.count) where bytes[i] == 0x0A {
+                lines += 1
+            }
+
+            if lines > allowed {
+                return none
+            }
+        }
+
+        var depth = 0
+        var attribute = false
+        while let token = at {
+            let kind = token.kind as SableKind
+            let word = token.text
+            at = token.next
+            if kind == .EndOfFile {
+                return none
+            }
+
+            // Another attribute: '@name', and its arguments.
+            if kind == .AtToken {
+                attribute = true
+                continue
+            }
+
+            if attribute {
+                if kind == .OpenParenToken {
+                    depth += 1
+                } else if kind == .CloseParenToken {
+                    depth -= 1
+                }
+
+                if depth <= 0 && kind != .AtToken && (at.map({ ($0.kind as SableKind) != .OpenParenToken }) ?? true) {
+                    attribute = false
+                }
+
+                continue
+            }
+
+            if LanguageServer.declarationModifiers.contains(word) {
+                continue
+            }
+
+            return Compilation.attributeTargets(ofKeyword: word) != none ? word : none
+        }
+
+        return none
+    }
+
+    /// How many braces are open before an offset.
+    static fn braceDepth(_ bytes: U8[], _ offset: Int) -> Int {
+        var depth = 0
+        for i in 0..<offset.min(other: bytes.count) {
+            if bytes[i] == 0x7B {
+                depth += 1
+            } else if bytes[i] == 0x7D && depth > 0 {
+                depth -= 1
+            }
+        }
+
+        return depth
+    }
+
+    /// Inside '@derive(…)', where a name starts at 'start': what the type
+    /// after it can derive (Compilation.derivableNames), but those written
+    /// already; none anywhere else.
+    static fn deriveCompletion(_ root: SyntaxNode, _ bytes: U8[], _ start: Int, _ offset: Int) -> String[]? {
+        // Back over the names written, to '(' after '@derive'.
+        var at = start - 1
+        var written: String[] = []
+        var end = start
+        while at >= 0 {
+            let b = bytes[at]
+            if b == 0x28 {
+                if at + 1 < end {
+                    written.append(.fromUtf8Lossy(bytes[(at + 1)..<end]))
+                }
+
+                break
+            }
+
+            if !(Analysis.isWordByte(b) || b == 0x2C || LanguageServer.isSpaceByte(b) || b == 0x0A || b == 0x0D) {
+                return none
+            }
+
+            if !Analysis.isWordByte(b) {
+                if at + 1 < end {
+                    written.append(.fromUtf8Lossy(bytes[(at + 1)..<end]))
+                }
+
+                end = at
+            }
+
+            at -= 1
+        }
+
+        let word = "@derive".utf8Bytes()
+        if at < word.count {
+            return none
+        }
+
+        for k in 0..<word.count where bytes[at - word.count + k] != word[k] {
+            return none
+        }
+
+        // The type it is on: after the list, its other attributes and
+        // modifiers; '@flags' before it or after.
+        var keyword = ""
+        var flags = false
+        var back = root.token(at: at - word.count)?.previous
+        var stepsBack = 0
+        while let each = back, stepsBack < 200 {
+            let kind = each.kind as SableKind
+            if kind == .CloseBraceToken || kind == .OpenBraceToken || kind == .SemicolonToken || Compilation.attributeTargets(ofKeyword: each.text) != none {
+                break
+            }
+
+            if each.text == "flags", let previous = each.previous, (previous.kind as SableKind) == .AtToken {
+                flags = true
+            }
+
+            back = each.previous
+            stepsBack += 1
+        }
+
+        var token = root.token(at: offset)
+        var steps = 0
+        while let each = token, steps < 200 {
+            let kind = each.kind as SableKind
+            if kind == .EndOfFile || kind == .OpenBraceToken {
+                break
+            }
+
+            if each.span.start >= offset && each.text == "flags", let previous = each.previous, (previous.kind as SableKind) == .AtToken {
+                flags = true
+            }
+
+            if each.span.start >= offset, Compilation.attributeTargets(ofKeyword: each.text) != none {
+                keyword = ["struct", "union", "enum", "class", "actor", "protocol", "extension"].contains(each.text) ? each.text : ""
+                break
+            }
+
+            token = each.next
+            steps += 1
+        }
+
+        return Compilation.derivableNames(for: keyword, flags: flags).filter({ !written.contains($0) })
+    }
+
     /// The keywords offered at a place: those ranked before every name,
     /// and those after.
-    static fn placeKeywords(_ place: CompletionPlace, _ compilation: Compilation, _ root: SyntaxNode, _ start: Int) -> (leading: String[], trailing: String[]) {
+    static fn placeKeywords(_ place: CompletionPlace, _ compilation: Compilation, _ root: SyntaxNode, _ start: Int, _ offered: String[]) -> (leading: String[], trailing: String[]) {
         var attributes: String[] = []
-        for name in Compilation.knownAttributeNames {
+        for name in offered {
             attributes.append("@" + name)
         }
 
@@ -418,7 +640,7 @@ extension LanguageServer {
             case .Statement  => leading = LanguageServer.statementKeywords
             case .Expression => trailing = LanguageServer.expressionKeywords
             case .Type       => trailing = LanguageServer.typeKeywords
-            case .Attribute  => leading = Compilation.knownAttributeNames
+            case .Attribute  => leading = offered
             case .Anywhere   => trailing = LanguageServer.keywords
         }
 
@@ -606,6 +828,7 @@ extension LanguageServer {
         var keywords = true
         var leading: String[] = []
         var trailing: String[] = []
+        var described: Dictionary<String, KeywordDetail> = [:]
         let dot = start > 0 ? SemanticModel.findTokenAt(root, start - 1) : none
         if let found = dot, found.kind == SableKind.DotToken.raw || found.kind == SableKind.QuestionDotToken.raw {
             keywords = false
@@ -618,12 +841,34 @@ extension LanguageServer {
                     LanguageServer.addStatics(context.model, expected, &items)
                 }
             }
+        } else if let derived = LanguageServer.deriveCompletion(root, bytes, start, offset) {
+            // '@derive(|': what the type can derive (#1240).
+            keywords = false
+            leading = derived
+            for name in derived {
+                described[name] = KeywordDetail(kind: 8, detail: "@derive(\(name))", documentation: none)
+            }
         } else {
             // What may begin where the caret is (#1237): only that is
             // offered, the keywords that start a declaration or a statement
-            // first where one starts.
+            // first where one starts; of the attributes, those the
+            // declaration after the caret takes (#1240).
             let place = LanguageServer.completionPlace(root, bytes, start)
-            let offered = LanguageServer.placeKeywords(place, context.analysis.compilation, root, start)
+            var attributes: String[] = []
+            if place == .Attribute || place == .Member || place == .TopLevel {
+                var sets = LibraryGenerators.visibleTo([document.file])
+                if let project = snapshot.layout.project(snapshot.keyOf(document)) {
+                    sets.append(contentsOf: project.generatorSets)
+                }
+
+                for (name, detail) in LanguageServer.attributeOffers(root, bytes, start, offset, sets, afterAt: place == .Attribute) {
+                    attributes.append(name)
+                    described[name] = detail
+                    described["@" + name] = detail
+                }
+            }
+
+            let offered = LanguageServer.placeKeywords(place, context.analysis.compilation, root, start, attributes)
             leading = offered.leading
             trailing = offered.trailing
             keywords = false
@@ -658,7 +903,7 @@ extension LanguageServer {
             trailing = LanguageServer.keywords
         }
 
-        let list = LanguageServer.completionList(document, start, offset, typedName, items, labels, leading, trailing, useSnippets, id)
+        let list = LanguageServer.completionList(document, start, offset, typedName, items, labels, leading, trailing, useSnippets, id, described)
 
         // Until the library's index is built, what a module not imported
         // gives is not offered yet: the editor is to ask again (#1202).
@@ -1297,7 +1542,7 @@ extension LanguageServer {
     }
 
     static fn completionList(_ document: LspDocument, _ start: Int, _ offset: Int, _ typedName: String, _ symbols: Offer[], _ labels: String[], _ leading: String[],
-        _ trailing: String[], _ snippets: Bool, _ id: Int) -> JsonValue {
+        _ trailing: String[], _ snippets: Bool, _ id: Int, _ described: Dictionary<String, KeywordDetail> = [:]) -> JsonValue {
         let range = Lsp.range(document.lines.rangeOf(TextSpan(start: start, length: offset - start)))
         var items: JsonValue[] = []
         var incomplete = false
@@ -1319,7 +1564,7 @@ extension LanguageServer {
         // The keywords that begin what goes where the caret is, before any
         // name, in the order they are listed.
         for (index, keyword) in leading.enumerated() {
-            LanguageServer.addKeyword(&items, keyword, "#" + LanguageServer.sortText(index), typedName, range)
+            LanguageServer.addKeyword(&items, keyword, "#" + LanguageServer.sortText(index), typedName, range, described[keyword])
         }
 
         for (index, offer) in symbols.enumerated() {
@@ -1381,7 +1626,7 @@ extension LanguageServer {
 
     /// A keyword offered, if it matches what is typed; an attribute is
     /// written '@name', and matched by its name.
-    static fn addKeyword(_ items: inout JsonValue[], _ keyword: String, _ sortText: String, _ typedName: String, _ range: JsonValue) {
+    static fn addKeyword(_ items: inout JsonValue[], _ keyword: String, _ sortText: String, _ typedName: String, _ range: JsonValue, _ detail: KeywordDetail? = none) {
         var name = keyword
         var attribute = false
         if keyword.hasPrefix("@") {
@@ -1393,9 +1638,17 @@ extension LanguageServer {
             return
         }
 
-        var members = [member("label", text(keyword)), member("kind", integer(14))]
-        if attribute {
+        var members = [member("label", text(keyword)), member("kind", integer(detail?.kind ?? 14))]
+        if let known = detail {
+            members.append(member("detail", text(known.detail)))
+            if let documentation = known.documentation {
+                members.append(member("documentation", object([member("kind", text("markdown")), member("value", text(documentation))])))
+            }
+        } else if attribute {
             members.append(member("detail", text("attribute")))
+        }
+
+        if attribute {
             members.append(member("filterText", text(name)))
         }
 

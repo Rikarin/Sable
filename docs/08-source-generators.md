@@ -80,7 +80,9 @@ cached on that declaration alone. A *package generator* sees all of them at
 once, for output that needs the whole set: a table of routes, a registry of
 services, a list of commands. It runs when at least one declaration carries
 its attribute. With `@generator("name", always: true)`, it runs for every
-package that can see it, even one with no such declaration. That is how a
+package that can see it, even one with no such declaration, as long as the
+package has a file that declares a module for its output to go in: not for a
+package of generators alone, its own included. That is how a
 generator adds code unconditionally, such as helper types its other output
 uses, or types generated from input files (§8.3). With `@generator("name",
 with: ["other"])`, it is also given the declarations that carry `@other`, and

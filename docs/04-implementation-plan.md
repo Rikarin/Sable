@@ -725,7 +725,7 @@ what it took is given back — destroyed, its chunks freed, the bump pointer
 restored. `r.toOwned()` copies what a reference refers to out into a
 value of its own (`OwnedCopy` in the binder); what `alloc` gives writes,
 so a growable array or any container is held in a region —
-`let tokens = arena.alloc(Token[>..]())`, appended to, passed `inout`,
+`let tokens = arena.alloc(Token[]())`, appended to, passed `inout`,
 refused past the region's end or a reset — and its elements are in the
 region's memory (runtime/arrays.c's region arrays, #312): an array moved
 into a region by `alloc` is made the region's, its header still counted on
@@ -760,7 +760,7 @@ threads.
 - Relative references: `&<u32>`, `&<u16 in pool>`, null-as-zero.
 - Variant-sized unions (`union X..`): per-value sizing, sequential arrays,
   no in-place case change.
-- The array family (`T[k] T[] T[..k] T[>..] T[>..<] T[:]`).
+- The array family (`T[] T[k] T[..k] T[:]`).
 - `Bytes.of` / `fromBytes` with full validation of framing, tags, lengths and
   every relative link.
 - In-place construction: a value is built at its final destination, never
@@ -776,7 +776,7 @@ wanted. An `@inline_layout` struct is a block: one counted object holding
 the value's bytes, copied on write. Fixed-size fields come first, packed,
 at offsets the compiler knows; then each variable-size field in
 declaration order — `T[..k]` with its count in the fewest bytes its bound
-needs, `T[>..]` with a LEB128 count, then the elements, nested inline
+needs, `T[]` with a LEB128 count, then the elements, nested inline
 structs in place. Everything inside is reached through views
 (`$*inline Order`): a field, an element, a loop's element are views into
 their owner, never copies. `T&<u32>?` and `T&<u16>?` are signed offsets
@@ -1187,7 +1187,7 @@ allocations stay as they are; reuse across frames would be its own change.
 - [x] `@inline_layout` reproduces the Goose order-record result: a nested
       record in **0 allocations**, within 20% of Goose's byte count — the
       order of docs/02 §2.5 (`id: U64`, `customer: U8[..32]`,
-      `lines: OrderLine[>..]`, `parent: Order&<u32>?`) for customer "Ann"
+      `lines: OrderLine[]`, `parent: Order&<u32>?`) for customer "Ann"
       with one line is 26 bytes against Goose's 29, and building it, reading
       it and totalling it allocates nothing (`SABLE_STATS`: allocations 0);
       `benchmarks/programs/orders` builds a million of them with 2,000
@@ -1371,7 +1371,7 @@ Order of construction:
 ```
 Sable.Core         primitives, Optional, Outcome, String, Array family,
                    Comparable/Hashable/Equatable, iteration protocols
-Sable.Collections  List, Dictionary, Set, Deque, OrderedDictionary, PriorityQueue, InlineArray, SmallVec
+Sable.Collections  Dictionary, Set, Deque, OrderedDictionary, PriorityQueue, SmallVec
 Sable.Text         unicode, formatting, parsing, regex
 Sable.Math         fixed/float math, SIMD vectors, random
 Sable.IO           File, Directory, Stream, Path, stdin/stdout
@@ -1441,7 +1441,7 @@ Written so far (`tests/Sable.CodeGen.Tests/LibraryTests.cs`):
   `escapedHtml`. (Since removed: the string functions are String's own
   members, and `format`/`formatted` gave way to interpolation's format
   specs, `"\(x:.2f)"`; `escapedHtml`, `parseInt` and `TextBuilder` stay.)
-- `Sable.Collections`: `Stack`, `Queue`, `Set` (a `[Element: Bool]`
+- `Sable.Collections`: `Stack`, `Queue` (since removed, #1168: `Deque` does it), `Set` (a `[Element: Bool]`
   underneath, iterating in insertion order; the `HashMap` that was here
   became the built-in dictionary, docs/06 "Dictionaries and hashing"), `Deque` (a ring
   buffer of optional slots, so a removed element is released at once),
@@ -1590,8 +1590,8 @@ and whose ``static async fn `yield`()`` lets the queue run (it is made by
 `spawn` alone: its `init` is private, and a private initialiser is now
 enforced). Inline layout's are in `InlineLayout.sb`: `union Decoded<Value>
 { Ok(value: Value), Invalid(why: String) }`; `protocol InlineLayout { static
-fn fromBytes(_ bytes: U8[>..]) -> Decoded<Self> }`; and `Bytes.of<T:
-InlineLayout>(_ value: T) -> U8[>..]`. The conformance is synthesised the way
+fn fromBytes(_ bytes: U8[]) -> Decoded<Self> }`; and `Bytes.of<T:
+InlineLayout>(_ value: T) -> U8[]`. The conformance is synthesised the way
 `@derive`'s are (`Compilation.InlineLayout.cs`): once every type is declared,
 an `@inline_layout` struct gets the requirement, `Self` substituted, as its
 `fromBytes`, and `InlineLayout` in its base list; SIL lowering writes the
@@ -1614,11 +1614,10 @@ and `SilGen`'s `CoreMethod`, `RuntimeCall`, the string and character cases
 of `ComputedProperty`, the `print` special case and `MakeOptional`.
 
 The array family followed, once a declaration could range over every
-array: `extension<Element> Element[>..] { … }` (SYNTAX.md §11) declares its
+array: `extension<Element> Element[] { … }` (SYNTAX.md §11) declares its
 parameters after the keyword, since an array has no name to write them
-after. Each kind is extended on its own (`T[]`, `T[..]`, `T[>..]`,
-`T[>..<]`), and what `T[:]` declares every kind has, as every array can be
-viewed as a slice. The members belong to an unnamed type made for the
+after. Each kind is extended on its own (`T[]`, `T[..]`), and what
+`T[:]` declares every kind has, as every array can be viewed as a slice. The members belong to an unnamed type made for the
 extension, generic over its parameters and holding the array it extends;
 inside, `self` is that array, and looking a member up on an array matches it
 against each extension's array and substitutes what it finds, constraints
@@ -1655,7 +1654,7 @@ and the same files, byte for byte, with nothing leaked. Writing it found:
 default arguments were checked but never passed (now filled in by the
 binder, bound where the callee is declared, and a label may skip
 defaulted parameters); string ordering (`a < b`) did not lower; `[]` as
-an argument had no type; `HashMap<String, String[>..]>()` parsed as
+an argument had no type; `HashMap<String, String[]>()` parsed as
 comparisons; a conditional could not be broken before its `?`; and
 String's hash overflowed past a dozen characters.
 
@@ -2757,7 +2756,7 @@ evaluation as `sil: constants`.
       the plan allows. The array family's members (`count`, `isEmpty`,
       `contains`, `slice`, `append`, `removeLast`, `clear`, and bytes'
       `toString`) are Sable too, in `lib/Sable.Core/Array.sb`, by array extensions,
-      `extension<Element> Element[>..] { … }` (SYNTAX.md §11), which range
+      `extension<Element> Element[] { … }` (SYNTAX.md §11), which range
       over every element type. So are `Region.alloc`, `Task` (`spawn`, the async getter
       `value`, `yield`), `Decoded`, `Bytes.of` and the `InlineLayout`
       protocol `fromBytes` comes from, in `Runtime.sb`,

@@ -45,7 +45,7 @@ fn area{n}(_ s: Shape{n}) -> Int {{
 /// Adds numbers up, keeping each.
 public class Counter{n} {{
     var total: Int = 0
-    var seen: Int[>..] = []
+    var seen: Int[] = []
 
     public init() {{ }}
 
@@ -62,7 +62,7 @@ public class Counter{n} {{
 }}
 
 /// The largest of the values, or none.
-fn largest{n}<T: Comparable>(_ xs: T[>..]) -> T? {{
+fn largest{n}<T: Comparable>(_ xs: T[]) -> T? {{
     if xs.count == 0 {{
         return none
     }}
@@ -75,8 +75,8 @@ fn largest{n}<T: Comparable>(_ xs: T[>..]) -> T? {{
     return best
 }}
 
-fn build{n}(_ count: Int) -> Item{n}[>..] {{
-    var items: Item{n}[>..] = []
+fn build{n}(_ count: Int) -> Item{n}[] {{
+    var items: Item{n}[] = []
     var i = 0
     while i < count {{
         items.append(Item{n} {{ id: i, label: "item \\(i) of {n}", score: i * 3 + {u} }})
@@ -92,13 +92,13 @@ public fn run{n}(_ seed: Int) -> Int {{
     for item in items {{
         counter.add(item.score + item.label.count)
     }}
-    let shapes: Shape{n}[>..] = [.Dot(x: seed % 11), .Line(length: {u}), .Box(width: 2, height: seed % 5)]
+    let shapes: Shape{n}[] = [.Dot(x: seed % 11), .Line(length: {u}), .Box(width: 2, height: seed % 5)]
     var total = counter.sum() + counter.count
     for s in shapes {{
         total = total + area{n}(s)
     }}
     let scale = {{ (x: Int) -> Int in x * 2 + 1 }}
-    var ids: Int[>..] = []
+    var ids: Int[] = []
     for item in items {{
         ids.append(scale(item.id))
     }}

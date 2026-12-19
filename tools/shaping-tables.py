@@ -174,7 +174,7 @@ def vowel_constraints(ucd):
     lines.append(line)
     return (
         f"// {len(sequences)} sequences, each its length and its scalars.\n"
-        "let vowelConstraints: Int[>..] = [\n" + "".join("    " + l + "\n" for l in lines) + "]\n"
+        "let vowelConstraints: Int[] = [\n" + "".join("    " + l + "\n" for l in lines) + "]\n"
     )
 
 

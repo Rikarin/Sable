@@ -172,7 +172,7 @@ inline; anything else is boxed on the heap with ARC. This is Swift's layout and
 the three-word threshold is the right one empirically.
 
 **Variable-size types cannot be existentials.** An `@inline_layout` struct with
-a `T[>..]` field has no statically known size, so it cannot go in the inline
+a `T[]` field has no statically known size, so it cannot go in the inline
 buffer and cannot be boxed without copying to a fixed layout. This is a
 restriction the programmer sees as a diagnostic, and it is the price of Pillar 5.
 
@@ -446,7 +446,7 @@ The same rule sizes an inline array: the `k` of `T[k]` and `T[..k]` is a
 literal, a value parameter, or a constant or integer arithmetic the compiler
 works out as it reads the type (`Int[..maxDepth]`, `U8[Platform.vectorBytes * 2]`),
 and is above zero. Anything else is S3422, never a quiet change of kind to
-`T[]` or `T[..]`.
+`T[]`; so is `T[..]` with none, outside an array extension.
 
 `~Copyable` is the opt-out that lets a generic container hold move-only types:
 
@@ -456,12 +456,12 @@ struct Box<T: ~Copyable> { private var value: T }
 
 `~Copyable` lifts the requirement; it does not ask for its opposite. A
 function, type or extension whose parameter says it takes copyable types as
-well: `extension<Element: ~Copyable> Element[>..]` gives its members to an
-`Int[>..]` as to a `File[>..]`. An extension of a named type says it of the
+well: `extension<Element: ~Copyable> Element[]` gives its members to an
+`Int[]` as to a `File[]`. An extension of a named type says it of the
 type's own parameter, `extension Box where T: ~Copyable`, which the type must
 already let be move-only (S3203). Of two members alike, one in an extension
 that says `~Copyable` and one in an extension that says nothing of it
-(`extension<Element> Element[>..]` beside the first, or `extension Box`
+(`extension<Element> Element[]` beside the first, or `extension Box`
 beside `extension Box where T: ~Copyable`), a call on a copyable element
 takes the second, which asks more of it, and a call on a move-only one the
 first, written for it.
@@ -737,7 +737,7 @@ members, not conformances — SYNTAX.md §11):
   is (docs/02 §2.5), and called on a range of one, `xs[1..<4].sort()`, or
   passed one inout, `f(&xs[^3...])`, changes those elements (SYNTAX.md §5,
   "A range of an array as a place"). The non-mutating pairs (`reversed()`,
-  `sorted()`) give a `T[>..]`. Sorting is the arrays' own: there are no free
+  `sorted()`) give a `T[]`. Sorting is the arrays' own: there are no free
   `sort` and `sorted` functions.
 - **An array of one element type** may have members of its own that a
   generic one has too, and they are chosen over the generic ones where both
@@ -760,19 +760,21 @@ members, not conformances — SYNTAX.md §11):
   `Int[4]` and `Int[5]` are different types, and generic code that holds
   one (`T[4]`) is copied for each element type, as code over a value
   parameter is (docs/06 §6.2). An inline array takes at most 64 KiB (S7004).
-- **`T[>..]` grows at its end**: `append`, `append(contentsOf:)`,
-  `reserveCapacity`, `capacity`, and, at the end, `removeLast` and `clear`.
-  It also puts in or takes out one element anywhere, `insert(_:at:)` and
-  `remove(at:)`, moving every element after the place up or down one.
-  `T[>..<]` has the same.
-- **The rest of editing in the middle** — `insert(contentsOf:at:)`,
-  `removeAll(where:)`, `retain(where:)`, `dedup()`, `truncate(to:)`,
-  `drain`, `replaceSubrange`, `swapRemove(at:)` — is `List<Element>`'s
-  (Sable.Collections), a value that holds a `T[>..]` and converts to and
-  from one with no copy; its `insert(_:at:)` and `remove(at:)` are the
-  array's. (A growable array is a `RangeReplaceableCollection`,
-  so generic code can still replace a range of one: the protocol's default
-  `replaceSubrange` rebuilds the array, where List's moves elements in place.)
+- **`T[]`, the array on the heap, grows and shrinks**: `append`,
+  `append(contentsOf:)`, `reserveCapacity`, `capacity`, and, at the end,
+  `removeLast` and `clear`. It also puts in or takes out one element
+  anywhere, `insert(_:at:)` and `remove(at:)`, moving every element after
+  the place up or down one. It is an array literal's type where nothing
+  asks for another, so `var a = [8, 9]` can `append`; one that must not
+  change is a `let`.
+- **The rest of editing in the middle** is `T[]`'s too
+  (Array+Editing.sb): `insert(contentsOf:at:)`, `removeAll(where:)`,
+  `retain(where:)`, `dedup()`, `truncate(to:)`, `drain`,
+  `replaceSubrange`, `swapRemove(at:)`, `popLast()`, `shrinkToFit()` and
+  `init(capacity:)`, each moving the elements after the change as they
+  are, not copying them. A growable array is a `RangeReplaceableCollection`,
+  and its own `replaceSubrange` is what generic code over the protocol
+  calls, in place, not the protocol's default, which rebuilds.
 
 ---
 

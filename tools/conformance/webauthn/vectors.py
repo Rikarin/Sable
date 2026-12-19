@@ -70,7 +70,7 @@ def main():
         "// The root of every example's attestation certificates.",
         f'let attestationRoot: String = "{root}"',
         "",
-        "let webAuthnVectors: WebAuthnVector[>..] = [",
+        "let webAuthnVectors: WebAuthnVector[] = [",
     ]
     for name, values in found.items():
         lines.append("    WebAuthnVector {")

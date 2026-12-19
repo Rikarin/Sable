@@ -637,7 +637,7 @@ requirement changes the value there. A protocol's subscript requirement,
 of its indices is, and set as a mutating method of its indices and the new value: the table's entries hold its getter, and its setter for one `{ get set }`, in its
 place among the protocol's requirements; a settable property's setter is an entry after its getter.
 
-An array of a type parameter's values (`T[]`, `T[>..]`, `T[>..<]`) is a
+An array of a type parameter's values (`T[]`) is a
 buffer of them, as any array is: its object metadata — the element's size,
 and its copy and destroy — is made at run time from the element's type
 metadata (`sable_array_metadata`), once per element type, and the
@@ -717,7 +717,7 @@ reference passed as it is; any method may change self's fields. One whose
 stored fields hold its type parameters' values only behind references —
 arrays and slices of them, plain generic structs that do (`[Key: Int]`),
 other such classes — is laid out alike whatever its arguments (`Stack`,
-`Queue`, `Deque`, `OrderedDictionary`). One with no deinit may hold them by
+`Deque`, `OrderedDictionary`). One with no deinit may hold them by
 value too, laid out as an optional's or a tuple's fields are: its fields are
 where the class's metadata says (`sable_field_address`). That metadata is
 made at run time from the fields' and the type arguments' metadata
@@ -920,7 +920,7 @@ it is a type (`where T == Int`), and that it is the same as another (`where A
 == B`); any number of them together. The template of one that names a type is
 made of that instance, `Box<Int>` or `Two<B, B>`, as every instance that
 conforms is one. What a record cannot ask — something of an associated type
-(`where T.Item == Int`), a type made of another argument (`where A == B[>..]`),
+(`where T.Item == Int`), a type made of another argument (`where A == B[]`),
 a generic protocol, a class — an instance made at run time does not conform
 by; one whose type arguments are known as it is compiled does, a `Box<any
 R>` among them, which meets `where T: R` as an `any R` is taken for an `R`.
@@ -1040,7 +1040,7 @@ the order their names have, with a member said twice once
 (`sable_union_type`), and a value goes in, and is asked which it holds, by
 the member's metadata (`union_inject`, `union_case_metadata`,
 `union_case_payload`). An **array, slice or optional** of type parameters
-given where a conformance is required (`xs.map` of a `T[>..]`) has the
+given where a conformance is required (`xs.map` of a `T[]`) has the
 template table of the extension that conforms it ("Arrays, slices and
 optionals", above); so has a structural union of errors, known by `|`, whose
 entries ask which case a value holds and call the case's own.
@@ -1053,7 +1053,7 @@ recursion through it, S7003); and
 these it met (`2` also says each instance a unit makes).
 
 - *Value parameters, and what is laid out by them*: `SIMD<T, N>`,
-  `SIMDMask`, `ArrayVec<T, N>`, `SmallVec`, `T[=N]`. Their layout — a
+  `SIMDMask`, `SmallVec`, `T[=N]`. Their layout — a
   register, a frame's bytes — is what they are for; code that took it from
   metadata would be slower than the array it stands in for. A search of an
   array by vectors is among them, but every type it can be given is known
@@ -1395,14 +1395,11 @@ Sable.Core          ── always linked, no dependencies
   System.Version: OS, file and protocol versions of two to four numbers)
   and MemoryStatistics
 
-Sable.Collections   List Dictionary Set Deque OrderedDictionary
-                    PriorityQueue BitSet InlineArray SmallVec ArrayVec,
+Sable.Collections   Dictionary Set Deque OrderedDictionary
+                    PriorityQueue BitSet SmallVec,
                     SortedDictionary SortedSet (B-trees, range queries),
-                    LinkedList (an arena of nodes, constant-time handles,
-                    order-maintained comparable positions),
-                    FrozenDictionary FrozenSet, ImmutableList
-                    ImmutableDictionary ImmutableSet
-                    ImmutableSortedDictionary ImmutableSortedSet (below)
+                    OrderedSet, FrozenDictionary FrozenSet,
+                    WeakKeyDictionary (below)
 Sable.Collections.Archetypes
                     an entity component system's storage (below):
                     ColumnLayout (columns of run-time types in 16 KB
@@ -2200,10 +2197,11 @@ beside the collections (#598):
 - **Progress:** `Progress<T>`, a closure behind `report(_:)`, run on the
   thread that reports. There is no synchronisation context for it to post
   to, as .NET's has: the closure hands the value on where it must.
-- **Ignore-case comparers:** `Comparator<String>.ignoringCase()` and
-  `Hashing<String>.ignoringCase()` (Sable.Collections), both by
-  `compare(_:options: .IgnoringCase)`'s simple case folding. The hash
-  folds as it goes and allocates nothing for a key.
+- **Ignore-case comparers:** `Comparator<String>.ignoringCase()` orders,
+  and a key type of the program's own hashing by
+  `String.hashIgnoringCase(into:)` tells apart (Dictionary's doc comment has
+  one), both by `compare(_:options: .IgnoringCase)`'s simple case folding.
+  The hash folds as it goes and allocates nothing for a key.
 - **The default random source:** `ThreadRandomNumberGenerator`, each
   thread's xoshiro256** (.NET's `Random.Shared`'s algorithm), seeded from
   the system the first time the thread draws: every `random` function
@@ -2234,7 +2232,7 @@ what to measure; without one, its whole body is timed:
 ```sable ignore
 @bench(arguments: [64, 65536], tags: ["hash"])
 fn digest(_ b: Bencher, _ size: Int) {
-    let bytes = U8[>..](repeating: 7, count: size)
+    let bytes = U8[](repeating: 7, count: size)
     b.bytesPerIteration = size
     let last = b.iterate { Sha256.hash(bytes) }
     b.check("\(last.bytes[0])")
@@ -2362,7 +2360,7 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   `__snapshots__/<file>.<test>.<name>.snap` beside the test's file.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not
   there is a failure.
-- `forAll { (xs: Int[>..]) in … }` tries a body with a hundred arbitrary values,
+- `forAll { (xs: Int[]) in … }` tries a body with a hundred arbitrary values,
   small to large, the same each run unless a seed is given (docs/05 §5.1), and
   shows the simplest it does not hold of, with the seed that makes it again. A value is made from `Choices`, numbers drawn at random
   and kept; a failing one is shrunk by its choices rather than its value (as
@@ -2394,11 +2392,12 @@ through its `Sequence` conformance like any other type's. There is one hashed
 map; `Sable.Collections.HashMap` is gone, and `Set` (a value, with union,
 intersection and the subset tests, which use the hashes it keeps) is a
 dictionary to nothing underneath.
-`InlineArray<T, N>` is the built-in `T[N]` by that name, `ArrayVec<T, N>` holds
-up to `N` in a `T[..N]` and no more, and `SmallVec<T, N>` keeps `N` elements
-inline in a `T[..N]` before it moves to the heap. Inline arrays' elements are
-where the value is (docs/02 §2.5), so none of the three allocates within its
-room (`benchmarks/library/small-vec`).
+The built-in `T[N]` holds exactly `N` elements inline and `T[..N]` up to `N`
+and no more; `SmallVec<T, N>` keeps `N` elements inline in a `T[..N]` before
+it moves to the heap. Inline arrays' elements are where the value is (docs/02
+§2.5), so none of the three allocates within its room
+(`benchmarks/library/small-vec`). There is no `List`, `Stack`, `ArrayVec` or
+`InlineArray` type: the arrays are them (#1168).
 
 - **Layout.** An array of entries (key, value, the key's full hash) in the
   order keys were added, none where one was removed, and beside it an index:
@@ -2475,14 +2474,70 @@ protocol meets the requirement itself. Each type's own file
 (`Int.sb`, `U8.sb`, `F64.sb`, …) says only what differs: its limits and
 constants.
 
-### Frozen and persistent collections
+### The collections
 
-Two kinds of collection that do not change, in `Sable.Collections` (#26).
-Both are values. A list that is made once and read is neither's: that is an
-array, `T[>..]`, which is .NET's `ImmutableArray` and, while it is made, its
-builder.
+`Sable.Collections` gives one type for each capability the built-in arrays
+and `[Key: Value]` (Sable.Core) do not (#1168). Parity with .NET, Rust and
+Swift is of the capability, not of the types: where one type, or an array,
+already gives a capability, no other type gives it again under another
+name.
 
-**Frozen.** `FrozenDictionary` and `FrozenSet` are made once, from a sequence,
+| Type | What it gives |
+|---|---|
+| `Set` | distinct values by hash, in the order they were added |
+| `Deque` | adding and taking at both ends in constant time: a queue, at either end |
+| `PriorityQueue` | the least (or, by a `Comparator`, the first) element out first; `Prioritized` for elements that are not Comparable |
+| `SortedSet`, `SortedDictionary` | keys in their order: ranges, ranks, the next above or below (B-trees) |
+| `OrderedSet`, `OrderedDictionary` | the order of insertion kept whatever is removed, and positions |
+| `FrozenDictionary`, `FrozenSet` | made once, then quicker lookups (below; `FrozenTable` is theirs) |
+| `SmallVec` | elements inline up to a count, spilling to the heap past it |
+| `BitSet` | a set of small integers, a bit each |
+| `WeakKeyDictionary` | values for objects that the table does not keep alive |
+
+Keys told apart other than by their own equality — .NET's
+`IEqualityComparer`, Rust's `BuildHasher` — are Swift's way here: the key's
+own `Hashable` conformance says how, on a small key type of the program's
+own wrapping the value, so no table carries a hashing of its own or pays a
+test for one:
+
+```sable
+struct Header: Hashable {
+    let name: String
+    fn hash(into hasher: inout Hasher) {
+        name.hashIgnoringCase(into: &hasher)
+    }
+    operator == (lhs: Header, rhs: Header) -> Bool => lhs.name.equals(rhs.name, ignoringCase: true)
+}
+
+var headers: [Header: String] = [:]
+headers[Header(name: "Content-Type")] = "text/plain"
+assert(headers[Header(name: "content-type")] == "text/plain")
+```
+
+What was here and went, each for what gives its capability:
+
+- `Queue`: `Deque` does all it did, at both ends (`append`, `removeFirst`,
+  `first`).
+- `Heap`, a min-max heap: nothing used it, and `PriorityQueue` gives the
+  first out; an array's `makeHeap`/`pushHeap`/`popHeap` give a heap in place.
+- `Hashing`, `HashingDictionary`, `HashingSet`, `FrozenHashingDictionary`
+  and `FrozenHashingSet`, tables whose keys were told apart by a hash and
+  an equality given them: the key's own `Hashable` conformance does that
+  (above). A Hashing as an option of `Dictionary`, `Set` and the frozen
+  tables was tried, and cost the tables without one 9–28% more
+  instructions, and retains, for the test of it.
+- `ImmutableList`, `ImmutableDictionary`, `ImmutableSet`,
+  `ImmutableSortedDictionary` and `ImmutableSortedSet`, persistent trees:
+  the collections are copy-on-write values, so a copy already cannot change
+  under the one holding it. What went is cheap structural sharing when many
+  copies of one large collection each change, which nothing relied on; a
+  persistent map can come back if a real need appears.
+- `LinkedList`: its one capability of its own was inserting in constant
+  time at a node held, and nothing used it.
+
+#### Frozen collections
+
+`FrozenDictionary` and `FrozenSet` are made once, from a sequence,
 taking longer over it than `[Key: Value]` does, and are then only looked up.
 Their order is the order their keys were given. A key finds its place by a
 strategy chosen as the table is made (`FrozenTable.sb`):
@@ -2504,7 +2559,7 @@ own slots, of as many as 64 tried, so that a lookup compares one key. The
 hashes are the same in every run, which lets a table be made while compiling
 and means that its keys, though not what is looked up, must be trusted.
 `FrozenDictionary(ignoringAsciiCase:)` folds ASCII's letters eight bytes at a
-time; `FrozenHashingDictionary` and `FrozenHashingSet` take any `Hashing`.
+time.
 A `Substring` is looked up by its own bytes. Which strategies there can be is
 known by the key's type where that is known: the tests of `Key.self` are
 constants, and code compiled once for every type asks them of the metadata.
@@ -2515,40 +2570,6 @@ made in the compiler's interpreter, and its arrays are written as constant
 arrays are (`array_literal`). A constant with more than 256 elements in it is
 kept in a global, stored once as the program starts, and any other is written
 wherever it is read. A `static let` is made as the program starts, as ever.
-
-**Persistent.** `ImmutableList`, `ImmutableDictionary`, `ImmutableSet`,
-`ImmutableSortedDictionary` and `ImmutableSortedSet` share with the copies
-made of them all but what is changed: each keeps a tree, and a change copies
-the few nodes on the way to it.
-
-- **Nodes are structs of arrays**, not objects, and so are shared, changed in
-  place and counted as any array is: an array nothing else holds is changed
-  where it is, and one something does is copied first. So a list, or a
-  dictionary, that is held once is built and changed in place by its
-  `mutating` methods, with no builder beside it (a `var` is one); and one that
-  is shared, or crosses to another task, has the path copied. They are
-  Sendable when what they hold is, and nothing about them is unsafe. A lookup
-  goes down without counting a reference: the element a lent array's element
-  is of is read in place across a call (`TryBorrowedElement`), as what is
-  lent cannot change.
-- **`ImmutableList`** is a relaxed radix balanced tree of 32 ways
-  (`ListTreeNode.sb`): an index is five bits a level where the nodes before
-  are full, and looked for among the node's sizes from there where they are
-  not. Nodes but those at the right edge are kept half full, as a B-tree's
-  are, so that cutting, joining, inserting and removing anywhere are O(log n)
-  and leave it balanced. The last 32 elements at most are beside the tree, so
-  that appending is an array's.
-- **`ImmutableDictionary`** and **`ImmutableSet`** are a compressed
-  hash-array mapped trie (CHAMP, `HashTrieNode.sb`), five bits of the hash a
-  level, the hashes kept. Its shape is the keys' alone: equality compares
-  nodes in step and passes over those the two share, and `union`, `merge`,
-  `intersection`, `subtracting` and `changes(from:)` take time by what is not
-  shared. Keys whose whole hashes are equal are in a node of their own, and
-  looked through. The order is by hash: the same for equal dictionaries, but
-  not from one run to the next.
-- **`ImmutableSortedDictionary`** and **`ImmutableSortedSet`** are such a list
-  in order of the keys, searched by the last element of each node: a range of
-  keys is cut out of it, sharing the nodes.
 
 ### Archetype storage
 
@@ -4548,7 +4569,7 @@ provider.withScope { scope in
   also registered: as itself or `as:` what it conforms to, under `key:`. A
   generic type is registered for every type it is asked for as. Nothing is
   called through reflection.
-- **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` and `T[>..]` (every
+- **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` (every
   registration), `T?`, `@keyed(key)`, and a default value for what is not
   registered. Anything else is an error where the parameter is (S3232).
 - **`@container`** (the same) is a Sendable struct or class. It has the
@@ -4639,7 +4660,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
-| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[>..]`, as above |
+| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[]`, as above |
 | `Named`, `Keyed` | `key:` |
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
 | `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
@@ -5904,7 +5925,7 @@ unsafe fn inflate(_ into: RawPtr<U8>, _ intoLength: RawPtr<CUnsignedLong>, _ fro
 fn version() -> CStr
 
 /// The bytes as zlib packs them.
-public fn compressed(_ bytes: U8[:]) throws(ZlibError) -> U8[>..] {
+public fn compressed(_ bytes: U8[:]) throws(ZlibError) -> U8[] {
     return try filled(Int(bound(CUnsignedLong(bytes.count)))) { (into: RawPtr<U8>, length: RawPtr<CUnsignedLong>) -> CInt in
         return bytes.withPointer { (from: RawPtr<U8>) -> CInt in
             unsafe {
@@ -5915,7 +5936,7 @@ public fn compressed(_ bytes: U8[:]) throws(ZlibError) -> U8[>..] {
 }
 
 /// The bytes zlib packed, 'length' of them at most.
-public fn decompressed(_ bytes: U8[:], upTo length: Int) throws(ZlibError) -> U8[>..] {
+public fn decompressed(_ bytes: U8[:], upTo length: Int) throws(ZlibError) -> U8[] {
     return try filled(length) { (into: RawPtr<U8>, length: RawPtr<CUnsignedLong>) -> CInt in
         return bytes.withPointer { (from: RawPtr<U8>) -> CInt in
             unsafe {
@@ -5926,8 +5947,8 @@ public fn decompressed(_ bytes: U8[:], upTo length: Int) throws(ZlibError) -> U8
 }
 
 // Room for a C function to fill, which says how much of it it filled.
-fn filled(_ room: Int, _ fill: (RawPtr<U8>, RawPtr<CUnsignedLong>) -> CInt) throws(ZlibError) -> U8[>..] {
-    var bytes = U8[>..](repeating: 0, count: room)
+fn filled(_ room: Int, _ fill: (RawPtr<U8>, RawPtr<CUnsignedLong>) -> CInt) throws(ZlibError) -> U8[] {
+    var bytes = U8[](repeating: 0, count: room)
     var length = CUnsignedLong(room)
     let code = bytes.withMutablePointer { (into: RawPtr<U8>) -> CInt in
         return Memory.withPointer(to: &length) { (place: RawPtr<CUnsignedLong>) -> CInt in fill(into, place) }
@@ -5953,7 +5974,7 @@ functions up. `InteropTests` builds and runs the example as it stands here.
 
 What holds it together:
 
-- **C's buffers are arrays.** `T[>..](adopting:count:release:context:)` makes
+- **C's buffers are arrays.** `T[](adopting:count:release:context:)` makes
   an array of plain values of memory C allocated, nothing copied, which owns
   it from then on: its last release calls `release(context)`.
   `withForeignArray` lends C's memory as an array for a call, nothing released
@@ -6021,7 +6042,7 @@ unsafe fn present(_ pixels: RawPtr<U8>, _ count: I32, _ width: I32)
 
 let width = 64
 let height = 48
-var pixels: U8[>..] = U8[>..](repeating: 0, count: width * height * 4)
+var pixels: U8[] = U8[](repeating: 0, count: width * height * 4)
 var frames = 0
 
 fn paint() {
@@ -6210,7 +6231,7 @@ boxes in Jolt Physics with nothing but its headers bound.
 
 Each module is a directory of `lib/` (`lib/Sable.Collections/`), its files
 all declaring `module Sable.Collections`, and each holds **one public type**,
-named after it: `Stack.sb`, `Deque.sb`. Helpers private to a type live in
+named after it: `Deque.sb`, `BitSet.sb`. Helpers private to a type live in
 its file; a family that is one concept shares one (`Sequence.sb` has
 `Iterator`, `Sequence` and their async forms, `Collection.sb` the
 collection protocols; `Channel.sb` has

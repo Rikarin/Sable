@@ -249,13 +249,12 @@ T&                  // reference (machine address); the one way to write one
 T&<u32>             // relative reference, 4-byte offset from the field
 T&<u16 in pool>     // relative reference from a named pool base
 T&?                 // optional reference
-T[]                 // fixed-at-construction array
-T[8]                // fixed size, its elements inline where the array is;
+T[]                 // the array: on the heap, grows and shrinks, copy-on-write;
+                    // an array literal's type where nothing asks for another
+T[8]                // exactly 8, its elements inline where the array is;
                     // made from a literal of 8 or one value repeated, T[8](repeating: v)
-T[..]  T[..64]      // inline capacity, resizable within it, its elements inline
+T[..64]             // room for 64 inline, growing and shrinking within it
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
-T[>..]              // grow-only array
-T[>..<]             // grow/shrink array
 T[:]                // slice view
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
 (A, B, C)           // tuple
@@ -371,9 +370,9 @@ fn scale(v: inout Vec3, by f: F32) { v.x *= f; v.y *= f; v.z *= f }
 
 A default is worked out at each call that leaves it off, in the place it is
 written, so the names it uses are the declaration's; its generic parameters
-are what that call gives them. `fn count<E>(_ q: Queue<E> = Queue<E>())`
-called as `count()` on F64s makes a `Queue<F64>`, as does a stored field's
-initial value, `var q: Queue<E> = Queue<E>()`, left off an `S<F64>`'s
+are what that call gives them. `fn count<E>(_ q: Deque<E> = Deque<E>())`
+called as `count()` on F64s makes a `Deque<F64>`, as does a stored field's
+initial value, `var q: Deque<E> = Deque<E>()`, left off an `S<F64>`'s
 memberwise initialiser.
 
 ### Ownership modifiers
@@ -438,7 +437,7 @@ references that write.
 
 ```sable
 struct Chunk {
-    var items: Node[>..]
+    var items: Node[]
     mutating fn at(_ i: Int) -> Node& { return &self.items[i] }   // roots(0): into self
 }
 
@@ -471,7 +470,7 @@ passed on or returned (S3067).
 
 One that may only be read, `&items[i]` of a `T&` parameter or a `let`, is
 referred to where it is too, and the array is neither copied nor changed:
-`fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }`. The reference
+`fn first<T>(_ items: T[]&) -> T& { return &items[0] }`. The reference
 only reads, and so may anything else meanwhile; changing the variable it is
 rooted in before its last use is S3062. An element of a `T[k]` is where the
 array is, as a field is, and holds nothing.
@@ -516,7 +515,7 @@ many elements as are stored (§ Ranges, "Indexing from the end").
 ```sable
 fn sortAll(_ s: inout Int[:]) { s.sort() }
 
-var xs: Int[>..] = [5, 4, 3, 2, 1]
+var xs: Int[] = [5, 4, 3, 2, 1]
 sortAll(&xs[1..<4])                 // [5, 2, 3, 4, 1]
 xs[^2...].reverse()                 // [5, 2, 3, 1, 4]
 var fixed: Int[] = [1, 2, 3, 4]
@@ -753,7 +752,7 @@ struct Work: Sendable {
 ```sable
 public open class Document: Serializable, Equatable {
     public var title: String
-    private var revisions: Revision[>..] = []
+    private var revisions: Revision[] = []
     public weak var owner: Workspace?
     public unowned let store: Store        // never nil, not retained
 
@@ -920,7 +919,7 @@ Nominal tagged unions with payloads.
 public union Shape {
     Circle(radius: F64)
     Rect(width: F64, height: F64)
-    Poly(points: Vec2[>..])
+    Poly(points: Vec2[])
     Empty
 }
 
@@ -1220,9 +1219,11 @@ An array type has no name to write parameters after, so an extension of every
 array of a kind declares them after the keyword, as a generic function does
 after `fn`:
 
+`T[..]` with no capacity is an error (S3422), outside an array extension.
+
 ```sable
-// every grow-only array, whatever its element
-extension<Element> Element[>..] {
+// every array on the heap, whatever its element
+extension<Element> Element[] {
     mutating fn appendTwice(_ e: Element) { append(e); append(e) }
 }
 
@@ -1238,9 +1239,9 @@ extension<Element: Equatable> Element[:] {
 extension U8[:] { fn toString() -> String { } }
 ```
 
-- Each kind is extended on its own: `T[]` (every fixed size), `T[..]` (every
-  inline capacity), `T[>..]`, `T[>..<]`, `T[:]`. No size or capacity is written.
-  `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
+- Each kind is extended on its own: `T[]` (the heap's array), `T[..]` (every
+  inline capacity), `T[:]` (every array). No size or capacity is written; a
+  `T[k]` has what `T[:]` declares. `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
   `T[:]` called on one is lent the elements where they are, and one that
   changes them changes the array in place.
   What `T[:]` declares, every kind has; a kind's own member of the same name
@@ -1254,9 +1255,9 @@ extension U8[:] { fn toString() -> String { } }
   an array's own member as a slice is not passed instead to a protocol's
   extension that takes any sequence: `xs.append(contentsOf: ys)` is the array's.
 - Each parameter must appear in the array type.
-- An extension of every growable array of a kind, `T[>..]` or `T[>..<]`, may
-  declare initialisers, as such an array always has a value to begin from:
-  `self` starts as `[]`. `Int[>..](repeating: 0, count: 3)` calls one. An
+- An extension of the heap's array, `T[]`, may declare initialisers, as such
+  an array always has a value to begin from: `self` starts as `[]`.
+  `Int[](repeating: 0, count: 3)` calls one. An
   `init()` requirement is met by `[]` unless the extension declares one.
 - Its members are generic over the parameters and monomorphised per element
   type, like any generic. `Sable.Core` declares the array family's own members
@@ -1301,7 +1302,7 @@ or the view traps — an array's first element always does.
 ```sable
 struct Vector3 { var x: F32; var y: F32; var z: F32 }   // 12 bytes, no padding
 
-let points: Vector3[>..] = [Vector3(x: 1, y: 2, z: 3), Vector3(x: 4, y: 5, z: 6)]
+let points: Vector3[] = [Vector3(x: 1, y: 2, z: 3), Vector3(x: 4, y: 5, z: 6)]
 let floats = points.reinterpreted(as: F32.self)        // F32[:], count 6, the same buffer
 let again = floats.reinterpreted(as: Vector3.self)     // and back
 let raw = points.bytes                                 // U8[:], count 24
@@ -1368,7 +1369,7 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   conformances that say two types say nothing, and an overload that fits
   without this is chosen over one that needs it.
 - An argument given for a reference says what the place is of: `first(xs)`, for
-  `fn first<T>(_ items: T[>..]&) -> T` and an `Int[>..]`, makes `T` an `Int`. An
+  `fn first<T>(_ items: T[]&) -> T` and an `Int[]`, makes `T` an `Int`. An
   overload that takes the value is chosen over it.
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
@@ -1467,7 +1468,7 @@ from a `var`, or in a `mutating` method.
 ```sable
 struct Document {
     var text: String
-    lazy var words: String[>..] = text.split(separator: ' ')   // split on the first read
+    lazy var words: String[] = text.split(separator: ' ')   // split on the first read
 }
 ```
 
@@ -1936,28 +1937,28 @@ itself.
 ### Metatypes
 
 `T.self` is the type `T` as a value. Any type may be written this way, not
-only a name: `Int?.self`, `Point[].self`, `Token[>..].self`,
+only a name: `Int?.self`, `Point[].self`, `Token[:].self`,
 `(Int, String).self`, `(Int) -> Bool.self`. A compound type is only read in
 expression position when `.self` follows it, so `xs[0]` stays an index and
 `p?.x` stays an optional chain — or, for a dictionary type and a growable
-array's, when it is called: `[String: Int]()`, `Int[>..]()` and
-`Int[>..<]()` call the type's `init()`, an empty one.
+array's, when it is called: `[String: Int]()` and `Int[]()` call the
+type's `init()`, an empty one.
 
 A static member is reached on a compound type as on a name, as Swift has
-it: `Int?.zero()`, `Int[>..].make()`, `Int[:].describe()`, `Int[].make()`,
+it: `Int?.zero()`, `Int[].make()`, `Int[:].describe()`, `Int[4].make()`,
 `[String: Int].empty`, `(Int, String).arity`, and so through the type
 written out, `Optional<Int>.zero()`. Where the type could be read as a
 value, what its parts name decides: `Int?.zero()` is the optional's static
 member because `Int` is a type, and `p?.x` an optional chain because `p`
 is a value; `[K: V]`, `(A, B)` and `T[]` are a type only where every part
-names one. `Int[>..]`, `Int[:]`, `Int[..]` and an `Int?` closing a bracket
+names one. `Int[:]`, `Int[..4]` and an `Int?` closing a bracket
 or before a comma are only ever types.
 
 The type of `T.self` is the metatype `T.Type` (written after a type's name,
 unless the type has a nested type called `Type`). Its one value is the type,
 known where the code is compiled — in generic code, in each instance —
 so it costs nothing: at run time it is the type's metadata, a constant.
-`Int?.Type` and `Int[>..].Type` are the metatypes of compound types. Two
+`Int?.Type` and `Int[].Type` are the metatypes of compound types. Two
 metatypes compare with `==` and `!=`: equal when they are the type of the
 same type, which in generic code is decided for each instance. A `T.Type`
 parameter infers `T`, and a metatype value reaches the type's static
@@ -2075,7 +2076,7 @@ it, and an array of `T` to an array of them; a result of `T.Type` is a
 
 Inside, `T` is a type like any other: `T[].self`, `T?.self` and
 `Box<T>.self` are types made at run time from the one opened, equal to
-the same types written out (`Label[].self`), and `T[>..]` an array of its
+the same types written out (`Label[].self`), and `T[]` an array of its
 values. That is how a generic type is made for a type known only at run
 time:
 
@@ -2260,8 +2261,8 @@ protocol is written as its existential there: `x as? any Drawable`, not `x as?
 Drawable` (S3068, §4). `is Drawable` gives no value, and asks whether one
 conforms.
 
-`xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
-done, and back: the same elements, shared until either is changed.
+There is one array on the heap, `T[]`, so `as` converts no array to another
+kind; an array that must not change is a `let`.
 
 `as` and `unchecked as` convert between numeric types. `unchecked as` never
 traps: an integer keeps its low bits, and a float goes toward zero and stops
@@ -2285,7 +2286,7 @@ multi-line, leading indentation stripped to the closing delimiter
 [:]                        // empty dictionary
 ["a": 1, "b": 2]           // dictionary
 [String: Int]()            // empty dictionary, by its type's init()
-Int[>..]()                 // empty grow-only array, likewise; and Int[>..<]()
+Int[]()                    // empty array, likewise
 (1, "two", 3.0)            // tuple
 .Circle(radius: 1)         // inferred-context union case
 Point { x: 1, y: 2 }       // record literal; every field carries its value
@@ -2391,7 +2392,7 @@ s[^4...]      // a String's last four, a Substring: a view of its bytes, not a c
 A range with either bound written `^n` is a `RelativeRange`, which the
 collection it slices resolves against its own end. Every bidirectional
 collection reads an element by a `FromEnd` — in constant time, `count - n`,
-on one with random access (every array, `List`, `Deque`), one step at a
+on one with random access (every array, `Deque`), one step at a
 time back from the end on a `String` — and every collection has one
 slicing subscript, which takes `some RangeExpression`: any range of its
 indices, or a `RelativeRange`. A String's gives a `Substring`, the
@@ -2399,9 +2400,9 @@ string's own bytes viewed, not copied (docs/03 §3.10). On an array, neither a `
 `RelativeRange` is made as the program runs: what is left after
 optimisation is arithmetic on the count, and the bounds check.
 
-A mutable collection (every array but a slice, `List`, `Deque`) is written
+A mutable collection (every array but a slice, `Deque`) is written
 through a `FromEnd` as well, and one that can replace a range of its
-elements (a growable array, `List`, `SmallVec`) through any range,
+elements (a growable array, `SmallVec`) through any range,
 `RelativeRange` among them; the elements stored may be more or fewer than
 the range's. Every other array, and a slice, stores a range element by
 element, as many as the range has or a trap, and a range of any array may
@@ -2846,8 +2847,8 @@ unowned(unsafe) let fast: Node      // no trap, no check
 
 region arena { }                    // scoped bump allocator
 let node = arena.alloc(Node(v: 1))  // a 'Node&' that writes: node.v = 2
-let tokens = arena.alloc(Token[>..]())  // a growable array held in the region
-lex(src, into: &tokens)             // an 'inout Token[>..]': what 'tokens' refers to
+let tokens = arena.alloc(Token[]())  // a growable array held in the region
+lex(src, into: &tokens)             // an 'inout Token[]': what 'tokens' refers to
 fn build(in r: region) -> Node&     // root inferred as 'r'; 'in' is the label
 let tree = build(in: arena)
 return tree.toOwned()               // a 'T&''s value copied out, to outlive the region
@@ -2922,8 +2923,8 @@ let templates = #embed(directory: "templates", matching: "**/*.html")
 for page in templates {                           // [(path: String, text: String)]
     print("\(page.path): \(page.text.count) bytes")
 }
-let logo = #embed("logo.png", bytes: true)       // U8[>..]
-let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: U8[>..])]
+let logo = #embed("logo.png", bytes: true)       // U8[]
+let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: U8[])]
 ```
 
 `#embed` puts files into the program as it is compiled: a file's text is a
@@ -2931,9 +2932,9 @@ let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: 
 `matching:` glob takes (every file without one), are an array of
 `(path: String, text: String)` literals in the ordinal order of their paths,
 each path relative to the directory and written with `/`. With `bytes: true`
-last, a file is its bytes as they are, a `U8[>..]` of literals (a constant,
+last, a file is its bytes as they are, a `U8[]` of literals (a constant,
 in read-only memory), and a directory's files are `(path: String, bytes:
-U8[>..])`: what is not text, images and fonts, is embedded so. In the glob, `*` is
+U8[])`: what is not text, images and fonts, is embedded so. In the glob, `*` is
 any run of characters but `/`, `?` one of them, and `**/` any number of
 directories. Paths are relative to the directory of the file that embeds them,
 and named by string literals. A file that is not there or is not UTF-8 (where

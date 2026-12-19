@@ -271,7 +271,7 @@ void *sable_stack_array(void *memory, const SableMetadata *type, int64_t count) 
 // ---- Foreign arrays -------------------------------------------------------
 
 // An array whose elements are memory C owns (Sable.Core's
-// 'Element[>..](adopting:)' and 'withForeignArray'): 'count' plain values at an
+// 'Element[](adopting:)' and 'withForeignArray'): 'count' plain values at an
 // address, the array's own metadata copied into the object with this
 // destroy. The memory is never freed, grown or moved by the runtime: its
 // last release calls 'release' with 'context' (none for memory only lent
@@ -379,7 +379,7 @@ void sable_array_foreign_end(int64_t at) {
 
 // ---- Region arrays --------------------------------------------------------
 
-// A growable array held in a region ('arena.alloc(Token[>..]())', docs/02
+// A growable array held in a region ('arena.alloc(Token[]())', docs/02
 // §2.1): compiled code hands the array it moved into the region's memory to
 // sable_region_array, which makes it one of these. Its header is counted on
 // the heap as any array's is — a copy of the array, a slice of it, may be

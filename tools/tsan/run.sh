@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Sable programs under ThreadSanitizer: the runtime compiled with
-# -fsanitize=thread, and the program's own functions instrumented too (its
-# IR's definitions marked sanitize_thread), linked and run with
-# SABLE_CHECK_LEAKS set. Prints each program's reports' summaries; nothing
+# -fsanitize=thread, and the program's own functions instrumented too, by
+# the compiler in its own process ('sable build --emit obj --sanitize
+# thread': each marked sanitize_thread and ThreadSanitizer's passes run, as
+# clang's -fsanitize=thread does to C), linked by clang, which reads no IR
+# (#1234), and run with SABLE_CHECK_LEAKS set. Prints each program's reports' summaries; nothing
 # but the program's own output means no race was seen. Fails when a program
 # does, or reports a race or a leak (CI's tsan job).
 #
@@ -21,9 +23,8 @@ trap 'rm -rf "$out"' EXIT
 status=0
 for program in "$@"; do
     name="$(basename "$program" .sb)"
-    "$sable" build "$program" --emit llvm-ir > "$out/$name.ll"
-    sed -E 's/^(define .*\)[^{]*) \{$/\1 sanitize_thread {/' "$out/$name.ll" > "$out/$name.tsan.ll"
-    "$cc" -O1 -fsanitize=thread -Wno-override-module "$out/$name.tsan.ll" "$out/runtime.o" -lm -ldl -pthread -o "$out/$name"
+    "$sable" build "$program" -O1 --emit obj --sanitize thread -o "$out/$name.o"
+    "$cc" -fsanitize=thread "$out/$name.o" "$out/runtime.o" -lm -ldl -pthread -o "$out/$name"
     echo "== $program"
     if ! SABLE_CHECK_LEAKS=1 "$out/$name" > "$out/$name.out" 2> "$out/$name.err"; then
         echo "$program failed:"

@@ -52,6 +52,10 @@ struct BuildOptions {
     /// '--deny-unsafe' (SYNTAX.md §23).
     var denyUnsafe: Bool = false
 
+    /// '--sanitize thread': the object's functions instrumented for
+    /// ThreadSanitizer (LlvmCompile.threadSanitizer), with '--emit obj'.
+    var sanitizesThreads: Bool = false
+
     /// '--runtime': the runtime profile (docs/06 §6.1).
     var runtime: RuntimeProfile = .Full
 
@@ -137,10 +141,10 @@ struct BuildCommand {
     }
 
     /// What only a file's build takes, of 'build' and 'run'.
-    static let fileOnly: String[] = ["opt-level", "debug", "exclusivity", "profile-generate", "profile-use", "shared", "plugin-host", "hot", "output", "emit", "vectorize-report"]
+    static let fileOnly: String[] = ["opt-level", "debug", "exclusivity", "profile-generate", "profile-use", "shared", "plugin-host", "hot", "output", "emit", "sanitize", "vectorize-report"]
 
     /// What 'run' does not take of 'build''s, with a file.
-    static let notRun: String[] = ["output", "emit", "vectorize-report", "timings"]
+    static let notRun: String[] = ["output", "emit", "sanitize", "vectorize-report", "timings"]
 
     /// The options of a file's build; none for a command line that is not
     /// one (having said why, where the C# says it): what only a package's
@@ -178,6 +182,14 @@ struct BuildCommand {
         if parsed.flag("vectorize-report") {
             emit = "vectorize-report"
             printsIr = false
+        }
+
+        // ThreadSanitizer's instrumentation, of an object alone: the
+        // runtime and the link are clang's (tools/tsan/run.sh).
+        let sanitize = parsed.value("sanitize")
+        if let sanitizer = sanitize, sanitizer != "thread" || emit != "obj" {
+            BuildCommand.fail(sanitizer != "thread" ? "sable: --sanitize takes 'thread', not '\(sanitizer)'" : "sable: --sanitize thread is only with --emit obj")
+            return none
         }
 
         var target: NativeTarget? = none
@@ -234,6 +246,7 @@ struct BuildCommand {
         options.hot = parsed.flag("hot")
         options.timings = parsed.flag("timings") ? BuildTimings() : none
         options.printsIr = printsIr
+        options.sanitizesThreads = sanitize != none
         return options
     }
 
@@ -438,14 +451,13 @@ struct BuildCommand {
         }
 
         started = BuildTimings.start(timings)
-        let llvmIr = options.debug || report
-            ? LlvmEmitter.emitWithDebugInfo(silModule, BuildCommand.directoryOf(options.input), target: target, optimised: options.optimise, sources: Pipeline.embedded)
-            : LlvmEmitter.emit(silModule, target: target)
+        let described = options.debug || report
+        let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: described ? BuildCommand.directoryOf(options.input) : none, target: target, optimised: options.optimise, sources: described ? Pipeline.embedded : none)
         BuildTimings.end(timings, "emit", started)
         if options.emit == "llvm-ir" {
-            // As clang is given it: with the target's data layout and triple;
+            // As LLVM prints it, with the target's data layout and triple;
             // written to '-o <file>' where given, for clang to be given it (#635).
-            let text = NativeBuild.withTargetHeader(llvmIr, target)
+            let text = emitted.text
             if let path = options.output {
                 if (try? File.write(path, text)) == none {
                     BuildCommand.fail("sable: cannot write '\(path)'")
@@ -459,15 +471,15 @@ struct BuildCommand {
             return -1
         }
 
-        if !NativeBuild.isAvailable() {
-            BuildCommand.fail("sable: \(NativeBuild.missingCompilerMessage)")
+        if let problem = NativeBuild.missingRuntimeCompiler(options.native) {
+            BuildCommand.fail("sable: \(problem)")
             return 1
         }
 
         if report {
             var native = options.native
             native.debugInfo = false
-            let remarks = NativeBuild.remarks(llvmIr, native, VectorizationReport.flags)
+            let remarks = NativeBuild.remarks(emitted, native)
             if !remarks.succeeded {
                 BuildCommand.fail("internal error: compiling for \(target.triple) failed:")
                 Lines.writeError(remarks.output)
@@ -483,7 +495,8 @@ struct BuildCommand {
         if options.emit == "obj" {
             var native = options.native
             native.lto = .Off
-            let built = NativeObjects.compileIr(llvmIr, NativeBuild.fullPath(executable), native)
+            let unit = Path.withoutExtension(Path.fileName(executable))
+            let built = options.sanitizesThreads ? LlvmCompile.compileForThreadSanitizer(emitted, NativeBuild.fullPath(executable), native, unit: unit) : LlvmCompile.compile(emitted, NativeBuild.fullPath(executable), native, unit: unit)
             if !built.succeeded {
                 BuildCommand.fail("internal error: compiling for \(target.triple) failed:")
                 Lines.writeError(built.output)
@@ -501,11 +514,11 @@ struct BuildCommand {
         started = BuildTimings.start(timings)
         var build: NativeBuildResult
         if let kind = library {
-            build = NativeBuild.buildLibrary(llvmIr, executable, kind, options.native)
+            build = NativeBuild.buildLibrary(emitted, executable, kind, options.native)
         } else {
             var native = options.native
             native.pluginHostManifest = options.pluginHost ? manifest : none
-            build = NativeBuild.build(llvmIr, executable, native)
+            build = NativeBuild.build(emitted, executable, native)
         }
 
         BuildTimings.end(timings, "clang", started)
@@ -523,11 +536,6 @@ struct BuildCommand {
     /// library and the runtime are archives from the build cache. Nothing of
     /// the file's is kept between builds.
     static fn buildSeparately(_ options: BuildOptions, _ executable: String, _ target: NativeTarget, _ manifest: String? = none) -> Int? {
-        if !NativeObjects.compilerAvailable {
-            BuildCommand.fail("sable: \(NativeBuild.missingCompilerMessage)")
-            return 1
-        }
-
         let input = NativeBuild.fullPath(options.input)
         var settings = BuildSettings("file", false, options.debug ? Path.directory(input) : none, options.exclusivity ?? true)
         var native = options.native
@@ -539,6 +547,11 @@ struct BuildCommand {
         settings.printsIr = options.printsIr
         if settings.library != none {
             native.positionIndependent = true
+        }
+
+        if let problem = NativeBuild.missingRuntimeCompiler(native) {
+            BuildCommand.fail("sable: \(problem)")
+            return 1
         }
 
         settings.nativeGiven = native
@@ -593,9 +606,8 @@ struct BuildCommand {
             return 1
         }
 
-        // The file's unit's IR, as clang would be given it (#726).
-        if let ir = outcome.ir {
-            let text = NativeBuild.withTargetHeader(ir, target)
+        // The file's unit's IR, as LLVM prints it (#726).
+        if let text = outcome.ir {
             if let path = options.output {
                 if (try? File.write(path, text)) == none {
                     BuildCommand.fail("sable: cannot write '\(path)'")
@@ -621,7 +633,9 @@ struct BuildCommand {
     /// its exit code.
     static fn execute(_ executable: String, _ arguments: String[], _ environment: (String, String)[] = []) -> Int {
         var command = Command(executable).arguments(arguments)
-        for (name, value) in environment {
+        var variables = LlvmLibrary.forPrograms
+        variables.append(contentsOf: environment)
+        for (name, value) in variables {
             command = command.environment(name, value)
         }
 

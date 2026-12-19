@@ -158,12 +158,19 @@ struct CacheCommand {
         let release = parsed.value("profile") == "release"
         let imports = parsed.values("import")
         let into = parsed.value("into")
-        if !NativeObjects.compilerAvailable {
+        let built = target ?? NativeTarget.host
+        var asked = NativeOptions()
+        asked.target = target
+        // A release's cache is warmed with the runtime's bitcode, which
+        // clang makes; any other's needs clang only where none is shipped.
+        if into != none && !NativeObjects.compilerAvailable {
             Lines.error("error: \(NativeBuild.missingCompilerMessage)")
+            return 1
+        } else if let problem = NativeBuild.missingRuntimeCompiler(asked) {
+            Lines.error("error: \(problem)")
             return 1
         }
 
-        let built = target ?? NativeTarget.host
         if !built.hasRuntime {
             Lines.error("error: \(NativeBuild.noRuntime(built))")
             return 1
@@ -216,7 +223,32 @@ struct CacheCommand {
 
         var cache = BuildCache.standard
         if let directory = into {
-            cache = BuildCache(directory)
+            cache = BuildCache(directory, shipping: true)
+            // What the release ships of the runtime: its bitcode in each
+            // profile, which every build compiles its variant from, and the
+            // release profile's variant beside the dev one warmed below.
+            for runtimeProfile in [RuntimeProfile.Minimal, RuntimeProfile.Standard, RuntimeProfile.Full] {
+                var native = settings.native
+                native.runtime = runtimeProfile
+                GlobalOptions.status("     Warming the runtime's bitcode for \(built.triple) (\(RuntimeProfiles.name(runtimeProfile)))")
+                let bitcode = NativeBuild.runtimeBitcode(native, runtimeProfile, cache)
+                if !bitcode.result.succeeded {
+                    Lines.error(NativeBuild.explained(bitcode.result, native).report)
+                    return 1
+                }
+            }
+
+            // A package's release profile: -O3, ThinLTO.
+            var releaseNative = NativeOptions()
+            releaseNative.optLevel = "3"
+            releaseNative.lto = .Thin
+            releaseNative.target = target
+            GlobalOptions.status("     Warming the runtime for \(built.triple) (release)")
+            let runtime = NativeBuild.runtime(releaseNative, NativeBuild.ltoFlags(releaseNative, built.platform, NativeBuild.linksBitcodeFor(releaseNative)), cache, profile: "release")
+            if !runtime.result.succeeded {
+                Lines.error(NativeBuild.explained(runtime.result, releaseNative).report)
+                return 1
+            }
         }
 
         for set in sets {

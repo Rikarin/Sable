@@ -3,20 +3,30 @@
 #
 #     tools/release/package.sh <output-directory> --sable <built sable>
 #                              [--rid <rid>] [--archive <file.tar.gz>]
-#                              [--modules] [--targets "<triple> ..."]
+#                              [--llvm <directory>] [--modules]
+#                              [--targets "<triple> ..."]
 #
 # Copies the compiler (compiler/ built with --release, as release.yml builds
 # it from the released compiler tools/bootstrap/release.txt pins) into
 # <output-directory>: it carries the library and the runtime in itself, so
-# the package is sable (sable.exe) and its cache. Then prebuilds the host's
-# build-cache entries into <output-directory>/cache — the C runtime's
-# archive and the standard library's, for the dev profile — with `sable
-# cache warm --into`. The compiler reads cache/ beside itself as prebuilt,
-# never writing it, so a first build on a fresh machine compiles only the
-# program. The cache is keyed by the C compiler too, so it is used where the
-# installed clang is the one that warmed it, and a program is built as
-# without it elsewhere. The release profile compiles each program whole,
-# with nothing kept to warm.
+# the package is sable (sable.exe), the library it emits code through
+# (sable-llvm.so, .dylib or .dll, #926) beside it with its licences in
+# licenses/llvm/, and its cache. Then prebuilds the host's
+# build-cache entries into <output-directory>/cache with `sable cache warm
+# --into`: the runtime's bitcode in each profile (minimal, standard, full),
+# which clang on this machine makes and every build compiles its runtime
+# from in process (docs/05 §5.8, stage 9), the runtime of the dev and
+# release profiles, and the standard library's archive for the dev
+# profile. The compiler reads cache/ beside itself as prebuilt, never
+# writing it, so a first build on a fresh machine compiles only the
+# program, and no build of a program without C of its own runs a C
+# compiler. The release profile compiles each program whole, with no
+# library kept to warm.
+#
+# On Windows, compiler-rt's builtins (clang_rt.builtins-<arch>.lib, what a
+# program may call that Microsoft's C runtime has not: 128-bit division,
+# F16) are copied from this machine's clang into lib/, where the compiler
+# links them from.
 #
 # The library is warmed alone (Sable.Core: what a program that imports
 # nothing more links), not with each module: an entry is the whole library
@@ -28,8 +38,16 @@
 # warmed by the `sable` they ship with: never copy a cache/ from another
 # build, and package each platform on that platform.
 #
-# The machine it is installed on needs only clang (sable compiles through
-# it). On Windows it runs under Git Bash (as release.yml runs it), and the
+# --llvm names a directory bootstrap.py fetch-llvm filled (the library and
+# licenses/); without it, fetch-llvm downloads the library
+# tools/llvm/release.txt pins into a temporary directory. It is in the
+# package before the cache is warmed, which emits code through it.
+#
+# The machine it runs on needs clang, which makes the runtime's bitcode; the
+# machine the package is installed on needs none, but for a package's own C
+# sources. Bitcode is read by a newer LLVM, not an older: the clang here
+# must be of LLVM tools/llvm/release.txt's major version or older. On
+# Windows it runs under Git Bash (as release.yml runs it), and the
 # toolchain's program is sable.exe.
 #
 # --rid names the platform in the archive's name (linux-x64, linux-arm64,
@@ -45,7 +63,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 <output-directory> --sable <built sable> [--rid <rid>] [--archive <file.tar.gz>] [--modules] [--targets \"<triple> ...\"]" >&2
+    echo "usage: $0 <output-directory> --sable <built sable> [--rid <rid>] [--archive <file.tar.gz>] [--llvm <directory>] [--modules] [--targets \"<triple> ...\"]" >&2
     exit 2
 }
 
@@ -56,6 +74,7 @@ rid=""
 archive=""
 targets=""
 built=""
+llvm=""
 imports=(--import Sable.Core)
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -64,6 +83,7 @@ while [[ $# -gt 0 ]]; do
         --targets) targets=${2:?}; shift 2 ;;
         --modules) imports=(); shift ;;
         --sable) built=${2:?}; shift 2 ;;
+        --llvm) llvm=${2:?}; shift 2 ;;
         *) usage ;;
     esac
 done
@@ -85,17 +105,48 @@ fi
 if command -v cygpath >/dev/null 2>&1; then
     output=$(cygpath -u "$output")
     built=$(cygpath -u "$built")
+    [[ -z $llvm ]] || llvm=$(cygpath -u "$llvm")
 fi
 [[ -f $built ]] || { echo "$0: no sable at '$built'" >&2; exit 2; }
 
 case $rid in
-    win-*) sable="$output/sable.exe" ;;
-    *) sable="$output/sable" ;;
+    win-*) sable="$output/sable.exe"; library=sable-llvm.dll ;;
+    osx-*) sable="$output/sable"; library=sable-llvm.dylib ;;
+    *) sable="$output/sable"; library=sable-llvm.so ;;
 esac
 
+# The temporary directories, removed on the way out.
+temporaries=()
+trap 'rm -rf ${temporaries[@]+"${temporaries[@]}"}' EXIT
+
+if [[ -z $llvm ]]; then
+    root=$(cd "$(dirname "$0")/../.." && pwd)
+    python=""
+    for candidate in python3 python; do
+        if "$candidate" -c "import sys" >/dev/null 2>&1; then python=$candidate; break; fi
+    done
+    [[ -n $python ]] || { echo "$0: no Python to fetch sable-llvm with: pass --llvm" >&2; exit 2; }
+    llvm=$(mktemp -d)
+    temporaries+=("$llvm")
+    "$python" -I "$root/tools/bootstrap/bootstrap.py" fetch-llvm --into "$llvm" >/dev/null
+fi
+[[ -f $llvm/$library && -d $llvm/licenses ]] || { echo "$0: no $library and licenses/ in '$llvm'" >&2; exit 2; }
+
 rm -rf "$output"
-mkdir -p "$output"
+mkdir -p "$output/licenses/llvm"
 cp "$built" "$sable"
+cp "$llvm/$library" "$output/$library"
+cp "$llvm"/licenses/* "$output/licenses/llvm/"
+
+case $rid in
+    win-*)
+        builtins=$("${CC:-clang}" --rtlib=compiler-rt -print-libgcc-file-name | tr -d '\r')
+        command -v cygpath >/dev/null 2>&1 && builtins=$(cygpath -u "$builtins")
+        [[ -f $builtins ]] || { echo "$0: clang has no compiler-rt builtins at '$builtins'" >&2; exit 2; }
+        mkdir -p "$output/lib"
+        cp "$builtins" "$output/lib/"
+        ;;
+esac
 
 "$sable" cache warm --profile dev ${imports[@]+"${imports[@]}"} --into "$output/cache"
 for target in $targets; do
@@ -108,7 +159,7 @@ echo "packaged $("$sable" --version) for $rid in $output"
 
 if [[ -n $archive ]]; then
     staging=$(mktemp -d)
-    trap 'rm -rf "$staging"' EXIT
+    temporaries+=("$staging")
     name="sable-$version-$rid"
     cp -R "$output" "$staging/$name"
     mkdir -p "$(dirname "$archive")"

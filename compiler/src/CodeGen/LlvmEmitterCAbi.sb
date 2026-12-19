@@ -57,14 +57,53 @@ enum CPassing {
 /// How C passes one value of a Sable type: how, as what LLVM type, with what attributes.
 struct CType {
     let passing: CPassing
-    let coerced: String
-    let attributes: String
+    let coerced: LlvmType
+    let attributes: LlvmAttribute[]
 
-    init(_ passing: CPassing, _ coerced: String, _ attributes: String) {
+    init(_ passing: CPassing, _ coerced: LlvmType, _ attributes: LlvmAttribute[] = []) {
         self.passing = passing
         self.coerced = coerced
         self.attributes = attributes
     }
+}
+
+/// A C function's type, as its declaration, a call of it and its definition
+/// all have it.
+struct CFunctionType {
+    /// How C returns its result: none when through memory the caller gives
+    /// ('sret'), the first of its parameters then.
+    let result: CType?
+
+    /// How C passes each of its arguments, that memory apart.
+    let arguments: CType[]
+
+    /// The same for LLVM: what it returns, every parameter, and what is said
+    /// of them.
+    let returned: LlvmType
+    let parameters: LlvmType[]
+    let attributes: LlvmAttributes
+}
+
+/// What nearly every C function asks for, made once.
+struct CTypes {
+    /// The room a struct of up to 16 bytes is reread in (LlvmEmitter.room).
+    @immortal
+    static let room: LlvmType = .array(16, .i8)
+
+    /// Two integer registers.
+    @immortal
+    static let twoWords: LlvmType = .array(2, .i64)
+
+    static let pointer: CType = CType(.Direct, .pointer)
+
+    /// A struct as the address of a copy the caller makes.
+    static let copy: CType = CType(.Indirect, .pointer, [.NoUndefined])
+    static let zeroExtended: LlvmAttribute[] = [.ZeroExtended]
+    static let signExtended: LlvmAttribute[] = [.SignExtended]
+
+    /// A thunk's attributes, and those of one given its result's place.
+    static let thunk: LlvmAttributes = LlvmAttributes(function: [.AlwaysInline])
+    static let placedThunk: LlvmAttributes = LlvmAttributes(function: [.AlwaysInline], parameters: [[.NoAlias]])
 }
 
 extension LlvmEmitter {
@@ -121,7 +160,7 @@ extension LlvmEmitter {
                 }
 
                 if wantedIntegers > integers || wantedSse > sse {
-                    arguments[i] = CType(.ByValue, "ptr", "byval(\(LlvmEmitter.type(structure))) align \(memoryAlign(structure))")
+                    arguments[i] = onStack(structure)
                     continue
                 }
 
@@ -144,64 +183,65 @@ extension LlvmEmitter {
     fn cArgument(_ type: SilType) -> CType {
         guard let structure = type as? StructType else {
             if let bits = LlvmEmitter.maskBits(type) {
-                return CType(.Direct, "i\(bits)", LlvmEmitter.extensionOf(type))
+                return CType(.Direct, .integer(bits), LlvmEmitter.extensionOf(type))
             }
 
-            return CType(.Direct, LlvmEmitter.type(type), LlvmEmitter.extensionOf(type))
+            return CType(.Direct, LlvmEmitter.llvmType(type), LlvmEmitter.extensionOf(type))
         }
 
         if LlvmEmitter.isPointer(structure) {
-            return LlvmEmitter.pointer
+            return CTypes.pointer
         }
 
         let size = LlvmEmitter.size(structure)
         if isWin64 {
-            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, "i\(size * 8)", "") : CType(.Indirect, "ptr", "noundef")
+            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, .integer(size * 8)) : CTypes.copy
         }
 
         if isWasm {
             if let scalar = LlvmEmitter.singleScalar(structure) {
-                return CType(.Direct, LlvmEmitter.type(scalar), "")
+                return CType(.Direct, LlvmEmitter.llvmType(scalar))
             }
 
-            return CType(.ByValue, "ptr", "byval(\(LlvmEmitter.type(structure))) align \(memoryAlign(structure))")
+            return onStack(structure)
         }
 
         if isArm64 {
             if let (element, count) = LlvmEmitter.floatAggregate(structure) {
-                return CType(.Direct, "[\(count) x \(element)]", "")
+                return CType(.Direct, .array(count, element))
             }
 
             // A struct aligned to 16 goes in an even pair of registers, as an i128.
-            return size <= 16 && LlvmEmitter.align(structure) == 16 ? CType(.Direct, "i128", "")
-                : size <= 8 ? CType(.Direct, "i64", "")
-                : size <= 16 ? CType(.Direct, "[2 x i64]", "")
-                : CType(.Indirect, "ptr", "noundef")
+            return size <= 16 && LlvmEmitter.align(structure) == 16 ? CType(.Direct, .i128)
+                : size <= 8 ? CType(.Direct, .i64)
+                : size <= 16 ? CType(.Direct, CTypes.twoWords)
+                : CTypes.copy
         }
 
-        return size <= 16 && !LlvmEmitter.hasUnalignedFields(structure)
-            ? CType(.Direct, LlvmEmitter.eightBytes(structure), "")
-            : CType(.ByValue, "ptr", "byval(\(LlvmEmitter.type(structure))) align \((8).max(other: LlvmEmitter.align(structure)))")
+        return size <= 16 && !LlvmEmitter.hasUnalignedFields(structure) ? CType(.Direct, LlvmEmitter.eightBytes(structure)) : onStack(structure)
     }
+
+    /// A struct on the stack, its pointer 'byval'.
+    fn onStack(_ structure: StructType) -> CType => CType(.ByValue, .pointer, [.ByValue(LlvmEmitter.llvmType(structure)), .Aligned(memoryAlign(structure))])
 
     /// How C returns a value of the type: none when through memory the caller gives ('sret').
     fn cResult(_ type: SilType) -> CType? {
         guard let structure = type as? StructType else {
-            return CType(.Direct, LlvmEmitter.type(type), LlvmEmitter.extensionOf(type))
+            return CType(.Direct, LlvmEmitter.llvmType(type), LlvmEmitter.extensionOf(type))
         }
 
         if LlvmEmitter.isPointer(structure) {
-            return LlvmEmitter.pointer
+            return CTypes.pointer
         }
 
         let size = LlvmEmitter.size(structure)
         if isWin64 {
-            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, "i\(size * 8)", "") : none
+            return size == 1 || size == 2 || size == 4 || size == 8 ? CType(.Direct, .integer(size * 8)) : none
         }
 
         if isWasm {
             if let scalar = LlvmEmitter.singleScalar(structure) {
-                return CType(.Direct, LlvmEmitter.type(scalar), "")
+                return CType(.Direct, LlvmEmitter.llvmType(scalar))
             }
 
             return none
@@ -212,7 +252,7 @@ extension LlvmEmitter {
         // 32 bytes, come back in registers, not through memory.
         if isArm64 {
             if let (element, count) = LlvmEmitter.floatAggregate(structure) {
-                return CType(.Direct, "[\(count) x \(element)]", "")
+                return CType(.Direct, .array(count, element))
             }
         }
 
@@ -221,13 +261,38 @@ extension LlvmEmitter {
         }
 
         if isArm64 {
-            return CType(.Direct, size <= 8 ? "i64" : LlvmEmitter.align(structure) == 16 ? "i128" : "[2 x i64]", "")
+            return CType(.Direct, size <= 8 ? .i64 : LlvmEmitter.align(structure) == 16 ? .i128 : CTypes.twoWords)
         }
 
-        return CType(.Direct, LlvmEmitter.eightBytes(structure), "")
+        return CType(.Direct, LlvmEmitter.eightBytes(structure))
     }
 
-    static var pointer: CType => CType(.Direct, "ptr", "")
+    /// The type of the C function of these parameters and this result.
+    fn cFunctionType(_ parameters: SilType[], _ result: SilType) -> CFunctionType {
+        let given = cResult(result)
+        let arguments = cArguments(parameters, indirectResult: given == none)
+        var types: LlvmType[] = []
+        var attributes: LlvmAttribute[][] = []
+        types.reserveCapacity(arguments.count + 1)
+        attributes.reserveCapacity(arguments.count + 1)
+        if given == none {
+            types.append(.pointer)
+            attributes.append([.ResultPlace(LlvmEmitter.llvmType(result)), .Aligned(memoryAlign(result))])
+        }
+
+        for argument in arguments {
+            types.append(argument.coerced)
+            attributes.append(argument.attributes)
+        }
+
+        return CFunctionType(
+            result: given,
+            arguments: arguments,
+            returned: given?.coerced ?? .void,
+            parameters: types,
+            attributes: LlvmAttributes(result: given?.attributes ?? [], parameters: attributes)
+        )
+    }
 
     /// A C pointer: a 'RawPtr', or a struct of one field that is one.
     static fn isPointer(_ structure: StructType) -> Bool {
@@ -248,18 +313,18 @@ extension LlvmEmitter {
     static fn cEntry(_ name: String) -> String => LlvmEmitter.global("c_entry." + name)
 
     /// The widening C expects of a narrow integer: by its sign; a Bool's by zeros.
-    static fn extensionOf(_ type: SilType) -> String {
+    static fn extensionOf(_ type: SilType) -> LlvmAttribute[] {
         if type == .bool {
-            return "zeroext"
+            return CTypes.zeroExtended
         }
 
         if let (bits, signed) = SilType.integerInfo(type) {
             if bits < 32 {
-                return signed ? "signext" : "zeroext"
+                return signed ? CTypes.signExtended : CTypes.zeroExtended
             }
         }
 
-        return ""
+        return []
     }
 
     /// The struct's scalars, in order, each with where it is: what an ABI classifies.
@@ -314,7 +379,7 @@ extension LlvmEmitter {
     }
 
     /// AAPCS64's homogeneous floating-point aggregate: one to four of one float type.
-    static fn floatAggregate(_ structure: StructType) -> (element: String, count: Int)? {
+    static fn floatAggregate(_ structure: StructType) -> (element: LlvmType, count: Int)? {
         var scalars: SilType[] = []
         for s in LlvmEmitter.flatten(structure) {
             scalars.append(s.type)
@@ -323,7 +388,7 @@ extension LlvmEmitter {
         // With no padding: an '@align' struct that rounds its floats up is not one.
         if !scalars.isEmpty && scalars.count <= 4 && SilType.isFloat(scalars[0]) && scalars.allSatisfy({ $0 == scalars[0] })
             && LlvmEmitter.size(structure) == scalars.count * LlvmEmitter.size(scalars[0]) {
-            return (element: LlvmEmitter.type(scalars[0]), count: scalars.count)
+            return (element: LlvmEmitter.llvmType(scalars[0]), count: scalars.count)
         }
 
         return none
@@ -371,10 +436,10 @@ extension LlvmEmitter {
     }
 
     /// System V x86-64: each eightbyte of a struct of up to 16 bytes, as the register class it goes in.
-    static fn eightBytes(_ structure: StructType) -> String {
+    static fn eightBytes(_ structure: StructType) -> LlvmType {
         let size = LlvmEmitter.size(structure)
         let scalars = LlvmEmitter.flatten(structure)
-        var parts: String[] = []
+        var parts: LlvmType[] = []
         var start = 0
         while start < size {
             let end = (start + 8).min(other: size)
@@ -395,17 +460,17 @@ extension LlvmEmitter {
             }
 
             if !inside.isEmpty && inside.allSatisfy({ SilType.isFloat($0) }) {
-                parts.append(inside.count == 2 && inside[0] == .f32 ? "<2 x float>"
-                    : inside[0] == .f32 && end - start <= 4 ? "float"
-                    : "double")
+                parts.append(inside.count == 2 && inside[0] == .f32 ? .vector(2, .float)
+                    : inside[0] == .f32 && end - start <= 4 ? .float
+                    : .double)
             } else {
-                parts.append(end - start >= 8 ? "i64" : "i\((end - start) * 8)")
+                parts.append(.integer((end - start) * 8))
             }
 
             start += 8
         }
 
-        return parts.count == 1 ? parts[0] : "{ \(parts.joined(separator: ", ")) }"
+        return parts.count == 1 ? parts[0] : .structure(parts)
     }
 
     /// The C functions the module calls: each declared by its C name, with a
@@ -416,8 +481,7 @@ extension LlvmEmitter {
     /// Windows' import libraries (vulkan-1.lib exports the loader's core
     /// functions alone) and lld-link, which looks for a symbol before it
     /// drops what nothing reaches, do not forgive.
-    fn foreignFunctions(_ silModule: SilModule) -> String {
-        let text = TextBuilder()
+    fn foreignFunctions(_ silModule: SilModule) {
         var declared = Set<String>()
         var called = Set<String>()
         var runtimeCalls: BuiltinInst[] = []
@@ -446,8 +510,6 @@ extension LlvmEmitter {
                 continue
             }
 
-            let result = cResult(type.result)
-
             // One called through its address, the thunk's first parameter.
             let indirect = symbol == SilGen.indirectSymbol
             let codeParameters = indirect ? 1 : 0
@@ -456,136 +518,43 @@ extension LlvmEmitter {
             // whatever this call passes after them.
             let variadicCount = silModule.foreignVariadic[name]
             let fixedCount = variadicCount ?? type.parameters.count - codeParameters
-            let variadic = !indirect && fixedCount < type.parameters.count || variadicCount != none
             var fixedParameters: SilType[] = []
             for i in codeParameters..<(type.parameters.count).min(other: codeParameters + fixedCount) {
                 fixedParameters.append(type.parameters[i])
             }
 
-            let arguments = cArguments(fixedParameters, indirectResult: result == none)
-            var cParameters: String[] = []
-            if result == none {
-                cParameters.append("ptr sret(\(LlvmEmitter.type(type.result))) align \(memoryAlign(type.result))")
-            }
-
-            for a in arguments {
-                cParameters.append("\(a.coerced)\(a.attributes.utf8Count > 0 ? " " + a.attributes : "")")
-            }
-
-            if variadic {
-                cParameters.append("...")
-            }
-
-            var cResult = "void"
-            if let r = result {
-                cResult = "\(r.attributes.utf8Count > 0 ? r.attributes + " " : "")\(r.coerced)"
-            }
+            let c = cFunctionType(fixedParameters, type.result)
 
             // The runtime's own functions are declared already, one the module
             // exports is defined here, and a C symbol is declared once.
-            let named = "@\(symbol)("
-            if !indirect && !LlvmEmitter.declarations.contains(named) && !LlvmEmitter.mathDeclarations.contains(named) && !LlvmEmitter.runtimeCallDeclarations.contains(named) && !exportedSymbols.contains(symbol) && declared.insert(symbol) {
-                text.append("declare \(cResult) @\"\(symbol)\"(\(cParameters.joined(separator: ", ")))\(LlvmEmitter.wasmImport(symbol))\n")
+            if !indirect && !LlvmEmitter.runtimeDeclares(symbol) && !llvm.declares(symbol) && !exportedSymbols.contains(symbol) && declared.insert(symbol) {
+                let attributes = LlvmAttributes(function: LlvmEmitter.wasmImport(symbol), result: c.attributes.result, parameters: c.attributes.parameters)
+                llvm.declare("\"\(symbol)\"", c.returned, c.parameters, variadic: variadicCount != none, attributes: attributes)
             }
 
             // Sable's signature: a struct held in memory (one with an inline
             // array) is the address of its storage, and one returned is
             // written where the caller says, first.
             let placed = LlvmEmitter.returnsInMemory(type)
-            var thunkParameters: String[] = []
+            var parameters: (type: LlvmType, name: String)[] = []
+            parameters.reserveCapacity(type.parameters.count + 1)
             if placed {
-                thunkParameters.append("ptr noalias %result.place")
+                parameters.append((type: .pointer, name: "result.place"))
             }
 
             for i in 0..<type.parameters.count {
-                thunkParameters.append("\(LlvmEmitter.parameterType(type.parameters[i])) \(i < codeParameters ? "%code" : "%a\(i - codeParameters)")")
+                parameters.append((type: LlvmEmitter.llvmParameterType(type.parameters[i]), name: i < codeParameters ? "code" : "a\(i - codeParameters)"))
             }
 
-            text.append("define internal \(placed ? "void" : LlvmEmitter.type(type.result)) @\(LlvmEmitter.global(name))(")
-            text.append(thunkParameters.joined(separator: ", "))
-            text.append(") alwaysinline {\nentry:\n")
-            if indirect {
-                text.append("  %target = inttoptr i64 %code to ptr\n")
-            }
-
-            var passed: String[] = []
-            if result == none {
-                text.append("  %out = alloca \(LlvmEmitter.type(type.result)), align \(memoryAlign(type.result))\n")
-                passed.append("ptr sret(\(LlvmEmitter.type(type.result))) align \(memoryAlign(type.result)) %out")
-            }
-
-            for i in 0..<arguments.count {
-                let argument = arguments[i]
-                let parameter = type.parameters[i + codeParameters]
-                if argument.passing == .Direct && parameter is StructType {
-                    text.append(LlvmEmitter.spill("%s\(i)", parameter, "%a\(i)"))
-                    text.append("  %c\(i) = load \(argument.coerced), ptr %s\(i)\n")
-                    passed.append("\(argument.coerced) %c\(i)")
-                } else if argument.passing == .Direct {
-                    passed.append("\(argument.coerced)\(argument.attributes.utf8Count > 0 ? " " + argument.attributes : "") %a\(i)")
-                } else {
-                    // A copy C may change: of the value, or of the storage that holds it.
-                    text.append(LlvmEmitter.spill("%s\(i)", parameter, "%a\(i)"))
-                    passed.append("ptr \(argument.attributes) %s\(i)")
-                }
-            }
-
-            // After the fixed arguments, C's default promotions: an integer
-            // narrower than an int, and Bool, as an int; a float as a double.
-            var i = fixedCount
-            while i < type.parameters.count - codeParameters {
-                passed.append(LlvmEmitter.promoted(text, type.parameters[i], "%a\(i)", "%v\(i)"))
-                i += 1
-            }
-
-            // A variadic callee is called by its type, '...' and all.
-            var callee: String
-            if variadic {
-                var types: String[] = []
-                if result == none {
-                    types.append("ptr")
-                }
-
-                for a in arguments {
-                    types.append(a.coerced)
-                }
-
-                types.append("...")
-                callee = "\(result?.coerced ?? "void") (\(types.joined(separator: ", "))) @\"\(symbol)\""
-            } else if indirect {
-                callee = "\(cResult) %target"
-            } else {
-                callee = "\(cResult) @\"\(symbol)\""
-            }
-
-            let call = "call \(callee)(\(passed.joined(separator: ", ")))"
-            let returned = placed ? "  ret void\n}\n\n" : "  ret \(LlvmEmitter.type(type.result)) %r\n}\n\n"
-            // What C returns, frozen (LlvmEmitterFacts.sb): a struct's
-            // member C never set, or a value a function LTO inlines never
-            // made, is undefined to LLVM, and Sable's caller is told its
-            // result is not. One placed in memory is a copy of C's bytes; a
-            // pointer is told nothing, and is left as C gave it.
-            let resultType = LlvmEmitter.type(type.result)
-            let freezes = !placed && resultType != "ptr"
-            let given = freezes ? "%r.c" : "%r"
-            let frozen = freezes ? "  %r = freeze \(resultType) %r.c\n" : ""
-            if let r = result {
-                if type.result == .unit {
-                    text.append("  \(call)\n  ret void\n}\n\n")
-                } else if type.result is StructType {
-                    text.append("  %c = \(call)\n")
-                    text.append(LlvmEmitter.spill("%r.s", type.result, "%c", storedAs: r.coerced))
-                    text.append(LlvmEmitter.unspill(type.result, "%r.s", given, "%result.place"))
-                    text.append(frozen)
-                    text.append(returned)
-                } else {
-                    text.append("  \(given) = \(call)\n\(frozen)  ret \(resultType) %r\n}\n\n")
-                }
-            } else {
-                text.append("  \(call)\n")
-                text.append(LlvmEmitter.unspill(type.result, "%out", given, "%result.place"))
-                text.append(frozen)
-                text.append(returned)
+            let body = cFunctions
+            let given = body.define(
+                LlvmEmitter.global(name),
+                placed ? .void : LlvmEmitter.llvmType(type.result),
+                parameters,
+                attributes: placed ? CTypes.placedThunk : CTypes.thunk
+            )
+            inEntry(body) {
+                self.callForeign(body, indirect ? none : symbol, type, c, fixed: variadicCount, given)
             }
         }
 
@@ -594,67 +563,147 @@ extension LlvmEmitter {
         // runtime's own declarations or an '@extern' of it have.
         for builtin in runtimeCalls {
             let symbol = builtin.name
-            let named = "@\(symbol)("
-            if LlvmEmitter.declarations.contains(named) || LlvmEmitter.runtimeCallDeclarations.contains(named) || exportedSymbols.contains(symbol) || !declared.insert(symbol) {
+            if LlvmEmitter.runtimeDeclares(symbol) || exportedSymbols.contains(symbol) || !declared.insert(symbol) {
                 continue
             }
 
-            var parameters: String[] = []
+            var parameters: LlvmType[] = []
+            var attributes: LlvmAttribute[][] = []
             for operand in builtin.operands {
-                parameters.append(LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(operand.type)!, parameter: true))
+                let parameter = LlvmEmitter.runtimeType(SilBuiltins.runtimeKind(operand.type)!)
+                parameters.append(parameter.coerced)
+                attributes.append(parameter.attributes)
             }
 
-            let result = builtin.type == .unit ? "void" : LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(builtin.type)!)
-            text.append("declare \(result) @\(symbol)(\(parameters.joined(separator: ", ")))\(LlvmEmitter.wasmImport(symbol))\n")
+            let result = builtin.type == .unit ? CType(.Direct, .void) : LlvmEmitter.runtimeType(SilBuiltins.runtimeKind(builtin.type)!)
+            llvm.declare(symbol, result.coerced, parameters, attributes: LlvmAttributes(function: LlvmEmitter.wasmImport(symbol), result: result.attributes, parameters: attributes))
         }
-
-        return text.build()
     }
 
-    /// An argument to C's '...', as its default promotions pass it, with the instructions that promote it.
-    static fn promoted(_ text: TextBuilder, _ type: SilType, _ value: String, _ promoted: String) -> String {
+    /// Builds what 'code' does as all there is of a function 'define'd: one
+    /// block, with its slots made where they are needed, among its code.
+    fn inEntry(_ body: LlvmBuilder, _ code: () -> ()) {
+        let entry = body.block(named: "entry")
+        body.place(entry)
+        body.open(entry)
+        body.atEntry(code)
+        body.complete()
+    }
+
+    /// A C function's thunk: calls it, by its symbol or, with none, by the
+    /// address the thunk is given before its arguments, and returns what it
+    /// gives. 'fixed': how many parameters come before its '...', when it has
+    /// one. 'given': the thunk's own, the result's place first.
+    fn callForeign(_ body: LlvmBuilder, _ symbol: String?, _ type: FunctionType, _ c: CFunctionType, fixed: Int?, _ given: LlvmValue[]) {
+        let placed = LlvmEmitter.returnsInMemory(type)
+        let codeParameters = symbol == none ? 1 : 0
+        let first = (placed ? 1 : 0) + codeParameters
+        let target = symbol == none ? body.convert(.IntegerToPointer, given[first - 1], to: .pointer, as: .Given("target")) : body.null()
+        var passed: LlvmValue[] = []
+        passed.reserveCapacity(type.parameters.count + 1)
+        if c.result == none {
+            passed.append(body.slot(LlvmEmitter.llvmType(type.result), align: memoryAlign(type.result), as: .Given("out")))
+        }
+
+        for i in 0..<c.arguments.count {
+            let argument = c.arguments[i]
+            let parameter = type.parameters[i + codeParameters]
+            if argument.passing == .Direct && !(parameter is StructType) {
+                passed.append(given[first + i])
+                continue
+            }
+
+            // Where C has it through memory, a copy it may change: of the
+            // value, or of the storage that holds it.
+            let slot = LlvmEmitter.spill(body, "s\(i)", parameter, given[first + i])
+            passed.append(argument.passing == .Direct ? body.load(argument.coerced, slot, as: .Given("c\(i)")) : slot)
+        }
+
+        // What C returns, frozen (LlvmEmitterFacts.sb): a struct's
+        // member C never set, or a value a function LTO inlines never
+        // made, is undefined to LLVM, and Sable's caller is told its
+        // result is not. One placed in memory is a copy of C's bytes; a
+        // pointer is told nothing, and is left as C gave it.
+        let resultType = LlvmEmitter.llvmType(type.result)
+        let freezes = !placed && resultType.kind != .Pointer
+        let unfrozen = freezes ? "r.c" : "r"
+        let name: LlvmName = .Given(type.result is StructType ? "c" : unfrozen)
+        var made: LlvmValue
+        if let count = fixed, let called = symbol {
+            // After the fixed arguments, C's default promotions: an integer
+            // narrower than an int, and Bool, as an int; a float as a double.
+            for i in count..<type.parameters.count {
+                passed.append(LlvmEmitter.promoted(body, type.parameters[i], given[first + i], "v\(i)"))
+            }
+
+            made = body.callVariadic("\"\(called)\"", c.returned, passed, fixed: c.parameters.count, attributes: LlvmAttributes(parameters: c.attributes.parameters), as: name)
+        } else if let called = symbol {
+            made = body.call("\"\(called)\"", c.returned, passed, attributes: c.attributes, as: name)
+        } else {
+            made = body.call(target, c.returned, passed, attributes: c.attributes, as: name)
+        }
+
+        if type.result == .unit {
+            body.returns()
+            return
+        }
+
+        if type.result is StructType {
+            let slot = c.result == none ? passed[0] : LlvmEmitter.spill(body, "r.s", type.result, made, storedAs: c.returned)
+            if placed {
+                LlvmEmitter.copy(body, type.result, to: given[0], from: slot)
+                body.returns()
+                return
+            }
+
+            made = body.load(resultType, slot, as: .Given(unfrozen))
+        }
+
+        body.returns(freezes ? body.freeze(made, as: .Given("r")) : made)
+    }
+
+    /// An argument to C's '...', as its default promotions pass it.
+    static fn promoted(_ body: LlvmBuilder, _ type: SilType, _ value: LlvmValue, _ name: String) -> LlvmValue {
         if type == .bool {
-            text.append("  \(promoted) = zext i1 \(value) to i32\n")
-            return "i32 \(promoted)"
+            return body.convert(.ZeroExtend, value, to: .i32, as: .Given(name))
         }
 
         if let (bits, signed) = SilType.integerInfo(type) {
-            if bits < 32 {
-                text.append("  \(promoted) = \(signed ? "sext" : "zext") \(LlvmEmitter.type(type)) \(value) to i32\n")
-                return "i32 \(promoted)"
-            }
+            return bits < 32 ? body.convert(signed ? .SignExtend : .ZeroExtend, value, to: .i32, as: .Given(name)) : value
         }
 
         if type == .bf16 {
-            let wide = promoted + ".wide"
-            let shifted = promoted + ".shifted"
-            let single = promoted + ".single"
-            text.append("  \(wide) = zext i16 \(value) to i32\n")
-            text.append("  \(shifted) = shl i32 \(wide), 16\n")
-            text.append("  \(single) = bitcast i32 \(shifted) to float\n")
-            text.append("  \(promoted) = fpext float \(single) to double\n")
-            return "double \(promoted)"
+            let wide = body.convert(.ZeroExtend, value, to: .i32, as: .Given(name + ".wide"))
+            let shifted = body.binary(.ShiftLeft, wide, body.integer(.i32, 16), as: .Given(name + ".shifted"))
+            let single = body.convert(.Bits, shifted, to: .float, as: .Given(name + ".single"))
+            return body.convert(.FloatExtend, single, to: .double, as: .Given(name))
         }
 
         if type == .f32 || type == .f16 {
-            text.append("  \(promoted) = fpext \(LlvmEmitter.type(type)) \(value) to double\n")
-            return "double \(promoted)"
+            return body.convert(.FloatExtend, value, to: .double, as: .Given(name))
         }
 
         if let structure = type as? StructType, LlvmEmitter.isPointer(structure) {
-            text.append(LlvmEmitter.spill(promoted + ".s", type, value))
-            text.append("  \(promoted) = load ptr, ptr \(promoted).s\n")
-            return "ptr \(promoted)"
+            return body.load(.pointer, LlvmEmitter.spill(body, name + ".s", type, value), as: .Given(name))
         }
 
-        return "\(LlvmEmitter.type(type)) \(value)"
+        return value
+    }
+
+    /// How the runtime's C functions take and give a value of the kind
+    /// (SilBuiltins.runtimeKind).
+    static fn runtimeType(_ kind: Char) -> CType => match kind {
+        case 'b' => CType(.Direct, .i1, CTypes.zeroExtended)
+        case 'w' => CType(.Direct, .i32)
+        case 'p' => CTypes.pointer
+        default  => CType(.Direct, .i64)
     }
 
     /// A function the module's WebAssembly host gives it ('@extern("js")'),
     /// whose symbol is its import's module and name, 'env.requestFrame':
     /// what wasm-ld imports it as, needing no definition of it. Nothing for
     /// a C symbol, which has no dot.
-    static fn wasmImport(_ symbol: String) -> String {
+    static fn wasmImport(_ symbol: String) -> LlvmAttribute[] {
         let bytes = symbol.utf8
         var dot = -1
         for i in 0..<bytes.count {
@@ -665,27 +714,32 @@ extension LlvmEmitter {
         }
 
         if dot <= 0 {
-            return ""
+            return []
         }
 
         let moduleName = String(symbol[String.Index(utf8Offset: 0)..<String.Index(utf8Offset: dot)])
         let importName = String(symbol[String.Index(utf8Offset: dot + 1)...])
-        return " \"wasm-import-module\"=\"\(moduleName)\" \"wasm-import-name\"=\"\(importName)\""
+        return [.Named("wasm-import-module", moduleName), .Named("wasm-import-name", importName)]
     }
 
     /// The module's functions C calls: each a wrapper of C's signature, by
     /// the C name, that takes what C passes and calls the function. On
     /// WebAssembly each is an export of the module by that name too: the
     /// host, a page's JavaScript or an engine's embedder, is what calls it.
-    fn exportedFunctions(_ silModule: SilModule) -> String {
-        let text = TextBuilder()
+    fn exportedFunctions(_ silModule: SilModule) {
         var wasmExports: String[] = []
         for entry in silModule.exports {
             let name = entry.key
             let symbol = entry.value
             if let function = silModule.find(name), reachable?.contains(name) ?? true {
                 // A Windows DLL exports only what is marked so.
-                exportedFunction(text, name, function.type, windows && silModule.isLibrary ? "dllexport " : "", "\"\(symbol)\"", attributes: isWasm ? " \"wasm-export-name\"=\"\(symbol)\"" : "")
+                exportedFunction(
+                    name,
+                    function.type,
+                    "\"\(symbol)\"",
+                    linkage: windows && silModule.isLibrary ? .Exported : .External,
+                    attributes: isWasm ? [.Named("wasm-export-name", symbol)] : []
+                )
                 if isWasm {
                     wasmExports.append("\"\(symbol)\"")
                 }
@@ -703,12 +757,7 @@ extension LlvmEmitter {
         // wasm-ld sees no 'wasm-export-name' in bitcode before LTO has
         // internalised, and dropped, what it did not know was used.
         if !wasmExports.isEmpty {
-            var used: String[] = []
-            for s in wasmExports {
-                used.append("ptr @" + s)
-            }
-
-            text.append("@llvm.compiler.used = appending global [\(wasmExports.count) x ptr] [\(used.joined(separator: ", "))], section \"llvm.metadata\"\n\n")
+            llvm.keep(wasmExports)
         }
 
         // Those given to C by their addresses, which C may call on any thread too.
@@ -721,115 +770,109 @@ extension LlvmEmitter {
             }
 
             if let found = type {
-                exportedFunction(text, name, found, "internal ", LlvmEmitter.cEntry(name))
+                exportedFunction(name, found, LlvmEmitter.cEntry(name), linkage: .Internal)
             }
         }
-
-        return text.build()
     }
 
-    fn exportedFunction(_ text: TextBuilder, _ name: String, _ type: FunctionType, _ linkage: String, _ symbol: String, attributes: String = "") {
-        let result = cResult(type.result)
-        let arguments = cArguments(type.parameters, indirectResult: result == none)
-        var cParameters: String[] = []
-        if result == none {
-            cParameters.append("ptr sret(\(LlvmEmitter.type(type.result))) align \(memoryAlign(type.result)) %out")
+    fn exportedFunction(_ name: String, _ type: FunctionType, _ symbol: String, linkage: LlvmLinkage, attributes: LlvmAttribute[] = []) {
+        let c = cFunctionType(type.parameters, type.result)
+        var parameters: (type: LlvmType, name: String)[] = []
+        parameters.reserveCapacity(c.parameters.count)
+        if c.result == none {
+            parameters.append((type: .pointer, name: "out"))
         }
 
-        for i in 0..<arguments.count {
-            let a = arguments[i]
-            cParameters.append("\(a.coerced)\(a.attributes.utf8Count > 0 ? " " + a.attributes : "") %c\(i)")
+        for i in 0..<c.arguments.count {
+            parameters.append((type: c.arguments[i].coerced, name: "c\(i)"))
         }
 
-        var cResult = "void"
-        if let r = result {
-            cResult = "\(r.attributes.utf8Count > 0 ? r.attributes + " " : "")\(r.coerced)"
+        let body = cFunctions
+        let given = body.define(
+            symbol,
+            c.returned,
+            parameters,
+            attributes: LlvmAttributes(function: attributes, result: c.attributes.result, parameters: c.attributes.parameters),
+            linkage: linkage
+        )
+        inEntry(body) {
+            self.callExported(body, name, type, c, given)
         }
+    }
 
-        text.append("define \(linkage)\(cResult) @\(symbol)(\(cParameters.joined(separator: ", ")))\(attributes) {\nentry:\n  call void @sable_foreign_enter()\n")
+    /// An exported function's wrapper: calls it with what C gave the
+    /// wrapper, and returns as C expects what it gives.
+    fn callExported(_ body: LlvmBuilder, _ name: String, _ type: FunctionType, _ c: CFunctionType, _ given: LlvmValue[]) {
+        body.call("sable_foreign_enter", .void, [])
 
         // A struct held in memory (one with an inline array) is passed as the
         // address of its storage, and one returned is written where it is given.
         let placed = LlvmEmitter.returnsInMemory(type)
-        var passed: String[] = []
+        let first = c.result == none ? 1 : 0
+        var passed: LlvmValue[] = []
+        passed.reserveCapacity(type.parameters.count + 1)
         if placed {
-            if result == none {
-                passed.append("ptr %out")
-            } else {
-                text.append("  %r.s = alloca [\((LlvmEmitter.size(type.result)).max(other: 16)) x i8], align \((LlvmEmitter.align(type.result)).max(other: 16))\n")
-                passed.append("ptr %r.s")
-            }
+            passed.append(c.result == none ? given[0] : LlvmEmitter.room(body, "r.s", type.result))
         }
 
-        for i in 0..<arguments.count {
+        for i in 0..<c.arguments.count {
+            let argument = c.arguments[i]
             let parameter = type.parameters[i]
-            let inMemory = SilType.isInMemory(parameter)
-            if arguments[i].passing == .Direct && parameter is StructType {
-                text.append(LlvmEmitter.spill("%s\(i)", parameter, "%c\(i)", storedAs: arguments[i].coerced))
-                if inMemory {
-                    passed.append("ptr %s\(i)")
-                    continue
-                }
-
-                text.append("  %a\(i) = load \(LlvmEmitter.type(parameter)), ptr %s\(i)\n")
-            } else if arguments[i].passing == .Direct {
-                passed.append("\(LlvmEmitter.parameterType(parameter)) %c\(i)")
+            if argument.passing == .Direct && !(parameter is StructType) {
+                passed.append(given[first + i])
                 continue
-            } else {
-                if inMemory {
-                    passed.append("ptr %c\(i)")
-                    continue
-                }
-
-                text.append("  %a\(i) = load \(LlvmEmitter.type(parameter)), ptr %c\(i)\n")
             }
 
-            passed.append("\(LlvmEmitter.type(parameter)) %a\(i)")
+            let address = argument.passing == .Direct ? LlvmEmitter.spill(body, "s\(i)", parameter, given[first + i], storedAs: argument.coerced) : given[first + i]
+            passed.append(SilType.isInMemory(parameter) ? address : body.load(LlvmEmitter.llvmType(parameter), address, as: .Given("a\(i)")))
         }
 
-        let call = "call \(placed ? "void" : LlvmEmitter.type(type.result)) @\(LlvmEmitter.global(name))(\(passed.joined(separator: ", ")))"
-        if type.result == .unit || placed && result == none {
-            text.append("  \(call)\n  ret void\n}\n\n")
-        } else if let r = result {
-            if placed {
-                text.append("  \(call)\n  %c = load \(r.coerced), ptr %r.s\n  ret \(r.coerced) %c\n}\n\n")
-            } else if type.result is StructType {
-                text.append("  %r = \(call)\n")
-                text.append(LlvmEmitter.spill("%r.s", type.result, "%r"))
-                text.append("  %c = load \(r.coerced), ptr %r.s\n  ret \(r.coerced) %c\n}\n\n")
-            } else {
-                text.append("  %r = \(call)\n  ret \(LlvmEmitter.type(type.result)) %r\n}\n\n")
+        let made = body.call(LlvmEmitter.global(name), placed ? .void : LlvmEmitter.llvmType(type.result), passed, as: .Given("r"))
+        if c.result == none {
+            if !placed {
+                body.store(made, given[0])
             }
+
+            body.returns()
+        } else if type.result == .unit {
+            body.returns()
+        } else if type.result is StructType {
+            let slot = placed ? passed[0] : LlvmEmitter.spill(body, "r.s", type.result, made)
+            body.returns(body.load(c.returned, slot, as: .Given("c")))
         } else {
-            text.append("  %r = \(call)\n  store \(LlvmEmitter.type(type.result)) %r, ptr %out\n  ret void\n}\n\n")
+            body.returns(made)
         }
     }
 
-    /// A value stored in a slot of its own, large enough for it and for what
-    /// it is reread as: how a struct becomes the integers or floats C passes
-    /// it in, and back.
-    static fn spill(_ slot: String, _ type: SilType, _ value: String, storedAs: String? = none) -> String {
-        let bytes = (LlvmEmitter.size(type)).max(other: 16)
-        let align = (LlvmEmitter.align(type)).max(other: 16)
-        // A pointer may be narrower than the address it becomes.
-        let cleared = storedAs == "ptr" ? "  store i64 0, ptr \(slot)\n" : ""
-        let made = "  \(slot) = alloca [\(bytes) x i8], align \(align)\n\(cleared)"
+    /// A slot large enough for a value of the type and for what it is reread
+    /// as.
+    static fn room(_ body: LlvmBuilder, _ name: String, _ type: SilType) -> LlvmValue {
+        let size = LlvmEmitter.size(type)
+        return body.slot(size <= 16 ? CTypes.room : .array(size, .i8), align: (LlvmEmitter.align(type)).max(other: 16), as: .Given(name))
+    }
 
-        // One held in memory is the address of its storage: copied from there.
+    /// A value stored in a slot of its own ('room'): how a struct becomes the
+    /// integers or floats C passes it in, and back. 'storedAs': what C passes
+    /// it as, where the value is that and not Sable's.
+    static fn spill(_ body: LlvmBuilder, _ name: String, _ type: SilType, _ value: LlvmValue, storedAs: LlvmType? = none) -> LlvmValue {
+        let slot = LlvmEmitter.room(body, name, type)
         if storedAs == none && SilType.isInMemory(type) {
-            return made + "  call void @llvm.memcpy.p0.p0.i64(ptr \(slot), ptr \(value), i64 \(LlvmEmitter.size(type)), i1 false)\n"
+            // One held in memory is the address of its storage: copied from there.
+            LlvmEmitter.copy(body, type, to: slot, from: value)
+            return slot
         }
 
-        return made + "  store \(storedAs ?? LlvmEmitter.type(type)) \(value), ptr \(slot)\n"
+        // A pointer may be narrower than the address it becomes.
+        if storedAs?.kind == .Pointer {
+            body.store(body.integer(.i64, 0), slot)
+        }
+
+        body.store(value, slot)
+        return slot
     }
 
-    /// A struct C gave, from the slot it is in, as Sable has it: loaded, or
-    /// for one held in memory copied to where it is to be written.
-    static fn unspill(_ type: SilType, _ slot: String, _ value: String, _ place: String) -> String {
-        if SilType.isInMemory(type) {
-            return "  call void @llvm.memcpy.p0.p0.i64(ptr \(place), ptr \(slot), i64 \(LlvmEmitter.size(type)), i1 false)\n"
-        }
-
-        return "  \(value) = load \(LlvmEmitter.type(type)), ptr \(slot)\n"
+    /// Copies the bytes of a value held in memory.
+    static fn copy(_ body: LlvmBuilder, _ type: SilType, to place: LlvmValue, from address: LlvmValue) {
+        body.call("llvm.memcpy.p0.p0.i64", .void, [place, address, body.integer(.i64, LlvmEmitter.size(type)), body.boolean(false)])
     }
 }

@@ -290,10 +290,13 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
     // This program's handlers are not the new one's, and are not to run
     // here: signals are blocked until they are all gone. A signal it
     // ignores stays ignored, as nohup has it, but for SIGPIPE, which a
-    // program counts on.
+    // program counts on. A default with flags left on it is made plain:
+    // macOS keeps SA_SIGINFO and SA_NODEFER on a handler an exec reset, and
+    // hands them on through the next.
     for (int number = 1; number < NSIG; number++) {
         struct sigaction action;
-        if (sigaction(number, NULL, &action) == 0 && action.sa_handler != SIG_DFL && (action.sa_handler != SIG_IGN || number == SIGPIPE)) {
+        if (sigaction(number, NULL, &action) == 0 && (action.sa_handler != SIG_DFL || action.sa_flags != 0)
+            && (action.sa_handler != SIG_IGN || number == SIGPIPE)) {
             memset(&action, 0, sizeof action);
             action.sa_handler = SIG_DFL;
             sigaction(number, &action, NULL);
@@ -488,12 +491,22 @@ static bool spawn_child(const ProcessSpec *spec, const char *program, char **env
 #endif
     }
 
-    // No signal blocked, and SIGPIPE's default, which a program counts on;
-    // what this program handles is reset by the exec.
+    // No signal blocked, and every one the default but those this program
+    // ignores, which stay ignored, as nohup has it; SIGPIPE's the default,
+    // which a program counts on. The exec alone would reset what this
+    // program handles, but keep SA_SIGINFO and SA_NODEFER on it, as on a
+    // default left so by this program's own exec: a program that finds
+    // them takes the signal for caught.
     sigset_t none, defaults;
     sigemptyset(&none);
     sigemptyset(&defaults);
-    sigaddset(&defaults, SIGPIPE);
+    for (int number = 1; number < NSIG; number++) {
+        struct sigaction action;
+        if (number != SIGKILL && number != SIGSTOP && sigaction(number, NULL, &action) == 0 && (action.sa_handler != SIG_IGN || number == SIGPIPE)) {
+            sigaddset(&defaults, number);
+        }
+    }
+
     posix_spawnattr_setsigmask(&attributes, &none);
     posix_spawnattr_setsigdefault(&attributes, &defaults);
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT);
@@ -1299,7 +1312,7 @@ static bool signal_raise(int number) {
 
 static bool signal_ignored(int number) {
     struct sigaction action;
-    return number > 0 && number < NSIG && sigaction(number, NULL, &action) == 0 && !(action.sa_flags & SA_SIGINFO) && action.sa_handler == SIG_IGN;
+    return number > 0 && number < NSIG && sigaction(number, NULL, &action) == 0 && action.sa_handler == SIG_IGN;
 }
 
 static void signal_end(int number) {

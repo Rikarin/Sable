@@ -200,7 +200,7 @@ fn runCommand(_ parsed: ParsedArguments) -> Int {
 /// take is answered with its usage.
 fn dump(_ parsed: ParsedArguments) -> Int {
     let layer = parsed.value("layer") ?? ""
-    let layers = ["tokens", "tree", "symbols", "bound", "diagnostics", "roundtrip", "reparse", "interface", "sil", "ir"]
+    let layers = ["tokens", "tree", "symbols", "bound", "diagnostics", "roundtrip", "reparse", "interface", "sil", "ir", "asm"]
     if !layers.contains(layer) || (parsed.flag("each-pass") && layer != "sil") || (parsed.flag("after-llvm") && layer != "ir")
         || (parsed.contains("function") && layer != "sil" && layer != "ir") {
         return ToolCommands.badUsage("dump")
@@ -367,6 +367,30 @@ fn dump(_ parsed: ParsedArguments) -> Int {
 
         keepFunctions(output, text, false, functions, found)
         status = missingFunctions(found, false, functions)
+    } else if layer == "asm" && inputs.count == 1 {
+        // The program's module compiled to the target's assembly in this
+        // process, at its opt-level, as an object of it is: what the tests
+        // of a frame read, with no clang of another LLVM to read the IR.
+        Library.releasesAfterLowering = true
+        let (_, compiled, failed) = sil(inputs[0], options, false, level ?? "0", printing: false)
+        if failed {
+            return 1
+        }
+
+        if let silModule = compiled {
+            let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimised: false, sources: none)
+            var native = NativeOptions()
+            native.optLevel = level ?? "0"
+            native.lto = .Off
+            native.target = triple != none ? target : none
+            let assembly = NativeBuild.compileToAssembly(emitted, native)
+            if !assembly.succeeded {
+                printFailure("sable: \(assembly.report)")
+                return 1
+            }
+
+            output.append(assembly.output)
+        }
     } else if layer == "ir" && inputs.count == 1 {
         // The program's IR after the passes of its opt-level, as 'sable
         // build --emit llvm-ir' writes it: no debug information, the
@@ -378,13 +402,16 @@ fn dump(_ parsed: ParsedArguments) -> Int {
         }
 
         if let silModule = compiled {
-            var ir = NativeBuild.withTargetHeader(LlvmEmitter.emit(silModule, target: target), target)
-            if parsed.flag("after-llvm") {
+            let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimised: false, sources: none)
+            var ir = ""
+            if !parsed.flag("after-llvm") {
+                ir = emitted.text
+            } else {
                 // What LLVM's passes made of it, as a build's clang runs them.
                 var native = NativeOptions()
                 native.optLevel = level ?? "0"
                 native.target = triple != none ? target : none
-                let optimised = NativeBuild.optimiseIr(ir, native)
+                let optimised = NativeBuild.optimiseIr(emitted, native)
                 if !optimised.succeeded {
                     printFailure("sable: \(optimised.report)")
                     return 1

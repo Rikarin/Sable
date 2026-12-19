@@ -1,0 +1,486 @@
+module Compiler.CodeGen
+
+// What the link in the compiler's process gives lld (CodeGen/LlvmCompile.sb,
+// stage 7 of docs/05 §5.8): clang's driver's arguments made lld-link's,
+// ld.lld's and ld64.lld's as clang 23 makes them ('clang -###'), and what
+// is left to clang. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Syntax
+import Sable.Interop
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+
+/// A glibc system's files as Ubuntu 24.04 lays them out for x86-64.
+let ubuntu = LinuxLinkFiles(
+    startFiles: "/usr/lib/x86_64-linux-gnu", gcc: "/usr/lib/gcc/x86_64-linux-gnu/13", dynamicLinker: "/lib64/ld-linux-x86-64.so.2",
+    searched: ["/usr/lib/gcc/x86_64-linux-gnu/13", "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/lib", "/usr/lib"]
+)
+
+@test
+fn aLinuxProgramIsLinkedAsClangsDriverLinksIt() {
+    let given = [
+        "-O3", "-g", "-ffunction-sections", "-fdata-sections", "-flto=thin", "-fuse-ld=lld", "-Wl,--thinlto-cache-dir=c", "a.o", "b.a", "-o", "prog",
+        "-Wl,--gc-sections", "-lm", "-ldl", "-pthread", "-Wl,--build-id=sha1", "-Wl,-mllvm,-align-loops=32"
+    ]
+    let linked = LlvmCompile.ldLldArguments(given, .of("x86_64-unknown-linux-gnu"), ubuntu, cpu: "x86-64")
+    let expected = [
+        "ld.lld", "--hash-style=gnu", "--eh-frame-hdr", "-m", "elf_x86_64", "-pie", "-dynamic-linker", "/lib64/ld-linux-x86-64.so.2", "-o", "prog",
+        Path.join("/usr/lib/x86_64-linux-gnu", "Scrt1.o"), Path.join("/usr/lib/x86_64-linux-gnu", "crti.o"), Path.join("/usr/lib/gcc/x86_64-linux-gnu/13", "crtbeginS.o"),
+        "-L/usr/lib/gcc/x86_64-linux-gnu/13", "-L/lib/x86_64-linux-gnu", "-L/usr/lib/x86_64-linux-gnu", "-L/lib64", "-L/lib", "-L/usr/lib",
+        "-plugin-opt=mcpu=x86-64", "-plugin-opt=O3", "-plugin-opt=thinlto", "-plugin-opt=-function-sections=1", "-plugin-opt=-data-sections=1",
+        "--thinlto-cache-dir=c", "a.o", "b.a", "--gc-sections", "-lm", "-ldl", "--build-id=sha1", "-mllvm", "-align-loops=32",
+        "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed", "-lpthread", "-lc", "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed",
+        Path.join("/usr/lib/gcc/x86_64-linux-gnu/13", "crtendS.o"), Path.join("/usr/lib/x86_64-linux-gnu", "crtn.o")
+    ]
+    expect(linked == expected)
+}
+
+@test
+fn aLinuxSharedLibraryHasNoStartAndARelocatableLinkNoRuntime() {
+    let target = NativeTarget.of("x86_64-unknown-linux-gnu")
+    // '-fPIC', which a library's build gives its compile and its link
+    // alike, is the compile's: the link is lld's still.
+    let shared = LlvmCompile.ldLldArguments(["-fPIC", "a.o", "-o", "libx.so", "-shared", "-Wl,-soname,libx.so"], target, ubuntu, cpu: "x86-64")!
+    expect(shared.contains("-shared") && !shared.contains("-pie") && !shared.contains(Path.join("/usr/lib/x86_64-linux-gnu", "Scrt1.o")))
+    expect(shared.contains(Path.join("/usr/lib/x86_64-linux-gnu", "crti.o")) && shared.contains("-soname") && shared.contains("-lc"))
+
+    let joined = LlvmCompile.ldLldArguments(["-r", "-nostdlib", "a.o", "b.o", "-o", "library.o"], target, ubuntu, cpu: "x86-64")!
+    expect(joined == ["ld.lld", "--hash-style=gnu", "--eh-frame-hdr", "-m", "elf_x86_64", "-r", "-o", "library.o", "a.o", "b.o"])
+}
+
+@test
+fn whatTheLinuxLinkDoesNotKnowIsLeftToClang() {
+    let target = NativeTarget.of("x86_64-unknown-linux-gnu")
+    expect(LlvmCompile.ldLldArguments(["a.o", "-o", "p", "-static"], target, ubuntu, cpu: "x86-64") == none)
+    expect(LlvmCompile.ldLldArguments(["a.o"], target, ubuntu, cpu: "x86-64") == none)
+    expect(LlvmCompile.ldLldArguments(["a.o", "-o", "p"], NativeTarget.of("x86_64-pc-windows-msvc"), ubuntu, cpu: "x86-64") == none)
+    let arm = LlvmCompile.ldLldArguments(["a.o", "-o", "p", "-Os", "-flto"], .of("aarch64-unknown-linux-gnu"), ubuntu, cpu: "generic")!
+    expect(arm.contains("aarch64linux") && arm.contains("-plugin-opt=O2") && !arm.contains("-plugin-opt=thinlto"))
+}
+
+@test(arguments: [("13", "12.2.0", true), ("11.4.0", "11.4", true), ("9", "10", false), ("x", "1", false)])
+fn gccsVersionsCompareByNumber(_ a: String, _ b: String, _ newer: Bool) {
+    expect(LinuxLinkFiles.newer(LinuxLinkFiles.versionNumbers(a), than: LinuxLinkFiles.versionNumbers(b)) == newer)
+}
+
+@test
+fn aLinuxSystemsFilesAreFoundUnderItsRoot() {
+    let root = try! Temp.directory()
+    let base = "\(root.path)"
+    for directory in ["usr/lib/gcc/x86_64-linux-gnu/9", "usr/lib/gcc/x86_64-linux-gnu/13", "usr/lib/x86_64-linux-gnu", "lib64"] {
+        try! Directory.create(Path.join(base, directory), recursive: true)
+    }
+
+    for file in ["usr/lib/gcc/x86_64-linux-gnu/9/crtbeginS.o", "usr/lib/gcc/x86_64-linux-gnu/13/crtbeginS.o", "usr/lib/x86_64-linux-gnu/Scrt1.o", "usr/lib/x86_64-linux-gnu/crti.o", "lib64/ld-linux-x86-64.so.2"] {
+        try! File.write(Path.join(base, file), "")
+    }
+
+    let found = LinuxLinkFiles.find(base, .of("x86_64-unknown-linux-gnu"))
+    require(found != none)
+    expect(found!.gcc == Path.join(Path.join(base, "usr/lib/gcc/x86_64-linux-gnu"), "13"))
+    expect(found!.startFiles == Path.join(base, "usr/lib/x86_64-linux-gnu"))
+    expect(found!.dynamicLinker == "/lib64/ld-linux-x86-64.so.2")
+    expect(found!.searched == [found!.gcc, Path.join(base, "usr/lib/x86_64-linux-gnu"), Path.join(base, "lib64"), Path.join(base, "usr/lib")])
+
+    // No dynamic linker for the architecture: musl's, or another's.
+    expect(LinuxLinkFiles.find(base, .of("aarch64-unknown-linux-gnu")) == none)
+}
+
+@test
+fn aMacOSProgramIsLinkedAsClangsDriverLinksIt() {
+    let files = AppleLinkFiles(sdk: "/sdk", sdkVersion: "15.2", builtins: "/clang/lib/darwin/libclang_rt.osx.a")
+    let target = NativeTarget.of("arm64-apple-macosx").withMinimumOs(OsVersion(11, 0))
+    let linked = LlvmCompile.ld64LldArguments(["-O2", "-flto=thin", "-fuse-ld=lld", "a.o", "-o", "prog", "-Wl,-dead_strip", "-Wl,-cache_path_lto,c", "-lm"], target, files)
+    let expected = [
+        "ld64.lld", "-demangle", "-dynamic", "-arch", "arm64", "-platform_version", "macos", "11.0.0", "15.2", "-syslibroot", "/sdk",
+        "-mllvm", "-enable-linkonceodr-outlining", "-o", "prog", "a.o", "-dead_strip", "-cache_path_lto", "c", "-lm", "-lSystem",
+        "/clang/lib/darwin/libclang_rt.osx.a"
+    ]
+    expect(linked == expected)
+
+    // With debug information the build runs dsymutil after the link, as clang's driver would.
+    expect(LlvmCompile.ld64LldArguments(["-g", "a.o", "-o", "prog"], target, files) == LlvmCompile.ld64LldArguments(["a.o", "-o", "prog"], target, files))
+    let dylib = LlvmCompile.ld64LldArguments(["a.o", "-o", "libx.dylib", "-shared"], target, files)!
+    expect(dylib.contains("-dylib"))
+
+    // ld64.lld has no '-r' (it warns, and links a program, which wants
+    // '_main'): a relocatable link is Apple's linker's, through clang.
+    expect(LlvmCompile.ld64LldArguments(["-r", "-nostdlib", "a.o", "b.o", "-o", "library.o"], target, files) == none)
+}
+
+/// 'fn <name>(n: i64)': a loop of n turns, each calling 'use' with its
+/// count, which nothing can see through.
+fn loopingFunction(_ n: LlvmNative, _ name: String) {
+    let c = n.c
+    let useType = c.functionType(n.void, n.list([n.i64]), 1, 0)
+    let found = "use".withCString { c.getNamedFunction(n.llvmModule, $0.pointer) }
+    let use = found.isNull ? "use".withCString { c.addFunction(n.llvmModule, $0.pointer, useType) } : found
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, c.functionType(n.void, n.list([n.i64]), 1, 0)) }
+    let blocks = (0..<4).map { _ in
+        "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    }
+
+    for block in blocks {
+        c.appendExistingBasicBlock(function, block)
+    }
+
+    let builder = c.createBuilderInContext(n.context)
+    c.positionBuilderAtEnd(builder, blocks[0])
+    let count = "".withCString { c.buildAlloca(builder, n.i64, $0.pointer) }
+    _ = c.buildStore(builder, c.constInt(n.i64, 0, 0), count)
+    _ = c.buildBr(builder, blocks[1])
+    c.positionBuilderAtEnd(builder, blocks[1])
+    let now = "".withCString { c.buildLoad2(builder, n.i64, count, $0.pointer) }
+    // LLVMIntSLT (40).
+    let more = "".withCString { c.buildICmp(builder, 40, now, c.getParam(function, 0), $0.pointer) }
+    _ = c.buildCondBr(builder, more, blocks[2], blocks[3])
+    c.positionBuilderAtEnd(builder, blocks[2])
+    _ = "".withCString { c.buildCall2(builder, useType, use, n.list([now]), 1, $0.pointer) }
+    // LLVMAdd (8).
+    _ = c.buildStore(builder, "".withCString { c.buildBinOp(builder, 8, now, c.constInt(n.i64, 1, 0), $0.pointer) }, count)
+    _ = c.buildBr(builder, blocks[1])
+    c.positionBuilderAtEnd(builder, blocks[3])
+    _ = c.buildRetVoid(builder)
+    c.disposeBuilder(builder)
+}
+
+/// '--emit asm' and an object at -O2, compiled in process: the assembly
+/// is clang's verbose kind, each function ended by '-- End function' and
+/// each loop's header named (NativeBuild.functionsOf, the alignment
+/// tests read both); and the header starts on a multiple of 32 bytes, as
+/// clang's '-falign-loops=32' has it, which no target machine the C API
+/// makes can be told (LlvmCompile.alignLoops).
+@test(arguments: ["arm64-apple-macosx11.0.0", "x86_64-unknown-linux-gnu"])
+fn aLoopsHeaderIsAlignedAndTheAssemblyIsClangs(_ triple: String) throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of(triple)
+    options.optLevel = "2"
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    loopingFunction(n, "turns")
+    let path = Path.join("\(root.path)", "program.s")
+    let built = LlvmCompile.compile(EmittedIr(n), path, options, unit: "program", as: .Assembly)
+    require(built.succeeded, built.output)
+    let assembly = try File.read(path)
+    expect(assembly.contains("-- End function"), assembly)
+    let lines = assembly.split("\n", maxSplits: .max, omittingEmpty: false).map { String($0) }
+    var aligned = false
+    for i in 0..<lines.count where lines[i].contains("Loop Header") {
+        // The header's '.p2align 5', just before its label (Apple's assembly puts the comment on a line of its own).
+        for back in 1...2 where i >= back && lines[i - back].trimmed().hasPrefix(".p2align") {
+            aligned = aligned || lines[i - back].trimmed().replacing("\t", with: " ").hasPrefix(".p2align 5")
+        }
+    }
+
+    expect(aligned, assembly)
+    expect(NativeBuild.functionsOf(assembly).map { $0.symbol }.contains { $0.hasSuffix("turns") }, assembly)
+}
+
+/// A macOS static library's units, LLVM bitcode, are joined in process
+/// into one object, as a relocatable link would join them (ld64.lld has no
+/// '-r'): every function of each, none made local, in one Mach-O object.
+@test
+fn bitcodeIsJoinedIntoOneObject() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("arm64-apple-macosx11.0.0")
+    options.optLevel = "2"
+    options.lto = .Thin
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    var inputs: String[] = []
+    for name in ["joined_one", "joined_two"] {
+        let n = LlvmNative(c, options.target, name: name)
+        loopingFunction(n, name)
+        let path = Path.join("\(root.path)", name + ".bc")
+        _ = path.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+        n.dispose()
+        inputs.append(path)
+    }
+
+    let object = Path.join("\(root.path)", "library.o")
+    let joined = LlvmCompile.joinBitcode(inputs, object, options)
+    require(joined.succeeded, joined.output)
+    let bytes = try File.readBytes(object)
+    // MH_MAGIC_64, little-endian.
+    expect(bytes.count > 4 && bytes[0] == 0xCF && bytes[1] == 0xFA && bytes[2] == 0xED && bytes[3] == 0xFE)
+    let names = String.fromUtf8Lossy(bytes)
+    expect(names.contains("_joined_one") && names.contains("_joined_two"), "a unit's function is missing")
+
+    // What is not bitcode is said, not joined.
+    let refused = LlvmCompile.joinBitcode([object], Path.join("\(root.path)", "again.o"), options)
+    expect(!refused.succeeded)
+    expect(refused.output.contains("cannot be joined"), refused.output)
+}
+
+@test
+fn aWindowsProgramIsLinkedAsClangsDriverLinksIt() {
+    let linked = LlvmCompile.lldLinkArguments(["-fms-runtime-lib=dll", "-O2", "-flto=thin", "-fuse-ld=lld", "-g", "a.o", "-o", "p.exe", "-Wl,/OPT:NOICF", "-lws2_32"])
+    expect(linked == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-debug", "a.o", "/OPT:NOICF", "ws2_32.lib"])
+    expect(LlvmCompile.lldLinkArguments(["a.o", "-o", "p.exe", "-static"]) == none)
+}
+
+/// A module of bitcode for the host, as clang's front end writes the
+/// runtime's: 'build' adds what it defines.
+fn runtimeBitcode(_ c: LlvmApi, _ directory: String, _ name: String, _ build: (LlvmNative) -> ()) -> String {
+    let n = LlvmNative(c, .host, name: name)
+    build(n)
+    let path = Path.join(directory, name + ".bc")
+    _ = path.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+    n.dispose()
+    return path
+}
+
+/// A function defined, its body a trap, with the linkage given (LLVMLinkage).
+fn definedFunction(_ n: LlvmNative, _ name: String, _ type: LlvmRef, linkage: CInt = 0) {
+    let c = n.c
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, type) }
+    c.setLinkage(function, linkage)
+    let block = "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    c.appendExistingBasicBlock(function, block)
+    let builder = c.createBuilderInContext(n.context)
+    c.positionBuilderAtEnd(builder, block)
+    _ = c.buildUnreachable(builder)
+    c.disposeBuilder(builder)
+}
+
+/// A variable defined as zero, or declared, with the linkage given.
+fn definedVariable(_ n: LlvmNative, _ name: String, _ type: LlvmRef, linkage: CInt = 0, declared: Bool = false) {
+    let c = n.c
+    let variable = name.withCString { c.addGlobal(n.llvmModule, type, $0.pointer) }
+    if !declared {
+        c.setInitializer(variable, c.constNull(type))
+        c.setLinkage(variable, linkage)
+    }
+
+    c.setAlignment(variable, 8)
+}
+
+/// Each function and variable the full runtime exports and the profile's
+/// does not is a stub, made in process from their bitcode: the function
+/// traps, naming itself; the variable is zero; nothing else of either is
+/// in it.
+@test
+fn whatAProfileLeavesOutIsAStub() {
+    let c = LlvmLibrary.chosen()
+    let root = try! Temp.directory()
+    let directory = "\(root.path)"
+    let full = runtimeBitcode(c, directory, "full", { n in
+        let pair = n.c.structTypeInContext(n.context, n.list([n.i64, n.i64]), 2, 0)
+        definedVariable(n, "sable_kept", n.i64)
+        definedVariable(n, "sable_gone", n.c.arrayType2(n.i64, 2))
+        definedVariable(n, "local", n.i64, linkage: 8)
+        definedVariable(n, "elsewhere", n.i64, declared: true)
+        definedFunction(n, "sable_core", n.c.functionType(n.i64, n.list([n.i64]), 1, 0))
+        definedFunction(n, "sable_task_spawn", n.c.functionType(n.i1, n.list([n.pointer, pair]), 2, 0))
+        definedFunction(n, "helper", n.c.functionType(n.void, n.list([]), 0, 0), linkage: 8)
+        definedFunction(n, "inline_one", n.c.functionType(n.void, n.list([]), 0, 0), linkage: 3)
+    })
+
+    let profile = runtimeBitcode(c, directory, "profile", { n in
+        definedVariable(n, "sable_kept", n.i64)
+        definedFunction(n, "sable_core", n.c.functionType(n.i64, n.list([n.i64]), 1, 0))
+    })
+
+    let (made, problem) = RuntimeProfiles.absentStubs(c, full: full, profile: profile)
+    guard let stubs = made else {
+        fail(problem ?? "no stubs")
+        return
+    }
+
+    let text = EmittedIr(stubs).text
+    expect(text.contains("define i1 @sable_task_spawn(ptr %0, { i64, i64 } %1) {"), text)
+    expect(text.contains("call void @sable_runtime_absent(ptr @.absent.0)"), text)
+    expect(text.contains(#"c"sable_task_spawn\00""#), text)
+    expect(text.contains("@sable_gone = global [2 x i64] zeroinitializer, align 8"), text)
+    for kept in ["@sable_core(", "@sable_kept =", "@helper", "@inline_one", "@local", "@elsewhere"] {
+        expect(!text.contains(kept), kept)
+    }
+
+    let (_, unreadable) = RuntimeProfiles.absentStubs(c, full: Path.join(directory, "none.bc"), profile: profile)
+    expect(unreadable != none)
+}
+
+/// A target's facts are LLVM's: its data layout from a target machine,
+/// its processor and features clang's driver's defaults, no clang asked.
+@test(arguments: [
+    ("x86_64-pc-windows-msvc", "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128", "x86-64"),
+    ("x86_64-unknown-linux-gnu", "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128", "x86-64"),
+    ("aarch64-unknown-linux-gnu", "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32", "generic"),
+    ("arm64-apple-macosx13.0", "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32", "apple-m1"),
+    ("wasm32-wasip1", "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20", "generic"),
+])
+fn aTargetIsDescribedByLlvm(_ triple: String, _ layout: String, _ cpu: String) {
+    let described = NativeTarget.of(triple).describe()
+    require(described != none)
+    expect(described!.dataLayout == layout, described!.dataLayout)
+    expect(described!.cpu == cpu, described!.cpu)
+    expect(!described!.triple.isEmpty)
+}
+
+/// An Apple triple is written as clang's driver writes it: 'arm64', and
+/// the system's version in three parts; any other is LLVM's.
+@test(arguments: [
+    ("aarch64-apple-ios17.0", "arm64-apple-ios17.0.0"),
+    ("arm64-apple-ios16.4-simulator", "arm64-apple-ios16.4.0-simulator"),
+    ("x86_64-apple-macosx13.0", "x86_64-apple-macosx13.0.0"),
+    ("arm64-apple-macosx15.2.1", "arm64-apple-macosx15.2.1"),
+    ("arm64-apple-macosx", "arm64-apple-macosx"),
+    ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"),
+])
+fn anAppleTripleIsWrittenAsClangWritesIt(_ normalised: String, _ written: String) {
+    expect(NativeTarget.asClangWritesIt(normalised) == written, NativeTarget.asClangWritesIt(normalised))
+}
+
+/// A function of 64 KB of frame, which hands its frame to 'use' (so that
+/// the frame stays), its stack probed as "probe-stack" says.
+fn bigFrame(_ n: LlvmNative, _ name: String, probe: String) {
+    let c = n.c
+    let use = "use".withCString { c.getNamedFunction(n.llvmModule, $0.pointer) }
+    let useType = c.functionType(n.void, n.list([n.pointer]), 1, 0)
+    let used = use.isNull ? "use".withCString { c.addFunction(n.llvmModule, $0.pointer, useType) } : use
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, c.functionType(n.void, n.list([]), 0, 0)) }
+    c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.Named("probe-stack", probe)))
+    c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.Named("stack-probe-size", "4096")))
+    let block = "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    c.appendExistingBasicBlock(function, block)
+    let builder = c.createBuilderInContext(n.context)
+    c.positionBuilderAtEnd(builder, block)
+    let frame = "".withCString { c.buildAlloca(builder, c.arrayType2(n.i8, 65536), $0.pointer) }
+    _ = "".withCString { c.buildCall2(builder, useType, used, n.list([frame]), 1, $0.pointer) }
+    _ = c.buildRetVoid(builder)
+    c.disposeBuilder(builder)
+}
+
+/// The runtime's bitcode as Xcode's clang makes it for arm64 macOS: a big
+/// frame's stack probed by a call ("probe-stack"="__chkstk_darwin"), which
+/// LLVM's own AArch64 cannot do ("LLVM ERROR: Unsupported stack probing
+/// method", the process gone). Compiled in process, the call's probe is
+/// dropped, as LLVM's clang 23 asks for none; one written inline
+/// (-fstack-clash-protection's) is kept. Then the object is written.
+@test
+fn aStackProbeByCallIsDroppedFromForeignBitcode() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("arm64-apple-darwin")
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let runtime = {
+        let n = LlvmNative(c, options.target, name: "runtime")
+        bigFrame(n, "probed", probe: "__chkstk_darwin")
+        bigFrame(n, "inline", probe: "inline-asm")
+        return n
+    }
+
+    let text = Path.join("\(root.path)", "runtime.ll")
+    let printed = LlvmCompile.compile(EmittedIr(runtime()), text, options, unit: "runtime", as: .Text, foreign: true)
+    require(printed.succeeded, printed.output)
+    let module_ = try File.read(text)
+    expect(!module_.contains("__chkstk_darwin"), module_)
+    expect(module_.contains("\"probe-stack\"=\"inline-asm\""), module_)
+
+    let object = Path.join("\(root.path)", "runtime.o")
+    let built = LlvmCompile.compile(EmittedIr(runtime()), object, options, unit: "runtime", foreign: true)
+    expect(built.succeeded, built.output)
+    expect(File.exists(object))
+}
+
+/// 'sable build --emit obj --sanitize thread': each function the object
+/// defines is marked sanitize_thread and ThreadSanitizer's passes run after
+/// the pipeline, as clang's -fsanitize=thread does to C: its memory is
+/// reached through '__tsan_*' and each function says it entered.
+@test
+fn anObjectForThreadSanitizerIsInstrumented() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("x86_64-unknown-linux-gnu")
+    options.optLevel = "1"
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    bigFrame(n, "f", probe: "inline-asm")
+    let object = Path.join("\(root.path)", "program.o")
+    let built = LlvmCompile.compileForThreadSanitizer(EmittedIr(n), object, options, unit: "program")
+    require(built.succeeded, built.output)
+    let bytes = try File.readBytes(object)
+    let names = String.fromUtf8Lossy(bytes)
+    expect(names.contains("__tsan_func_entry"), "no __tsan_func_entry")
+    expect(names.contains("tsan.module_ctor") || names.contains("__tsan_init"), "no __tsan_init")
+}
+
+/// A macOS object's constructors run in the order clang's do, by priority
+/// and then as listed: LLVM, its target machine not told 'UseInitArray',
+/// writes '__mod_init_func' in reverse, so the list is given it reversed
+/// and of one priority (LlvmCompile.structorsInOrder).
+@test
+fn aMacOSObjectsConstructorsRunInClangsOrder() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("arm64-apple-macosx11.0.0")
+    options.optLevel = "1"
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    let type = c.functionType(n.void, n.list([]), 0, 0)
+    // Each calls what nothing sees through, or the optimiser drops it from the list.
+    let use = "use".withCString { c.addFunction(n.llvmModule, $0.pointer, type) }
+    let entryType = c.structTypeInContext(n.context, n.list([n.i32, n.pointer, n.pointer]), 3, 0)
+    var entries: LlvmRef[] = []
+    for (name, priority) in [("starts", 65535), ("sanitizes", 1), ("registers", 65535)] {
+        let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, type) }
+        let block = "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+        c.appendExistingBasicBlock(function, block)
+        let builder = c.createBuilderInContext(n.context)
+        c.positionBuilderAtEnd(builder, block)
+        _ = "".withCString { c.buildCall2(builder, type, use, n.list([]), 0, $0.pointer) }
+        _ = c.buildRetVoid(builder)
+        c.disposeBuilder(builder)
+        let parts = [c.constInt(n.i32, U64(priority), 0), function, c.constNull(n.pointer)]
+        entries.append(c.constStructInContext(n.context, n.list(parts), 3, 0))
+    }
+
+    let array = c.arrayType2(entryType, U64(entries.count))
+    let list = "llvm.global_ctors".withCString { c.addGlobal(n.llvmModule, array, $0.pointer) }
+    // LLVMAppendingLinkage (7).
+    c.setLinkage(list, 7)
+    c.setInitializer(list, c.constArray2(entryType, n.list(entries), U64(entries.count)))
+    let path = Path.join("\(root.path)", "program.s")
+    let built = LlvmCompile.compile(EmittedIr(n), path, options, unit: "program", as: .Assembly)
+    require(built.succeeded, built.output)
+    let assembly = try File.read(path)
+    var order: String[] = []
+    var inList = false
+    for line in assembly.split("\n", maxSplits: .max, omittingEmpty: false) {
+        let trimmed = String(line).trimmed()
+        if trimmed.hasPrefix(".section") {
+            inList = trimmed.contains("__mod_init_func")
+        } else if inList && trimmed.hasPrefix(".quad") {
+            order.append(trimmed.replacing("\t", with: " ").split(" ", maxSplits: .max, omittingEmpty: true).map { String($0) }.last ?? "")
+        }
+    }
+
+    expect(order == ["_sanitizes", "_starts", "_registers"], assembly)
+}

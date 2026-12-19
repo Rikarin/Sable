@@ -37,6 +37,9 @@ is what to hold to while changing things.
 # on Windows, whose exe is ~/.sable/toolchains/<version>/sable.exe), else the
 # pinned one, fetched: python -I tools/bootstrap/bootstrap.py fetch
 BOOT=$(python -I tools/bootstrap/bootstrap.py fetch)
+# Once: the LLVM library a compiler built from compiler/ emits code through
+# (#926), into ~/.sable/llvm/<version>/, where it finds it.
+python -I tools/bootstrap/bootstrap.py fetch-llvm
 (cd compiler && SABLE_LIBRARY_SOURCE=$PWD/.. nice "$BOOT" -j 2 build --release)
 export SABLE=$PWD/compiler/target/release/sable
 python -I tools/compiler-tests.py tests/compiler/codegen/arc-tests.sb

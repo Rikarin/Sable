@@ -179,7 +179,9 @@ static void on_terminal_signal(int number) {
 // The handler set for each of the signals that has none; one that is ignored
 // stays so, and one the program catches (Signals) is the program's. It stays
 // set, and does no more than the signal would where there is nothing to
-// undo.
+// undo. A default is a default whatever its flags: macOS keeps SA_SIGINFO
+// and SA_NODEFER on a handler the exec reset, so a program whose parent
+// caught the signal so (LLVM in the compiler) finds them on SIG_DFL.
 static void terminal_watch(void) {
     if (__atomic_load_n(&terminal_mode_now, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&terminal_shown, __ATOMIC_ACQUIRE) == 0) {
         return;
@@ -187,7 +189,7 @@ static void terminal_watch(void) {
 
     for (size_t i = 0; i < sizeof terminal_signals / sizeof terminal_signals[0]; i++) {
         struct sigaction now;
-        if (sigaction(terminal_signals[i], NULL, &now) == 0 && !(now.sa_flags & SA_SIGINFO) && now.sa_handler == SIG_DFL) {
+        if (sigaction(terminal_signals[i], NULL, &now) == 0 && now.sa_handler == SIG_DFL) {
             memset(&now, 0, sizeof now);
             now.sa_handler = on_terminal_signal;
             now.sa_flags = SA_RESTART | SA_ONSTACK;

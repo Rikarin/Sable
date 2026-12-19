@@ -21,6 +21,7 @@ import Sable.Collections
 import Sable.IO
 import Sable.Process
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 
 let fuzzTargets = """
@@ -172,16 +173,13 @@ fn whatClangIsAskedFor() {
     expect(!fuzzer.contains("-DSABLE_FUZZ_MUTATOR"))
 
     // The program's own code is checked by ASan too: every function asks
-    // for it.
-    let ir = NativeBuild.forTarget("define i64 @\"M.f\"(i64 %a) nounwind {\n}\n", .host, extraAttributes: FuzzBuild.programAttributes)
-    expect(ir.contains("define i64 @\"M.f\"(i64 %a) #9000 nounwind {"), ir)
-    let attributes = ir.split("\n").first(where: { $0.hasPrefix("attributes #9000 = { ") }) ?? ""
-    expect(attributes.hasSuffix("sanitize_address optforfuzzing }"), ir)
+    // for it (FuzzBuild.compileHarness; LlvmBuilderTests' functionsTakeWhatTheirBuildAsksFor).
+    expect(FuzzBuild.programAttributes == ["sanitize_address", "optforfuzzing"])
     expect(!replay.contains(where: { $0.contains("fuzzer") }), "\(replay)")
 
-    let arguments = FuzzBuild.arguments("h.ll", "rt.c", "fuzz.c", "out", .LibFuzzer, .host, link: ["-lz"])
+    let arguments = FuzzBuild.arguments("h.o", "rt.c", "fuzz.c", "out", .LibFuzzer, .host, link: ["-lz"])
     let output = require(arguments.firstIndex(of: "-o"), "no -o")
-    let around = ["h.ll", "rt.c", "fuzz.c", "-o", "out"]
+    let around = ["h.o", "rt.c", "fuzz.c", "-o", "out"]
     var found: String[] = []
     for i in (output - 3)..<(output + 2) {
         found.append(arguments[i])
@@ -227,8 +225,33 @@ fn theHarnessIsALibraryCCalls() {
     exported.sort()
     expect(exported == ["sable_harness_fuzz_begin", "sable_harness_fuzz_push", "sable_harness_fuzz_run"], "\(exported)")
     let llvmIr = result.llvmIr ?? ""
-    expect(llvmIr.contains("@\"sable_harness_fuzz_run\""))
+    expect(llvmIr.contains("@sable_harness_fuzz_run("))
     expect(!llvmIr.contains("define i32 @main("))
+}
+
+/// The harness is compiled in this process with what clang's
+/// '-fsanitize=fuzzer,address' adds: SanitizerCoverage's counters, table
+/// and traced comparisons, and AddressSanitizer's checks; the replay
+/// build's, AddressSanitizer's alone (#1234). No clang reads it.
+@test(arguments: [FuzzEngine.LibFuzzer, FuzzEngine.Replay])
+fn theHarnessIsInstrumentedInProcess(_ engine: FuzzEngine) {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]))
+    let result = TestHarness.compile([SourceFile("test.sb", .parse(fuzzTargets, options))], kind: .Fuzz)
+    require(result.succeeded, result.errors.joined(separator: "\n"))
+    let emitted = require(result.emitted)
+    expect(!emitted.defines("sable_harness_fuzz_mutate"))
+    expect(emitted.defines("sable_harness_fuzz_run"))
+    let root = try! Temp.directory()
+    let object = Path.join("\(root.path)", "harness.o")
+    let compiled = FuzzBuild.compileHarness(emitted, object, engine)
+    require(compiled.succeeded, compiled.output)
+    let bytes = try! File.readBytes(object)
+    let text = String.fromUtf8Lossy(bytes)
+    expect(text.contains("__asan_"), "no AddressSanitizer")
+    expect(text.contains("__sanitizer_cov_8bit_counters_init") == (engine == .LibFuzzer))
+    expect(text.contains("__sanitizer_cov_pcs_init") == (engine == .LibFuzzer))
+    expect(text.contains("__sanitizer_cov_trace_") == (engine == .LibFuzzer))
 }
 
 @test

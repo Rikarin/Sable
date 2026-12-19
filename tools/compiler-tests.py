@@ -530,6 +530,15 @@ def outside_quotes(text, needle):
     return found
 
 
+def note_hidden(case, step, status, said):
+    """Keeps what a command that failed said where its case leaves it out
+    (`| -`, `stderr: none`): shown with the case's failure, never compared,
+    so that a run that ends otherwise than expected (a signal, a link's
+    error) says why."""
+    if status != 0 and said.strip():
+        case.hidden = getattr(case, "hidden", []) + [(step, status, said)]
+
+
 def stderr_kept(case, err):
     """What of standard error is compared: all of it, or as `stderr:` says,
     'none' or 'grep [-o] <regex>' as the view; of each command, in a case of
@@ -717,9 +726,13 @@ def run_steps(case, sable, directory):
                 out.append(f"//--- {text}\n")
                 if view == "-":
                     if completed.returncode != 0:
+                        note_hidden(case, text, completed.returncode, stdout + stderr)
                         out.append(f"//--- exit {completed.returncode}\n")
                 else:
-                    out.append(shown(case, view, stdout, stderr_kept(case, stderr), completed.returncode, (here, directory)))
+                    kept = stderr_kept(case, stderr)
+                    if kept != stderr:
+                        note_hidden(case, text, completed.returncode, stderr)
+                    out.append(shown(case, view, stdout, kept, completed.returncode, (here, directory)))
             elif word == "start":
                 # A program in the background, named for the steps that drive it.
                 name, _, more = rest.partition(" ")
@@ -1082,8 +1095,6 @@ def missing(requirements):
     """The first of a case's `requires:` this machine lacks, or None: a
     program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
     `env:<NAME>` (a variable set, as CI sets one for what it installs), or
-    `clang:<major>/<apple major>` (the C compiler the programs are built
-    with, CC or clang, of that version or later: LLVM's or Apple's), or
     `target:<triple>` (that compiler writes objects for the triple: Apple's
     has no WebAssembly, LLVM's own has every target), or `links:<triple>`
     (it links a program for it too: the triple's C library and, for Windows,
@@ -1091,7 +1102,9 @@ def missing(requirements):
     compiler links `-fsanitize=fuzzer`, as `sable fuzz` asks: Apple's has no
     libFuzzer, and Ubuntu's clang has it with libclang-rt-<n>-dev), or
     `sanitizers` (what it links with `-fsanitize=address,undefined` runs, as
-    `sable fuzz --replay` needs). Two
+    `sable fuzz --replay` needs), or `llvm:<symbol>` (the sable-llvm the
+    compiler loads exports the symbol: a function of tools/llvm/shim.cpp a
+    release of the library may not have yet, #1233). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1110,10 +1123,6 @@ def missing(requirements):
             ok = arch in value.split("|")
         elif kind == "env" and value:
             ok = bool(os.environ.get(value))
-        elif kind == "clang" and value:
-            version = clang_version()
-            llvm, _, apple = value.partition("/")
-            ok = version is not None and version[0] >= int(apple if version[1] and apple else llvm)
         elif kind == "target" and value:
             problem = target_problem(value)
             if problem:
@@ -1126,6 +1135,11 @@ def missing(requirements):
             continue
         elif kind == "lldb":
             problem = lldb_problem(value == "python")
+            if problem:
+                return f"{need} ({problem})"
+            continue
+        elif kind == "llvm" and value:
+            problem = llvm_problem(value)
             if problem:
                 return f"{need} ({problem})"
             continue
@@ -1235,6 +1249,38 @@ def sanitizers_problem():
 
 
 @functools.cache
+def llvm_problem(symbol):
+    """Why the sable-llvm the compiler loads does not export the symbol, or
+    None: the library is looked for where the compiler looks
+    (compiler/src/CodeGen/LlvmLibrary.sb): $SABLE_LLVM_LIBRARY, beside
+    $SABLE, then $SABLE_HOME/llvm/<the pinned version>/, and its bytes are
+    searched for the symbol's name, which its export table holds."""
+    names = {"win32": "sable-llvm.dll", "darwin": "sable-llvm.dylib"}
+    name = names.get(sys.platform, "sable-llvm.so")
+    candidates = []
+    if os.environ.get("SABLE_LLVM_LIBRARY"):
+        candidates.append(os.environ["SABLE_LLVM_LIBRARY"])
+    sable = os.environ.get("SABLE") or default_sable()
+    if sable:
+        candidates.append(os.path.join(os.path.dirname(os.path.realpath(sable)), name))
+    version = None
+    pin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llvm", "release.txt")
+    if os.path.isfile(pin):
+        with open(pin, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("version "):
+                    version = line.split()[1]
+    home = os.environ.get("SABLE_HOME") or os.path.join(os.path.expanduser("~"), ".sable")
+    if version:
+        candidates.append(os.path.join(home, "llvm", version, name))
+    for path in candidates:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                found = symbol.encode() in f.read()
+            return None if found else f"{os.path.basename(path)} has no {symbol}"
+    return f"no {name} found"
+
+
 def target_problem(triple, links=False):
     """Why the C compiler (CC or clang) cannot write an object for a triple
     here, or with `links` a program, or None: which targets it has is how it
@@ -1254,19 +1300,6 @@ def target_problem(triple, links=False):
         return None
     error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
     return f"'{compiler}' cannot build for it: {error}"
-
-
-@functools.cache
-def clang_version():
-    """The C compiler's major version and whether it is Apple's, from
-    `--version` ("Apple clang version 17.0.0 (…)"), as NativeBuild's
-    CompilerVersion reads it; None where it cannot be run."""
-    try:
-        done = subprocess.run([os.environ.get("CC") or "clang", "--version"], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    found = re.search(r"(Apple )?clang version (\d+)\.", done.stdout) if done.returncode == 0 else None
-    return (int(found.group(2)), found.group(1) is not None) if found else None
 
 
 SEPARATED = re.compile(r"(\{case\}|\{root\})((?:[\\/][^\s\\/:'\"`]+)*\\[^\s\\:'\"`]+(?:[\\/][^\s\\/:'\"`]+)*)")
@@ -1327,8 +1360,10 @@ def evaluate(case, out, err, status, main, main_text, context):
     elif view[0] == "none":
         actual = None
     else:
-        err = stderr_kept(case, err)
-        actual = shown(case, d.get("view", "stdout"), out, err, status, context.place())
+        kept = stderr_kept(case, err)
+        if kept != err:
+            note_hidden(case, "the run", status, err)
+        actual = shown(case, d.get("view", "stdout"), out, kept, status, context.place())
     # What the command said, whole: with 'view: none', what 'agree:' compares.
     return Result(case, failure="\n".join(failures) or None, actual=actual, stdout=out + err + f"//--- exit {status}\n")
 
@@ -2432,6 +2467,8 @@ def main(argv):
                 print(f"FAIL {case.id}")
                 for problem in problems:
                     print("  " + problem.replace("\n", "\n  "))
+                for step, status, said in getattr(case, "hidden", []):
+                    print(f"  '{step}' (exit {status}) said, which the case does not compare:\n    " + said.rstrip().replace("\n", "\n    "))
             else:
                 passed += 1
                 if verbose:

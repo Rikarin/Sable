@@ -3515,15 +3515,15 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 to 7 built)
+## 5.8 LLVM in the compiler (a design, its stages 2 to 8 built)
 
-*Issue #926. The compiler still writes LLVM IR as text and runs the
-machine's clang on it. What exists is the builder that the emitter's files
-move onto (below, "The builder"), a
-prototype, `compiler/src/CodeGen/LlvmPrototype.sb`, which does nothing
-unless `SABLE_LLVM_PROTOTYPE` names an LLVM library, and `tools/llvm/`,
-which by hand makes `sable-llvm` for Windows and Linux x64 from LLVM
-23.1.5's archives. Numbers are from one
+*Issue #926. Since stage 8 the compiler builds every module through LLVM's
+C API, in memory, and optimises, writes and links it in its own process
+through sable-llvm (below, "Stage 8"); clang still compiles the runtime's
+and a package's C (stage 9). What follows "Stage 8" in this section
+describes the stages that led there; where it speaks of the text
+implementation, of `SABLE_LLVM`, of `NativeSplit`, of the prototype or of
+`tools/llvm/compare-ir.py`, those are gone. Numbers are from one
 Windows machine (i7-13700K, 24 threads, LLVM 23.1.6) that other builds were
 using; what is an estimate says so.*
 
@@ -4741,10 +4741,110 @@ spread: `sort` 69.2 and 70.9 ms without, 69.1 and 72.1 ms with;
 197.8 ms, 195.3 and 196.5 ms.
 
 
+### Stage 8: LLVM's API is the only way
+
+Built (#926). The compiler has one way to make code: the builder over
+LLVM's C API, `LlvmCompile` optimising and writing each module in the
+process, lld linking in it (Windows and Linux; macOS's link is written
+and never run). There is no switch.
+
+**What was deleted.** The builder's text implementation (about 2,800
+lines of `LlvmBuilder.sb` and `LlvmBuilderDebug.sb`), `LlvmLifetimes`'
+text half (`LlvmNativeLifetimes` stays), `LlvmPrototype.sb`, `NativeSplit`
+and `SABLE_LLVM_PARTS` (a module is compiled whole, in process, not cut
+for clangs), `SymbolNames.mangleIr`, the text halves of the hot, plugin,
+patch, glue and describer units, `NativeBuild`'s rewrites of IR text
+(`forTarget`, `withPicLevel`, `withSourceFileName`, `withHostAttributes`
+and the rest: the platform's function attributes and the fuzz harness's
+are added to the module in `LlvmCompile.prepare`), `NativeObjects.compileIr`
+(clang given IR), and `tools/llvm/compare-ir.py` with its stand-in for
+clang, which compared the two ways. About 7,200 lines in all.
+`SABLE_IR_OUT` stays: each unit's module, as LLVM prints it, is written
+there before its passes, to read or to compare two builds. The
+describers' key is a hash of what they register, not of their text.
+
+**What moved in process with it (#1166).** A hot program's, a plugin's
+and a patch's units are changed on their modules once built: the hot
+stubs, slots and table (`hotStubs`); the plugin's runtime reached through
+slots, copies and thunks, a constant pointing at a runtime variable
+rebuilt to point at its copy (`pluginImports`); the patch's exports and
+its bind. The glue and the describers' unit are built through the API.
+A static library's object, `sable debug`'s build, `--emit asm` and `sable
+bench --emit asm` (`LlvmOutput.Assembly`), `dump ir --after-llvm`
+(`LlvmOutput.Text`) and the vectorisation report are made in process: the
+report's remarks come through a diagnostic handler
+(`LLVMContextSetDiagnosticHandler`, a C callback), `-pass-remarks*` set
+for the process, and only the loop vectoriser's are kept (the C API
+gives neither a remark's pass nor its kind; both are read from its
+words). The report is the same as clang's was, line for line, on the
+vectorisation tests' program.
+
+**Where the library is.** `LlvmLibrary` looks for `sable-llvm.dll`,
+`sable-llvm.so` or `sable-llvm.dylib` (SableLang/LLVM's archives' names):
+where `SABLE_LLVM_LIBRARY` says, if set; else beside the running `sable`
+(a link to it followed, off Windows); else in
+`$SABLE_HOME/llvm/<version>/`, the version `tools/llvm/release.txt` pins
+(`LlvmLibrary.pinned`, a test holds the two equal). Without it the
+compiler says where it looked and how to get it, and stops when it first
+emits code. A release carries the library beside `sable`
+(`tools/release/package.sh --llvm`, its licences in `licenses/llvm/`); CI
+fetches it into `~/.sable/llvm/` (`bootstrap.py fetch-llvm`, checked
+against the pin's SHA256s) and copies it beside each compiler it builds;
+the bootstrap builds `compiler/` with a pinned release that has no library
+(0.20.0), and puts the library beside each stage's compiler.
+
+**Archives.** A static library is written in the process: a Windows
+target's by lld's `llvm-lib` (`lld-link /lib` through `SableLlvmLink`),
+compiler-rt's builtins merged in; an ELF or Mach-O target's by
+`NativeArchive` (the GNU format, or Darwin's with `__.SYMDEF` and members
+aligned to 8), each member indexed by its symbol table or, for bitcode, by
+what LLVM itself reads of the module (`LLVMGetBitcodeModuleInContext2`:
+every definition that is not local or LLVM's, `_` before it on Mach-O).
+A Linux library of objects is the same bytes as `llvm-ar rcsD` writes. No
+archiver need read the compiler's LLVM's bitcode. WebAssembly's archives,
+and a build with `AR` set, keep the archiver.
+
+**The debugger's tuning.** The target machine tunes DWARF for LLDB on every
+target (where clang's driver tunes it for GDB off Apple's systems), as
+`sable debug` runs LLDB first; CodeView is not tuned. It takes effect with
+`SableLlvmTargetMachine2`, which 23.1.5-1 lacks. A build of the shim
+against Debian's LLVM 23.1.8 in a container passed the debugger tests
+with LLDB 18 and GDB 15 (`gdb-tests.sb` 7 of 7) as well tuned for LLDB as
+for GDB. That build found the shim setting each of `TargetOptions`'
+one-bit fields from its flag's bit (`flags & 4` keeps 0): fixed, so the
+next sable-llvm sets data sections, `.init_array` and address-significance
+tables as clang does.
+
+**Files with their text.** `LLVMDIBuilderCreateFile` takes no source; a
+file whose text goes in the line table (the standard library's) is made by
+`LLVMDIBuilderCreateFileWithChecksum` with the text's MD5, as clang
+describes a C file, so a debugger shows a library frame's source.
+
+**What 23.1.5-1 still lacks, and how it is worked around.** Without
+`SableLlvmTargetMachine2` an ELF object's constructors are moved into
+`.init_array` by hand (#1224), and a COFF object's are reversed before
+LLVM writes them in reverse (`constructorsReversed`): its first machine
+cannot be told `UseInitArray`, so a library's start ran before the
+describers it reads were registered. Both go with the next library.
+A trampoline's `targetFuncName` (no C API) is still missing: the
+debugger test of it fails until the shim gives it.
+
+**The tests' IR.** The tests that read IR were written again for LLVM's
+printer (names quoted only where needed, attribute groups, `captures`,
+`splat`, the order of declarations): 118 cases in 35 files, each checked
+to differ in spelling only; a check of an attribute on a `define` now
+reads its group. `native-tests.sb`'s case of a module in four parts
+checks instead that no clang is handed IR.
+
+**Not done.** CI's fuzz job hands the printed harness to Ubuntu's clang
+18, which cannot read LLVM 23's IR: it needs the sanitizer passes in
+process or a newer clang. The link's `-v` no longer shows lld's
+arguments. macOS's link and archives have not been run.
+
 ### Stages
 
-Each is an issue. Until stage 8 a build, CI and a release do what they do
-today.
+Each is an issue. Since stage 8 a build, CI and a release use LLVM's
+library; until stage 9 clang still compiles the runtime.
 
 | # | What | Risk | Gain | Done when |
 |---|---|---|---|---|
@@ -4754,8 +4854,8 @@ today.
 | 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
 | 5 (built but for the passes over the text, each of which says above why it waits for 6) | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 (built; hot programs, plugins and patches stay text) | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
-| 7 (built but for WebAssembly's link, archives, and hot programs, plugins and patches; Linux's link tried only in Docker, macOS's written and never run) | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
-| 8 | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
+| 7 (built but for WebAssembly's link; Linux's link tried only in Docker, macOS's written and never run) | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
+| 8 (built; macOS untried) | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
 | 9 | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |
 
 Stages 2–5 can be done without 1, and are worth keeping if 1 fails.

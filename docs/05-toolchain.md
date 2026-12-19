@@ -4915,8 +4915,24 @@ against `clang -###` for each. The host's triple is the compiler's own.
 package's C, the runtime made locally, a fuzz build), nor decides a
 thunk's prologue (LLVM 23 is the compiler's). `requires: clang:<major>`
 is gone from the compiler tests' runner: the LLVM that optimises is the
-compiler's. Linux's link finds glibc's start files itself (`LinuxLinkFiles`)
-before asking clang whether it can link bitcode.
+compiler's. Linux's link finds glibc's start files itself (`LinuxLinkFiles`).
+
+**Bitcode only for the compiler's lld.** ThinLTO's or LTO's bitcode, and
+the runtime as bitcode, are written only where lld links in the process
+(`NativeBuild.linksBitcodeFor`, which asks what `LlvmCompile.lldArguments`
+does): Windows' link from any machine, Linux's where its start files are
+found (on a Linux machine or in the sysroot), macOS's on a Mac with its SDK.
+Any other link is another LLVM's, which cannot read LLVM 23's bitcode
+("Unknown attribute kind (105)", CI's first run): Android's through the
+NDK's clang (LLVM 21 in r30), WebAssembly's through wasi-sdk's wasm-ld
+(LLVM 19 in wasi-sdk 25), iOS's through Xcode's, a Linux link without its
+start files through the system's clang. Those are handed objects, the
+runtime compiled to one, and an optimised build has no link-time
+optimisation there (a manifest that asks for it is warned). Moving those
+links into the process (lld's ELF and wasm flavours are in sable-llvm)
+would need each one's driver logic written as `ldLldArguments` is —
+the NDK's builtins and libunwind, wasi-libc's start files and wasm-ld's
+`--export`s, the browser's reactor — and is left for later.
 
 **`sable fuzz` (#1234).** The harness is compiled in the process at `-O1`
 with what clang's `-fsanitize=fuzzer,address` adds: `sanitize_address`

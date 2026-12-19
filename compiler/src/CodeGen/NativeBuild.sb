@@ -367,7 +367,7 @@ public struct NativeBuild {
         // The runtime is the same for every program built with these
         // options: compiled once and kept, it no longer costs most of a
         // small program's build.
-        let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(target))
+        let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(options))
         let runtime = NativeBuild.runtime(options, lto, cache ?? BuildCache.standard)
         if !runtime.result.succeeded {
             return NativeBuild.explained(runtime.result, options)
@@ -1262,15 +1262,24 @@ public struct NativeBuild {
         }
     }
 
-    /// Whether the link for 'target' takes LLVM bitcode: this machine's
-    /// answer, or lld's for another's Linux.
-    public static fn linksBitcodeFor(_ target: NativeTarget) -> Bool {
-        if target.isHost {
-            return NativeBuild.linksBitcode
+    /// Whether the link of a build with these options takes LLVM bitcode
+    /// (ThinLTO's or LTO's, and the runtime's): only where lld links it in
+    /// this process (LlvmCompile.lldArguments), whose LLVM is the one that
+    /// wrote it. Windows' always; Linux's where its start files are found,
+    /// in the sysroot or on a Linux machine (LinuxLinkFiles); macOS's on a
+    /// Mac with its SDK (AppleLinkFiles). Any other link is another
+    /// LLVM's — the NDK's clang for Android, wasi-sdk's wasm-ld, Xcode's
+    /// linker for iOS, the system's clang — which cannot read what LLVM 23
+    /// writes ("Unknown attribute kind"): it is handed objects.
+    public static fn linksBitcodeFor(_ options: NativeOptions) -> Bool {
+        let target = options.targetOrHost
+        let sysroot = NativeBuild.sysrootFor(options)
+        return match target.platform {
+            case .Windows => true
+            case .Linux   => (sysroot ?? (NativeBuild.host == .Linux ? "/" : none)).map { LinuxLinkFiles.find($0, target) != none } ?? false
+            case .MacOS   => NativeBuild.host == .MacOS && AppleLinkFiles.find(sysroot, target) != none
+            default       => false
         }
-
-        let family = target.family
-        return family == .MacOS || family == .Linux || family == .Wasi || family == .Windows
     }
 
     // =======================================================================
@@ -1741,44 +1750,8 @@ public struct NativeBuild {
         return flags
     }
 
-    /// Asked once, by whichever thread asks first (the C#'s Lazy).
-    static let lldLinks: OnceCell<Bool> = OnceCell()
-
-    /// Whether this machine's link takes LLVM bitcode: always on macOS, and
-    /// on Windows, where the link is always lld's; on Linux where lld links
-    /// in this process (the system's start files are found,
-    /// LinuxLinkFiles), or else when clang can link through lld, which is
-    /// asked once per process.
-    public static var linksBitcode: Bool {
-        get {
-            let host = NativeBuild.host
-            if host == .MacOS || host == .Windows {
-                return true
-            }
-
-            if host != .Linux {
-                return false
-            }
-
-            if LinuxLinkFiles.find("/", .host) != none {
-                return true
-            }
-
-            return NativeBuild.lldLinks.getOrInit({
-                var links = false
-                if let made = try? Scratch.directory(startingWith: "sable-probe-") {
-                    let probe = Path.join("\(made.path)", "probe.c")
-                    if (try? File.write(probe, "int main(void) { return 0; }\n")) != none {
-                        if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["-O2", "-flto", "-fuse-ld=lld", probe, "-o", Path.join("\(made.path)", "probe")]) {
-                            links = exitCode == 0
-                        }
-                    }
-                }
-
-                return links
-            })
-        }
-    }
+    /// Whether this machine's link takes LLVM bitcode (linksBitcodeFor).
+    public static var linksBitcode: Bool => NativeBuild.linksBitcodeFor(NativeOptions())
 
     /// What linking a Sable program needs on 'platform', after its objects.
     /// The whole program's build and separate compilation's link both take

@@ -2174,6 +2174,90 @@ default argument moved), in an ARC pass 6 either way, in `Binder.sb` 7
 either way — what those name is named all over; no change is fresh in 2–3
 s.
 
+**What a rebuild checks** (#1228). Within a unit compiled again nothing of
+the last build's front end is reused yet: every file of the unit is parsed
+from its source (the units kept, from their `.sbi`), and every body of it
+is bound, checked and lowered. What is kept is what a change reached: each
+unit of the program's own (a dependency's too, not the standard library's)
+writes, once it is compiled, `cache/fronts/<unit>.front`
+(`DeclarationFingerprints.sb`, the one place the representation is), under
+the unit's name rather than its key, so that the next build of the unit
+finds it whatever changed. It holds:
+
+- a salt: the build's settings and the standard library's source, another
+  of which reaches every body;
+- each body — a function's, an initialiser's, a deinit's, an operator's, an
+  accessor's or a subscript's with a body of its own, an entry file's
+  top-level code; a local function or a closure is its body's — under its
+  file and the names of the declarations around it, with its print (its
+  declaration's tokens, body included, after its file's module and imports,
+  without places: a body moved by a line is the same body) and the names it
+  uses: those it writes, and those of the named types its expressions have,
+  which it may use without writing them;
+- each of those names' fingerprint as it was when the body was checked.
+
+A name's fingerprint is that of every declaration of the program under it,
+as the units' interfaces (`FileInterface`, above) already print them: a
+top-level declaration's print (a type's with its members' signatures, so a
+member's change reaches the bodies that use the type), the members of
+types and extensions with code another unit lowers, the members of
+extensions, and what each extension conforms its type to, under the type's
+name; each taken without its places (`DeclarationPrint.shape`, in the
+`.sbi` since its version 7). A global, a constant and a function `fn
+Type.f` adds are under the name code uses them by (`DeclarationPrint.called`);
+imports are in their file's bodies' prints; what is left under everyone's
+name (an operator, a `comptime` block) every body uses. A name no
+declaration of the program has (a local's, the standard library's) has the
+empty fingerprint, so one declared now reaches the bodies that wrote it. So
+an added overload reaches the bodies writing its name, a changed signature
+those that call it, a new conformance those using a value of the type, and
+an extension that changes what a name finds (a method of a type's own
+rather than a protocol's default) those writing the name;
+`tests/compiler/packages/front-end-reach-tests.sb` has a case of each.
+
+**#996's summaries in the fingerprint.** What a function does with the
+references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, docs/02
+§2.2) is a result of lowering, not of the source, so it cannot be in the
+`.sbi` or a print worked out before anything is lowered. A unit's record is
+therefore made after the unit is lowered, and a name's fingerprint in it
+includes the summaries, under the name a body calls each function by (a
+method's own, a property's for its accessors, a type's for its
+initialisers), of the unit's own functions and of the other units' it
+relied on (its `.roots` and `.relied`). A summary that says nothing is left
+out, as it is the same as none. So a body that changed its function's
+summary reaches the bodies that call it: in another unit that unit is
+compiled again (its `.relied` no longer holds), and its record shows the
+callers reached by the name; a body changed with its summary as it was
+compiles no other unit and reaches no other body. When bodies are lowered
+on their own, the summary of one lowered again because it changed is
+compared after its lowering in the same way, and the callers it reaches
+are lowered again.
+
+`--timings` counts `bodies checked` (every body of the units compiled),
+`bodies changed` (its own print, or new) and `bodies reached` (changed, or
+using a name whose fingerprint changed); with `-v` it names each body
+reached and the name that reached it (`reached: <unit>: <body> (uses
+<name>)`). What is still to be done: to bind, check and lower only the
+bodies reached, and take the rest of the unit — its other bodies' SIL and
+warnings — from the last build, which would make a one-body change check
+and lower one body. Parsing is not worth keeping between processes: a
+file's parse is about 0.5 ms a file (440 files in 0.2 s, most of them the
+kept units' `.sbi`).
+
+Measured on compiler/ (macOS, M1 Max, load average 20–60 from other
+work, `-j 2`, a dev build), an `if` of four lines added at the top of a
+body in `SIL/ReuseMemory.sb`, which compiles its unit again (one of 15,
+40 files, about 1 MB): 19.3 s in all, of which generate 1.7 s, parse
+0.2 s, declaring the program 0.22 s, binding the signatures 0.30 s,
+checking the unit's bodies 0.31 s, the index 0.18 s, lowering it 1.43 s,
+emitting it 1.57 s, clang 10.7 s and the link 0.49 s. So checking and
+lowering only the body reached would save at most about 1.7 s of the
+19.3 s; the back end, which #1227 splits by file, is the rest. With the
+records, the same edit reaches 1 of the unit's 659 bodies (the unit is
+another cut once this change's files are in the package, 16 units), and
+making and comparing its record takes 38 ms; a build of every unit
+records 13,982 bodies in 0.67 s of 246 s.
+
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard
 library's, 186 files and 15.7k lines of it imported; `sable` built Release,

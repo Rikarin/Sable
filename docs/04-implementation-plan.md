@@ -3780,6 +3780,11 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
     place. The link takes the units' objects, then the library's archive,
     then the runtime's. A static library C links (`[lib] kind = "static"`)
     takes the objects instead, joined whole.
+  - `fronts/<unit>.front`: under the unit's name, what its bodies were
+    last checked against — each body's print, the names it uses and their
+    fingerprints, #996's summaries among them — from which a rebuild says
+    which bodies a change reaches (docs/05 §5.4, "What a rebuild checks",
+    #1228). The unit is still checked and lowered whole.
   - `target/resolution.txt`: the last resolution of a graph of local
     packages, keyed by every local manifest, the lock file and the
     request; while they are unchanged the resolver does not run. A graph

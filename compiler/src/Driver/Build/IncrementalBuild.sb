@@ -1527,8 +1527,19 @@ struct IncrementalBuild {
             // results: a later unit that cannot be lowered on its own falls
             // back to the whole program first, and one that has errors says
             // them.
+            //
+            // The units of a package cut into several call one another, so
+            // one of them is lowered before another whose functions it calls
+            // and takes the worst of them. One refused so is lowered once
+            // more after the others of the program's own, before the unit
+            // the program starts in, against what they said; they are
+            // checked against what it said the first time (#996).
             let clangs = ClangPool(timings, progress)
-            for unit in ordered {
+            var retried = Set<String>()
+            var at = 0
+            while at < ordered.count {
+                let unit = ordered[at]
+                at += 1
                 progress?.lowers(unit.name)
                 // Which units were lowered, for '--timings' to say.
                 timings?.count("lowered: \(unit.name)")
@@ -1555,6 +1566,22 @@ struct IncrementalBuild {
                 // were not keyed to carry them, so the program is compiled
                 // whole, which has them.
                 let unforeseen = lowered.readsFields && !settings.fieldDescriptors && unit !== standard
+                if lowered.alone && !unit.isLibrary && unit !== own[0] && !retried.contains(unit.name) {
+                    let last = ordered.last === own[0] ? ordered.count - 1 : ordered.count
+                    if at < last {
+                        // What its root inference said, taking the worst of
+                        // what it did not see, is more than its functions do:
+                        // the others may be checked against it.
+                        for (function, said) in lowered.unit?.roots ?? SortedDictionary() {
+                            promised[function] = said
+                        }
+
+                        retried.insert(unit.name)
+                        ordered.insert(unit, at: last)
+                        continue
+                    }
+                }
+
                 if lowered.alone || !lowered.errors.isEmpty || unforeseen {
                     // The units before it are compiled all the same, as the
                     // C# waits for theirs before it returns: none is left in
@@ -2499,7 +2526,11 @@ struct IncrementalBuild {
                 errors.append(IncrementalBuild.formatted(diagnostic, tree))
             }
 
-            return LoweredUnit(none, "", errors, alone: true)
+            // With what root inference said of its functions all the same,
+            // for the units that call them to be checked against (#996).
+            var refused = LoweredUnit(none, "", errors, alone: true)
+            refused.unit = silModule.unit
+            return refused
         }
 
         let jobs = GlobalOptions.current.jobs ?? 0

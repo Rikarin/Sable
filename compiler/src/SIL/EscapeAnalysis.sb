@@ -244,7 +244,110 @@ public final class PromoteToStack: SilPass {
 
         let summaries = PromoteToStack.summarise(silModule)
         cached.append((silModule: silModule, summaries: summaries))
+        PromoteToStack.recordBorrows(silModule, summaries)
         return summaries
+    }
+
+    /// In a unit's root summaries (SilUnitInfo.roots), the words for the
+    /// parameters each of its functions only borrows — 'borrows:N', one that
+    /// no reference given in it outlives the call — for the units lowered
+    /// after it, whose objects it then lets be made in their frames
+    /// ('promised'). Only of a parameter whose value may be or hold an
+    /// object; and not of a function a hot reload may replace, whose next
+    /// body may keep it. What the words were is replaced, not added to.
+    static fn recordBorrows(_ silModule: SilModule, _ summaries: Dictionary<String, Bool[]>) {
+        guard let info = silModule.unit else {
+            return
+        }
+
+        let said = info.roots
+        for (name, text) in said {
+            guard let summary = summaries[name], let function = silModule.find(name), !function.blocks.isEmpty, !silModule.isReplaceable(name) else {
+                continue
+            }
+
+            var words: String[] = []
+            for word in text.split(separator: ' ') {
+                if !word.isEmpty && !word.hasPrefix("borrows:") {
+                    words.append(word)
+                }
+            }
+
+            for i in 0..<summary.count.min(other: function.type.parameters.count) {
+                if !summary[i] && PromoteToStack.mayHoldObject(function.type.parameters[i]) {
+                    words.append("borrows:\(i)")
+                }
+            }
+
+            info.roots[name] = words.joined(separator: " ")
+        }
+    }
+
+    /// Whether a parameter of the type may be given an object made in the
+    /// caller's frame, in itself or in what it holds: anything but a plain
+    /// scalar or set of flags.
+    static fn mayHoldObject(_ type: SilType) -> Bool {
+        if let scalar = type as? ScalarType {
+            return !scalar.isTrivial
+        }
+
+        return !(type is FlagsType)
+    }
+
+    /// What the units lowered before this one said of the functions the
+    /// module calls without their bodies (SilUnitInfo.promised), of those
+    /// whose signatures it has (SilUnitInfo.external): every parameter
+    /// escapes but those its 'borrows:' words name, which no reference given
+    /// in them outlives the call. Each taken is noted in
+    /// what the unit relied on (SilUnitInfo.relied), so that the unit is
+    /// lowered again when that unit says otherwise (#1057).
+    static fn promisedBorrows(_ silModule: SilModule, into summaries: inout Dictionary<String, Bool[]>) {
+        guard let info = silModule.unit, !info.promised.isEmpty else {
+            return
+        }
+
+        var named = Set<String>()
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        named.insert(reference.function)
+                    }
+                }
+            }
+        }
+
+        for name in named {
+            if let here = silModule.find(name), !here.blocks.isEmpty {
+                continue
+            }
+
+            guard let text = info.promised[name] else {
+                continue
+            }
+
+            var borrowed: Int[] = []
+            for word in text.split(separator: ' ') {
+                let parts = word.split(separator: ':')
+                if parts.count == 2 && parts[0] == "borrows", let index = try? Int.parse(parts[1]), index >= 0 {
+                    borrowed.append(index)
+                }
+            }
+
+            info.relied[name] = text
+            guard !borrowed.isEmpty, let type = info.external[name] else {
+                continue
+            }
+
+            var summary = Bool[](repeating: true, count: type.parameters.count)
+            for index in borrowed {
+                if index < summary.count {
+                    summary[index] = false
+                }
+            }
+
+            summaries[name] = summary
+        }
     }
 
     /// An object made in the frame that nothing copies has one reference all
@@ -1111,6 +1214,8 @@ public final class PromoteToStack: SilPass {
             summaries[f.name] = Bool[](repeating: false, count: f.type.parameters.count)
             usesOf.append(Uses(f))
         }
+
+        PromoteToStack.promisedBorrows(silModule, into: &summaries)
 
         // The functions that name each, by their place in the module.
         var naming: Dictionary<String, Set<Int>> = [:]

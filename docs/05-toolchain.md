@@ -2003,7 +2003,9 @@ Each module emits an interface file containing:
 - Public and `package` declarations with full signatures
 - Generic bodies eligible for cross-module specialisation
 - `@inline(always)` bodies
-- **Escape summaries** (the key one — see `02-memory-model.md §2.2`)
+- **Escape summaries** (the key one — see `02-memory-model.md §2.2`): as
+  they come of lowering the unit, not of its source, they are written beside
+  its object, in its `.roots` (As built, below), not in the `.sbi`
 - Which public unions are `@frozen`, and their cases
 - Conformance records
 
@@ -2065,19 +2067,28 @@ by what their initial values read through the functions they call
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled
 again when one of them changes, though no interface has (#522). The
-units are lowered each after those it depends on, and a unit's checks take
-a call to another's function as the whole program's would (#1057): beside
-its object (`<key>.roots`, a library's in its cache entry) each unit notes
-what root inference said of its functions — which parameters a result is
-rooted in, which closures are kept past the call, which of the caller's
-variables what the heap holds may be put in — and the units lowered after it
-check their calls against that rather than assume the worst of a body they
-do not see. A unit notes what it took of others' (`<key>.relied`); when a
-unit it took them from is compiled again and says otherwise of one, it is
-checked again too, though no interface has changed. What the `.sbi` does
-not hold yet, of what is planned above: declarations as symbols rather than
-source — binding them is still the front end's work on each build, over the
-interfaces' shorter text.
+units are lowered each after those it depends on, and a unit's checks and
+stack promotion take a call to another's function as the whole program's
+would (#1057, #996): beside its object (`<key>.roots`, a library's in its
+cache entry) each unit writes a summary of each of its functions, in the
+words docs/02 §2.2 lists — which parameters a result is rooted in, which
+closures are kept past the call, which of the caller's variables what the
+heap holds may be put in, and, where stack promotion runs, which parameters
+it only borrows — and the units lowered after it check their direct calls
+against that, and make in the frame an object given only to borrowed
+parameters, rather than assume the worst of a body they do not see. A call
+through a class's table or a witness is taken at the worst, as the whole
+program takes it. The units of a package cut into several call one another,
+so one is lowered before another it calls: one refused so is lowered once
+more after the others, before the unit the program starts in, and the
+program is compiled whole only if it is refused again. A unit notes the
+summaries it took of others' (`<key>.relied`); when a unit it took them
+from is compiled again and says otherwise of one, it is compiled again too,
+though no interface has changed, and a body changed with its summary as it
+was compiles no other unit. What the `.sbi` does not hold yet, of what is
+planned above: declarations as symbols rather than source — binding them is
+still the front end's work on each build, over the interfaces' shorter
+text.
 
 **What a rebuild lowers** (#921). The unit of reuse is the unit's object:
 a unit whose key is unchanged is neither checked, lowered, optimised nor

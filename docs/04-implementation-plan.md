@@ -3787,8 +3787,9 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
 - **Checks on the way.** Units whose objects are cached are not
   type-checked again (they passed with the same inputs); the program's
   declaration-level diagnostics are always collected. A unit's root
-  inference cannot see other units' summaries and assumes the worst of
-  them, so it may reject what the whole program accepts: then — or if the
+  inference reads the summaries of the units lowered before it, and
+  assumes the worst of a function with none (docs/05 §5.4, "As built"),
+  so it may reject what the whole program accepts: then — or if the
   units' records of each class's vtable and each struct's deinit (the
   `.abi` files) disagree, or the link fails — the program is compiled whole
   instead, with a note. A stale or inconsistent object never reaches an
@@ -3880,10 +3881,9 @@ ThinLTO across them — the release profile's default, `lto = "fat"` asking
 for the whole program; a package's native library is built so, cached, as
 a binary is; and constant evaluation binds only the files declaring a
 constant or a `comptime` block, where it bound every body of the program —
-the standard library's included — on every build.) Also deferred: escape and root summaries
-across units (a unit assumes the worst, and the program is compiled whole
-when that rejects it); lowering units in parallel; packages built once
-for several binaries or members (the entry unit depends on every unit,
+the standard library's included — on every build. And root and escape
+summaries across units, docs/05 §5.4.) Also deferred: lowering units in
+parallel; packages built once for several binaries or members (the entry unit depends on every unit,
 and each binary's units are keyed by the program it is in); a `.dSYM` for
 separately compiled builds (lldb reads DWARF through the debug map from
 the objects, which the link keeps in `.<program>.objects` beside the

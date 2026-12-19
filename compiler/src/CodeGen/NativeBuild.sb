@@ -329,7 +329,7 @@ public struct NativeBuild {
                 default       => "install clang and lld with your package manager, such as 'apt-get install clang lld' or 'dnf install clang lld'"
             }
 
-            return "cannot run '\(NativeBuild.compilerPath)': sable compiles through clang, which is not installed with it; \(install), or set CC to a clang that can link for this platform"
+            return "cannot run '\(NativeBuild.compilerPath)': a C compiler is needed for this, and none comes with sable; \(install), or set CC to a clang that can link for this platform"
         }
     }
 
@@ -1138,6 +1138,15 @@ public struct NativeBuild {
             }
         }
 
+        // A release's, for its host: 'lib/' beside the compiler
+        // (tools/release/package.sh), so that no clang need be asked.
+        if target.isHost, let executable = Environment.executablePath {
+            let shipped = Path.join(Path.join(Path.directory("\(executable)"), "lib"), NativeBuild.builtinsName(target))
+            if File.exists(shipped) {
+                return shipped
+            }
+        }
+
         guard let path = NativeBuild.clangsBuiltins(target), File.exists(path) else {
             return none
         }
@@ -1270,10 +1279,13 @@ public struct NativeBuild {
 
     /// The runtime compiled as 'options' ask, from the build cache when it
     /// was compiled before: its object, and the archive of it programs link
-    /// against ('libsable_runtime.a', 'sable_runtime.lib' on Windows). The
-    /// entry's key is all that makes them — the compiler's identity, the
-    /// runtime's source, the C compiler, the flags and the target — so a
-    /// cached one is only ever the one this build would make.
+    /// against ('libsable_runtime.a', 'sable_runtime.lib' on Windows). It
+    /// is compiled in this process, as a unit is (LlvmCompile.compile), from
+    /// the runtime's bitcode for the target (runtimeBitcode), which a
+    /// release ships: no C compiler is run where it does. The entry's key is
+    /// all that makes it — the compiler's identity, the runtime's source,
+    /// the bitcode's entry, LLVM's library, the settings and the target —
+    /// so a cached one is only ever the one this build would make.
     ///
     /// 'lto': link-time optimisation's flags: with them the runtime is LLVM
     /// bitcode, which the link optimises with the program, inlining the
@@ -1281,47 +1293,66 @@ public struct NativeBuild {
     /// is for, which the entry records.
     public static fn runtime(_ options: NativeOptions, _ lto: String[>..], _ cache: BuildCache, profile: String = "") -> RuntimeBuild {
         let target = options.targetOrHost
-        let flags = NativeBuild.runtimeFlags(options, lto)
-        let key = cache.key("runtime", "sable-runtime", CompilerIdentity.version, CacheKey.checksum(NativeBuild.runtimeSource), target.triple, [
-            "flags=" + flags.joined(separator: " "),
-            "cc=" + CacheKey.checksum(NativeObjects.compilerIdentity),
-        ])
         let objectSuffix = target.platform == .Windows ? ".obj" : ".o"
         let objectName = "sable_runtime" + objectSuffix
         // What a smaller profile leaves out, as stubs that trap.
         let absentName = options.runtime == .Full ? none : "sable_runtime_absent" + objectSuffix
         let archiveName = NativeBuild.libraryFileName("sable_runtime", .Static, target)
+        let bitcode = NativeBuild.runtimeBitcode(options, options.runtime, cache)
+        guard let compiledFrom = bitcode.path else {
+            return RuntimeBuild([], "", bitcode.result)
+        }
+
+        var dependencies: String[>..] = [bitcode.key]
+        var full: String? = none
+        if absentName != none {
+            let whole = NativeBuild.runtimeBitcode(options, .Full, cache)
+            guard let path = whole.path else {
+                return RuntimeBuild([], "", whole.result)
+            }
+
+            full = path
+            dependencies.append(whole.key)
+        }
+
+        let flags = NativeBuild.runtimeFlags(options, lto)
+        let key = cache.key("runtime", "sable-runtime", CompilerIdentity.version, CacheKey.checksum(NativeBuild.runtimeSource), target.triple, [
+            "flags=" + flags.joined(separator: " "),
+            "llvm=" + LlvmLibrary.identity,
+        ], dependencies: dependencies)
+        let compiled = NativeBuild.runtimeOptions(options, lto)
         let (directory, built) = cache.getOrCreate(key, profile, { temporary in
-            let sources = Path.join(temporary, "src")
+            let c = LlvmLibrary.chosen()
             let objectPath = Path.join(temporary, objectName)
-            guard (try? NativeBuild.writeRuntime(sources)) != none else {
-                return NativeBuildResult(false, "could not write the runtime's source")
+            let context = c.contextCreate()
+            let (llvmModule, problem) = LlvmNative.reading(c, compiledFrom, into: context)
+            if let said = problem {
+                c.contextDispose(context)
+                return NativeBuildResult(false, "error: the runtime's bitcode '\(compiledFrom)' cannot be read: \(said)")
             }
 
-            // Compiled where it is, by its path from there: the object names
-            // its source by that path, the same in every entry (#686).
-            let main = "src/" + NativeBuild.runtimeMain
-            var arguments = flags
-            arguments.append(contentsOf: [main, "-o", objectName])
-            var compiled = NativeBuild.run(NativeBuild.compilerPath, arguments, in: temporary) ?? (-1, NativeBuild.missingCompilerMessage)
-            if compiled.0 == 0, let absent = absentName {
-                compiled = NativeBuild.compileAbsent(options, lto, temporary, main, absent)
-            }
-
-            let (exitCode, output) = compiled
-
-            _ = try? Directory.remove(sources, recursive: true)
-            if exitCode != 0 {
-                return NativeBuildResult(false, output)
+            let made = LlvmCompile.compile(EmittedIr(LlvmNative(c, context: context, llvmModule: llvmModule)), objectPath, compiled, unit: "sable_runtime", foreign: true)
+            if !made.succeeded {
+                return made
             }
 
             var objects: String[>..] = [objectPath]
-            if let absent = absentName {
-                objects.append(Path.join(temporary, absent))
+            if let absent = absentName, let wholePath = full {
+                let (stubs, said) = RuntimeProfiles.absentStubs(c, full: wholePath, profile: compiledFrom)
+                guard let llvmModule = stubs else {
+                    return NativeBuildResult(false, "error: the runtime's stubs cannot be made: \(said ?? "")")
+                }
+
+                let absentPath = Path.join(temporary, absent)
+                let stubbed = LlvmCompile.compile(EmittedIr(llvmModule), absentPath, compiled, unit: "sable_runtime_absent")
+                if !stubbed.succeeded {
+                    return stubbed
+                }
+
+                objects.append(absentPath)
             }
 
-            let archived = NativeBuild.archive(objects, Path.join(temporary, archiveName), target)
-            return archived.succeeded ? NativeBuildResult(true, output) : archived
+            return NativeBuild.archive(objects, Path.join(temporary, archiveName), target)
         })
 
         var objects: String[>..] = [Path.join(directory, objectName)]
@@ -1332,62 +1363,32 @@ public struct NativeBuild {
         return RuntimeBuild(objects, Path.join(directory, archiveName), built)
     }
 
-    /// The stubs of what 'options'' runtime profile leaves out
-    /// ('RuntimeProfiles.absentStubs'), compiled to 'objectPath' as the
-    /// runtime is. What is left out is what the full runtime compiled for
-    /// the target defines and the profile's does not: both are compiled to
-    /// IR, unoptimised, to list them.
-    /// 'directory': where clang runs, which holds the runtime's source, at
-    /// 'main' from there, and gets the object, 'objectName'.
-    static fn compileAbsent(_ options: NativeOptions, _ lto: String[>..], _ directory: String, _ main: String, _ objectName: String) -> (Int, String) {
-        let target = options.targetOrHost
-        var listing = target.clangFlags
-        listing.append(contentsOf: NativeBuild.sysrootFlags(options))
-        listing.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-        listing.append(contentsOf: ["-S", "-emit-llvm", "-O0"])
-        let fullPath = Path.join(directory, "full.ll")
-        let profilePath = Path.join(directory, "profile.ll")
-        let listed: (path: String, defines: String[>..])[>..] = [(path: fullPath, defines: []), (path: profilePath, defines: RuntimeProfiles.flags(options.runtime))]
-        for each in listed {
-            var arguments = listing
-            arguments.append(contentsOf: each.defines)
-            arguments.append(contentsOf: [main, "-o", each.path])
-            let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory) ?? (-1, NativeBuild.missingCompilerMessage)
-            if exitCode != 0 {
-                return (exitCode, output)
-            }
+    /// The options the runtime's bitcode is compiled in this process with
+    /// for a build with 'options': without debug information as the
+    /// program is; with it, optimised at -O2 and without debug information
+    /// — it is not the program's code, and stepping goes over it as over a
+    /// system library. Bitcode for the link to optimise where 'lto' says.
+    public static fn runtimeOptions(_ options: NativeOptions, _ lto: String[>..]) -> NativeOptions {
+        var compiled = options
+        compiled.debugInfo = false
+        compiled.pluginHostManifest = none
+        if options.debugInfo && !options.optimise {
+            compiled.optLevel = "2"
         }
 
-        let stubsPath = Path.join(directory, "absent.ll")
-        do {
-            try File.write(stubsPath, RuntimeProfiles.absentStubs(try File.read(fullPath), try File.read(profilePath)))
-        } catch {
-            return (-1, "could not write the runtime's stubs: \(error)")
-        }
-
-        _ = try? File.remove(fullPath)
-        _ = try? File.remove(profilePath)
-        var full = options
-        full.runtime = .Full
-        var arguments = NativeBuild.runtimeFlags(full, lto)
-        arguments.append(contentsOf: target.irFlags)
-        arguments.append(contentsOf: ["absent.ll", "-o", objectName])
-        let done = NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory) ?? (-1, NativeBuild.missingCompilerMessage)
-        _ = try? File.remove(stubsPath)
-        return done
+        compiled.lto = lto.contains("-flto=thin") ? .Thin : lto.contains("-flto") ? .Fat : .Off
+        return compiled
     }
 
-    /// What the runtime is compiled with for 'options': without debug
-    /// information as the program is; with it, optimised and without debug
-    /// information — it is not the program's code, and stepping goes over
-    /// it as over a system library. Its functions are hidden, as the
-    /// program's are (#300): only the program calls them, and C reaches a
-    /// library through the functions it exports.
+    /// What the runtime is compiled with for 'options', as clang would be
+    /// told it (its cache entry's key): the level ('runtimeOptions'), the
+    /// alignment of a build for speed, a section per function and datum
+    /// where the linker needs them, position-independent code where asked,
+    /// link-time optimisation's bitcode, and the profile's and the
+    /// browser's definitions, which the bitcode was made with.
     public static fn runtimeFlags(_ options: NativeOptions, _ lto: String[>..]) -> String[>..] {
         let level = options.debugInfo && !options.optimise ? "-O2" : "-O\(options.optLevel)"
-        var flags = options.targetOrHost.clangFlags
-        flags.append(contentsOf: NativeBuild.sysrootFlags(options))
-        flags.append(contentsOf: ["-c", level, "-fvisibility=hidden"])
+        var flags: String[>..] = [level]
         flags.append(contentsOf: NativeBuild.alignmentFlags(options))
         flags.append(contentsOf: NativeBuild.sectionFlags(options.targetOrHost))
         flags.append(contentsOf: NativeBuild.positionIndependentFlags(options))
@@ -1398,18 +1399,116 @@ public struct NativeBuild {
         }
 
         flags.append(contentsOf: RuntimeProfiles.flags(options.runtime))
-        // A browser's runtime has the page's calls, and goes back to the
-        // page when its tasks wait for it (runtime/page.c).
         if options.targetOrHost.platform == .Browser {
             flags.append("-DSABLE_BROWSER")
         }
 
-        // The directory clang ran in is the compilation unit's in the
-        // object, which link-time optimisation's bitcode keeps even without
-        // debug information: '.', not the cache's temporary one (#686).
-        flags.append("-fdebug-compilation-dir=.")
-        flags.append(contentsOf: NativeBuild.reproducibleFlags(options.targetOrHost, debugInfo: false, objectName: ""))
         return flags
+    }
+
+    /// The runtime's C for the target as bitcode, before any of LLVM's
+    /// passes: what every variant of it is compiled from in this process
+    /// ('runtime'), and what the stubs of a smaller profile and a plugin
+    /// host's table are read from. The release ships it for its host, in
+    /// each profile, as entries of its prebuilt cache ('BuildCache.shipping',
+    /// warmed by 'sable cache warm --into' as tools/release/package.sh
+    /// packages it), keyed by the runtime's source and the flags clang was
+    /// given, not by that clang: where those match, no C compiler is run.
+    /// Otherwise — for a target nothing was shipped for, or where
+    /// SABLE_LIBRARY_SOURCE names a checkout whose runtime/ differs — clang
+    /// makes it once, kept in the build cache under a key that names it.
+    /// Its path and its entry's key, or why there is none.
+    public static fn runtimeBitcode(_ options: NativeOptions, _ profile: RuntimeProfile, _ cache: BuildCache) -> (path: String?, key: String, result: NativeBuildResult) {
+        let target = options.targetOrHost
+        let flags = NativeBuild.runtimeBitcodeFlags(options, profile)
+        let source = CacheKey.checksum(NativeBuild.runtimeSource)
+        let shipped = cache.key("runtime-bitcode", "sable-runtime", CompilerIdentity.version, source, target.triple, ["flags=" + flags.joined(separator: " "), "shipped"])
+        let fileName = "sable_runtime.bc"
+        if !cache.shipping, let directory = cache.existing(shipped) {
+            BuildCache.markUsed(directory)
+            return (path: Path.join(directory, fileName), key: shipped.hash, result: NativeBuildResult(true, ""))
+        }
+
+        let key = cache.shipping ? shipped : cache.key("runtime-bitcode", "sable-runtime", CompilerIdentity.version, source, target.triple, [
+            "flags=" + flags.joined(separator: " "),
+            "cc=" + CacheKey.checksum(NativeObjects.compilerIdentity),
+        ])
+        let (directory, built) = cache.getOrCreate(key, "", { temporary in
+            if !NativeObjects.compilerAvailable {
+                return NativeBuildResult(false, NativeBuild.runtimeNeedsCompiler(target), setup: true)
+            }
+
+            let sources = Path.join(temporary, "src")
+            guard (try? NativeBuild.writeRuntime(sources)) != none else {
+                return NativeBuildResult(false, "could not write the runtime's source")
+            }
+
+            // Compiled where it is, by its path from there: the bitcode
+            // names its source by that path, the same in every entry (#686).
+            var arguments = flags
+            arguments.append(contentsOf: ["src/" + NativeBuild.runtimeMain, "-o", fileName])
+            let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments, in: temporary) ?? (-1, NativeBuild.missingCompilerMessage)
+            _ = try? Directory.remove(sources, recursive: true)
+            return NativeBuildResult(exitCode == 0, output)
+        })
+
+        if !built.succeeded {
+            return (path: none, key: key.hash, result: NativeBuild.explained(built, options))
+        }
+
+        return (path: Path.join(directory, fileName), key: key.hash, result: built)
+    }
+
+    /// What clang is given to make the runtime's bitcode for the target:
+    /// its triple and sysroot, and '-O2' with LLVM's passes left to this
+    /// process ('-disable-llvm-passes'), so that the front end emits what an
+    /// optimised build needs (lifetimes, type-based alias information, no
+    /// 'optnone') and every level is made from it ('runtimeOptions'). Its
+    /// functions are hidden, as the program's are (#300): only the program
+    /// calls them, and C reaches a library through the functions it exports.
+    /// ELF's code is position-independent, which a program and a library
+    /// both take. The profile's parts, and the browser's calls, which go
+    /// back to the page when its tasks wait for it (runtime/page.c).
+    public static fn runtimeBitcodeFlags(_ options: NativeOptions, _ profile: RuntimeProfile) -> String[>..] {
+        let target = options.targetOrHost
+        var flags = target.clangFlags
+        flags.append(contentsOf: NativeBuild.sysrootFlags(options))
+        flags.append(contentsOf: ["-c", "-emit-llvm", "-O2", "-Xclang", "-disable-llvm-passes", "-fvisibility=hidden"])
+        if target.family == .Linux {
+            flags.append("-fPIC")
+        }
+
+        flags.append(contentsOf: RuntimeProfiles.flags(profile))
+        if target.platform == .Browser {
+            flags.append("-DSABLE_BROWSER")
+        }
+
+        // The directory clang ran in is the compilation unit's in the
+        // bitcode: '.', not the cache's temporary one (#686).
+        flags.append("-fdebug-compilation-dir=.")
+        return flags
+    }
+
+    /// Why the runtime cannot be had for 'target' without a C compiler, and
+    /// none is found.
+    public static fn runtimeNeedsCompiler(_ target: NativeTarget) -> String {
+        return "the runtime is not shipped compiled for \(target.triple) with this compiler (or SABLE_LIBRARY_SOURCE names a runtime/ other than the one it ships), and compiling it needs a C compiler: \(NativeBuild.missingCompilerMessage)"
+    }
+
+    /// Why a build for the options' target cannot be made here, said before
+    /// anything is compiled: the runtime's bitcode is neither shipped nor
+    /// cached, and there is no C compiler to make it. None when it can.
+    public static fn missingRuntimeCompiler(_ options: NativeOptions, _ cache: BuildCache? = none) -> String? {
+        let used = cache ?? BuildCache.standard
+        let target = options.targetOrHost
+        let flags = NativeBuild.runtimeBitcodeFlags(options, options.runtime)
+        let source = CacheKey.checksum(NativeBuild.runtimeSource)
+        let shipped = used.key("runtime-bitcode", "sable-runtime", CompilerIdentity.version, source, target.triple, ["flags=" + flags.joined(separator: " "), "shipped"])
+        if used.existing(shipped) != none || NativeObjects.compilerAvailable {
+            return none
+        }
+
+        return NativeBuild.runtimeNeedsCompiler(target)
     }
 
     /// What makes an object the same bytes wherever it is compiled, beside
@@ -1646,8 +1745,10 @@ public struct NativeBuild {
     static let lldLinks: OnceCell<Bool> = OnceCell()
 
     /// Whether this machine's link takes LLVM bitcode: always on macOS, and
-    /// on Windows, where the link is always lld's; on Linux when clang can
-    /// link through lld, which is asked once per process.
+    /// on Windows, where the link is always lld's; on Linux where lld links
+    /// in this process (the system's start files are found,
+    /// LinuxLinkFiles), or else when clang can link through lld, which is
+    /// asked once per process.
     public static var linksBitcode: Bool {
         get {
             let host = NativeBuild.host
@@ -1657,6 +1758,10 @@ public struct NativeBuild {
 
             if host != .Linux {
                 return false
+            }
+
+            if LinuxLinkFiles.find("/", .host) != none {
+                return true
             }
 
             return NativeBuild.lldLinks.getOrInit({

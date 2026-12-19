@@ -175,21 +175,33 @@ public struct LlvmCompile {
     /// given (LLVM's own options are one set a process).
     static let ready: Mutex<Set<String>> = Mutex(Set())
 
+    /// Readies the target's code generator for the architecture, once a
+    /// process: what LLVM's library lacks for it, or none.
+    static fn initialize(_ c: LlvmApi, _ arch: String) -> String? {
+        return ready.withLock({ (done: inout Set<String>) in
+            if done.contains(arch) {
+                return none
+            }
+
+            if let problem = c.initializeTarget(arch) {
+                return problem
+            }
+
+            done.insert(arch)
+            return none
+        })
+    }
+
     /// Readies the target's code generator, and gives LLVM what clang gives
     /// it that the API has no setter for: loops aligned where the build
     /// aligns code ('-falign-loops', LLVM's '-align-loops'). What could not
     /// be, or none.
     static fn prepareProcess(_ c: LlvmApi, _ options: NativeOptions) -> String? {
-        let arch = options.targetOrHost.arch
+        if let problem = LlvmCompile.initialize(c, options.targetOrHost.arch) {
+            return problem
+        }
+
         return ready.withLock({ (done: inout Set<String>) in
-            if !done.contains(arch) {
-                if let problem = c.initializeTarget(arch) {
-                    return problem
-                }
-
-                done.insert(arch)
-            }
-
             if NativeBuild.alignsCode(options) && done.insert("-align-loops") {
                 let arguments: String[>..] = ["sable", "-align-loops=\(NativeBuild.loopAlignment)"]
                 arguments.withCStrings { strings in
@@ -201,12 +213,10 @@ public struct LlvmCompile {
         })
     }
 
-    /// The processor and features clang gives a C function for the target
-    /// (NativeTarget.describe): the target machine is made for them.
-    static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) {
-        let said = target.describe()?.functionAttributes ?? ""
-        return (cpu: LlvmCompile.quoted(said, "target-cpu") ?? "", features: LlvmCompile.quoted(said, "target-features") ?? "")
-    }
+    /// The processor and features the target machine is made for, and a
+    /// function given where the runtime may be inlined into it
+    /// (NativeTarget.processor).
+    static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) => NativeTarget.processor(target)
 
     /// The value of '"key"="value"' in attributes as clang prints them.
     static fn quoted(_ attributes: String, _ key: String) -> String? {
@@ -305,10 +315,15 @@ public struct LlvmCompile {
     /// symbol table a backtrace reads on Windows (a PDB's public symbols)
     /// leaves out: there they are made external. Nothing else links with
     /// the program, so no name can clash.
-    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool, adding: String[>..] = []) {
+    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool, adding: String[>..] = [], foreign: Bool = false) {
         let c = n.c
         let target = options.targetOrHost
         unit.withCString { c.setSourceFileName(n.llvmModule, $0.pointer, U64(unit.utf8Count)) }
+        if foreign {
+            LlvmCompile.prepareForeign(n, options)
+            return
+        }
+
         let inlinesRuntime = !NativeObjects.bitcode(options).isEmpty
         let (cpu, features) = inlinesRuntime ? LlvmCompile.processor(target) : (cpu: "", features: "")
         let unwinds = target.family == .Linux || target.family == .Windows
@@ -370,6 +385,82 @@ public struct LlvmCompile {
         }
     }
 
+    /// A module clang's front end made (the runtime's bitcode,
+    /// NativeBuild.runtimeBitcode) made ready for the options' build: the
+    /// target's triple and data layout as LLVM gives them; each function's
+    /// processor and features the target's (NativeTarget.processor), as the
+    /// program's are, whatever clang made it with — a function with
+    /// features of its own ('__attribute__((target))') keeps those beyond
+    /// the module's common ones; and the level's attributes and alignment,
+    /// as clang gives a C function at that level. Its unwind tables, frame
+    /// pointers and position-independence are the front end's already.
+    static fn prepareForeign(_ n: LlvmNative, _ options: NativeOptions) {
+        let c = n.c
+        let target = options.targetOrHost
+        if let description = target.describe() {
+            description.dataLayout.withCString { c.setDataLayout(n.llvmModule, $0.pointer) }
+            description.triple.withCString { c.setTarget(n.llvmModule, $0.pointer) }
+        }
+
+        let (cpu, features) = LlvmCompile.processor(target)
+        let wanted = features.split(separator: ',').map { String($0) }
+        // The features most of the module's functions share: the target's
+        // as the front end had them.
+        var counts: Dictionary<String, Int> = [:]
+        var function = c.getFirstFunction(n.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0, let own = n.stringAttribute(function, "target-features") {
+                counts[own] = (counts[own] ?? 0) + 1
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        var common = ""
+        var most = 0
+        for (said, count) in counts {
+            if count > most || (count == most && said < common) {
+                common = said
+                most = count
+            }
+        }
+
+        let commonSet = Set(common.split(separator: ',').map { String($0) })
+        let alignment = NativeBuild.alignsCode(options) ? NativeBuild.functionAlignment : 0
+        let level = NativeBuild.levelAttributes(options) ?? ""
+        let everything = CUnsignedInt.truncating(-1)
+        function = c.getFirstFunction(n.llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0 {
+                c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-cpu", cpu)))
+                var given = wanted
+                if let own = n.stringAttribute(function, "target-features") {
+                    for feature in own.split(separator: ',') {
+                        let named = String(feature)
+                        if !commonSet.contains(named) && !given.contains(named) {
+                            given.append(named)
+                        }
+                    }
+                }
+
+                c.addAttributeAtIndex(function, everything, n.attribute(.Named("target-features", given.joined(separator: ","))))
+                if level.contains("optsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("optsize"), 0))
+                }
+
+                if level.contains("minsize") {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("minsize"), 0))
+                }
+
+                if alignment > 0 {
+                    c.setAlignment(function, CUnsignedInt(alignment))
+                }
+            }
+
+            function = c.getNextFunction(function)
+        }
+    }
+
     /// Compiles a unit to 'path' as the options' build would: optimised at
     /// their level and written as an object, or as bitcode for the link to
     /// optimise. The module is disposed of. Where SABLE_IR_OUT names a
@@ -381,7 +472,10 @@ public struct LlvmCompile {
     /// clang words it ('<file>:<line>:<column>: remark: <text>
     /// [-Rpass<kind>=<pass>]'), where LLVM is asked for them
     /// (LlvmCompile.askRemarks).
-    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none) -> NativeBuildResult {
+    ///
+    /// 'foreign': the module is clang's, not the emitter's: the runtime's
+    /// bitcode (prepareForeign).
+    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none, foreign: Bool = false) -> NativeBuildResult {
         guard let n = ir.take() else {
             return NativeBuildResult(false, "error: the module of unit '\(unit)' was compiled already (a compiler bug)")
         }
@@ -397,7 +491,7 @@ public struct LlvmCompile {
 
         let target = options.targetOrHost
         let settings = wanted.map { LlvmCompileSettings.of(options).writing($0) } ?? LlvmCompileSettings.of(options)
-        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.triple, objectName: path)
+        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.llvmTriple, objectName: path)
         if machine.isNull {
             return NativeBuildResult(false, "error: \(problem)")
         }
@@ -406,7 +500,7 @@ public struct LlvmCompile {
             c.disposeTargetMachine(machine)
         }
 
-        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames)
+        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames, foreign: foreign)
 
         // As clang verifies what it reads: what breaks LLVM's rules, debug
         // information among it, is the compiler's error, not a crash.
@@ -895,8 +989,9 @@ public struct LlvmCompile {
     /// the architecture, the system's oldest version and the SDK's, the SDK,
     /// '-dylib' or '-r', and the rest in order, '-Wl,' taken off, then
     /// libSystem and compiler-rt's builtins where 'files' has them. None
-    /// where an argument is one this does not know, and for '-g', after
-    /// which clang's driver runs dsymutil: both are clang's to link.
+    /// where an argument is one this does not know, which is clang's to
+    /// link. '-g' asks nothing of the link: the build runs dsymutil after
+    /// it, as clang's driver would (NativeBuild.build).
     ///
     /// Written from clang's driver and its '-###' on Windows; never run on
     /// macOS (#1199).
@@ -923,7 +1018,7 @@ public struct LlvmCompile {
             } else if (argument == "-isysroot" || argument == "-arch") && i < given.count {
                 // The SDK is 'files'' to give; the architecture the target's.
                 i += 1
-            } else if argument.hasPrefix("--sysroot=") || argument.hasPrefix("--target=") || argument == "-fuse-ld=lld" || LlvmCompile.compileOnly(argument) {
+            } else if argument.hasPrefix("--sysroot=") || argument.hasPrefix("--target=") || argument == "-fuse-ld=lld" || argument == "-g" || LlvmCompile.compileOnly(argument) {
                 continue
             } else if argument == "-shared" || argument == "-dynamiclib" {
                 dylib = true

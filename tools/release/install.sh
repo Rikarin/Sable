@@ -24,8 +24,10 @@
 #     --no-link              install, but leave $SABLE_HOME/bin/sable (the
 #                            default) as it is
 #
-# sable compiles through clang, which is not part of the toolchain: the script
-# says how to install it when there is none.
+# sable ships its runtime compiled and links in its own process: a C compiler
+# is needed only for C a package brings and for 'sable fuzz'. A link needs the
+# system's C library (glibc's development files on Linux, the SDK on macOS):
+# the script says how to install what is missing.
 set -eu
 
 repository=${SABLE_REPOSITORY:-Rikarin/Sable}
@@ -147,12 +149,19 @@ case "$link:$PATH:" in
         ;;
 esac
 
+if [ "$os" = osx ]; then
+    if ! xcrun --show-sdk-path >/dev/null 2>&1; then
+        say ""
+        say "warning: a program links with macOS's SDK, and there is none here:"
+        say "    xcode-select --install"
+    fi
+elif [ ! -e /usr/lib/x86_64-linux-gnu/crt1.o ] && [ ! -e /usr/lib/aarch64-linux-gnu/crt1.o ] && [ ! -e /usr/lib64/crt1.o ] && [ ! -e /usr/lib/crt1.o ]; then
+    say ""
+    say "warning: a program links with the C library's start files, and there are none here:"
+    say "    install them with your package manager, such as 'sudo apt-get install libc6-dev libgcc-13-dev'"
+fi
+
 if ! command -v "${CC:-clang}" >/dev/null 2>&1; then
     say ""
-    say "warning: sable compiles through clang, and there is no '${CC:-clang}' here:"
-    if [ "$os" = osx ]; then
-        say "    xcode-select --install"
-    else
-        say "    install clang and lld with your package manager, such as 'sudo apt-get install clang lld'"
-    fi
+    say "note: there is no '${CC:-clang}' here: a package's own C sources and 'sable fuzz' need one"
 fi

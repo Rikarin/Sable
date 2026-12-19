@@ -15,6 +15,7 @@ module Compiler.CodeGen
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
+import Sable.Interop
 import Sable.IO
 import Sable.Process
 import Sable.Text
@@ -31,19 +32,22 @@ public enum NativePlatform {
     Other,
 }
 
-/// What LLVM is told about a target in the program's IR, as clang tells it
-/// for C: the triple, as clang normalises it; how the target lays data out
-/// (pointer and integer sizes and alignments); and the 'target-cpu' and
-/// 'target-features' clang gives a C function there.
+/// What LLVM is told about a target in the program's IR: the triple, as
+/// LLVM normalises it; how the target lays data out (pointer and integer
+/// sizes and alignments), as LLVM's target machine for it says; and the
+/// processor and features a function there is compiled for, the ones
+/// clang's driver gives a C function by default (NativeTarget.processor).
 public struct NativeTargetDescription {
     public let triple: String
     public let dataLayout: String
-    public let functionAttributes: String?
+    public let cpu: String
+    public let features: String
 
-    public init(_ triple: String, _ dataLayout: String, _ functionAttributes: String?) {
+    public init(_ triple: String, _ dataLayout: String, cpu: String, features: String) {
         self.triple = triple
         self.dataLayout = dataLayout
-        self.functionAttributes = functionAttributes
+        self.cpu = cpu
+        self.features = features
     }
 }
 
@@ -52,12 +56,12 @@ public struct NativeTargetDescription {
 /// '#if arch(...)' and '#if os(...)' test, the C calling convention, how
 /// the platform links (docs/04 §2.3, docs/05 §5.1).
 ///
-/// The triple is the one clang is given with '--target='; the host's is
-/// the one clang builds for when it is given none. What LLVM needs to lay
-/// data out for the target — its 'target datalayout', and the CPU and
-/// features clang gives a C function there — is asked of clang once per
-/// triple ('describe'), so that the program's IR says exactly what the
-/// runtime, which clang compiles, was compiled for.
+/// The triple is the one given with '--target'; the host's is the one its
+/// platform and architecture make. What LLVM needs to lay data out for the
+/// target — its 'target datalayout', and the processor and features a
+/// function is compiled for — is asked of LLVM once per triple
+/// ('describe'); the runtime, compiled from bitcode in the same process,
+/// is given the same processor and features (NativeBuild.runtime).
 public struct NativeTarget {
     init(_ triple: String, _ arch: String, _ platform: NativePlatform, isHost: Bool) {
         self.triple = triple
@@ -570,12 +574,10 @@ public struct NativeTarget {
         let platform = NativePlatform.Other
         #endif
 
-        // The triple clang builds for by default, when it can be asked; a
-        // plausible one otherwise, since without a compiler nothing is built.
+        // The triple LLVM's own build for the platform has by default (its
+        // host's): no C compiler is asked.
         var triple = "\(arch)-unknown-unknown"
-        if let asked = NativeTarget.hostTriple() {
-            triple = asked
-        } else if platform == .MacOS {
+        if platform == .MacOS {
             triple = "\(arch)-apple-macosx"
         } else if platform == .Linux {
             triple = (arch == "arm64" ? "aarch64" : arch) + "-unknown-linux-gnu"
@@ -584,15 +586,6 @@ public struct NativeTarget {
         }
 
         return NativeTarget(triple, arch, platform, isHost: true).withMinimumOs(none)
-    }
-
-    static fn hostTriple() -> String? {
-        guard let (exitCode, output) = NativeTarget.run(NativeBuild.compilerPath, ["-print-target-triple"]) else {
-            return none
-        }
-
-        let triple = output.trimmed()
-        return exitCode == 0 && !triple.isEmpty && !triple.contains(character: ' ') ? triple : none
     }
 
     /// The target a triple names: '<arch>-<vendor>-<os>[-<environment>]', as
@@ -697,17 +690,17 @@ public struct NativeTarget {
     }
 
     // =======================================================================
-    // What clang says about the target
+    // What LLVM says about the target
     // =======================================================================
 
     /// Each target's description, by its triple: any thread building may
-    /// ask, and each is probed once (the C#'s ConcurrentDictionary of Lazy).
+    /// ask, and each is made once (the C#'s ConcurrentDictionary of Lazy).
     static let descriptions: Mutex<Dictionary<String, OnceCell<NativeTargetDescription?>>> = Mutex([:])
 
-    /// What clang says about this target, from the IR of a one-line C
-    /// function it compiles for it — needing no headers or libraries, so it
-    /// works for any target clang was built with. None when clang cannot be
-    /// run or does not know the target. Asked once per process.
+    /// What LLVM says about this target: its triple normalised, and the
+    /// data layout of a target machine made for it with the processor and
+    /// features 'processor' gives. None when LLVM's library cannot be
+    /// loaded or has no backend for the target. Asked once per process.
     public fn describe() -> NativeTargetDescription? {
         let cell = NativeTarget.descriptions.withLock({ descriptions in
             descriptions.orInsertWith(triple, { OnceCell() })
@@ -716,46 +709,129 @@ public struct NativeTarget {
         return cell.getOrInit({ NativeTarget.probe(self) })
     }
 
+    /// The triple LLVM is given for the target: the browser's module is
+    /// WASI's ('browserClangTriple').
+    public var llvmTriple: String => platform == .Browser ? NativeTarget.browserClangTriple : triple
+
+    /// A triple LLVM normalised as clang's driver writes it into a module:
+    /// for Apple's systems the architecture 'arm64', not 'aarch64', and the
+    /// system's version in three parts ('macosx13.0.0', 'ios17.0.0'), as
+    /// its Darwin toolchain makes it; any other as it is.
+    public static fn asClangWritesIt(_ triple: String) -> String {
+        var parts = triple.split("-", omittingEmpty: false)
+        if parts.count < 3 || parts[1] != "apple" {
+            return triple
+        }
+
+        if parts[0] == "aarch64" {
+            parts[0] = "arm64"
+        }
+
+        let system = parts[2]
+        var letters = ""
+        var version = ""
+        for c in system {
+            if version.isEmpty && !c.isDigit {
+                letters += "\(c)"
+            } else {
+                version += "\(c)"
+            }
+        }
+
+        if !version.isEmpty {
+            var numbers = version.split(".", omittingEmpty: false)
+            while numbers.count < 3 {
+                numbers.append("0")
+            }
+
+            parts[2] = letters + numbers.joined(separator: ".")
+        }
+
+        return parts.joined(separator: "-")
+    }
+
     static fn probe(_ target: NativeTarget) -> NativeTargetDescription? {
-        do {
-            let directory = try Scratch.directory(startingWith: "sable-probe-")
-            let probe = directory.path.appending("probe.c")
-            let output = directory.path.appending("probe.ll")
-            try File.write(probe, "int sable_probe(int x) { return x + 1; }\n")
-            var arguments = target.clangFlags
-            arguments.append(contentsOf: ["-O2", "-S", "-emit-llvm", probe.string ?? "", "-o", output.string ?? ""])
-            guard let (exitCode, _) = NativeTarget.run(NativeBuild.compilerPath, arguments) else {
-                return none
+        guard let c = LlvmLibrary.loaded.api else {
+            return none
+        }
+
+        if LlvmCompile.initialize(c, target.arch) != none {
+            return none
+        }
+
+        let (cpu, features) = NativeTarget.processor(target)
+        var triple = target.llvmTriple
+        var layout: String? = none
+        unsafe {
+            let normalised = triple.withCString { c.normalizeTargetTriple($0.pointer) }
+            if !normalised.isNull {
+                triple = NativeTarget.asClangWritesIt(CStr.viewing(normalised).string)
+                c.disposeMessage(normalised)
             }
 
-            if exitCode != 0 {
-                return none
-            }
-
-            let text = try File.read(output)
-            let layout = try Regex("^target datalayout = \"([^\"]*)\"", options: .Multiline).captures(in: text)
-            let triple = try Regex("^target triple = \"([^\"]*)\"", options: .Multiline).captures(in: text)
-            guard let layoutFound = layout, let tripleFound = triple else {
-                return none
-            }
-
-            let cpu = try Regex("\"target-cpu\"=\"[^\"]*\"").firstMatch(in: text)
-            let features = try Regex("\"target-features\"=\"[^\"]*\"").firstMatch(in: text)
-            var attributes: String? = none
-            if let cpuFound = cpu {
-                attributes = String(cpuFound.text)
-                if let featuresFound = features {
-                    attributes = String(cpuFound.text) + " " + String(featuresFound.text)
+            let found = RawPtr<LlvmRef>.allocate(count: 1)
+            let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+            found.store(.null, at: 0)
+            said.store(.null, at: 0)
+            if triple.withCString({ c.getTargetFromTriple($0.pointer, found, said) }) == 0 {
+                let given = c.createTargetMachineOptions()
+                cpu.withCString { c.targetMachineOptionsSetCpu(given, $0.pointer) }
+                features.withCString { c.targetMachineOptionsSetFeatures(given, $0.pointer) }
+                let machine = triple.withCString { c.createTargetMachineWithOptions(found.load(at: 0), $0.pointer, given) }
+                c.disposeTargetMachineOptions(given)
+                if !machine.isNull {
+                    let data = c.createTargetDataLayout(machine)
+                    let text = c.copyStringRepOfTargetData(data)
+                    layout = CStr.viewing(text).string
+                    c.disposeMessage(text)
+                    c.disposeTargetData(data)
+                    c.disposeTargetMachine(machine)
                 }
             }
 
-            guard let tripleText = tripleFound[group: 1], let layoutText = layoutFound[group: 1] else {
-                return none
+            let message = said.load(at: 0)
+            if !message.isNull {
+                c.disposeMessage(message)
             }
 
-            return NativeTargetDescription(String(tripleText), String(layoutText), attributes)
-        } catch {
+            found.deallocate()
+            said.deallocate()
+        }
+
+        guard let dataLayout = layout else {
             return none
+        }
+
+        return NativeTargetDescription(triple, dataLayout, cpu: cpu, features: features)
+    }
+
+    /// The processor and features a function for the target is compiled
+    /// for: what clang 23's driver gives a C function there by default
+    /// ('target-cpu', 'target-features'), with no '-march' or '-mcpu'. The
+    /// program's functions and the runtime's are both given them, so that
+    /// the runtime inlines into the program where the link optimises both.
+    public static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) {
+        let apple = "+aes,+altnzcv,+ccdp,+ccidx,+ccpp,+complxnum,+crc,+dit,+dotprod,+flagm,+fp-armv8,+fp16fml,+fptoint,+fullfp16,+jsconv,+lse,+neon,+pauth,+perfmon,+predres,+ras,+rcpc,+rdm,+sb,+sha2,+sha3,+specrestrict,+ssbs,+v8.1a,+v8.2a,+v8.3a,+v8.4a,+v8a"
+        let x86 = "+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87"
+        let wasm = "+bulk-memory,+bulk-memory-opt,+call-indirect-overlong,+multivalue,+mutable-globals,+nontrapping-fptoint,+reference-types,+sign-ext"
+        if target.arch == "wasm32" {
+            return (cpu: "generic", features: target.platform == .Wasi && target.hasThreads ? "+atomics," + wasm : wasm)
+        }
+
+        if target.arch == "x86_64" {
+            return match target.platform {
+                case .MacOS   => (cpu: "penryn", features: "+cmov,+cx16,+cx8,+fxsr,+mmx,+sahf,+sse,+sse2,+sse3,+sse4.1,+ssse3,+x87")
+                case .Android => (cpu: "x86-64", features: "+cmov,+crc32,+cx16,+cx8,+fxsr,+mmx,+popcnt,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+x87")
+                default       => (cpu: "x86-64", features: x86)
+            }
+        }
+
+        return match target.platform {
+            case .MacOS   => (cpu: "apple-m1", features: apple)
+            case .IOS     => target.isSimulator ? (cpu: "apple-m1", features: apple) : (cpu: "apple-a7", features: "+aes,+fp-armv8,+neon,+perfmon,+sha2,+v8a")
+            case .Android => (cpu: "generic", features: "+fix-cortex-a53-835769,+fp-armv8,+neon,+outline-atomics,+v8a")
+            case .Linux   => (cpu: "generic", features: "+fp-armv8,+neon,+outline-atomics,+v8a,-fmv")
+            default       => (cpu: "generic", features: "+fp-armv8,+neon,+v8a,-fmv")
         }
     }
 

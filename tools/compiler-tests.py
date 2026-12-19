@@ -1082,8 +1082,6 @@ def missing(requirements):
     """The first of a case's `requires:` this machine lacks, or None: a
     program on PATH (`gdb`), `os:<linux|macos|windows>`, `arch:<x64|arm64>`,
     `env:<NAME>` (a variable set, as CI sets one for what it installs), or
-    `clang:<major>/<apple major>` (the C compiler the programs are built
-    with, CC or clang, of that version or later: LLVM's or Apple's), or
     `target:<triple>` (that compiler writes objects for the triple: Apple's
     has no WebAssembly, LLVM's own has every target), or `links:<triple>`
     (it links a program for it too: the triple's C library and, for Windows,
@@ -1110,10 +1108,6 @@ def missing(requirements):
             ok = arch in value.split("|")
         elif kind == "env" and value:
             ok = bool(os.environ.get(value))
-        elif kind == "clang" and value:
-            version = clang_version()
-            llvm, _, apple = value.partition("/")
-            ok = version is not None and version[0] >= int(apple if version[1] and apple else llvm)
         elif kind == "target" and value:
             problem = target_problem(value)
             if problem:
@@ -1254,19 +1248,6 @@ def target_problem(triple, links=False):
         return None
     error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
     return f"'{compiler}' cannot build for it: {error}"
-
-
-@functools.cache
-def clang_version():
-    """The C compiler's major version and whether it is Apple's, from
-    `--version` ("Apple clang version 17.0.0 (…)"), as NativeBuild's
-    CompilerVersion reads it; None where it cannot be run."""
-    try:
-        done = subprocess.run([os.environ.get("CC") or "clang", "--version"], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    found = re.search(r"(Apple )?clang version (\d+)\.", done.stdout) if done.returncode == 0 else None
-    return (int(found.group(2)), found.group(1) is not None) if found else None
 
 
 SEPARATED = re.compile(r"(\{case\}|\{root\})((?:[\\/][^\s\\/:'\"`]+)*\\[^\s\\:'\"`]+(?:[\\/][^\s\\/:'\"`]+)*)")

@@ -843,8 +843,9 @@ def reads_library_source(bootstrap):
 def c_compiler():
     """The C compiler every stage builds with ('$CC', or 'clang', as
     NativeBuild.compilerPath picks it) and the first line of its --version:
-    its code is the program's, so two machines' stages are the same bytes
-    only with the same one."""
+    its front end makes the runtime's bitcode, which a stage built from
+    compiler/ compiles in process (it has no shipped runtime), so two
+    machines' stages are the same bytes only with the same one."""
     cc = os.environ.get("CC") or "clang"
     try:
         result = subprocess.run([cc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace")

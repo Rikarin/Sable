@@ -8,6 +8,7 @@ module Compiler.CodeGen
 //     sable test compiler/src compiler/tests
 
 import Compiler.Syntax
+import Sable.Interop
 import Sable.IO
 import Sable.Testing
 
@@ -97,8 +98,8 @@ fn aMacOSProgramIsLinkedAsClangsDriverLinksIt() {
     ]
     expect(linked == expected)
 
-    // With debug information clang's driver runs dsymutil after the link: clang's.
-    expect(LlvmCompile.ld64LldArguments(["-g", "a.o", "-o", "prog"], target, files) == none)
+    // With debug information the build runs dsymutil after the link, as clang's driver would.
+    expect(LlvmCompile.ld64LldArguments(["-g", "a.o", "-o", "prog"], target, files) == LlvmCompile.ld64LldArguments(["a.o", "-o", "prog"], target, files))
     let dylib = LlvmCompile.ld64LldArguments(["a.o", "-o", "libx.dylib", "-shared"], target, files)!
     expect(dylib.contains("-dylib"))
 }
@@ -108,4 +109,116 @@ fn aWindowsProgramIsLinkedAsClangsDriverLinksIt() {
     let linked = LlvmCompile.lldLinkArguments(["-fms-runtime-lib=dll", "-O2", "-flto=thin", "-fuse-ld=lld", "-g", "a.o", "-o", "p.exe", "-Wl,/OPT:NOICF", "-lws2_32"])
     expect(linked == ["lld-link", "-out:p.exe", "-defaultlib:libcmt", "-defaultlib:oldnames", "-nologo", "-debug", "a.o", "/OPT:NOICF", "ws2_32.lib"])
     expect(LlvmCompile.lldLinkArguments(["a.o", "-o", "p.exe", "-static"]) == none)
+}
+
+/// A module of bitcode for the host, as clang's front end writes the
+/// runtime's: 'build' adds what it defines.
+fn runtimeBitcode(_ c: LlvmApi, _ directory: String, _ name: String, _ build: (LlvmNative) -> ()) -> String {
+    let n = LlvmNative(c, .host, name: name)
+    build(n)
+    let path = Path.join(directory, name + ".bc")
+    _ = path.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+    n.dispose()
+    return path
+}
+
+/// A function defined, its body a trap, with the linkage given (LLVMLinkage).
+fn definedFunction(_ n: LlvmNative, _ name: String, _ type: LlvmRef, linkage: CInt = 0) {
+    let c = n.c
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, type) }
+    c.setLinkage(function, linkage)
+    let block = "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    c.appendExistingBasicBlock(function, block)
+    let builder = c.createBuilderInContext(n.context)
+    c.positionBuilderAtEnd(builder, block)
+    _ = c.buildUnreachable(builder)
+    c.disposeBuilder(builder)
+}
+
+/// A variable defined as zero, or declared, with the linkage given.
+fn definedVariable(_ n: LlvmNative, _ name: String, _ type: LlvmRef, linkage: CInt = 0, declared: Bool = false) {
+    let c = n.c
+    let variable = name.withCString { c.addGlobal(n.llvmModule, type, $0.pointer) }
+    if !declared {
+        c.setInitializer(variable, c.constNull(type))
+        c.setLinkage(variable, linkage)
+    }
+
+    c.setAlignment(variable, 8)
+}
+
+/// Each function and variable the full runtime exports and the profile's
+/// does not is a stub, made in process from their bitcode: the function
+/// traps, naming itself; the variable is zero; nothing else of either is
+/// in it.
+@test
+fn whatAProfileLeavesOutIsAStub() {
+    let c = LlvmLibrary.chosen()
+    let root = try! Temp.directory()
+    let directory = "\(root.path)"
+    let full = runtimeBitcode(c, directory, "full", { n in
+        let pair = n.c.structTypeInContext(n.context, n.list([n.i64, n.i64]), 2, 0)
+        definedVariable(n, "sable_kept", n.i64)
+        definedVariable(n, "sable_gone", n.c.arrayType2(n.i64, 2))
+        definedVariable(n, "local", n.i64, linkage: 8)
+        definedVariable(n, "elsewhere", n.i64, declared: true)
+        definedFunction(n, "sable_core", n.c.functionType(n.i64, n.list([n.i64]), 1, 0))
+        definedFunction(n, "sable_task_spawn", n.c.functionType(n.i1, n.list([n.pointer, pair]), 2, 0))
+        definedFunction(n, "helper", n.c.functionType(n.void, n.list([]), 0, 0), linkage: 8)
+        definedFunction(n, "inline_one", n.c.functionType(n.void, n.list([]), 0, 0), linkage: 3)
+    })
+
+    let profile = runtimeBitcode(c, directory, "profile", { n in
+        definedVariable(n, "sable_kept", n.i64)
+        definedFunction(n, "sable_core", n.c.functionType(n.i64, n.list([n.i64]), 1, 0))
+    })
+
+    let (made, problem) = RuntimeProfiles.absentStubs(c, full: full, profile: profile)
+    guard let stubs = made else {
+        fail(problem ?? "no stubs")
+        return
+    }
+
+    let text = EmittedIr(stubs).text
+    expect(text.contains("define i1 @sable_task_spawn(ptr %0, { i64, i64 } %1) {"), text)
+    expect(text.contains("call void @sable_runtime_absent(ptr @.absent.0)"), text)
+    expect(text.contains(#"c"sable_task_spawn\00""#), text)
+    expect(text.contains("@sable_gone = global [2 x i64] zeroinitializer, align 8"), text)
+    for kept in ["@sable_core(", "@sable_kept =", "@helper", "@inline_one", "@local", "@elsewhere"] {
+        expect(!text.contains(kept), kept)
+    }
+
+    let (_, unreadable) = RuntimeProfiles.absentStubs(c, full: Path.join(directory, "none.bc"), profile: profile)
+    expect(unreadable != none)
+}
+
+/// A target's facts are LLVM's: its data layout from a target machine,
+/// its processor and features clang's driver's defaults, no clang asked.
+@test(arguments: [
+    ("x86_64-pc-windows-msvc", "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128", "x86-64"),
+    ("x86_64-unknown-linux-gnu", "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128", "x86-64"),
+    ("aarch64-unknown-linux-gnu", "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32", "generic"),
+    ("arm64-apple-macosx13.0", "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32", "apple-m1"),
+    ("wasm32-wasip1", "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20", "generic"),
+])
+fn aTargetIsDescribedByLlvm(_ triple: String, _ layout: String, _ cpu: String) {
+    let described = NativeTarget.of(triple).describe()
+    require(described != none)
+    expect(described!.dataLayout == layout, described!.dataLayout)
+    expect(described!.cpu == cpu, described!.cpu)
+    expect(!described!.triple.isEmpty)
+}
+
+/// An Apple triple is written as clang's driver writes it: 'arm64', and
+/// the system's version in three parts; any other is LLVM's.
+@test(arguments: [
+    ("aarch64-apple-ios17.0", "arm64-apple-ios17.0.0"),
+    ("arm64-apple-ios16.4-simulator", "arm64-apple-ios16.4.0-simulator"),
+    ("x86_64-apple-macosx13.0", "x86_64-apple-macosx13.0.0"),
+    ("arm64-apple-macosx15.2.1", "arm64-apple-macosx15.2.1"),
+    ("arm64-apple-macosx", "arm64-apple-macosx"),
+    ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"),
+])
+fn anAppleTripleIsWrittenAsClangWritesIt(_ normalised: String, _ written: String) {
+    expect(NativeTarget.asClangWritesIt(normalised) == written, NativeTarget.asClangWritesIt(normalised))
 }

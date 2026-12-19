@@ -1,10 +1,9 @@
 module Compiler.CodeGen
 
 // src/Sable.CodeGen/NativeObjects.cs: separate compilation's native steps —
-// the runtime to an object file, and objects linked into an executable or a
-// library (a unit's module is LlvmCompile.compile's) — and the C compiler's
-// identity, which keys the build cache. A temporary name's Guid is a UUID
-// here.
+// objects linked into an executable or a library (a unit's module and the
+// runtime are LlvmCompile.compile's) — and the C compiler's identity, which
+// keys what clang makes. A temporary name's Guid is a UUID here.
 
 import Sable.IO
 import Sable.Process
@@ -13,10 +12,11 @@ import Sable.Process
 public struct NativeObjects {
     static let identityAsked: OnceCell<String> = OnceCell()
 
-    /// What 'clang --version' says, asked once per process, by whichever of
-    /// the threads compiling objects asks first (the C#'s Lazy): part of
-    /// what a cached object is keyed by, since another compiler would make
-    /// another.
+    /// What 'clang --version' says, asked once per process, by whichever
+    /// thread asks first (the C#'s Lazy): part of what is keyed by what
+    /// clang made — the runtime's bitcode where none is shipped
+    /// (NativeBuild.runtimeBitcode), a fuzz build — since another compiler
+    /// would make another. Asked only where clang is to be run.
     public static var compilerIdentity: String {
         get {
             return NativeObjects.identityAsked.getOrInit({
@@ -87,42 +87,6 @@ public struct NativeObjects {
     /// is the compiler's fault, and clang's reason.
     static fn droppedDebugInfoMessage(_ clangOutput: String) -> String =>
         "error: the compiler wrote debug information clang could not use, and clang dropped all of it from the object (a compiler bug):\n\(clangOutput)"
-
-    /// Compiles the runtime's C source to an object file for the options'
-    /// target.
-    public static fn compileRuntime(_ objectPath: String, _ options: NativeOptions) -> NativeBuildResult {
-        let target = options.targetOrHost
-        if !target.hasRuntime {
-            return NativeBuildResult(false, NativeBuild.noRuntime(target))
-        }
-
-        let temporary = NativeObjects.temporaryFor(objectPath)
-        let sources = temporary + ".src"
-        guard let source = try? NativeBuild.writeRuntime(sources) else {
-            return NativeBuildResult(false, "could not write the runtime's source")
-        }
-
-        var arguments = target.clangFlags
-        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
-        arguments.append(contentsOf: NativeObjects.flags(options))
-        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-        arguments.append(contentsOf: ["-c", source, "-o", temporary])
-        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
-        _ = try? Directory.remove(sources, recursive: true)
-        if exitCode != 0 {
-            _ = try? File.remove(temporary)
-            return NativeBuild.explained(NativeBuildResult(false, output), options)
-        }
-
-        do {
-            try NativeBuild.moveBuilt(from: temporary, to: objectPath)
-        } catch {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
-        }
-
-        return NativeBuildResult(true, output)
-    }
 
     /// Links objects into an executable for the options' target, which
     /// replaces the one there only once it is whole. Objects that are

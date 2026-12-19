@@ -115,17 +115,25 @@ public final class LlvmNative {
     /// A module for the target, laid out as its C compiler lays out data;
     /// of none, one that is only asked what it declares.
     init(_ c: LlvmApi, _ target: NativeTarget?, name: String) {
-        self.c = c
-        context = c.contextCreate()
-        llvmModule = name.withCString { c.moduleCreateWithNameInContext($0.pointer, self.context) }
+        let made = c.contextCreate()
+        let llvmModule = name.withCString { c.moduleCreateWithNameInContext($0.pointer, made) }
 
         // A module with no source file name crashes the reader of ThinLTO's summary.
-        name.withCString { c.setSourceFileName(self.llvmModule, $0.pointer, U64(name.utf8Count)) }
+        name.withCString { c.setSourceFileName(llvmModule, $0.pointer, U64(name.utf8Count)) }
         if let description = target?.describe() {
-            description.dataLayout.withCString { c.setDataLayout(self.llvmModule, $0.pointer) }
-            description.triple.withCString { c.setTarget(self.llvmModule, $0.pointer) }
+            description.dataLayout.withCString { c.setDataLayout(llvmModule, $0.pointer) }
+            description.triple.withCString { c.setTarget(llvmModule, $0.pointer) }
         }
 
+        self.init(c, context: made, llvmModule: llvmModule)
+    }
+
+    /// A module made elsewhere in 'context' (read from bitcode, say), whose
+    /// context this one disposes of with it.
+    init(_ c: LlvmApi, context: LlvmRef, llvmModule: LlvmRef) {
+        self.c = c
+        self.context = context
+        self.llvmModule = llvmModule
         void = c.voidTypeInContext(context)
         i1 = c.intTypeInContext(context, 1)
         i8 = c.intTypeInContext(context, 8)
@@ -159,6 +167,54 @@ public final class LlvmNative {
             unnamed = .allocate(count: 1)
             unnamed.store(CChar(0), at: 0)
         }
+    }
+
+    /// The module the bitcode file at 'path' holds, read whole into
+    /// 'context': the module, or what LLVM said of the file. What LLVM
+    /// reports as it reads is caught, not left to its handler, which would
+    /// end the process.
+    static fn reading(_ c: LlvmApi, _ path: String, into context: LlvmRef) -> (llvmModule: LlvmRef, problem: String?) {
+        var heard: String[>..] = []
+        var llvmModule = LlvmRef.null
+        var problem: String? = none
+        withCallback({ (info: RawPtr<Opaque>, given: RawPtr<Opaque>) in
+            let description = c.getDiagInfoDescription(LlvmRef(address: info.address))
+            heard.append(unsafe { CStr.viewing(description).string })
+            c.disposeMessage(description)
+        }) { function, handlerContext in
+            c.contextSetDiagnosticHandler(context, function, handlerContext)
+            unsafe {
+                let buffer = RawPtr<LlvmRef>.allocate(count: 1)
+                let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+                let made = RawPtr<LlvmRef>.allocate(count: 1)
+                buffer.store(.null, at: 0)
+                said.store(.null, at: 0)
+                made.store(.null, at: 0)
+                if path.withCString({ c.createMemoryBufferWithContentsOfFile($0.pointer, buffer, said) }) != 0 {
+                    let message = said.load(at: 0)
+                    problem = message.isNull ? "it cannot be read" : CStr.viewing(message).string
+                    if !message.isNull {
+                        c.disposeMessage(message)
+                    }
+                } else {
+                    if c.parseBitcodeInContext2(context, buffer.load(at: 0), made) != 0 {
+                        problem = heard.isEmpty ? "it is not bitcode LLVM \(LlvmLibrary.major) reads" : heard.joined(separator: "; ")
+                    } else {
+                        llvmModule = made.load(at: 0)
+                    }
+
+                    c.disposeMemoryBuffer(buffer.load(at: 0))
+                }
+
+                buffer.deallocate()
+                said.deallocate()
+                made.deallocate()
+            }
+
+            c.contextSetDiagnosticHandler(context, .null, .null)
+        }
+
+        return (llvmModule: llvmModule, problem: problem)
     }
 
     static fn kind(_ c: LlvmApi, _ context: LlvmRef, _ name: String) -> CUnsignedInt => name.withCString { c.getMdKindIdInContext(context, $0.pointer, CUnsignedInt(name.utf8Count)) }

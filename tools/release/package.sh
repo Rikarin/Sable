@@ -12,14 +12,21 @@
 # the package is sable (sable.exe), the library it emits code through
 # (sable-llvm.so, .dylib or .dll, #926) beside it with its licences in
 # licenses/llvm/, and its cache. Then prebuilds the host's
-# build-cache entries into <output-directory>/cache — the C runtime's
-# archive and the standard library's, for the dev profile — with `sable
-# cache warm --into`. The compiler reads cache/ beside itself as prebuilt,
-# never writing it, so a first build on a fresh machine compiles only the
-# program. The cache is keyed by the C compiler too, so it is used where the
-# installed clang is the one that warmed it, and a program is built as
-# without it elsewhere. The release profile compiles each program whole,
-# with nothing kept to warm.
+# build-cache entries into <output-directory>/cache with `sable cache warm
+# --into`: the runtime's bitcode in each profile (minimal, standard, full),
+# which clang on this machine makes and every build compiles its runtime
+# from in process (docs/05 §5.8, stage 9), the runtime of the dev and
+# release profiles, and the standard library's archive for the dev
+# profile. The compiler reads cache/ beside itself as prebuilt, never
+# writing it, so a first build on a fresh machine compiles only the
+# program, and no build of a program without C of its own runs a C
+# compiler. The release profile compiles each program whole, with no
+# library kept to warm.
+#
+# On Windows, compiler-rt's builtins (clang_rt.builtins-<arch>.lib, what a
+# program may call that Microsoft's C runtime has not: 128-bit division,
+# F16) are copied from this machine's clang into lib/, where the compiler
+# links them from.
 #
 # The library is warmed alone (Sable.Core: what a program that imports
 # nothing more links), not with each module: an entry is the whole library
@@ -36,8 +43,11 @@
 # tools/llvm/release.txt pins into a temporary directory. It is in the
 # package before the cache is warmed, which emits code through it.
 #
-# The machine it is installed on needs only clang (sable compiles through
-# it). On Windows it runs under Git Bash (as release.yml runs it), and the
+# The machine it runs on needs clang, which makes the runtime's bitcode; the
+# machine the package is installed on needs none, but for a package's own C
+# sources. Bitcode is read by a newer LLVM, not an older: the clang here
+# must be of LLVM tools/llvm/release.txt's major version or older. On
+# Windows it runs under Git Bash (as release.yml runs it), and the
 # toolchain's program is sable.exe.
 #
 # --rid names the platform in the archive's name (linux-x64, linux-arm64,
@@ -127,6 +137,16 @@ mkdir -p "$output/licenses/llvm"
 cp "$built" "$sable"
 cp "$llvm/$library" "$output/$library"
 cp "$llvm"/licenses/* "$output/licenses/llvm/"
+
+case $rid in
+    win-*)
+        builtins=$("${CC:-clang}" --rtlib=compiler-rt -print-libgcc-file-name | tr -d '\r')
+        command -v cygpath >/dev/null 2>&1 && builtins=$(cygpath -u "$builtins")
+        [[ -f $builtins ]] || { echo "$0: clang has no compiler-rt builtins at '$builtins'" >&2; exit 2; }
+        mkdir -p "$output/lib"
+        cp "$builtins" "$output/lib/"
+        ;;
+esac
 
 "$sable" cache warm --profile dev ${imports[@]+"${imports[@]}"} --into "$output/cache"
 for target in $targets; do

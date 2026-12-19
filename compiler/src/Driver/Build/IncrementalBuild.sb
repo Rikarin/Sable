@@ -204,6 +204,20 @@ struct BuildSettings {
         }
     }
 
+    /// Whether the program's own units are compiled in parts, a part a
+    /// source file and a shared one, each an object kept by its own key
+    /// (UnitParts, #1227): a dev build of an executable whose IR nobody
+    /// asked for, and that is not a plugin, hot or a patch, whose units are
+    /// changed whole once built.
+    var inParts: Bool => !optimise && library == none && !plugin && hotManifest == none && !hotPatch && !printsIr
+
+    /// Whether the program's own units, optimised, are split after their
+    /// SIL passes into parts LLVM optimises and generates side by side,
+    /// ThinLTO inlining across them (UnitParts.groups, #1227): what
+    /// ThinLTO links, but not a library's archive, a plugin, a hot program
+    /// or printed IR.
+    var splitsOptimised: Bool => optimise && native.lto == .Thin && library == none && !plugin && hotManifest == none && !hotPatch && !printsIr
+
     /// The settings that change a library's compiled code, each
     /// 'name=value': what its build cache entry is keyed by besides its
     /// source, target and compiler.
@@ -588,6 +602,13 @@ final class BuildUnit {
     /// What a program links: an ordinary unit's object, or a library's
     /// archive.
     var linked: String => library?.archive ?? objectPath
+
+    /// For a unit compiled in parts (UnitParts), beside where its object
+    /// would be: its parts' keys, a line each, the shared part's first.
+    var partsPath: String => Path.withoutExtension(objectPath) + ".parts"
+
+    /// Its parts' objects, once they are known to be kept or compiled.
+    var partObjects: String[]? = none
 }
 
 /// What lowering one unit came to: its IR and its record of the types it
@@ -613,6 +634,10 @@ struct LoweredUnit {
     /// A library unit's functions other units copy (SilGen.isCopied), with
     /// their closures, as lowering made them: what its symbols keep.
     var copies: String = ""
+
+    /// For a unit compiled in parts (UnitParts): each part, with its module
+    /// where it was written, none where its object is kept.
+    var parts: (part: UnitPart, ir: EmittedIr?)[] = []
 
     /// What lowering said of the unit: among it, a library's generic code
     /// compiled once.
@@ -953,6 +978,21 @@ struct IncrementalBuild {
         var settings = given
         let objects = Path.join(cacheDirectory, "objects")
         _ = try? Directory.create(objects, recursive: true)
+
+        // Where the program's own units compiled in parts keep them, and
+        // each of the program's files by its hash, which keys its part.
+        var partsContext: UnitPartsContext? = none
+        if settings.inParts || settings.splitsOptimised {
+            var hashes: Dictionary<String, String> = [:]
+            for k in 0..<sources.plans.count {
+                for j in 0..<sources.plans[k].files.count {
+                    hashes[sources.plans[k].files[j].name] = fileHashes[k][j]
+                }
+            }
+
+            partsContext = UnitPartsContext(settingsKey, hashes, Path.join(objects, "parts"))
+            _ = try? Directory.create(Path.join(objects, "parts"), recursive: true)
+        }
 
         // The units: the program's, then the standard library's — the core,
         // which every compilation has, and the modules the program imports.
@@ -1308,8 +1348,13 @@ struct IncrementalBuild {
             } else {
                 unit.objectPath = Path.join(objects, unit.key + ".o")
                 unit.abiPath = Path.withoutExtension(unit.objectPath) + ".abi"
+                // Its object, or each of its parts' (UnitParts).
+                if let context = partsContext, !File.exists(unit.objectPath) {
+                    unit.partObjects = UnitParts.objects(unit.partsPath, context)
+                }
+
                 // Its warnings too, which a build that reuses it says again.
-                unit.cached = File.exists(unit.objectPath) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
+                unit.cached = (File.exists(unit.objectPath) || unit.partObjects != none) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
                     && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
             }
         }
@@ -1477,6 +1522,18 @@ struct IncrementalBuild {
 
             let embedded = Pipeline.embeddedSources(libraryTrees, ownNonLibrary)
 
+            // What every part's code depends on, the build's settings; and
+            // the text of the other units' files the debug information
+            // carries, by name, of which a part is keyed by those it names.
+            if let context = partsContext {
+                context.salt = IncrementalBuild.hash(settingsKey)
+                if settings.debug {
+                    for (path, text) in embedded {
+                        context.embedded[path] = IncrementalBuild.hash(text)
+                    }
+                }
+            }
+
             // The libraries first — the standard library, then each
             // dependency after those it depends on, which come after it — so
             // that an optimised unit after can copy in their inlinable
@@ -1563,7 +1620,9 @@ struct IncrementalBuild {
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                     named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
                     leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
-                    hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised
+                    hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
+                    parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
+                    split: settings.splitsOptimised && !unit.isLibrary && partsContext?.seen(unit.name) == true ? unit.key : none
                 )
                 // A unit that reads a type's fields where the program's files
                 // name no member that does (readsFields): the libraries kept
@@ -1658,7 +1717,7 @@ struct IncrementalBuild {
                     fronts.add(unit.name, compilation, unit.trees, roots: lowered.unit?.roots, relied: lowered.unit?.relied, timings)
                 }
 
-                let ir = lowered.ir!
+                let ir = lowered.ir
                 let name = unit.name
                 if let kept = unit.library {
                     let native = settings.forLibrary.native
@@ -1666,7 +1725,7 @@ struct IncrementalBuild {
                     let asks = lowered.asks
                     let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
                     clangs.start(name, library: true, waitsForTasks: true) {
-                        kept.write(abi, asks, roots, { temporary in LlvmCompile.compile(ir, temporary, native, unit: name) }, target, files)
+                        kept.write(abi, asks, roots, { temporary in LlvmCompile.compile(ir!, temporary, native, unit: name) }, target, files)
                     }
                 } else {
                     _ = try? File.write(unit.abiPath, lowered.abi)
@@ -1681,7 +1740,23 @@ struct IncrementalBuild {
 
                     let native = settings.native
                     let path = unit.objectPath
-                    clangs.start(name, library: false) { LlvmCompile.compile(ir, path, native, unit: name) }
+                    // Compiled now, so split from its next compile on.
+                    if let context = partsContext {
+                        _ = try? File.write(context.seenPath(name), name + "\n")
+                    }
+
+                    if let context = partsContext, !lowered.parts.isEmpty {
+                        // Each part written now compiled to its object, beside
+                        // those kept; the unit's list of them after.
+                        let (keys, paths) = UnitParts.compile(lowered.parts, context, describers: lowered.unit?.describers, native, name, clangs)
+                        _ = try? File.remove(path)
+                        _ = try? File.write(unit.partsPath, keys.map({ $0 + "\n" }).joined())
+                        unit.partObjects = paths
+                    } else {
+                        _ = try? File.remove(unit.partsPath)
+                        unit.partObjects = none
+                        clangs.start(name, library: false) { LlvmCompile.compile(ir!, path, native, unit: name) }
+                    }
                 }
             }
 
@@ -1872,6 +1947,16 @@ struct IncrementalBuild {
         started = BuildTimings.start(timings)
         IncrementalBuild.collect(objects, units)
         IncrementalBuild.collectInterfaces(interfaces, interfaceFiles)
+        if let context = partsContext {
+            var partsUsed: String[] = []
+            for unit in own {
+                if unit.partObjects != none, let keys = try? File.readLines(unit.partsPath) {
+                    partsUsed.append(contentsOf: keys.filter { !$0.isEmpty })
+                }
+            }
+
+            UnitParts.collect(context, partsUsed)
+        }
 
         // The standard library's entry, with its interface, for a program
         // that conforms nothing by extension: proof that the library checks cleanly, which
@@ -2474,7 +2559,7 @@ struct IncrementalBuild {
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[] = [], named: NamedInstances[] = [],
         written: ProgramSources? = none,
         leads: Bool = false, libraries: LibraryInterface[] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false,
-        promised: Dictionary<String, String> = [:]
+        promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: String? = none
     ) -> LoweredUnit {
         var owned = Set<SourceFile>()
         for tree in trees {
@@ -2577,11 +2662,45 @@ struct IncrementalBuild {
 
         // A library's files are named as the compiler embeds them, with their
         // text in the debug information, the same for every program.
-        started = BuildTimings.start(timings)
         let target = settings.native.targetOrHost
         let debugDirectory = settings.debugDirectory != none ? library ? LibraryUnit.debugDirectory : settings.debugDirectory : none
-        let ir = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: settings.optimise, sources: embedded)
-        BuildTimings.end(timings, "emit", started)
+
+        // In parts (UnitParts): each keyed by its SIL, and only those whose
+        // objects are not kept written. One that counts its calls for a
+        // profile is written whole.
+        var inParts: (part: UnitPart, ir: EmittedIr?)[] = []
+        var ir: EmittedIr? = none
+        if let context = parts, silModule.unit != none, silModule.profileSites == none {
+            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: debugDirectory, target: target, optimised: settings.optimise, sources: embedded, jobs: jobs, timings: timings)
+            if let wrong = problem {
+                return LoweredUnit(none, "", ["internal error: \(wrong)"])
+            }
+
+            inParts = emitted
+        } else if let key = split, silModule.unit != none, silModule.profileSites == none, debugDirectory == none {
+            // Optimised, in parts LLVM optimises side by side (UnitParts.groups),
+            // or whole where the unit is too small to split.
+            started = BuildTimings.start(timings)
+            LlvmEmitter.prepareParts(silModule)
+            let groups = UnitParts.groups(silModule, size: UnitParts.optimisedSize, most: UnitParts.optimisedMost)
+            for i in 0..<groups.count {
+                let group = groups[i]
+                let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimised: true, sources: none, part: group)
+                inParts.append((part: UnitPart(file: group.file, functions: [], key: "\(key)-\(i)"), ir: emitted))
+            }
+
+            if groups.isEmpty {
+                ir = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimised: true, sources: none)
+            } else {
+                timings?.count("parts emitted", by: groups.count)
+            }
+
+            BuildTimings.end(timings, "emit", started)
+        } else {
+            started = BuildTimings.start(timings)
+            ir = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: settings.optimise, sources: embedded)
+            BuildTimings.end(timings, "emit", started)
+        }
 
         // Every type's metadata with its fields, not only a class's (#1145).
         if silModule.fieldDescriptors {
@@ -2605,6 +2724,7 @@ struct IncrementalBuild {
         }
 
         var lowered = LoweredUnit(ir, abi.joined(separator: "\n"), [])
+        lowered.parts = inParts
         lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder
         lowered.sil = sil
@@ -2762,6 +2882,7 @@ struct IncrementalBuild {
             _ = try? File.remove(stem + ".tried")
             _ = try? File.remove(stem + ".roots")
             _ = try? File.remove(stem + ".relied")
+            _ = try? File.remove(stem + ".parts")
             _ = try? File.remove(marker)
         })
 
@@ -2836,12 +2957,20 @@ struct IncrementalBuild {
     /// own, whatever the program's units have.
     static fn linkInputs(_ units: BuildUnit[], _ settings: BuildSettings, archives: Bool = true) -> String[] {
         if !NativeObjects.bitcode(settings.native).isEmpty {
-            var inputs = units.map { $0.objectPath }
-            inputs.reverse()
+            var inputs: String[] = []
+            for unit in units.reversed() {
+                inputs.append(contentsOf: unit.partObjects ?? [unit.objectPath])
+            }
+
             return inputs
         }
 
-        return units.map { archives ? $0.linked : $0.objectPath }
+        var inputs: String[] = []
+        for unit in units {
+            inputs.append(contentsOf: unit.partObjects ?? [archives ? unit.linked : unit.objectPath])
+        }
+
+        return inputs
     }
 
     /// The object that registers the units' describers as the program starts
@@ -2866,7 +2995,14 @@ struct IncrementalBuild {
             }
         }
 
-        let library = settings.library != none
+        return IncrementalBuild.describersObject(registrations, describes: describes, library: settings.library != none, settings.native, objects)
+    }
+
+    /// The object that calls each of 'registrations' as the program starts,
+    /// kept in 'objects' by what it is; none where no value is described
+    /// ('describes') and it is no library's.
+    static fn describersObject(_ given: String[], describes: Bool, library: Bool, _ native: NativeOptions, _ objects: String) -> (result: NativeBuildResult, path: String)? {
+        var registrations = given
         if !describes || registrations.isEmpty {
             if !library {
                 return none
@@ -2875,14 +3011,14 @@ struct IncrementalBuild {
             registrations = []
         }
 
-        let ir = LlvmEmitter.describersUnit(registrations, library: library, settings.native.targetOrHost)
-        let path = Path.join(objects, IncrementalBuild.hash("\(NativeObjects.flags(settings.native))\n\(ir.key)") + ".describers.o")
+        let ir = LlvmEmitter.describersUnit(registrations, library: library, native.targetOrHost)
+        let path = Path.join(objects, IncrementalBuild.hash("\(NativeObjects.flags(native))\n\(ir.key)") + ".describers.o")
         if File.exists(path) {
             ir.ir.discard()
             return (result: NativeBuildResult(true, ""), path: path)
         }
 
-        return (result: LlvmCompile.compile(ir.ir, path, settings.native, unit: "describers"), path: path)
+        return (result: LlvmCompile.compile(ir.ir, path, native, unit: "describers"), path: path)
     }
 
     /// A type two units laid out differently, or none when they all agree.

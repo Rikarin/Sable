@@ -182,9 +182,9 @@ def _types(target):
     """The types the program has, by the names their metadata carries.
 
     The compiler keeps them as the members of a global, sable.debug.types —
-    one in each unit — so that they are found without a search by name,
-    which in some lldbs asks every language's type system, Swift's included,
-    at some cost.
+    one in each unit, and in each part of a unit compiled in parts — so that
+    they are found without a search by name, which in some lldbs asks every
+    language's type system, Swift's included, at some cost.
     """
     count = target.GetNumModules()
     key = (target.GetProcess().GetUniqueID(), target.GetExecutable().fullpath)
@@ -200,7 +200,7 @@ def _types(target):
     for module in modules:
         if not module.IsValid():
             continue
-        holders = module.FindGlobalVariables(target, "sable.debug.types", 256)
+        holders = module.FindGlobalVariables(target, "sable.debug.types", 1 << 20)
         for i in range(holders.GetSize()):
             sbtype = holders.GetValueAtIndex(i).GetType()
             for j in range(sbtype.GetNumberOfFields()):

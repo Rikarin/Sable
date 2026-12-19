@@ -210,7 +210,8 @@ _type_cache = {}
 
 
 def _holders():
-    """The program's sable.debug.types, one in each unit."""
+    """The program's sable.debug.types: one in each unit, and in each part
+    of a unit compiled in parts."""
     name = "sable.debug.types"
     if hasattr(gdb, "lookup_static_symbols"):
         return gdb.lookup_static_symbols(name)

@@ -3722,8 +3722,11 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
 
 - **Units.** A binary is compiled as units: its entry file, each package's
   library (its own first), and the standard library it imports (with the
-  core). Each unit becomes one object file; the objects and a cached
-  runtime object are linked by clang. The compilation is still the whole
+  core). Each unit becomes one object file — compiled again, in a dev
+  build one per source file of the unit and a shared one, each kept by its
+  own key, and optimised, a few parts LLVM optimises side by side (docs/05
+  §5.4, "Parts", #1227); the objects and a cached runtime object are
+  linked. The compilation is still the whole
   program's — every declaration of every unit, so names, signatures,
   layouts and vtables come out the same everywhere — but a unit's lowering
   (`SilGen.LowerUnit`) binds and lowers only its own files' bodies and
@@ -3734,8 +3737,11 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
   address is a class's identity to `is` and `as?`. The unit with the entry
   point sets up and tears down every global. This is the dev profile's
   path (an unoptimised debug build runs no SIL passes and no LTO, so
-  nothing needs the whole program); an optimised build is compiled whole,
-  with or without debug information, and only an unchanged one is skipped.
+  nothing needs the whole program), and since #181 an optimised build's:
+  the opt-level's SIL passes run on each unit and ThinLTO optimises across
+  them at the link (`lto = "thin"`, the release profile's default). An
+  optimised build is compiled whole only where its profile asks for
+  `lto = "fat"` or debug information.
 - **The cache** is `target/<profile>/cache/`. Every key is a SHA-256 over
   the toolchain — the compiler's assemblies (which embed the standard
   library), `clang --version` with `$CC`, the OS and architecture — the
@@ -3780,6 +3786,12 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
     place. The link takes the units' objects, then the library's archive,
     then the runtime's. A static library C links (`[lib] kind = "static"`)
     takes the objects instead, joined whole.
+  - `objects/parts/<key>.o`, `<key>.part`, and `objects/<key>.parts`: a
+    unit's parts. A dev build's are each kept by a key worked out from the
+    unit's SIL, so a unit compiled again emits and compiles only the parts
+    its change reaches; an optimised build's are the unit's, under its key
+    (docs/05 §5.4, "Parts", #1227). `<hash>.unit` says a unit was compiled
+    before, and is split from then on.
   - `fronts/<unit>.front`: under the unit's name, what its bodies were
     last checked against — each body's print, the names it uses and their
     fingerprints, #996's summaries among them — from which a rebuild says

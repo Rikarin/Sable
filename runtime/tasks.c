@@ -3892,6 +3892,19 @@ static void drop_task(SableTask *task) {
         switch_to(previous);
     }
 
+    // The cancellation handlers its frames had still installed, let go of
+    // and not run: nothing will cancel it now (#1247).
+    spin_lock(&hot.tree_lock);
+    SableHandler *handler = task->handlers;
+    task->handlers = NULL;
+    spin_unlock(&hot.tree_lock);
+    while (handler != NULL) {
+        SableHandler *next = handler->next;
+        sable_release(handler->context);
+        free(handler);
+        handler = next;
+    }
+
     tasks_dropped++;
     leave_locals(task);
     __atomic_store_n(&task->done, true, __ATOMIC_SEQ_CST);

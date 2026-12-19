@@ -147,6 +147,9 @@ public final class BorrowLets: SilFunctionPass {
 
             var store: StoreInst? = none
             var emptied: StoreInst[] = []
+            // The alternatives of a case, '.A(let s) | .B(let s)', each store
+            // the one binding (#1099).
+            var others: StoreInst[] = []
             var fits = true
             for user in uses.of(slot) {
                 // A loop's copy of an array, let go as the loop ends: the
@@ -156,6 +159,8 @@ public final class BorrowLets: SilFunctionPass {
                     emptied.append(emptying)
                 } else if let stored = user as? StoreInst, stored.address === slot, store == none {
                     store = stored
+                } else if let stored = user as? StoreInst, stored.address === slot {
+                    others.append(stored)
                 } else if user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
                     continue
                 } else if let load = user as? LoadInst, load.kind == .Copy {
@@ -166,6 +171,15 @@ public final class BorrowLets: SilFunctionPass {
                 } else {
                     fits = false
                 }
+            }
+
+            if !others.isEmpty {
+                others.insert(store!, at: 0)
+                if fits, emptied.isEmpty, BorrowLets.lendsEach(others, slot, uses) {
+                    current.forget()
+                }
+
+                continue
             }
 
             guard fits, let stored = store, uses.of(stored.value).count == 1, let copied = stored.value as? SilInstruction, copied.block! === stored.block!,
@@ -1444,6 +1458,30 @@ public final class BorrowLets: SilFunctionPass {
         }
 
         return false
+    }
+
+    /// A slot the alternatives of a case each store (#1099), every store a
+    /// copy, made for it alone, of what a parameter the caller lends holds:
+    /// alive, and the same, for the whole call, as with an arm each. The
+    /// slot then holds each unretained, as 'borrow' leaves one store's.
+    static fn lendsEach(_ stores: StoreInst[], _ slot: AllocStackInst, _ uses: Uses) -> Bool {
+        var copies: CopyValueInst[] = []
+        for stored in stores {
+            guard let copy = stored.value as? CopyValueInst, uses.of(copy).count == 1, copy.block! === stored.block!,
+                SilVerifier.ownershipOf(copy.value) == .Guaranteed && ForwardCopies.isParameterBorrow(copy.value, lent: true) else {
+                return false
+            }
+
+            copies.append(copy)
+        }
+
+        BorrowLets.unmanage(slot, uses)
+        for (i, stored) in stores.enumerated() {
+            stored.setOperand(0, copies[i].value)
+            SilEdit.remove(copies[i].block!, copies[i])
+        }
+
+        return true
     }
 
     /// True when what is copied lives, along every path from the copy, until

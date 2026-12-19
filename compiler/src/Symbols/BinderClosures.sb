@@ -214,6 +214,22 @@ extension Binder {
 
         var parameters: ParameterSymbol[] = []
         let count = declared.count
+
+        // '{ (key, value) in ... }' where one tuple of two is given takes the
+        // tuple apart, as 'for (key, value) in' does: the closure has the one
+        // parameter, and the names are its elements (#1223).
+        if let tuple = destructuredTuple(declared, expected) {
+            let whole = ParameterSymbol("$tuple", none, symbol, none, 0)
+            whole.typeResolver = { tuple }
+            symbol.parameters = [whole]
+            var names: SyntaxToken[] = []
+            for i in 0..<count {
+                names.append(declared[i].identifier)
+            }
+
+            return finishClosure(syntax, symbol, captures, returnTypeSyntax, body, expected, declaredThrown, destructured: names)
+        }
+
         for i in 0..<count {
             let parameterSyntax = declared[i]
 
@@ -270,7 +286,42 @@ extension Binder {
         }
 
         symbol.parameters = parameters
+        return finishClosure(syntax, symbol, captures, returnTypeSyntax, body, expected, declaredThrown, destructured: [])
+    }
 
+    /// The tuple a closure's parameters take apart: where the context gives
+    /// one parameter, a tuple of as many elements as the closure names
+    /// parameters, none of them typed or 'inout'.
+    fn destructuredTuple(_ declared: SeparatedSyntaxList<ClosureParameterSyntax>, _ expected: FunctionTypeSymbol?) -> TupleTypeSymbol? {
+        guard declared.count > 1, let wanted = expected, wanted.parameterTypes.count == 1, !wanted.isInOut(0), !isOpen(wanted.parameterTypes[0]) else {
+            return none
+        }
+
+        guard let tuple = wanted.parameterTypes[0] as? TupleTypeSymbol, tuple.elementTypes.count == declared.count else {
+            return none
+        }
+
+        for i in 0..<declared.count {
+            if declared[i].type != none || declared[i].modifierToken != none {
+                return none
+            }
+        }
+
+        return tuple
+    }
+
+    /// The rest of 'bindClosure', once its parameters are known: the
+    /// result, the body, and the closure's type.
+    fn finishClosure(
+        _ syntax: ExpressionSyntax,
+        _ symbol: FunctionSymbol,
+        _ captures: BoundCapture[],
+        _ returnTypeSyntax: TypeSyntax?,
+        _ body: SyntaxNode,
+        _ expected: FunctionTypeSymbol?,
+        _ declaredThrown: TypeSymbol?,
+        destructured: SyntaxToken[]
+    ) -> BoundExpression {
         var returnType: TypeSymbol? = none
         if let declaredReturn = returnTypeSyntax {
             returnType = headerType(declaredReturn, symbol)
@@ -284,7 +335,7 @@ extension Binder {
 
         let outerNarrowing = enterNestedBody()
         let wrapsInferred = inferring && expected?.returnType is OptionalTypeSymbol
-        let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures, wrapsInferred: wrapsInferred)
+        let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures, wrapsInferred: wrapsInferred, destructured: destructured)
         exitNestedBody(outerNarrowing)
 
         var types: TypeSymbol[] = []
@@ -325,7 +376,7 @@ extension Binder {
     }
 
     /// Binds a closure's body with its parameters in scope.
-    fn bindClosureBody(_ symbol: FunctionSymbol, _ body: SyntaxNode, _ given: TypeSymbol, inferring: Bool, captures: BoundCapture[], tryAndAwait: Bool = false, wrapsInferred: Bool = false) -> BoundBlock {
+    fn bindClosureBody(_ symbol: FunctionSymbol, _ body: SyntaxNode, _ given: TypeSymbol, inferring: Bool, captures: BoundCapture[], tryAndAwait: Bool = false, wrapsInferred: Bool = false, destructured: SyntaxToken[] = []) -> BoundBlock {
         let savedSymbol = containingSymbol
         let savedReturn = returnType
         let savedInferring = inferringReturn
@@ -396,6 +447,26 @@ extension Binder {
             }
         }
 
+        // The elements of a tuple the closure takes apart, each a 'let' of
+        // its own before the body.
+        var elements: LocalSymbol[] = []
+        var takenApart: BoundStatement[] = []
+        if !destructured.isEmpty, let tuple = symbol.parameters[0].type as? TupleTypeSymbol {
+            let whole = BoundParameterAccess(body, symbol.parameters[0])
+            for (i, name) in destructured.enumerated() {
+                if name.text == "_" {
+                    continue
+                }
+
+                let elementType = tuple.elementTypes[i]
+                let element = LocalSymbol(name.text, symbol, name.parent ?? body, false)
+                element.typeResolver = { elementType }
+                declare(element.name, element)
+                elements.append(element)
+                takenApart.append(BoundLocalDeclaration(name.parent ?? body, element, BoundTupleElementAccess(body, elementType, whole, i)))
+            }
+        }
+
         hoistLocalTypes(body)
 
         var bound = BoundBlock(body, [], [])
@@ -413,6 +484,12 @@ extension Binder {
             bound = bindBlock(block)
         } else if let brace = BraceClosureExpressionSyntax.cast(body) {
             bound = bindBraceBody(brace, inferring)
+        }
+
+        if !takenApart.isEmpty {
+            elements.append(contentsOf: bound.locals)
+            takenApart.append(contentsOf: bound.statements)
+            bound = BoundBlock(bound.syntax, elements, takenApart)
         }
 
         // Nothing returned a value, so the closure returns nothing.

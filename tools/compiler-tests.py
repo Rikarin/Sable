@@ -530,6 +530,15 @@ def outside_quotes(text, needle):
     return found
 
 
+def note_hidden(case, step, status, said):
+    """Keeps what a command that failed said where its case leaves it out
+    (`| -`, `stderr: none`): shown with the case's failure, never compared,
+    so that a run that ends otherwise than expected (a signal, a link's
+    error) says why."""
+    if status != 0 and said.strip():
+        case.hidden = getattr(case, "hidden", []) + [(step, status, said)]
+
+
 def stderr_kept(case, err):
     """What of standard error is compared: all of it, or as `stderr:` says,
     'none' or 'grep [-o] <regex>' as the view; of each command, in a case of
@@ -717,9 +726,13 @@ def run_steps(case, sable, directory):
                 out.append(f"//--- {text}\n")
                 if view == "-":
                     if completed.returncode != 0:
+                        note_hidden(case, text, completed.returncode, stdout + stderr)
                         out.append(f"//--- exit {completed.returncode}\n")
                 else:
-                    out.append(shown(case, view, stdout, stderr_kept(case, stderr), completed.returncode, (here, directory)))
+                    kept = stderr_kept(case, stderr)
+                    if kept != stderr:
+                        note_hidden(case, text, completed.returncode, stderr)
+                    out.append(shown(case, view, stdout, kept, completed.returncode, (here, directory)))
             elif word == "start":
                 # A program in the background, named for the steps that drive it.
                 name, _, more = rest.partition(" ")
@@ -1347,8 +1360,10 @@ def evaluate(case, out, err, status, main, main_text, context):
     elif view[0] == "none":
         actual = None
     else:
-        err = stderr_kept(case, err)
-        actual = shown(case, d.get("view", "stdout"), out, err, status, context.place())
+        kept = stderr_kept(case, err)
+        if kept != err:
+            note_hidden(case, "the run", status, err)
+        actual = shown(case, d.get("view", "stdout"), out, kept, status, context.place())
     # What the command said, whole: with 'view: none', what 'agree:' compares.
     return Result(case, failure="\n".join(failures) or None, actual=actual, stdout=out + err + f"//--- exit {status}\n")
 
@@ -2452,6 +2467,8 @@ def main(argv):
                 print(f"FAIL {case.id}")
                 for problem in problems:
                     print("  " + problem.replace("\n", "\n  "))
+                for step, status, said in getattr(case, "hidden", []):
+                    print(f"  '{step}' (exit {status}) said, which the case does not compare:\n    " + said.rstrip().replace("\n", "\n    "))
             else:
                 passed += 1
                 if verbose:

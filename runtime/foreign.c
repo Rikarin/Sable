@@ -55,6 +55,9 @@ static void foreign_thread_end(void *pointer) {
     current_task = &main_task;
     current_frames = NULL;
     if (this_thread_get() == thread->state) {
+        // What it freed goes back to the slabs, not to the next thread given
+        // its state.
+        cache_flush(thread->state);
         thread->state->attached = false;
         this_thread_set(NULL);
     }

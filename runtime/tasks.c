@@ -2123,6 +2123,13 @@ static void blocking_main(void *argument) {
     for (;;) {
         mutex_lock(&blocking_lock);
         while (blocking_head == NULL && jobs_head == NULL) {
+            // What it freed goes back to the slabs, and the slabs it took
+            // blocks from to the other threads.
+            SableThread *state = this_thread_get();
+            if (state != NULL) {
+                cache_flush(state);
+            }
+
             blocking_idle++;
             condition_wait(&blocking_condition, &blocking_lock, -1);
             blocking_idle--;

@@ -10,21 +10,30 @@
 // a size-class allocator).
 //
 // Tasks run on several threads (tasks.c), and an object made on one may be
-// freed on another. Each thread keeps a few free blocks of each class of
-// its own (threads.c's SableThread), and allocates from them and frees to
-// them without a lock; only as they run out, or grow past a limit, does it
-// take its class's lock and move a batch to or from the slabs.
+// freed on another. Each thread keeps free blocks of each class of its own
+// (threads.c's SableThread), and allocates from them and frees to them
+// without a lock; only as they run out, or grow past a limit, does it take a
+// batch from its slabs or give one back.
 //
 // Each class has slabs of its own, taken from the system aligned to their
 // size, so a block's slab is its address with the low bits cleared. A slab
-// carves blocks in order, keeps those given back on a list of its own, and
-// counts the blocks it has out: when that reaches zero the slab is given
-// back, unless it is the only one its class has room in — a program that
-// makes and drops one object at a time would otherwise map and unmap a slab
-// each time. A slab given back is kept as a spare for any class, up to
-// SPARE_SLABS of them (8 MiB), and past that goes back to the system: a
-// program that once held a million small objects and dropped them holds
-// their memory no longer.
+// is owned by one thread at a time, which alone takes blocks from it — those
+// given back to it, then those it carves in order — without a lock: what
+// threads make apart lies apart, and no thread writes a cache line that
+// another's objects are in (#1250: eight threads making objects took four
+// times the processor time of eight processes, their blocks mixed). A block
+// given back by another thread goes on a list of the slab's of its own,
+// under its class's lock, which the owner takes whole as it runs out. A
+// thread holds the lock for a few instructions a slab, never to walk blocks.
+//
+// A slab counts the blocks it has out: when that reaches zero and no thread
+// owns it, it is given back, unless it is the only one its class has room in
+// — a program that makes and drops one object at a time would otherwise map
+// and unmap a slab each time. A slab given back is kept as a spare for any
+// class, up to SPARE_SLABS of them (8 MiB), and past that goes back to the
+// system: a program that once held a million small objects and dropped them
+// holds their memory no longer, once the threads that freed them have
+// finished their burst of work (cache_flush).
 //
 // An object records its class in its flags, and an array's elements are
 // freed with their size, which the array knows.
@@ -54,8 +63,14 @@
 
 enum { SMALL_TABLED = 256, SMALL_LARGEST = 1024 };
 
-// How many free blocks of a class a thread keeps before giving a batch back.
-enum { CACHE_BATCH = 32, CACHE_LIMIT = 2 * CACHE_BATCH };
+// How many free blocks of a class go between a thread and the rest at once;
+// how many a thread keeps at first, before giving a batch back; and how many
+// bytes of a class it keeps at most. A thread that runs out of a class while
+// it gives batches of it back — that makes and drops a thousand objects at a
+// time — keeps twice as many each time it runs out, up to CACHE_MOST bytes,
+// so that in time it makes and drops them without a lock (#1250). It keeps
+// as few again once it has given all it held back (cache_flush).
+enum { CACHE_BATCH = 32, CACHE_FIRST = 2 * CACHE_BATCH, CACHE_MOST = 64 * 1024 };
 
 static const int64_t small_sizes[SMALL_CLASSES] = {
     0, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
@@ -78,21 +93,31 @@ static const uint8_t buffer_class_above[SMALL_LARGEST / 64 + 1] = {
 enum { SLAB_SIZE = 64 * 1024, SLAB_HEADER = 64 };
 
 typedef struct Slab {
-    // Among its class's slabs with room, while it has some.
+    // Among its class's slabs with room, while it has some and no thread
+    // owns it.
     struct Slab *next, *previous;
-    // Blocks given back, to hand out again before carving more.
+    // Blocks given back, to hand out again before carving more: by the
+    // thread that owns it, which alone takes from them, without the lock.
     void *free;
+    // Blocks given back by other threads, under the lock, for the owner to
+    // take whole as it runs out.
+    void *returned;
     // The first block never handed out.
     char *carved;
-    // Blocks handed out and not given back.
+    // The cache of the thread that takes blocks from it, or none: set under
+    // the lock.
+    BlockCache *owner;
+    // Blocks handed out and not given back, counted by the threads at once.
     uint32_t live;
     bool listed;
 } Slab;
 
 _Static_assert(sizeof(Slab) <= SLAB_HEADER, "a slab's header fits before its first block");
 
-// Each class's slabs with room, the one handing out blocks first, and the
-// lock its slabs are taken and given back under.
+// Each class's slabs with room that no thread owns, and the lock they are
+// taken and let go of under, and blocks given back to a slab another thread
+// owns. A thread holds its class's lock only for a few instructions a slab:
+// its walks of blocks are of its own, outside it.
 static struct {
     _Alignas(128) Slab *with_room; // a class's on cache lines of its own
     SpinLock lock;
@@ -130,6 +155,16 @@ static inline Slab *slab_of(void *block) {
     return (Slab *)((uintptr_t)block & ~(uintptr_t)(SLAB_SIZE - 1));
 }
 
+// Where the slab a thread's cache of the class takes blocks from is kept.
+static inline Slab **cache_slab(BlockCache *cache, unsigned class) {
+    SableThread *thread = (SableThread *)(void *)((char *)(cache - class) - offsetof(SableThread, blocks));
+    return &thread->owned[class];
+}
+
+static inline bool slab_owned_by(Slab *slab, BlockCache *cache) {
+    return __atomic_load_n(&slab->owner, __ATOMIC_RELAXED) == cache;
+}
+
 static void slab_list(Slab *slab, unsigned class) {
     slab->previous = NULL;
     slab->next = classes[class].with_room;
@@ -164,7 +199,9 @@ static Slab *spare_slabs;
 static int64_t spare_count;
 static SpinLock spare_lock;
 
-__attribute__((noinline)) static Slab *slab_new(unsigned class) {
+// A slab carving from its start, owned by no thread and on no list: its
+// class's lock held.
+__attribute__((noinline)) static Slab *slab_new(void) {
     spin_lock(&spare_lock);
     Slab *slab = spare_slabs;
     if (slab != NULL) {
@@ -187,14 +224,16 @@ __attribute__((noinline)) static Slab *slab_new(unsigned class) {
     }
 
     slab->free = NULL;
+    slab->returned = NULL;
     slab->carved = (char *)slab + SLAB_HEADER;
+    slab->owner = NULL;
     slab->live = 0;
-    slab_list(slab, class);
+    slab->listed = false;
     return slab;
 }
 
 // An empty slab: kept as a spare, or back to the system when there are
-// spares enough. Seldom come to, so kept out of cache_drain's loop.
+// spares enough. Seldom come to, so kept out of the loops that give back.
 __attribute__((noinline)) static void slab_retire(Slab *slab) {
     spin_lock(&spare_lock);
     bool kept = spare_count < SPARE_SLABS;
@@ -212,35 +251,92 @@ __attribute__((noinline)) static void slab_retire(Slab *slab) {
     }
 }
 
-// Blocks back to their slab, linked from the first to the last: its class's
-// lock held.
-static void slab_give(Slab *slab, void *first, void *last, uint32_t count, unsigned class) {
-    *(void **)last = slab->free;
-    slab->free = first;
-    slab->live -= count;
-    if (!slab->listed) {
-        slab_list(slab, class);
-    } else if (slab->live == 0 && (slab->next != NULL || slab->previous != NULL)) {
-        // Empty, and its class has room elsewhere: back to the system.
-        slab_unlist(slab, class);
+// A slab no thread owns, whose blocks have come back or that has been let
+// go of: given back if it is empty and its class has room in another, else
+// on its class's list if it has room. Its class's lock held.
+static void slab_settle(Slab *slab, unsigned class) {
+    bool alone = slab->listed ? slab->next == NULL && slab->previous == NULL : classes[class].with_room == NULL;
+    if (__atomic_load_n(&slab->live, __ATOMIC_RELAXED) == 0 && !alone) {
+        if (slab->listed) {
+            slab_unlist(slab, class);
+        }
+
         slab_retire(slab);
+    } else if (!slab->listed
+               && (slab->free != NULL || slab->returned != NULL || (char *)slab + SLAB_SIZE - slab->carved >= small_sizes[class])) {
+        slab_list(slab, class);
     }
 }
 
-// The thread's blocks of the class ran out: a batch from the slabs.
+// The slab a thread's cache of the class takes blocks from: the one it took
+// before let go of, and another taken, with room. Its class's lock held.
+static Slab *slab_take(BlockCache *cache, unsigned class) {
+    Slab **own = cache_slab(cache, class);
+    Slab *old = *own;
+    if (old != NULL) {
+        __atomic_store_n(&old->owner, NULL, __ATOMIC_RELAXED);
+        *own = NULL;
+        // It has no room — it is let go of as it runs out — until its blocks
+        // come back, which then settle it.
+        slab_settle(old, class);
+    }
+
+    Slab *slab = classes[class].with_room;
+    if (slab != NULL) {
+        slab_unlist(slab, class);
+    } else {
+        slab = slab_new();
+    }
+
+    __atomic_store_n(&slab->owner, cache, __ATOMIC_RELAXED);
+    *own = slab;
+    return slab;
+}
+
+// A batch taken by a thread that had none of the class: it may hold twice as
+// many as it did, up to CACHE_MOST bytes, the first time CACHE_FIRST.
+static void cache_filled(BlockCache *cache, unsigned class) {
+    int32_t limit = cache->limit * 2;
+    if (cache->limit == 0) {
+        limit = CACHE_FIRST;
+    } else if (limit * small_sizes[class] > CACHE_MOST) {
+        limit = cache->limit;
+    }
+
+    cache->limit = limit;
+    cache->room = limit - CACHE_BATCH;
+}
+
+// The thread's blocks of the class ran out: a batch from the slab it owns,
+// without the lock — those given back to it, then those never handed out —
+// and, as that runs out, from those other threads gave back to it, or
+// another slab. A slab is the one thread's that owns it to take from, so
+// that what threads make apart lies apart, and no thread writes a cache
+// line another's objects are in.
 __attribute__((noinline)) static void cache_fill(BlockCache *cache, unsigned class) {
     int64_t size = small_sizes[class];
     int wanted = CACHE_BATCH;
     void *head = cache->head;
-    spin_lock(&classes[class].lock);
+    Slab *slab = *cache_slab(cache, class);
     while (wanted > 0) {
-        Slab *slab = classes[class].with_room;
-        if (slab == NULL) {
-            slab = slab_new(class);
+        if (slab == NULL || (slab->free == NULL && (char *)slab + SLAB_SIZE - slab->carved < size)) {
+            spin_lock(&classes[class].lock);
+            if (slab != NULL && slab->returned != NULL) {
+                slab->free = slab->returned;
+                slab->returned = NULL;
+            } else {
+                slab = slab_take(cache, class);
+                if (slab->free == NULL) {
+                    slab->free = slab->returned;
+                    slab->returned = NULL;
+                }
+            }
+
+            spin_unlock(&classes[class].lock);
         }
 
-        // What this slab has: those given back, then those never handed out.
-        // Each in the order it is in, a run at a time.
+        // Those given back, each in the order it is in, then those never
+        // handed out, a run at a time.
         int before = wanted;
         void *free_blocks = slab->free;
         if (free_blocks != NULL) {
@@ -249,10 +345,9 @@ __attribute__((noinline)) static void cache_fill(BlockCache *cache, unsigned cla
                 last = *(void **)last;
             }
 
-            void *rest = *(void **)last;
+            slab->free = *(void **)last;
             *(void **)last = head;
             head = free_blocks;
-            free_blocks = rest;
         }
 
         char *carved = slab->carved, *end = (char *)slab + SLAB_SIZE;
@@ -267,46 +362,91 @@ __attribute__((noinline)) static void cache_fill(BlockCache *cache, unsigned cla
 
             *(void **)last = head;
             head = first;
+            slab->carved = carved;
         }
 
-        slab->free = free_blocks;
-        slab->carved = carved;
-        slab->live += (uint32_t)(before - wanted);
-        if (free_blocks == NULL && end - carved < size) {
-            slab_unlist(slab, class);
-        }
+        __atomic_fetch_add(&slab->live, (uint32_t)(before - wanted), __ATOMIC_RELAXED);
     }
 
-    spin_unlock(&classes[class].lock);
     cache->head = head;
-    cache->count += CACHE_BATCH;
+    cache_filled(cache, class);
 }
 
-// The thread holds too many blocks of the class: a batch back to the slabs.
-__attribute__((noinline)) static void cache_drain(BlockCache *cache, unsigned class, int count) {
-    spin_lock(&classes[class].lock);
-    // Those one after another that are one slab's go back to it at once: what
-    // was freed together was, mostly, allocated together.
-    void *block = cache->head;
-    int given = 0;
-    while (given < count && block != NULL) {
-        Slab *slab = slab_of(block);
-        void *first = block, *last = block;
-        uint32_t run = 1;
-        block = *(void **)block;
-        while (given + (int)run < count && block != NULL && slab_of(block) == slab) {
-            last = block;
+// A run of blocks of one slab, linked from the first to the last.
+typedef struct BlockRun {
+    Slab *slab;
+    void *first, *last;
+    uint32_t count;
+} BlockRun;
+
+// Blocks, each holding the next and the last none, back to their slabs: to
+// one the thread owns as its own, without the lock, and to the rest, under
+// it, on the list the slab's owner takes whole. Those one after another that
+// are one slab's go back to it at once: what was freed together was, mostly,
+// allocated together. The runs are found before the lock is taken,
+// CACHE_BATCH of them at a time.
+static void blocks_to_slabs(BlockCache *cache, void *block, unsigned class) {
+    BlockRun runs[CACHE_BATCH];
+    while (block != NULL) {
+        int count = 0;
+        while (block != NULL && count < CACHE_BATCH) {
+            Slab *slab = slab_of(block);
+            void *first = block, *last = block;
+            uint32_t run = 1;
             block = *(void **)block;
-            run++;
+            while (block != NULL && slab_of(block) == slab) {
+                last = block;
+                block = *(void **)block;
+                run++;
+            }
+
+            if (slab_owned_by(slab, cache)) {
+                *(void **)last = slab->free;
+                slab->free = first;
+                __atomic_fetch_sub(&slab->live, run, __ATOMIC_RELAXED);
+            } else {
+                runs[count++] = (BlockRun){ slab, first, last, run };
+            }
         }
 
-        slab_give(slab, first, last, run, class);
-        given += (int)run;
+        if (count == 0) {
+            continue;
+        }
+
+        spin_lock(&classes[class].lock);
+        for (int i = 0; i < count; i++) {
+            Slab *slab = runs[i].slab;
+            *(void **)runs[i].last = slab->returned;
+            slab->returned = runs[i].first;
+            __atomic_fetch_sub(&slab->live, runs[i].count, __ATOMIC_RELAXED);
+            if (__atomic_load_n(&slab->owner, __ATOMIC_RELAXED) == NULL) {
+                slab_settle(slab, class);
+            }
+        }
+
+        spin_unlock(&classes[class].lock);
+    }
+}
+
+// The thread holds too many blocks of the class: a batch of them, cut off
+// from the most recently freed, given back. One that has held none of the
+// class holds the one it was given.
+__attribute__((noinline)) static void cache_drain(BlockCache *cache, unsigned class) {
+    if (cache->limit == 0) {
+        cache->limit = CACHE_FIRST;
+        cache->room = CACHE_FIRST - 1;
+        return;
     }
 
-    cache->head = block;
-    cache->count -= given;
-    spin_unlock(&classes[class].lock);
+    void *batch = cache->head, *last = batch;
+    for (int i = 1; i < CACHE_BATCH; i++) {
+        last = *(void **)last;
+    }
+
+    cache->head = *(void **)last;
+    cache->room += CACHE_BATCH;
+    *(void **)last = NULL;
+    blocks_to_slabs(cache, batch, class);
 }
 
 static inline void *small_alloc(SableThread *thread, unsigned class) {
@@ -317,7 +457,7 @@ static inline void *small_alloc(SableThread *thread, unsigned class) {
 
     void *block = cache->head;
     cache->head = *(void **)block;
-    cache->count--;
+    cache->room++;
     return block;
 }
 
@@ -325,17 +465,32 @@ static inline void small_release(SableThread *thread, void *block, unsigned clas
     BlockCache *cache = &thread->blocks[class];
     *(void **)block = cache->head;
     cache->head = block;
-    if (++cache->count > CACHE_LIMIT) {
-        cache_drain(cache, class, CACHE_BATCH);
+    if (--cache->room < 0) {
+        cache_drain(cache, class);
     }
 }
 
-// Every block the thread keeps, back to the slabs: as a thread finishes
-// with a burst of work, so that what it freed can go back to the system.
+// Every block the thread keeps, given back, and the slabs it owns let go
+// of: as a thread finishes with a burst of work, or ends, so that what it
+// freed can go back to the system, and another thread take from its slabs.
 static void cache_flush(SableThread *thread) {
     for (unsigned class = 1; class < SMALL_CLASSES; class++) {
-        if (thread->blocks[class].count > 0) {
-            cache_drain(&thread->blocks[class], class, thread->blocks[class].count);
+        BlockCache *cache = &thread->blocks[class];
+        void *blocks = cache->head;
+        cache->head = NULL;
+        cache->room = 0;
+        cache->limit = 0;
+        if (blocks != NULL) {
+            blocks_to_slabs(cache, blocks, class);
+        }
+
+        Slab *slab = thread->owned[class];
+        if (slab != NULL) {
+            spin_lock(&classes[class].lock);
+            __atomic_store_n(&slab->owner, NULL, __ATOMIC_RELAXED);
+            thread->owned[class] = NULL;
+            slab_settle(slab, class);
+            spin_unlock(&classes[class].lock);
         }
     }
 }
@@ -784,33 +939,30 @@ static inline void release_destroyed(SableObject *object) {
 // Weak references to an object on the list already read as none, and an
 // unowned one traps, as its count is zero (sable_unowned_load).
 enum { RELEASE_NESTING = 64 };
-static _Thread_local int32_t release_nesting;
-static _Thread_local SableObject **release_deferred;
-static _Thread_local int64_t release_deferred_count, release_deferred_capacity;
 
-__attribute__((noinline, cold)) static void release_defer(SableObject *object) {
-    if (release_deferred_count == release_deferred_capacity) {
-        int64_t capacity = release_deferred_capacity == 0 ? 64 : release_deferred_capacity * 2;
-        SableObject **grown = realloc(release_deferred, (size_t)capacity * sizeof(SableObject *));
+__attribute__((noinline, cold)) static void release_defer(SableThread *thread, SableObject *object) {
+    if (thread->release_deferred_count == thread->release_deferred_capacity) {
+        int64_t capacity = thread->release_deferred_capacity == 0 ? 64 : thread->release_deferred_capacity * 2;
+        SableObject **grown = realloc(thread->release_deferred, (size_t)capacity * sizeof(SableObject *));
         if (grown == NULL) {
             sable_trap("out of memory");
         }
 
-        release_deferred = grown;
-        release_deferred_capacity = capacity;
+        thread->release_deferred = grown;
+        thread->release_deferred_capacity = capacity;
     }
 
-    release_deferred[release_deferred_count++] = object;
+    thread->release_deferred[thread->release_deferred_count++] = object;
 }
 
-__attribute__((noinline, cold)) static void release_deferred_destroy(void) {
-    while (release_deferred_count > 0) {
-        release_destroyed(release_deferred[--release_deferred_count]);
+__attribute__((noinline, cold)) static void release_deferred_destroy(SableThread *thread) {
+    while (thread->release_deferred_count > 0) {
+        release_destroyed(thread->release_deferred[--thread->release_deferred_count]);
     }
 
-    free(release_deferred);
-    release_deferred = NULL;
-    release_deferred_capacity = 0;
+    free(thread->release_deferred);
+    thread->release_deferred = NULL;
+    thread->release_deferred_capacity = 0;
 }
 
 // The last strong reference gone: its count is zero, and it is counted.
@@ -856,18 +1008,19 @@ void sable_release_last(void *pointer) {
     // Past RELEASE_NESTING releases inside one another, the object waits on
     // the thread's list, its count zero, for the outermost to destroy it.
     // An object made in a frame is not put off: its frame may be gone by then.
-    if (__builtin_expect(release_nesting >= RELEASE_NESTING, 0) && !(object_flags(object) & SABLE_STACK)) {
-        release_defer(object);
+    SableThread *thread = current_thread();
+    if (__builtin_expect(thread->release_nesting >= RELEASE_NESTING, 0) && !(object_flags(object) & SABLE_STACK)) {
+        release_defer(thread, object);
         return;
     }
 
-    release_nesting++;
+    thread->release_nesting++;
     release_destroyed(object);
-    if (__builtin_expect(release_nesting == 1 && release_deferred_count > 0, 0)) {
-        release_deferred_destroy();
+    if (__builtin_expect(thread->release_nesting == 1 && thread->release_deferred_count > 0, 0)) {
+        release_deferred_destroy(thread);
     }
 
-    release_nesting--;
+    thread->release_nesting--;
 }
 
 // ---- Reuse ---------------------------------------------------------------
@@ -886,8 +1039,9 @@ bool sable_reuse_unique(void *pointer, int64_t size) {
     }
 
     unsigned class = small_class(size);
-    return class != 0 && object_flags(object) == class << SABLE_CLASS_SHIFT && object->strong == 1 && this_thread_get() != NULL
-        && release_nesting < RELEASE_NESTING && object->type != &sable_lent_array_metadata;
+    SableThread *thread = this_thread_get();
+    return class != 0 && object_flags(object) == class << SABLE_CLASS_SHIFT && object->strong == 1 && thread != NULL
+        && thread->release_nesting < RELEASE_NESTING && object->type != &sable_lent_array_metadata;
 }
 
 // The end of an object whose block is not kept after all, out of line so that
@@ -918,24 +1072,24 @@ void *sable_release_reuse(void *pointer, int64_t size) {
     // The class's bits alone: not shared, in the frame, held weakly or
     // unowned, immortal or deinited.
     if (class == 0 || flags != class << SABLE_CLASS_SHIFT || object->strong != 1 || thread == NULL
-        || release_nesting >= RELEASE_NESTING || object->type == &sable_lent_array_metadata) {
+        || thread->release_nesting >= RELEASE_NESTING || object->type == &sable_lent_array_metadata) {
         sable_release(object);
         return NULL;
     }
 
     count_release();
     if (object->type->destroy != NULL) {
-        release_nesting++;
+        thread->release_nesting++;
         object->type->destroy(object);
         if (__builtin_expect(object->strong != 1, 0)) {
             sable_trap("an object outlived its deinit");
         }
 
-        if (__builtin_expect(release_nesting == 1 && release_deferred_count > 0, 0)) {
-            release_deferred_destroy();
+        if (__builtin_expect(thread->release_nesting == 1 && thread->release_deferred_count > 0, 0)) {
+            release_deferred_destroy(thread);
         }
 
-        release_nesting--;
+        thread->release_nesting--;
         // A deinit that let a weak or unowned reference to it be made: its
         // end is a release's.
         if (__builtin_expect(object_flags(object) != class << SABLE_CLASS_SHIFT, 0)) {

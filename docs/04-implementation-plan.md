@@ -2344,9 +2344,9 @@ other leaks nothing.
   else stays on its task, which one thread runs at a time, handed between
   threads with a release and an acquire. The counts of retains and
   releases are kept only under `SABLE_STATS`, so cores share no counter.
-- *The rest of the runtime is thread-safe:* each thread keeps a few free
-  blocks per size class and moves batches to and from the slabs under the
-  class's lock; the weak references' table, the leak set, the string
+- *The rest of the runtime is thread-safe:* each thread keeps free blocks
+  per size class and takes batches from a slab it owns without a lock,
+  giving back those of slabs another thread owns under the class's lock; the weak references' table, the leak set, the string
   cursor cache and coverage counters are under locks; the exclusivity
   checks, the trap site and the last I/O failure are per thread. A
   `print` writes its line whole.

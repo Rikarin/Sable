@@ -391,9 +391,9 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     point.previous = panic_catches;
     point.barrier = panic_barrier;
     point.accesses = sable_access_state.count;
-    point.release_nesting = release_nesting;
-    SableThread *thread = this_thread_get();
-    point.epoch_depth = thread != NULL ? thread->epoch_depth : 0;
+    SableThread *thread = current_thread();
+    point.release_nesting = thread->release_nesting;
+    point.epoch_depth = thread->epoch_depth;
     point.trap_site = sable_trap_site;
 #if SABLE_CAN_JUMP
     if (PLATFORM_JUMP_SET(point.place) == 0) {
@@ -409,9 +409,9 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
         sable_access_state.count = point.accesses;
     }
 
-    release_nesting = point.release_nesting;
-    thread = this_thread_get();
-    if (thread != NULL && thread->epoch_depth > point.epoch_depth) {
+    thread = current_thread();
+    thread->release_nesting = point.release_nesting;
+    if (thread->epoch_depth > point.epoch_depth) {
         thread->epoch_depth = point.epoch_depth;
         if (point.epoch_depth == 0) {
             __atomic_store_n(&thread->epoch_local, 0, __ATOMIC_RELEASE);

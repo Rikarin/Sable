@@ -2,6 +2,8 @@
 #include "lld/Common/Driver.h"
 #include "llvm-c/TargetMachine.h"
 #include "llvm-c/Core.h"
+#include "llvm-c/DebugInfo.h"
+#include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/LTO/LTO.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -64,6 +66,23 @@ API LLVMTargetMachineRef SableLlvmTargetMachine2(const char *triple, const char 
   o.ObjectFilenameForDebug = objectName;
   return reinterpret_cast<LLVMTargetMachineRef>(target->createTargetMachine(t, cpu, features, o,
       (flags & 16) ? Reloc::PIC_ : Reloc::Static, std::nullopt, static_cast<CodeGenOptLevel>(level)));
+}
+
+// A function's subprogram as LLVMDIBuilderCreateFunction makes it (the same
+// parameters, in its order), that is a trampoline to the function named
+// 'target': DISubprogram's targetFuncName, DWARF's DW_AT_trampoline, which a
+// debugger steps through (a witness thunk, #1233). The C API takes no target,
+// and none can be set after: a subprogram with none is made without the
+// operand, and a definition's is distinct, so it cannot be replaced.
+API LLVMMetadataRef SableLlvmDIBuilderCreateTrampoline(LLVMDIBuilderRef builder, LLVMMetadataRef scope, const char *name, size_t nameLength,
+                                                       const char *linkageName, size_t linkageNameLength, LLVMMetadataRef file, unsigned line,
+                                                       LLVMMetadataRef type, LLVMBool isLocalToUnit, LLVMBool isDefinition, unsigned scopeLine,
+                                                       LLVMDIFlags flags, LLVMBool isOptimized, const char *target, size_t targetLength) {
+  DIBuilder *b = reinterpret_cast<DIBuilder *>(builder);
+  return wrap(b->createFunction(cast_or_null<DIScope>(unwrap(scope)), {name, nameLength}, {linkageName, linkageNameLength},
+      cast_or_null<DIFile>(unwrap(file)), line, cast_or_null<DISubroutineType>(unwrap(type)), scopeLine,
+      static_cast<DINode::DIFlags>(flags), DISubprogram::toSPFlags(isLocalToUnit, isDefinition, isOptimized), nullptr, nullptr,
+      nullptr, nullptr, StringRef(target, targetLength)));
 }
 
 // Runs 'passes' (none for "") and writes ThinLTO's bitcode, the summary with it.

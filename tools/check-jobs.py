@@ -38,11 +38,12 @@ import sable_executable  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # The heading of --timings' table, which ends what is printed.
-HEADING = re.compile(r"^\s+Timings\s+wall\s+cpu\s*$")
+HEADING = re.compile(r"^\s+Timings\s+wall\s+cpu(\s+peak)?\s*$")
 
 # A row of it: the phase in the columns 16 to 48, then the wall and the
-# processor milliseconds; a count has no 'ms', and the peak memory is in MB.
-ROW = re.compile(r"^\s*(?P<wall>[0-9.]+) ms\s+(?P<cpu>[0-9.]+) ms\s*$")
+# processor milliseconds, and the most memory held when it ended in MB; a
+# count has no 'ms', and the peak memory is in MB.
+ROW = re.compile(r"^\s*(?P<wall>[0-9.]+) ms\s+(?P<cpu>[0-9.]+) ms(\s+[0-9]+ MB)?\s*$")
 PEAK = re.compile(r"^\s*(?P<megabytes>[0-9]+) MB\s*$")
 
 

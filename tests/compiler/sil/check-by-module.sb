@@ -1,0 +1,285 @@
+//@ run: check .
+//=== a-call-into-a-module-checked-before-takes-what-its-roots-said
+// The modules are checked one at a time (#997), each against what root
+// inference found of the functions of those it imports: a reference given
+// back by another module's function is rooted where that one said.
+module Test
+import Strings
+
+fn pick(a: String&, b: String&) -> String& {
+    return longest(a: a, b: b)
+}
+
+@main
+fn main() {
+    let short = "a"
+    let long = "bbb"
+    print(pick(a: short, b: long))
+}
+//--- strings.sb
+module Strings
+
+public fn longest(a: String&, b: String&) -> String& {
+    return a.count >= b.count ? a : b
+}
+//=== a-reference-to-a-local-given-back-through-another-module-is-refused
+module Test
+import Strings
+
+fn leak() -> String& {
+    let s = "short"
+    let t = "much longer"
+    return longest(a: s, b: t)
+}
+
+@main
+fn main() {
+    print(leak())
+}
+//--- strings.sb
+module Strings
+
+public fn longest(a: String&, b: String&) -> String& {
+    return a.count >= b.count ? a : b
+}
+//=== a-value-moved-into-another-modules-function-cannot-be-used-again
+module Test
+import Handles
+
+@main
+fn main() {
+    let h = acquire(1)
+    close(h)
+    print(h.id)
+}
+//--- handles.sb
+module Handles
+
+@noncopy public struct Handle {
+    public var id: Int
+}
+
+public fn acquire(_ id: Int) -> Handle {
+    return Handle { id: id }
+}
+
+public fn close(_ h: consuming Handle) {
+    print("closing \(h.id)")
+}
+//=== modules-that-import-each-other-are-checked-as-the-whole-is
+// Neither can be checked after the other: the one checked first takes the
+// worst of the other's functions, and is checked again after it.
+module Test
+import Cycle
+
+public fn first(a: String&, b: String&) -> String& {
+    return a
+}
+
+public fn throughCycle(a: String&, b: String&) -> String& {
+    return second(a: b, b: a)
+}
+
+@main
+fn main() {
+    let x = "x"
+    let y = "y"
+    print(throughCycle(a: x, b: y))
+    print(throughTest(a: x, b: y))
+}
+//--- cycle.sb
+module Cycle
+import Test
+
+public fn second(a: String&, b: String&) -> String& {
+    return a
+}
+
+public fn throughTest(a: String&, b: String&) -> String& {
+    return first(a: b, b: a)
+}
+//=== modules-that-import-each-other-take-what-the-other-said-once-it-is-checked
+// Cycle is checked first, and takes the worst of 'pickFirst', which it
+// has not seen: that its result may be rooted in 'local'. Checked once more
+// after Test, it takes what root inference said of it.
+module Test
+import Cycle
+
+public fn pickFirst(a: String&, b: String&) -> String& {
+    return a
+}
+
+@main
+fn main() {
+    let x = "x"
+    print(viaTest(a: x))
+}
+//--- cycle.sb
+module Cycle
+import Test
+
+public fn viaTest(a: String&) -> String& {
+    let local = "local"
+    return pickFirst(a: a, b: local)
+}
+//=== a-reference-to-a-local-given-back-around-a-cycle-is-refused
+module Test
+import Cycle
+
+public fn first(a: String&, b: String&) -> String& {
+    return a
+}
+
+fn leak() -> String& {
+    let s = "short"
+    return throughTest(a: "kept", b: s)
+}
+
+@main
+fn main() {
+    print(leak())
+}
+//--- cycle.sb
+module Cycle
+import Test
+
+public fn throughTest(a: String&, b: String&) -> String& {
+    return first(a: b, b: a)
+}
+//=== instances-of-another-modules-generic-function-are-checked-where-they-are-made
+module Test
+import Generic
+import Other
+
+fn names(a: String&, b: String&) -> String& {
+    return larger(a, b)
+}
+
+@main
+fn main() {
+    let a = "apple"
+    let b = "pear"
+    print(names(a: a, b: b))
+    print(numbers())
+}
+//--- generic.sb
+module Generic
+
+public fn larger<T: Comparable>(_ a: T&, _ b: T&) -> T& {
+    return a > b ? a : b
+}
+//--- other.sb
+module Other
+import Generic
+
+public fn numbers() -> Int {
+    let x = 3
+    let y = 4
+    return larger(x, y)
+}
+//=== a-reference-to-a-local-given-back-by-an-instance-is-refused
+module Test
+import Generic
+import Other
+
+fn leak() -> String& {
+    let a = "apple"
+    let b = "pear"
+    return larger(a, b)
+}
+
+@main
+fn main() {
+    print(leak())
+    print(numbers())
+}
+//--- generic.sb
+module Generic
+
+public fn larger<T: Comparable>(_ a: T&, _ b: T&) -> T& {
+    return a > b ? a : b
+}
+//--- other.sb
+module Other
+import Generic
+
+public fn numbers() -> Int {
+    let x = 3
+    let y = 4
+    return larger(x, y)
+}
+//=== an-argument-kept-by-an-instance-another-module-made-is-refused-at-each-call
+// An instance a module before made, of the same types, is not lowered again
+// (#997): what it keeps of an argument is said at this module's call too.
+module Test
+import Sable.Collections
+import Generic
+import Other
+
+@main
+fn main() {
+    let n = Node(value: 2)
+    let deque = Deque<Node&>()
+    add(deque, n)
+    fill(deque, n)
+    print(deque.count)
+}
+//--- generic.sb
+module Generic
+import Sable.Collections
+
+public struct Node {
+    public var value: Int
+}
+
+public fn add<T>(_ deque: Deque<T>, _ item: T) {
+    deque.append(item)
+}
+//--- other.sb
+module Other
+import Sable.Collections
+import Generic
+
+public fn fill(_ deque: Deque<Node&>, _ n: Node&) {
+    add(deque, n)
+}
+//=== the-globals-of-modules-without-an-entry-point-are-ordered-as-the-whole-is
+// With no entry point, the module checked last orders every global of the
+// program, as a check of the whole does (S3411): one module's global read
+// by another's is no cycle.
+module Test
+import Base
+
+public struct Derived {
+    public static let n: Int = Base.start() + 1
+}
+//--- base.sb
+module Base
+
+public struct Base {
+    public static let first: Int = 1
+
+    public static fn start() -> Int {
+        return Base.first
+    }
+}
+//=== a-global-that-needs-itself-through-another-module-is-said
+module Test
+import Base
+
+public struct Derived {
+    public static let n: Int = Base.start() + 1
+
+    public static fn value() -> Int {
+        return Derived.n
+    }
+}
+//--- base.sb
+module Base
+import Test
+
+public struct Base {
+    public static fn start() -> Int {
+        return Derived.value()
+    }
+}

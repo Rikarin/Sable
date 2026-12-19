@@ -1,0 +1,179 @@
+module Compiler.SIL
+
+// A check's SIL, a module at a time (#997): what the move, exclusivity and
+// root checks read of a whole program is held whole while root inference
+// goes over it to a fixed point, the most memory a check takes. Lowered a
+// module at a time, as a build lowers its units, each against what root
+// inference said of the functions of the modules before it, the most held
+// at once is the SIL of one module.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+extension SilGen {
+    /// The checks that run on SIL ('check'), of the program's modules each
+    /// by itself, each after those it imports where it can be
+    /// ('modulesInOrder'), against what root inference found of the functions of those
+    /// before it, its SIL let go of before the next. A module's files are
+    /// its own; the files 'onDemand' picks (the standard library, known to
+    /// check cleanly) every module's, their functions lowered where reached
+    /// and not again in a module after one that did.
+    ///
+    /// A module that finds an error is checked once more after the others,
+    /// against what they found, as a build lowers again a unit refused for
+    /// what it took of a unit not lowered yet (#996). None where one still
+    /// finds one: a module by itself sees less than the whole, which is
+    /// to be checked whole to say it ('check'). What is said of a program
+    /// checked so is the modules' warnings, and with it what was lowered, for the next
+    /// check to go by as 'check''s; none of that where a module was checked
+    /// before one it imports ('cyclic'), or once more, which takes the
+    /// worst of what it did not see.
+    ///
+    /// None too for a program of one module, which there is nothing to gain
+    /// by.
+    public static fn checkByModule(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1)
+        -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?)? {
+        let (modules, cyclic) = SilGen.modulesInOrder(compilation, onDemand)
+        if modules.count < 2 {
+            return none
+        }
+
+        let program = SilProgram.walking(compilation)
+        // What an earlier check found of its files', and what a module
+        // before found of the library's functions it reached: neither is
+        // lowered again, the latter in each module that reaches it.
+        var kept = before?.files ?? Set()
+        if let picked = onDemand {
+            for tree in compilation.syntaxTrees {
+                if picked(tree) {
+                    kept.insert(tree)
+                }
+            }
+        }
+
+        var found = before
+        var order: Int[] = []
+        for i in 0..<modules.count {
+            order.append(i)
+        }
+
+        var warned: (diagnostic: SableDiagnostic, tree: SourceFile?)[] = []
+        var retried = Set<Int>()
+        var worst = cyclic
+        var at = 0
+        while at < order.count {
+            let index = order[at]
+            at += 1
+            let owned = Set(modules[index])
+            let unit = SilUnit({ tree in owned.contains(tree) || onDemand?(tree) == true })
+            // The last orders the globals, as the whole does.
+            unit.setsUpGlobals = at == order.count
+            // Its own files' functions are lowered anew, a second time too.
+            found?.files = kept.subtracting(owned)
+            let (said, lowered) = SilGen.check(compilation, onDemand: onDemand, before: found, jobs: jobs, unit: unit, program: program)
+            if let checked = lowered {
+                found = checked
+                // An instance of one of its generic functions that a module
+                // after it makes too, of the same types, is not lowered or
+                // checked again: what is said of an instance is the same
+                // wherever it is made. An argument it keeps is said at a
+                // call here or where it keeps it (RootChecker.reportKept),
+                // an error, after which what this module lowered is lowered
+                // again where reached ('refuse'), to be said at each call.
+                kept.formUnion(owned)
+            }
+
+            // What is not an error, a check does not say.
+            if !said.contains(where: { $0.diagnostic.severity == .Error }) && lowered != none {
+                warned.append(contentsOf: said)
+                continue
+            }
+
+            lowered?.refuse()
+
+            if retried.contains(index) || at == order.count {
+                return none
+            }
+
+            retried.insert(index)
+            worst = true
+            order.append(index)
+        }
+
+        found?.files = Set()
+        return (found: warned, functions: worst ? none : found)
+    }
+
+    /// The module a module is checked with: the standard library's are
+    /// checked together, as one, where their bodies are checked at all.
+    static fn checkedAs(_ name: String) -> String => CoreLibrary.isStandardLibrary(name) ? CoreLibrary.moduleName : name
+
+    /// The files of the program's modules but those 'onDemand' picks, by
+    /// module (the standard library's as one, 'checkedAs'), each module after those it imports — but where they import
+    /// one another, which 'cyclic' says — and otherwise in the order of
+    /// their first files.
+    static fn modulesInOrder(_ compilation: Compilation, _ onDemand: ((SourceFile) -> Bool)?) -> (modules: SourceFile[][], cyclic: Bool) {
+        var files: SourceFile[][] = []
+        var imports: Set<String>[] = []
+        var byName: Dictionary<String, Int> = [:]
+        for tree in compilation.syntaxTrees {
+            if !compilation.hasFileScope(tree) || compilation.isFromInterface(tree) || onDemand?(tree) == true {
+                continue
+            }
+
+            let scope = compilation.getFileScope(tree)
+            let name = SilGen.checkedAs(scope.moduleSymbol.name)
+            var at = files.count
+            if let known = byName[name] {
+                at = known
+            } else {
+                byName[name] = at
+                files.append([])
+                imports.append(Set())
+            }
+
+            files[at].append(tree)
+            for imported in scope.imports {
+                let other = SilGen.checkedAs(imported.name)
+                if other != name {
+                    imports[at].insert(other)
+                }
+            }
+        }
+
+        // Each after what it imports: a module is placed once all it
+        // imports are, or, where none can be, the first left is.
+        var placed: Int[] = []
+        var done = Set<Int>()
+        var cyclic = false
+        while placed.count < files.count {
+            var next: Int? = none
+            for i in 0..<files.count {
+                if done.contains(i) {
+                    continue
+                }
+
+                if imports[i].allSatisfy({ byName[$0].map({ done.contains($0) }) ?? true }) {
+                    next = i
+                    break
+                }
+            }
+
+            if next == none {
+                cyclic = true
+                for i in 0..<files.count {
+                    if !done.contains(i) {
+                        next = i
+                        break
+                    }
+                }
+            }
+
+            done.insert(next!)
+            placed.append(next!)
+        }
+
+        return (modules: placed.map { files[$0] }, cyclic: cyclic)
+    }
+}

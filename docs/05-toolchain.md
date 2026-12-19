@@ -3320,6 +3320,94 @@ interface trees of dependencies, which it cannot use while it navigates
 into their bodies; what it takes from the cache today is that the library
 checks cleanly (§5.4, "The build cache").
 
+**What a check holds** (#997). A check binds all the modules of a program
+together and keeps them until it is done; until #997 it lowered them all
+together too. Measured, before that, on macOS (arm64) with `sable -j 2 check compiler/src`, the compiler's
+12.1 MB of source checked as one program with the 1,651 files (12.8 MB) of
+the standard library it imports, the library known to check cleanly: a peak
+of 2,870 MB in 21 s (3,120 MB the first time, when the library's bodies are
+bound and lowered with it). By what the process held as each step ended:
+
+| What | MB | Objects |
+|---|---|---|
+| the program's trees, parsed | 445 | 4.8M |
+| the library's trees, parsed | 395 | 4.1M |
+| the declarations and signatures, with the red nodes walked to reach them | 290 | 2.7M |
+| the bodies, bound, with their red nodes | 530 | 6.0M |
+| the SIL the move and root checks read (45,130 functions: 795 MB the program's, 385 MB instances and library functions reached) | 1,200 | 11.6M |
+
+The SIL is the peak (all of it before this was built, below): root
+inference goes over a module to a fixed point, so all of a module's SIL is
+held at once, and let go of once it is checked. Letting go of each
+function's bound body once it is lowered was tried: 2,728 MB, 5% less,
+since most of what a body holds is held elsewhere too (its red nodes by the
+tree, its types and locals by symbols), and ordering the globals reads the
+bodies after lowering.
+
+**A check's SIL, a module at a time, as built** (#997). The checks that run
+on SIL (moves, exclusivity, roots: `Pipeline.errorsOf`) lower and check a
+program of several modules one module at a time
+(`SilGen.checkByModule`), as a build lowers units: each module is a
+`SilUnit` of the one compilation, lowered after the modules it imports
+(the standard library's as one module, where its bodies are checked at all),
+and checked against what root inference found of the functions of those
+before it — the `CheckedFunctions` it was given, as a check of a package's
+binary goes by its library's (#861), rather than `.roots` words: the
+summaries, escapes, stores and local results whole. Its SIL is let go of
+before the next is lowered. The standard library's functions a module
+reaches are lowered and checked by the first that reaches each, and so is
+an instance of a generic function, of those types; the modules after it go
+by what was found. What is said of an instance is the same wherever it is
+made, and what one keeps of an argument it is given is an error, said at a
+call or in the instance (`RootChecker.reportKept`), after which what that
+module lowered is lowered again in each module that reaches it
+(`CheckedFunctions.refuse`), to be said at each call. A module is lowered
+as the whole is, of its own files: nothing a build's unit makes only for
+another unit to ask for (no `SilUnitInfo`: its classes' describers, the
+tables and answers other units ask about), and each file's declarations
+are walked once for all the modules (`SilProgram.walking`). With no entry
+point, the module checked last orders every global of the program
+(`SilUnit.setsUpGlobals`), as the whole does (S3411).
+
+A module by itself sees less than the whole, so what it finds is not what
+is said: a module that finds an error is checked once more after the
+others, against what they found — modules that import one another cannot
+each come after the other, and the one checked first takes the worst of
+the other's functions (#996) — and where one still finds one, the program
+is checked whole (`SilGen.check`), which says what is wrong. A program that
+checks clean module by module is taken to check clean whole, as a build
+takes its units that lower clean: a module takes the worst of what it does
+not see. What it lowered is kept for a later check
+(`CheckedProgram`) only where no module was checked before one it imports,
+nor checked again, whose summaries may be the worst. A program of one
+module is checked whole. `tests/compiler/sil/check-by-module.sb` holds it
+to what the whole says: roots and moves across modules, two modules that
+import each other, a generic function's instances and what one keeps of
+an argument, and the globals.
+
+Measured as above (`sable -j 2 check compiler/src`: Compiler.Syntax,
+Symbols, SIL, CodeGen and Main, after the standard library's 1,651 files
+when they are checked), against the compiler before it, alternately in one
+window (whose peaks were lower than the table's, taken earlier): the peak is 2,075 MB warm, from 2,695 MB (23% less), and 2,195 MB
+cold, from 2,935 MB (25% less); a package's check of compiler/ (its tests
+too, the lints beside) 4,470 MB, from 5,085 MB (12% less). The processor
+time is the same within the spread of runs: 23.95 to 24.6 s warm against
+23.5 to 24.0 s, 35.0 to 36.4 s cold against 34.4 to 36.0 s, 47.9 to
+50.1 s for the package against 47.1 to 49.2 s (1 to 2% more on average,
+pairs from 0 to 0.8 s apart). What is left of that is each module's
+lowering naming and declaring every function of the program it does not
+lower, as a build's unit does. What is left of the peak is the trees,
+declarations and bodies of the whole (about 1.7 GB)
+with the SIL of the largest module, Compiler.SIL. Bound against the
+interfaces of what it imports (`module_declarations` above, which #1228
+needs too, its fingerprints the same declarations' shapes), a module's
+trees and bodies let go of once it is checked, the peak would be about 1.3
+to 1.5 GB (an estimate); that is not built. A package's check peaks with
+the lints worked out beside it, on a compilation of their own (4,490 MB
+with `-j 1`, which lints after on the check's, before this was built).
+`--timings` says, beside each phase's times, the most memory the process
+had held when the phase ended.
+
 ---
 
 ### When the SIL is verified

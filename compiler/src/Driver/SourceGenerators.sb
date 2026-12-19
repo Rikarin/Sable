@@ -21,6 +21,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.Generators
 import Sable.Syntax
 import Sable.Text
 
@@ -30,17 +31,21 @@ alias PlacedDiagnostic = (diagnostic: SableDiagnostic, tree: SourceFile)
 /// A file a generator wrote, and the file whose declaration it was written for.
 /// 'origin' is the file with the declaration; for a package generator's file, its first declaration's, or the package's first file.
 /// 'text' is the text to compile: the module line and the origin's imports, then what the generator wrote.
+/// 'mappings' are where spans of the text came from in the package's
+/// inputs (SourceMapping), past the header.
 final class GeneratedFile {
     let origin: SourceFile
     let generator: String
     let fileName: String
     let text: String
+    let mappings: SourceMapping[]
 
-    init(_ origin: SourceFile, _ generator: String, _ fileName: String, _ text: String) {
+    init(_ origin: SourceFile, _ generator: String, _ fileName: String, _ text: String, mappings: SourceMapping[] = []) {
         self.origin = origin
         self.generator = generator
         self.fileName = fileName
         self.text = text
+        self.mappings = mappings
     }
 }
 
@@ -136,15 +141,20 @@ struct RunMessage {
     let text: String
 }
 
-/// What one run produced.
+/// What one run produced: its files, and each one's mappings.
 final class RunOutput {
     let messages: RunMessage[]
     let files: (name: String, moduleName: String, text: String)[]
+    let mappings: SourceMapping[][]
 
-    init(_ messages: RunMessage[], _ files: (name: String, moduleName: String, text: String)[]) {
+    init(_ messages: RunMessage[], _ files: (name: String, moduleName: String, text: String)[], mappings: SourceMapping[][] = []) {
         self.messages = messages
         self.files = files
+        self.mappings = mappings
     }
+
+    /// The mappings of the file with the index.
+    fn mappingsOf(_ index: Int) -> SourceMapping[] => index < mappings.count ? mappings[index] : []
 }
 
 /// One run: a declaration for a declaration generator, or every
@@ -315,11 +325,13 @@ struct SourceGenerators {
             }
 
             var files: (name: String, moduleName: String, text: String)[] = []
+            var mappings: SourceMapping[][] = []
             for file in kept.files {
                 files.append((name: file.name, moduleName: file.moduleName, text: file.text))
+                mappings.append(file.mappings.compactMap({ SourceMapping.read($0) }))
             }
 
-            let output = RunOutput(messages, files)
+            let output = RunOutput(messages, files, mappings: mappings)
             // Kept if no other thread kept one first (TryAdd).
             _ = SourceGenerators.runs.withLock({ $0.insert(output, forKey: request.key) })
         }
@@ -335,8 +347,8 @@ struct SourceGenerators {
         }
 
         var files: KeptFile[] = []
-        for file in output.files {
-            files.append(KeptFile(name: file.name, moduleName: file.moduleName, text: file.text))
+        for (index, file) in output.files.enumerated() {
+            files.append(KeptFile(name: file.name, moduleName: file.moduleName, text: file.text, mappings: output.mappingsOf(index).map({ $0.written })))
         }
 
         return KeptOutput(messages: messages, files: files)
@@ -950,6 +962,7 @@ struct SourceGenerators {
                     reader.index = SourceGenerators.number(at1) ?? -1
                     reader.messages = []
                     reader.files = []
+                    reader.mappings = []
                     continue
                 }
 
@@ -962,6 +975,15 @@ struct SourceGenerators {
                 if kind == "file" {
                     reader.endFile()
                     reader.file = (name: at1, moduleName: at2)
+                    continue
+                }
+
+                // Where a span of the file just written came from.
+                if kind == "map" {
+                    if reader.file != none, let mapping = SourceMapping.read(line.slice(from: 1 + kind.count + 1, to: line.count)) {
+                        reader.fileMappings.append(mapping)
+                    }
+
                     continue
                 }
             }
@@ -998,7 +1020,9 @@ struct SourceGenerators {
         var files: GeneratedFile[] = []
         let (atTree, at) = SourceGenerators.defaultPlace(request)
         let home = SourceGenerators.home(input, request)
+        var index = -1
         for (name, moduleName, text) in output.files {
+            index += 1
             var invalid: String? = none
             if let problem = SourceGenerators.fileNameProblem(name) {
                 invalid = "a file called '\(name)': \(problem)"
@@ -1026,7 +1050,15 @@ struct SourceGenerators {
             // In a module of the package's choosing, it goes beside the first
             // declaration there is in that module: a binary's, with the binary.
             let beside = moduleName.isEmpty ? home! : SourceGenerators.homeIn(input, request, moduleName) ?? home!
-            files.append(GeneratedFile(beside.tree, generator, name, SourceGenerators.withHeader(request, beside.unit, moduleName, generator, text, parsed)))
+            let written = SourceGenerators.withHeader(request, beside.unit, moduleName, generator, text, parsed)
+            let shift = written.utf8Count - text.utf8Count
+            var mappings: SourceMapping[] = []
+            for mapping in output.mappingsOf(index) where mapping.end <= text.utf8Count {
+                mappings.append(SourceMapping(start: mapping.start + shift, length: mapping.length, path: mapping.path, line: mapping.line, character: mapping.character,
+                    endLine: mapping.endLine, endCharacter: mapping.endCharacter, copied: mapping.copied))
+            }
+
+            files.append(GeneratedFile(beside.tree, generator, name, written, mappings: mappings))
         }
 
         return files
@@ -1125,6 +1157,8 @@ final class RunOutputReader {
     var runs: Dictionary<Int, RunOutput> = [:]
     var messages: RunMessage[] = []
     var files: (name: String, moduleName: String, text: String)[] = []
+    var mappings: SourceMapping[][] = []
+    var fileMappings: SourceMapping[] = []
     var file: (name: String, moduleName: String)? = none
     let body: TextBuilder = TextBuilder()
     var index: Int = -1
@@ -1132,6 +1166,8 @@ final class RunOutputReader {
     fn endFile() {
         if let opened = file {
             files.append((name: opened.name, moduleName: opened.moduleName, text: body.build()))
+            mappings.append(fileMappings)
+            fileMappings = []
             file = none
             body.clear()
         }
@@ -1140,7 +1176,7 @@ final class RunOutputReader {
     fn endRun() {
         endFile()
         if index >= 0 {
-            runs[index] = RunOutput(messages, files)
+            runs[index] = RunOutput(messages, files, mappings: mappings)
         }
     }
 }

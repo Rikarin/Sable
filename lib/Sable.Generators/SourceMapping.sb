@@ -1,0 +1,134 @@
+module Sable.Generators
+
+/// Where a span of a generated text came from: a span of another file, as
+/// lines and columns there, as Roslyn's `#line` gives. A generator that
+/// writes one text from another (a markup compiler writing Sable) gives
+/// `Output.add` the mappings of the file it writes, so that a diagnostic in
+/// it points at what made it, and a rename or a search for references of a
+/// name it copied reaches the input. A copied span is the origin's text as
+/// it is, so a place in it maps to the same place in the origin; any other
+/// span maps to the whole origin.
+///
+/// The span is in UTF-8 bytes of the generated text; the origin's lines and
+/// columns count from 0, the columns in UTF-16 units, as an editor counts
+/// them. `copied(_:at:from:offset:)` works the origin out of where in the
+/// input the text was copied from. Sable.Syntax's `SourceText` reads them.
+///
+/// ```sable
+/// let input = InputFile { path: "ui/View.axml", text: "<View>\n  <Label text={name}/>\n</View>\n" }
+/// let written = "let x = name\n"
+/// let mapping = SourceMapping.copied(written, at: 8, length: 4, from: input, offset: 22)
+/// assert(mapping.path == "ui/View.axml" && mapping.copied)
+/// assert(mapping.start == 8 && mapping.length == 4)
+/// assert(mapping.line == 1 && mapping.character == 15 && mapping.endLine == 1 && mapping.endCharacter == 19)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct SourceMapping: Sendable {
+    /// Where the span of the generated text starts, in UTF-8 bytes.
+    public let start: Int
+
+    /// How long the span is, in UTF-8 bytes.
+    public let length: Int
+
+    /// The file it came from: an input's `path`, relative to the package.
+    public let path: String
+
+    /// The line of the origin's start, from 0.
+    public let line: Int
+
+    /// The column of the origin's start, from 0, in UTF-16 units.
+    public let character: Int
+
+    /// The line of the origin's end, from 0.
+    public let endLine: Int
+
+    /// The column of the origin's end, from 0, in UTF-16 units.
+    public let endCharacter: Int
+
+    /// Whether the span is the origin's text as it is, line for line and
+    /// column for column.
+    public let copied: Bool
+
+    public init(start: Int, length: Int, path: String, line: Int, character: Int, endLine: Int, endCharacter: Int, copied: Bool = false) {
+        precondition(start >= 0 && length >= 0, "a span of the generated text")
+        precondition(line >= 0 && character >= 0 && endLine >= 0 && endCharacter >= 0, "lines and columns from 0")
+        self.start = start
+        self.length = length
+        self.path = path
+        self.line = line
+        self.character = character
+        self.endLine = endLine
+        self.endCharacter = endCharacter
+        self.copied = copied
+    }
+
+    /// Where the span of the generated text ends, in UTF-8 bytes.
+    public var end: Int => start + length
+
+    /// The span `start..<start + length` of `written`, copied from the
+    /// input's text at the byte `offset`: its origin is the same text there.
+    ///
+    /// ```sable
+    /// let input = InputFile { path: "a.txt", text: "one\ntwo\n" }
+    /// let mapping = SourceMapping.copied("let two = 2", at: 4, length: 3, from: input, offset: 4)
+    /// assert(mapping.line == 1 && mapping.character == 0 && mapping.endCharacter == 3)
+    /// ```
+    public static fn copied(_ written: String, at start: Int, length: Int, from input: InputFile, offset: Int) -> SourceMapping {
+        precondition(start + length <= written.utf8Count, "a span of the text written")
+        let (line, character) = SourceMapping.position(of: offset, in: input.text)
+        let (endLine, endCharacter) = SourceMapping.position(of: offset + length, in: input.text)
+        return SourceMapping(start: start, length: length, path: input.path, line: line, character: character, endLine: endLine, endCharacter: endCharacter, copied: true)
+    }
+
+    /// The line and column, from 0, the column in UTF-16 units, of a byte
+    /// offset of a text; past its end, its end.
+    public static fn position(of offset: Int, in text: String) -> (line: Int, character: Int) {
+        var line = 0
+        var character = 0
+        var at = 0
+        for c in text {
+            if at >= offset {
+                break
+            }
+
+            if c == '\n' {
+                line += 1
+                character = 0
+            } else {
+                character += c.utf16Length
+            }
+
+            at += c.utf8Length
+        }
+
+        return (line: line, character: character)
+    }
+
+    /// As the generator program writes it after the file it is of: the
+    /// fields apart by U+001F, the path flattened as a file's name is.
+    public var written: String {
+        get {
+            return "\(start)\u{1f}\(length)\u{1f}\(line)\u{1f}\(character)\u{1f}\(endLine)\u{1f}\(endCharacter)\u{1f}\(copied ? 1 : 0)\u{1f}\(flattened(path))"
+        }
+    }
+
+    /// One as `written` writes it, or none where it is not one.
+    public static fn read(_ text: String) -> SourceMapping? {
+        let parts = text.split("\u{1f}", maxSplits: 7, omittingEmpty: false)
+        if parts.count != 8 {
+            return none
+        }
+
+        var numbers: Int[] = []
+        for i in 0..<7 {
+            guard let number = try? Int.parse(parts[i]), number >= 0 else {
+                return none
+            }
+
+            numbers.append(number)
+        }
+
+        return SourceMapping(start: numbers[0], length: numbers[1], path: restored(parts[7]), line: numbers[2], character: numbers[3], endLine: numbers[4],
+            endCharacter: numbers[5], copied: numbers[6] == 1)
+    }
+}

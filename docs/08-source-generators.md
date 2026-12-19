@@ -233,6 +233,29 @@ output.error("@json cannot be put on a union")       // the build fails, at the 
 output.warning("'cache' is not written", at: field.location)  // a warning, at the field
 ```
 
+A file written from an input can say where its spans came from, with
+`mappings:`. A `SourceMapping` is a span of the text written (UTF-8 bytes),
+the input's `path`, and where in the input it came from (lines and columns
+from 0, columns in UTF-16 units); `SourceMapping.copied` works that out from
+the byte offset of the input the span was copied from:
+
+```sable
+let name = "Report"   // read from the input, at byte 'offset'
+let before = "public fn shown(_ value: "
+let text = before + name + ") -> Int => 1\n"
+output.add(file: "Views.sb", text, mappings: [
+    SourceMapping.copied(text, at: before.utf8Count, length: name.utf8Count, from: input, offset: offset),
+])
+```
+
+A copied span (`copied: true`) is the input's text as it is: a diagnostic in
+it points at the input, its line and column there, and the language server's
+rename and references of a name in it edit and find it in the input. A span
+not copied maps to its whole origin, for diagnostics alone. A rename whose
+name an input also writes outside every copied span says so, and leaves
+those to be renamed by hand. Sable.Syntax's `SourceText(mappings:)` reads
+the same `SourceMapping`.
+
 A message is reported at the attribute that started the run, unless it says
 `at:` a declaration's, field's, case's or parameter's `location`. A package
 generator's message without `at:` is reported at the first declaration's

@@ -15,6 +15,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.Generators
 import Sable.IO
 import Sable.Syntax
 
@@ -158,8 +159,52 @@ struct PackageGenerators {
     }
 
     /// A file the generators wrote, as the package's runs see it.
-    static fn generatedTree(_ path: String, _ file: GeneratedFile) -> SourceFile {
-        let tree = SourceFile(deferred: BuildScripts.systemSeparators(NativeBuild.fullPath(path)), file.text, file.origin.options, directory: Path.directory(path))
+    /// The mappings of each generated file of this process's runs, by its
+    /// full path: a build compiles the file it reads from there, whose
+    /// diagnostics LibraryGenerators.format maps by them.
+    static let mapped: Mutex<Dictionary<String, SourceMapping[]>> = Mutex([:])
+
+    /// The mappings of a generated file, by its path as a build names it.
+    static fn mappingsOf(_ path: String) -> SourceMapping[] {
+        let full = BuildScripts.systemSeparators(NativeBuild.fullPath(path))
+        return PackageGenerators.mapped.withLock({ all in
+            if let known = all[full] {
+                return known
+            }
+
+            let tail = BuildScripts.systemSeparators(path)
+            for (key, mappings) in all where key.hasSuffix(tail) && key.utf8Count > tail.utf8Count {
+                let before = key.slice(from: key.count - tail.count - 1, to: key.count - tail.count)
+                if before == "/" || before == "\\" {
+                    return mappings
+                }
+            }
+
+            return []
+        })
+    }
+
+    static fn generatedTree(_ path: String, _ file: GeneratedFile, inputs directory: String? = none) -> SourceFile {
+        // An input's path is the package's: the tree's is the full one.
+        var mappings: SourceMapping[] = []
+        if let package = directory {
+            for mapping in file.mappings {
+                let input = BuildScripts.systemSeparators(NativeBuild.fullPath(Path.join(package, mapping.path)))
+                mappings.append(SourceMapping(start: mapping.start, length: mapping.length, path: input, line: mapping.line, character: mapping.character, endLine: mapping.endLine,
+                    endCharacter: mapping.endCharacter, copied: mapping.copied))
+            }
+        }
+
+        let full = BuildScripts.systemSeparators(NativeBuild.fullPath(path))
+        let tree = SourceFile(deferred: full, file.text, file.origin.options, directory: Path.directory(path), mappings: mappings)
+        PackageGenerators.mapped.withLock({ all in
+            if mappings.isEmpty {
+                all.remove(full)
+            } else {
+                all[full] = mappings
+            }
+        })
+
         return tree
     }
 
@@ -479,7 +524,7 @@ final class GeneratorEngine {
         // parsed. Only a build's runs are kept, so only a build needs it.
         var key = ""
         if let keeps = self.keeps {
-            var parts = ["package-generators-1", keeps, name]
+            var parts = ["package-generators-2", keeps, name]
             for generatorSet in visible {
                 parts.append(generatorSet.key)
             }
@@ -502,7 +547,7 @@ final class GeneratorEngine {
             if keeps != none && problems.isEmpty, let known = GeneratorRuns.readPackage(key), !known.files.contains(where: { $0.origin < 0 || $0.origin >= files.count }) {
                 var generated: GeneratedFile[] = []
                 for file in known.files {
-                    generated.append(GeneratedFile(files[file.origin].tree, file.generator, file.name, file.text))
+                    generated.append(GeneratedFile(files[file.origin].tree, file.generator, file.name, file.text, mappings: file.mappings.compactMap({ SourceMapping.read($0) })))
                 }
 
                 result = GenerationResult(files: generated, diagnostics: [])
@@ -527,7 +572,7 @@ final class GeneratorEngine {
                             break
                         }
 
-                        keptFiles.append(KeptPackageFile(origin: index, generator: file.generator, name: file.fileName, text: file.text))
+                        keptFiles.append(KeptPackageFile(origin: index, generator: file.generator, name: file.fileName, text: file.text, mappings: file.mappings.map({ $0.written })))
                     }
 
                     if all {
@@ -551,7 +596,7 @@ final class GeneratorEngine {
             let path = Path.join(Path.join(directory, file.generator), file.fileName)
             PackageGenerators.write(path, file.text)
             written.append((file: file, path: path))
-            let tree = PackageGenerators.generatedTree(path, file)
+            let tree = PackageGenerators.generatedTree(path, file, inputs: pkg.pkg.directory)
             generatedTrees.append(tree)
             if files.contains(where: { $0.isLibrary && $0.tree === file.origin }) {
                 libraryTrees.append(tree)

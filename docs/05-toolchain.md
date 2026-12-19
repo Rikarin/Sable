@@ -236,6 +236,10 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   process's own (`Runtime.watchdog`), so it holds when the harness is run by
   itself too — and not while a debugger is attached.
 - `traps`, or `traps: "text"`: it passes by trapping.
+- `leaks: "why"`: it leaks by design (what a panic `Task.catchingPanic`
+  caught held). Under `SABLE_CHECK_LEAKS` what it leaves alive is reported
+  and does not fail it; leaking nothing does, so that the mark comes off
+  when it is no longer true.
 - `retry: 3`: tried again while it fails, so many times more, in a process of
   its own each time; what is said is how the last went.
 - `skip: "why"`, or `skip(if: condition, "why")`, an expression of where the
@@ -246,7 +250,7 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   type, or its module). `collection: "database"`: not at the same time as
   another of the collection, whatever its suite.
 
-`@suite`, with the same but for `arguments` and `traps`, marks a struct or a
+`@suite`, with the same but for `arguments`, `traps` and `leaks`, marks a struct or a
 class whose instance methods are tests: it is made anew for each, by the
 initialiser whose parameters are all fixtures. What it says is its tests', and
 its tags are added to theirs; what a test says itself wins. (The options are

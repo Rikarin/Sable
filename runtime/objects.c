@@ -810,8 +810,10 @@ static int64_t thread_sum(size_t offset) {
 static bool process_exiting;
 
 // The status a program that leaks under SABLE_CHECK_LEAKS ends with, where
-// it is not 0 (sable_leaks_exit_status, leaks.c): a test's process, which
-// fails for what its test left alive.
+// it is above 0 (sable_leaks_exit_status, leaks.c): a test's process, which
+// fails for what its test left alive. Below 0, the program is to leak, and
+// ends with the negation where it leaves nothing alive: a test that leaks
+// by design ('@test(leaks:)'), which fails where it does not.
 static int leaks_exit_status;
 
 static int64_t live_object_count(void) {
@@ -892,8 +894,15 @@ SABLE_AT_EXIT(sable_report) {
         fprintf(stderr, "sable: peak memory %lld KiB\n", (long long)(peak_memory() / 1024));
     }
 
+    if (!leaked && leaks_exit_status < 0 && tracking_all && !process_exiting) {
+        fflush(stdout);
+        fprintf(stderr, "sable: no object leaked, but the test is marked as one that leaks ('@test(leaks:)'): take the mark off\n");
+        fflush(stderr);
+        _Exit(-leaks_exit_status);
+    }
+
     // As the program exits: with nothing more done, as it was to be.
-    if (leaked && leaks_exit_status != 0) {
+    if (leaked && leaks_exit_status > 0) {
         fflush(stdout);
         fflush(stderr);
         _Exit(leaks_exit_status);

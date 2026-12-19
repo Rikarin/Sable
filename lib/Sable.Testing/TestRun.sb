@@ -22,9 +22,17 @@ fn isDebuggerAttached() -> Bool
 
 // The status the process ends with where it leaks under SABLE_CHECK_LEAKS,
 // not the one it gives (runtime/leaks.c): a test that leaks fails, with the
-// leak's report, as its process ends after it.
+// leak's report, as its process ends after it. Below 0, the process is to
+// leak, and ends with the status's negation where it does not: what a test
+// marked '@test(leaks:)' asks.
 @builtin("leaks_exit_status")
 fn leaksExitStatus(_ status: Int)
+
+// The status for the test about to run alone in this process: one marked as
+// leaking by design must leak, and any other must not.
+fn expectLeaks(of test: TestCase) {
+    leaksExitStatus(test.leaks != none ? -1 : 1)
+}
 
 /// Whether the leak check is on (SABLE_CHECK_LEAKS, not '0'): each test
 /// then has a process to itself, whose leaks are its own.
@@ -133,12 +141,17 @@ async fn runNamed(_ tests: TestCase[]) -> Int {
         Runtime.write(mark)
         Runtime.writeError(mark)
         let begun = Runtime.monotonicNanoseconds()
+        expectLeaks(of: test)
         let outcome = await runOne(test, before: i + 1 < chosen.count ? chosen[i + 1] : none)
         let took = Runtime.monotonicNanoseconds() - begun
         match outcome {
-            case .Passed              => Runtime.writeError("\(endedMark)passed \(took)\n")
-            case .Failed              => Runtime.writeError("\(endedMark)failed \(took)\n")
-            case .Skipped(let reason) => Runtime.writeError("\(endedMark)skipped \(took) \(nameable(reason))\n")
+            case .Passed => Runtime.writeError("\(endedMark)passed \(took)\n")
+            case .Failed => Runtime.writeError("\(endedMark)failed \(took)\n")
+            case .Skipped(let reason) => {
+                // Skipped, it ran nothing that could leak.
+                leaksExitStatus(1)
+                Runtime.writeError("\(endedMark)skipped \(took) \(nameable(reason))\n")
+            }
         }
     }
 
@@ -228,10 +241,14 @@ async fn runAlone(_ name: String, _ tests: TestCase[], _ options: TestOptions) -
                 }
             }
 
+            expectLeaks(of: one)
             match await runOne(one) {
-                case .Passed              => { }
-                case .Failed              => endFailedTest()
-                case .Skipped(let reason) => Runtime.writeError("\(endedMark)skipped 0 \(nameable(reason))\n")
+                case .Passed => { }
+                case .Failed => endFailedTest()
+                case .Skipped(let reason) => {
+                    leaksExitStatus(1)
+                    Runtime.writeError("\(endedMark)skipped 0 \(nameable(reason))\n")
+                }
             }
 
             return 0

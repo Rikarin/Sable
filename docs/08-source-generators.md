@@ -299,8 +299,25 @@ checked the same way:
 - **No conditional compilation.** No `#if` in a generator file. Code that
   depends on the platform belongs in the generated output, behind its own
   `#if`.
-- **Bounded.** Each run is limited in steps. A generator that loops forever
-  stops with S3231 at the attribute that started it.
+- **Bounded.** Each run is limited in steps: 50,000,000 for each declaration
+  it is given, or for the package where a package generator is given none.
+  A generator that loops forever stops with S3231 at the attribute that
+  started it, which says how many steps it ran and what its limit was. A
+  generator whose work grows with the package, such as one that reads many
+  input files, may need more. The package that uses it raises the limit
+  for every generator run over its files, up to 2,147,483,647 for one run:
+
+  ```sable
+  let manifest = Package {
+      name: "ui",
+      version: "1.0.0",
+      generatorInputs: ["components/"],
+      generatorStepLimit: 200_000_000,
+  }
+  ```
+
+  The canonical TOML writes it as `step-limit` under `[generators]`. A run
+  kept from an earlier build (§8.6) is taken whatever the limit.
 - **Total.** A trap, such as an index out of range or a failed `!`, is S3231,
   at the attribute, with the trap's message. The other declarations still
   run.

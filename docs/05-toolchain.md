@@ -4946,6 +4946,14 @@ compiles the runtime and the shim with AddressSanitizer and UBSan, and
 links them with libFuzzer's and the sanitizers' runtimes: it reads no IR,
 so Ubuntu's clang 18 links what LLVM 23 compiled.
 
+**ThreadSanitizer.** `tools/tsan/run.sh` (CI's tsan job) handed the
+printed program to Ubuntu's clang 18 too. `sable build --emit obj
+--sanitize thread` writes the object with what clang's
+`-fsanitize=thread` adds: `sanitize_thread` on each function and, after
+the pipeline, `tsan-module` and `function(tsan)`
+(`LlvmCompile.compileForThreadSanitizer`); clang compiles the runtime with
+the sanitizer and links the two.
+
 **Trampolines (#1233).** `SableLlvmDIBuilderCreateTrampoline` in the shim
 is `LLVMDIBuilderCreateFunction` with a trampoline's target
 (`targetFuncName`, `DW_AT_trampoline`), which no C API sets and which

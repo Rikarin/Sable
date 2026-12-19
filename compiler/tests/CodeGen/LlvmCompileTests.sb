@@ -11,6 +11,7 @@ import Compiler.Syntax
 import Sable.Interop
 import Sable.IO
 import Sable.Testing
+import Sable.Text
 
 /// A glibc system's files as Ubuntu 24.04 lays them out for x86-64.
 let ubuntu = LinuxLinkFiles(
@@ -277,4 +278,31 @@ fn aStackProbeByCallIsDroppedFromForeignBitcode() throws {
     let built = LlvmCompile.compile(EmittedIr(runtime()), object, options, unit: "runtime", foreign: true)
     expect(built.succeeded, built.output)
     expect(File.exists(object))
+}
+
+/// 'sable build --emit obj --sanitize thread': each function the object
+/// defines is marked sanitize_thread and ThreadSanitizer's passes run after
+/// the pipeline, as clang's -fsanitize=thread does to C: its memory is
+/// reached through '__tsan_*' and each function says it entered.
+@test
+fn anObjectForThreadSanitizerIsInstrumented() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("x86_64-unknown-linux-gnu")
+    options.optLevel = "1"
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    bigFrame(n, "f", probe: "inline-asm")
+    let object = Path.join("\(root.path)", "program.o")
+    let built = LlvmCompile.compileForThreadSanitizer(EmittedIr(n), object, options, unit: "program")
+    require(built.succeeded, built.output)
+    let bytes = try File.readBytes(object)
+    let names = String.fromUtf8Lossy(bytes)
+    expect(names.contains("__tsan_func_entry"), "no __tsan_func_entry")
+    expect(names.contains("tsan.module_ctor") || names.contains("__tsan_init"), "no __tsan_init")
 }

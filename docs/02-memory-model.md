@@ -151,7 +151,9 @@ ARC leaks cycles. Sable does three things about it:
    `leak-check`, under which `sable run` sets it), a program keeps every live
    object in a set, and one that ends with objects alive lists them by type
    with the reference cycles among them (docs/06 §6.2); `Heap.watch { … }`
-   reports the same of what a block made. There is no `sable check --leaks`:
+   reports the same of what a block made. Under it `sable test` runs each
+   test (each case of one too) in a process of its own, and a test whose
+   process ends with objects alive fails, with that list as its report. There is no `sable check --leaks`:
    the check is of a run, not of the source. No background collector ships in
    release builds; optional cycle collection is a library (`Sable.Collections.Cycles`)
    for programs that genuinely need it.

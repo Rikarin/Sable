@@ -809,6 +809,11 @@ static int64_t thread_sum(size_t offset) {
 // The program ended by Process.exit: what it left alive is no leak.
 static bool process_exiting;
 
+// The status a program that leaks under SABLE_CHECK_LEAKS ends with, where
+// it is not 0 (sable_leaks_exit_status, leaks.c): a test's process, which
+// fails for what its test left alive.
+static int leaks_exit_status;
+
 static int64_t live_object_count(void) {
     return thread_sum(offsetof(SableThread, allocations)) - thread_sum(offsetof(SableThread, gone_objects));
 }
@@ -867,7 +872,8 @@ SABLE_AT_EXIT(sable_report) {
     forget_immortal_reach();
 
     int64_t live_objects = live_object_count();
-    if (live_objects != 0 && !process_exiting && tracking_all) {
+    bool leaked = live_objects != 0 && !process_exiting && tracking_all;
+    if (leaked) {
         fflush(stdout);
         fprintf(stderr, "sable: %lld object(s) leaked\n", (long long)live_objects);
         report_leaks();
@@ -884,5 +890,12 @@ SABLE_AT_EXIT(sable_report) {
         report_frames();
         report_epochs();
         fprintf(stderr, "sable: peak memory %lld KiB\n", (long long)(peak_memory() / 1024));
+    }
+
+    // As the program exits: with nothing more done, as it was to be.
+    if (leaked && leaks_exit_status != 0) {
+        fflush(stdout);
+        fflush(stderr);
+        _Exit(leaks_exit_status);
     }
 }

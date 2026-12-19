@@ -8,6 +8,7 @@ module Main
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 
 /// What a package's generators wrote, as trees, and what they reported, by
@@ -109,12 +110,26 @@ final class LanguageProject {
     /// dependency its library's sources.
     var claims: String? = none
 
+    /// The project a file outside every package is compiled as when the
+    /// editor has it read with this package (the 'scratches' setting,
+    /// #1215): on its own, with the package's library and dependencies,
+    /// as 'sable repl' in the package reads an entry. None for a package
+    /// whose files cannot be read so.
+    var scratch: ((String) -> LanguageProject)? = none
+
     init(_ name: String, _ directory: String, _ features: String[], _ dependencies: LanguageProjectFile[]) {
         self.name = name
         self.directory = directory
         self.features = features
         self.dependencies = dependencies
     }
+}
+
+/// A project made for a file read with a package, and what the file is
+/// parsed with: the package's options.
+struct ScratchProject {
+    let project: LanguageProject
+    let options: ParseOptions
 }
 
 /// The packages of the workspace folder, and which one a file is in: the
@@ -148,9 +163,19 @@ final class ProjectLayout {
     /// What a file in no package is parsed with.
     let looseOptions: ParseOptions
 
-    init(_ projects: LanguageProject[], _ targets: Dictionary<String, AnalysisTarget> = [:]) {
+    /// The files outside every package that the editor has read with one
+    /// (the 'scratches' setting, #1215): by the full path of the file or of
+    /// a directory holding them, the full path of the package's directory.
+    let scratches: Dictionary<String, String>
+
+    /// The projects made for those files, by the file's full path, as they
+    /// are asked for: the loop and the analyses' threads ask.
+    let scratchProjects: Mutex<Dictionary<String, ScratchProject>> = Mutex([:])
+
+    init(_ projects: LanguageProject[], _ targets: Dictionary<String, AnalysisTarget> = [:], scratches: Dictionary<String, String> = [:]) {
         self.projects = projects
         self.targets = targets
+        self.scratches = scratches
         looseOptions = targets[ProjectLayout.loose]?.applied(to: LspWorkspace.options) ?? LspWorkspace.options
         for project in projects {
             let directory = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(project.directory))
@@ -185,7 +210,78 @@ final class ProjectLayout {
             }
         }
 
-        return none
+        return scratchOf(given)?.project
+    }
+
+    /// The project a file outside every package is compiled as, when the
+    /// editor has it read with a package of the workspace: the deepest
+    /// path given that holds it names the package. Made once for each file.
+    fn scratchOf(_ path: String) -> ScratchProject? {
+        if scratches.isEmpty {
+            return none
+        }
+
+        let file = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(path))
+        if let made = scratchProjects.withLock({ $0[file] }) {
+            return made
+        }
+
+        var chosen: (root: String, package: String)? = none
+        for (root, package) in scratches {
+            if file == root || (file + LspWorkspace.separator).hasPrefix(root + LspWorkspace.separator) {
+                if chosen == none || root.utf8Count > chosen!.root.utf8Count {
+                    chosen = (root: root, package: package)
+                }
+            }
+        }
+
+        guard let wanted = chosen, let entry = entries.first(where: { entry in
+            entry.project.package == none && !entry.project.isDependency && entry.project.scratch != none
+                && LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(entry.project.directory)) == wanted.package
+        }), let make = entry.project.scratch else {
+            return none
+        }
+
+        let made = ScratchProject(project: make(file), options: entry.options)
+        return scratchProjects.withLock({ known in
+            if let earlier = known[file] {
+                return earlier
+            }
+
+            known[file] = made
+            return made
+        })
+    }
+
+    /// The project a compilation is of, by its key: a package's, a
+    /// binary's or a file's read with a package.
+    fn project(_ key: String) -> LanguageProject? {
+        if let found = projects.first(where: { $0.directory == key }) {
+            return found
+        }
+
+        return scratchProjects.withLock({ $0[key] })?.project
+    }
+
+    /// Every project, those made for files read with a package after the
+    /// rest.
+    var allProjects: LanguageProject[] {
+        get {
+            var all = projects
+            var made: ScratchProject[] = []
+            scratchProjects.withLock({ known in
+                for (_, each) in known {
+                    made.append(each)
+                }
+            })
+
+            made.sort(by: { compareText($0.project.directory, $1.project.directory) < 0 })
+            for each in made {
+                all.append(each.project)
+            }
+
+            return all
+        }
     }
 
     /// Which compilation a file is in: its package's directory, or 'loose'.
@@ -205,7 +301,7 @@ final class ProjectLayout {
             }
         }
 
-        return looseOptions
+        return scratchOf(given)?.options ?? looseOptions
     }
 
     /// What a compilation's files are parsed with ('ProjectLayout.loose'
@@ -217,11 +313,8 @@ final class ProjectLayout {
             }
         }
 
-        return looseOptions
+        return scratchProjects.withLock({ $0[key] })?.options ?? looseOptions
     }
-
-    /// The same packages, analysed for these targets.
-    fn with(targets: Dictionary<String, AnalysisTarget>) -> ProjectLayout => ProjectLayout(projects, targets)
 
     /// What a package's file is parsed with: its features, and the
     /// attributes its generators take (docs/08), for the machine given.

@@ -578,7 +578,8 @@ through it, as through a sender kept by hand. With
 any header read (an umbrella's), or only some messages of a class:
 `NSColor.colorWithRed` (by the method's name or the selector),
 `-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a name no
-class, protocol or message has is an error, and a class
+class, protocol or message has is an error, a message named that cannot be
+bound (one of variable arguments) a warning that says why, and a class
 not bound is a `RawPtr<Opaque>` where a message takes or returns one. An
 object that may be null (`_Nullable`, `nullable`, `__nullable`) is optional,
 `NSColor?`, sent as null where it is `none` and `none` where null comes back;

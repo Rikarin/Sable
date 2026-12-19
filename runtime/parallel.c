@@ -216,6 +216,8 @@ int64_t sable_thread_new(const SableString *name, int64_t stack_size, int64_t pr
 
 static void os_thread_release(OsThread *thread) {
     if (__atomic_sub_fetch(&thread->references, 1, __ATOMIC_ACQ_REL) == 0) {
+        mutex_destroy(&thread->lock);
+        condition_destroy(&thread->changed);
         free(thread->name);
         free(thread);
     }
@@ -449,6 +451,8 @@ int64_t sable_thread_block_new(void) {
 
 static void block_release(TaskBlock *block) {
     if (__atomic_sub_fetch(&block->references, 1, __ATOMIC_ACQ_REL) == 0) {
+        mutex_destroy(&block->lock);
+        condition_destroy(&block->condition);
         free(block);
     }
 }

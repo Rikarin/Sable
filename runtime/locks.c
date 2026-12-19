@@ -63,15 +63,22 @@ void *sable_lock_new(void) {
     return room + LOCK_ROOM;
 }
 
+static void timed_waiters_free(TimedWaiters *waiters) {
+    mutex_destroy(&waiters->lock);
+    condition_destroy(&waiters->freed);
+    free(waiters);
+}
+
 static void timed_free(void *mutex) {
     TimedWaiters *waiters = *timed_slot(mutex);
     if (waiters != NULL) {
-        free(waiters);
+        timed_waiters_free(waiters);
     }
 }
 
 void sable_lock_free(void *mutex) {
     timed_free(mutex);
+    mutex_destroy(mutex);
     sable_raw_free((char *)mutex - LOCK_ROOM);
 }
 
@@ -193,6 +200,7 @@ void *sable_condition_new(void) {
 }
 
 void sable_condition_free(void *condition) {
+    condition_destroy(condition);
     free(condition);
 }
 
@@ -290,6 +298,10 @@ void sable_rwlock_free(void *pointer) {
     }
 
     timed_free(&lock->exclusive);
+    mutex_destroy(&lock->inner);
+    condition_destroy(&lock->readers_go);
+    condition_destroy(&lock->writer_goes);
+    mutex_destroy(&lock->exclusive);
     sable_raw_free(lock);
 }
 
@@ -468,7 +480,7 @@ static TimedWaiters *timed_waiters(void *mutex) {
         return made;
     }
 
-    free(made);
+    timed_waiters_free(made);
     return waiters;
 }
 #endif

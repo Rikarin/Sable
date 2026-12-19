@@ -192,6 +192,11 @@ SABLE=$PINNED tools/bench/locks.py --base "$SABLE_0_16_0" --side 14-128-16
 gh workflow run benchmarks.yml --ref <branch> -f only=locks     # on CI's processors
 ```
 
+Other numbers change when a thread sleeps, and so which of a lock's sleeps
+and wakes meet: `tools/bench/rw-lock-churn.sb` makes RwLocks one after
+another with readers sleeping for writers, and fails a run that hangs. Run it
+a few hundred times after such a change (#1249 hung once in some 75 runs).
+
 ## Adding one
 
 Make `library/<name>/<name>.sb`, a module with a `@bench` function that takes a

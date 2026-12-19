@@ -127,6 +127,7 @@ int64_t sable_fs_watch(const SableString *path, bool recursive) {
     if (watch->source == 0) {
         // No reactor: WASI.
         error->kind = FILE_ERROR_UNSUPPORTED;
+        mutex_destroy(&watch->reading);
         free(watch);
         return 0;
     }
@@ -137,6 +138,7 @@ int64_t sable_fs_watch(const SableString *path, bool recursive) {
     if (watch->state == NULL) {
         io_source_close(watch->source);
         watch_events_free(watch->first);
+        mutex_destroy(&watch->reading);
         free(watch);
         return 0;
     }
@@ -150,6 +152,7 @@ int64_t sable_fs_watch(const SableString *path, bool recursive) {
             error->kind = FILE_ERROR_OTHER;
             watch_close(watch->state);
             watch_events_free(watch->first);
+            mutex_destroy(&watch->reading);
             free(watch);
             return 0;
         }
@@ -218,5 +221,6 @@ void sable_fs_unwatch(int64_t handle) {
     io_source_close(watch->source);
     watch_close(watch->state);
     watch_events_free(watch->first);
+    mutex_destroy(&watch->reading);
     free(watch);
 }

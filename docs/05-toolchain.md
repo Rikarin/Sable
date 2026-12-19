@@ -3515,12 +3515,14 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 to 8 built)
+## 5.8 LLVM in the compiler (a design, its stages 2 to 9 built)
 
 *Issue #926. Since stage 8 the compiler builds every module through LLVM's
 C API, in memory, and optimises, writes and links it in its own process
-through sable-llvm (below, "Stage 8"); clang still compiles the runtime's
-and a package's C (stage 9). What follows "Stage 8" in this section
+through sable-llvm (below, "Stage 8"); since stage 9 a release ships the
+runtime as bitcode, and clang compiles only a package's own C, a runtime
+for a target nothing was shipped for, and the C of a fuzz build (below,
+"Stage 9"). What follows "Stage 8" in this section
 describes the stages that led there; where it speaks of the text
 implementation, of `SABLE_LLVM`, of `NativeSplit`, of the prototype or of
 `tools/llvm/compare-ir.py`, those are gone. Numbers are from one
@@ -4836,15 +4838,128 @@ to differ in spelling only; a check of an attribute on a `define` now
 reads its group. `native-tests.sb`'s case of a module in four parts
 checks instead that no clang is handed IR.
 
-**Not done.** CI's fuzz job hands the printed harness to Ubuntu's clang
-18, which cannot read LLVM 23's IR: it needs the sanitizer passes in
-process or a newer clang. The link's `-v` no longer shows lld's
-arguments. macOS's link and archives have not been run.
+**Not done.** CI's fuzz job handed the printed harness to Ubuntu's clang
+18, which cannot read LLVM 23's IR (done in stage 9, #1234). The link's
+`-v` no longer shows lld's arguments. macOS's link and archives have not
+been run.
+
+### Stage 9: the runtime shipped, clang only for C
+
+Built (#926). A program with no C of its own is built, at every level and
+profile, with no C compiler on the machine.
+
+**What the release ships.** The runtime's C is compiled once, on the
+machine that packages the release, into bitcode before any of LLVM's
+passes (`clang -c -emit-llvm -O2 -Xclang -disable-llvm-passes
+-fvisibility=hidden`, `-fPIC` for ELF, the target's flags), one module a
+profile (minimal, standard, full), so that the front end emits what an
+optimised build needs (lifetimes, type-based alias information, no
+`optnone`) and every variant is made from it. They are entries of the
+release's prebuilt build cache (`cache/` beside `sable`), warmed by `sable
+cache warm --into` as `tools/release/package.sh` packages it, with the
+dev and release profiles' runtimes compiled from them and the standard
+library's archive (`NativeBuild.runtimeBitcode`, kind `runtime-bitcode`).
+Their key is the runtime's source and the flags, not the clang that made
+them (`shipped`): bitcode is read by its LLVM or a newer one, so the
+packaging machine's clang must be of LLVM 23 or older. On Windows,
+compiler-rt's builtins (`clang_rt.builtins-<arch>.lib`, 128-bit division,
+F16) are copied from that clang into `lib/` beside `sable`, where a link
+takes them from (`NativeBuild.windowsBuiltins`). On win-x64 the three
+profiles' bitcode is 2.3 MB (433, 937 and 945 KB), the dev and release
+runtimes 1.7 and 2.0 MB, the cache in all 13 MB. The install scripts no
+longer ask for clang: they say where the system's C library is missing
+(glibc's start files, macOS's SDK, the Windows SDK), which a link needs.
+
+**How the compiler uses it.** Every runtime a build links (each level,
+`-Os`/`-Oz`, ThinLTO or LTO bitcode, sections, alignment, a profile's
+stubs) is compiled in the process from that bitcode
+(`LlvmCompile.compile(foreign: true)`, `prepareForeign`): the target's
+triple and data layout as LLVM gives them, each function's processor and
+features the target's (`NativeTarget.processor`), keeping those a
+function asks for of its own (`__attribute__((target))`) beyond the
+module's common ones, and the level's attributes and alignment. Its key
+names the library (`llvm=sable-llvm 23.1.5`), not clang. What a smaller
+profile leaves out is stubbed from the full profile's bitcode and the
+smaller one's, read in one context (`RuntimeProfiles.absentStubs`); a
+plugin host's table of the runtime's symbols is read from the bitcode and
+built through the API (`NativeBuild.pluginHostModule`).
+
+**Where clang still compiles it.** Where nothing shipped matches — for a
+target the release has no bitcode for (another platform, WebAssembly, the
+browser, a `--sysroot` of one's own), or where `SABLE_LIBRARY_SOURCE`
+names a checkout whose `runtime/` differs from the one shipped — clang
+makes the bitcode once, kept in the build cache under a key that names
+that clang (`cc=`). Without clang the build says so before compiling
+anything (`NativeBuild.missingRuntimeCompiler`): "the runtime is not
+shipped compiled for <triple> with this compiler …, and compiling it
+needs a C compiler".
+
+**What no longer asks clang.** The target's description
+(`NativeTarget.describe`): its triple normalised by LLVM
+(`LLVMNormalizeTargetTriple`) and, for Apple's systems, written as
+clang's driver writes it (`arm64`, the version in three parts,
+`NativeTarget.asClangWritesIt`), its data layout from a target machine
+(`LLVMCreateTargetDataLayout`), and its processor and features from a
+table of what clang 23's driver gives each target by default, checked
+against `clang -###` for each. The host's triple is the compiler's own.
+`clang --version` keys no cache but those of what clang compiles (a
+package's C, the runtime made locally, a fuzz build), nor decides a
+thunk's prologue (LLVM 23 is the compiler's). `requires: clang:<major>`
+is gone from the compiler tests' runner: the LLVM that optimises is the
+compiler's. Linux's link finds glibc's start files itself (`LinuxLinkFiles`)
+before asking clang whether it can link bitcode.
+
+**`sable fuzz` (#1234).** The harness is compiled in the process at `-O1`
+with what clang's `-fsanitize=fuzzer,address` adds: `sanitize_address`
+and `optforfuzzing` on each function, every frame pointer kept, and after
+the pipeline SanitizerCoverage (`sancov-module`: edges with indirect
+calls, inline 8-bit counters, the table of blocks, traced comparisons,
+the stack's depth on Linux) and AddressSanitizer (`asan`, use after scope
+checked), their options given to LLVM once a process
+(`LlvmCompile.askSanitizers`), as clang's BackendUtil runs them. clang
+compiles the runtime and the shim with AddressSanitizer and UBSan, and
+links them with libFuzzer's and the sanitizers' runtimes: it reads no IR,
+so Ubuntu's clang 18 links what LLVM 23 compiled.
+
+**Trampolines (#1233).** `SableLlvmDIBuilderCreateTrampoline` in the shim
+is `LLVMDIBuilderCreateFunction` with a trampoline's target
+(`targetFuncName`, `DW_AT_trampoline`), which no C API sets and which
+cannot be set after: a subprogram without one is made without the
+operand, and a definition's is distinct. The compiler loads it where the
+library has it, as `SableLlvmTargetMachine2`, and makes each witness
+thunk's subprogram with it; 23.1.5-1 has neither. A sable-llvm release
+built from this shim (`tools/llvm/shim.cpp`, exported by `link.sh` as
+every `SableLlvm*` is) for the four hosts, pinned in
+`tools/llvm/release.txt`, makes `a-witness-thunk-is-stepped-through-whatever-the-llvm`
+pass and lets #1224's workarounds go: built by `link.sh` against
+apt.llvm.org's LLVM 23.1.8 in an Ubuntu container, the shim exported it,
+and with that library the case and the rest of
+`debugger-formatter-tests.sb` passed (14 passed, 40 skipped for want of a
+debugger there).
+
+**Tried.** On Windows, a package made by `package.sh` built a program
+at every level, profile, `--plugin-host`, a static library and a DLL with
+no clang on `PATH` and `CC` naming none. On Linux, in an Ubuntu 24.04
+container with glibc's and GCC's start files and no C compiler, linker or
+archiver at all (none of `clang`, `gcc`, `cc`, `ld`, `ar` there), the
+package installed by `install.sh` built and ran `sable new`'s package in
+the dev and release profiles and built each of `examples/`' fifteen
+single-file programs at `-g`, `-O2` and `-O3`. A 20-second `sable fuzz`
+found a planted four-byte input on Windows (clang 23); in an Ubuntu
+container with its clang 18, as `fuzz.yml` has it, the build linked and
+ran (libFuzzer loaded the harness's counters and table, 750,000 runs,
+coverage 122) but found no input in its 20 seconds.
+
+**Not done.** macOS's runtime is shipped by the macOS package as the
+others are, but no Mac ran it. A release for another host's targets
+(`sable target add`) still needs clang to make their runtime.
+`fuzz.yml` has not been dispatched on the branch.
 
 ### Stages
 
 Each is an issue. Since stage 8 a build, CI and a release use LLVM's
-library; until stage 9 clang still compiles the runtime.
+library; since stage 9 a release ships the runtime, and clang compiles
+only C a package brings.
 
 | # | What | Risk | Gain | Done when |
 |---|---|---|---|---|
@@ -4856,7 +4971,7 @@ library; until stage 9 clang still compiles the runtime.
 | 6 (built; hot programs, plugins and patches stay text) | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 (built but for WebAssembly's link; Linux's link tried only in Docker, macOS's written and never run) | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
 | 8 (built; macOS untried) | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |
-| 9 | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |
+| 9 (built; macOS untried) | The runtime compiled in the release; a C compiler only for C sources, said plainly; `requires: clang:<major>` gone | variants missed | no clang to install | programs build on a clean Windows, Linux and macOS |
 
 Stages 2–5 can be done without 1, and are worth keeping if 1 fails.
 

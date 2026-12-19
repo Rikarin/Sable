@@ -217,7 +217,10 @@ let manifest = Package {
 }
 ```
 
-Each input is given as its path relative to the package and its text. This
+Each input is given as its path relative to the package and its text, whole:
+every byte of it, line endings and control characters as they are in the file
+(a file that is not UTF-8 is read as the runtime reads one, each ill-formed
+sequence as U+FFFD). This
 gives a generator data from outside the program without breaking §8.5,
 because the files' contents are part of its input and its cache key. A listed
 file that does not exist is a manifest error.

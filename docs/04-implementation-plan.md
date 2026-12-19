@@ -3177,7 +3177,7 @@ member at a time.
   declaration, conforming extensions and `@derive`; subtypes in the
   workspace). Quick fixes for the lints: what each message suggests (`_` before
   an unused name, a parameter renamed keeping its label, the import removed,
-  `let` for `var`) and `@allow(lint)` on the declaration. Quick fixes for the
+  `let` for `var`) and a `// sable:allow lint` comment (#1216). Quick fixes for the
   compiler's own errors: `try` before a call that can throw, a match's missing
   cases, a stub of each requirement a type lacks (the bodies `unreachable()`,
   which `Sable.Core` now has: a trap of type `Never`), the import of a module —
@@ -3388,8 +3388,8 @@ loaded in any test.
   takes their modules (`--no-package` for a session without).
 - **Lints** (`src/Sable.Symbols/Lints/`): `Lint` over a file's
   `SemanticModel` and bound bodies, `LintConfiguration` (levels by name,
-  `fromTable` for a manifest's levels), `@allow(name)`/`@warn(name)` on any
-  declaration, unknown names reported (S3399). Five lints, S3300-S3304:
+  `fromTable` for a manifest's levels), `// sable:allow name` comments
+  (#1216), unknown names reported (S3399). Five lints, S3300-S3304:
   `unused_local`, `unused_parameter` (not for overrides or protocol
   requirements), `unused_import`, `var_never_mutated`, `shadowed_parameter`.
   Unreachable code is already the compiler's warning S6005. Entry point

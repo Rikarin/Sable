@@ -145,7 +145,8 @@ ARC leaks cycles. Sable does three things about it:
    node, a component's own build beside the builder holding the component) is
    marked `@sideways`, and is no step of a way round. Where the objects do
    form a cycle and code breaks it, the reference that code empties is marked
-   `@allow(reference_cycle)`, and only the ways round through it are allowed.
+   `// sable:allow reference_cycle`, and only the ways round through it are
+   allowed.
 3. **The leak check** — run with `SABLE_CHECK_LEAKS=1` set (or a profile's
    `leak-check`, under which `sable run` sets it), a program keeps every live
    object in a set, and one that ends with objects alive lists them by type

@@ -884,7 +884,7 @@ declaration (a library file shown as a copy under the temporary
 directory), type definition, references, document highlights, prepare
 rename and rename, the outline, workspace symbols, folding and selection
 ranges and semantic tokens; the lints (once a file has no errors of its own) and code
-actions: a lint's fix and its '@allow', an error's carried fixes, the import
+actions: a lint's fix and its '// sable:allow', an error's carried fixes, the import
 of a module (the library's index, `LibraryIndex.cs`, built the first time a
 fix asks) and a call's label, and `source.fixAll`; the `sable.fixAll`
 command, which waits for the client's `workspace/applyEdit` answer (what

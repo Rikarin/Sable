@@ -893,11 +893,13 @@ let manifest = Package {
 - `lints:` sets each lint's level by its name, as `sable lint --list` names
   them: `"allow"`, `"warn"`, `"error"` or `"deny"` (the same as `"error"`),
   over the lint's default and the workspace's shared levels (§5.2.3), with
-  `@allow(...)`, `@warn(...)` and `@deny(...)` over it in the code, on a
-  declaration or a local (§5.7). `sable check`,
+  the comments `// sable:allow`, `// sable:warn` and `// sable:deny` over it
+  in the code, for a line, a statement or declaration, or a file (§5.7).
+  `sable check`,
   `lint`, `fix`, `build` and the language server read them. A name the
   compiler has no lint by, or a level there is not, is an error at its line,
-  as S3399 is for `@allow`; the editor completes the names and the levels.
+  as S3399 is for `// sable:allow`; the editor completes the names and the
+  levels.
 - What `sable publish` does with the package is said in it too:
   `readme: "README.md"` (a file inside the package, always published, an
   error at publish if it is missing); `keywords:` (at most five, lower-case,
@@ -3674,7 +3676,15 @@ the declarations but cannot read, write or run anything.
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always
   fatal), `warn` (default on), `allow` (opt in). Configured per package by
   the manifest's `lints:` (and for a workspace's members by its `shared:`,
-  §5.2.3), with `@allow(...)` / `@warn(...)` attributes for local override.
+  §5.2.3), and in the code by a comment the lints read (#1216):
+  `// sable:allow <lint>[, <lint>]` at the end of a line covers the reports
+  that start on that line; on a line of its own, the statement or
+  declaration after it; `// sable:allow-file <lint>` among a file's first
+  comments, before `module`, the whole file. `sable:warn` and `sable:deny`
+  (an error) are written the same, to raise a lint's level. The innermost
+  wins: a line's over a statement's, a statement's over the one around it,
+  any over the file's. A name no lint has is S3399. The editor's quick fix
+  writes the comment for the line, the declaration or the file.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
 - `sable lint` runs the lints without the rest of the check, and

@@ -2,8 +2,9 @@ module Main
 
 // src/Sable.LanguageServer/CodeActions.cs: 'textDocument/codeAction', quick
 // fixes for what the lints report — the fix each one's message suggests,
-// and turning the lint off for the declaration with '@allow'. Those of the
-// older lints are worked out from the text alone; any other lint's are the
+// and turning the lint off with a '// sable:allow' comment, for the line,
+// the declaration or the file (#1216). Those of the older lints are worked
+// out from the text alone; any other lint's are the
 // fixes it carried when it ran over the document's compilation. The
 // compiler's own errors get the fixes they carry ('try', a match's missing
 // cases, a protocol's stubs), an import for a name no module in scope
@@ -138,9 +139,17 @@ extension LanguageServer {
                 }
             }
 
+            // Suppressed here (#1216): on the line, in the declaration, in the file.
+            if let allow = LanguageServer.allowOnLine(document, span, lintNamed) {
+                actions.append(LanguageServer.action(document, "Allow '\(lintNamed)' on this line", diagnostic, [allow], false))
+            }
+
             if let allow = LanguageServer.allowOf(document, span, lintNamed) {
                 actions.append(LanguageServer.action(document, "Allow '\(lintNamed)' in this declaration", diagnostic, [allow], false))
             }
+
+            actions.append(LanguageServer.action(document, "Allow '\(lintNamed)' in this file", diagnostic,
+                [LanguageServer.textEdit(document, TextSpan(start: 0, length: 0), "// sable:allow-file \(lintNamed)\n")], false))
         }
 
         actions.append(contentsOf: refactorings)
@@ -311,7 +320,36 @@ extension LanguageServer {
         return found
     }
 
-    /// '@allow(lint)' on its own line before the declaration around a span.
+    /// '// sable:allow lint' at the end of the line a span starts on; none
+    /// where the line ends with a comment already.
+    static fn allowOnLine(_ document: LspDocument, _ span: TextSpan, _ lint: String) -> JsonValue? {
+        guard var token = document.file.root.token(at: span.start) else {
+            return none
+        }
+
+        while !token.trailingTrivia.contains(where: { ($0.kind as SableKind) == .NewLineTrivia }), let next = token.next,
+            !next.leadingTrivia.contains(where: { ($0.kind as SableKind) == .NewLineTrivia }), (next.kind as SableKind) != .EndOfFile {
+            token = next
+        }
+
+        var end = token.span.end
+        for each in token.trailingTrivia {
+            let kind = each.kind as SableKind
+            if kind == .LineCommentTrivia || kind == .BlockCommentTrivia {
+                return none
+            }
+
+            if kind == .NewLineTrivia {
+                break
+            }
+
+            end = each.span.end
+        }
+
+        return LanguageServer.textEdit(document, TextSpan(start: end, length: 0), " // sable:allow \(lint)")
+    }
+
+    /// '// sable:allow lint' on its own line before the declaration around a span.
     static fn allowOf(_ document: LspDocument, _ span: TextSpan, _ lint: String) -> JsonValue? {
         guard let declaration = SemanticModel.findMember(document.file.root, span.start) else {
             return none
@@ -325,7 +363,7 @@ extension LanguageServer {
             indent = " ".repeated(position.character)
         }
 
-        return LanguageServer.textEdit(document, TextSpan(start: start, length: 0), "@allow(\(lint))\n\(indent)")
+        return LanguageServer.textEdit(document, TextSpan(start: start, length: 0), "// sable:allow \(lint)\n\(indent)")
     }
 
     /// The line an import goes on: after the last import, or the module

@@ -4561,7 +4561,8 @@ stage 6 hands clang.
 the target's processor and features on each function it defines where the
 runtime may be inlined into it (a function with features of its own keeps
 them, before the target's), `uwtable` on Linux and Windows,
-`"frame-pointer"="non-leaf"` on macOS, `optsize` and `minsize` at `-Os` and
+Apple's frame pointers as clang 23's driver asks (`"frame-pointer"`
+`"non-leaf-no-reserve"` on arm64, `"all"` on x86_64), `optsize` and `minsize` at `-Os` and
 `-Oz`, a function's alignment where the build aligns code, the `PIC Level`
 module flag where the build is `-fPIC`, `source_filename` the unit's name,
 and an unoptimised Windows program's functions external, which a backtrace
@@ -4587,7 +4588,7 @@ compiler's error rather than an object with no debug information.
 | Loop alignment | `-falign-loops=32` at -O2, -O3 | `-align-loops=32` through `LLVMParseCommandLineOptions`, once a process |
 | ThinLTO's summary | `-flto=thin` | `SableLlvmThinBitcode` |
 | Code model | the target's default (small) | the same, unset |
-| Frame pointers | none asked but macOS's `non-leaf` | `"frame-pointer"="non-leaf"` on macOS's functions |
+| Frame pointers | Apple's: `-mframe-pointer=non-leaf-no-reserve` on arm64, `all` on x86_64 | `"frame-pointer"` the same on macOS's and iOS's functions (`LlvmCompile.appleFramePointers`) |
 
 What neither the C API nor sable-llvm 23.1.5-1's shim sets, and so
 differs from clang's object: `UseInitArray`, `EmitAddrsig` (no
@@ -4883,6 +4884,14 @@ profile leaves out is stubbed from the full profile's bitcode and the
 smaller one's, read in one context (`RuntimeProfiles.absentStubs`); a
 plugin host's table of the runtime's symbols is read from the bitcode and
 built through the API (`NativeBuild.pluginHostModule`).
+
+**Xcode's bitcode.** The runtime's bitcode made locally on a Mac is Apple
+clang's, which asks a function with a big frame to probe its stack by
+calling `__chkstk_darwin` (`"probe-stack"="__chkstk_darwin"`). LLVM's own
+AArch64 cannot ("LLVM ERROR: Unsupported stack probing method", CI's first
+macOS run); LLVM's clang 23 asks for no probe on any target but with
+`-fstack-clash-protection` (`"inline-asm"`), so `prepareForeign` drops a
+probe by call from every function it reads, as clang 23 compiles C.
 
 **Where clang still compiles it.** Where nothing shipped matches — for a
 target the release has no bitcode for (another platform, WebAssembly, the

@@ -222,3 +222,59 @@ fn aTargetIsDescribedByLlvm(_ triple: String, _ layout: String, _ cpu: String) {
 fn anAppleTripleIsWrittenAsClangWritesIt(_ normalised: String, _ written: String) {
     expect(NativeTarget.asClangWritesIt(normalised) == written, NativeTarget.asClangWritesIt(normalised))
 }
+
+/// A function of 64 KB of frame, which hands its frame to 'use' (so that
+/// the frame stays), its stack probed as "probe-stack" says.
+fn bigFrame(_ n: LlvmNative, _ name: String, probe: String) {
+    let c = n.c
+    let use = "use".withCString { c.getNamedFunction(n.llvmModule, $0.pointer) }
+    let useType = c.functionType(n.void, n.list([n.pointer]), 1, 0)
+    let used = use.isNull ? "use".withCString { c.addFunction(n.llvmModule, $0.pointer, useType) } : use
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, c.functionType(n.void, n.list([]), 0, 0)) }
+    c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.Named("probe-stack", probe)))
+    c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.Named("stack-probe-size", "4096")))
+    let block = "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    c.appendExistingBasicBlock(function, block)
+    let builder = c.createBuilderInContext(n.context)
+    c.positionBuilderAtEnd(builder, block)
+    let frame = "".withCString { c.buildAlloca(builder, c.arrayType2(n.i8, 65536), $0.pointer) }
+    _ = "".withCString { c.buildCall2(builder, useType, used, n.list([frame]), 1, $0.pointer) }
+    _ = c.buildRetVoid(builder)
+    c.disposeBuilder(builder)
+}
+
+/// The runtime's bitcode as Xcode's clang makes it for arm64 macOS: a big
+/// frame's stack probed by a call ("probe-stack"="__chkstk_darwin"), which
+/// LLVM's own AArch64 cannot do ("LLVM ERROR: Unsupported stack probing
+/// method", the process gone). Compiled in process, the call's probe is
+/// dropped, as LLVM's clang 23 asks for none; one written inline
+/// (-fstack-clash-protection's) is kept. Then the object is written.
+@test
+fn aStackProbeByCallIsDroppedFromForeignBitcode() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("arm64-apple-darwin")
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let runtime = {
+        let n = LlvmNative(c, options.target, name: "runtime")
+        bigFrame(n, "probed", probe: "__chkstk_darwin")
+        bigFrame(n, "inline", probe: "inline-asm")
+        return n
+    }
+
+    let text = Path.join("\(root.path)", "runtime.ll")
+    let printed = LlvmCompile.compile(EmittedIr(runtime()), text, options, unit: "runtime", as: .Text, foreign: true)
+    require(printed.succeeded, printed.output)
+    let module_ = try File.read(text)
+    expect(!module_.contains("__chkstk_darwin"), module_)
+    expect(module_.contains("\"probe-stack\"=\"inline-asm\""), module_)
+
+    let object = Path.join("\(root.path)", "runtime.o")
+    let built = LlvmCompile.compile(EmittedIr(runtime()), object, options, unit: "runtime", foreign: true)
+    expect(built.succeeded, built.output)
+    expect(File.exists(object))
+}

@@ -274,7 +274,9 @@ which must be one the package declares; the file then goes with the first
 declaration given that is in it. The compiler starts the file with the
 module's `module` line and the imports of the declaration's file, so a
 generator writes only declarations and any imports of its own. A file may not
-declare a `module` itself.
+declare a `module` itself. What a generated file names from those imports is a
+use of the declaration file's import: `unused_import` (S3302) does not report
+an import only the generated code needs.
 
 A generated file is named after its package, generator and file name:
 `target/generated/<package>/<generator>/<file>`. Diagnostics in it point

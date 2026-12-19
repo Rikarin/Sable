@@ -42,7 +42,7 @@ public struct TlsClientConnection: Sendable {
     /// server_name.
     public let host: String
 
-    let options: TlsClientOptions
+    var options: TlsClientOptions
     var keyShares: TlsKeyShare[]
     let sessionId: U8[]
     var state: ClientState = .WaitServerHello
@@ -182,6 +182,7 @@ public struct TlsClientConnection: Sendable {
             let schedule = TlsKeySchedule(suite, preSharedKey: session!.resumptionKey)
             let secret = schedule.deriveSecret("c e traffic", transcriptHash: suite.hashAlgorithm.digest(of: hello).bytes)
             records.quic!.secrets.append(TlsLevelSecret(level: .EarlyData, isOwn: true, secret: secret))
+            self.options.keyLog?.log("CLIENT_EARLY_TRAFFIC_SECRET", secret)
             offersEarlyData = true
         }
     }
@@ -215,6 +216,10 @@ public struct TlsClientConnection: Sendable {
         let at = 4 + 2 + 32
         let length = clientHello.count > at ? Int(clientHello[at]) : 0
         self.sessionId = clientHello.count > at + length ? clientHello[at + 1..<at + 1 + length].toArray() : []
+        if options.keyLog != none {
+            self.options.keyLog = options.keyLog!.bound(clientHello: clientHello)
+        }
+
         if quic != none {
             records.quic = quic
             records.quic!.send(clientHello)
@@ -678,7 +683,11 @@ public struct TlsClientConnection: Sendable {
 
     mutating fn startHandshakeKeys() throws(TlsError) {
         let hash = transcriptHash()
-        records.useKeys(own: schedule!.deriveSecret("c hs traffic", transcriptHash: hash), peer: schedule!.deriveSecret("s hs traffic", transcriptHash: hash))
+        let own = schedule!.deriveSecret("c hs traffic", transcriptHash: hash)
+        let peer = schedule!.deriveSecret("s hs traffic", transcriptHash: hash)
+        options.keyLog?.log("CLIENT_HANDSHAKE_TRAFFIC_SECRET", own)
+        options.keyLog?.log("SERVER_HANDSHAKE_TRAFFIC_SECRET", peer)
+        records.useKeys(own: own, peer: peer)
     }
 
     mutating fn readEncryptedExtensions(_ body: inout TlsReader) throws(TlsError) {
@@ -920,9 +929,15 @@ public struct TlsClientConnection: Sendable {
         let finished = handshakeMessage(20, TlsKeySchedule.finishedData(cipherSuite!, trafficSecret: records.ownSecret!, transcriptHash: transcriptHash()))
         try records.send(finished)
         transcript.append(contentsOf: finished)
-        records.useKeys(own: keys.deriveSecret("c ap traffic", transcriptHash: hash), peer: keys.deriveSecret("s ap traffic", transcriptHash: hash))
+        let own = keys.deriveSecret("c ap traffic", transcriptHash: hash)
+        let peer = keys.deriveSecret("s ap traffic", transcriptHash: hash)
+        records.useKeys(own: own, peer: peer)
         resumptionSecret = keys.deriveSecret("res master", transcriptHash: transcriptHash())
-        exporterSecret = keys.deriveSecret("exp master", transcriptHash: hash)
+        let exporter = keys.deriveSecret("exp master", transcriptHash: hash)
+        exporterSecret = exporter
+        options.keyLog?.log("CLIENT_TRAFFIC_SECRET_0", own)
+        options.keyLog?.log("SERVER_TRAFFIC_SECRET_0", peer)
+        options.keyLog?.log("EXPORTER_SECRET", exporter)
         schedule = keys
         records.isConnected = true
     }

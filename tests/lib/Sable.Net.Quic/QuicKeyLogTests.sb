@@ -1,0 +1,196 @@
+module QuicKeyLogTests
+
+// The NSS key log of a connection QUIC carries (TlsKeyLogSink through
+// QuicClientOptions.tls and QuicListenerOptions.tls): both ends log the
+// same secrets, and the packets each sent open by the keys of RFC 9001
+// §5.1 derived from them here, 0-RTT's from CLIENT_EARLY_TRAFFIC_SECRET.
+
+import QuicSupport
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Time
+
+/// Every secret given, in order: its label and its bytes.
+@immutable
+final class KeptLog: TlsKeyLogSink {
+    let lines: Mutex<(String, U8[], U8[])[]> = Mutex([])
+
+    fn log(_ label: String, clientRandom: U8[:], secret: U8[:]) {
+        lines.withLock { $0.append((label, clientRandom.toArray(), secret.toArray())) }
+    }
+
+    var labels: String[] => lines.withLock { $0.map { $0.0 } }
+
+    /// The secret of the label; none if there is none, or more than one.
+    fn secret(_ label: String) -> SymmetricKey? {
+        let found = lines.withLock { $0.filter { $0.0 == label } }
+        return found.count == 1 ? SymmetricKey(found[0].2) : none
+    }
+
+    /// Whether the other log has the same lines, in any order.
+    fn agrees(with other: KeptLog) -> Bool {
+        let mine = lines.withLock { $0 }
+        let theirs = other.lines.withLock { $0 }
+        if mine.count != theirs.count {
+            return false
+        }
+
+        for (label, random, secret) in mine {
+            if !theirs.contains(where: { $0.0 == label && $0.1 == random && $0.2 == secret }) {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// A variable-length integer of QUIC's at an index, and its length.
+fn varint(_ bytes: U8[:], _ at: Int) -> (Int, Int) {
+    let length = 1 << Int(bytes[at] >> 6)
+    var value = Int(bytes[at] & 0x3F)
+    for i in 1..<length {
+        value = value << 8 | Int(bytes[at + i])
+    }
+
+    return (value, length)
+}
+
+/// The payload of a packet the keys open, its packet number at 'numberAt';
+/// none if they do not.
+fn open(_ packet: U8[:], _ keys: QuicPacketKeys, numberAt: Int) -> U8[]? {
+    guard let (header, length) = keys.unmaskHeader(packet, numberAt: numberAt) else {
+        return none
+    }
+
+    var number = 0
+    for i in 0..<length {
+        number = number << 8 | Int(header[numberAt + i])
+    }
+
+    return keys.open(header: header, packetNumber: number, payload: packet[numberAt + length...])
+}
+
+/// Whether a packet of the datagram opens by the keys: one of a long header
+/// of the type (of version 1: 1 for 0-RTT, 2 for Handshake), or with none,
+/// the short header's at its end, whose connection id may be of any length.
+fn opens(_ datagram: U8[], _ keys: QuicPacketKeys, longType: Int? = none) -> Bool {
+    var at = 0
+    while at < datagram.count {
+        let first = datagram[at]
+        if (first & 0x80) == 0 {
+            if longType != none {
+                return false
+            }
+
+            for length in 0...20 {
+                if open(datagram[at...], keys, numberAt: 1 + length) != none {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        var p = at + 5
+        p += 1 + Int(datagram[p])
+        p += 1 + Int(datagram[p])
+        let type = Int(first >> 4) & 3
+        if type == 0 {
+            let (tokenLength, n) = varint(datagram, p)
+            p += n + tokenLength
+        }
+
+        let (length, n) = varint(datagram, p)
+        p += n
+        if type == longType && open(datagram[at..<p + length], keys, numberAt: p - at) != none {
+            return true
+        }
+
+        at = p + length
+    }
+
+    return false
+}
+
+/// A client of version 1 and AES-128-GCM alone, its keys logged.
+fn client(_ identity: QuicTestIdentity, _ log: KeptLog) -> QuicClientOptions {
+    var options = identity.clientOptions()
+    options.connection.versions = [.v1]
+    options.tls.cipherSuites = [.Aes128GcmSha256]
+    options.tls.keyLog = TlsKeyLog(log)
+    return options
+}
+
+@test
+fn bothEndsLogTheSecretsTheirPacketsAreSealedWith() throws {
+    let identity = QuicTestIdentity()
+    let clientLog = KeptLog()
+    let serverLog = KeptLog()
+    var server = identity.serverOptions()
+    server.tls.keyLog = TlsKeyLog(serverLog)
+    var pair = QuicPair(clientOptions: client(identity, clientLog), serverOptions: server)
+    require(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(clientLog.labels == ["CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_HANDSHAKE_TRAFFIC_SECRET", "CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0", "EXPORTER_SECRET"])
+    expect(clientLog.agrees(with: serverLog))
+
+    // The client's stream data, in a packet of a short header, opens by
+    // the keys of its traffic secret, and by no other's.
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1, 2, 3])
+    let datagram = require(pair.client.poll(now: pair.now))
+    let own = QuicPacketKeys(.Aes128GcmSha256, secret: require(clientLog.secret("CLIENT_TRAFFIC_SECRET_0")))
+    let other = QuicPacketKeys(.Aes128GcmSha256, secret: require(clientLog.secret("SERVER_TRAFFIC_SECRET_0")))
+    expect(opens(datagram, own) && !opens(datagram, other))
+}
+
+@test
+fn zeroRttIsSealedWithTheEarlySecretBothEndsLog() throws {
+    let identity = QuicTestIdentity()
+    let sessions = TlsSessionCache()
+    let replays = TlsReplayCache()
+    let time = UtcDateTime.fromUnix(1_800_000_000)
+    fn clientOptions(_ log: KeptLog) -> QuicClientOptions {
+        var options = client(identity, log)
+        options.tls.groups = [.X25519]
+        options.tls.sessionCache = sessions
+        options.tls.earlyData = true
+        options.tls.time = time
+        return options
+    }
+
+    fn serverOptions(_ log: KeptLog) -> QuicListenerOptions {
+        var options = identity.serverOptions()
+        options.tls.ticketKey = SymmetricKey(pattern(32))
+        options.tls.time = time
+        options.tls.earlyDataReplayCache = replays
+        options.tls.keyLog = TlsKeyLog(log)
+        return options
+    }
+
+    // A first connection, for a ticket that takes early data.
+    var first = QuicPair(clientOptions: clientOptions(KeptLog()), serverOptions: serverOptions(KeptLog()))
+    require(first.run { pair in pair.client.isEstablished && sessions.count(host: "localhost") >= 1 })
+
+    let clientLog = KeptLog()
+    let serverLog = KeptLog()
+    var engine = QuicEngine(host: "localhost", address: serverAddress, options: clientOptions(clientLog), now: .origin)
+    require(engine.canSendEarlyData)
+    let id = try require(engine.openStream(bidirectional: false))
+    try engine.write(id, [4, 5, 6])
+    let datagram = require(engine.poll(now: Instant.origin))
+    let accepted = require(QuicEngine.accepting(datagram, from: clientAddress, options: serverOptions(serverLog), now: Instant.origin))
+    expect(accepted.isEarlyDataAccepted)
+
+    // The client's early secret is the first of its lines, and the server's
+    // is the same; the 0-RTT packet opens by its keys, and its Initial
+    // does not.
+    expect(clientLog.labels == ["CLIENT_EARLY_TRAFFIC_SECRET"])
+    let early = require(clientLog.secret("CLIENT_EARLY_TRAFFIC_SECRET"))
+    expect(serverLog.secret("CLIENT_EARLY_TRAFFIC_SECRET") == early)
+    let keys = QuicPacketKeys(.Aes128GcmSha256, secret: early)
+    expect(opens(datagram, keys, longType: 1) && !opens(datagram, keys, longType: 0))
+}

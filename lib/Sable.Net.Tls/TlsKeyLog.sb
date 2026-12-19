@@ -1,0 +1,195 @@
+module Sable.Net.Tls
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Text
+
+/// Where the secrets of connections go, for a capture of them to be
+/// decrypted (`TlsClientOptions.keyLog`, `TlsServerOptions.keyLog`, and
+/// QUIC's through their `tls`): each secret as it is made, by the label the
+/// NSS key log gives it (draft-ietf-tls-keylogfile), with the random of the
+/// connection's ClientHello, which names the connection. Of TLS 1.3,
+/// CLIENT_EARLY_TRAFFIC_SECRET where early data is offered,
+/// CLIENT_HANDSHAKE_TRAFFIC_SECRET, SERVER_HANDSHAKE_TRAFFIC_SECRET,
+/// CLIENT_TRAFFIC_SECRET_0, SERVER_TRAFFIC_SECRET_0 and EXPORTER_SECRET; of
+/// TLS 1.2, CLIENT_RANDOM, with the master secret. rustls's `KeyLog`.
+///
+/// For debugging alone: whoever has what it is given can read every byte
+/// of the connections, and forge them. Secrets are given on the
+/// connection's task: giving one should not wait long.
+///
+/// ```sable
+/// // Each secret's label kept, as a test might keep them.
+/// @immutable
+/// final class Labels: TlsKeyLogSink {
+///     let seen: Mutex<String[]> = Mutex([])
+///
+///     fn log(_ label: String, clientRandom: U8[:], secret: U8[:]) {
+///         seen.withLock { $0.append(label) }
+///     }
+/// }
+///
+/// let labels = Labels()
+/// var options = TlsClientOptions()
+/// options.keyLog = TlsKeyLog(labels)
+/// options.keyLog!.sink.log("CLIENT_RANDOM", clientRandom: U8[](repeating: 0, count: 32), secret: [1])
+/// assert(labels.seen.withLock { $0 } == ["CLIENT_RANDOM"])
+/// ```
+public protocol TlsKeyLogSink: Sendable {
+    /// A secret of a connection: its label, the 32 bytes of the random of
+    /// the connection's ClientHello, and the secret.
+    fn log(_ label: String, clientRandom: U8[:], secret: U8[:])
+}
+
+/// The key log of TLS options: where their connections' secrets go
+/// (`TlsKeyLogSink`), for a capture of them to be decrypted. None is the
+/// options' default, and nothing here turns one on: `fromEnvironment()`
+/// is the file `SSLKEYLOGFILE` names, for a program that asks for it, as
+/// Wireshark, curl and the QUIC interop runner expect.
+///
+/// For debugging alone: whoever has the secrets can read every byte of the
+/// connections, and forge them.
+///
+/// ```sable
+/// let files = InMemoryFileSystem()
+/// var options = TlsClientOptions()
+/// options.keyLog = TlsKeyLog(TlsKeyLogFile("keys.log", files: files))
+/// assert(TlsClientOptions().keyLog == none)
+/// ```
+@immutable
+public final class TlsKeyLog: Sendable {
+    /// Where the secrets go.
+    public let sink: any TlsKeyLogSink
+
+    /// The random of the ClientHello of the connection it is bound to, which
+    /// names the connection; empty for one of options.
+    let clientRandom: U8[]
+
+    /// A key log giving the sink each secret.
+    public init(_ sink: any TlsKeyLogSink) {
+        self.sink = sink
+        self.clientRandom = []
+    }
+
+    init(_ sink: any TlsKeyLogSink, clientRandom: U8[:]) {
+        self.sink = sink
+        self.clientRandom = clientRandom.toArray()
+    }
+
+    /// The key log of the file the environment variable `SSLKEYLOGFILE`
+    /// names (`TlsKeyLogFile`), as the program that calls it asks for one;
+    /// none where it is not set, or empty.
+    ///
+    /// ```sable
+    /// var options = TlsClientOptions()
+    /// options.keyLog = TlsKeyLog.fromEnvironment()
+    /// assert((options.keyLog == none) == ((Environment.variable("SSLKEYLOGFILE") ?? "").isEmpty))
+    /// ```
+    public static fn fromEnvironment() -> TlsKeyLog? {
+        guard let path = Environment.variable("SSLKEYLOGFILE"), !path.isEmpty else {
+            return none
+        }
+
+        return TlsKeyLog(TlsKeyLogFile(path))
+    }
+
+    /// The key log of a connection: bound to the random of its ClientHello,
+    /// a handshake message.
+    fn bound(clientHello: U8[:]) -> TlsKeyLog {
+        return clientHello.count >= 38 ? TlsKeyLog(sink, clientRandom: clientHello[6..<38]) : self
+    }
+
+    /// The secret given the sink, then its bytes zeroed.
+    fn log(_ label: String, _ secret: SymmetricKey) {
+        var bytes = secret.bytes()
+        sink.log(label, clientRandom: clientRandom, secret: bytes)
+        secureZero(&bytes)
+    }
+}
+
+/// The NSS key log in a file (`SSLKEYLOGFILE`): a line of each secret
+/// appended, its label, the ClientHello's random and the secret in lower
+/// case hexadecimal, separated by a space, as OpenSSL, BoringSSL, NSS and
+/// .NET write it, for Wireshark and the QUIC interop runner. Each line in
+/// one write, so that the connections of a program, and the programs that
+/// share the file, do not split each other's. Into the disk's file system,
+/// or another's (`InMemoryFileSystem`, for a test). What it cannot write it
+/// counts, and the connection goes on.
+///
+/// For debugging alone: the file has what decrypts every connection that
+/// logs to it.
+///
+/// ```sable
+/// let files = InMemoryFileSystem()
+/// let log = TlsKeyLogFile("keys.log", files: files)
+/// log.log("CLIENT_RANDOM", clientRandom: U8[](repeating: 1, count: 32), secret: U8[](repeating: 0xAB, count: 48))
+/// let line = try! files.read("keys.log")
+/// assert(line.hasPrefix("CLIENT_RANDOM 0101") && line.hasSuffix("abab\n"))
+/// assert(line == TlsKeyLogFile.line("CLIENT_RANDOM", clientRandom: U8[](repeating: 1, count: 32), secret: U8[](repeating: 0xAB, count: 48)))
+/// assert(log.failures == 0)
+/// ```
+@immutable
+public final class TlsKeyLogFile: TlsKeyLogSink {
+    /// The file appended to.
+    public let path: String
+
+    let files: any FileSystem
+
+    // How many lines could not be written; held while one is written.
+    let failed: Mutex<Int> = Mutex(0)
+
+    /// A log appending to the file, which is made where it is not.
+    public init(_ path: String, files: any FileSystem = DiskFileSystem()) {
+        self.path = path
+        self.files = files
+    }
+
+    /// How many lines could not be written.
+    public var failures: Int => failed.withLock { $0 }
+
+    public fn log(_ label: String, clientRandom: U8[:], secret: U8[:]) {
+        var line: U8[] = []
+        TlsKeyLogFile.write(label, clientRandom: clientRandom, secret: secret, into: &line)
+        failed.withLock { failures in
+            do {
+                try files.appendBytes(path, line)
+            } catch {
+                failures += 1
+            }
+        }
+
+        secureZero(&line)
+    }
+
+    /// The line of the key log for a secret, with its line feed.
+    public static fn line(_ label: String, clientRandom: U8[:], secret: U8[:]) -> String {
+        var line: U8[] = []
+        TlsKeyLogFile.write(label, clientRandom: clientRandom, secret: secret, into: &line)
+        return .fromUtf8Lossy(line)
+    }
+
+    static fn write(_ label: String, clientRandom: U8[:], secret: U8[:], into line: inout U8[]) {
+        line.reserveCapacity(label.utf8Count + 2 * (clientRandom.count + secret.count) + 3)
+        line.append(contentsOf: label.utf8)
+        line.append(0x20)
+        TlsKeyLogFile.hex(clientRandom, into: &line)
+        line.append(0x20)
+        TlsKeyLogFile.hex(secret, into: &line)
+        line.append(0x0A)
+    }
+
+    static fn hex(_ bytes: U8[:], into line: inout U8[]) {
+        for byte in bytes {
+            line.append(TlsKeyLogFile.digit(byte >> 4))
+            line.append(TlsKeyLogFile.digit(byte & 15))
+        }
+    }
+
+    /// A lower case hexadecimal digit, with no table indexed by the secret.
+    @inline(always)
+    static fn digit(_ value: U8) -> U8 {
+        // '0' + value, and 'a' - '0' - 10 more past nine.
+        return 0x30 &+ value &+ (((9 &- value) >> 7) &* 39)
+    }
+}

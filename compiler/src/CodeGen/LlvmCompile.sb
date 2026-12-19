@@ -1,11 +1,10 @@
 module Compiler.CodeGen
 
-// Stage 7 of docs/05 §5.8 (#1199): with SABLE_LLVM, a unit's module built
-// through LLVM's API is optimised and written as an object or as bitcode in
-// this process, and a Windows program is linked by lld in it, never printed
-// for clang. What clang decides for IR it is given without being told is
-// decided here explicitly (LlvmCompileSettings; §5.8 lists it). Without
-// SABLE_LLVM nothing here runs.
+// Stage 7 of docs/05 §5.8 (#1199): a unit's module built through LLVM's API
+// is optimised and written as an object or as bitcode in this process, and
+// a program is linked by lld in it, never printed for clang. What clang
+// decides for IR it is given without being told is decided here explicitly
+// (LlvmCompileSettings; §5.8 lists it).
 
 import Sable.Collections
 import Sable.Concurrency
@@ -14,42 +13,25 @@ import Sable.IO
 import Sable.Process
 import Sable.Text
 
-/// What the emitter made of a module: its text, or, built through LLVM's
-/// API for a build that compiles in process (LlvmCompile.inProcess), the
-/// module itself, printed only where text is asked for. Held by a lock, as
-/// the task that compiles it takes it from the one that emitted it.
+/// What the emitter made of a module: the module built through LLVM's API,
+/// printed only where text is asked for. Held by a lock, as the task that
+/// compiles it takes it from the one that emitted it.
 @immutable
 public final class EmittedIr {
-    let held: Mutex<(native: LlvmNative?, given: String?)>
+    let held: Mutex<LlvmNative?>
 
-    public init(_ text: String) {
-        held = Mutex((native: none, given: text))
-    }
-
-    init(native: LlvmNative) {
+    init(_ native: LlvmNative) {
         native.handOver()
-        held = Mutex((native: native, given: none))
+        held = Mutex(native)
     }
 
-    /// Whether it is a module built through LLVM's API, not yet compiled or printed.
-    public var isModule: Bool => held.withLock { $0.native != none }
+    /// The module as LLVM prints it, which lets go of it: for what reads IR
+    /// as text ('dump ir', a fuzz harness clang compiles). Empty once the
+    /// module is taken.
+    public var text: String => take().map { LlvmEmitter.printed($0) } ?? ""
 
-    /// The text, as clang is given it: a module is printed, and disposed of.
-    public var text: String {
-        get {
-            return held.withLock({ (state: inout (native: LlvmNative?, given: String?)) in
-                if let made = state.native {
-                    state.native = none
-                    state.given = LlvmEmitter.printed(made)
-                }
-
-                return state.given ?? ""
-            })
-        }
-    }
-
-    /// The text's size in KB; none for a module.
-    public var kilobytes: Int? => held.withLock { $0.native == none ? ($0.given?.utf8Count ?? 0) / 1024 : none }
+    /// Whether the module was taken already: compiled, or printed.
+    public var isTaken: Bool => held.withLock { $0 == none }
 
     /// Lets go of a module that is not to be compiled after all.
     public fn discard() {
@@ -58,9 +40,9 @@ public final class EmittedIr {
 
     /// Hands over the module, which is the taker's to dispose of.
     fn take() -> LlvmNative? {
-        return held.withLock({ (state: inout (native: LlvmNative?, given: String?)) in
-            let made = state.native
-            state.native = none
+        return held.withLock({ (state: inout LlvmNative?) in
+            let made = state
+            state = none
             return made
         })
     }
@@ -186,15 +168,9 @@ public enum LlvmOutput {
     Text
 }
 
-/// Compiling and linking in this process, through the library SABLE_LLVM
-/// loaded.
+/// Compiling and linking in this process, through LLVM's library
+/// (LlvmLibrary.chosen).
 public struct LlvmCompile {
-    /// Whether a build compiles its units in process: SABLE_LLVM is set,
-    /// and the build's IR is not being kept for a comparison
-    /// (tools/llvm/compare-ir.py's stand-in for clang keeps what it is
-    /// handed, SABLE_IR_OUT), which compares what stage 6 hands clang.
-    public static var inProcess: Bool => Environment.variable("SABLE_IR_OUT") == none
-
     /// The targets made ready, each once a process, and '-align-loops' once
     /// given (LLVM's own options are one set a process).
     static let ready: Mutex<Set<String>> = Mutex(Set())
@@ -311,13 +287,25 @@ public struct LlvmCompile {
         return (machine: machine, problem: "")
     }
 
-    /// What 'NativeBuild.forTarget', 'withPicLevel' and 'withSourceFileName'
-    /// do to a unit's text, done to its module: each function it defines
-    /// given the processor where the runtime may be inlined into it (one
-    /// with features of its own keeps them, before the target's), the
-    /// platform's attributes and the level's; marked position-independent
-    /// where the build asks; named after its unit.
-    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool) {
+    /// A unit's module made ready for the options' build: each function it
+    /// defines given the processor where the runtime may be inlined into it
+    /// (one with features of its own keeps them, before the target's), the
+    /// platform's attributes, the level's and those 'adding' names; marked
+    /// position-independent where the build asks; named after its unit.
+    ///
+    /// The platform's are what a trap's backtrace (and the system's crash
+    /// reports) needs to see past a function, as clang gives C's: macOS's
+    /// backtrace() walks the frame-pointer chain, kept in every function
+    /// that calls; glibc's, and Windows' CaptureStackBackTrace, walk the
+    /// unwind tables, which LLVM writes for a function that cannot throw
+    /// only when asked to.
+    ///
+    /// 'namesFrames': an unoptimised build, whose trap's backtrace names
+    /// every frame. A whole program's functions are internal, which the
+    /// symbol table a backtrace reads on Windows (a PDB's public symbols)
+    /// leaves out: there they are made external. Nothing else links with
+    /// the program, so no name can clash.
+    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool, adding: String[>..] = []) {
         let c = n.c
         let target = options.targetOrHost
         unit.withCString { c.setSourceFileName(n.llvmModule, $0.pointer, U64(unit.utf8Count)) }
@@ -349,7 +337,7 @@ public struct LlvmCompile {
                 }
 
                 if unwinds {
-                    // 'uwtable' as the text says it: asynchronous tables (2).
+                    // 'uwtable': asynchronous tables (2), as clang asks for C's.
                     c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("uwtable"), 2))
                 }
 
@@ -361,6 +349,10 @@ public struct LlvmCompile {
                     c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("minsize"), 0))
                 }
 
+                for name in adding {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind(name), 0))
+                }
+
                 if alignment > 0 {
                     c.setAlignment(function, CUnsignedInt(alignment))
                 }
@@ -370,7 +362,9 @@ public struct LlvmCompile {
         }
 
         if !NativeBuild.positionIndependentFlags(options).isEmpty {
-            // 'Min' (8), as 'withPicLevel' writes it.
+            // 'Min' (8), as clang marks a C file compiled '-fPIC': a
+            // relocatable link ('-r', a static library's) of bitcode takes
+            // the model from it.
             let flag = n.node([n.constant(n.i32, 8), n.text("PIC Level"), n.constant(n.i32, 2)])
             "llvm.module.flags".withCString { c.addNamedMetadataOperand(n.llvmModule, $0.pointer, c.metadataAsValue(n.context, flag)) }
         }
@@ -378,7 +372,9 @@ public struct LlvmCompile {
 
     /// Compiles a unit to 'path' as the options' build would: optimised at
     /// their level and written as an object, or as bitcode for the link to
-    /// optimise. A module is disposed of; text is clang's.
+    /// optimise. The module is disposed of. Where SABLE_IR_OUT names a
+    /// directory, the module is written there first as LLVM prints it, as
+    /// '<unit>.ll', before any pass runs (LlvmCompile.keep).
     ///
     /// 'wanted' writes it otherwise: assembly or the optimised module's
     /// text. 'remarks' is given each optimisation remark LLVM makes, as
@@ -387,7 +383,7 @@ public struct LlvmCompile {
     /// (LlvmCompile.askRemarks).
     public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none) -> NativeBuildResult {
         guard let n = ir.take() else {
-            return NativeObjects.compileIr(ir.text, path, options, unit: unit)
+            return NativeBuildResult(false, "error: the module of unit '\(unit)' was compiled already (a compiler bug)")
         }
 
         defer {
@@ -417,6 +413,8 @@ public struct LlvmCompile {
         if let broken = n.verify() {
             return NativeBuildResult(false, "error: the module of unit '\(unit)' breaks LLVM's rules (a compiler bug):\n\(broken)")
         }
+
+        LlvmCompile.keep(n, unit: unit)
 
         let given = c.createPassBuilderOptions()
         c.passBuilderOptionsSetLoopVectorization(given, settings.loopVectorization ? 1 : 0)
@@ -992,6 +990,26 @@ public struct LlvmCompile {
         return none
     }
 
+    /// Writes the module, as LLVM prints it, to '<SABLE_IR_OUT>/<unit>.ll',
+    /// where SABLE_IR_OUT is set: the IR a build hands LLVM's passes, to
+    /// read or to compare. A unit's name may hold what a file's may not
+    /// ('/' of a module path); each such character is written '_'.
+    static fn keep(_ n: LlvmNative, unit: String) {
+        guard let directory = Environment.variable("SABLE_IR_OUT"), !directory.isEmpty else {
+            return
+        }
+
+        let name = unit.replacing("/", with: "_").replacing("\\", with: "_").replacing(":", with: "_")
+
+        do {
+            try Directory.create(directory, recursive: true)
+            try File.write(Path.join(directory, name + ".ll"), n.print(heading: LlvmEmitter.moduleDescription))
+        } catch {
+            var errors = StandardError()
+            errors.write("warning: SABLE_IR_OUT: \(error)\n")
+        }
+    }
+
     /// One link at a time, in the directory it is to run in: lld reads
     /// relative paths from the process's, and a PDB names it.
     static let linking: Mutex<Int> = Mutex(0)
@@ -1001,7 +1019,7 @@ public struct LlvmCompile {
     /// Linux or macOS program, shared library or relocatable object. None
     /// where it does not, which is clang's to link.
     public static fn link(_ arguments: String[>..], in directory: String, _ target: NativeTarget) -> (Int, String)? {
-        guard LlvmCompile.inProcess, let lld = LlvmCompile.lldArguments(arguments, target) else {
+        guard let lld = LlvmCompile.lldArguments(arguments, target) else {
             return none
         }
 
@@ -1047,10 +1065,9 @@ public struct LlvmCompile {
     /// 'llvm-lib' ('lld-link /lib'), which merges 'builtins' in as an
     /// archive given it; an ELF or Mach-O target's by NativeArchive, which
     /// indexes each member's symbols, its bitcode's read through LLVM. None
-    /// where it is not (WebAssembly's, and where LLVM is not in the
-    /// process), which is the archiver's to do.
+    /// where it is not (WebAssembly's), which is the archiver's to do.
     public static fn archive(_ names: String[>..], in directory: String, _ output: String, _ target: NativeTarget, with builtins: String? = none) -> (Int, String)? {
-        guard LlvmCompile.inProcess, target.family != .Wasi else {
+        guard target.family != .Wasi else {
             return none
         }
 

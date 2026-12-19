@@ -1,14 +1,15 @@
 module Compiler.CodeGen
 
 // src/Sable.CodeGen/NativeObjects.cs: separate compilation's native steps —
-// a unit's IR to an object file, the runtime to one, and objects linked
-// into an executable or a library — and the C compiler's identity, which
-// keys the build cache. A temporary name's Guid is a UUID here.
+// the runtime to an object file, and objects linked into an executable or a
+// library (a unit's module is LlvmCompile.compile's) — and the C compiler's
+// identity, which keys the build cache. A temporary name's Guid is a UUID
+// here.
 
 import Sable.IO
 import Sable.Process
 
-/// Compiles the IR of one unit, and links the objects of many.
+/// Compiles the runtime, and links the objects of many units.
 public struct NativeObjects {
     static let identityAsked: OnceCell<String> = OnceCell()
 
@@ -71,51 +72,6 @@ public struct NativeObjects {
     static fn temporaryFor(_ path: String) -> String {
         let unique = "\(UUID.random())".replacing("-", with: "")
         return path + ".\(Process.id()).\(unique).tmp"
-    }
-
-    /// Compiles one unit's IR to an object file for the options' target,
-    /// written whole or not at all. 'unit': the unit's name, which the
-    /// object is named by within itself, rather than by the temporary files
-    /// it is compiled from and to, so that it is the same bytes wherever it
-    /// is compiled (#686); the object file's name when not given.
-    public static fn compileIr(_ llvmIr: String, _ objectPath: String, _ options: NativeOptions, unit: String? = none) -> NativeBuildResult {
-        let target = options.targetOrHost
-        let temporary = NativeObjects.temporaryFor(objectPath)
-        let irPath = temporary + ".ll"
-        let name = unit ?? Path.withoutExtension(Path.fileName(objectPath))
-        let ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: !NativeObjects.bitcode(options).isEmpty, extraAttributes: NativeBuild.levelAttributes(options))
-        do {
-            try File.write(irPath, NativeBuild.withSourceFileName(!NativeBuild.positionIndependentFlags(options).isEmpty ? NativeBuild.withPicLevel(ir) : ir, name))
-        } catch {
-            return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
-        }
-
-        var arguments = target.clangFlags
-        arguments.append(contentsOf: NativeObjects.flags(options))
-        arguments.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-        arguments.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: name + (target.platform == .Windows ? ".obj" : ".o")))
-        arguments.append(contentsOf: target.irFlags)
-        arguments.append(contentsOf: ["-c", "-x", "ir", irPath, "-o", temporary])
-        let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) ?? (-1, NativeBuild.missingCompilerMessage)
-        _ = try? File.remove(irPath)
-        if exitCode != 0 {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, output)
-        }
-
-        if NativeObjects.droppedDebugInfo(output) {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(output))
-        }
-
-        do {
-            try NativeBuild.moveBuilt(from: temporary, to: objectPath)
-        } catch {
-            _ = try? File.remove(temporary)
-            return NativeBuildResult(false, "could not move the object to '\(objectPath)': \(error)")
-        }
-
-        return NativeBuildResult(true, output)
     }
 
     /// Whether clang said it dropped a unit's debug information: what its IR

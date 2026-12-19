@@ -1,15 +1,12 @@
 module Compiler.CodeGen
 
-// The builder's second implementation (docs/05 §5.8, stage 6): the module
-// built in memory through LLVM's C API, of the library SABLE_LLVM names
-// (LlvmLibrary.sb). LlvmModule, LlvmInitializer, LlvmBuilder and
-// LlvmDebugBuilder each have a branch for it at the top of a method, which
-// comes here; what they keep for the text (a value's kind and name, a
-// block's label, the runs) they keep here too, so that what the emitter asks
-// of a value is answered alike.
+// How the builder builds (docs/05 §5.8): the module made in memory through
+// LLVM's C API, of the library sable-llvm (LlvmLibrary.sb). LlvmModule,
+// LlvmInitializer, LlvmBuilder and LlvmDebugBuilder come here; what they keep
+// of a value (its kind and name) and of a block (its label) is theirs, so
+// that what the emitter asks of a value is answered without asking LLVM.
 //
-// - A name is mangled as it is set ("sable." and SymbolNames.mangle), so the
-//   text's 'mangleIr' does not run over it.
+// - A name is mangled as it is set ("sable." and SymbolNames.mangle).
 // - What is called by its name before it is declared is declared by the call,
 //   of the call's type (LLVMAddFunction); what is named before it is made
 //   stands in as a variable of no name (LLVMAddGlobal). Either is replaced
@@ -115,14 +112,16 @@ public final class LlvmNative {
     var keepsSignatures: Bool = false
     var signatures: Dictionary<String, LlvmSignature> = [:]
 
-    init(_ c: LlvmApi, _ target: NativeTarget, name: String) {
+    /// A module for the target, laid out as its C compiler lays out data;
+    /// of none, one that is only asked what it declares.
+    init(_ c: LlvmApi, _ target: NativeTarget?, name: String) {
         self.c = c
         context = c.contextCreate()
         llvmModule = name.withCString { c.moduleCreateWithNameInContext($0.pointer, self.context) }
 
         // A module with no source file name crashes the reader of ThinLTO's summary.
         name.withCString { c.setSourceFileName(self.llvmModule, $0.pointer, U64(name.utf8Count)) }
-        if let description = target.describe() {
+        if let description = target?.describe() {
             description.dataLayout.withCString { c.setDataLayout(self.llvmModule, $0.pointer) }
             description.triple.withCString { c.setTarget(self.llvmModule, $0.pointer) }
         }
@@ -291,8 +290,8 @@ public final class LlvmNative {
 
     // ---- Names -------------------------------------------------------------
 
-    /// The symbol of a name the emitter gives as the text spells it: in
-    /// quotes, a Sable symbol's mangled as 'mangleIr' would.
+    /// The symbol of a name the emitter gives as IR spells it: in quotes, a
+    /// Sable symbol's mangled (SymbolNames.mangle).
     static fn symbol(_ given: String) -> String {
         if !given.hasPrefix("\"") {
             return given
@@ -829,9 +828,9 @@ public final class LlvmNative {
 
     /// The module as LLVM prints it (LLVMPrintModuleToString).
     ///
-    /// Led as the text is: by a comment that says what wrote it, with no
-    /// 'ModuleID' and no 'source_filename', which the build gives each unit
-    /// and part of its own (NativeBuild.withSourceFileName). LLVM's printer
+    /// Led by a comment that says what wrote it, with no 'ModuleID' and no
+    /// 'source_filename', which the build gives each unit of its own
+    /// (LlvmCompile.prepare). LLVM's printer
     /// escapes every byte that is not printable ASCII, so the text is UTF-8
     /// as it is, and is copied unchecked.
     fn print(heading: String) -> String {
@@ -929,7 +928,7 @@ final class LlvmNativeFunction {
     var location: LlvmRef = .null
 
     /// The slots live only where they are used, and what empties those that
-    /// start empty (LlvmLifetimes).
+    /// start empty (LlvmNativeLifetimes).
     var lifetimes: LlvmRef[>..] = []
 
     /// By a slot's address: a block, never run and deleted when the function
@@ -963,11 +962,11 @@ final class LlvmNativeFunction {
 // ---- LlvmBuilder over the API ----------------------------------------------
 
 extension LlvmBuilder {
-    var c: LlvmApi => native!.c
+    var c: LlvmApi => native.c
 
-    var f: LlvmNativeFunction => nativeFunction!
+    var f: LlvmNativeFunction => nativeFunction
 
-    fn nativeRef(_ value: LlvmValue) -> LlvmRef => nativeFunction!.values[value.handle]
+    fn nativeRef(_ value: LlvmValue) -> LlvmRef => nativeFunction.values[value.handle]
 
     /// The path with a step before it.
     static fn prefixed(_ first: Int, _ path: Int[>..]) -> Int[>..] {
@@ -979,7 +978,7 @@ extension LlvmBuilder {
     /// A value made, with what the text keeps of it.
     fn made(_ known: LlvmText, _ built: LlvmRef) -> LlvmValue {
         values.append(known)
-        nativeFunction!.values.append(built)
+        nativeFunction.values.append(built)
         return LlvmValue(handle: values.count - 1)
     }
 
@@ -996,7 +995,7 @@ extension LlvmBuilder {
             }
         }
 
-        let built = build(native!.temporaryName(number))
+        let built = build(native.temporaryName(number))
         return made(LlvmText(type, .Temporary, number: number), built)
     }
 
@@ -1017,7 +1016,7 @@ extension LlvmBuilder {
     fn startAgainNatively() {
         let f = self.f
         f.values.removeAll(keepingCapacity: true)
-        f.values.append(native!.nullPointer)
+        f.values.append(native.nullPointer)
         f.blocks.removeAll(keepingCapacity: true)
         f.last.removeAll(keepingCapacity: true)
         f.ending.removeAll(keepingCapacity: true)
@@ -1035,13 +1034,12 @@ extension LlvmBuilder {
     }
 
     fn defineNatively(_ name: String, _ result: LlvmType, _ parameters: (type: LlvmType, name: String)[>..], _ attributes: LlvmAttributes, _ linkage: LlvmLinkage, _ subprogram: LlvmMetadata?) -> LlvmValue[>..] {
-        let n = native!
+        let n = native
         if f.complete {
             values.removeAll(keepingCapacity: true)
             values.append(LlvmText(.pointer, .Written, text: "null"))
             blocks.removeAll(keepingCapacity: true)
-            runs.removeAll(keepingCapacity: true)
-            phis.removeAll(keepingCapacity: true)
+            runs = 0
             opened = -1
             temporaries = 0
             labels = 0
@@ -1049,7 +1047,6 @@ extension LlvmBuilder {
             startAgainNatively()
         }
 
-        self.subprogram = subprogram
         let function = n.function(name, n.functionType(result, parameters.map { $0.type }))
         f.function = function
         f.name = name
@@ -1075,7 +1072,7 @@ extension LlvmBuilder {
     }
 
     fn completeNatively(_ attributes: LlvmAttribute[>..], _ inComdat: Bool) {
-        let n = native!
+        let n = native
         let f = self.f
         for attribute in attributes {
             n.add(f.function, .truncating(-1), attribute, false)
@@ -1101,7 +1098,7 @@ extension LlvmBuilder {
     /// Builds what empties a slot in a block of its own, at no place, to be
     /// copied where the slot's life starts (LlvmNativeLifetimes).
     fn atStartNatively(_ slot: LlvmValue, _ body: () -> ()) {
-        let n = native!
+        let n = native
         let f = self.f
         // In the function, as LLVM's builder asks a block's module for the
         // data layout; the marking passes over it, and deletes it.
@@ -1136,7 +1133,7 @@ extension LlvmBuilder {
 
         if f.blocks[block.handle].isNull {
             let label = blocks[block.handle].label
-            f.blocks[block.handle] = label.withCString { self.c.createBasicBlockInContext(self.native!.context, $0.pointer) }
+            f.blocks[block.handle] = label.withCString { self.c.createBasicBlockInContext(self.native.context, $0.pointer) }
         }
 
         return f.blocks[block.handle]
@@ -1147,7 +1144,7 @@ extension LlvmBuilder {
         let made = nativeBlock(block)
         c.appendExistingBasicBlock(f.function, made)
         f.last.append(made)
-        if runs.count != 1 {
+        if runs != 1 {
             return
         }
 
@@ -1155,13 +1152,13 @@ extension LlvmBuilder {
         // with what was built there before the entry was placed.
         c.positionBuilderAtEnd(f.prelude, made)
         if f.early.isNull {
-            f.marker = c.buildFreeze(f.prelude, c.getPoison(native!.i1), native!.unnamed)
+            f.marker = c.buildFreeze(f.prelude, c.getPoison(native.i1), native.unnamed)
         } else {
             var moved = c.getFirstInstruction(f.early)
             while !moved.isNull {
                 let next = c.getNextInstruction(moved)
                 c.instructionRemoveFromParent(moved)
-                c.insertIntoBuilderWithName(f.prelude, moved, c.getValueName2(moved, native!.words))
+                c.insertIntoBuilderWithName(f.prelude, moved, c.getValueName2(moved, native.words))
                 moved = next
             }
 
@@ -1180,7 +1177,7 @@ extension LlvmBuilder {
             return
         }
 
-        let n = native!
+        let n = native
         f.early = c.createBasicBlockInContext(n.context, n.unnamed)
         c.appendExistingBasicBlock(f.function, f.early)
         c.positionBuilderAtEnd(f.prelude, f.early)
@@ -1295,12 +1292,10 @@ extension LlvmBuilder {
 
     // ---- Constants -----------------------------------------------------------
 
-    fn integerNatively(_ type: LlvmType, _ value: Int) -> LlvmValue => made(LlvmText(type, .Integer, number: value), c.constInt(native!.type(type), .truncating(value), 1))
-
     fn writtenNatively(_ type: LlvmType, _ text: String, _ built: LlvmRef) -> LlvmValue => made(LlvmText(type, .Written, text: text), built)
 
     /// A constant as an i64: an address's (LLVMConstPtrToInt).
-    fn nativeNumber(_ value: LlvmValue) -> LlvmRef => values[value.handle].type.kind == .Pointer ? c.constPtrToInt(nativeRef(value), native!.i64) : nativeRef(value)
+    fn nativeNumber(_ value: LlvmValue) -> LlvmRef => values[value.handle].type.kind == .Pointer ? c.constPtrToInt(nativeRef(value), native.i64) : nativeRef(value)
 
     // ---- Instructions --------------------------------------------------------
 
@@ -1433,14 +1428,13 @@ extension LlvmBuilder {
             c.setOrdering(instruction, LlvmBuilder.ordering(ordering))
         }
 
-        native!.attach(instruction, facts)
+        native.attach(instruction, facts)
     }
 
     /// A part of an aggregate, a step at a time (LLVMBuildExtractValue).
     /// A phi (LLVMBuildPhi). One whose values come later, first in a block
-    /// placed and opened (not one started by name, whose label the text
-    /// writes first), has no place in the source, as the text writes it
-    /// then (LLVMInstructionSetDebugLoc).
+    /// placed and opened (not one started by name), has no place in the
+    /// source (LLVMInstructionSetDebugLoc).
     fn phiNatively(_ n: LlvmNative, _ type: LlvmType, _ name: LlvmName, later: Bool) -> LlvmValue {
         let (b, c, phiType) = (f.building, self.c, n.type(type))
         let first = later && inOpened && f.building.address == f.ir.address && onlyPhis(c.getInsertBlock(b))
@@ -1506,7 +1500,7 @@ extension LlvmBuilder {
     }
 
     fn callNatively(_ callee: LlvmRef, _ type: LlvmRef, _ result: LlvmType, _ arguments: LlvmValue[>..], _ tail: Bool, _ attributes: LlvmAttributes?, _ facts: LlvmFact[>..], _ name: LlvmName) -> LlvmValue {
-        let n = native!
+        let n = native
         let c = self.c
         let b = f.building
         let given = arguments.map { self.nativeRef($0) }
@@ -1533,7 +1527,7 @@ extension LlvmBuilder {
     }
 
     fn declareVariableNatively(_ variable: LlvmMetadata, _ slot: LlvmValue, _ steps: LlvmDebugStep[>..], _ place: LlvmMetadata?) {
-        let n = native!
+        let n = native
         var operations: U64[>..] = []
         for step in steps {
             match step {
@@ -1585,7 +1579,7 @@ extension LlvmInitializer {
             return
         }
 
-        let n = native!
+        let n = native
         let c = n.c
         c.setInitializer(nativeGlobal, value)
         if let named = section {
@@ -1616,7 +1610,7 @@ extension LlvmInitializer {
             fatalError("the variable \(name) is begun within another")
         }
 
-        let n = native!
+        let n = native
         self.name = name
         self.type = type
         self.align = align
@@ -1635,7 +1629,7 @@ extension LlvmInitializer {
     /// Its parts are all there (LLVMConstStructInContext, LLVMConstNamedStruct,
     /// LLVMConstArray2, LLVMConstVector).
     fn nativeClose() {
-        let n = native!
+        let n = native
         let c = n.c
         let type = types.removeLast()
         let count = counts.removeLast()
@@ -1660,7 +1654,7 @@ extension LlvmInitializer {
     /// LLVMConstPtrToInt, LLVMConstInBoundsGEP2).
     fn nativeDistance(_ name: String) {
         _ = nativeNext()
-        let n = native!
+        let n = native
         let c = n.c
         var indices: LlvmRef[>..] = [types.first?.kind == .Array ? c.constInt(n.i64, 0, 0) : c.constInt(n.i32, 0, 0)]
         for i in 0..<types.count {
@@ -1675,7 +1669,7 @@ extension LlvmInitializer {
     /// (LLVMConstStringInContext2).
     fn nativeString(_ text: String, _ terminated: Bool) {
         _ = nativeNext()
-        let n = native!
+        let n = native
         let bytes = text.utf8Bytes()
         let made = bytes.withPointer { n.c.constStringInContext2(n.context, $0.cast(to: CChar.self), U64(bytes.count), terminated ? 0 : 1) }
         nativePut(made)
@@ -1783,7 +1777,7 @@ extension LlvmDebugBuilder {
     fn nativeList(_ n: LlvmNative, _ nodes: LlvmMetadata[>..]) -> LlvmRef[>..] => nodes.map { n.nodes[$0.handle] }
 
     /// A flag of the module's: LLVMAddModuleFlag has no 'Max', so the node
-    /// is made as the text has it (LLVMAddNamedMetadataOperand).
+    /// is made as IR spells it (LLVMAddNamedMetadataOperand).
     fn nativeFlag(_ n: LlvmNative, _ behavior: LlvmFlagBehavior, _ key: String, _ value: Int) {
         let flag = n.node([n.constant(n.i32, behavior == .Warning ? 2 : 7), n.text(key), n.constant(n.i32, value)])
         "llvm.module.flags".withCString { n.c.addNamedMetadataOperand(n.llvmModule, $0.pointer, n.c.metadataAsValue(n.context, flag)) }
@@ -1792,9 +1786,10 @@ extension LlvmDebugBuilder {
 
 extension LlvmEmitter {
     /// A module built through LLVM's API, complete, as LLVM prints it, which
-    /// is what clang is given until stage 7. In a debug build of the compiler
-    /// it is verified first (LLVMVerifyModule): what breaks LLVM's rules is
-    /// the compiler's error, said before LLVM can crash on it.
+    /// lets go of it: 'sable build --emit llvm-ir', 'sable dump ir', a fuzz
+    /// harness. In a debug build of the compiler it is verified first
+    /// (LLVMVerifyModule): what breaks LLVM's rules is the compiler's error,
+    /// said before LLVM can crash on it.
     static fn printed(_ native: LlvmNative) -> String {
         native.finish()
         #if DEBUG
@@ -1811,9 +1806,33 @@ extension LlvmEmitter {
     }
 }
 
-/// LlvmLifetimes over a function built through LLVM's API: the same markers
-/// in the same places, worked out from its instructions and their uses
-/// rather than from its text (LlvmLifetimes says how).
+/// Lifetime markers for a function's stack slots (#516): where each is
+/// live, said with 'llvm.lifetime.start' and 'llvm.lifetime.end', so that
+/// LLVM's stack colouring gives slots never live at once the same memory.
+/// Every slot is allocated where the function starts, and without markers
+/// each is live for the whole function: the frame was the sum of every
+/// local's, inlined callees' included, rather than the most live at once.
+///
+/// Worked out from the function's instructions and their uses. A slot's
+/// uses are the instructions using it or an address made from it (a
+/// 'getelementptr', or what a call that was given it returns, or what is
+/// loaded from a slot it is written to whole when that slot is only loaded
+/// from and written to: an object in the frame that a variable holds). One
+/// whose address goes anywhere else — is stored elsewhere, passed through a
+/// 'phi', made an integer — gets no markers: it stays live throughout. The
+/// slots marked are the SIL stack slots, the frame's scratch (objects,
+/// arrays and blocks in the frame) and the storage of values in memory (a
+/// struct a call returns, or one passed by value).
+///
+/// Over the blocks, a slot is live into a block reachable from a use that
+/// can reach a use. It starts before the first use of a block it is not
+/// live into, and at the end of a block it was never touched in that leads
+/// to one it is live into; it ends after the last use of a block it is not
+/// live out of, and where a block it is live out of goes to one it is dead
+/// in. What a slot holds where it starts is undefined, so a slot that is to
+/// start empty (one that holds references) is cleared there, rather than
+/// where the function starts: wherever it starts it has never been touched,
+/// so is still empty.
 struct LlvmNativeLifetimes {
     let n: LlvmNative
     let f: LlvmNativeFunction
@@ -2011,7 +2030,7 @@ struct LlvmNativeLifetimes {
             return
         }
 
-        // Built with no place in the source, as the text's markers have none.
+        // Built with no place in the source.
         let builder = c.createBuilderInContext(n.context)
         let type = n.functionType(.void, [.pointer])
         let starting = n.callee("llvm.lifetime.start.p0", type)
@@ -2025,8 +2044,7 @@ struct LlvmNativeLifetimes {
                 write(builder, items, starting, ending, type)
             }
 
-            // After one, before the next and the variables described there:
-            // the text's line after the instruction's.
+            // After one, before the next and the variables described there.
             if let items = after[i], i + 1 < instructions.count {
                 c.positionBuilderBeforeInstrAndDbgRecords(builder, instructions[i + 1])
                 c.setCurrentDebugLocation2(builder, .null)
@@ -2112,7 +2130,7 @@ struct LlvmNativeLifetimes {
     }
 
     /// The instructions that use a slot, or addresses made from it, or none
-    /// where its address goes where it cannot be followed (LlvmLifetimes.uses).
+    /// where its address goes where it cannot be followed.
     fn uses(_ slot: LlvmRef) -> Int[>..]? {
         var uses: Int[>..] = []
         var followed = Set([slot.address])

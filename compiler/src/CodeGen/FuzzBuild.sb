@@ -124,7 +124,19 @@ public struct FuzzBuild {
     /// What every function of the program is given, as clang gives C's:
     /// that AddressSanitizer instruments it; and, for libFuzzer, that the
     /// optimiser keeps its branches apart.
-    public static let programAttributes: String = "sanitize_address optforfuzzing"
+    public static let programAttributes: String[>..] = ["sanitize_address", "optforfuzzing"]
+
+    /// The harness's module as clang is given it: made ready as an
+    /// unoptimised build's for this machine, with 'programAttributes', and
+    /// printed by LLVM (which lets go of it). Empty once the module is taken.
+    public static fn harnessIr(_ emitted: EmittedIr) -> String {
+        guard let n = emitted.take() else {
+            return ""
+        }
+
+        LlvmCompile.prepare(n, .of(false, false), unit: "harness", namesFrames: true, adding: FuzzBuild.programAttributes)
+        return LlvmEmitter.printed(n)
+    }
 
     /// clang's flags for the harness: a little optimised, as libFuzzer
     /// wants it, frames kept for the sanitizers' reports, and the engine's
@@ -184,15 +196,17 @@ public struct FuzzBuild {
         #endif
     }
 
-    /// Builds the harness's IR into 'output', unless what is there was built
-    /// from the same IR the same way: a key of all that goes into it is
-    /// kept beside it ('.key'). FuzzBuild.Build.
-    public static fn build(_ llvmIr: String, _ output: String, _ engine: FuzzEngine, link: String[>..] = []) -> NativeBuildResult {
+    /// Builds the harness into 'output', unless what is there was built from
+    /// the same IR the same way: a key of all that goes into it is kept
+    /// beside it ('.key'). The IR is LLVM's own text, which only a clang of
+    /// the compiler's LLVM version (or later) reads. FuzzBuild.Build.
+    public static fn build(_ emitted: EmittedIr, _ output: String, _ engine: FuzzEngine, link: String[>..] = []) -> NativeBuildResult {
         let host = NativeTarget.host
         if host.platform != .Linux && host.platform != .MacOS && host.platform != .Windows {
             return NativeBuildResult(false, "sable fuzz runs on Linux, macOS and Windows, not on \(host.triple)")
         }
 
+        let llvmIr = FuzzBuild.harnessIr(emitted)
         let keyFile = output + ".key"
         let keyText = "sable-fuzz-2\n\(NativeObjects.compilerIdentity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(llvmIr)"
         let key = "\(HashAlgorithm.Sha256.digest(of: keyText.utf8Bytes()))"
@@ -209,7 +223,7 @@ public struct FuzzBuild {
         let shim = Path.join(root, "fuzz.c")
         var runtime = ""
         do {
-            try File.write(ir, NativeBuild.forTarget(llvmIr, host, namesFrames: true, extraAttributes: FuzzBuild.programAttributes))
+            try File.write(ir, llvmIr)
             runtime = try NativeBuild.writeRuntime(Path.join(root, "runtime"))
             try File.write(shim, FuzzBuild.shim)
             try Directory.create(Path.directory(NativeBuild.fullPath(output)), recursive: true)
@@ -220,7 +234,7 @@ public struct FuzzBuild {
             return NativeBuildResult(false, "\(error)")
         }
 
-        let mutates = llvmIr.contains("@\"sable_harness_fuzz_mutate\"(")
+        let mutates = llvmIr.contains("@sable_harness_fuzz_mutate(")
         guard let (exitCode, text) = NativeBuild.run(NativeBuild.compilerPath, FuzzBuild.arguments(ir, runtime, shim, output, engine, host, link: link, mutates: mutates)) else {
             return NativeBuildResult(false, "could not start \(NativeBuild.compilerPath)")
         }

@@ -347,14 +347,9 @@ public struct NativeBuild {
     /// platform's linker can do it, and what the link strips — for the
     /// machine building it, or the target the options name. 'cache' is the
     /// build cache the compiled runtime is kept in between builds
-    /// ('runtime'); the user's when not given.
-    public static fn build(_ llvmIr: String, _ outputPath: String, _ options: NativeOptions, cache: BuildCache? = none) -> NativeBuildResult {
-        return NativeBuild.build(EmittedIr(llvmIr), outputPath, options, cache, [])
-    }
-
-    /// The same of what the emitter made: a module built through LLVM's API
-    /// is compiled in this process, whole (LlvmCompile.compile), and a
-    /// Windows program linked by lld in it.
+    /// ('runtime'); the user's when not given. The module is compiled in
+    /// this process, whole (LlvmCompile.compile), and linked by lld in it
+    /// where lld can.
     public static fn build(_ emitted: EmittedIr, _ outputPath: String, _ options: NativeOptions, cache: BuildCache? = none) -> NativeBuildResult {
         return NativeBuild.build(emitted, outputPath, options, cache, [])
     }
@@ -392,91 +387,15 @@ public struct NativeBuild {
         // same bytes (#686). Both in the directory, by the files' names.
         let directory = "\(made.path)"
         let objectName = "program" + (target.platform == .Windows ? ".obj" : ".o")
-        var splits = false
-        var wanted = 1
         var inputs: String[>..] = []
-        var said = ""
-        if emitted.isModule {
-            // Compiled whole, in this process (docs/05 §5.8, stage 7).
-            let object = Path.join(directory, objectName)
-            let compiled = LlvmCompile.compile(emitted, object, options, unit: "program", namesFrames: !options.optimise)
-            if !compiled.succeeded {
-                return NativeBuild.explained(compiled, options)
-            }
-
-            inputs.append(object)
-        } else {
-            let llvmIr = emitted.text
-            var ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: !lto.isEmpty, namesFrames: !options.optimise, extraAttributes: NativeBuild.levelAttributes(options))
-            if !NativeBuild.positionIndependentFlags(options).isEmpty {
-                ir = NativeBuild.withPicLevel(ir)
-            }
-
-            // A big program's module in parts compiled side by side (#742).
-            splits = NativeBuild.splits(options, lto, linkKind) && !ir.contains("@\"sable.hot.register\"")
-            wanted = NativeBuild.partsWanted(ir)
-            // Each part led by its own 'source_filename', written as it is cut
-            // rather than prepended to it after.
-            var headings: String[>..] = []
-            let named = ir.hasPrefix("source_filename = ") || ir.contains("\nsource_filename = ")
-            for p in 0..<(splits ? wanted : 0) {
-                headings.append(named ? "" : NativeBuild.withSourceFileName("", "program.\(p)"))
-            }
-
-            let parts = splits ? NativeSplit.split(ir, wanted, headings: headings) : [ir]
-            var names: (ir: String, object: String)[>..] = []
-            for p in 0..<parts.count {
-                let name = parts.count == 1 ? "program" : "program.\(p)"
-                let object = parts.count == 1 ? objectName : name + (target.platform == .Windows ? ".obj" : ".o")
-                names.append((ir: name + ".ll", object: object))
-                do {
-                    try File.write(Path.join(directory, name + ".ll"), parts.count == 1 ? NativeBuild.withSourceFileName(parts[p], name) : parts[p])
-                } catch {
-                    return NativeBuildResult(false, "could not write '\(Path.join(directory, name + ".ll"))': \(error)")
-                }
-            }
-
-            var compiling: String[>..] = []
-            compiling.append(contentsOf: target.clangFlags)
-            compiling.append(contentsOf: NativeBuild.sysrootFlags(options))
-            compiling.append(contentsOf: NativeBuild.compileFlags(options))
-            compiling.append(contentsOf: NativeBuild.mergeFlags(options))
-            compiling.append(contentsOf: NativeBuild.alignmentFlags(options))
-            compiling.append(contentsOf: NativeBuild.positionIndependentFlags(options))
-            compiling.append(contentsOf: NativeObjects.bitcode(options))
-            compiling.append(contentsOf: target.irFlags)
-            let flags = compiling
-            let files = names
-            let compiled = NativeBuild.eachAtOnce(files.count) { p in
-                var arguments = flags
-                arguments.append(contentsOf: NativeBuild.reproducibleFlags(target, debugInfo: options.debugInfo, objectName: files[p].object))
-                arguments.append(contentsOf: ["-c", "-x", "ir", files[p].ir, "-o", files[p].object])
-                return NativeBuild.run(NativeBuild.compilerPath, arguments, in: directory)
-            }
-
-            for done in compiled {
-                guard let (exitCode, partSaid) = done else {
-                    return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
-                }
-
-                if exitCode != 0 {
-                    return NativeBuild.explained(NativeBuildResult(false, partSaid), options)
-                }
-
-                // Clang strips what its verifier rejects with only a warning
-                // (NativeObjects.compileIr).
-                if NativeObjects.droppedDebugInfo(partSaid) {
-                    return NativeBuildResult(false, NativeObjects.droppedDebugInfoMessage(partSaid))
-                }
-
-                said += partSaid
-            }
-
-            for name in names {
-                inputs.append(Path.join(directory, name.object))
-            }
+        // Compiled whole, in this process (docs/05 §5.8, stage 7).
+        let object = Path.join(directory, objectName)
+        let compiled = LlvmCompile.compile(emitted, object, options, unit: "program", namesFrames: !options.optimise)
+        if !compiled.succeeded {
+            return NativeBuild.explained(compiled, options)
         }
 
+        inputs.append(object)
         var leading: String[>..] = []
         leading.append(contentsOf: target.clangFlags)
         leading.append(contentsOf: NativeBuild.sysrootFlags(options))
@@ -484,9 +403,6 @@ public struct NativeBuild {
         leading.append(contentsOf: NativeBuild.positionIndependentFlags(options))
         leading.append(contentsOf: lto)
         leading.append(contentsOf: NativeBuild.alignmentLinkFlags(options, target.family, lto))
-        if splits {
-            leading.append(contentsOf: NativeBuild.ltoPartitionFlags(options, target, wanted))
-        }
 
         leading.append(contentsOf: linkKind)
         leading.append(contentsOf: assembly)
@@ -550,7 +466,7 @@ public struct NativeBuild {
             NativeBuild.shipBrowserLoader(outputPath, target)
         }
 
-        return NativeBuild.explained(NativeBuildResult(exitCode == 0, said + output), options)
+        return NativeBuild.explained(NativeBuildResult(exitCode == 0, output), options)
     }
 
     /// The file a library called 'name' is, as the target's linkers look for
@@ -953,63 +869,6 @@ public struct NativeBuild {
     public static fn noRuntime(_ target: NativeTarget) -> String {
         return "the runtime has no platform layer for \(target.triple) yet: it is built for macOS, Linux, Windows and WASI only (docs/06); "
             + "the program can still be compiled to an object file (--emit obj) or to LLVM IR (--emit llvm-ir)"
-    }
-
-    /// The program's IR as clang is given it for 'target': with the target's
-    /// data layout and triple — the ones clang compiles the runtime with, so
-    /// that both agree on every size and offset — and the attributes every
-    /// function needs there.
-    ///
-    /// 'inlinesRuntime': link-time optimisation is on: LLVM inlines the
-    /// runtime's small functions into the program only into functions built
-    /// for at least the runtime's CPU features, so the program's get them
-    /// too.
-    ///
-    /// 'namesFrames': an unoptimised build, whose trap's backtrace names
-    /// every frame. A whole program's functions are internal, which the
-    /// symbol table a backtrace reads on Windows (a PDB's public symbols)
-    /// leaves out: there they are kept external. Nothing else links with
-    /// the program, so no name can clash. On Linux a backtrace reads the
-    /// .symtab, local symbols and all, so they stay internal — and a
-    /// profile's 'strip = "local"' discards them (#300), as on macOS.
-    ///
-    /// 'extraAttributes': more attributes for every function.
-    public static fn forTarget(_ given: String, _ target: NativeTarget, inlinesRuntime: Bool = false, namesFrames: Bool = false, extraAttributes: String? = none) -> String {
-        var llvmIr = given
-        if namesFrames && target.platform == .Windows {
-            llvmIr = llvmIr.replacing("\ndefine internal ", with: "\ndefine ")
-        }
-
-        var attributes: String[>..] = []
-        if inlinesRuntime, let description = target.describe(), let features = description.functionAttributes {
-            attributes.append(features)
-        }
-
-        if let platform = NativeBuild.platformAttributesFor(target) {
-            attributes.append(platform)
-        }
-
-        if let extra = extraAttributes {
-            attributes.append(extra)
-        }
-
-        let ir = !attributes.isEmpty ? NativeBuild.withHostAttributes(llvmIr, attributes.joined(separator: " ")) : llvmIr
-        return NativeBuild.withTargetHeader(ir, target)
-    }
-
-    /// The IR with 'target datalayout' and 'target triple' at its top, as
-    /// clang describes 'target'; unchanged when it has them already, or
-    /// clang cannot say.
-    public static fn withTargetHeader(_ llvmIr: String, _ target: NativeTarget) -> String {
-        if llvmIr.hasPrefix("target ") || llvmIr.contains("\ntarget triple = ") {
-            return llvmIr
-        }
-
-        guard let description = target.describe() else {
-            return llvmIr
-        }
-
-        return description.header + llvmIr
     }
 
     /// The sysroot a build with these options uses: theirs, or one found for
@@ -1572,43 +1431,11 @@ public struct NativeBuild {
         return flags
     }
 
-    /// The IR with a 'source_filename' of its own, 'name', unless it names
-    /// one: what LLVM names the module by otherwise is the path of the file
-    /// clang read it from, a temporary one, which the object then carries
-    /// (an ELF or COFF file symbol, a bitcode module's name and the GUIDs
-    /// ThinLTO gives its local functions), so that no two builds were the
-    /// same bytes (#686). The name is the unit's, which no other unit of a
-    /// program has, so ThinLTO still tells their local functions apart.
-    public static fn withSourceFileName(_ llvmIr: String, _ name: String) -> String {
-        if llvmIr.hasPrefix("source_filename = ") || llvmIr.contains("\nsource_filename = ") {
-            return llvmIr
-        }
-
-        var quoted = ""
-        for c in name {
-            quoted += c == '"' ? "\\22" : c == '\\' ? "\\5C" : .fromChar(character: c)
-        }
-
-        return "source_filename = \"\(quoted)\"\n" + llvmIr
-    }
-
     /// '-fPIC', for a library on a target whose code is not
     /// position-independent unless asked: ELF's
     /// ('NativeOptions.positionIndependent').
     public static fn positionIndependentFlags(_ options: NativeOptions) -> String[>..] {
         return options.positionIndependent && options.targetOrHost.family == .Linux ? ["-fPIC"] : []
-    }
-
-    /// The IR marked position-independent in itself, as clang marks a C file
-    /// compiled '-fPIC'. '-fPIC' on IR reaches only the code clang generates
-    /// from it; IR compiled to bitcode for link-time optimisation is
-    /// generated as it links, and a relocatable link ('-r', a static
-    /// library's) takes the model from the module's 'PIC Level' — without
-    /// it, absolute addresses, which no PIE program can link. (A second
-    /// '!llvm.module.flags' adds to the first; its node's number is past any
-    /// the emitter gives.)
-    public static fn withPicLevel(_ llvmIr: String) -> String {
-        return llvmIr + "\n!llvm.module.flags = !{!4000000000}\n!4000000000 = !{i32 8, !\"PIC Level\", i32 2}\n"
     }
 
     /// The flags the program's IR is compiled with: its optimisation level,
@@ -1705,91 +1532,6 @@ public struct NativeBuild {
             case .Linux, .MacOS => ["-Wl,-mllvm," + option]
             default             => []
         }
-    }
-
-    /// How many of a build's compilations run at once: '-j', or one a
-    /// processor when it is not given.
-    public static var jobs: Int? = none
-
-    /// Whether the program's module is split into parts compiled side by
-    /// side (NativeSplit, #742): an optimised build whose link optimises the
-    /// whole program again, where the parts' code is merged before it is
-    /// generated, so that the program is the one it was. Not with debug
-    /// information, which is one compilation unit's, nor for a library or a
-    /// plugin host, whose symbols other code looks up by name.
-    static fn splits(_ options: NativeOptions, _ lto: String[>..], _ linkKind: String[>..]) -> Bool {
-        return options.optimise && !lto.isEmpty && !options.debugInfo && linkKind.isEmpty && options.pluginHostManifest == none
-    }
-
-    /// How many parts the module is split into: 'SABLE_LLVM_PARTS' where
-    /// it is set (a test's, to split a small program), else as many as its
-    /// size calls for.
-    static fn partsWanted(_ ir: String) -> Int {
-        if let given = Environment.variable("SABLE_LLVM_PARTS"), let parts = given.toInt(), parts >= 1 {
-            return parts.min(other: 64)
-        }
-
-        return NativeSplit.partsFor(ir.utf8Count)
-    }
-
-    /// The link's code generated in so many partitions side by side, where
-    /// it is lld's and optimises the whole program as one module: what it
-    /// generates is the same code, each partition on a thread of its own.
-    static fn ltoPartitionFlags(_ options: NativeOptions, _ target: NativeTarget, _ partitions: Int) -> String[>..] {
-        if partitions < 2 || options.lto != .Fat {
-            return []
-        }
-
-        return match target.family {
-            case .Windows => ["-Wl,/opt:lldltopartitions=\(partitions)"]
-            case .Linux   => ["-Wl,--lto-partitions=\(partitions)"]
-            default       => []
-        }
-    }
-
-    /// 'work' for each of so many parts, as many at once as 'jobs', its
-    /// results in the parts' order. One after another on this thread where
-    /// there is no pool of workers: 'run' waits for a task, which the main
-    /// thread would run while it waited for the thread (ClangPool).
-    static fn eachAtOnce<T: Sendable>(_ count: Int, _ work: @escaping @Sendable (Int) -> T) -> T[>..] {
-        let threads = (NativeBuild.jobs ?? Thread.availableParallelism).min(other: count)
-        if count < 2 || threads < 2 || WorkerPool.count == 0 {
-            var done: T[>..] = []
-            for p in 0..<count {
-                done.append(work(p))
-            }
-
-            return done
-        }
-
-        // Thread 't' does parts t, t + threads, ...
-        var handles: JoinHandle<(Int, T)[>..], Never>[>..] = []
-        for t in 0..<threads {
-            handles.append(Thread.spawn(name: "clang") {
-                var mine: (Int, T)[>..] = []
-                var p = t
-                while p < count {
-                    mine.append((p, work(p)))
-                    p += threads
-                }
-
-                return mine
-            })
-        }
-
-        var slots = T?[>..](repeating: none, count: count)
-        for handle in handles {
-            for (p, value) in handle.join() {
-                slots[p] = value
-            }
-        }
-
-        var done: T[>..] = []
-        for slot in slots {
-            done.append(slot!)
-        }
-
-        return done
     }
 
     /// A section per function and per datum, on ELF and COFF: their linkers
@@ -2076,176 +1818,6 @@ public struct NativeBuild {
         }
 
         _ = try? File.write(Path.join(python, name + ".py"), NativeBuild.lldbPluginSource)
-    }
-
-    /// What every function needs on the target's platform, whatever the
-    /// build, for a trap's backtrace (and the system's crash reports) to see
-    /// past it. macOS's backtrace() walks the frame-pointer chain: keep it
-    /// in every function that calls, as clang does for C there. glibc's,
-    /// and Windows' CaptureStackBackTrace, walk the unwind tables, which
-    /// LLVM writes for a function that cannot throw — all of Sable's — only
-    /// when asked to, as clang asks for C there.
-    public static fn platformAttributesFor(_ target: NativeTarget) -> String? {
-        return match target.family {
-            case .MacOS           => "\"frame-pointer\"=\"non-leaf\""
-            case .Linux, .Windows => "uwtable"
-            default               => none
-        }
-    }
-
-    /// Every function the IR defines, given the host's attributes through
-    /// one attribute group.
-    public static fn withHostAttributes(_ llvmIr: String, _ attributes: String) -> String {
-        let group = "#9000"
-        // A function with features of its own (a build for AVX2 or AVX-512,
-        // or one using the processor's instructions) has a group of its
-        // features added to the target's, one for each set of them, from
-        // #9001 on: one 'target-features' would be in place of the other.
-        var featureGroups: Dictionary<String, String> = [:]
-        var featureOrder: String[>..] = []
-        let featuresStart = "\"target-features\"=\""
-
-        // LLVM's printer (a module built through its API, docs/05 §5.8)
-        // puts a function's features in a group of its own: the group of the
-        // function's and the target's goes after it, and is what holds.
-        var grouped: Dictionary<String, String> = [:]
-        if llvmIr.contains("\nattributes #") {
-            for line in llvmIr.split(separator: '\n') {
-                if line.hasPrefix("attributes #") {
-                    let at = RuntimeProfiles.find(line, featuresStart, 0)
-                    if at >= 0 {
-                        let close = RuntimeProfiles.find(line, "\"", at + featuresStart.utf8Count)
-                        let space = RuntimeProfiles.find(line, " ", 11)
-                        grouped[RuntimeProfiles.piece(line, 11, space)] = RuntimeProfiles.piece(line, at + featuresStart.utf8Count, close)
-                    }
-                }
-            }
-        }
-
-        let text = TextBuilder()
-        var first = true
-        for line in llvmIr.split(separator: '\n') {
-            if !first {
-                text.append("\n")
-            }
-
-            first = false
-            let end = line.hasPrefix("define ") ? NativeBuild.parametersEnd(line) : -1
-            if end <= 0 {
-                text.append(line)
-                continue
-            }
-
-            let head = RuntimeProfiles.piece(line, 0, end + 1)
-            let tail = RuntimeProfiles.piece(line, end + 1, line.utf8Count)
-
-            // (A build's own copy of a function it calls has the build's too.)
-            let at = RuntimeProfiles.find(tail, featuresStart, 0)
-            if at >= 0 {
-                let close = RuntimeProfiles.find(tail, "\"", at + featuresStart.utf8Count)
-                let features = RuntimeProfiles.piece(tail, at + featuresStart.utf8Count, close)
-                var named = featureGroups[features]
-                if named == none {
-                    named = "#\(9001 + featureOrder.count)"
-                    featureGroups[features] = named
-                    featureOrder.append(features)
-                }
-
-                let before = RuntimeProfiles.piece(tail, 0, at > 0 ? at - 1 : 0)
-                let after = RuntimeProfiles.piece(tail, close + 1, tail.utf8Count)
-                text.append(head + " " + named! + before + after)
-                continue
-            }
-
-            if !grouped.isEmpty, let (reference, features) = NativeBuild.featureGroup(tail, grouped) {
-                var named = featureGroups[features]
-                if named == none {
-                    named = "#\(9001 + featureOrder.count)"
-                    featureGroups[features] = named
-                    featureOrder.append(features)
-                }
-
-                let after = RuntimeProfiles.find(tail, reference, 0) + reference.utf8Count
-                text.append(head + " " + group + RuntimeProfiles.piece(tail, 0, after) + " " + named! + RuntimeProfiles.piece(tail, after, tail.utf8Count))
-                continue
-            }
-
-            text.append(head + " " + group + tail)
-        }
-
-        text.append("\nattributes \(group) = { \(attributes) }\n")
-        for features in featureOrder {
-            text.append(NativeBuild.group(featureGroups[features]!, features, attributes))
-        }
-
-        return text.build()
-    }
-
-    /// The first group a function's line names that holds features, and
-    /// them: ' #3' and its features.
-    static fn featureGroup(_ tail: String, _ grouped: Dictionary<String, String>) -> (String, String)? {
-        var at = RuntimeProfiles.find(tail, " #", 0)
-        while at >= 0 {
-            var end = at + 2
-            let bytes = tail.utf8
-            while end < bytes.count && bytes[end] >= 0x30 && bytes[end] <= 0x39 {
-                end += 1
-            }
-
-            let number = RuntimeProfiles.piece(tail, at + 1, end)
-            if let features = grouped[number] {
-                return (" " + number, features)
-            }
-
-            at = RuntimeProfiles.find(tail, " #", end)
-        }
-
-        return none
-    }
-
-    static fn group(_ name: String, _ more: String, _ attributes: String) -> String {
-        let features = "\"target-features\"=\""
-        let body = attributes.contains(features) ? attributes.replacing(features, with: features + more + ",") : "\(attributes) \(features)\(more)\""
-        return "attributes \(name) = { " + body + " }\n"
-    }
-
-    /// The ')' closing the parameter list: after the name, which may be
-    /// quoted; a byte offset, or -1.
-    static fn parametersEnd(_ line: String) -> Int {
-        let bytes = line.utf8
-        let at = RuntimeProfiles.find(line, "@", 0)
-        if at < 0 {
-            return -1
-        }
-
-        var i = at + 1
-        if i < bytes.count && bytes[i] == 0x22 {
-            i = RuntimeProfiles.find(line, "\"", i + 1) + 1
-            if i <= 0 {
-                return -1
-            }
-        }
-
-        i = RuntimeProfiles.find(line, "(", i)
-        if i < 0 {
-            return -1
-        }
-
-        var depth = 0
-        while i < bytes.count {
-            if bytes[i] == 0x28 {
-                depth += 1
-            } else if bytes[i] == 0x29 {
-                depth -= 1
-                if depth == 0 {
-                    return i
-                }
-            }
-
-            i += 1
-        }
-
-        return -1
     }
 
     /// Where each command run to build is written before it runs, for

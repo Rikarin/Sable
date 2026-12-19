@@ -39,20 +39,19 @@ public struct VectorizedLoop {
 }
 
 /// Vectorising is left to LLVM, and much of what Sable checks — overflow,
-/// bounds, ARC — can stop it. This reads the remarks clang gives for
-/// '-Rpass=loop-vectorize' and its '-missed' and '-analysis' kinds, which
-/// carry the source places the debug information gives the IR, so that
-/// whether a loop vectorises is something to look at rather than to guess.
+/// bounds, ARC — can stop it. This reads the remarks LLVM's loop
+/// vectoriser makes, of every kind, worded as clang words them for
+/// '-Rpass=loop-vectorize' and its '-missed' and '-analysis' kinds
+/// (LlvmCompile.askRemarks), which carry the source places the debug
+/// information gives the IR, so that whether a loop vectorises is something
+/// to look at rather than to guess.
 public struct VectorizationReport {
-    /// The flags that make clang say what the vectoriser did.
-    public static var flags: String[>..] => ["-Rpass=loop-vectorize", "-Rpass-missed=loop-vectorize", "-Rpass-analysis=loop-vectorize"]
-
     /// A remark's parts, as the C#'s
     /// '^(remark: )?(?<file>[^:]*?):(?<line>\d+):(?<column>\d+): (remark: )?(?<text>.*?) \[-Rpass(?<kind>(-missed|-analysis)?)=loop-vectorize\]\s*$'
     /// takes them (clang puts the place first for source it compiled, and
     /// after "remark:" for IR it was given); none for any other line.
     static fn remark(_ given: String) -> (file: String, line: String, column: String, text: String, kind: String)? {
-        var line = LlvmEmitter.scalarsOf(given)
+        var line = SymbolNames.scalarsOf(given)
         while !line.isEmpty && line[line.count - 1] == '\r' {
             line.removeLast()
         }
@@ -63,17 +62,17 @@ public struct VectorizationReport {
             end -= 1
         }
 
-        let tail = LlvmEmitter.scalarsOf("=loop-vectorize]")
-        if end < tail.count || LlvmEmitter.indexOf(line, tail, end - tail.count) != end - tail.count {
+        let tail = SymbolNames.scalarsOf("=loop-vectorize]")
+        if end < tail.count || VectorizationReport.indexOf(line, tail, end - tail.count) != end - tail.count {
             return none
         }
 
         var kind = ""
         var bracket = -1
         for (candidate, spelled) in [("", " [-Rpass"), ("-missed", " [-Rpass-missed"), ("-analysis", " [-Rpass-analysis")] {
-            let opening = LlvmEmitter.scalarsOf(spelled)
+            let opening = SymbolNames.scalarsOf(spelled)
             let at = end - tail.count - opening.count
-            if at >= 0 && LlvmEmitter.indexOf(line, opening, at) == at {
+            if at >= 0 && VectorizationReport.indexOf(line, opening, at) == at {
                 kind = candidate
                 bracket = at
             }
@@ -85,9 +84,9 @@ public struct VectorizationReport {
 
         // '(remark: )?', then the file: up to its first ':', which no file
         // here has in it.
-        let remarkWord = LlvmEmitter.scalarsOf("remark: ")
+        let remarkWord = SymbolNames.scalarsOf("remark: ")
         var start = 0
-        if LlvmEmitter.indexOf(line, remarkWord, 0) == 0 {
+        if VectorizationReport.indexOf(line, remarkWord, 0) == 0 {
             start = remarkWord.count
         }
 
@@ -100,7 +99,7 @@ public struct VectorizationReport {
             return none
         }
 
-        let file = LlvmEmitter.scalarText(line, start, colon)
+        let file = VectorizationReport.scalarText(line, start, colon)
         // ':<line>:<column>: '
         var i = colon + 1
         let lineStart = i
@@ -112,7 +111,7 @@ public struct VectorizationReport {
             return none
         }
 
-        let lineText = LlvmEmitter.scalarText(line, lineStart, i)
+        let lineText = VectorizationReport.scalarText(line, lineStart, i)
         i += 1
         let columnStart = i
         while i < bracket && line[i].isAsciiDigit {
@@ -123,15 +122,15 @@ public struct VectorizationReport {
             return none
         }
 
-        let columnText = LlvmEmitter.scalarText(line, columnStart, i)
+        let columnText = VectorizationReport.scalarText(line, columnStart, i)
         i += 2
         // '(remark: )?' again, taken where the text after it still ends
         // before the bracket.
-        if i + remarkWord.count <= bracket && LlvmEmitter.indexOf(line, remarkWord, i) == i {
+        if i + remarkWord.count <= bracket && VectorizationReport.indexOf(line, remarkWord, i) == i {
             i += remarkWord.count
         }
 
-        return (file: file, line: lineText, column: columnText, text: LlvmEmitter.scalarText(line, i, bracket), kind: kind)
+        return (file: file, line: lineText, column: columnText, text: VectorizationReport.scalarText(line, i, bracket), kind: kind)
     }
 
     /// The loops clang's remarks describe. The analysis remarks for a loop
@@ -163,7 +162,7 @@ public struct VectorizationReport {
 
             var how: String? = none
             if vectorized {
-                let scalars = LlvmEmitter.scalarsOf(text)
+                let scalars = SymbolNames.scalarsOf(text)
                 var openAt = -1
                 var closeAt = -1
                 for (i, c) in scalars.enumerated() {
@@ -177,7 +176,7 @@ public struct VectorizationReport {
                 }
 
                 if openAt >= 0 {
-                    how = LlvmEmitter.scalarText(scalars, openAt + 1, closeAt > openAt ? closeAt : scalars.count)
+                    how = VectorizationReport.scalarText(scalars, openAt + 1, closeAt > openAt ? closeAt : scalars.count)
                 }
             }
 
@@ -261,55 +260,51 @@ public struct VectorizationReport {
         text.append("\(vectorized) of \(loops.count) loop\(loops.count == 1 ? "" : "s") vectorized\n")
         return text.build()
     }
+
+    /// Where 'pattern' first is in 'text' at or after 'from', or -1.
+    static fn indexOf(_ text: Char[>..], _ pattern: Char[>..], _ from: Int) -> Int {
+        var i = from
+        while i + pattern.count <= text.count {
+            var j = 0
+            while j < pattern.count && text[i + j] == pattern[j] {
+                j += 1
+            }
+
+            if j == pattern.count {
+                return i
+            }
+
+            i += 1
+        }
+
+        return -1
+    }
+
+    /// The scalars from 'from' up to 'to', as text.
+    static fn scalarText(_ scalars: Char[>..], _ from: Int, _ to: Int) -> String {
+        let text = TextBuilder()
+        var i = from
+        while i < to {
+            text.append(scalars[i])
+            i += 1
+        }
+
+        return text.build()
+    }
 }
 
 extension NativeBuild {
-    /// What clang says, with 'flags', as it compiles the program's IR
-    /// optimised as the options say (NativeBuild.Remarks): its remarks, in
-    /// what is given back.
-    public static fn remarks(_ emitted: EmittedIr, _ options: NativeOptions, _ flags: String[>..]) -> NativeBuildResult {
-        if emitted.isModule {
-            // In this process, which makes this report and nothing else.
-            LlvmCompile.askRemarks()
-            let said = TextBuilder()
-            let built = NativeBuild.compiledInProcess(emitted, options, .Object, remarks: { line in
-                said.append(line)
-                said.append("\n")
-            })
+    /// The loop vectoriser's remarks as the program's module is compiled
+    /// optimised as the options say (NativeBuild.Remarks), in this process,
+    /// which makes this report and nothing else: in what is given back.
+    public static fn remarks(_ emitted: EmittedIr, _ options: NativeOptions) -> NativeBuildResult {
+        LlvmCompile.askRemarks()
+        let said = TextBuilder()
+        let built = NativeBuild.compiledInProcess(emitted, options, .Object, remarks: { line in
+            said.append(line)
+            said.append("\n")
+        })
 
-            return NativeBuildResult(built.succeeded, built.succeeded ? said.build() : built.output)
-        }
-
-        let llvmIr = emitted.text
-        let target = options.targetOrHost
-        guard let made = try? Scratch.directory(startingWith: "sable-remarks-") else {
-            return NativeBuildResult(false, "could not make a temporary directory")
-        }
-
-        defer {
-            _ = try? made.remove()
-        }
-
-        let directory = "\(made.path)"
-        let irPath = Path.join(directory, "program.ll")
-        do {
-            try File.write(irPath, NativeBuild.forTarget(llvmIr, target))
-        } catch {
-            return NativeBuildResult(false, "could not write '\(irPath)': \(error)")
-        }
-
-        var arguments: String[>..] = []
-        arguments.append(contentsOf: target.clangFlags)
-        arguments.append(contentsOf: NativeBuild.sysrootFlags(options))
-        arguments.append("-O\(options.optLevel)")
-        arguments.append("-fno-color-diagnostics")
-        arguments.append(contentsOf: flags)
-        arguments.append(contentsOf: target.irFlags)
-        arguments.append(contentsOf: ["-c", irPath, "-o", Path.join(directory, "program.o")])
-        guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) else {
-            return NativeBuildResult(false, NativeBuild.missingCompilerMessage)
-        }
-
-        return NativeBuildResult(exitCode == 0, output)
+        return NativeBuildResult(built.succeeded, built.succeeded ? said.build() : built.output)
     }
 }

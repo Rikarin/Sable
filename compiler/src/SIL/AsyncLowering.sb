@@ -864,7 +864,7 @@ final class AsyncLowerer {
             spilled[parameters[i]] = parameterFields[i]
         }
 
-        drop(name, frame, suspensions, spilled, slotFields, unspecialised ? function : none)
+        drop(name, frame, suspensions, spilled, slotFields, unspecialised ? function : none, (resume: function, frame: frameSelf, parameterFields: parameterFields))
         if unspecialised {
             function.hiddenFrame = frame
         }
@@ -909,11 +909,15 @@ final class AsyncLowerer {
 
     /// The drop function: for a frame suspended part-way, whose task is
     /// dropped, what it holds where it stopped destroyed — the callee's
-    /// frame it waits in first, dropped and given back, then the owned
-    /// values live there, then every slot. Slots hold a value or nothing
-    /// (all zeros), and destroying nothing does nothing; defers do not run,
-    /// as the task goes no further.
-    fn drop(_ name: String, _ frame: ClassType, _ suspensions: AsyncSuspension[], _ spilled: Dictionary<SilValue, Int>, _ slotFields: Int[], _ unspecialised: SilFunction?) {
+    /// frame it waits in first, dropped and given back, then each range of
+    /// an array or a slice it has lent to that call given back, then the
+    /// owned values live there, then every slot. Slots hold a value or
+    /// nothing (all zeros), and destroying nothing does nothing; defers do
+    /// not run, as the task goes no further.
+    fn drop(
+        _ name: String, _ frame: ClassType, _ suspensions: AsyncSuspension[], _ spilled: Dictionary<SilValue, Int>, _ slotFields: Int[], _ unspecialised: SilFunction?,
+        _ lowered: (resume: SilFunction, frame: SilValue, parameterFields: Int[])
+    ) {
         let dropFunction = SilFunction(AsyncLowering.dropName(name), AsyncLowering.dropType)
         dropFunction.parameterNames.append("$frame")
         if let generic = unspecialised {
@@ -936,6 +940,63 @@ final class AsyncLowerer {
             return address
         }
 
+        // The ranges lent for a call ('f(&xs[a..<b])', array_lend_range and
+        // slice_lend_range), each with where its view is kept: a slot, or
+        // the field it is kept in across a suspension. A view is the one
+        // reference to the buffer it shares with what lent it, which is
+        // marked lent: destroyed as any value, the buffer would be kept for
+        // the lender that never takes it back, and leak (#1248).
+        var lends: (lend: BuiltinInst, view: SilValue)[] = []
+        for block in lowered.resume.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, store.kind == .Init, let lend = store.value as? BuiltinInst, PromoteToStack.lendsRange(lend) {
+                    lends.append((lend: lend, view: store.address))
+                } else if let lend = instruction as? BuiltinInst, PromoteToStack.lendsRange(lend), spilled[lend] != none {
+                    lends.append((lend: lend, view: lend))
+                }
+            }
+        }
+
+        // A place the resume function reaches, reached again from the
+        // frame: through its fields — a slot, a parameter, a value kept
+        // across a suspension (an object only where it is live there) —
+        // and the places within them. None where it cannot be.
+        fn reached(_ block: SilBlock, _ value: SilValue, _ live: SilValue[]) -> SilValue? {
+            if value === lowered.frame {
+                return frameSelf
+            }
+
+            if let index = spilled[value] {
+                if !(value.type is AddressType) && !live.contains(where: { $0 === value }) {
+                    return none
+                }
+
+                return block.append(LoadInst(block.append(RefElementAddrInst(frameSelf, index)), .Trivial))
+            }
+
+            if let load = value as? LoadInst, load.kind == .Trivial, let field = load.address as? RefElementAddrInst, field.reference === lowered.frame {
+                if value.type is AddressType || lowered.parameterFields.contains(field.fieldIndex) {
+                    return block.append(LoadInst(block.append(RefElementAddrInst(frameSelf, field.fieldIndex)), .Trivial))
+                }
+
+                return none
+            }
+
+            if let field = value as? RefElementAddrInst, let reference = reached(block, field.reference, live) {
+                return block.append(RefElementAddrInst(reference, field.fieldIndex))
+            }
+
+            if let field = value as? StructElementAddrInst, let address = reached(block, field.operands[0], live) {
+                return block.append(StructElementAddrInst(address, field.fieldIndex))
+            }
+
+            if let element = value as? TupleElementAddrInst, let address = reached(block, element.operands[0], live) {
+                return block.append(TupleElementAddrInst(address, element.element))
+            }
+
+            return none
+        }
+
         let state = entry.append(LoadInst(entry.append(RefElementAddrInst(frameSelf, AsyncLowering.stateField)), .Trivial))
         let slots = dropFunction.addBlock()
         var targets: SilBlock[] = []
@@ -949,7 +1010,41 @@ final class AsyncLowerer {
                 _ = block.append(BuiltinInst("async_frame_free", .unit, [calleeFrame]))
             }
 
+            // Each range lent, given back where it still is, the last lent
+            // first (a range of a range before the range): the view's
+            // reference the lender's again, the view emptied. One whose
+            // view holds nothing — not lent here, or given back — is left.
+            var givenBack: SilValue[] = []
+            for (lend, view) in lends.reversed() {
+                var viewAddress: SilValue? = none
+                if view !== lend {
+                    viewAddress = reached(block, view, suspension.owned)
+                } else if let index = spilled[lend], suspension.owned.contains(where: { $0 === lend }) {
+                    viewAddress = block.append(RefElementAddrInst(frameSelf, index))
+                }
+
+                guard let viewAt = viewAddress, let place = reached(block, lend.operands[0], suspension.owned) else {
+                    continue
+                }
+
+                if lend.name == "slice_lend_range" {
+                    guard let marks = reached(block, lend.operands[3], suspension.owned) else {
+                        continue
+                    }
+
+                    _ = block.append(BuiltinInst("slice_end_lend", .unit, [place, block.append(LoadInst(marks, .Trivial)), viewAt]))
+                } else {
+                    _ = block.append(BuiltinInst("array_end_lend", .unit, [place, viewAt]))
+                }
+
+                givenBack.append(view)
+            }
+
             for value in suspension.owned {
+                if givenBack.contains(where: { $0 === value }) {
+                    continue
+                }
+
                 if let index = spilled[value] {
                     if SilType.isIndirect(value.type) {
                         _ = block.append(DestroyAddrInst(held(block, index)))

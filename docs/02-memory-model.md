@@ -155,7 +155,10 @@ ARC leaks cycles. Sable does three things about it:
    test (each case of one too) in a process of its own, and a test whose
    process ends with objects alive fails, with that list as its report; one
    marked `@test(leaks: "why")`, which leaks by design, fails where it leaks
-   nothing instead. There is no `sable check --leaks`:
+   nothing instead. The standard library is held to it: every module's
+   tests (`tests/lib/<Module>`) pass under `SABLE_CHECK_LEAKS=1 sable test`,
+   and a leak one finds is fixed, or its test marked with why.
+   There is no `sable check --leaks`:
    the check is of a run, not of the source. No background collector ships in
    release builds; optional cycle collection is a library (`Sable.Collections.Cycles`)
    for programs that genuinely need it.

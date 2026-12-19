@@ -160,6 +160,7 @@ typedef struct ChildProcess {
 
 static void child_release(ChildProcess *child) {
     if (__atomic_sub_fetch(&child->references, 1, __ATOMIC_ACQ_REL) == 0) {
+        mutex_destroy(&child->lock);
         free(child->events);
         free(child);
     }
@@ -280,6 +281,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
             io_source_close(child->pipes[i]);
         }
 
+        mutex_destroy(&child->lock);
         free(child);
         process_last_failure = (ProcessError){ PROCESS_ERROR_OTHER, 0 };
         return 0;

@@ -236,6 +236,10 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   process's own (`Runtime.watchdog`), so it holds when the harness is run by
   itself too — and not while a debugger is attached.
 - `traps`, or `traps: "text"`: it passes by trapping.
+- `leaks: "why"`: it leaks by design (what a panic `Task.catchingPanic`
+  caught held). Under `SABLE_CHECK_LEAKS` what it leaves alive is reported
+  and does not fail it; leaking nothing does, so that the mark comes off
+  when it is no longer true.
 - `retry: 3`: tried again while it fails, so many times more, in a process of
   its own each time; what is said is how the last went.
 - `skip: "why"`, or `skip(if: condition, "why")`, an expression of where the
@@ -246,7 +250,7 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   type, or its module). `collection: "database"`: not at the same time as
   another of the collection, whatever its suite.
 
-`@suite`, with the same but for `arguments` and `traps`, marks a struct or a
+`@suite`, with the same but for `arguments`, `traps` and `leaks`, marks a struct or a
 class whose instance methods are tests: it is made anew for each, by the
 initialiser whose parameters are all fixtures. What it says is its tests', and
 its tags are added to theirs; what a test says itself wins. (The options are
@@ -366,9 +370,10 @@ the command exit 1 for one. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--markdown`, `--csv` and `--json` write the results; `--history <path>` adds
-a row for each to a tab-separated file: the date, the commit (with `+` for
-uncommitted changes), the benchmark, its median in milliseconds an operation,
-and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
+a row for each to a tab-separated file: the date and time of the run (UTC,
+ISO 8601: `2026-12-18T09:05:03Z`), the commit (with `+` for uncommitted
+changes), the benchmark, its median in nanoseconds an operation with every
+digit `--json` gives, and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
 benchmarks were compiled to, each and its closures as functions of their own
 (what is inlined into them with them), in place of a run. The assembly is the
 program's as its link made it, where the link is lld's and optimises the
@@ -573,7 +578,8 @@ through it, as through a sender kept by hand. With
 any header read (an umbrella's), or only some messages of a class:
 `NSColor.colorWithRed` (by the method's name or the selector),
 `-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a name no
-class, protocol or message has is an error, and a class
+class, protocol or message has is an error, a message named that cannot be
+bound (one of variable arguments) a warning that says why, and a class
 not bound is a `RawPtr<Opaque>` where a message takes or returns one. An
 object that may be null (`_Nullable`, `nullable`, `__nullable`) is optional,
 `NSColor?`, sent as null where it is `none` and `none` where null comes back;
@@ -893,11 +899,13 @@ let manifest = Package {
 - `lints:` sets each lint's level by its name, as `sable lint --list` names
   them: `"allow"`, `"warn"`, `"error"` or `"deny"` (the same as `"error"`),
   over the lint's default and the workspace's shared levels (§5.2.3), with
-  `@allow(...)`, `@warn(...)` and `@deny(...)` over it in the code, on a
-  declaration or a local (§5.7). `sable check`,
+  the comments `// sable:allow`, `// sable:warn` and `// sable:deny` over it
+  in the code, for a line, a statement or declaration, or a file (§5.7).
+  `sable check`,
   `lint`, `fix`, `build` and the language server read them. A name the
   compiler has no lint by, or a level there is not, is an error at its line,
-  as S3399 is for `@allow`; the editor completes the names and the levels.
+  as S3399 is for `// sable:allow`; the editor completes the names and the
+  levels.
 - What `sable publish` does with the package is said in it too:
   `readme: "README.md"` (a file inside the package, always published, an
   error at publish if it is missing); `keywords:` (at most five, lower-case,
@@ -2003,7 +2011,9 @@ Each module emits an interface file containing:
 - Public and `package` declarations with full signatures
 - Generic bodies eligible for cross-module specialisation
 - `@inline(always)` bodies
-- **Escape summaries** (the key one — see `02-memory-model.md §2.2`)
+- **Escape summaries** (the key one — see `02-memory-model.md §2.2`): as
+  they come of lowering the unit, not of its source, they are written beside
+  its object, in its `.roots` (As built, below), not in the `.sbi`
 - Which public unions are `@frozen`, and their cases
 - Conformance records
 
@@ -2065,19 +2075,61 @@ by what their initial values read through the functions they call
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled
 again when one of them changes, though no interface has (#522). The
-units are lowered each after those it depends on, and a unit's checks take
-a call to another's function as the whole program's would (#1057): beside
-its object (`<key>.roots`, a library's in its cache entry) each unit notes
-what root inference said of its functions — which parameters a result is
-rooted in, which closures are kept past the call, which of the caller's
-variables what the heap holds may be put in — and the units lowered after it
-check their calls against that rather than assume the worst of a body they
-do not see. A unit notes what it took of others' (`<key>.relied`); when a
-unit it took them from is compiled again and says otherwise of one, it is
-checked again too, though no interface has changed. What the `.sbi` does
-not hold yet, of what is planned above: declarations as symbols rather than
-source — binding them is still the front end's work on each build, over the
-interfaces' shorter text.
+units are lowered each after those it depends on, and a unit's checks and
+stack promotion take a call to another's function as the whole program's
+would (#1057, #996): beside its object (`<key>.roots`, a library's in its
+cache entry) each unit writes a summary of each of its functions, in the
+words docs/02 §2.2 lists — which parameters a result is rooted in, which
+closures are kept past the call, which of the caller's variables what the
+heap holds may be put in, and, where stack promotion runs, which parameters
+it only borrows — and the units lowered after it check their direct calls
+against that, and make in the frame an object given only to borrowed
+parameters, rather than assume the worst of a body they do not see. A call
+through a class's table or a witness is taken at the worst, as the whole
+program takes it. The units of a package cut into several call one another,
+so one is lowered before another it calls: one refused so is lowered once
+more after the others, before the unit the program starts in, and the
+program is compiled whole only if it is refused again. A unit notes the
+summaries it took of others' (`<key>.relied`); when a unit it took them
+from is compiled again and says otherwise of one, it is compiled again too,
+though no interface has changed, and a body changed with its summary as it
+was compiles no other unit. What the `.sbi` does not hold yet, of what is
+planned above: declarations as symbols rather than source — binding them is
+still the front end's work on each build, over the interfaces' shorter
+text.
+
+**Generator runs** (#1208). The source generators (docs/08) run before the
+units are found, and what they wrote is source of the units like any other.
+Each run is kept in `$SABLE_HOME/cache/library-checked/<identity>/generated/`,
+its files with their mappings (docs/08 §8.4) and its messages, keyed by the
+generator program, the generator's name and the run's input: the
+declaration or the package's declarations it is given, in the form the
+program reads them, and for a package generator the manifest's
+`generatorInputs`, by path and text (docs/08 §8.6). A
+generator can read nothing else, so nothing else invalidates a run: a
+function body edited runs no generator, and a build whose runs are all kept
+neither compiles nor runs a generator program. A declaration edited runs
+the generators it is given to, an input file the package generators of its
+package, a generator's file every run of its program. In front of the
+runs, each package's output is kept by its front key (#1241): its files
+with every function body the description cannot read left out, its
+inputs, its generators and its dependencies' front keys, so a build whose
+edits are all inside such bodies neither describes the package's
+declarations nor parses its files for them; a file's print is kept by its
+text, so only the files that changed are parsed, for their prints
+(docs/08 §8.6). `--timings` counts `generator runs` and `generator runs
+kept` (`-v` says them too, of a build that fails), `generator files
+parsed` and `generator packages described`, and splits `generate` into
+reading the packages' files, their front keys, parsing them, describing
+their declarations, compiling the generator programs and running them
+(`generate: read`, `key`, `parse`, `describe`, `compile`, `run`). Measured
+on Den (an IDE on Anbu, whose generator is given 500 KB of markup) with a
+function body changed in a file the generator does not read: `generate`
+went from 15.4 s to 4.3 s with the runs kept, its run (14 s) and its
+program's compile (2.4 s) gone, then to 0.15 s with the front key, parsing
+(1.5 s) and describing (2.4 s) gone, reading the 1,946 files (80 ms) and
+their key (14 ms, one file parsed) left; the build from 42 s to 32 s, then
+to 26–28 s.
 
 **What a rebuild lowers** (#921). The unit of reuse is the unit's object:
 a unit whose key is unchanged is neither checked, lowered, optimised nor
@@ -2162,6 +2214,90 @@ lowered 8 units before (SIL passes 125 s, 808 MB of IR, 320 s in all) and
 default argument moved), in an ARC pass 6 either way, in `Binder.sb` 7
 either way — what those name is named all over; no change is fresh in 2–3
 s.
+
+**What a rebuild checks** (#1228). Within a unit compiled again nothing of
+the last build's front end is reused yet: every file of the unit is parsed
+from its source (the units kept, from their `.sbi`), and every body of it
+is bound, checked and lowered. What is kept is what a change reached: each
+unit of the program's own (a dependency's too, not the standard library's)
+writes, once it is compiled, `cache/fronts/<unit>.front`
+(`DeclarationFingerprints.sb`, the one place the representation is), under
+the unit's name rather than its key, so that the next build of the unit
+finds it whatever changed. It holds:
+
+- a salt: the build's settings and the standard library's source, another
+  of which reaches every body;
+- each body — a function's, an initialiser's, a deinit's, an operator's, an
+  accessor's or a subscript's with a body of its own, an entry file's
+  top-level code; a local function or a closure is its body's — under its
+  file and the names of the declarations around it, with its print (its
+  declaration's tokens, body included, after its file's module and imports,
+  without places: a body moved by a line is the same body) and the names it
+  uses: those it writes, and those of the named types its expressions have,
+  which it may use without writing them;
+- each of those names' fingerprint as it was when the body was checked.
+
+A name's fingerprint is that of every declaration of the program under it,
+as the units' interfaces (`FileInterface`, above) already print them: a
+top-level declaration's print (a type's with its members' signatures, so a
+member's change reaches the bodies that use the type), the members of
+types and extensions with code another unit lowers, the members of
+extensions, and what each extension conforms its type to, under the type's
+name; each taken without its places (`DeclarationPrint.shape`, in the
+`.sbi` since its version 7). A global, a constant and a function `fn
+Type.f` adds are under the name code uses them by (`DeclarationPrint.called`);
+imports are in their file's bodies' prints; what is left under everyone's
+name (an operator, a `comptime` block) every body uses. A name no
+declaration of the program has (a local's, the standard library's) has the
+empty fingerprint, so one declared now reaches the bodies that wrote it. So
+an added overload reaches the bodies writing its name, a changed signature
+those that call it, a new conformance those using a value of the type, and
+an extension that changes what a name finds (a method of a type's own
+rather than a protocol's default) those writing the name;
+`tests/compiler/packages/front-end-reach-tests.sb` has a case of each.
+
+**#996's summaries in the fingerprint.** What a function does with the
+references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, docs/02
+§2.2) is a result of lowering, not of the source, so it cannot be in the
+`.sbi` or a print worked out before anything is lowered. A unit's record is
+therefore made after the unit is lowered, and a name's fingerprint in it
+includes the summaries, under the name a body calls each function by (a
+method's own, a property's for its accessors, a type's for its
+initialisers), of the unit's own functions and of the other units' it
+relied on (its `.roots` and `.relied`). A summary that says nothing is left
+out, as it is the same as none. So a body that changed its function's
+summary reaches the bodies that call it: in another unit that unit is
+compiled again (its `.relied` no longer holds), and its record shows the
+callers reached by the name; a body changed with its summary as it was
+compiles no other unit and reaches no other body. When bodies are lowered
+on their own, the summary of one lowered again because it changed is
+compared after its lowering in the same way, and the callers it reaches
+are lowered again.
+
+`--timings` counts `bodies checked` (every body of the units compiled),
+`bodies changed` (its own print, or new) and `bodies reached` (changed, or
+using a name whose fingerprint changed); with `-v` it names each body
+reached and the name that reached it (`reached: <unit>: <body> (uses
+<name>)`). What is still to be done: to bind, check and lower only the
+bodies reached, and take the rest of the unit — its other bodies' SIL and
+warnings — from the last build, which would make a one-body change check
+and lower one body. Parsing is not worth keeping between processes: a
+file's parse is about 0.5 ms a file (440 files in 0.2 s, most of them the
+kept units' `.sbi`).
+
+Measured on compiler/ (macOS, M1 Max, load average 20–60 from other
+work, `-j 2`, a dev build), an `if` of four lines added at the top of a
+body in `SIL/ReuseMemory.sb`, which compiles its unit again (one of 15,
+40 files, about 1 MB): 19.3 s in all, of which generate 1.7 s, parse
+0.2 s, declaring the program 0.22 s, binding the signatures 0.30 s,
+checking the unit's bodies 0.31 s, the index 0.18 s, lowering it 1.43 s,
+emitting it 1.57 s, clang 10.7 s and the link 0.49 s. So checking and
+lowering only the body reached would save at most about 1.7 s of the
+19.3 s; the back end, which #1227 splits by file, is the rest. With the
+records, the same edit reaches 1 of the unit's 659 bodies (the unit is
+another cut once this change's files are in the package, 16 units), and
+making and comparing its record takes 38 ms; a build of every unit
+records 13,982 bodies in 0.67 s of 246 s.
 
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard
@@ -3309,6 +3445,94 @@ interface trees of dependencies, which it cannot use while it navigates
 into their bodies; what it takes from the cache today is that the library
 checks cleanly (§5.4, "The build cache").
 
+**What a check holds** (#997). A check binds all the modules of a program
+together and keeps them until it is done; until #997 it lowered them all
+together too. Measured, before that, on macOS (arm64) with `sable -j 2 check compiler/src`, the compiler's
+12.1 MB of source checked as one program with the 1,651 files (12.8 MB) of
+the standard library it imports, the library known to check cleanly: a peak
+of 2,870 MB in 21 s (3,120 MB the first time, when the library's bodies are
+bound and lowered with it). By what the process held as each step ended:
+
+| What | MB | Objects |
+|---|---|---|
+| the program's trees, parsed | 445 | 4.8M |
+| the library's trees, parsed | 395 | 4.1M |
+| the declarations and signatures, with the red nodes walked to reach them | 290 | 2.7M |
+| the bodies, bound, with their red nodes | 530 | 6.0M |
+| the SIL the move and root checks read (45,130 functions: 795 MB the program's, 385 MB instances and library functions reached) | 1,200 | 11.6M |
+
+The SIL is the peak (all of it before this was built, below): root
+inference goes over a module to a fixed point, so all of a module's SIL is
+held at once, and let go of once it is checked. Letting go of each
+function's bound body once it is lowered was tried: 2,728 MB, 5% less,
+since most of what a body holds is held elsewhere too (its red nodes by the
+tree, its types and locals by symbols), and ordering the globals reads the
+bodies after lowering.
+
+**A check's SIL, a module at a time, as built** (#997). The checks that run
+on SIL (moves, exclusivity, roots: `Pipeline.errorsOf`) lower and check a
+program of several modules one module at a time
+(`SilGen.checkByModule`), as a build lowers units: each module is a
+`SilUnit` of the one compilation, lowered after the modules it imports
+(the standard library's as one module, where its bodies are checked at all),
+and checked against what root inference found of the functions of those
+before it — the `CheckedFunctions` it was given, as a check of a package's
+binary goes by its library's (#861), rather than `.roots` words: the
+summaries, escapes, stores and local results whole. Its SIL is let go of
+before the next is lowered. The standard library's functions a module
+reaches are lowered and checked by the first that reaches each, and so is
+an instance of a generic function, of those types; the modules after it go
+by what was found. What is said of an instance is the same wherever it is
+made, and what one keeps of an argument it is given is an error, said at a
+call or in the instance (`RootChecker.reportKept`), after which what that
+module lowered is lowered again in each module that reaches it
+(`CheckedFunctions.refuse`), to be said at each call. A module is lowered
+as the whole is, of its own files: nothing a build's unit makes only for
+another unit to ask for (no `SilUnitInfo`: its classes' describers, the
+tables and answers other units ask about), and each file's declarations
+are walked once for all the modules (`SilProgram.walking`). With no entry
+point, the module checked last orders every global of the program
+(`SilUnit.setsUpGlobals`), as the whole does (S3411).
+
+A module by itself sees less than the whole, so what it finds is not what
+is said: a module that finds an error is checked once more after the
+others, against what they found — modules that import one another cannot
+each come after the other, and the one checked first takes the worst of
+the other's functions (#996) — and where one still finds one, the program
+is checked whole (`SilGen.check`), which says what is wrong. A program that
+checks clean module by module is taken to check clean whole, as a build
+takes its units that lower clean: a module takes the worst of what it does
+not see. What it lowered is kept for a later check
+(`CheckedProgram`) only where no module was checked before one it imports,
+nor checked again, whose summaries may be the worst. A program of one
+module is checked whole. `tests/compiler/sil/check-by-module.sb` holds it
+to what the whole says: roots and moves across modules, two modules that
+import each other, a generic function's instances and what one keeps of
+an argument, and the globals.
+
+Measured as above (`sable -j 2 check compiler/src`: Compiler.Syntax,
+Symbols, SIL, CodeGen and Main, after the standard library's 1,651 files
+when they are checked), against the compiler before it, alternately in one
+window (whose peaks were lower than the table's, taken earlier): the peak is 2,075 MB warm, from 2,695 MB (23% less), and 2,195 MB
+cold, from 2,935 MB (25% less); a package's check of compiler/ (its tests
+too, the lints beside) 4,470 MB, from 5,085 MB (12% less). The processor
+time is the same within the spread of runs: 23.95 to 24.6 s warm against
+23.5 to 24.0 s, 35.0 to 36.4 s cold against 34.4 to 36.0 s, 47.9 to
+50.1 s for the package against 47.1 to 49.2 s (1 to 2% more on average,
+pairs from 0 to 0.8 s apart). What is left of that is each module's
+lowering naming and declaring every function of the program it does not
+lower, as a build's unit does. What is left of the peak is the trees,
+declarations and bodies of the whole (about 1.7 GB)
+with the SIL of the largest module, Compiler.SIL. Bound against the
+interfaces of what it imports (`module_declarations` above, which #1228
+needs too, its fingerprints the same declarations' shapes), a module's
+trees and bodies let go of once it is checked, the peak would be about 1.3
+to 1.5 GB (an estimate); that is not built. A package's check peaks with
+the lints worked out beside it, on a compilation of their own (4,490 MB
+with `-j 1`, which lints after on the check's, before this was built).
+`--timings` says, beside each phase's times, the most memory the process
+had held when the phase ended.
+
 ---
 
 ### When the SIL is verified
@@ -3491,7 +3715,15 @@ the declarations but cannot read, write or run anything.
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always
   fatal), `warn` (default on), `allow` (opt in). Configured per package by
   the manifest's `lints:` (and for a workspace's members by its `shared:`,
-  §5.2.3), with `@allow(...)` / `@warn(...)` attributes for local override.
+  §5.2.3), and in the code by a comment the lints read (#1216):
+  `// sable:allow <lint>[, <lint>]` at the end of a line covers the reports
+  that start on that line; on a line of its own, the statement or
+  declaration after it; `// sable:allow-file <lint>` among a file's first
+  comments, before `module`, the whole file. `sable:warn` and `sable:deny`
+  (an error) are written the same, to raise a lint's level. The innermost
+  wins: a line's over a statement's, a statement's over the one around it,
+  any over the file's. A name no lint has is S3399. The editor's quick fix
+  writes the comment for the line, the declaration or the file.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
 - `sable lint` runs the lints without the rest of the check, and

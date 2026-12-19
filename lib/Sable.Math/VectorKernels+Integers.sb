@@ -329,11 +329,19 @@ extension TensorPrimitives {
     /// TensorPrimitives.convertClamping([257, -1, 7] as I32[:], into: &bytes)
     /// assert(bytes == [255, 0, 7])
     /// ```
+    @vectorised
     public static fn convertClamping<A: SIMDScalar & FixedWidthInteger, B: SIMDScalar & FixedWidthInteger>(_ x: A[:], into destination: inout B[]) {
         let count = x.count
         checkRoom(destination.count, count)
-        for i in 0..<count {
-            destination[i] = B.clamping(x[i])
+        // B's bounds as A, or A's own where B's are beyond them: a lane held
+        // to them is a B, which converting keeps.
+        let lower = SIMD<A, 16>(repeating: A.clamping(B.min))
+        let upper = SIMD<A, 16>(repeating: A.clamping(B.max))
+        var i = 0
+        while i < count {
+            let a: SIMD<A, 16> = lanesFrom(x, A.zero, false, i, count)
+            storeLanes(SIMD<B, 16>.converting(a.clamped(lower: lower, upper: upper)), &destination, i, count)
+            i += 16
         }
     }
 
@@ -570,12 +578,31 @@ fn divRemOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ xNumber: T, _ y: T[:
 
     checkRoom(quotients.count, count)
     checkRoom(remainders.count, count)
+    // A vector has no integer division: it is a scalar's an element at a
+    // time, which on x86-64 is slow (idiv), and slower than F64's vector
+    // division, which there gives a quotient of 32 bits or fewer exactly:
+    // the magnitudes are below 2^32, so the true quotient is an integer or
+    // at least 1 / |b| from one, further than F64's rounding moves it, and
+    // truncating what division gives is exact (.NET divides so too). On
+    // arm64 the integer division is the faster. A lane of 0 (which traps)
+    // or of all ones (-1, of which the least value traps) is left to the
+    // integer division. The remainder is a - q × b, without a second division.
+    let byFloat = T.bitWidth <= 32 && Platform.arch == "x86_64"
+    let zero = SIMD<T, 16>()
+    let ones = SIMD<T, 16>(repeating: ~T.zero)
     var i = 0
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, xNumber, form == .NumberFirst, i, count)
         let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
-        storeLanes(a / b, &quotients, i, count)
-        storeLanes(a % b, &remainders, i, count)
+        var q = zero
+        if byFloat && !(b.lanesEqual(zero) | b.lanesEqual(ones)).anyTrue {
+            q = .converting((SIMD<F64, 16>.converting(a) / SIMD.converting(b)).truncated())
+        } else {
+            q = a / b
+        }
+
+        storeLanes(q, &quotients, i, count)
+        storeLanes(a &- q &* b, &remainders, i, count)
         i += 16
     }
 }

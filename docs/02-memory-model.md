@@ -145,12 +145,20 @@ ARC leaks cycles. Sable does three things about it:
    node, a component's own build beside the builder holding the component) is
    marked `@sideways`, and is no step of a way round. Where the objects do
    form a cycle and code breaks it, the reference that code empties is marked
-   `@allow(reference_cycle)`, and only the ways round through it are allowed.
+   `// sable:allow reference_cycle`, and only the ways round through it are
+   allowed.
 3. **The leak check** — run with `SABLE_CHECK_LEAKS=1` set (or a profile's
    `leak-check`, under which `sable run` sets it), a program keeps every live
    object in a set, and one that ends with objects alive lists them by type
    with the reference cycles among them (docs/06 §6.2); `Heap.watch { … }`
-   reports the same of what a block made. There is no `sable check --leaks`:
+   reports the same of what a block made. Under it `sable test` runs each
+   test (each case of one too) in a process of its own, and a test whose
+   process ends with objects alive fails, with that list as its report; one
+   marked `@test(leaks: "why")`, which leaks by design, fails where it leaks
+   nothing instead. The standard library is held to it: every module's
+   tests (`tests/lib/<Module>`) pass under `SABLE_CHECK_LEAKS=1 sable test`,
+   and a leak one finds is fixed, or its test marked with why.
+   There is no `sable check --leaks`:
    the check is of a run, not of the source. No background collector ships in
    release builds; optional cycle collection is a library (`Sable.Collections.Cycles`)
    for programs that genuinely need it.
@@ -168,13 +176,30 @@ be implemented:
 | **Escape-based promotion** | A `class` that never escapes its frame becomes a stack value with no header | SIL → LLVM |
 | **Uniqueness (`isUnique`)** | Copy-on-write containers skip the copy when the count is 1 | Runtime intrinsic |
 | **Release hoisting/sinking** | Move releases out of loops, merge on join points | SIL |
-| **Cross-module borrow summary** | Escape facts serialised into the module interface so they work without LTO | Module metadata |
+| **Cross-unit summary** | Root and escape facts of each function written beside a unit's object, so they work without LTO | The unit's `.roots` |
 
 That last one is important and is a place to beat Swift: Swift loses most of
-these at module boundaries without whole-module optimisation. Sable serialises a
-per-function **escape summary** (`params: [borrowed, owned, escaping]`,
-`returns: [fresh, borrowed-from-0, escaping]`) into the `.sbi` interface file,
-so the optimisation survives separate compilation.
+these at module boundaries without whole-module optimisation. A program
+built unit by unit (docs/05 §5.4) lowers each unit after those whose
+functions it calls, and each unit writes, beside its object, a summary of
+each of its functions in words: `gives:N`, the parameters its result may be
+rooted in (`gives:-1`, what a closure it gives back captured); `keeps:N`,
+the closures it keeps past the call (`keeps:-1`, a closure's body that keeps
+what it captured); `fills:N`, the caller's variables it may put what the
+heap holds in; and, in a build that promotes to the stack, `borrows:N`, the
+parameters no reference given in which outlives the call. A function whose
+words name no parameter gives back none and keeps no closure, but each of
+its parameters not named by `borrows:` may escape. The units
+lowered after it take a direct call to it as these words say, as the whole
+program would its body: root inference checks the call against them, and
+stack promotion makes in the caller's frame an object given only in
+borrowed parameters. A function another unit calls with no summary — one
+not lowered yet — is taken at its worst: its result rooted in every
+reference given, every closure kept, every parameter escaping. So is a
+method called through its class's table or a protocol's witness, in a unit
+as in the whole program: the summary is of one body, and an override is
+held to nothing it says. Only a call made direct, by the program's own
+lowering or by devirtualisation that proves the body, reads it.
 
 ---
 

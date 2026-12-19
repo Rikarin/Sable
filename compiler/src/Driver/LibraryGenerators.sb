@@ -14,6 +14,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.Generators
 import Sable.IO
 import Sable.Syntax
 import Sable.Text
@@ -80,17 +81,14 @@ struct LibraryGenerators {
     /// Whether a file's text may import a module with generators: what is asked before anything is parsed.
     static fn mayImport(_ text: String) -> Bool => LibraryGenerators.all.contains(where: { text.contains($0.moduleName) })
 
+    /// The modules a file imports, off its header: a file not parsed yet
+    /// is parsed only where its text does not plainly say (SourceHeader).
     static fn imports(_ tree: SourceFile) -> String[] {
-        guard LibraryGenerators.mayImport(tree.text), let unit = CompilationUnitSyntax.cast(tree.root) else {
+        if !LibraryGenerators.mayImport(tree.text) {
             return []
         }
 
-        var names: String[] = []
-        for importing in unit.imports {
-            names.append(importing.name.node.text.trimmed())
-        }
-
-        return names
+        return tree.header.imports
     }
 
     /// The program, with what the library's generators write for its files that are in no package; and what they reported, formatted.
@@ -125,6 +123,11 @@ struct LibraryGenerators {
     /// UTF-16 units: its columns and the caret's width count those. Its
     /// lines are SourceLines'.
     static fn format(_ diagnostic: SableDiagnostic, _ tree: SourceFile) -> String {
+        let mappings = tree.mappings.isEmpty ? PackageGenerators.mappingsOf(tree.path) : tree.mappings
+        if !mappings.isEmpty, let mapped = LibraryGenerators.formatMapped(diagnostic, tree, mappings) {
+            return mapped
+        }
+
         let lines = SourceLines(tree.text)
         let bytes = tree.text.utf8Bytes()
         let start = diagnostic.span.start < bytes.count ? diagnostic.span.start : bytes.count
@@ -148,6 +151,54 @@ struct LibraryGenerators {
         }
 
         return text + "\n" + LibraryGenerators.jsonMarker + LibraryGenerators.places(diagnostic, tree, lines, spanEnd)
+    }
+
+    /// A diagnostic in a span a generator mapped to its input (docs/08
+    /// §8.4), written as where it came from (SourceLocation.mappedLineSpan):
+    /// the input's line, with a caret under what the span is there. None
+    /// outside every mapping, or where the input cannot be read.
+    static fn formatMapped(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ given: SourceMapping[]) -> String? {
+        var mappings = given
+        mappings.sort(by: { $0.start < $1.start })
+        let text = SourceText(tree.text, mappings: mappings)
+        let end = diagnostic.span.end < text.length ? diagnostic.span.end : text.length
+        let start = diagnostic.span.start < end ? diagnostic.span.start : end
+        let location = SourceLocation(tree.path, TextSpan(start: start, length: end - start), text)
+        guard location.isMapped, let input = try? File.read(location.mappedLineSpan.path) else {
+            return none
+        }
+
+        let place = location.mappedLineSpan
+        var lines: String[] = []
+        for line in input.split("\n", omittingEmpty: false) {
+            lines.append(line.hasSuffix("\r") ? line.slice(from: 0, to: line.count - 1) : String(line))
+        }
+
+        let at = place.span.start
+        let lineText = at.line < lines.count ? lines[at.line] : ""
+        var room = 0
+        for c in lineText {
+            room += c.utf16Length
+        }
+
+        room -= at.character
+        let length = place.span.end.line == at.line ? place.span.end.character - at.character : room
+        let width = length < room ? length : room
+        let gutter = "\(at.line + 1)"
+        let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
+        let caret = LibraryGenerators.repeated("^", width > 1 ? width : 1)
+        let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
+        let written = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(place.path):\(at.line + 1):\(at.character + 1)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(LibraryGenerators.repeated(" ", at.character))\(caret)"
+        if GlobalOptions.current.messageFormat != "json" {
+            return written
+        }
+
+        let json = JsonLine()
+        json.number("endLine", place.span.end.line + 1)
+        json.number("endColumn", place.span.end.character + 1)
+        json.raw("related", "[]")
+        json.raw("fixes", "[]")
+        return written + "\n" + LibraryGenerators.jsonMarker + json.build()
     }
 
     /// The line a diagnostic's text ends with where messages are JSON

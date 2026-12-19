@@ -61,7 +61,11 @@ extension SilGen {
         let task = silModule.addType(ClassType(name))
         task.fields.append((name: "handle", type: .int))
         task.fields.append((name: "result", type: optional as SilType))
-        task.fields.append((name: "body", type: ThickFunctionType(FunctionType([], result, thrown: thrown, isAsync: true)) as SilType))
+        // The body, until it has run: the task lets go of it, and of what it
+        // captured, as it ends, though the task itself is kept (#1243).
+        let bodyType = ThickFunctionType(FunctionType([], result, thrown: thrown, isAsync: true))
+        let bodyOptional = SilGen.optionalBody(silModule, bodyType)
+        task.fields.append((name: "body", type: bodyOptional as SilType))
         if let error = optionalError {
             task.fields.append((name: "error", type: error as SilType))
         }
@@ -79,9 +83,20 @@ extension SilGen {
         // Run on the task: the body called, its result kept, the task's
         // reference given back.
         let run = SilFunction(SilGen.taskRunName(task), SilGen.runType(task))
+        let first = run.addBlock()
+        let owned = first.addArgument(task)
+        let bodyField = first.append(RefElementAddrInst(owned, SilGen.taskBody))
+        let taken = first.append(LoadInst(bodyField, .Take))
+        _ = first.append(StoreInst(first.append(EnumInst(bodyOptional, bodyOptional.caseIndex("None"), none)), bodyField, .Init))
         var block = run.addBlock()
-        let owned = block.addArgument(task)
-        let body = block.append(LoadInst(block.append(RefElementAddrInst(owned, SilGen.taskBody))))
+        let present = block.addArgument(bodyType, guaranteed: true)
+        let absent = run.addBlock()
+        _ = first.append(SwitchEnumInst(taken, [(caseIndex: bodyOptional.caseIndex("Some"), target: block)], absent))
+        _ = absent.append(DestroyValueInst(taken))
+        _ = absent.append(DestroyValueInst(owned))
+        _ = absent.append(UnreachableInst())
+        let body = block.append(CopyValueInst(present))
+        _ = block.append(DestroyValueInst(taken))
         var value: SilValue? = none
         if let error = thrown, let optionalFailure = optionalError {
             // What it throws is kept as its error; the task finishes all the
@@ -120,6 +135,19 @@ extension SilGen {
     }
 
     static fn taskRunName(_ task: ClassType) -> String => "$task.run$\(task.name)"
+
+    /// A task's body as its field holds it: an optional, none once run.
+    static fn optionalBody(_ types: SilModule, _ body: ThickFunctionType) -> EnumType {
+        let name = "Optional$\(SilGen.sanitise(body.description))"
+        if let existing = types.findType(name) as? EnumType {
+            return existing
+        }
+
+        let made = EnumType(name)
+        made.cases.append((name: "Some", payload: body as SilType))
+        made.cases.append((name: "None", payload: none))
+        return types.addType(made)
+    }
 
     /// What runs a task: async, the root of its task's frames, given the
     /// task to keep its result in.
@@ -294,7 +322,9 @@ extension FunctionLowering {
         }
 
         let made = emit(AllocRefInst(task))
-        _ = emit(StoreInst(owned(asFunction(body, task.fields[SilGen.taskBody].type)), emit(RefElementAddrInst(made, SilGen.taskBody)), .Assign))
+        let bodyOptional = task.fields[SilGen.taskBody].type as! EnumType
+        let given = owned(asFunction(body, bodyOptional.cases[bodyOptional.caseIndex("Some")].payload!))
+        _ = emit(StoreInst(emit(EnumInst(bodyOptional, bodyOptional.caseIndex("Some"), given)), emit(RefElementAddrInst(made, SilGen.taskBody)), .Assign))
         let optional = task.fields[SilGen.taskResult].type as! EnumType
         _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("None"), none)), emit(RefElementAddrInst(made, SilGen.taskResult)), .Assign))
 
@@ -323,7 +353,9 @@ extension FunctionLowering {
         }
 
         let made = emit(AllocRefInst(task))
-        _ = emit(StoreInst(owned(asFunction(body, task.fields[SilGen.taskBody].type)), emit(RefElementAddrInst(made, SilGen.taskBody)), .Assign))
+        let bodyOptional = task.fields[SilGen.taskBody].type as! EnumType
+        let given = owned(asFunction(body, bodyOptional.cases[bodyOptional.caseIndex("Some")].payload!))
+        _ = emit(StoreInst(emit(EnumInst(bodyOptional, bodyOptional.caseIndex("Some"), given)), emit(RefElementAddrInst(made, SilGen.taskBody)), .Assign))
         for fieldIndex in [SilGen.taskResult, SilGen.taskError] {
             if fieldIndex < task.fields.count, let optional = task.fields[fieldIndex].type as? EnumType {
                 _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("None"), none)), emit(RefElementAddrInst(made, fieldIndex)), .Assign))

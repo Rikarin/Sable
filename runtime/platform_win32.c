@@ -577,6 +577,16 @@ static void condition_broadcast(PlatformCondition *condition) {
     WakeAllConditionVariable(condition);
 }
 
+// A slim lock and a condition variable hold nothing but their word: there
+// is nothing to destroy.
+static void mutex_destroy(PlatformMutex *mutex) {
+    (void)mutex;
+}
+
+static void condition_destroy(PlatformCondition *condition) {
+    (void)condition;
+}
+
 typedef struct ThreadStart {
     void (*run)(void *argument);
     void *argument;

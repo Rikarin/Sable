@@ -1,0 +1,543 @@
+module Main
+
+// What a unit's front end did, kept between builds to say what a change
+// reaches (#1228, docs/05 §5.4, "What a rebuild checks"): each body's own
+// print and the names it uses, and each of those names' fingerprint as it
+// was when the body was last checked. The fingerprint of a name is that of
+// every declaration of the program under it — the prints the unit
+// interfaces already hold (FileInterface: its top-level declarations, its
+// types' members with code other units lower, its extensions' members and
+// what each extension conforms to), each without its places
+// (DeclarationPrint.shape) — and the summaries of the functions of that name
+// that the unit's lowering took (#996: its own functions', and those it
+// relied on of other units). A body is reached by a change when its own
+// print changed, or a name it uses has another fingerprint now.
+//
+// The unit is still checked and lowered whole: the records say what a
+// change reaches, for '--timings' and '-v' to show, and for checking and
+// lowering only that to build on (#1228), as #1227's parts are to be keyed.
+//
+// This is the one place the representation is: 'BodyPrint', 'FrontRecord'
+// (the '.front' file), 'NameFingerprints' and 'FrontReach'.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+import Sable.Text
+
+/// A body as it was checked: where it is ('key': its file, the declarations
+/// around it and its own name, then '#n' for the n-th of the same key),
+/// how it reads to a person ('shown'), the print of its declaration, body
+/// included, without its tokens' places (a body moved by a line is the same
+/// body), and the names it uses: those it writes, and those of the named
+/// types its expressions have, which it may use without writing them.
+struct BodyPrint {
+    let key: String
+    let shown: String
+    let print: String
+    let names: String[]
+}
+
+/// What a body a rebuild reaches is reached for: its own print changed
+/// ('why' is none), or a name it uses has another fingerprint.
+struct ReachedBody {
+    let shown: String
+    let why: String?
+}
+
+/// What comparing a unit's bodies with the record of its last check found.
+struct FrontReach {
+    var checked: Int = 0
+    var changed: Int = 0
+    var reached: ReachedBody[] = []
+}
+
+/// A unit's '.front': what its bodies were checked against. Kept under the
+/// unit's name, not its key, so that the next build of the unit finds it
+/// whatever changed; 'salt' is what every body depends on (the build's
+/// settings and the standard library's source), another of which reaches
+/// every body.
+final class FrontRecord {
+    static let header = "sable-front 1"
+
+    let salt: String
+    var bodies: BodyPrint[] = []
+    var names: Dictionary<String, String> = [:]
+
+    init(_ salt: String) {
+        self.salt = salt
+    }
+
+    /// Lines: the header, the salt, each name's fingerprint, then each body.
+    fn text() -> String {
+        let written = TextBuilder()
+        written.append("\(FrontRecord.header)\n\(salt)\n")
+        var keys: String[] = []
+        for (name, _) in names {
+            keys.append(name)
+        }
+
+        keys.sort()
+        for name in keys {
+            written.append("n\t\(name)\t\(names[name]!)\n")
+        }
+
+        for body in bodies {
+            written.append("b\t\(body.key)\t\(body.shown)\t\(body.print)\t\(body.names.joined(separator: " "))\n")
+        }
+
+        return written.build()
+    }
+
+    /// The record at 'path'; none for one missing, of another format or
+    /// broken.
+    static fn read(_ path: String) -> FrontRecord? {
+        guard File.exists(path), let lines = try? File.readLines(path), lines.count >= 2, lines[0] == FrontRecord.header else {
+            return none
+        }
+
+        let record = FrontRecord(lines[1])
+        for at in 2..<lines.count {
+            let fields = lines[at].split(separator: '\t')
+            if fields.count == 3 && fields[0] == "n" {
+                record.names[fields[1]] = fields[2]
+            } else if fields.count == 5 && fields[0] == "b" {
+                let used = fields[4].isEmpty ? [] : fields[4].split(separator: ' ')
+                record.bodies.append(BodyPrint(key: fields[1], shown: fields[2], print: fields[3], names: used))
+            } else {
+                return none
+            }
+        }
+
+        return record
+    }
+
+    /// The bodies 'now' has that this record's check did not see as they
+    /// are: each changed one, and each whose names now say otherwise.
+    fn reach(_ now: FrontRecord) -> FrontReach {
+        var reach = FrontReach()
+        reach.checked = now.bodies.count
+        var before: Dictionary<String, String> = [:]
+        if salt == now.salt {
+            for body in bodies {
+                before[body.key] = body.print
+            }
+        }
+
+        for body in now.bodies {
+            guard let print = before[body.key], print == body.print else {
+                reach.changed += 1
+                reach.reached.append(ReachedBody(shown: body.shown, why: none))
+                continue
+            }
+
+            for name in body.names {
+                if (names[name] ?? "") != (now.names[name] ?? "") {
+                    reach.reached.append(ReachedBody(shown: body.shown, why: name))
+                    break
+                }
+            }
+        }
+
+        return reach
+    }
+}
+
+/// Each name's fingerprint in this build: every print of the program's
+/// declarations under it. A name no declaration of the program's has (a
+/// local's, the standard library's) has the empty one. What is declared for
+/// every unit ('DeclarationPrint.everyone': an operator, a function added to
+/// a type by 'fn Type.f') is under that name, which every body uses.
+final class NameFingerprints {
+    var prints: Dictionary<String, String[]> = [:]
+    var made: Dictionary<String, String> = [:]
+
+    init(_ faces: FileInterface[][]) {
+        for unit in faces {
+            for face in unit {
+                for print in face.declarations {
+                    // A global, a constant, a function 'fn Type.f' adds:
+                    // under the name code uses it by.
+                    let under = print.name == DeclarationPrint.everyone && !print.called.isEmpty ? print.called : print.name
+                    add(under, "d \(print.owner) \(NameFingerprints.shapeOf(print))")
+                }
+
+                for print in face.placed {
+                    add(print.name, "m \(print.owner) \(NameFingerprints.shapeOf(print))")
+                }
+
+                for print in face.placedExtensions {
+                    add(print.name, "e \(print.owner) \(NameFingerprints.shapeOf(print))")
+                }
+
+                for print in face.unplacedExtensions {
+                    add(print.name, "x \(print.owner) \(NameFingerprints.shapeOf(print))")
+                }
+
+                // What an extension conforms its type to is the type's, as
+                // what a cast or a generic call finds of it.
+                for extending in face.extending {
+                    if !extending.name.isEmpty {
+                        add(extending.name, "c \(extending.conforms) \(extending.shape)")
+                    }
+                }
+            }
+        }
+
+        for (name, _) in prints {
+            prints[name]!.sort()
+        }
+    }
+
+    /// A print without its places: a declaration moved by a line is the
+    /// same to the bodies using it.
+    static fn shapeOf(_ print: DeclarationPrint) -> String => print.shape.isEmpty ? print.fingerprint : print.shape
+
+    fn add(_ name: String, _ print: String) {
+        prints[name, default: []].append(print)
+    }
+
+    /// The name's fingerprint, its functions' summaries in 'summaries'
+    /// (by name, NameFingerprints.summaryNames) among it.
+    fn of(_ name: String, _ summaries: Dictionary<String, String[]>) -> String {
+        let declared = prints[name]
+        let said = summaries[name]
+        if declared == none && said == none {
+            return ""
+        }
+
+        let key = said == none ? name : ""
+        if !key.isEmpty, let known = made[key] {
+            return known
+        }
+
+        var text = (declared ?? []).joined(separator: "\n")
+        if let words = said {
+            text += "\nsummaries\n" + words.joined(separator: "\n")
+        }
+
+        let print = CacheKey.checksum(text)
+        if !key.isEmpty {
+            made[key] = print
+        }
+
+        return print
+    }
+
+    /// Root summaries (SilUnit's 'roots' and 'relied': a function's SIL
+    /// name, then what docs/02 §2.2 says of its references) by the name a
+    /// body calls the function by: a method's own, a property's for its
+    /// accessors, a type's for its initialisers. Only those that say
+    /// something: one that says nothing is the same as none.
+    static fn summaryNames(_ said: SortedDictionary<String, String>?) -> Dictionary<String, String[]> {
+        var byName: Dictionary<String, String[]> = [:]
+        guard let all = said else {
+            return byName
+        }
+
+        for (function, words) in all {
+            if words.isEmpty {
+                continue
+            }
+
+            byName[NameFingerprints.calledBy(function), default: []].append("\(function)\t\(words)")
+        }
+
+        for (name, _) in byName {
+            byName[name]!.sort()
+        }
+
+        return byName
+    }
+
+    static fn calledBy(_ function: String) -> String {
+        let plain = function.split(separator: '$')[0]
+        var parts = plain.split(separator: '.')
+        let accessors = ["get", "set", "modify", "read", "willSet", "didSet"]
+        if parts.count > 1 && accessors.contains(parts[parts.count - 1]) {
+            parts.removeLast()
+        }
+
+        if parts.count > 1 && (parts[parts.count - 1] == "init" || parts[parts.count - 1] == "deinit") {
+            parts.removeLast()
+        }
+
+        return parts.isEmpty ? plain : parts[parts.count - 1]
+    }
+}
+
+struct DeclarationFingerprints {
+    /// Every body of the files, in order: functions, initialisers, deinits,
+    /// operators, accessors and subscripts with a body of their own, and an
+    /// entry file's top-level code. A body inside another (a local
+    /// function, a closure) is that one's.
+    static fn bodies(_ compilation: Compilation, _ trees: SourceFile[]) -> BodyPrint[] {
+        var found: BodyPrint[] = []
+        for tree in trees {
+            let model = compilation.getSemanticModel(tree)
+            var seen: Dictionary<String, Int> = [:]
+            var topLevel: SyntaxNode[] = []
+            let header = DeclarationFingerprints.header(tree)
+            DeclarationFingerprints.walk(tree.root, [], tree, header, model, &seen, &found, &topLevel)
+            if !topLevel.isEmpty {
+                found.append(DeclarationFingerprints.body(tree, header, "top-level code", topLevel, model.getBoundNode(tree.root), &seen))
+            }
+        }
+
+        return found
+    }
+
+    /// What a file's module and imports are, which say what its bodies'
+    /// names find: part of each body's print.
+    static fn header(_ tree: SourceFile) -> String {
+        let text = TextBuilder()
+        for member in InterfaceFingerprint.members(tree.root) {
+            if ImportDeclarationSyntax.cast(member) != none || ModuleDeclarationSyntax.cast(member) != none {
+                for token in member.descendantTokens() {
+                    text.append("\(token.text) ")
+                }
+
+                text.append("\n")
+            }
+        }
+
+        return text.build()
+    }
+
+    static fn walk(_ node: SyntaxNode, _ path: String[], _ tree: SourceFile, _ header: String, _ model: SemanticModel, _ seen: inout Dictionary<String, Int>, _ found: inout BodyPrint[], _ topLevel: inout SyntaxNode[]) {
+        for child in InterfaceFingerprint.children(node) {
+            guard let inner = child.node else {
+                continue
+            }
+
+            if TopLevelStatementSyntax.cast(inner) != none {
+                topLevel.append(inner)
+                continue
+            }
+
+            if let name = DeclarationFingerprints.bodyName(inner) {
+                var shown = path
+                shown.append(name)
+                found.append(DeclarationFingerprints.body(tree, header, shown.joined(separator: "."), [inner], model.getBoundNode(inner), &seen))
+                continue
+            }
+
+            var inside = path
+            if let name = DeclarationFingerprints.containerName(inner) {
+                inside.append(name)
+            }
+
+            DeclarationFingerprints.walk(inner, inside, tree, header, model, &seen, &found, &topLevel)
+        }
+    }
+
+    /// The name of a declaration with a body of its own; none for anything
+    /// else.
+    static fn bodyName(_ node: SyntaxNode) -> String? {
+        if let f = FunctionDeclarationSyntax.cast(node) {
+            return f.body != none || f.expressionBody != none ? f.identifier.text : none
+        }
+
+        if let i = InitDeclarationSyntax.cast(node) {
+            return i.body != none ? "init" : none
+        }
+
+        if DeinitDeclarationSyntax.cast(node) != none {
+            return "deinit"
+        }
+
+        if let o = OperatorDeclarationSyntax.cast(node) {
+            return o.body != none || o.expressionBody != none ? "operator" : none
+        }
+
+        if let a = AccessorSyntax.cast(node) {
+            return a.body != none || a.expressionBody != none ? (a.keyword.text.isEmpty ? "get" : a.keyword.text) : none
+        }
+
+        if let s = SubscriptDeclarationSyntax.cast(node) {
+            return s.expressionBody != none ? "subscript" : none
+        }
+
+        return none
+    }
+
+    /// The name a declaration holding others adds to their keys.
+    static fn containerName(_ node: SyntaxNode) -> String? {
+        if let extended = ExtensionDeclarationSyntax.cast(node) {
+            return "extension " + (InterfaceFingerprint.extendedName(extended) ?? "?")
+        }
+
+        if SubscriptDeclarationSyntax.cast(node) != none {
+            return "subscript"
+        }
+
+        if let field = FieldDeclarationSyntax.cast(node) {
+            guard let binding = BindingPatternSyntax.cast(field.declarator.pattern.node) else {
+                return "field"
+            }
+
+            return binding.identifier.text
+        }
+
+        if !InterfaceFingerprint.membersOf(node).isEmpty {
+            let name = InterfaceFingerprint.declaredName(node)
+            return name == DeclarationPrint.everyone ? none : name
+        }
+
+        return none
+    }
+
+    static fn body(_ tree: SourceFile, _ header: String, _ shown: String, _ nodes: SyntaxNode[], _ bound: BoundNode?, _ seen: inout Dictionary<String, Int>) -> BodyPrint {
+        let text = TextBuilder()
+        text.append(header)
+        var names = Set<String>()
+        for node in nodes {
+            for token in node.descendantTokens() {
+                text.append("\(token.kind) \(token.text)\n")
+                if InterfaceFingerprint.isName(token) {
+                    names.insert(token.text)
+                }
+            }
+        }
+
+        if let made = bound {
+            DeclarationFingerprints.typeNames(made, &names)
+        }
+
+        var key = "\(tree.path): \(shown)"
+        let count = (seen[key] ?? 0) + 1
+        seen[key] = count
+        if count > 1 {
+            key += " #\(count)"
+        }
+
+        return BodyPrint(key: key, shown: shown, print: CacheKey.checksum(text.build()), names: InterfaceFingerprint.sorted(names))
+    }
+
+    /// The names of the named types a bound body's expressions have.
+    static fn typeNames(_ node: BoundNode, _ names: inout Set<String>) {
+        if let expression = node as? BoundExpression {
+            DeclarationFingerprints.namesOf(expression.type, &names, 0)
+        }
+
+        for child in node.children {
+            DeclarationFingerprints.typeNames(child, &names)
+        }
+    }
+
+    static fn namesOf(_ type: TypeSymbol, _ names: inout Set<String>, _ depth: Int) {
+        if depth > 8 {
+            return
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            names.insert(named.name)
+            for argument in named.typeArguments {
+                DeclarationFingerprints.namesOf(argument, &names, depth + 1)
+            }
+        } else if let array = type as? ArrayTypeSymbol {
+            DeclarationFingerprints.namesOf(array.elementType, &names, depth + 1)
+        } else if let optional = type as? OptionalTypeSymbol {
+            DeclarationFingerprints.namesOf(optional.underlyingType, &names, depth + 1)
+        } else if let reference = type as? ReferenceTypeSymbol {
+            DeclarationFingerprints.namesOf(reference.referencedType, &names, depth + 1)
+        } else if let tuple = type as? TupleTypeSymbol {
+            for element in tuple.elementTypes {
+                DeclarationFingerprints.namesOf(element, &names, depth + 1)
+            }
+        }
+    }
+
+    /// The record of a unit just checked and lowered: its bodies, and the
+    /// fingerprint of each name they use. Every body uses what is declared
+    /// for every unit.
+    static fn record(_ salt: String, _ bodies: BodyPrint[], _ names: NameFingerprints, _ summaries: Dictionary<String, String[]>) -> FrontRecord {
+        let record = FrontRecord(salt)
+        var withEveryone: BodyPrint[] = []
+        for body in bodies {
+            var used = body.names
+            if !used.contains(DeclarationPrint.everyone) {
+                used.append(DeclarationPrint.everyone)
+            }
+
+            for name in used {
+                if record.names[name] == none {
+                    let print = names.of(name, summaries)
+                    if !print.isEmpty {
+                        record.names[name] = print
+                    }
+                }
+            }
+
+            withEveryone.append(BodyPrint(key: body.key, shown: body.shown, print: body.print, names: used))
+        }
+
+        record.bodies = withEveryone
+        return record
+    }
+}
+
+/// The records of the units a build checks, written once they are compiled
+/// (IncrementalBuild.separately), and what each one's comparison with the
+/// last found, which '--timings' counts and '-v' lists.
+final class FrontRecords {
+    let directory: String
+    let salt: String
+    let faces: FileInterface[][]
+    var names: NameFingerprints? = none
+    var pending: (path: String, record: FrontRecord)[] = []
+
+    init(_ directory: String, _ salt: String, _ faces: FileInterface[][]) {
+        self.directory = directory
+        self.salt = salt
+        self.faces = faces
+    }
+
+    /// Records a unit of the program's own, checked and lowered: 'roots'
+    /// is what its lowering said of its functions, 'relied' what it took
+    /// of other units'.
+    fn add(_ unit: String, _ compilation: Compilation, _ trees: SourceFile[], roots: SortedDictionary<String, String>?, relied: SortedDictionary<String, String>?, _ timings: BuildTimings?) {
+        let started = BuildTimings.start(timings)
+        if names == none {
+            names = NameFingerprints(faces)
+        }
+
+        var summaries = NameFingerprints.summaryNames(roots)
+        for (name, words) in NameFingerprints.summaryNames(relied) {
+            summaries[name, default: []].append(contentsOf: words)
+            summaries[name]!.sort()
+        }
+
+        let now = DeclarationFingerprints.record(salt, DeclarationFingerprints.bodies(compilation, trees), names!, summaries)
+        let path = Path.join(directory, IncrementalBuild.sanitise(unit) + ".front")
+        let reach = (FrontRecord.read(path) ?? FrontRecord("")).reach(now)
+        pending.append((path: path, record: now))
+        timings?.count("bodies checked", by: reach.checked)
+        timings?.count("bodies changed", by: reach.changed)
+        timings?.count("bodies reached", by: reach.reached.count)
+        if timings != none && GlobalOptions.current.verbosity == .Verbose {
+            for body in reach.reached {
+                timings?.count("reached: \(unit): \(body.shown)\(body.why == none ? "" : " (uses \(body.why!))")")
+            }
+        }
+
+        BuildTimings.end(timings, "front record", started)
+    }
+
+    /// Writes the records of the units compiled, once their objects are.
+    fn write() {
+        if pending.isEmpty {
+            return
+        }
+
+        _ = try? Directory.create(directory, recursive: true)
+        for (path, record) in pending {
+            _ = try? File.write(path, record.text())
+        }
+
+        pending = []
+    }
+}

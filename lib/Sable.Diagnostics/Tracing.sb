@@ -25,32 +25,38 @@ public struct Tracing {
     static let listeners: Mutex<(any SpanListener)[]> = Mutex([])
 
     // The listeners as a span reads them, with no lock: the address of a
-    // cell of raw memory holding the array, one acquiring load. Each change
-    // (under the listeners' lock) publishes a cell of its own and leaves
-    // the one before as it is, never freed, since a span may be reading it:
-    // a few words for each listener added or removed, which a program does
-    // a few times.
+    // cell of raw memory holding the array, loaded with the thread pinned
+    // (Runtime.epochPin). Each change (under the listeners' lock) publishes
+    // a cell of its own and retires the one before, which is let go of, and
+    // the listeners it holds with it, once no thread pinned as it was
+    // replaced is pinned still (ListenerCells).
     static let published: Int = flagCell()
+    static let cells: ListenerCells = ListenerCells()
 
     // The listeners a span asks.
     static fn snapshot() -> (any SpanListener)[] {
+        Runtime.epochPin()
         let at = Int.atomicLoad(Tracing.published, 1)
         if at == 0 {
+            Runtime.epochUnpin()
             return []
         }
 
         unsafe {
-            return RawPtr<(any SpanListener)[]>(address: at).load()
+            let listeners = RawPtr<(any SpanListener)[]>(address: at).load()
+            Runtime.epochUnpin()
+            return listeners
         }
     }
 
-    // The listeners published, under their lock.
+    // The listeners published, under their lock; the cell they replace
+    // retired.
     static fn publish(_ listeners: (any SpanListener)[]) {
         Runtime.share(listeners)
         unsafe {
             let cell = RawPtr<(any SpanListener)[]>.allocate(count: 1)
             cell.initialize(to: listeners)
-            Int.atomicStore(Tracing.published, cell.address, 2)
+            Tracing.cells.retire(.atomicExchange(Tracing.published, cell.address, 4))
         }
     }
 
@@ -221,11 +227,68 @@ public struct Tracing {
 // The span a binding of the current one holds. Its field is read where it
 // is in memory, not by its name.
 final class CurrentSpan {
-    @allow(unused_internal)
+    // sable:allow unused_internal
     var span: Span
 
     init(_ span: Span) {
         self.span = span
+    }
+}
+
+// The cells of listeners replaced (Tracing.publish), each with the epoch it
+// was retired in: let go of once the epoch is two more, as AtomicReference
+// lets go of its boxes; and, as the program ends, every one, with the cell
+// published.
+final class ListenerCells {
+    let retired: Mutex<(cell: Int, epoch: Int)[]> = Mutex([])
+
+    deinit {
+        ListenerCells.free(.atomicExchange(Tracing.published, 0, 4))
+        for (cell, _) in retired.withLock({ $0 }) {
+            ListenerCells.free(cell)
+        }
+    }
+
+    // The cell replaced, kept until no thread can be reading it; and those
+    // retired long enough before, let go of.
+    fn retire(_ cell: Int) {
+        if cell == 0 {
+            return
+        }
+
+        let epoch = Runtime.epochAdvance()
+        let old: Int[] = retired.withLock { retired in
+            retired.append((cell: cell, epoch: epoch))
+            var kept: (cell: Int, epoch: Int)[] = []
+            var old: Int[] = []
+            for entry in retired {
+                if entry.epoch + 2 <= epoch {
+                    old.append(entry.cell)
+                } else {
+                    kept.append(entry)
+                }
+            }
+
+            retired = kept
+            return old
+        }
+
+        for at in old {
+            ListenerCells.free(at)
+        }
+    }
+
+    // A cell no thread reads, let go of with its listeners.
+    static fn free(_ cell: Int) {
+        if cell == 0 {
+            return
+        }
+
+        unsafe {
+            let at = RawPtr<(any SpanListener)[]>(address: cell)
+            at.deinitialize()
+            at.deallocate()
+        }
     }
 }
 

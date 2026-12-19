@@ -1,0 +1,337 @@
+module Sable.Text
+
+// Hyphenation: where a word may be broken with a hyphen at the end of a
+// line, by Frank Liang's method as TeX has it (Word Hy-phen-a-tion by
+// Com-put-er, 1983). A language's patterns are pieces of words with a
+// digit between letters; every pattern found in the word, edges marked by
+// '.', gives its digits to the places between its letters, the highest at
+// each place wins, and an odd one allows a break there. A word in the
+// language's exceptions is broken where they say instead. The patterns
+// are hyph-utf8's, as tools/hyphenation-patterns.py makes them into
+// HyphenationPatterns.sb, which says which languages ship and why.
+
+/// Where the words of a language may be broken with a hyphen: what CSS's
+/// `hyphens: auto` asks of a user agent, and TeX does. A language without
+/// patterns has no hyphenator (`forLanguage` is none), and
+/// `Hyphenator.languages` says which have them: American English
+/// ("en-US"), as yet.
+///
+/// The answer is the places in the word, as indices of it, so that a
+/// caller slices it, and measures each part, as it likes. The case of a
+/// letter is not looked at. A word's own soft hyphens (U+00AD) are the
+/// caller's: it is given the word without them, or not at all.
+///
+/// ```sable
+/// let english = Hyphenator.forLanguage("en-US")!
+/// let word = "hyphenation"
+/// let parts = english.parts(of: word)
+/// assert(parts == ["hy", "phen", "ation"])
+/// assert(english.breaks(in: word).map({ $0.utf8Offset }) == [2, 6])
+/// assert(Hyphenator.forLanguage("tlh") == none)
+/// ```
+@derive(Equatable, Debug)
+public struct Hyphenator {
+    /// The language, as a BCP 47 tag of the patterns: "en-US".
+    public let language: String
+
+    /// The fewest letters the language's patterns are made to leave
+    /// before a break: TeX's \lefthyphenmin, 2 in English.
+    public let leastBefore: Int
+
+    /// The fewest letters they are made to leave after one: TeX's
+    /// \righthyphenmin, 3 in English.
+    public let leastAfter: Int
+
+    let alphabet: String
+    let buckets: String
+    let patterns: String
+    let exceptions: String
+
+    /// The languages there are patterns for, as their tags.
+    ///
+    /// ```sable
+    /// assert(Hyphenator.languages == ["en-US"])
+    /// ```
+    public static var languages: String[] => [hyphenationEnUsTag]
+
+    /// The hyphenator of a language, by its BCP 47 tag, the case of its
+    /// letters not looked at ("en-US", "en-us", or "en", which is
+    /// American English's patterns); none for a language with no patterns
+    /// ("en-GB", whose words break otherwise, among them).
+    ///
+    /// ```sable
+    /// assert(Hyphenator.forLanguage("en")?.language == "en-US")
+    /// assert(Hyphenator.forLanguage("en-GB") == none)
+    /// ```
+    public static fn forLanguage(_ tag: String) -> Hyphenator? {
+        if !sameIgnoringCase(tag, hyphenationEnUsTag) && !sameIgnoringCase(tag, "en") {
+            return none
+        }
+
+        return Hyphenator(language: hyphenationEnUsTag, leastBefore: hyphenationEnUsLeastBefore, leastAfter: hyphenationEnUsLeastAfter, alphabet: hyphenationEnUsAlphabet, buckets: hyphenationEnUsBuckets, patterns: hyphenationEnUsPatterns, exceptions: hyphenationEnUsExceptions)
+    }
+
+    /// Where the word may be broken with a hyphen, in order: the index of
+    /// the scalar each break comes before. None that leaves fewer letters
+    /// (scalars) before it than 'leastBefore' or the language's, whichever
+    /// is more, or fewer after it than 'leastAfter' or the language's (CSS's
+    /// `hyphenate-limit-chars`). A word of more than 62 scalars, as TeX
+    /// has it, is not broken. Nothing is allocated but the answer.
+    ///
+    /// ```sable
+    /// let english = Hyphenator.forLanguage("en-US")!
+    /// assert(english.breaks(in: "Table").map({ $0.utf8Offset }) == [2])
+    /// assert(english.breaks(in: "table", leastAfter: 4).isEmpty)
+    /// assert(english.breaks(in: "project").isEmpty)
+    /// ```
+    public fn breaks(in word: String, leastBefore: Int = 0, leastAfter: Int = 0) -> String.Index[] {
+        let before = leastBefore > self.leastBefore ? leastBefore : self.leastBefore
+        let after = leastAfter > self.leastAfter ? leastAfter : self.leastAfter
+        // The word between two '.', in lower case, each scalar's place in
+        // the alphabet (255 where it is not one), and where each begins
+        // in the word: vectors, as registers, so that nothing is allocated.
+        var letters = SIMD<U32, 64>()
+        var places = SIMD<U8, 64>()
+        var starts = SIMD<U8, 64>()
+        letters[0] = 0x2E
+        places[0] = 0
+        var count = 0
+        var index = word.startIndex
+        while index < word.endIndex {
+            if count == 62 {
+                return []
+            }
+
+            let letter = word[index].simpleLowercase.codePoint
+            letters[count + 1] = U32(letter)
+            places[count + 1] = placeIn(alphabet, letter)
+            starts[count] = U8(index.utf8Offset)
+            count += 1
+            index = word.index(after: index)
+        }
+
+        if count < before + after {
+            return []
+        }
+
+        letters[count + 1] = 0x2E
+        places[count + 1] = 0
+        var levels = SIMD<U8, 64>()
+        if !exceptionLevels(letters, count, &levels) {
+            patternLevels(letters, places, count, &levels)
+        }
+
+        // The answer, allocated once: as many as there are odd levels.
+        var odd = 0
+        for j in before...(count - after) {
+            odd += Int(levels[j + 1] % 2)
+        }
+
+        if odd == 0 {
+            return []
+        }
+
+        var breaks: String.Index[] = []
+        breaks.reserveCapacity(odd)
+        for j in before...(count - after) {
+            if levels[j + 1] % 2 == 1 {
+                breaks.append(String.Index(utf8Offset: Int(starts[j])))
+            }
+        }
+
+        return breaks
+    }
+
+    /// The word cut where it may be broken (`breaks(in:)`): its parts.
+    ///
+    /// ```sable
+    /// let english = Hyphenator.forLanguage("en-US")!
+    /// assert(english.parts(of: "Concatenation") == ["Con", "cate", "na", "tion"])
+    /// assert(english.parts(of: "cat") == ["cat"])
+    /// ```
+    public fn parts(of word: String, leastBefore: Int = 0, leastAfter: Int = 0) -> String[] {
+        var parts: String[] = []
+        var from = word.startIndex
+        for place in breaks(in: word, leastBefore: leastBefore, leastAfter: leastAfter) {
+            parts.append(word[from..<place].toString())
+            from = place
+        }
+
+        parts.append(word[from..<word.endIndex].toString())
+        return parts
+    }
+
+    /// The levels of the exception that is the word, where '-' is odd:
+    /// whether there is one.
+    fn exceptionLevels(_ letters: SIMD<U32, 64>, _ count: Int, _ levels: inout SIMD<U8, 64>) -> Bool {
+        let bytes = exceptions.utf8
+        let end = exceptions.utf8Count
+        var at = 0
+        while at < end {
+            // One exception, to the next ' ' or line's end: whether its
+            // letters are the word's.
+            var seen = 0
+            var same = true
+            var k = at
+            while k < end && bytes[k] != 0x20 && bytes[k] != 0x0A {
+                if bytes[k] != 0x2D {
+                    let (letter, length) = scalarAt(bytes, k)
+                    seen += 1
+                    same = same && seen <= count && letters[seen] == U32(letter)
+                    k += length
+                } else {
+                    k += 1
+                }
+            }
+
+            if same && seen == count {
+                seen = 0
+                k = at
+                while k < end && bytes[k] != 0x20 && bytes[k] != 0x0A {
+                    if bytes[k] == 0x2D {
+                        levels[seen + 1] = 1
+                        k += 1
+                    } else {
+                        seen += 1
+                        k += scalarAt(bytes, k).1
+                    }
+                }
+
+                return true
+            }
+
+            at = k + 1
+        }
+
+        return false
+    }
+
+    /// The levels Liang's patterns give the places of the word: of each
+    /// pattern found at each place of it, among those that begin with its
+    /// two letters there.
+    fn patternLevels(_ letters: SIMD<U32, 64>, _ places: SIMD<U8, 64>, _ count: Int, _ levels: inout SIMD<U8, 64>) {
+        let bytes = patterns.utf8
+        let size = alphabet.utf8Count
+        let length = count + 2
+        for i in 0..<(length - 1) {
+            if places[i] == 255 || places[i + 1] == 255 {
+                continue
+            }
+
+            let bucket = Int(places[i]) * size + Int(places[i + 1])
+            var at = bucketStart(bucket)
+            let end = bucketStart(bucket + 1)
+            var past = false
+            while at < end && !past {
+                // One pattern: whether its letters are the word's from i.
+                // They are in order of their scalars: once one is past
+                // the word's (a scalar greater, or longer than what is
+                // left of the word), so are the rest.
+                var p = i
+                var same = true
+                var k = at
+                while k < end && bytes[k] != 0x20 && bytes[k] != 0x0A {
+                    let byte = bytes[k]
+                    if byte >= 0x30 && byte <= 0x39 {
+                        k += 1
+                    } else {
+                        let (letter, step) = scalarAt(bytes, k)
+                        if same && (p >= length || letters[p] != U32(letter)) {
+                            same = false
+                            past = p >= length || U32(letter) > letters[p]
+                        }
+
+                        p += 1
+                        k += step
+                    }
+                }
+
+                if same {
+                    // Its digits, each at the place before the letter after it.
+                    p = i
+                    var q = at
+                    while q < k {
+                        let byte = bytes[q]
+                        if byte >= 0x30 && byte <= 0x39 {
+                            let level = byte - 0x30
+                            if p < 64 && level > levels[p] {
+                                levels[p] = level
+                            }
+
+                            q += 1
+                        } else {
+                            p += 1
+                            q += scalarAt(bytes, q).1
+                        }
+                    }
+                }
+
+                at = k + 1
+            }
+        }
+    }
+
+    /// Where the patterns of a bucket begin: four digits of base 32, 24
+    /// buckets a line.
+    fn bucketStart(_ bucket: Int) -> Int {
+        let bytes = buckets.utf8
+        let at = bucket * 4 + bucket / 24
+        return ((Int(bytes[at]) - 48) << 15) | ((Int(bytes[at + 1]) - 48) << 10) | ((Int(bytes[at + 2]) - 48) << 5) | (Int(bytes[at + 3]) - 48)
+    }
+}
+
+/// The scalar the UTF-8 from byte 'at' begins with, and its bytes.
+fn scalarAt(_ bytes: Utf8View, _ at: Int) -> (Int, Int) {
+    let lead = Int(bytes[at])
+    if lead < 0x80 {
+        return (lead, 1)
+    }
+
+    if lead < 0xE0 {
+        return (((lead & 0x1F) << 6) | (Int(bytes[at + 1]) & 0x3F), 2)
+    }
+
+    if lead < 0xF0 {
+        return (((lead & 0x0F) << 12) | ((Int(bytes[at + 1]) & 0x3F) << 6) | (Int(bytes[at + 2]) & 0x3F), 3)
+    }
+
+    return (((lead & 0x07) << 18) | ((Int(bytes[at + 1]) & 0x3F) << 12) | ((Int(bytes[at + 2]) & 0x3F) << 6) | (Int(bytes[at + 3]) & 0x3F), 4)
+}
+
+/// The scalar's place in the alphabet, or 255 where it is not in it.
+fn placeIn(_ alphabet: String, _ letter: Int) -> U8 {
+    let bytes = alphabet.utf8
+    let end = alphabet.utf8Count
+    var place = 0
+    var at = 0
+    while at < end {
+        let (scalar, length) = scalarAt(bytes, at)
+        if scalar == letter {
+            return U8(place)
+        }
+
+        place += 1
+        at += length
+    }
+
+    return 255
+}
+
+/// Whether two tags are the same but for the case of their ASCII letters.
+fn sameIgnoringCase(_ a: String, _ b: String) -> Bool {
+    if a.utf8Count != b.utf8Count {
+        return false
+    }
+
+    let x = a.utf8
+    let y = b.utf8
+    for i in 0..<a.utf8Count {
+        let p = x[i] >= 0x41 && x[i] <= 0x5A ? x[i] + 32 : x[i]
+        let q = y[i] >= 0x41 && y[i] <= 0x5A ? y[i] + 32 : y[i]
+        if p != q {
+            return false
+        }
+    }
+
+    return true
+}

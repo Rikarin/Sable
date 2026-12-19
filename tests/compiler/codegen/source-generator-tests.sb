@@ -919,6 +919,44 @@ fn schema(_ pkg: Package, into output: inout Output) {
     }
     output.add(file: "Schema.sb", t.build(), inModule: pkg.inputs.isEmpty ? "" : "App.Data")
 }
+//=== an-error-in-what-a-generator-copied-points-at-its-input
+//@ run: build
+//@ env: SABLE_HOME={case}/home
+//@ stderr: grep -o (?m)^error(?:\[S\d+\])?: .*$|[\w.-]+:\d+:\d+$|^\d+ \| .*$|^ +\| +\^+$
+//@ timeout: 1200
+// (#1211) The generator copies the type named on an input's second line
+// and says so (a copied SourceMapping): the type does not exist, and the
+// error is at the input, its line and column, under its line there. One
+// outside every mapping stays in the file written.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0", generatorInputs: ["views"] }
+//--- src/lib.sb
+module App
+//--- views/row.view
+# a row of
+  Missing
+//--- generators/views.sb
+module Views
+
+import Sable.Generators
+import Sable.Text
+
+@generator("views", always: true)
+fn views(_ pkg: Package, into output: inout Output) {
+    var text = ""
+    var mappings: SourceMapping[] = []
+    for input in pkg.inputs {
+        let name = input.text.split("\n")[1].trimmed()
+        let before = "public fn shown(_ value: "
+        mappings.append(SourceMapping.copied(text + before + name, at: text.utf8Count + before.utf8Count, length: name.utf8Count, from: input, offset: input.text.utf8Count - name.utf8Count - 1))
+        text += before + name + ") -> Int => 1\n"
+    }
+
+    text += "public fn unmapped() -> Absent { }\n"
+    output.add(file: "Views.sb", text, mappings: mappings)
+}
 //=== a-snapshot-case-is-blessed-then-compared-1
 //@ run: test
 //@ env: SABLE_HOME={case}/home
@@ -1017,3 +1055,126 @@ struct Point {
 }
 
 fn all() -> String => shown([Point(x: 1)])
+//=== a-generators-input-reaches-it-whole-whatever-bytes-it-holds
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// Each input is given whole (#1197): a lone carriage return neither ends
+// it nor, where the byte after it spells one of the request's tags, traps
+// the generator (S3231); a "\r\n" stays two characters, and the
+// request's own separators are kept as they are. The generator writes each
+// input's scalars as numbers.
+write ui/x.bin "a\rb"
+sable run -q
+write ui/x.bin "\rX"
+sable run -q
+write ui/x.bin "\rR\u001fd\u001fd\u001fp\r"
+sable run -q
+write ui/x.bin "a\r\nb\u001f\u001e\u001d\u001cr\u001cc\n"
+sable run -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "bin565",
+    version: "0.1.0",
+    targets: [.executable("bin565", path: "src/main.sb")],
+    generatorInputs: ["ui/"],
+}
+//--- ui/a.txt
+hello
+//--- generators/Paths.sb
+module Bin565Generators
+
+import Sable.Generators
+
+@generator("paths")
+fn paths(_ pkg: Package, into output: inout Output) {
+    var sizes = ""
+    for input in pkg.inputs {
+        var scalars: String[] = []
+        for character in input.text {
+            scalars.append("\(character.codePoint)")
+        }
+
+        sizes += "\(input.path)=\(input.text.utf8Count): \(scalars.joined(separator: " "))\\n"
+    }
+
+    output.add(file: "Paths.sb", "let sizes = \"\(sizes)\"\n", inModule: "Main")
+}
+//--- src/main.sb
+module Main
+
+@paths
+enum Marker { }
+
+print(sizes)
+//=== a-benchmark-is-built-with-what-its-generators-wrote-and-without-the-tests
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ stderr: grep -o (?m)^error(?:\[S\d+\])?: .*$|[\w.-]+\.sb:\d+:\d+$
+//@ timeout: 1200
+// 'sable bench' runs the package's declaration generators on benches/ as
+// 'sable test' does on tests/ and benches/, and builds benches/ alone
+// with the library (#1213): a test, even one that does not compile, does
+// not break the benchmarks.
+sable bench -q --list
+sable test -q --list
+delete tests/Broken.sb
+sable test -q --list
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "benchgen",
+    version: "0.1.0",
+    targets: [.library(path: "src/lib.sb")],
+}
+//--- src/lib.sb
+module Benchgen
+
+public fn marker() -> Int => 1
+//--- generators/Page.sb
+module BenchgenGenerators
+
+import Sable.Generators
+
+@generator("page")
+fn page(_ declaration: Declaration, into output: inout Output) {
+    output.add(file: "\(declaration.name).page.sb", "extension \(declaration.name) {\n    fn value() -> Int {\n        return 5\n    }\n}\n")
+}
+//--- tests/PageTests.sb
+module PageTests
+
+import Benchgen
+import Sable.Testing
+
+@page
+final class Hello { }
+
+@test
+fn aPageIsGenerated() {
+    expect(Hello().value() == 5)
+}
+//--- tests/Broken.sb
+module BrokenTests
+
+import Sable.Testing
+
+@test
+fn broken() {
+    let x: Int = "not a number"
+}
+//--- benches/page/page.sb
+module PageBench
+
+import Benchgen
+import Sable.Testing
+
+@page
+final class BenchPage { }
+
+@bench
+fn aPage() {
+    assert(BenchPage().value() == 5)
+}

@@ -5654,6 +5654,249 @@ fn leak() -> Int& {
 fn main() {
     print(leak())
 }
+//=== a-closure-given-to-a-function-of-another-unit-that-borrows-it-is-made-in-the-frame
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// #996: mini's unit says that 'twice' only borrows its closure
+// ('borrows:0'), and the app's unit, which does not see the body, makes the
+// closure's context in its frame, as the program compiled whole does: no
+// allocation in the loop either way ('whole' matches nothing in the build
+// by units).
+cd app
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+sable build --profile whole | grep note:|error:
+$ target/whole/app
+// A body that still borrows it: mini's unit alone.
+copy edits/twice-times-two.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+// One that keeps it: the app's unit too, kept, was promoted on what mini's
+// said before, and is compiled again; each closure is made on the heap.
+copy edits/twice-keeps.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("mini", "../mini")],
+    profiles: [.named("whole", inherits: .release, codegenUnits: 1)],
+}
+//--- app/src/main.sb
+module App
+
+import Mini
+
+fn main() {
+    var total = 0
+    let before = Runtime.allocationCount()
+    for i in 0..<100 {
+        total += twice { i + 1 }
+    }
+
+    print("\(total) \(Runtime.allocationCount() - before)")
+}
+//--- mini/package.sb
+import Sable.Build
+
+let manifest = Package { name: "mini", version: "0.1.0" }
+//--- mini/src/mini.sb
+module Mini
+
+public fn twice(_ f: @escaping () -> Int) -> Int {
+    return f() + f()
+}
+//--- edits/twice-times-two.sb
+module Mini
+
+public fn twice(_ f: @escaping () -> Int) -> Int {
+    return f() * 2
+}
+//--- edits/twice-keeps.sb
+module Mini
+
+public fn twice(_ f: @escaping () -> Int) -> Int {
+    kept = f
+    return f() * 2
+}
+
+var kept: (() -> Int)? = none
+//=== a-view-given-to-a-vectorised-function-of-another-unit-is-borrowed
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home SABLE_STATS=1
+//@ timeout: 1800
+// #1238: 'sum' is '@vectorised', which no inliner takes in, and the app's
+// unit, which does not see its body, borrows the view of 'x' it is given
+// each turn from its declaration, as the program compiled whole does: no
+// retain in the loop either way ('whole' matches nothing in the build by
+// units).
+cd app
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+sable build --profile whole | grep note:|error:
+$ target/whole/app | grep ^[0-9]|retains
+// '@inline(never)' rather than '@vectorised': borrowed all the same. (A
+// function with an attribute has its body in its unit's interface, so the
+// app's unit is compiled again, as for any change to such a body.)
+copy edits/sum-never.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+// Neither: the app's unit retains the view for each call of a function
+// that may be inlined.
+copy edits/sum-plain.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+// '@vectorised' again, keeping the view: the app's unit is compiled again
+// and borrows it, and 'sum' retains what it keeps, by units as whole.
+copy edits/sum-keeps.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+sable build --profile whole | grep note:|error:
+$ target/whole/app | grep ^[0-9]|retains
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("mini", "../mini")],
+    profiles: [.named("whole", inherits: .release, codegenUnits: 1)],
+}
+//--- app/src/main.sb
+module App
+
+import Mini
+
+fn main() {
+    var x: F64[] = [1, 2, 3, 4]
+    var total = 0.0
+    for i in 0..<100 {
+        x[i % 4] = F64(i)
+        total += sum(x)
+    }
+
+    print(total)
+}
+//--- mini/package.sb
+import Sable.Build
+
+let manifest = Package { name: "mini", version: "0.1.0" }
+//--- mini/src/mini.sb
+module Mini
+
+@vectorised
+public fn sum(_ x: F64[:]) -> F64 {
+    var total = 0.0
+    for value in x {
+        total += value
+    }
+
+    return total
+}
+//--- edits/sum-never.sb
+module Mini
+
+@inline(never)
+public fn sum(_ x: F64[:]) -> F64 {
+    var total = 0.0
+    for i in 0..<x.count {
+        total += x[i]
+    }
+
+    return total
+}
+//--- edits/sum-plain.sb
+module Mini
+
+public fn sum(_ x: F64[:]) -> F64 {
+    var total = 0.0
+    for i in 0..<x.count {
+        total += x[i]
+    }
+
+    return total
+}
+//--- edits/sum-keeps.sb
+module Mini
+
+@vectorised
+public fn sum(_ x: F64[:]) -> F64 {
+    kept = x
+    var total = 0.0
+    for i in 0..<x.count {
+        total += x[i]
+    }
+
+    return total
+}
+
+var kept: F64[:] = []
+//=== units-of-one-package-that-call-one-another-are-checked-against-what-each-says
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// #996: two units of one package, its files each padded past half of the
+// most a unit holds (PackageUnits.cut), each calling a function of the
+// other. The one lowered first, 'lib big-0.1.0 #2', takes the worst of
+// 'first' and is refused; the other is checked against what it said, and
+// it is lowered again against what that one said. The program is built by
+// units ('whole' matches nothing).
+$ {python} -I -c "pad = '// ' + 'x' * 96 + '\n'; [open(p, 'a', encoding='utf-8', newline='').write(pad * 13000) for p in ('big/src/a.sb', 'big/src/b.sb')]"
+sable build --timings | grep Built app|whole|lowered: lib
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("big", "big")],
+}
+//--- src/main.sb
+module App
+
+import Big
+
+fn main() {
+    let s = "kept"
+    print(choose(s))
+    print(pick(s))
+}
+//--- big/package.sb
+import Sable.Build
+
+let manifest = Package { name: "big", version: "0.1.0" }
+//--- big/src/a.sb
+module Big
+
+/// Gives back a reference into 'a' alone.
+public fn first(_ a: String&, _ b: String&) -> String& {
+    return a
+}
+
+public fn pick(_ a: String&) -> String& {
+    let local = "a's"
+    return second(local, a)
+}
+//--- big/src/b.sb
+module Big
+
+/// Gives back a reference into 'b' alone.
+public fn second(_ a: String&, _ b: String&) -> String& {
+    return b
+}
+
+public fn choose(_ a: String&) -> String& {
+    let local = "b's"
+    return first(a, local)
+}
 //=== a-reference-another-package-keeps-in-a-list-follows-the-list
 //@ steps
 // #1074: what 'put' does is not known where it is called, only its types:

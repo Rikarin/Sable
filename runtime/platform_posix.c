@@ -1114,6 +1114,15 @@ static void condition_broadcast(PlatformCondition *condition) {
     pthread_cond_broadcast(condition);
 }
 
+// What macOS's kernel keeps of them by their address goes too (#1249).
+static void mutex_destroy(PlatformMutex *mutex) {
+    pthread_mutex_destroy(mutex);
+}
+
+static void condition_destroy(PlatformCondition *condition) {
+    pthread_cond_destroy(condition);
+}
+
 typedef struct ThreadStart {
     void (*run)(void *argument);
     void *argument;

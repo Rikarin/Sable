@@ -6,6 +6,7 @@ module Compiler.Symbols
 import Compiler.Syntax
 import Sable.Diagnostics
 import Sable.Syntax
+import Sable.Text
 
 /// The lint set of 'sable check', and the entry point that runs it.
 public struct Lints {
@@ -70,17 +71,6 @@ public struct Lints {
         }
 
         return names.joined(separator: ", ")
-    }
-
-    /// The attributes that set a lint's level for a declaration and
-    /// everything inside it.
-    static fn levelAttribute(_ name: String) -> LintLevel? {
-        return match name {
-            case "allow" => .Allow
-            case "warn"  => .Warn
-            case "deny"  => .Error
-            default      => none
-        }
     }
 
     /// True for one of Sable.Core's own files, which the lints leave alone
@@ -189,30 +179,73 @@ public struct Lints {
         return TextSpan(from: first.span.start, to: node.span.end)
     }
 
-    /// The level the innermost '@allow' / '@warn' / '@deny' naming the lint
-    /// around a node sets, if any: on a declaration, or on a local.
+    /// The level a comment sets a lint to where a report on a node is
+    /// (#1216): '// sable:allow <lint>' at the end of the line the report
+    /// starts on; else on its own line before the innermost statement or
+    /// declaration around it; else '// sable:allow-file <lint>' among the
+    /// file's first comments. 'warn' and 'deny' are written the same.
     static fn localLevel(_ node: SyntaxNode, _ lint: String) -> LintLevel? {
+        let root = node.root
+        if let token = root.token(at: Lints.reportedSpan(node).start), let level = Lints.lineLevel(token, lint) {
+            return level
+        }
+
         var at: SyntaxNode? = node
         while let current = at {
+            if StatementSyntax.cast(current) != none || DeclarationSyntax.cast(current) != none, let first = current.firstToken,
+                let level = Lints.levelIn(first.leadingTrivia, lint, wholeFile: false) {
+                return level
+            }
+
             at = current.parent
-            if DeclarationSyntax.cast(current) == none && LocalDeclarationStatementSyntax.cast(current) == none {
-                continue
-            }
+        }
 
-            for attribute in Compilation.attributesOf(current) {
-                guard let level = Lints.levelAttribute(Compilation.attributeName(attribute)) else {
-                    continue
-                }
-
-                for (name, _) in Lints.namesIn(attribute) {
-                    if name == lint {
-                        return level
-                    }
-                }
-            }
+        if let first = root.firstToken {
+            return Lints.levelIn(first.leadingTrivia, lint, wholeFile: true)
         }
 
         return none
+    }
+
+    /// The level a comment at the end of a token's line sets the lint to.
+    static fn lineLevel(_ token: SyntaxToken, _ lint: String) -> LintLevel? {
+        var at = token
+        while true {
+            if let level = Lints.levelIn(at.trailingTrivia, lint, wholeFile: false) {
+                return level
+            }
+
+            if at.trailingTrivia.contains(where: { ($0.kind as SableKind) == .NewLineTrivia }) {
+                return none
+            }
+
+            guard let next = at.next else {
+                return none
+            }
+
+            if next.leadingTrivia.contains(where: { ($0.kind as SableKind) == .NewLineTrivia }) {
+                return none
+            }
+
+            at = next
+        }
+    }
+
+    /// The level the last directive in some trivia that names the lint sets
+    /// it to: a line's or a statement's, or with 'wholeFile' the file's.
+    static fn levelIn(_ trivia: SyntaxTrivia[], _ lint: String, wholeFile: Bool) -> LintLevel? {
+        var found: LintLevel? = none
+        for each in trivia {
+            guard let directive = LintDirective.read(each), directive.wholeFile == wholeFile, let level = directive.level else {
+                continue
+            }
+
+            if directive.names.contains(where: { $0.name == lint }) {
+                found = level
+            }
+        }
+
+        return found
     }
 
     /// The names an attribute's arguments give: identifiers, or strings.
@@ -231,46 +264,157 @@ public struct Lints {
         return names
     }
 
-    /// '@allow(nonsense)': a name no lint has, which would otherwise
-    /// silently do nothing.
+    /// A directive no lint can read: a name no lint has, a level there is
+    /// not, or a file's directive past the file's first comments, which
+    /// would otherwise silently do nothing.
     static fn unknownLintNames(_ tree: SourceFile, _ configuration: LintConfiguration) -> SableDiagnostic[] {
         var found: SableDiagnostic[] = []
-        for node in tree.root.descendantNodes() {
-            guard let attribute = AttributeSyntax.cast(node) else {
-                continue
-            }
-
-            let written = Compilation.attributeName(attribute)
-            if Lints.levelAttribute(written) == none {
-                continue
-            }
-
-            let names = Lints.namesIn(attribute)
-            if names.isEmpty {
-                found.append(.warning(.LNT_UnknownLint, attribute.node.span, "'@\(written)' names no lint; write the lint's name, as '@allow(unused_local)'"))
-            }
-
-            for (name, syntax) in names {
-                // The checker's warning of a cycle, allowed where the
-                // reference that is let go of is declared (CycleChecker).
-                if name == CycleChecker.allowedName {
-                    if written != "allow" || Compilation.syntaxParent(attribute.node).flatMap({ FieldDeclarationSyntax.cast($0) }) == none {
-                        found.append(.warning(
-                            .LNT_UnknownLint,
-                            syntax.span,
-                            "'\(name)' is no lint: '@allow(\(name))' goes on the stored property of a class that code empties before its objects are to go"
-                        ))
-                    }
-
+        let first = tree.root.firstToken
+        for token in tree.root.descendantTokens() {
+            var trivia = token.leadingTrivia
+            trivia.append(contentsOf: token.trailingTrivia)
+            for each in trivia {
+                guard let directive = LintDirective.read(each) else {
                     continue
                 }
 
-                if configuration.find(name) == none {
-                    found.append(.warning(.LNT_UnknownLint, syntax.span, "no lint named '\(name)'; the lints are \(Lints.names(configuration))"))
+                let written = "sable:\(directive.verb)"
+                if directive.level == none {
+                    found.append(.warning(.LNT_UnknownLint, each.span,
+                        "'\(written)' sets no level; write 'sable:allow', 'sable:warn' or 'sable:deny', with '-file' for the whole file, as '// sable:allow unused_local'"))
+                    continue
+                }
+
+                if directive.wholeFile && (token != first || token.trailingTrivia.contains(where: { $0.span == each.span })) {
+                    found.append(.warning(.LNT_UnknownLint, each.span, "'\(written)' is read only among the file's first comments, before 'module'"))
+                }
+
+                if directive.names.isEmpty {
+                    found.append(.warning(.LNT_UnknownLint, each.span, "'\(written)' names no lint; write the lint's name, as '// sable:allow unused_local'"))
+                }
+
+                for (name, span) in directive.names {
+                    // The checker's warning of a cycle, allowed where the
+                    // reference that is let go of is declared (CycleChecker).
+                    if name == CycleChecker.allowedName {
+                        if directive.verb != "allow" || !Lints.isOnField(token) {
+                            found.append(.warning(
+                                .LNT_UnknownLint,
+                                span,
+                                "'\(name)' is no lint: '// sable:allow \(name)' goes on the stored property of a class that code empties before its objects are to go"
+                            ))
+                        }
+
+                        continue
+                    }
+
+                    if configuration.find(name) == none {
+                        found.append(.warning(.LNT_UnknownLint, span, "no lint named '\(name)'; the lints are \(Lints.names(configuration))"))
+                    }
                 }
             }
         }
 
         return found
+    }
+}
+
+extension Lints {
+    /// Whether a token is in a stored property's declaration, before any
+    /// other statement or declaration holds it.
+    static fn isOnField(_ token: SyntaxToken) -> Bool {
+        var at = token.parent
+        while let node = at {
+            if FieldDeclarationSyntax.cast(node) != none {
+                return true
+            }
+
+            if StatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                return false
+            }
+
+            at = node.parent
+        }
+
+        return false
+    }
+}
+
+/// A comment that sets lints' level where it is (#1216): '// sable:allow
+/// unused_local, force_unwrap' at the end of a line, or on its own line
+/// before a statement or a declaration; '// sable:allow-file <lint>' among
+/// a file's first comments. 'sable:warn' and 'sable:deny' are written the
+/// same.
+struct LintDirective {
+    /// The word after 'sable:', as written: 'allow', 'deny-file'.
+    let verb: String
+
+    /// The level it sets; none for a word that is no level.
+    let level: LintLevel?
+
+    /// Whether it is written for the whole file.
+    let wholeFile: Bool
+
+    /// The lints it names, each where it is written.
+    let names: (name: String, span: TextSpan)[]
+
+    /// The directive a line comment is, if it is one: '//', spaces, then
+    /// 'sable:'.
+    static fn read(_ trivia: SyntaxTrivia) -> LintDirective? {
+        if (trivia.kind as SableKind) != .LineCommentTrivia {
+            return none
+        }
+
+        let bytes = trivia.text.utf8Bytes()
+        var at = 2
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09) {
+            at += 1
+        }
+
+        let prefix = "sable:".utf8Bytes()
+        if at + prefix.count > bytes.count {
+            return none
+        }
+
+        for i in 0..<prefix.count where bytes[at + i] != prefix[i] {
+            return none
+        }
+
+        at += prefix.count
+        let verbStart = at
+        while at < bytes.count && bytes[at] != 0x20 && bytes[at] != 0x09 && bytes[at] != 0x0D && bytes[at] != 0x0A {
+            at += 1
+        }
+
+        var verb = String.fromUtf8Lossy(bytes[verbStart..<at])
+        let wholeFile = verb.hasSuffix("-file")
+        let level: LintLevel? = match wholeFile ? verb.slice(from: 0, to: verb.count - 5) : verb {
+            case "allow" => .Allow
+            case "warn"  => .Warn
+            case "deny"  => .Error
+            default      => none
+        }
+
+        // Names, ',' between them: each with the place it is written.
+        var names: (name: String, span: TextSpan)[] = []
+        while at < bytes.count {
+            while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09 || bytes[at] == 0x2C) {
+                at += 1
+            }
+
+            let nameStart = at
+            while at < bytes.count && bytes[at] != 0x20 && bytes[at] != 0x09 && bytes[at] != 0x2C && bytes[at] != 0x0D && bytes[at] != 0x0A {
+                at += 1
+            }
+
+            if at > nameStart {
+                names.append((name: .fromUtf8Lossy(bytes[nameStart..<at]), span: TextSpan(start: trivia.span.start + nameStart, length: at - nameStart)))
+            } else {
+                break
+            }
+        }
+
+        verb = verb.trimmed()
+        return LintDirective(verb: verb, level: level, wholeFile: wholeFile, names: names)
     }
 }

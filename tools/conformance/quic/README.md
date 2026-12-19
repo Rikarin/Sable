@@ -70,10 +70,11 @@ python3 run.py -s sable -c sable -t handshake,transfer,v2 -l logs
 ```
 
 `-t` picks test cases; `logs/` keeps each run's output, qlog traces and
-pcaps. The runner decrypts its pcaps with the keys of an endpoint that
-writes `SSLKEYLOGFILE`, which this one does not (Sable.Net.Tls has no key
-log): a case it checks by reading packets needs the other endpoint's keys,
-which quiche and quinn write.
+pcaps. The runner decrypts its pcaps with the keys the endpoints write to
+the file `SSLKEYLOGFILE` names, in the NSS key log's lines: this one opens
+it with `TlsKeyLog.fromEnvironment()` for both its client and its server
+(Sable.Net.Tls's `TlsKeyLogFile`), so the cases checked by reading
+packets can be judged with Sable on both sides.
 
 ## The test cases
 

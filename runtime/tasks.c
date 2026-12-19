@@ -2123,6 +2123,13 @@ static void blocking_main(void *argument) {
     for (;;) {
         mutex_lock(&blocking_lock);
         while (blocking_head == NULL && jobs_head == NULL) {
+            // What it freed goes back to the slabs, and the slabs it took
+            // blocks from to the other threads.
+            SableThread *state = this_thread_get();
+            if (state != NULL) {
+                cache_flush(state);
+            }
+
             blocking_idle++;
             condition_wait(&blocking_condition, &blocking_lock, -1);
             blocking_idle--;
@@ -3890,6 +3897,19 @@ static void drop_task(SableTask *task) {
         slab_pop(&task->frames, task->frame);
         task->frame = NULL;
         switch_to(previous);
+    }
+
+    // The cancellation handlers its frames had still installed, let go of
+    // and not run: nothing will cancel it now (#1247).
+    spin_lock(&hot.tree_lock);
+    SableHandler *handler = task->handlers;
+    task->handlers = NULL;
+    spin_unlock(&hot.tree_lock);
+    while (handler != NULL) {
+        SableHandler *next = handler->next;
+        sable_release(handler->context);
+        free(handler);
+        handler = next;
     }
 
     tasks_dropped++;

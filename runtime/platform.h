@@ -226,6 +226,14 @@ static void condition_init(PlatformCondition *condition);
 static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, int64_t until);
 static void condition_signal(PlatformCondition *condition);
 static void condition_broadcast(PlatformCondition *condition);
+// Each before the memory of the mutex or the condition is freed, no thread
+// holding or waiting on it. macOS keeps what it knows of a condition in the
+// kernel, by its address: one freed with a wake there that no waiter has
+// taken yet (a 'prepost') leaves it to the next made at that address, whose
+// waiters it then counts wrong, and one sleeps through every broadcast
+// (#1249). The destroy clears it.
+static void mutex_destroy(PlatformMutex *mutex);
+static void condition_destroy(PlatformCondition *condition);
 
 // A thread of its own running 'run(argument)', never joined, with a stack
 // as large as the main thread's and watched for overflow as it is; false

@@ -210,6 +210,14 @@ static void condition_broadcast(PlatformCondition *condition) {
     pthread_cond_broadcast(condition);
 }
 
+static void mutex_destroy(PlatformMutex *mutex) {
+    pthread_mutex_destroy(mutex);
+}
+
+static void condition_destroy(PlatformCondition *condition) {
+    pthread_cond_destroy(condition);
+}
+
 typedef struct ThreadStart {
     void (*run)(void *argument);
     void *argument;
@@ -302,6 +310,14 @@ static void condition_signal(PlatformCondition *condition) {
 
 static void condition_broadcast(PlatformCondition *condition) {
     condition->signalled = 1;
+}
+
+static void mutex_destroy(PlatformMutex *mutex) {
+    (void)mutex;
+}
+
+static void condition_destroy(PlatformCondition *condition) {
+    (void)condition;
 }
 
 static bool thread_start(void (*run)(void *argument), void *argument) {

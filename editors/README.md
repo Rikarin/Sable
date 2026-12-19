@@ -5,7 +5,11 @@ Every editor gets the language server, `sable lsp`: diagnostics with
 signature help, inlay hints and formatting. The server takes two settings, as
 initialization options or under `sable` in `workspace/didChangeConfiguration`:
 `inlayHints.enable` and `lints.enable`, both on by default. It serves every
-folder of a multi-root workspace.
+folder of a multi-root workspace. A file outside every package (an IDE's
+scratch file) is read with a package's modules, as `sable repl` in that
+package reads it, when the `scratches` setting maps the file's URI, or a
+directory's that holds it, to the package's directory URI:
+`"scratches": {"file:///home/me/.den/scratches": "file:///home/me/tp"}`.
 
 | Editor | Directory | Highlighting | Language server |
 | --- | --- | --- | --- |

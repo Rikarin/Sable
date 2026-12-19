@@ -52,6 +52,25 @@ struct LanguageProjects {
         return projects
     }
 
+    /// The generator programs of a package and of its dependencies and
+    /// dev-dependencies, as PackageGenerators.attributesFor reads their
+    /// attributes: what a file of it may write as one.
+    static fn generatorSets(_ graph: PackageGraph, _ pkg: ResolvedPackage) -> GeneratorSet[] {
+        var names = [pkg.name]
+        for name in [pkg.dependencies, pkg.devDependencies].flatMap({ $0 }) where !names.contains(name) {
+            names.append(name)
+        }
+
+        var sets: GeneratorSet[] = []
+        for name in names {
+            if let found = graph.packages[name], let generatorSet = PackageGenerators.setOf(graph, found) {
+                sets.append(generatorSet)
+            }
+        }
+
+        return sets
+    }
+
     /// Every member of a workspace: its default features, and its
     /// dependencies' files with theirs — what their generators wrote among
     /// them. A member's own generators run as it is edited (docs/08 §8.7),
@@ -78,6 +97,7 @@ struct LanguageProjects {
             project.generate = { trees, others in PackageGenerators.forEditor(graph, name, trees, others) }
             project.generatorAttributes = attributes.types
             project.generatorMemberAttributes = attributes.members
+            project.generatorSets = LanguageProjects.generatorSets(graph, own)
             project.generatorInputs = member.manifest.generatorInputs.map { Path.join(member.directory, $0) }
             // Nothing of lib/ is built by a command, so no other lints it.
             project.linted = PackageLints.own(member).isEmpty ? none : PackageFiles(member)
@@ -90,6 +110,28 @@ struct LanguageProjects {
                 File.exists(path) ? SourceFile(deferred: path, Library.source(path), PackageGenerators.optionsFor(graph, own, false)) : none
             }
 
+            // A file compiled on its own with the package's library: a
+            // binary's entry, or a file outside every package that the
+            // editor has read with this one, as 'sable repl' in it reads an
+            // entry (#1215).
+            let withLibrary = { (label: String, path: String) in
+                let files = member.librarySources().map { LanguageProjectFile($0, project.features, attributes.types, attributes.members) }
+                let library = Set(files.map { LspWorkspace.fullPath($0.path) })
+                let alone = LanguageProject("\(name) \(label)", path, project.features, [files, dependencies].flatMap { $0 })
+                alone.lints = project.lints
+                alone.package = project
+                alone.generate = { trees, others in
+                    let mine = others.filter { library.contains(LspWorkspace.fullPath($0.path)) }
+                    return PackageGenerators.forEditor(graph, name, [trees, mine].flatMap { $0 }, others)
+                }
+
+                alone.generatorAttributes = attributes.types
+                alone.generatorMemberAttributes = attributes.members
+                alone.generatorSets = project.generatorSets
+                return alone
+            }
+
+            project.scratch = { path in withLibrary(Path.fileName(path), path) }
             let bins = member.bins
             let alone = bins.isEmpty ? Set<String>() : PackageLints.apart(bins.compactMap { read($0.path) }, PackageBuilder.testFiles(member).compactMap { read($0) })
             for bin in bins {
@@ -98,19 +140,7 @@ struct LanguageProjects {
                 }
 
                 project.apart.append(bin.path)
-                let files = member.librarySources().map { LanguageProjectFile($0, project.features, attributes.types, attributes.members) }
-                let library = Set(files.map { LspWorkspace.fullPath($0.path) })
-                let binary = LanguageProject("\(name) \(bin.name)", bin.path, project.features, [files, dependencies].flatMap { $0 })
-                binary.lints = project.lints
-                binary.package = project
-                binary.generate = { trees, others in
-                    let mine = others.filter { library.contains(LspWorkspace.fullPath($0.path)) }
-                    return PackageGenerators.forEditor(graph, name, [trees, mine].flatMap { $0 }, others)
-                }
-
-                binary.generatorAttributes = attributes.types
-                binary.generatorMemberAttributes = attributes.members
-                projects.append(binary)
+                projects.append(withLibrary(bin.name, bin.path))
             }
 
             let generators = Path.join(member.directory, SourceGenerators.directoryName)
@@ -198,6 +228,7 @@ struct LanguageProjects {
             project.claims = Path.join(own.pkg.directory, "src")
             project.generatorAttributes = attributes.types
             project.generatorMemberAttributes = attributes.members
+            project.generatorSets = LanguageProjects.generatorSets(graph, own)
             let library = Set(sources.map { LspWorkspace.fullPath($0) })
             project.generate = { trees, others in
                 let mine = others.filter { other in

@@ -15,6 +15,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
+import Sable.Generators
 import Sable.IO
 import Sable.Syntax
 
@@ -52,23 +53,27 @@ struct GeneratorPackageFile {
 
 struct PackageGenerators {
     /// The generators' output for a member's target and every package it
-    /// compiles with: with 'dev', its tests and benches and its
-    /// dev-dependencies' generators too. 'optimise' says how its files are
+    /// compiles with: with 'dev', its tests and benches (or the files of the
+    /// directories given) and its dev-dependencies' generators too.
+    /// 'optimise' says how its files are
     /// parsed (DEBUG or RELEASE), and so what its runs are kept by.
     /// With 'timings', the time is the phase "generate", and the packages
-    /// whose runs were kept are counted.
-    static fn run(_ graph: PackageGraph, _ memberName: String, dev: Bool = false, optimise: Bool, timings: BuildTimings? = none) -> GeneratedSources {
+    /// whose runs were kept are counted, and the runs made and taken from
+    /// what was kept (docs/08 §8.6).
+    static fn run(_ graph: PackageGraph, _ memberName: String, dev: Bool = false, directories: String[] = PackageBuilder.harnessDirectories, optimise: Bool, timings: BuildTimings? = none) -> GeneratedSources {
         let started = BuildTimings.start(timings)
+        let ranBefore = SourceGenerators.ran.load()
+        let reusedBefore = SourceGenerators.reused.load()
         let engine = GeneratorEngine(graph, memberName, dev: dev, { pkg in
             let library = pkg.pkg.librarySources()
             var files: GeneratorPackageFile[] = []
-            for path in PackageGenerators.paths(pkg, memberName, dev) {
-                files.append(GeneratorPackageFile(tree: PackageGenerators.parse(graph, pkg, path, optimise), path: path, isLibrary: library.contains(path)))
+            for path in PackageGenerators.paths(pkg, memberName, dev, directories) {
+                files.append(GeneratorPackageFile(tree: PackageGenerators.deferred(graph, pkg, path, optimise), path: path, isLibrary: library.contains(path)))
             }
 
             return files
         }, { pkg in
-            for path in PackageGenerators.paths(pkg, memberName, dev) {
+            for path in PackageGenerators.paths(pkg, memberName, dev, directories) {
                 if File.exists(path) && LibraryGenerators.mayImport(Library.source(path)) {
                     return true
                 }
@@ -78,6 +83,7 @@ struct PackageGenerators {
         })
 
         engine.keeps = "optimise=\(optimise ? "True" : "False")"
+        engine.timings = timings
         if !engine.hasGenerators {
             BuildTimings.end(timings, "generate", started)
             return .nothing
@@ -125,8 +131,20 @@ struct PackageGenerators {
             PackageGenerators.removeStale(PackageGenerators.generatedDirectory(graph.workspace, pkg.name), written)
         }
 
+        // What the generators did: counted for '--timings', and said with
+        // '-v', which a build that fails shows too.
+        let ran = SourceGenerators.ran.load() - ranBefore
+        let reused = SourceGenerators.reused.load() - reusedBefore
         if let measured = timings {
             measured.count("packages' generated files kept", by: engine.kept)
+            measured.count("generator runs", by: ran)
+            measured.count("generator runs kept", by: reused)
+            measured.count("generator files parsed", by: engine.parsed)
+            measured.count("generator packages described", by: engine.described)
+        }
+
+        if GlobalOptions.current.verbosity == .Verbose && ran + reused > 0 {
+            Lines.error("  Generators: \(ran) run(s) made, \(reused) kept")
         }
 
         BuildTimings.end(timings, "generate", started)
@@ -135,8 +153,8 @@ struct PackageGenerators {
 
     /// The paths of a package's files a build's generators run over: its
     /// library's, and for the member its binaries' (and with 'dev' its
-    /// tests' and benches'), each once.
-    static fn paths(_ pkg: ResolvedPackage, _ memberName: String, _ dev: Bool) -> String[] {
+    /// tests' and benches', or the directories'), each once.
+    static fn paths(_ pkg: ResolvedPackage, _ memberName: String, _ dev: Bool, _ directories: String[] = PackageBuilder.harnessDirectories) -> String[] {
         var paths = pkg.pkg.librarySources()
         if pkg.name == memberName {
             for bin in pkg.pkg.bins {
@@ -146,7 +164,7 @@ struct PackageGenerators {
             }
 
             if dev {
-                for file in PackageBuilder.testFiles(pkg.pkg) {
+                for file in PackageBuilder.testFiles(pkg.pkg, directories) {
                     if !paths.contains(file) {
                         paths.append(file)
                     }
@@ -158,8 +176,60 @@ struct PackageGenerators {
     }
 
     /// A file the generators wrote, as the package's runs see it.
-    static fn generatedTree(_ path: String, _ file: GeneratedFile) -> SourceFile {
-        let tree = SourceFile(deferred: BuildScripts.systemSeparators(NativeBuild.fullPath(path)), file.text, file.origin.options, directory: Path.directory(path))
+    /// The mappings of each generated file of this process's runs, by its
+    /// full path: a build compiles the file it reads from there, whose
+    /// diagnostics LibraryGenerators.format maps by them.
+    static let mapped: Mutex<Dictionary<String, SourceMapping[]>> = Mutex([:])
+
+    /// The mappings of a generated file, by its path as a build names it.
+    static fn mappingsOf(_ path: String) -> SourceMapping[] {
+        let full = BuildScripts.systemSeparators(NativeBuild.fullPath(path))
+        return PackageGenerators.mapped.withLock({ all in
+            if let known = all[full] {
+                return known
+            }
+
+            let tail = BuildScripts.systemSeparators(path)
+            for (key, mappings) in all where key.hasSuffix(tail) && key.utf8Count > tail.utf8Count {
+                let before = key.slice(from: key.count - tail.count - 1, to: key.count - tail.count)
+                if before == "/" || before == "\\" {
+                    return mappings
+                }
+            }
+
+            return []
+        })
+    }
+
+    static fn generatedTree(_ path: String, _ file: GeneratedFile, inputs directory: String? = none) -> SourceFile {
+        // An input's path is the package's: the tree's is the full one.
+        var mappings: SourceMapping[] = []
+        if let package = directory {
+            for mapping in file.mappings {
+                let input = BuildScripts.systemSeparators(NativeBuild.fullPath(Path.join(package, mapping.path)))
+                mappings.append(SourceMapping(start: mapping.start, length: mapping.length, path: input, line: mapping.line, character: mapping.character, endLine: mapping.endLine,
+                    endCharacter: mapping.endCharacter, copied: mapping.copied))
+            }
+        }
+
+        let full = BuildScripts.systemSeparators(NativeBuild.fullPath(path))
+        let tree = SourceFile(deferred: full, file.text, file.origin.options, directory: Path.directory(path), mappings: mappings)
+        PackageGenerators.mapped.withLock({ all in
+            if mappings.isEmpty {
+                all.remove(full)
+            } else {
+                all[full] = mappings
+            }
+        })
+
+        return tree
+    }
+
+    /// A file of a package as 'parse' gives it, but parsed only once
+    /// something reads its nodes: a build whose generators' output is kept
+    /// by its front key parses only the files that changed (GeneratorFrontKey).
+    static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimise: Bool) -> SourceFile {
+        let tree = SourceFile(deferred: PackageGenerators.fileName(graph, pkg, path), Library.source(path), PackageGenerators.optionsFor(graph, pkg, optimise), packageName: pkg.name, directory: Path.directory(path))
         return tree
     }
 
@@ -391,6 +461,14 @@ final class GeneratorEngine {
     /// How many packages' runs were taken from what was kept.
     var kept = 0
 
+    /// How many of the packages' files were parsed, for their prints or
+    /// to be described, and how many packages' declarations were described.
+    var parsed = 0
+    var described = 0
+
+    /// Where a build's '--timings' records the parts of "generate".
+    var timings: BuildTimings? = none
+
     /// Whether any package the member compiles with has generators: if
     /// none does, there is nothing to run.
     var hasGenerators: Bool = false
@@ -443,7 +521,11 @@ final class GeneratorEngine {
             dependencyKeys.append(outcome.key)
         }
 
+        // Read, not parsed: what is parsed is the files whose prints are not
+        // kept, and all of them only where the declarations are described.
+        let reading = BuildTimings.start(timings)
         let files = self.files(pkg)
+        BuildTimings.end(timings, "generate: read", reading)
         var trees: SourceFile[] = []
         for file in files {
             trees.append(file.tree)
@@ -475,17 +557,23 @@ final class GeneratorEngine {
         var problems: String[] = []
         let inputs = PackageGenerators.inputs(pkg.pkg, &problems)
 
-        // What the run is kept by: all it is given, and how its files are
-        // parsed. Only a build's runs are kept, so only a build needs it.
+        // What the run is kept by, its front key (GeneratorFrontKey): all
+        // it is given, each file without the bodies its description does
+        // not read, and how its files are parsed. Only a build's runs are
+        // kept, so only a build needs it.
         var key = ""
         if let keeps = self.keeps {
-            var parts = ["package-generators-1", keeps, name]
+            let keying = BuildTimings.start(timings)
+            let options = files.isEmpty ? "" : GeneratorFrontKey.optionsText(files[0].tree.options)
+            var parts = ["package-generators-3", keeps, name, options]
             for generatorSet in visible {
                 parts.append(generatorSet.key)
             }
 
-            for file in files {
-                parts.append("\(file.tree.path)\n\(file.isLibrary ? "True" : "False")\n\(CacheKey.checksum(file.tree.text))")
+            let record = CacheKey.checksum("generator-prints-1\n\(keeps)\n\(name)\n\(pkg.pkg.directory)\n\(options)")
+            let prints = GeneratorFrontKey.prints(files, record, &parsed)
+            for i in 0..<files.count {
+                parts.append("\(files[i].tree.path)\n\(files[i].isLibrary ? "True" : "False")\n\(prints[i])")
             }
 
             for input in inputs {
@@ -494,15 +582,23 @@ final class GeneratorEngine {
 
             parts.append(contentsOf: dependencyKeys)
             key = CacheKey.checksum(parts.joined(separator: "\n"))
+            BuildTimings.end(timings, "generate: key", keying)
         }
 
         var result = GenerationResult.empty
         if !visible.isEmpty {
+            var input = GenerationInput(name, visible, trees)
+            input.references = references
+            input.dependencies = dependencies
+            input.inputs = inputs
+            input.stepLimit = pkg.pkg.manifest.generatorStepLimit ?? SourceGenerators.stepLimit
+            input.keep = keeps != none
+            input.timings = timings
             var reused = false
-            if keeps != none && problems.isEmpty, let known = GeneratorRuns.readPackage(key), !known.files.contains(where: { $0.origin < 0 || $0.origin >= files.count }) {
+            if keeps != none && problems.isEmpty, let known = GeneratorRuns.readPackage(key), !known.files.contains(where: { $0.origin < 0 || $0.origin >= files.count }), self.matches(input, known) {
                 var generated: GeneratedFile[] = []
                 for file in known.files {
-                    generated.append(GeneratedFile(files[file.origin].tree, file.generator, file.name, file.text))
+                    generated.append(GeneratedFile(files[file.origin].tree, file.generator, file.name, file.text, mappings: file.mappings.compactMap({ SourceMapping.read($0) })))
                 }
 
                 result = GenerationResult(files: generated, diagnostics: [])
@@ -511,11 +607,9 @@ final class GeneratorEngine {
             }
 
             if !reused {
-                var input = GenerationInput(name, visible, trees)
-                input.references = references
-                input.dependencies = dependencies
-                input.inputs = inputs
+                self.parse(input)
                 result = SourceGenerators.run(input)
+                described += 1
 
                 // Only a run that reported nothing: what it said is said again by running it.
                 if keeps != none && problems.isEmpty && result.diagnostics.isEmpty {
@@ -527,11 +621,11 @@ final class GeneratorEngine {
                             break
                         }
 
-                        keptFiles.append(KeptPackageFile(origin: index, generator: file.generator, name: file.fileName, text: file.text))
+                        keptFiles.append(KeptPackageFile(origin: index, generator: file.generator, name: file.fileName, text: file.text, mappings: file.mappings.map({ $0.written })))
                     }
 
                     if all {
-                        GeneratorRuns.writePackage(key, KeptPackageOutput(files: keptFiles))
+                        GeneratorRuns.writePackage(key, KeptPackageOutput(files: keptFiles, described: result.described))
                     }
                 }
             }
@@ -551,7 +645,7 @@ final class GeneratorEngine {
             let path = Path.join(Path.join(directory, file.generator), file.fileName)
             PackageGenerators.write(path, file.text)
             written.append((file: file, path: path))
-            let tree = PackageGenerators.generatedTree(path, file)
+            let tree = PackageGenerators.generatedTree(path, file, inputs: pkg.pkg.directory)
             generatedTrees.append(tree)
             if files.contains(where: { $0.isLibrary && $0.tree === file.origin }) {
                 libraryTrees.append(tree)
@@ -561,6 +655,55 @@ final class GeneratorEngine {
         let outcome = GeneratorOutcome(visible.count, result, written, generatedTrees, libraryTrees, files, problems, key)
         done[name] = outcome
         return outcome
+    }
+
+    /// Parses what describing the package's declarations reads, its files
+    /// and its dependencies', several at a time, those not parsed yet.
+    /// They are counted unless 'counted' is false: a check's are not.
+    fn parse(_ input: GenerationInput, counted: Bool = true) {
+        let parsing = BuildTimings.start(timings)
+        var all: SourceFile[] = []
+        all.append(contentsOf: input.files)
+        all.append(contentsOf: input.references)
+        for (_, files) in input.dependencies {
+            all.append(contentsOf: files)
+        }
+
+        // Each once: a dependency's file is among its references and its files.
+        var pending = Set<SourceFile>()
+        var unparsed: SourceFile[] = []
+        for tree in all {
+            if !tree.isParsed && !pending.contains(tree) {
+                pending.insert(tree)
+                unparsed.append(tree)
+            }
+        }
+
+        SourceFile.parseAll(unparsed)
+        if counted {
+            parsed += unparsed.count
+        }
+
+        BuildTimings.end(timings, "generate: parse", parsing)
+    }
+
+    /// Whether the package's kept output may be taken: always, but with
+    /// 'SABLE_CHECK_GENERATOR_KEYS=1', where its declarations are described
+    /// as well and must be described as they were when it was kept — what
+    /// shows a front key that misses something its description reads.
+    fn matches(_ input: GenerationInput, _ known: KeptPackageOutput) -> Bool {
+        if !GeneratorFrontKey.checks {
+            return true
+        }
+
+        // Not counted: what is counted is what a build does.
+        self.parse(input, counted: false)
+        if SourceGenerators.describe(input) == known.described {
+            return true
+        }
+
+        Lines.error("error: \(input.packageName): its generators' front key is the one their kept output has, but what they are given is not (docs/08 §8.6)")
+        return false
     }
 }
 

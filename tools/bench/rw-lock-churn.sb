@@ -1,0 +1,68 @@
+module RwLockChurn
+
+import Sable.Concurrency
+
+// RwLocks made one after another, each likely where the last was freed, and
+// each taken by four threads a quarter of a million times, to read but once
+// in a hundred to write, so that readers sleep for the writers again and
+// again (#1249). On macOS a condition freed with a wake the kernel still
+// kept for it left that to the next made at its address, and a reader of
+// that one slept through every broadcast: with x86's numbers in
+// runtime/locks.c on arm64, a run of this hung about once in 75.
+//
+// Too slow, and too rare a hang, for a test: run it many times after
+// changing how the locks wait. A run that hangs fails, as no lock is done
+// for ten seconds, instead of waiting for ever.
+//
+//   sable build tools/bench/rw-lock-churn.sb -O2 -o churn
+//   for i in $(seq 300); do nice ./churn || break; done
+
+@main
+fn main() {
+    let done = Atomic(0)
+    _ = Thread.spawn {
+        var seen = -1
+        while true {
+            Thread.sleep(.seconds(10))
+            let now = done.load()
+            if now == seen {
+                Runtime.writeError(text: "no lock done in 10 s after \(now): a thread sleeps with nothing left to wake it\n")
+                Runtime.exit(1)
+            }
+
+            seen = now
+        }
+    }
+
+    for _ in 0..<50 {
+        let table = RwLock(0)
+        var threads: JoinHandle<Int, Never>[] = []
+        for thread in 0..<4 {
+            threads.append(Thread.spawn {
+                var odd = 0
+                for i in 0..<250000 {
+                    if i % 100 == thread {
+                        table.write { $0 += 1 }
+                    } else {
+                        odd += table.read { $0 } % 2
+                    }
+                }
+
+                return odd
+            })
+        }
+
+        for thread in threads {
+            thread.join()
+        }
+
+        if table.read({ $0 }) != 10000 {
+            Runtime.writeError(text: "a write was lost\n")
+            Runtime.exit(1)
+        }
+
+        done.add(1)
+    }
+
+    Runtime.exit(0)
+}

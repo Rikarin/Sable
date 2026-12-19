@@ -87,7 +87,11 @@ final class BodyFacts {
 
             return
         } else if let pattern = node as? BoundBindingPattern {
-            declared.append((local: pattern.local, origin: patternOrigin))
+            // The alternatives of a case bind one local, each its own name
+            // (#1099): declared once.
+            if !declared.contains(where: { $0.local === pattern.local }) {
+                declared.append((local: pattern.local, origin: patternOrigin))
+            }
         } else if let access = node as? BoundLocalAccess {
             read.insert(access.local)
         } else if let access = node as? BoundParameterAccess {
@@ -336,9 +340,18 @@ final class UnusedLocalLint: Lint {
                     continue
                 }
 
+                // Every binding of it prefixed: the alternatives of a case
+                // each name it (#1099).
                 let message = "\(what) '\(local.name)' is never read; use '_' for a value nobody needs"
-                if let name = BodyFacts.nameToken(declarations[0], local.name) {
-                    context.report(declarations[0], message, LintContext.fix("Prefix '\(local.name)' with '_'", [TextChange(TextSpan(start: name.span.start, length: 0), "_")]))
+                var changes: TextChange[] = []
+                for declaration in declarations {
+                    if let name = BodyFacts.nameToken(declaration, local.name) {
+                        changes.append(TextChange(TextSpan(start: name.span.start, length: 0), "_"))
+                    }
+                }
+
+                if changes.count == declarations.count {
+                    context.report(declarations[0], message, LintContext.fix("Prefix '\(local.name)' with '_'", changes))
                 } else {
                     context.report(declarations[0], message)
                 }
@@ -491,34 +504,9 @@ final class UnusedImportLint: Lint {
         }
 
         // Every name the file writes, outside its module and import lines,
-        // and in the code not compiled for this target and profile. The
-        // module and import lines are the unit's own, before its members:
-        // their tokens are skipped by where they are, not by a walk up from
-        // each token to its root (#861).
+        // and in the code not compiled for this target and profile.
         var written = BodyFacts.namesInInactiveCode(unit.node)
-        var skipped: TextSpan[] = []
-        if let declared = unit.moduleName {
-            skipped.append(declared.node.span)
-        }
-
-        for declaration in unit.imports {
-            skipped.append(declaration.node.span)
-        }
-
-        // In the order of the text, as the tokens come.
-        var next = 0
-        for token in unit.node.descendantTokens() {
-            let start = token.span.start
-            while next < skipped.count && skipped[next].end <= start {
-                next += 1
-            }
-
-            if next < skipped.count && skipped[next].start <= start {
-                continue
-            }
-
-            written.insert(token.text)
-        }
+        UnusedImportLint.addNames(unit, &written)
 
         // And every name its doc examples write, which are compiled with
         // the file's imports.
@@ -526,6 +514,17 @@ final class UnusedImportLint: Lint {
             let (tokens, _) = Lexer.tokenize(example, .host)
             for token in tokens {
                 written.insert(token.text)
+            }
+        }
+
+        // And those of the files a generator wrote beside it, which are
+        // given its imports (#1170): each for the imports it has.
+        var generated: (header: SourceHeader, names: Set<String>)[] = []
+        for tree in context.importNames.besideOf(context.compilation, context.tree) {
+            if let other = CompilationUnitSyntax.cast(tree.root) {
+                var names = Set<String>()
+                UnusedImportLint.addNames(other, &names)
+                generated.append((header: tree.header, names: names))
             }
         }
 
@@ -554,8 +553,10 @@ final class UnusedImportLint: Lint {
                 context.importNames.byModule[imported] = names
             }
 
+            let importedName = declaration.name.node.text.trimmed()
+            let besides = generated.filter { $0.header.imports.contains(importedName) }
             for name in names {
-                if written.contains(name) {
+                if written.contains(name) || besides.contains(where: { $0.names.contains(name) }) {
                     used = true
                     break
                 }
@@ -579,6 +580,36 @@ final class UnusedImportLint: Lint {
             } else {
                 context.report(declaration.node, message)
             }
+        }
+    }
+
+    /// The names a file writes outside its module and import lines. Those
+    /// lines are the unit's own, before its members: their tokens are
+    /// skipped by where they are, not by a walk up from each token to its
+    /// root (#861).
+    static fn addNames(_ unit: CompilationUnitSyntax, _ written: inout Set<String>) {
+        var skipped: TextSpan[] = []
+        if let declared = unit.moduleName {
+            skipped.append(declared.node.span)
+        }
+
+        for declaration in unit.imports {
+            skipped.append(declaration.node.span)
+        }
+
+        // In the order of the text, as the tokens come.
+        var next = 0
+        for token in unit.node.descendantTokens() {
+            let start = token.span.start
+            while next < skipped.count && skipped[next].end <= start {
+                next += 1
+            }
+
+            if next < skipped.count && skipped[next].start <= start {
+                continue
+            }
+
+            written.insert(token.text)
         }
     }
 

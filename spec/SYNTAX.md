@@ -3014,11 +3014,12 @@ initialisers would be, and are constants — literals, cases, and arrays and
 tuples of them (S3511). One may be written on any declaration, and more than
 once; on a `@reflectable` type, `attributes(of:)` gives the values of those
 of one type in the order written. A name that is neither in this table nor
-such a struct, or `@derive`, `@indirect`, `@allow` and `@warn`, nor, on a
+such a struct, or `@derive` and `@indirect`, nor, on a
 field of a struct that derives `Validatable`, a rule (docs/06 §6.5), is S3092; one
 of the table's written where it does not apply is S3093, with arguments it
 does not take S3094, and twice on one declaration S3513 (`@derive`,
-`@allow`, `@warn` and the program's own may be repeated). A public union
+and the program's own may be repeated; a lint's level is a comment,
+docs/05 §5.7). A public union
 matched from another module needs `default` unless it is `@frozen` (docs/03
 §3.3).
 

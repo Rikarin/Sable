@@ -1,0 +1,279 @@
+module Sable.Text
+
+// How many columns text takes in a terminal, or in any text set in a grid
+// of cells, and cutting and padding it to so many: what Rust's
+// unicode-width, Python's wcwidth and C's wcwidth() answer. Unicode defines
+// no such width (UAX #11 says only how East Asian text sets a character);
+// this is one answer, from Unicode's own properties as UnicodeTextTables.sb
+// has them (East_Asian_Width, Grapheme_Cluster_Break, Extended_Pictographic),
+// and the one most terminals give. Terminals differ on some sequences (an
+// emoji ZWJ sequence a font has no picture for, a Devanagari cluster): what
+// to do about one that disagrees is the caller's matter.
+
+extension Char {
+    /// How many columns the scalar takes alone in a terminal: 0, 1 or 2.
+    ///
+    /// - 2 for a wide or fullwidth one (East_Asian_Width W or F): an
+    ///   ideograph, kana, a Hangul syllable, most emoji.
+    /// - 0 for one drawn on the character before it, or not at all: a
+    ///   combining mark, or anything else that extends a grapheme cluster
+    ///   (Grapheme_Cluster_Break Extend or ZWJ: Mn, Me, U+200D, U+FE0F),
+    ///   but the emoji modifiers (skin tones), which are wide; Hangul's
+    ///   medial vowels and final consonants (V and T), which join the
+    ///   syllable before them; and control and format characters
+    ///   (Control, CR and LF: C0 and C1 controls, U+200B, the soft hyphen).
+    ///   A control, a tab or a newline, has no width of its own: what it
+    ///   does to the cursor is the terminal's, and depends on the column it
+    ///   is in, so the caller deals with it before measuring.
+    /// - An ambiguous one (East_Asian_Width A: '°', '±', Greek and
+    ///   Cyrillic letters, box drawing) 1, as terminals outside East Asia
+    ///   take it, or 2 where 'ambiguousWide' says, as a CJK locale does.
+    /// - 1 for everything else.
+    ///
+    /// ```sable
+    /// assert('a'.columnWidth() == 1)
+    /// assert('日'.columnWidth() == 2)
+    /// assert('\u{301}'.columnWidth() == 0)
+    /// assert('\t'.columnWidth() == 0)
+    /// assert('°'.columnWidth() == 1 && '°'.columnWidth(ambiguousWide: true) == 2)
+    /// ```
+    public fn columnWidth(ambiguousWide: Bool = false) -> Int {
+        let code = self.codePoint
+        return scalarColumns(code, code < 0x80 ? 0 : graphemeBreakOf(code), ambiguousWide)
+    }
+}
+
+extension String {
+    /// How many columns the text takes in a terminal: the sum of its
+    /// grapheme clusters', each 0, 1 or 2. A cluster takes as many as the
+    /// widest of its scalars (`Char.columnWidth`): 'e' and U+0301 take one,
+    /// a Hangul syllable written as its jamo two. But:
+    ///
+    /// - a flag, two regional indicators, takes 2 (one alone, 1);
+    /// - an emoji followed by U+FE0F, its emoji form, takes 2 ('❤' is 1,
+    ///   "❤\u{FE0F}" 2), as does a keycap ("1\u{FE0F}\u{20E3}");
+    /// - a wide emoji followed by U+FE0E, its text form, takes 1;
+    /// - an emoji sequence, of modifiers or of emoji joined by U+200D,
+    ///   takes 2 as a whole.
+    ///
+    /// Text of nothing but printable ASCII is measured eight bytes at a
+    /// time, with nothing allocated.
+    ///
+    /// ```sable
+    /// assert("hello".columnWidth() == 5)
+    /// assert("日本語".columnWidth() == 6)
+    /// assert("e\u{301}".columnWidth() == 1)
+    /// assert("🇨🇿".columnWidth() == 2)
+    /// assert("👩‍👩‍👧".columnWidth() == 2)
+    /// assert("❤".columnWidth() == 1 && "❤\u{FE0F}".columnWidth() == 2)
+    /// assert("±1".columnWidth(ambiguousWide: true) == 3)
+    /// ```
+    public fn columnWidth(ambiguousWide: Bool = false) -> Int {
+        let bytes = self.utf8
+        let count = self.utf8Count
+        var columns = 0
+        var i = 0
+        while i < count {
+            if i + 8 <= count {
+                // Eight bytes from ' ' to '~' at once: none has its high
+                // bit set, none borrows below ' ', and none carries past
+                // '~' (0x7F, DEL, is a control).
+                let word = bytes.readU64(at: i, endian: .Little)
+                if ((word | (word &- 0x2020_2020_2020_2020) | (word &+ 0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) == 0 {
+                    // The last of them begins a cluster that may go on
+                    // past them ('1' and U+FE0F): it is read with what follows.
+                    let whole = i + 8 == count || bytes[i + 8] < 0x80 ? 8 : 7
+                    columns += whole
+                    i += whole
+                    continue
+                }
+            }
+
+            var end = 0
+            columns += nextClusterColumns(self, i, count, &end, ambiguousWide)
+            i = end
+        }
+
+        return columns
+    }
+
+    /// The text cut to at most so many columns, between grapheme
+    /// clusters, with the ellipsis after it where anything was cut; the
+    /// text as it is where it fits. What is kept and the ellipsis take
+    /// the columns together: a wide character that would end one column
+    /// past them is left out, and the text is a column short. What takes
+    /// no column (a control) just before the cut goes too. An ellipsis
+    /// wider than the columns is left out.
+    ///
+    /// ```sable
+    /// assert("hello world".truncated(toColumns: 8, ellipsis: "…") == "hello w…")
+    /// assert("日本語のテキスト".truncated(toColumns: 7, ellipsis: "…") == "日本語…")
+    /// assert("日本語".truncated(toColumns: 5) == "日本")
+    /// assert("short".truncated(toColumns: 10, ellipsis: "…") == "short")
+    /// ```
+    public fn truncated(toColumns width: Int, ellipsis: String = "", ambiguousWide: Bool = false) -> String {
+        precondition(width >= 0, "cannot cut a text to \(width) columns")
+        let mark = ellipsis.columnWidth(ambiguousWide: ambiguousWide)
+        let room = mark <= width ? width - mark : width
+        let count = self.utf8Count
+        var columns = 0
+        // Where the last cluster that takes a column and fits ends: what
+        // takes none after it (a control) goes with what is cut.
+        var fitting = 0
+        var cut = -1
+        var i = 0
+        while i < count {
+            var end = 0
+            let cluster = nextClusterColumns(self, i, count, &end, ambiguousWide)
+            if cut < 0 {
+                if columns + cluster > room {
+                    cut = fitting
+                } else if cluster > 0 {
+                    fitting = end
+                }
+            }
+
+            columns += cluster
+            if columns > width {
+                let kept = self[String.Index(utf8Offset: 0)..<String.Index(utf8Offset: cut)].toString()
+                return mark <= width ? kept + ellipsis : kept
+            }
+
+            i = end
+        }
+
+        return self
+    }
+
+    /// The text with the fill before it, as many times as make it so many
+    /// columns wide; a text that wide or wider, as it is. The fill takes
+    /// one column. With `truncated(toColumns:)` first, the text is exactly
+    /// as wide: a wide character it left out is a column of fill.
+    ///
+    /// ```sable
+    /// assert("日本".paddedStart(toColumns: 6) == "  日本")
+    /// assert("日本語".truncated(toColumns: 5).paddedStart(toColumns: 5) == " 日本")
+    /// ```
+    public fn paddedStart(toColumns width: Int, with fill: Char = ' ', ambiguousWide: Bool = false) -> String {
+        let missing = width - self.columnWidth(ambiguousWide: ambiguousWide)
+        return missing <= 0 ? self : String.fromChar(checkedFill(fill, ambiguousWide)).repeated(missing) + self
+    }
+
+    /// The text with the fill after it, as many times as make it so many
+    /// columns wide; a text that wide or wider, as it is. The fill takes
+    /// one column.
+    ///
+    /// ```sable
+    /// assert("日本".paddedEnd(toColumns: 6, with: '.') == "日本..")
+    /// assert("e\u{301}".paddedEnd(toColumns: 3) == "e\u{301}  ")
+    /// ```
+    public fn paddedEnd(toColumns width: Int, with fill: Char = ' ', ambiguousWide: Bool = false) -> String {
+        let missing = width - self.columnWidth(ambiguousWide: ambiguousWide)
+        return missing <= 0 ? self : self + String.fromChar(checkedFill(fill, ambiguousWide)).repeated(missing)
+    }
+}
+
+/// The fill of a padding, which must take one column.
+fn checkedFill(_ fill: Char, _ ambiguousWide: Bool) -> Char {
+    precondition(fill.columnWidth(ambiguousWide: ambiguousWide) == 1, "a padding's fill takes one column, and '\(fill)' does not")
+    return fill
+}
+
+/// How many columns a scalar takes alone, its Grapheme_Cluster_Break value
+/// (graphemeBreakOf's) given; ASCII's need none.
+@inline(always)
+fn scalarColumns(_ code: Int, _ value: Int, _ ambiguousWide: Bool) -> Int {
+    if code < 0x80 {
+        return code >= 0x20 && code != 0x7F ? 1 : 0
+    }
+
+    let kind = value % 16
+    if kind == graphemeBreakControl || kind == graphemeBreakCR || kind == graphemeBreakLF || kind == graphemeBreakV || kind == graphemeBreakT {
+        return 0
+    }
+
+    // What extends a cluster is drawn on it, but the emoji modifiers, which
+    // alone are a wide swatch of their colour, and the halfwidth katakana
+    // sound marks (U+FF9E, U+FF9F), which take a column of their own.
+    if kind == graphemeBreakExtend || kind == graphemeBreakZWJ {
+        return code >= 0x1F3FB && code <= 0x1F3FF ? 2 : (halfwidthSoundMark(code) ? 1 : 0)
+    }
+
+    // East_Asian_Width, in EastAsianWidth's order: A, F, H, N, Na, W.
+    let width = lineBreakPropertyOf(code) >> 6
+    if width == 1 || width == 5 {
+        return 2
+    }
+
+    return width == 0 && ambiguousWide ? 2 : 1
+}
+
+/// Whether the scalar is a halfwidth katakana voiced or semi-voiced sound
+/// mark, which extends a cluster and takes a column after the kana.
+@inline(always)
+fn halfwidthSoundMark(_ code: Int) -> Bool => code == 0xFF9E || code == 0xFF9F
+
+/// The columns of the grapheme cluster from byte 'start', and where it
+/// ends: an ASCII byte followed by another (or by the end) is a cluster of
+/// its own, CR and LF each taking none; else the cluster is read.
+@inline(always)
+fn nextClusterColumns(_ text: String, _ start: Int, _ count: Int, _ end: inout Int, _ ambiguousWide: Bool) -> Int {
+    let byte = text.utf8[start]
+    if byte < 0x80 && (start + 1 == count || text.utf8[start + 1] < 0x80) {
+        end = start + 1
+        return byte >= 0x20 && byte != 0x7F ? 1 : 0
+    }
+
+    return clusterColumns(text, start, &end, ambiguousWide)
+}
+
+/// The columns of the grapheme cluster from byte 'start', read as
+/// clusterEnd (Graphemes.sb) reads it, and where it ends.
+fn clusterColumns(_ text: String, _ start: Int, _ end: inout Int, _ ambiguousWide: Bool) -> Int {
+    let count = text.utf8Count
+    var index = String.Index(utf8Offset: start)
+    let first = text[index].codePoint
+    var previous = graphemeBreakOf(first)
+    var state = GraphemeState()
+    state.read(previous)
+    var columns = scalarColumns(first, previous, ambiguousWide)
+    let pictographic = (previous / 16) % 2 == 1
+    // A keycap's base: '#', '*' or a digit, which U+FE0F makes an emoji.
+    let keycap = first == 0x23 || first == 0x2A || (first >= 0x30 && first <= 0x39)
+    var indicators = previous % 16 == graphemeBreakRegionalIndicator ? 1 : 0
+    var second = true
+    index = text.index(after: index)
+    while index.utf8Offset < count {
+        let code = text[index].codePoint
+        let value = graphemeBreakOf(code)
+        if graphemeBreaks(previous, value, state) {
+            break
+        }
+
+        state.read(value)
+        previous = value
+        if code == 0xFE0F && (pictographic || keycap) {
+            columns = 2
+        } else if code == 0xFE0E && pictographic && second {
+            columns = 1
+        } else if halfwidthSoundMark(code) {
+            // 'ｶ' and 'ﾞ' are one cluster, and two columns.
+            columns += 1
+        } else {
+            let scalar = scalarColumns(code, value, ambiguousWide)
+            if scalar > columns {
+                columns = scalar
+            }
+        }
+
+        if value % 16 == graphemeBreakRegionalIndicator {
+            indicators += 1
+        }
+
+        second = false
+        index = text.index(after: index)
+    }
+
+    end = index.utf8Offset
+    return indicators >= 2 ? 2 : columns
+}

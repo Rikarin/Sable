@@ -45,6 +45,7 @@ python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/text/scripts.py data/ucd
 python3 -I tools/conformance/text/vertical.py data/ucd
+python3 -I tools/conformance/text/width.py [locale]
 python3 -I tools/conformance/text/codepages.py fetch data/whatwg-encoding
 python3 -I tools/conformance/text/codepages.py run data/whatwg-encoding
 python3 -I tools/conformance/text/html.py fetch data/whatwg-html
@@ -886,6 +887,18 @@ tests are in `tests/lib/Sable.Text/ScriptTests.sb`.
 asks `vertical.sb` for every code point's `Char.verticalOrientation` and
 compares it with what it reads in the file itself (R where it lists none):
 all 1,112,064 scalars agree.
+
+## text: the columns a scalar takes in a terminal
+
+No data: the C library's `wcwidth()`, of its own Unicode tables, in a UTF-8
+locale (en_US.UTF-8, or C.UTF-8). `width.py` asks `width.sb` for every
+scalar's `Char.columnWidth()` and compares it with `wcwidth()`'s; where they
+differ, the difference must be one its docstring lists with its reason (a
+control 0 for -1; a prepended concatenation mark 1; a format character 0; a
+spacing mark 1, or 0 where it extends a cluster; Hangul's V and T 0; a code
+point the C library's older Unicode has not; the symbols Unicode 16 made
+wide). On macOS 27: 285,977 scalars agree, none differs without a reason.
+Not yet run against glibc.
 
 ## text: HTML's named character references
 

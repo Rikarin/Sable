@@ -39,6 +39,12 @@ public final class SilUnit {
     /// its interface (SilUnitInfo.generics).
     public var compilesGenerics: Bool = false
 
+    /// The unit orders and sets up every global of the program, though it
+    /// has no entry point: the last module of a check by module
+    /// (SilGen.checkByModule), where ordering them says what a check of the
+    /// whole would (S3411).
+    public var setsUpGlobals: Bool = false
+
     /// The files whose types the unit's object is keyed by, where it is
     /// kept: its own, and those of the libraries it is compiled against. It
     /// makes what its code asks about (opening a type, a cast) for those
@@ -115,9 +121,18 @@ public final class SilUnitInfo {
     /// it calls: it is to be checked again when one says otherwise.
     public var relied: SortedDictionary<String, String> = SortedDictionary()
 
+    /// SilUnit.promised, for the passes: stack promotion takes a call to
+    /// another unit's function as its 'borrows:' words say (PromoteToStack.promisedBorrows).
+    public var promised: Dictionary<String, String> = [:]
+
     /// The functions other units define that this one may call or put in a
     /// vtable, with their signatures.
     public var external: Dictionary<String, FunctionType> = [:]
+
+    /// Of the functions other units define, those no inliner takes in:
+    /// '@vectorised' or '@inline(never)', as their declarations say. A view
+    /// passed to one is borrowed as the whole program's is (BorrowViews.passedOn).
+    public var notInlined: Set<String> = Set()
 
     /// What this unit assumed about the program's types — each class's
     /// superclass, deinit, fields and vtable, each struct's deinit — one
@@ -174,11 +189,31 @@ public final class SilUnitInfo {
 /// would give them, so that what lowering names and makes does not depend
 /// on how they were found.
 public final class SilProgram {
-    let outlines: Dictionary<SourceFile, SyntaxNode[]>
+    var outlines: Dictionary<SourceFile, SyntaxNode[]>
     var all: Dictionary<SourceFile, SyntaxNode[]> = [:]
+
+    /// For 'walking': the files whose outlines are found by walking their
+    /// syntax when first asked for.
+    var walks: Set<SourceFile> = Set()
 
     init(_ outlines: Dictionary<SourceFile, SyntaxNode[]>) {
         self.outlines = outlines
+    }
+
+    /// The declarations of a program whose files are all parsed, for its
+    /// modules checked one at a time (SilGen.checkByModule): each file's
+    /// found by walking its syntax once, for all of them, when first asked
+    /// for, as a check of the whole walks it; another module's outline,
+    /// those of its declarations outside any body.
+    public static fn walking(_ compilation: Compilation) -> SilProgram {
+        let program = SilProgram([:])
+        for tree in compilation.syntaxTrees {
+            if !compilation.isFromInterface(tree) {
+                program.walks.insert(tree)
+            }
+        }
+
+        return program
     }
 
     /// The declarations of the compilation's symbols that lowering looks
@@ -235,6 +270,17 @@ public final class SilProgram {
     /// 'descendantNodes' gives, for a file the unit owns; its outline for
     /// another. None for a file it has no outline of.
     public fn declarations(_ tree: SourceFile, _ owned: Bool) -> SyntaxNode[]? {
+        if outlines[tree] == none && walks.contains(tree) {
+            var outline: SyntaxNode[] = []
+            for node in walked(tree) {
+                if !SilProgram.inBody(node) {
+                    outline.append(node)
+                }
+            }
+
+            outlines[tree] = outline
+        }
+
         guard let outline = outlines[tree] else {
             return none
         }
@@ -243,6 +289,12 @@ public final class SilProgram {
             return outline
         }
 
+        return walked(tree)
+    }
+
+    /// All of a file's declarations, bodies' included, in the order
+    /// 'descendantNodes' gives: walked once.
+    fn walked(_ tree: SourceFile) -> SyntaxNode[] {
         if let known = all[tree] {
             return known
         }

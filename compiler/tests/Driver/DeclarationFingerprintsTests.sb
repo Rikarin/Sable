@@ -1,0 +1,95 @@
+module Main
+
+// What a unit's front end is checked against between builds (#1228,
+// Driver/Build/DeclarationFingerprints.sb): a record's comparison with the
+// next build's, its text read back, and the name a body calls a function by
+// whose summary (#996) its lowering took. What builds do with it is
+// tests/compiler/packages/front-end-reach-tests.sb's. Run from the
+// repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+fn frontRecord(_ salt: String, _ bodies: (key: String, print: String, names: String[])[], _ names: (String, String)[]) -> FrontRecord {
+    let record = FrontRecord(salt)
+    for body in bodies {
+        record.bodies.append(BodyPrint(key: body.key, shown: body.key, print: body.print, names: body.names))
+    }
+
+    for (name, print) in names {
+        record.names[name] = print
+    }
+
+    return record
+}
+
+/// A body is reached when its own print changed, or a name it uses has
+/// another fingerprint now; one using neither is not.
+@test
+fn aRecordReachesTheBodiesThatChangedOrUseWhatChanged() {
+    let before = frontRecord("s", [(key: "a", print: "1", names: ["f"]), (key: "b", print: "2", names: ["g"]), (key: "c", print: "3", names: ["h"])], [("f", "x"), ("g", "y")])
+    let now = frontRecord("s", [(key: "a", print: "1", names: ["f"]), (key: "b", print: "2", names: ["g"]), (key: "c", print: "4", names: ["h"]), (key: "d", print: "5", names: [])], [("f", "x"), ("g", "z")])
+    let reach = before.reach(now)
+    expect(reach.checked == 4)
+    expect(reach.changed == 2, "\(reach.changed)")
+    expect(reach.reached.map({ $0.shown }) == ["b", "c", "d"], "\(reach.reached.map({ $0.shown }))")
+    expect(reach.reached[0].why == "g")
+    expect(reach.reached[1].why == none)
+
+    // A name that had no declaration of the program's, and has one now.
+    let declared = frontRecord("s", [(key: "a", print: "1", names: ["f"]), (key: "b", print: "2", names: ["g"]), (key: "c", print: "3", names: ["h"])], [("f", "x"), ("g", "y"), ("h", "w")])
+    expect(before.reach(declared).reached.map({ $0.shown }) == ["c"])
+}
+
+/// Another salt (the build's settings, the standard library's source)
+/// reaches every body; so does a unit checked for the first time.
+@test
+fn anotherSaltReachesEveryBody() {
+    let before = frontRecord("s", [(key: "a", print: "1", names: [])], [])
+    expect(before.reach(frontRecord("t", [(key: "a", print: "1", names: [])], [])).changed == 1)
+    expect(FrontRecord("").reach(before).changed == 1)
+    expect(before.reach(frontRecord("s", [(key: "a", print: "1", names: [])], [])).reached.isEmpty)
+}
+
+@test
+fn aRecordIsReadBackAsWritten() throws {
+    let record = frontRecord("salt", [(key: "f.sb: Box.area", print: "p1", names: ["Box", "area"]), (key: "f.sb: main", print: "p2", names: [])], [("Box", "b"), ("area", "a")])
+    try withTemporaryDirectory({ root in
+        let path = Path.join(root, "unit.front")
+        try File.write(path, record.text())
+        let read = require(FrontRecord.read(path))
+        expect(read.salt == "salt")
+        expect(read.bodies.map({ $0.key }) == ["f.sb: Box.area", "f.sb: main"])
+        expect(read.bodies[0].names == ["Box", "area"])
+        expect(read.bodies[1].names.isEmpty)
+        expect(read.names["Box"] == "b" && read.names["area"] == "a")
+        expect(read.reach(record).reached.isEmpty)
+
+        // Another format, or a broken line, is not read.
+        try File.write(path, "sable-front 0\nsalt\n")
+        expect(FrontRecord.read(path) == none)
+        try File.write(path, "sable-front 1\nsalt\nq\tbroken\n")
+        expect(FrontRecord.read(path) == none)
+    })
+}
+
+/// A summary is under the name a body calls its function by: a method's
+/// own, a property's for its accessors, a type's for its initialisers. One
+/// that says nothing is left out, as it is the same as none.
+@test
+fn aSummaryIsUnderTheNameItsFunctionIsCalledBy() {
+    expect(NameFingerprints.calledBy("Mini.twice") == "twice")
+    expect(NameFingerprints.calledBy("Compiler.CodeGen.DebugInfo.location$Int$Int$String") == "location")
+    expect(NameFingerprints.calledBy("Compiler.CodeGen.CompilerIdentity.current.get$closure0") == "current")
+    expect(NameFingerprints.calledBy("Compiler.Symbols.DeferredWork.init") == "DeferredWork")
+
+    var said: SortedDictionary<String, String> = SortedDictionary()
+    said["Mini.twice"] = "keeps:0"
+    said["Mini.other"] = ""
+    let byName = NameFingerprints.summaryNames(said)
+    expect(byName["twice"] == ["Mini.twice\tkeeps:0"], "\(byName)")
+    expect(byName["other"] == none)
+}

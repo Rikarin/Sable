@@ -1,10 +1,10 @@
 module Main
 
-// src/Sable.Driver/Generators/GeneratorRuns.cs: what the library's
-// generators gave for an input (docs/08 §8.6), kept under
-// '$SABLE_HOME/cache' with the compiler's other records of its library,
-// which 'sable cache' prunes and cleans: a build with nothing new to
-// generate neither compiles the generators nor runs them.
+// src/Sable.Driver/Generators/GeneratorRuns.cs: what a generator gave for
+// an input (docs/08 §8.6) — the library's and a build's packages' — kept
+// under '$SABLE_HOME/cache' with the compiler's other records of its
+// library, which 'sable cache' prunes and cleans: a build with nothing new
+// to generate neither compiles the generators nor runs them.
 //
 // The records are this compiler's, under its identity's directory, and
 // read by no other: the JSON is Sable.Serialize.Json's of these structs, where
@@ -24,12 +24,13 @@ struct KeptMessage {
     var text: String
 }
 
-/// A file a run wrote.
+/// A file a run wrote, and its mappings, each as SourceMapping.written.
 @derive(Serializable)
 struct KeptFile {
     var name: String
     var moduleName: String
     var text: String
+    var mappings: String[]
 }
 
 /// What a run gave.
@@ -39,24 +40,47 @@ struct KeptOutput {
     var files: KeptFile[]
 }
 
-/// A file a package's generators wrote: for which of its files (by index), by which generator, named what.
+/// A file a package's generators wrote: for which of its files (by index), by which generator, named what, and its mappings
+/// (SourceMapping.written).
 @derive(Serializable)
 struct KeptPackageFile {
     var origin: Int
     var generator: String
     var name: String
     var text: String
+    var mappings: String[]
 }
 
-/// What a package's generators wrote over all its files, which reported nothing.
+/// What a package's generators wrote over all its files, which reported
+/// nothing; 'described' is the checksum of what they were given, which
+/// 'SABLE_CHECK_GENERATOR_KEYS' compares (GeneratorFrontKey).
 @derive(Serializable)
 struct KeptPackageOutput {
     var files: KeptPackageFile[]
+    var described: String
+}
+
+/// A file's print (GeneratorFrontKey), and the checksum of the text it is of.
+@derive(Serializable)
+struct KeptPrint {
+    var path: String
+    var text: String
+    var print: String
+}
+
+/// A package's files' prints, as its last build worked them out.
+@derive(Serializable)
+struct KeptPrints {
+    var files: KeptPrint[]
 }
 
 struct GeneratorRuns {
     /// How many are kept: past it, the older half goes.
-    static let limit: Int = 1000
+    static let limit: Int = 10_000
+
+    /// Whether this process has pruned them: once is enough, as a build
+    /// that writes many would otherwise list them after each.
+    static let pruned: Atomic<Bool> = Atomic(false)
 
     /// The directory of the compiler's records of its library
     /// (Library.RecordsOf(Library.CheckedPath)), and in it 'generated'.
@@ -96,6 +120,22 @@ struct GeneratorRuns {
         }
     }
 
+    /// A package's files' prints kept under this key, if they are.
+    static fn readPrints(_ key: String) -> KeptPrints? {
+        guard let text = GeneratorRuns.readText("prints-" + key) else {
+            return none
+        }
+
+        return try? Json.decode(KeptPrints.self, from: text)
+    }
+
+    /// Keeps a package's files' prints, in place of those kept before.
+    static fn writePrints(_ key: String, _ prints: KeptPrints) {
+        if let text = try? Json.encode(prints) {
+            GeneratorRuns.writeText("prints-" + key, text, replacing: true)
+        }
+    }
+
     static fn readText(_ key: String) -> String? {
         let path = GeneratorRuns.pathOf(key)
         if !File.exists(path) {
@@ -105,12 +145,14 @@ struct GeneratorRuns {
         return try? File.read(path)
     }
 
-    static fn writeText(_ key: String, _ text: String) {
+    /// Writes a record whole; one that is there already is kept, as a key
+    /// gives the same each time, unless 'replacing'.
+    static fn writeText(_ key: String, _ text: String, replacing: Bool = false) {
         let directory = GeneratorRuns.directory
         let path = GeneratorRuns.pathOf(key)
         do {
             try Directory.create(directory, recursive: true)
-            if File.exists(path) {
+            if !replacing && File.exists(path) {
                 return
             }
 
@@ -118,7 +160,9 @@ struct GeneratorRuns {
             let temporary = Path.join(directory, "\(UUID.random())".replacing("-", with: "") + ".tmp")
             try File.write(temporary, text)
             try File.rename(from: temporary, to: path, overwrite: true)
-            GeneratorRuns.prune(directory)
+            if !GeneratorRuns.pruned.exchange(true) {
+                GeneratorRuns.prune(directory)
+            }
         } catch {
             // Run again by the next process.
         }

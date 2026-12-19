@@ -272,15 +272,8 @@ extension LanguageServer {
     /// depends on it, whose tests and benches only it compiles. A local
     /// is its own file's. A package that cannot be analysed is an error
     /// when 'strict' (a rename, which would leave its uses behind), and is
-    /// logged and left out otherwise. Each place once, in the order found.
-    fn workspaceReferences(
-        _ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ document: LspDocument, _ edits: BodyEdits?, strict: Bool
-    ) throws(LspError) -> (document: LspDocument, span: TextSpan, isDeclaration: Bool)[] {
-        var searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[] = []
-        return try workspaceReferences(snapshot, analysis, symbol, document, edits, strict: strict, &searched)
-    }
-
-    /// The same, saying which analyses were searched, each with the symbol
+    /// logged and left out otherwise. Each place once, in the order found;
+    /// 'searched' says which analyses were searched, each with the symbol
     /// it has.
     fn workspaceReferences(
         _ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol, _ document: LspDocument, _ edits: BodyEdits?, strict: Bool,
@@ -318,7 +311,7 @@ extension LanguageServer {
             places.insert(LanguageServer.placeKey(each.document, each.span))
         }
 
-        for project in snapshot.layout.projects {
+        for project in snapshot.layout.allProjects {
             let key = project.directory
             if key == analysis.key || project === ProjectLayout.libraryCopies {
                 continue
@@ -445,9 +438,17 @@ extension LanguageServer {
         var locations: JsonValue[] = []
         var places = Set<String>()
         for each in implementations ? LanguageServer.relatives(analysis, symbol) : [symbol] {
-            for found in try workspaceReferences(snapshot, analysis, each, document, edits, strict: false) {
+            var searched: (analysis: Analysis, symbol: Symbol, edits: BodyEdits?)[] = []
+            for found in try workspaceReferences(snapshot, analysis, each, document, edits, strict: false, &searched) {
                 if (includeDeclaration || !found.isDeclaration) && places.insert(LanguageServer.placeKey(found.document, found.span)) {
                     locations.append(object([member("uri", text(found.document.uri)), member("range", Lsp.range(found.document.lines.rangeOf(found.span)))]))
+                }
+            }
+
+            // And those a generator copied from its input, there (#1211).
+            for (other, counterpart, _) in searched {
+                for (input, span) in LanguageServer.mappedUses(other, counterpart) where places.insert(LanguageServer.placeKey(input, span)) {
+                    locations.append(object([member("uri", text(input.uri)), member("range", Lsp.range(input.lines.rangeOf(span)))]))
                 }
             }
         }
@@ -787,6 +788,7 @@ extension LanguageServer {
         }
 
         var prose: (document: LspDocument, span: TextSpan)[] = []
+        var inputs: (document: LspDocument, span: TextSpan)[] = []
         var unwritable: String[] = []
         for (each, counterpart, theirEdits) in searched {
             for (old, span) in LanguageServer.exampleReferences(each, counterpart) {
@@ -803,8 +805,16 @@ extension LanguageServer {
                 }
             }
 
-            let project = snapshot.layout.projects.first(where: { $0.directory == each.key })
-            for file in LanguageServer.generatorInputUses(each, counterpart, project) {
+            // A use a generator copied from its input is renamed there (#1211).
+            let mapped = LanguageServer.mappedUses(each, counterpart)
+            for place in mapped {
+                if places.insert(LanguageServer.placeKey(place.document, place.span)) {
+                    inputs.append(place)
+                }
+            }
+
+            let project = snapshot.layout.project(each.key)
+            for file in LanguageServer.generatorInputUses(each, counterpart, project, mapped) {
                 if !unwritable.contains(file) {
                     unwritable.append(file)
                 }
@@ -836,6 +846,7 @@ extension LanguageServer {
                 "'\(symbol!.name)' is also written in files a generator reads, which a rename cannot edit: \(unwritable.joined(separator: ", ")). Rename it there by hand.")
         }
 
+        code.append(contentsOf: inputs)
         return LanguageServer.renameEdit(code, prose, newName, changeAnnotations)
     }
 

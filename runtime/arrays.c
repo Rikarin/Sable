@@ -1453,7 +1453,61 @@ void sable_slice_return_range(SableSlice *slice, const SableMetadata *type, int6
     sable_release(buffer);
 }
 
-// ---- Inline arrays (#304) -------------------------------------------------
+// A range lent for a call that will not return: an async frame dropped
+// while the call waits (its drop function, #1248). The view at '*view' —
+// all zeros where nothing is lent, or the lend ended — is given back to the
+// array at '*slot' with nothing stored, and the view emptied: its reference
+// the array's again while it is still of the array's buffer, else the
+// buffer taken back and the view let go. The array is destroyed after, as
+// the frame's other values are, and its buffer with it.
+void sable_array_end_lend(SableArray **slot, SableSlice *view) {
+    SableArray *buffer = view->buffer;
+    if (buffer == NULL) {
+        return;
+    }
+
+    *view = (SableSlice){ 0 };
+    SableArray *array = *slot;
+    if (array == buffer) {
+        __atomic_fetch_sub(&array->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
+        return;
+    }
+
+    if (array != NULL) {
+        take_back_lent(array, 0);
+    }
+
+    sable_release(buffer);
+}
+
+// The same, of a range of the slice at '*slice' (sable_slice_lend_range),
+// which had 'lenders' marks before (-1: an inline array's, which takes none).
+void sable_slice_end_lend(SableSlice *slice, int64_t lenders, SableSlice *view) {
+    SableArray *buffer = view->buffer;
+    if (buffer == NULL) {
+        return;
+    }
+
+    *view = (SableSlice){ 0 };
+    SableArray *lent = slice->buffer;
+    if (lent == buffer) {
+        if (lenders >= 0) {
+            __atomic_fetch_sub(&lent->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
+        }
+
+        return;
+    }
+
+    if (lent != NULL && lenders >= 0) {
+        take_back_lent(lent, (uint32_t)lenders);
+    } else if (lent != NULL) {
+        lent->header.strong = strong_count(&lent->header) + 1;
+    }
+
+    sable_release(buffer);
+}
+
+// ---- Inline arrays (#304)-------------------------------------------------
 
 // 'T[k]' and 'T[..k]' hold their elements where they are — in a frame, a
 // field, a payload — with no buffer; compiled code reads and writes them in

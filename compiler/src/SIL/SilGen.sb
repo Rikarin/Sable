@@ -405,8 +405,10 @@ public final class SilGen {
     /// type is laid out.
     var subclassesBegun: (subclass: ClassType, inherited: Int)[] = []
 
-    /// Each file's text, for its lines and columns.
+    /// Each file's text, for its lines and columns, and the file of each
+    /// such text ('treeOf').
     var texts: Dictionary<SourceFile, SourceLines> = [:]
+    var textTrees: Dictionary<ObjectIdentity, SourceFile> = [:]
 
     /// Each lowered function's source, for the diagnostics of checks run on
     /// the whole module (RootChecker).
@@ -1020,9 +1022,21 @@ public final class SilGen {
     /// functions are the same here, lowered: none of it is lowered again.
     /// With what is said comes what this check lowered, for a check of a
     /// program with the same files and others; none when there is an error.
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1)
+    ///
+    /// 'unit': one module of the program checked by itself
+    /// (SilGen.checkByModule), with the program's declarations gathered once
+    /// ('program').
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1, unit: SilUnit? = none, program: SilProgram? = none)
         -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[], functions: CheckedFunctions?) {
         let generator = SilGen(compilation)
+        // A module checked is lowered as the whole is, of its own files: it
+        // keeps no record for other units and makes nothing only another
+        // unit would ask it for (no SilUnitInfo), which is a build's.
+        if let checked = unit {
+            generator.unit = checked
+            generator.program = program
+        }
+
         generator.onDemand = onDemand
         generator.checkedBefore = before
         generator.checking = true
@@ -1035,7 +1049,9 @@ public final class SilGen {
             }
         }
 
-        guard !kept.contains(where: { $0.diagnostic.severity == .Error }), let summaries = generator.summaries else {
+        // A module checked by itself says what root inference found all the
+        // same, for the modules after it, as a unit refused does (#996).
+        guard unit != none || !kept.contains(where: { $0.diagnostic.severity == .Error }), let summaries = generator.summaries else {
             return (found: kept, functions: none)
         }
 
@@ -1785,7 +1801,7 @@ public final class SilGen {
 
         // Separately, the unit the program starts in sets up every global;
         // another makes storage only for those its code names.
-        var all = unit == none || evaluation != none || library
+        var all = unit == none || evaluation != none || library || unit!.setsUpGlobals
         if !all, let start = entry, let declared = declarationsBySymbol[start], let owner = unit {
             all = owner.owns(declared.model.tree)
         }
@@ -1910,16 +1926,18 @@ public final class SilGen {
 
         // Separately, the globals are set up by the unit the program starts
         // in. Their initial values may ask for instances nothing else did.
-        if unit == none || silModule.entryPoint != none || library {
+        if unit == none || silModule.entryPoint != none || library || unit!.setsUpGlobals {
             lowerGlobalLifetimes()
             lowerReached()
         }
 
-        // What other units open or cast this unit's local types by (#914).
-        exportLocalConformances()
-
-        // And what they ask of the types this unit answers for (#953).
-        answerUnits()
+        // What other units open or cast this unit's local types by (#914),
+        // and what they ask of the types this unit answers for (#953): a
+        // build's, which a check does not link.
+        if !checking {
+            exportLocalConformances()
+            answerUnits()
+        }
 
         // The tables an instance of a generic type made at run time has:
         // once the instances are all known.
@@ -1949,7 +1967,8 @@ public final class SilGen {
         compilation.phaseEnd("sil: root summaries", started)
         started = compilation.phaseStart()
         RootChecker.check(silModule, summaries, sources, diagnosticBag, { before, source in
-            if let tree = self.treeOf(source) {
+            // The file is looked for only where there is something to place.
+            if self.diagnosticBag.items.count > before, let tree = self.treeOf(source) {
                 self.place(before, tree)
             }
         }, jobs: jobs)
@@ -2093,6 +2112,9 @@ public final class SilGen {
         // As the first loop would: no signature, nothing lowered.
         let at = source.syntaxOr(compilation.syntaxTrees[0].root)
         externalSignatures[name] = [unowned self] { self.signatureOf(symbol, at, .empty) }
+        if symbol.attribute("vectorised") != none || SilGen.inlineOf(symbol) == .Never {
+            silModule.unit?.notInlined.insert(name)
+        }
 
         // A class's initialiser is two functions: the allocator, and the
         // half that initialises.
@@ -2180,6 +2202,7 @@ public final class SilGen {
     /// lowered after it; and what it took of the others' it calls, for a
     /// later build to see whether they still say it (#1057).
     fn recordRoots(_ info: SilUnitInfo, _ summaries: RootSummaries) {
+        info.promised = unit?.promised ?? [:]
         for name in info.owned {
             if let function = silModule.find(name), !function.blocks.isEmpty {
                 info.roots[name] = summaries.promises(name) ?? ""

@@ -11,6 +11,7 @@ module Main
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Generators
 import Sable.IO
 import Sable.Serialize.Json
 import Sable.Syntax
@@ -399,11 +400,57 @@ extension LanguageServer {
     // Generators
     // -----------------------------------------------------------------------
 
+    /// The uses of a symbol in what a package's generators wrote that are
+    /// in a span a generator copied from one of its inputs (SourceMapping,
+    /// docs/08 §8.4): each as the place in the input, in the input as it is
+    /// open, or else on disk.
+    static fn mappedUses(_ analysis: Analysis, _ symbol: Symbol) -> (document: LspDocument, span: TextSpan)[] {
+        var found: (document: LspDocument, span: TextSpan)[] = []
+        var inputs: Dictionary<String, LspDocument> = [:]
+        for tree in analysis.generatedTrees where !tree.mappings.isEmpty && tree.text.contains(symbol.name) {
+            let spans = analysis.model(tree).findReferences(symbol)
+            if spans.isEmpty {
+                continue
+            }
+
+            var mappings = tree.mappings
+            mappings.sort(by: { $0.start < $1.start })
+            let text = SourceText(tree.text, mappings: mappings)
+            for span in spans {
+                guard let mapping = text.mapping(of: span), mapping.copied, span.end <= mapping.end, let place = text.mappedLineSpan(of: span) else {
+                    continue
+                }
+
+                let uri = LspWorkspace.uriOf(place.path)
+                var document = analysis.snapshot.find(uri) ?? inputs[place.path]
+                if document == none {
+                    guard let read = try? File.read(place.path) else {
+                        continue
+                    }
+
+                    document = LspDocument(uri, SourceFile(deferred: place.path, read, tree.options), none, false)
+                    inputs[place.path] = document
+                }
+
+                let input = document!
+                let start = input.lines.offsetOf(LspPosition(place.span.start.line, place.span.start.character))
+                let end = input.lines.offsetOf(LspPosition(place.span.end.line, place.span.end.character))
+                let at = TextSpan(start: start, length: end - start)
+                if at.of(input.text) == symbol.name {
+                    found.append((document: input, span: at))
+                }
+            }
+        }
+
+        return found
+    }
+
     /// The files a package's generators read (its manifest's
-    /// 'generatorInputs') that write the name, where what the generators
-    /// wrote names the symbol: a rename cannot edit them, as nothing says
-    /// where in them each use is.
-    static fn generatorInputUses(_ analysis: Analysis, _ symbol: Symbol, _ project: LanguageProject?) -> String[] {
+    /// 'generatorInputs') that write the name outside every span a
+    /// generator copied ('mapped', mappedUses), where what the generators
+    /// wrote names the symbol: a rename cannot edit those, as nothing says
+    /// which of them is a use.
+    static fn generatorInputUses(_ analysis: Analysis, _ symbol: Symbol, _ project: LanguageProject?, _ mapped: (document: LspDocument, span: TextSpan)[] = []) -> String[] {
         guard let known = project, !known.generatorInputs.isEmpty else {
             return []
         }
@@ -441,12 +488,46 @@ extension LanguageServer {
                 continue
             }
 
-            if Analysis.containsWord(text, symbol.name) {
+            let path = LspWorkspace.fullPath(file)
+            var covered = Set<Int>()
+            for (document, span) in mapped {
+                if let at = LspWorkspace.pathOf(document.uri), LspWorkspace.fullPath(at) == path {
+                    covered.insert(span.start)
+                }
+            }
+
+            let open = analysis.snapshot.find(LspWorkspace.uriOf(path))?.text ?? text
+            if LanguageServer.wordStarts(open, symbol.name).contains(where: { !covered.contains($0) }) {
                 found.append(LanguageServer.relativeTo(known.directory, file))
             }
         }
 
         found.sort(by: { compareText($0, $1) < 0 })
+        return found
+    }
+
+    /// Where a text writes a name as a word of its own.
+    static fn wordStarts(_ text: String, _ name: String) -> Int[] {
+        let bytes = text.utf8Bytes()
+        let wanted = name.utf8Bytes()
+        var found: Int[] = []
+        if wanted.isEmpty || wanted.count > bytes.count {
+            return found
+        }
+
+        for start in 0...bytes.count - wanted.count {
+            var same = true
+            for k in 0..<wanted.count where bytes[start + k] != wanted[k] {
+                same = false
+                break
+            }
+
+            let end = start + wanted.count
+            if same && (start == 0 || !Analysis.isWordByte(bytes[start - 1])) && (end == bytes.count || !Analysis.isWordByte(bytes[end])) {
+                found.append(start)
+            }
+        }
+
         return found
     }
 

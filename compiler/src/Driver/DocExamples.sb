@@ -18,6 +18,7 @@ module Main
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Syntax
 import Sable.Text
 
 struct DocExamples {
@@ -139,11 +140,115 @@ struct DocExamples {
                     text.append("#else\n@test(skip: \"\(why)\") fn \(name)() {}\n#endif\n")
                 }
 
-                files.append(SourceFile(tree.path, .parse(text.build(), tree.options), packageName: tree.packageName, workspace: tree.workspace))
+                files.append(contentsOf: DocExamples.lifting(text.build(), name, tree, conditioned: condition != none))
             }
         }
 
         return files
+    }
+
+    /// An example's file, and where its code declares what a generator is
+    /// given, a file of those declarations (#1210): out of the '@test'
+    /// function, where a generator would refuse them as local, at the top
+    /// level, as a test file's are, on the lines they were written on. A
+    /// declaration is lifted out where its lines are its own, and its
+    /// attribute is one of a generator the file can see. 'conditioned':
+    /// whether the example is under an '#if' of the systems it is for.
+    static fn lifting(_ text: String, _ name: String, _ tree: SourceFile, conditioned: Bool) -> SourceFile[] {
+        let example = SourceFile(tree.path, .parse(text, tree.options), packageName: tree.packageName, workspace: tree.workspace)
+        guard let unit = CompilationUnitSyntax.cast(example.root) else {
+            return [example]
+        }
+
+        var generators = tree.options.generatorAttributes
+        for (moduleName, types, _) in Compilation.libraryGeneratorAttributes() {
+            if unit.imports.contains(where: { $0.name.node.text.trimmed() == moduleName }) {
+                for attribute in types {
+                    generators.insert(attribute)
+                }
+            }
+        }
+
+        var block: BlockSyntax? = none
+        if generators.contains(where: { text.contains("@\($0)") }) {
+            for node in unit.node.descendantNodes() {
+                if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == name, let body = function.body {
+                    block = body
+                    break
+                }
+            }
+        }
+
+        guard let body = block else {
+            return [example]
+        }
+
+        let lines = SourceLines(text)
+        var lifted = Set<Int>()
+        for statement in body.statements {
+            guard let declared = DeclarationStatementSyntax.cast(statement.node) else {
+                continue
+            }
+
+            let node = declared.declaration.node
+            guard let attributes = GeneratorRequests.typeParts(node)?.attributes ?? FunctionDeclarationSyntax.cast(node)?.attributes,
+                attributes.contains(where: { generators.contains($0.name.node.text.trimmed()) }) else {
+                continue
+            }
+
+            // Its lines are its own: nothing before it on its first, nor
+            // after it on its last but a comment.
+            let span = statement.node.span
+            let first = lines.linePosition(span.start).line
+            let last = lines.linePosition(span.end).line
+            let lineEnd = last < lines.lineCount ? lines.lineStart(last) : lines.length
+            let after = TextSpan(from: span.end, to: lineEnd).of(text).trimmed()
+            if !TextSpan(from: lines.lineStart(first - 1), to: span.start).of(text).trimmed().isEmpty || !after.isEmpty && !after.hasPrefix("//") {
+                continue
+            }
+
+            for line in first...last {
+                lifted.insert(line)
+            }
+        }
+
+        if lifted.isEmpty {
+            return [example]
+        }
+
+        // The example with those lines left blank, and a file with them
+        // alone, after its header line, under the example's '#if'.
+        let kept = TextBuilder()
+        let moved = TextBuilder()
+        var condition = conditioned
+        for line in 1...lines.lineCount {
+            let written = lines.lineText(line)
+            let ending = line < lines.lineCount ? "\n" : ""
+            kept.append(lifted.contains(line) ? ending : written + ending)
+            if line == 1 {
+                // The header, but the '@test' function it may end with.
+                let at = written.firstRange(of: "@test")
+                moved.append(at.map { String(written[..<$0.lowerBound]) } ?? written)
+                moved.append(ending)
+            } else if lifted.contains(line) {
+                moved.append(written + ending)
+            } else if condition && written.hasPrefix("#if ") {
+                // The first, which is the example's own.
+                condition = false
+                moved.append(written + ending)
+            } else {
+                moved.append(ending)
+            }
+        }
+
+        if conditioned {
+            moved.append("\n#endif\n")
+        }
+
+        return [
+            SourceFile(tree.path, .parse(kept.build(), tree.options), packageName: tree.packageName, workspace: tree.workspace),
+            SourceFile(tree.path, .parse(moved.build(), tree.options), packageName: tree.packageName, workspace: tree.workspace),
+        ]
     }
 
     /// The imports an example starts with, and its code with their lines
@@ -263,4 +368,67 @@ struct DocExamples {
 
     /// An example that awaits runs as an async test.
     static var awaits: Regex => try! Regex(#"\bawait\b"#)
+}
+
+extension DocExamples {
+    /// A package's test program for 'sable test --doc', with what its
+    /// generators write for the declarations its doc examples lift out
+    /// (#1210), as a test file's are generated for: those of the member and
+    /// of its dependencies and dev-dependencies, and the library's its
+    /// examples import. A package generator is the package's, run over its
+    /// files: what one writes here is left out. None, said, when a
+    /// generator reported an error.
+    static fn withGenerated(_ graph: PackageGraph, _ memberName: String, _ program: SourceFile[], _ documented: Set<String>) -> SourceFile[]? {
+        var lifted: SourceFile[] = []
+        for example in DocExamples.extract(program.filter { documented.contains($0.path) }) {
+            // A file of lifted declarations has no '@test' function.
+            if let unit = CompilationUnitSyntax.cast(example.root), !unit.members.isEmpty,
+                !unit.members.contains(where: { FunctionDeclarationSyntax.cast($0)?.attributes.contains(where: { $0.name.node.text.trimmed() == "test" }) ?? false }) {
+                lifted.append(example)
+            }
+        }
+
+        if lifted.isEmpty {
+            return program
+        }
+
+        let member = graph.packages[memberName]!
+        var names = [memberName]
+        var dependencies = member.dependencies
+        dependencies.append(contentsOf: member.devDependencies)
+        for name in dependencies {
+            if !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        var visible: GeneratorSet[] = []
+        for name in names {
+            let pkg = graph.packages[name]!
+            if let generatorSet = GeneratorSet.load(name, pkg.pkg.directory, { PackageGenerators.fileName(graph, pkg, $0) }) {
+                visible.append(generatorSet)
+            }
+        }
+
+        visible.append(contentsOf: LibraryGenerators.visibleTo(lifted))
+        var input = GenerationInput(memberName, visible, lifted)
+        input.references = program
+        let result = SourceGenerators.run(input)
+        PackageBuilder.report(LibraryGenerators.formatted(result.diagnostics, .Warning))
+        let errors = LibraryGenerators.formatted(result.diagnostics, .Error)
+        if !errors.isEmpty {
+            PackageBuilder.failed(errors, memberName)
+            return none
+        }
+
+        var expanded = program
+        for file in result.files {
+            let byPackage = visible.contains(where: { $0.generators.contains(where: { $0.name == file.generator && $0.kind == .Package }) })
+            if !byPackage {
+                expanded.append(SourceFile(LibraryGenerators.nameOf(file), .parse(file.text, file.origin.options)))
+            }
+        }
+
+        return expanded
+    }
 }

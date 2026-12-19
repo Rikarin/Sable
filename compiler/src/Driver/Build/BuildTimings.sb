@@ -3,7 +3,8 @@ module Main
 // src/Sable.Driver/BuildTimings.cs: where a build's time went, phase by
 // phase ('sable build --timings'). The C#'s 'using' scope is a start taken
 // with 'BuildTimings.start' and ended with 'end'; the port builds on one
-// thread, so its tables are plain dictionaries.
+// thread, so its tables are plain dictionaries. Each phase says too the most
+// memory the process had held when it ended (#997).
 
 import Sable.Collections
 import Sable.IO
@@ -36,6 +37,11 @@ final class BuildTimings {
     /// The processor time each phase took, beside its wall time: less than
     /// it on a loaded machine, more where threads or clangs run at once.
     var processor: Dictionary<String, Int> = [:]
+
+    /// The most memory the process had held (its peak resident set) when
+    /// each phase last ended: a phase after which it is higher took it
+    /// there, or ran beside one that did. 0 where the system does not say.
+    var peaks: Dictionary<String, Int> = [:]
     var counts: Dictionary<String, Int> = [:]
 
     /// The phases and counts in the order each was first recorded, a count
@@ -99,7 +105,11 @@ final class BuildTimings {
         add(phase, nanoseconds: now.wall.durationSince(from.wall).totalNanoseconds, processor: now.processor - from.processor)
     }
 
-    fn add(_ phase: String, nanoseconds elapsed: Int, processor used: Int = 0) {
+    /// 'peak': the process's peak resident bytes when the phase ended, where
+    /// it is added later than that (a phase of another thread's, said when
+    /// the thread is joined); now's otherwise.
+    fn add(_ phase: String, nanoseconds elapsed: Int, processor used: Int = 0, peak: Int? = none) {
+        peaks[phase] = peak ?? BuildTimings.peakNow()
         if let known = nanoseconds[phase] {
             nanoseconds[phase] = known + elapsed
             processor[phase] = (processor[phase] ?? 0) + used
@@ -120,17 +130,23 @@ final class BuildTimings {
         }
     }
 
+    /// The process's peak resident bytes now: 0 where the system does not
+    /// say.
+    static fn peakNow() -> Int => MemoryStatistics.current().peakResidentBytes
+
     /// The phases in the order they first ran, each with its wall and
-    /// processor time, then the counts, then the most memory the process
-    /// held.
+    /// processor time and the most memory the process had held when it
+    /// ended, then the counts, then the most memory the process held.
     fn write() {
-        Lines.error("     Timings\(BuildTimings.padLeft("wall", 45))\(BuildTimings.padLeft("cpu", 12))")
+        Lines.error("     Timings\(BuildTimings.padLeft("wall", 45))\(BuildTimings.padLeft("cpu", 12))\(BuildTimings.padLeft("peak", 10))")
         for entry in order {
             if entry.hasPrefix("#") {
                 let what = String(entry.dropFirst(1))
                 Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(what, 32))\(BuildTimings.padLeft("\(counts[what] ?? 0)", 9))")
             } else {
-                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(entry, 32))\(BuildTimings.padLeft(BuildTimings.tenths(nanoseconds[entry] ?? 0), 9)) ms\(BuildTimings.padLeft(BuildTimings.tenths(processor[entry] ?? 0), 9)) ms")
+                let peak = peaks[entry] ?? 0
+                let held = peak > 0 ? "\(BuildTimings.padLeft("\(peak / (1024 * 1024))", 7)) MB" : ""
+                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(entry, 32))\(BuildTimings.padLeft(BuildTimings.tenths(nanoseconds[entry] ?? 0), 9)) ms\(BuildTimings.padLeft(BuildTimings.tenths(processor[entry] ?? 0), 9)) ms\(held)")
             }
         }
 

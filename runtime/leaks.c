@@ -262,6 +262,16 @@ void sable_heap_watch(int64_t how) {
     spin_unlock(&tracked_lock);
 }
 
+// A program that ends with objects alive under SABLE_CHECK_LEAKS ends with
+// the status, not 0, rather than the one it gave: a test's process asks it
+// (Sable.Testing's runNamed), so that a test that leaks fails. 0 takes it
+// back. Below 0 the program is to leak, and one that leaves nothing alive
+// ends with the negation: a test marked '@test(leaks:)', which leaks by
+// design, fails where it leaks nothing.
+void sable_leaks_exit_status(int64_t status) {
+    leaks_exit_status = (int)status;
+}
+
 // The program is a tool, the compiler in Sable (compiler/src/main.sb calls
 // this first): SABLE_CHECK_LEAKS and SABLE_STATS are for the programs it
 // builds and runs, which are given them, not for its own objects. What was

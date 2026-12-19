@@ -1,0 +1,310 @@
+module TlsKeyLogTests
+
+// The NSS key log of Sable.Net.Tls (TlsKeyLogSink, TlsKeyLogFile;
+// draft-ietf-tls-keylogfile): RFC 8448's handshake replayed gives the RFC's
+// secrets; a handshake of TLS 1.3 and one of TLS 1.2 between a client and a
+// server of the library's give both ends the same lines, whose secrets open
+// the records each sent, by keys derived here; and the file over TCP on
+// loopback has a line of each secret of each end. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Tls
+
+import Rfc8448
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+import TlsSupport
+
+/// A line of the key log, as a sink was given it.
+@derive(Equatable, Debug)
+struct KeyLine {
+    let label: String
+    let clientRandom: U8[]
+    let secret: U8[]
+}
+
+/// Every secret given, in order.
+@immutable
+final class KeptLog: TlsKeyLogSink {
+    let lines: Mutex<KeyLine[]> = Mutex([])
+
+    fn log(_ label: String, clientRandom: U8[:], secret: U8[:]) {
+        lines.withLock { $0.append(KeyLine(label: label, clientRandom: clientRandom.toArray(), secret: secret.toArray())) }
+    }
+
+    var all: KeyLine[] => lines.withLock { $0 }
+
+    /// The secret of the label; none if there is none, or more than one.
+    fn secret(_ label: String) -> U8[]? {
+        let found = all.filter { $0.label == label }
+        return found.count == 1 ? found[0].secret : none
+    }
+}
+
+let tls13Labels: String[] = [
+    "CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_HANDSHAKE_TRAFFIC_SECRET", "CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0",
+    "EXPORTER_SECRET",
+]
+
+@test
+fn noOptionsLogByDefault() {
+    expect(TlsClientOptions().keyLog == none)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    expect(TlsServerOptions(certificateChain: [], privateKey: key).keyLog == none)
+}
+
+@test
+fn theTracesClientLogsTheRfcsSecrets() throws {
+    let log = KeptLog()
+    var options = TlsClientOptions(trust: .Pinned([try Certificate.parse(der: Rfc8448.certificate[11..<11 + 0x1B0])]))
+    options.keyLog = TlsKeyLog(log)
+    let key = try X25519PrivateKey(Rfc8448.clientPrivateKey)
+    var client = TlsClientConnection(host: "server", options: options, clientHello: Rfc8448.clientHello, keyShares: [.X25519(key)])
+    _ = client.takeOutgoing()
+    try client.receive(joined(Rfc8448.serverHelloRecord, Rfc8448.serverFlightRecord))
+    require(client.isHandshakeComplete)
+    let random = hex("cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7")
+    // RFC 8448 §3: each "derive secret" of the server's, which the client's
+    // are the same as.
+    assertEqual(log.all, [
+        KeyLine(label: "CLIENT_HANDSHAKE_TRAFFIC_SECRET", clientRandom: random, secret: Rfc8448.clientHandshakeSecret),
+        KeyLine(label: "SERVER_HANDSHAKE_TRAFFIC_SECRET", clientRandom: random, secret: Rfc8448.serverHandshakeSecret),
+        KeyLine(label: "CLIENT_TRAFFIC_SECRET_0", clientRandom: random, secret: hex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")),
+        KeyLine(label: "SERVER_TRAFFIC_SECRET_0", clientRandom: random, secret: Rfc8448.serverApplicationSecret),
+        KeyLine(label: "EXPORTER_SECRET", clientRandom: random, secret: hex("fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50")),
+    ])
+}
+
+@test(arguments: [TlsCipherSuite.Aes128GcmSha256, TlsCipherSuite.Aes256GcmSha384, TlsCipherSuite.ChaCha20Poly1305Sha256])
+fn bothEndsOfTls13LogTheSecretsTheirRecordsAreSealedWith(_ suite: TlsCipherSuite) throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let clientLog = KeptLog()
+    let serverLog = KeptLog()
+    var clientOptions = pki.clientOptions()
+    clientOptions.keyLog = TlsKeyLog(clientLog)
+    clientOptions.cipherSuites = [suite]
+    var serverOptions = pki.serverOptions()
+    serverOptions.keyLog = TlsKeyLog(serverLog)
+    // No ticket: the server's first record after the handshake is its data.
+    serverOptions.ticketKey = none
+    var client = TlsClientConnection(host: "localhost", options: clientOptions)
+    var server = TlsServerConnection(options: serverOptions)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete && client.version == .Tls13)
+
+    // The same lines at each end, in the order the key schedule makes them,
+    // of the ClientHello's random and of the suite's hash's length.
+    expect(clientLog.all.map { $0.label } == tls13Labels)
+    assertEqual(clientLog.all, serverLog.all)
+    for line in clientLog.all {
+        expect(line.clientRandom.count == 32 && line.secret.count == suite.hashAlgorithm.digestByteCount)
+        expect(line.clientRandom == clientLog.all[0].clientRandom)
+    }
+
+    try client.write("from the client".utf8Bytes())
+    var reader = TlsRecordCipher(suite, trafficSecret: SymmetricKey(require(clientLog.secret("CLIENT_TRAFFIC_SECRET_0"))))
+    let (type, content) = try reader.open(client.takeOutgoing())
+    expect(type == .ApplicationData && content == "from the client".utf8Bytes())
+
+    try server.write("from the server".utf8Bytes())
+    var serverReader = TlsRecordCipher(suite, trafficSecret: SymmetricKey(require(serverLog.secret("SERVER_TRAFFIC_SECRET_0"))))
+    let (serverType, serverContent) = try serverReader.open(server.takeOutgoing())
+    expect(serverType == .ApplicationData && serverContent == "from the server".utf8Bytes())
+
+    // The exporter's secret is the one keying material is exported of.
+    let exported = try client.exportKeyingMaterial(label: "EXPORTER-Test", byteCount: 16)
+    let exporter = SymmetricKey(require(clientLog.secret("EXPORTER_SECRET")))
+    let emptyHash = suite.hashAlgorithm.digest(of: []).bytes
+    let derived = TlsKeySchedule.expandLabel(suite, exporter, "EXPORTER-Test", context: emptyHash, byteCount: suite.hashAlgorithm.digestByteCount)
+    let wanted = TlsKeySchedule.expandLabel(suite, derived, "exporter", context: emptyHash, byteCount: 16)
+    expect(exported == wanted.bytes())
+}
+
+@test
+fn bothEndsOfTls12LogTheMasterSecretTheirKeysComeFrom() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let clientLog = KeptLog()
+    let serverLog = KeptLog()
+    var clientOptions = pki.clientOptions()
+    clientOptions.keyLog = TlsKeyLog(clientLog)
+    clientOptions.maximumVersion = .Tls12
+    clientOptions.cipherSuites = [.EcdheEcdsaAes128GcmSha256]
+    var serverOptions = pki.serverOptions()
+    serverOptions.keyLog = TlsKeyLog(serverLog)
+    var client = TlsClientConnection(host: "localhost", options: clientOptions)
+    var server = TlsServerConnection(options: serverOptions)
+    try server.receive(client.takeOutgoing())
+    let flight = server.takeOutgoing()
+    // The record's header, the ServerHello's, and its version.
+    let serverRandom = flight[11..<43].toArray()
+    try client.receive(flight)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete && client.version == .Tls12)
+
+    let lines = clientLog.all
+    require(lines.count == 1)
+    expect(lines[0].label == "CLIENT_RANDOM" && lines[0].secret.count == 48)
+    assertEqual(serverLog.all, lines)
+
+    // RFC 5246 §6.3: the key block of the master secret, of which AES-GCM
+    // takes the client's key and the four bytes of its nonce's salt.
+    var seed = serverRandom
+    seed.append(contentsOf: lines[0].clientRandom)
+    let block = TlsKeySchedule.prf(.EcdheEcdsaAes128GcmSha256, SymmetricKey(lines[0].secret), "key expansion", seed: seed, byteCount: 40)
+    let cipher = try AesGcm(key: SymmetricKey(block[0..<16]))
+    let salt = block[32..<36]
+
+    // The client's first record of data, after its Finished: number 1.
+    let message = "over TLS 1.2".utf8Bytes()
+    try client.write(message)
+    let record = client.takeOutgoing()
+    require(record.count == 5 + 8 + message.count + 16 && record[0] == 23)
+    var nonce = salt.toArray()
+    nonce.append(contentsOf: record[5..<13])
+    let associatedData = [0, 0, 0, 0, 0, 0, 0, 1, 23, 3, 3, 0, U8(message.count)]
+    var plain = U8[](repeating: 0, count: message.count)
+    try cipher.open(record[13..<13 + message.count], into: &plain, nonce: nonce, associatedData: associatedData, tag: record[13 + message.count...])
+    expect(plain == message)
+}
+
+@test
+fn aFileOverTcpOnLoopbackHasALineOfEachSecretOfEachEnd() async throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("keys.log").string!
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    var serverOptions = pki.serverOptions()
+    serverOptions.keyLog = TlsKeyLog(TlsKeyLogFile(path))
+    let serving = serverOptions
+    let server = Task.spawn {
+        let tcp = try! await listener.accept()
+        let tls = try! await TlsStream.accept(tcp, options: serving)
+        let bytes = try! await tls.read(upTo: 100)
+        try! await tls.close()
+        tcp.close()
+        return bytes
+    }
+
+    let tcp = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    var clientOptions = pki.clientOptions()
+    let log = TlsKeyLogFile(path)
+    clientOptions.keyLog = TlsKeyLog(log)
+    let tls = try await TlsStream.connect(tcp, host: "localhost", options: clientOptions)
+    try await tls.write([1, 2, 3])
+    expect(await server.value == [1, 2, 3])
+    try await tls.close()
+    tcp.close()
+    expect(log.failures == 0)
+
+    // NSS's form: a label, the random's 32 bytes and the secret's in lower
+    // case hexadecimal, a space between, a line feed after.
+    let text = try File.read(path)
+    expect(text.hasSuffix("\n"))
+    let lines = text.split(separator: '\n').map { $0.toString() }.filter { !$0.isEmpty }
+    require(lines.count == 2 * tls13Labels.count)
+    var seen: Dictionary<String, String> = [:]
+    for line in lines {
+        let fields = line.split(separator: ' ').map { $0.toString() }
+        require(fields.count == 3)
+        expect(tls13Labels.contains(fields[0]))
+        expect(fields[1].utf8Count == 64 && fields[2].utf8Count == 64)
+        expect(fields[1] == fields[1].asciiLowercased() && fields[2] == fields[2].asciiLowercased())
+        expect((try? Hex.decode(fields[1])) != none && (try? Hex.decode(fields[2])) != none)
+        // Each end's line of a label is the other's.
+        if let other = seen[fields[0]] {
+            expect(other == line)
+        } else {
+            seen[fields[0]] = line
+        }
+    }
+
+    expect(seen.count == tls13Labels.count)
+}
+
+@test
+fn eachByteIsTwoLowerCaseDigits() {
+    var all: U8[] = []
+    for byte in 0..<256 {
+        all.append(U8(byte))
+    }
+
+    let random = U8[](repeating: 0xF0, count: 32)
+    assertEqual(TlsKeyLogFile.line("SERVER_TRAFFIC_SECRET_0", clientRandom: random, secret: all), "SERVER_TRAFFIC_SECRET_0 \(Hex.encode(random)) \(Hex.encode(all))\n")
+}
+
+@test
+fn aFileThatCannotBeWrittenIsCountedAndTheHandshakeGoesOn() throws {
+    let temp = try Temp.directory()
+    // A directory where the file would be.
+    let path = temp.path.string!
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let log = TlsKeyLogFile(path)
+    var clientOptions = pki.clientOptions()
+    clientOptions.keyLog = TlsKeyLog(log)
+    var client = TlsClientConnection(host: "localhost", options: clientOptions)
+    var server = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&client, &server)
+    expect(client.isHandshakeComplete && server.isHandshakeComplete)
+    expect(log.failures == tls13Labels.count)
+}
+
+@test
+fn aFileOfAnotherFileSystemIsAppendedTo() {
+    let files = InMemoryFileSystem()
+    let log = TlsKeyLogFile("keys.log", files: files)
+    log.log("CLIENT_RANDOM", clientRandom: U8[](repeating: 0, count: 32), secret: [0xAB])
+    log.log("CLIENT_RANDOM", clientRandom: U8[](repeating: 0, count: 32), secret: [0xCD])
+    let zeros = "0".repeated(64)
+    expect((try? files.read("keys.log")) == "CLIENT_RANDOM \(zeros) ab\nCLIENT_RANDOM \(zeros) cd\n")
+    expect(log.path == "keys.log" && log.failures == 0)
+}
+
+@test
+fn theEnvironmentsFileIsOpenedOnlyWhereItNamesOne() throws {
+    let temp = try Temp.directory()
+    let path = temp.path.appending("environment.log").string!
+    unsafe {
+        Environment.set("SSLKEYLOGFILE", path)
+    }
+
+    let log = TlsKeyLog.fromEnvironment()
+    unsafe {
+        Environment.set("SSLKEYLOGFILE", "")
+    }
+
+    let empty = TlsKeyLog.fromEnvironment()
+    unsafe {
+        Environment.remove("SSLKEYLOGFILE")
+    }
+
+    expect(empty == none && TlsKeyLog.fromEnvironment() == none)
+    require(log).sink.log("CLIENT_RANDOM", clientRandom: U8[](repeating: 2, count: 32), secret: [0xEF])
+    expect(try File.read(path) == "CLIENT_RANDOM \("02".repeated(32)) ef\n")
+}
+
+@test
+fn aHelloRetryRequestKeepsTheFirstHellosRandom() throws {
+    let pki = TestPki(key: EcdsaPrivateKey<P256>.generate().anyKey)
+    let clientLog = KeptLog()
+    let serverLog = KeptLog()
+    var clientOptions = pki.clientOptions()
+    clientOptions.keyLog = TlsKeyLog(clientLog)
+    clientOptions.groups = [.X25519, .P256]
+    var serverOptions = pki.serverOptions()
+    serverOptions.keyLog = TlsKeyLog(serverLog)
+    serverOptions.groups = [.P256]
+    var client = TlsClientConnection(host: "localhost", options: clientOptions)
+    let hello = client.takeOutgoing()
+    var server = TlsServerConnection(options: serverOptions)
+    try server.receive(hello)
+    try exchange(&client, &server)
+    require(client.isHandshakeComplete && server.isHandshakeComplete && server.group == .P256)
+    expect(clientLog.all.map { $0.label } == tls13Labels)
+    assertEqual(clientLog.all, serverLog.all)
+    // The record's header and the ClientHello's, and its version.
+    expect(clientLog.all[0].clientRandom == hello[11..<43].toArray())
+}

@@ -156,3 +156,76 @@ fn weakReferencesToManyObjectsAreMadeAndDroppedOnManyThreads() {
     assertEqual(wrong.load(), 0)
     assertEqual(live.load(), 0)
 }
+
+final class Payload {
+    let values: Int[]
+
+    init(_ values: Int[]) {
+        self.values = values
+    }
+}
+
+// Counts in 'wrong' each object of a thread's that is not as it was made.
+fn checkMade(_ nodes: Node[], _ payloads: Payload[], _ wrong: Atomic<Int>) {
+    let first = nodes[0].value
+    for (i, node) in nodes.enumerated() {
+        let values = payloads[i].values
+        var right = node.value == first + i && values.count == 1 + i % 120
+        for value in values {
+            right = right && value == first + i
+        }
+
+        if !right {
+            wrong.add(1)
+        }
+    }
+}
+
+@test
+fn blocksOfSlabsWhoseThreadsHaveEndedAreFreedOnOthersAndMadeAgain() {
+    // A thread takes blocks from slabs of its own (memory.c), and lets them
+    // go as it ends: here, more objects than a thread keeps blocks of, of
+    // several size classes (the elements of arrays of 1 to 120 numbers), made
+    // on threads that end with them alive, freed on others that make more of
+    // them meanwhile, and freed on this one at the end. An object whose block
+    // was handed out twice would read as another's.
+    let live = Atomic(0)
+    let wrong = Atomic(0)
+    let threads = Thread.availableParallelism + 2
+    let handed: Mutex<(Node[], Payload[])[]> = Mutex([])
+    let before = MemoryStatistics.current()
+    together(threads) { n in
+        var nodes: Node[] = []
+        var payloads: Payload[] = []
+        for i in 0..<3000 {
+            nodes.append(Node(n * 1_000_000 + i, live))
+            payloads.append(Payload(Int[](repeating: n * 1_000_000 + i, count: 1 + i % 120)))
+        }
+
+        handed.withLock { $0.append((nodes, payloads)) }
+    }
+
+    together(threads) { n in
+        let (nodes, payloads) = handed.withLock { $0.remove(at: 0) }
+        var made: Node[] = []
+        var madePayloads: Payload[] = []
+        for i in 0..<3000 {
+            made.append(Node((threads + n) * 1_000_000 + i, live))
+            madePayloads.append(Payload(Int[](repeating: (threads + n) * 1_000_000 + i, count: 1 + i % 120)))
+        }
+
+        checkMade(nodes, payloads, wrong)
+        handed.withLock { $0.append((made, madePayloads)) }
+    }
+
+    for (nodes, payloads) in handed.withLock({ $0 }) {
+        checkMade(nodes, payloads, wrong)
+    }
+
+    assertEqual(live.load(), threads * 3000)
+    handed.withLock { $0 = [] }
+    assertEqual(wrong.load(), 0)
+    assertEqual(live.load(), 0)
+    let after = MemoryStatistics.current()
+    assertEqual(after.liveObjects, before.liveObjects)
+}

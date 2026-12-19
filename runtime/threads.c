@@ -22,11 +22,16 @@ enum { SMALL_CLASSES = 21 };
 
 typedef struct BlockCache {
     void *head;    // blocks, each holding the next
-    int32_t count;
+    int32_t room;  // how many more it may hold before it gives a batch back
+    int32_t limit; // how many it may hold: zero until it has held any
 } BlockCache;
 
 typedef struct SableThread {
     BlockCache blocks[SMALL_CLASSES];
+    // The slab each cache takes blocks from, which no other thread does:
+    // apart, so that a cache stays two words, as the allocations it is
+    // part of everywhere address it.
+    struct Slab *owned[SMALL_CLASSES];
     // Counted by this thread alone; another may have made what it frees.
     // Objects allocated, and objects gone less those made in frames: what is
     // alive is the one less the other, added up over the threads.
@@ -47,6 +52,12 @@ typedef struct SableThread {
     // times it has pinned.
     int64_t epoch_local;
     int32_t epoch_depth, epoch_pins;
+    // How deep its releases nest, and those put off past the limit
+    // (memory.c): here rather than a _Thread_local, which on Apple's systems
+    // is reached through a call, each last release.
+    int32_t release_nesting;
+    int64_t release_deferred_count, release_deferred_capacity;
+    struct SableObject **release_deferred;
 } SableThread;
 
 static SableThread *all_threads;

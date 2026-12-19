@@ -1,0 +1,155 @@
+module ColumnsTests
+
+// How many columns text takes in a terminal (Columns.sb), each rule its
+// doc comment states, and cutting and padding to a width. The widths of
+// every scalar against the C library's wcwidth(), and why they differ
+// where they do, are tools/conformance/text/width.py's.
+
+import Sable.Text
+import Sable.Testing
+
+@test(arguments: [
+    ('a', 1), ('~', 1), (' ', 1),
+    // Wide and fullwidth: ideographs, kana, Hangul, fullwidth forms, emoji.
+    ('日', 2), ('カ', 2), ('한', 2), ('Ａ', 2), ('😀', 2), ('🏻', 2),
+    // Halfwidth and neutral.
+    ('ｱ', 1), ('ä', 1), ('א', 1), ('€', 1),
+    // Combining marks, joiners, variation selectors, Hangul's V and T.
+    ('\u{301}', 0), ('\u{20E3}', 0), ('\u{200D}', 0), ('\u{FE0F}', 0), ('\u{3099}', 0), ('\u{1161}', 0), ('\u{11AB}', 0),
+    // Controls and format characters: none of their own.
+    ('\t', 0), ('\n', 0), ('\u{0}', 0), ('\u{7F}', 0), ('\u{85}', 0), ('\u{200B}', 0), ('\u{AD}', 0), ('\u{2060}', 0),
+    // The halfwidth sound marks extend a cluster and take a column.
+    ('\u{FF9E}', 1),
+] as (Char, Int)[])
+fn aScalarTakesItsColumns(_ scalar: Char, _ columns: Int) {
+    expect(scalar.columnWidth() == columns, "\(scalar.debugDescription()) takes \(scalar.columnWidth())")
+    expect(String.fromChar(scalar).columnWidth() == columns)
+}
+
+@test
+fn anAmbiguousScalarIsNarrowUnlessAskedWide() {
+    for scalar in ['°', '±', 'α', 'Ж', '─', '①', '\u{E000}'] as Char[] {
+        expect(scalar.eastAsianWidth == .Ambiguous)
+        expect(scalar.columnWidth() == 1)
+        expect(scalar.columnWidth(ambiguousWide: true) == 2)
+    }
+
+    expect("α─β".columnWidth() == 3)
+    expect("α─β".columnWidth(ambiguousWide: true) == 6)
+    // The others are as they are either way.
+    expect("a日\u{301}".columnWidth(ambiguousWide: true) == 3)
+    expect("…".truncated(toColumns: 1, ellipsis: "", ambiguousWide: true) == "")
+}
+
+@test(arguments: [
+    // A cluster takes its widest scalar's columns.
+    ("e\u{301}", 1), ("日\u{301}", 2), ("\u{1112}\u{1161}\u{11AB}", 2), ("\u{915}\u{94D}\u{937}\u{93F}", 1), ("\r\n", 0),
+    // A flag; a regional indicator alone.
+    ("🇨🇿", 2), ("🇨", 1), ("🇨🇿🇯🇵", 4),
+    // U+FE0F: an emoji's emoji form, and a keycap.
+    ("❤", 1), ("❤\u{FE0F}", 2), ("☺\u{FE0F}", 2), ("1\u{FE0F}\u{20E3}", 2), ("#\u{FE0F}\u{20E3}", 2), ("a\u{FE0F}", 1),
+    // U+FE0E: a wide emoji's text form.
+    ("⌚", 2), ("⌚\u{FE0E}", 1), ("日\u{FE0E}", 2),
+    // Sequences of modifiers and of emoji joined by U+200D.
+    ("👍🏽", 2), ("👩‍👩‍👧", 2), ("🏳\u{FE0F}\u{200D}🌈", 2), ("👨🏽\u{200D}💻", 2),
+    // The halfwidth sound marks: a kana and its mark, two columns.
+    ("ｶ\u{FF9E}", 2),
+    // Text: the sum of its clusters.
+    ("", 0), ("hello, world", 12), ("日本語のテキスト", 16), ("a\tb\n", 2), ("mixed 日本 and 😀!", 18),
+    ("abcdefghijklmnopqrstuvwxyz0123456789", 36), ("abcdefgh日", 10), ("abcdefg\u{301}", 7), ("abcdefg1\u{FE0F}\u{20E3}xyz", 12),
+    ("abcdefg\u{7F}hijklmnop", 16), ("\u{1F}bcdefghijklmnop", 15),
+] as (String, Int)[])
+fn aTextTakesTheSumOfItsClusters(_ text: String, _ columns: Int) {
+    expect(text.columnWidth() == columns, "\(text.debugDescription()) takes \(text.columnWidth())")
+}
+
+@test
+fn textIsMeasuredWithNothingAllocated() {
+    let ascii = "The quick brown fox jumps over the lazy dog, again and again."
+    let mixed = "日本語 and e\u{301}, 🇨🇿 and 👩‍👩‍👧"
+    let made = allocations(during: () => {
+        _ = ascii.columnWidth()
+        _ = mixed.columnWidth(ambiguousWide: true)
+    })
+
+    expect(made == 0, "\(made) allocations")
+    expect(ascii.columnWidth() == ascii.utf8Count)
+    expect(mixed.columnWidth() == 23)
+}
+
+@test
+fn cuttingKeepsWholeClustersWithinTheColumns() {
+    expect("hello world".truncated(toColumns: 8, ellipsis: "…") == "hello w…")
+    expect("hello world".truncated(toColumns: 8, ellipsis: "...") == "hello...")
+    expect("hello".truncated(toColumns: 5, ellipsis: "…") == "hello")
+    expect("hello".truncated(toColumns: 0) == "")
+    expect("hello".truncated(toColumns: 0, ellipsis: "…") == "")
+    expect("hello".truncated(toColumns: 2, ellipsis: "...") == "he")
+    // A wide character that would go past the last column is left out.
+    expect("日本語".truncated(toColumns: 5) == "日本")
+    expect("日本語".truncated(toColumns: 4, ellipsis: "…") == "日…")
+    // Clusters stay whole: a mark with its letter, a flag, a family.
+    expect("e\u{301}e\u{301}e".truncated(toColumns: 2) == "e\u{301}e\u{301}")
+    expect("🇨🇿🇯🇵".truncated(toColumns: 3) == "🇨🇿")
+    expect("a👩‍👩‍👧b".truncated(toColumns: 2) == "a")
+    expect("a👩‍👩‍👧b".truncated(toColumns: 3) == "a👩‍👩‍👧")
+    // What takes no columns just before the cut goes with it.
+    expect("ab\tcd".truncated(toColumns: 3, ellipsis: "…") == "ab…")
+    expect("ab\u{301}\ncd".truncated(toColumns: 3, ellipsis: "…") == "ab\u{301}…")
+}
+
+@test
+fn paddingFillsTheColumnsOnEitherSide() {
+    expect("日本".paddedStart(toColumns: 6) == "  日本")
+    expect("日本".paddedEnd(toColumns: 6, with: '.') == "日本..")
+    expect("日本語".paddedEnd(toColumns: 4) == "日本語")
+    expect("e\u{301}".paddedStart(toColumns: 2, with: '-') == "-e\u{301}")
+    expect("日本語".truncated(toColumns: 5).paddedStart(toColumns: 5) == " 日本")
+    expect("°".paddedEnd(toColumns: 2, ambiguousWide: true) == "°")
+}
+
+@test(traps: "a padding's fill takes one column")
+fn aWideFillTraps() {
+    _ = "a".paddedEnd(toColumns: 4, with: '日')
+}
+
+@test(traps: "cannot cut a text to -1 columns")
+fn aNegativeWidthTraps() {
+    _ = "a".truncated(toColumns: -1)
+}
+
+/// Text of every kind of cluster: narrow, wide, ambiguous, marks, controls,
+/// flags, emoji sequences, Hangul jamo.
+let columnTexts: Gen<String> = Gen.element(of: [
+    "a", "Z", " ", "日", "語", "ｱ", "Ａ", "°", "α", "\u{301}", "e\u{301}", "\t", "\n", "\r\n", "\u{AD}", "\u{200B}",
+    "🇨", "🇨🇿", "😀", "👍🏽", "👩‍👩‍👧", "❤\u{FE0F}", "⌚\u{FE0E}", "1\u{FE0F}\u{20E3}", "\u{1112}", "\u{1161}", "ｶ\u{FF9E}",
+    "abcdefgh", "\u{915}\u{94D}\u{937}\u{93F}",
+] as String[]).array(count: 0...16).map { $0.joined() }
+
+@test
+fn whatIsCutIsNeverWiderAndWhatIsPaddedIsExactlyAsWide() {
+    forAll(columnTexts, Gen.number(in: 0...24), Gen.element(of: ["", "…", "...", "→"] as String[]), cases: 600) { text, width, ellipsis in
+        for wide in [false, true] {
+            let cut = text.truncated(toColumns: width, ellipsis: ellipsis, ambiguousWide: wide)
+            expect(cut.columnWidth(ambiguousWide: wide) <= width)
+            // A cut is the text's start, whole clusters of it, and the ellipsis.
+            if cut != text {
+                let kept = ellipsis.columnWidth(ambiguousWide: wide) <= width && cut.hasSuffix(ellipsis) ? cut.slice(from: 0, to: cut.count - ellipsis.count) : cut
+                expect(text.hasPrefix(kept))
+                expect(kept.isEmpty || text.graphemeEnd(from: String.Index(utf8Offset: 0)).utf8Offset <= kept.utf8Count)
+            } else {
+                expect(text.columnWidth(ambiguousWide: wide) <= width)
+            }
+
+            expect(cut.paddedEnd(toColumns: width, ambiguousWide: wide).columnWidth(ambiguousWide: wide) == width)
+            expect(cut.paddedStart(toColumns: width, ambiguousWide: wide).columnWidth(ambiguousWide: wide) == width)
+            // The sum of the clusters, each measured alone.
+            var sum = 0
+            for cluster in text.graphemes {
+                sum += cluster.toString().columnWidth(ambiguousWide: wide)
+            }
+
+            expect(sum == text.columnWidth(ambiguousWide: wide))
+        }
+    }
+}

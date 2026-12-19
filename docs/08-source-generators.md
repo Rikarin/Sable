@@ -80,7 +80,9 @@ cached on that declaration alone. A *package generator* sees all of them at
 once, for output that needs the whole set: a table of routes, a registry of
 services, a list of commands. It runs when at least one declaration carries
 its attribute. With `@generator("name", always: true)`, it runs for every
-package that can see it, even one with no such declaration. That is how a
+package that can see it, even one with no such declaration, as long as the
+package has a file that declares a module for its output to go in: not for a
+package of generators alone, its own included. That is how a
 generator adds code unconditionally, such as helper types its other output
 uses, or types generated from input files (§8.3). With `@generator("name",
 with: ["other"])`, it is also given the declarations that carry `@other`, and
@@ -129,6 +131,14 @@ A generator is given the declarations that carry its attribute:
   a file or nested in another type, and
 - functions at the top level of a file, and methods in a type or an
   extension.
+
+A doc example's code is the body of a test function (`sable test --doc`), so
+what it declares is local, and a local declaration is given to no generator
+(S3093). A declaration with a generator's attribute that has its lines to
+itself in an example is the exception: it is lifted out of the example's
+test to the top level of the example's module, on the lines it was written
+on, and given to the declaration generators as a test file's would be. A
+package generator, run over the package's own files, is not given it.
 
 If two generators visible to one package share a name, that is an error
 (S3230). It is also an error for a generator to take the name of a built-in
@@ -217,7 +227,10 @@ let manifest = Package {
 }
 ```
 
-Each input is given as its path relative to the package and its text. This
+Each input is given as its path relative to the package and its text, whole:
+every byte of it, line endings and control characters as they are in the file
+(a file that is not UTF-8 is read as the runtime reads one, each ill-formed
+sequence as U+FFFD). This
 gives a generator data from outside the program without breaking §8.5,
 because the files' contents are part of its input and its cache key. A listed
 file that does not exist is a manifest error.
@@ -233,6 +246,29 @@ output.error("@json cannot be put on a union")       // the build fails, at the 
 output.warning("'cache' is not written", at: field.location)  // a warning, at the field
 ```
 
+A file written from an input can say where its spans came from, with
+`mappings:`. A `SourceMapping` is a span of the text written (UTF-8 bytes),
+the input's `path`, and where in the input it came from (lines and columns
+from 0, columns in UTF-16 units); `SourceMapping.copied` works that out from
+the byte offset of the input the span was copied from:
+
+```sable
+let name = "Report"   // read from the input, at byte 'offset'
+let before = "public fn shown(_ value: "
+let text = before + name + ") -> Int => 1\n"
+output.add(file: "Views.sb", text, mappings: [
+    SourceMapping.copied(text, at: before.utf8Count, length: name.utf8Count, from: input, offset: offset),
+])
+```
+
+A copied span (`copied: true`) is the input's text as it is: a diagnostic in
+it points at the input, its line and column there, and the language server's
+rename and references of a name in it edit and find it in the input. A span
+not copied maps to its whole origin, for diagnostics alone. A rename whose
+name an input also writes outside every copied span says so, and leaves
+those to be renamed by hand. Sable.Syntax's `SourceText(mappings:)` reads
+the same `SourceMapping`.
+
 A message is reported at the attribute that started the run, unless it says
 `at:` a declaration's, field's, case's or parameter's `location`. A package
 generator's message without `at:` is reported at the first declaration's
@@ -246,7 +282,9 @@ which must be one the package declares; the file then goes with the first
 declaration given that is in it. The compiler starts the file with the
 module's `module` line and the imports of the declaration's file, so a
 generator writes only declarations and any imports of its own. A file may not
-declare a `module` itself.
+declare a `module` itself. What a generated file names from those imports is a
+use of the declaration file's import: `unused_import` (S3302) does not report
+an import only the generated code needs.
 
 A generated file is named after its package, generator and file name:
 `target/generated/<package>/<generator>/<file>`. Diagnostics in it point
@@ -271,8 +309,25 @@ checked the same way:
 - **No conditional compilation.** No `#if` in a generator file. Code that
   depends on the platform belongs in the generated output, behind its own
   `#if`.
-- **Bounded.** Each run is limited in steps. A generator that loops forever
-  stops with S3231 at the attribute that started it.
+- **Bounded.** Each run is limited in steps: 50,000,000 for each declaration
+  it is given, or for the package where a package generator is given none.
+  A generator that loops forever stops with S3231 at the attribute that
+  started it, which says how many steps it ran and what its limit was. A
+  generator whose work grows with the package, such as one that reads many
+  input files, may need more. The package that uses it raises the limit
+  for every generator run over its files, up to 2,147,483,647 for one run:
+
+  ```sable
+  let manifest = Package {
+      name: "ui",
+      version: "1.0.0",
+      generatorInputs: ["components/"],
+      generatorStepLimit: 200_000_000,
+  }
+  ```
+
+  The canonical TOML writes it as `step-limit` under `[generators]`. A run
+  kept from an earlier build (§8.6) is taken whatever the limit.
 - **Total.** A trap, such as an index out of range or a failed `!`, is S3231,
   at the attribute, with the trap's message. The other declarations still
   run.
@@ -305,14 +360,78 @@ type-checks anything. The steps are:
 5. Parse what comes back with the package's features. Add the files after
    the package's own and compile the whole program.
 
-A run is keyed by the generator program's text, the toolchain and the run's
-input, and its result is kept. A declaration generator's input is one
-declaration with the types it uses, resolved. A package generator's input is
-every declaration with its attribute, and the inputs. Editing a declaration
-re-runs the declaration generators for that declaration, and the package
-generators whose input it is in. Editing a function body re-runs nothing. The
-language server uses the same cache, so typing in a function body never runs
-a generator.
+A run's output is kept, its messages with its files and their mappings
+(§8.4), keyed by all that can change it:
+
+- the generator program: its files, by path and text, the source of
+  `Sable.Generators` it is compiled with, and the compiler's identity
+  (docs/05 §5.4), which covers the toolchain and, with
+  `SABLE_LIBRARY_SOURCE`, the library it reads;
+- the generator's name;
+- the run's input, in the form the program reads it: for a declaration
+  generator, the declaration with the types it uses, resolved; for a
+  package generator, every declaration given to it (those of its `with:`
+  and of its dependencies' among them), the package's name, and each input
+  file's path and text.
+
+That is everything a generator can see. It runs in the interpreter with no
+effects (§8.5), so it cannot read a file, the clock or the environment, and
+it is compiled for no target: what the target or the profile changes
+reaches it only through the declarations it is given (a declaration behind
+`#if os(...)` or `#if DEBUG` is given or not), which are in its input. A
+location is given as an index into the run's declarations, not as a line,
+so a declaration that moves in its file keeps its key, and a kept message
+is reported where the declaration is now.
+
+A build keeps each run under `$SABLE_HOME/cache`, in the directory of the
+compiler's records of its library, which `sable cache` prunes and cleans.
+When every run of a generator program is kept, the program is neither
+compiled nor run; otherwise only the runs not kept are made. So editing a
+function body runs no generator. Editing a declaration runs the
+declaration generators for that declaration, and the package generators
+whose input it is in. Changing an input file runs the package generators
+of the package that lists it. Changing a generator's files runs that
+program's generators again, for every declaration. A run that trapped or
+ran out of steps (S3231) is not kept, and is made again by the next build.
+`sable build --timings` counts the runs made (`generator runs`) and those
+taken from what was kept (`generator runs kept`).
+
+What a package's generators wrote over all its files, when they reported
+nothing, is kept besides, its files' mappings with them, under the
+package's front key (#471, #1241):
+the generators it can see, its inputs, how its files are parsed (target,
+profile, features, the generators' attributes), each file's path and its
+text with every function body the description does not read left out, and
+the front keys of the packages it depends on. A build whose package has
+the same front key — another project using the dependency, the same one
+again, or one whose edits are all inside such bodies — takes what was kept
+and neither describes the package's declarations nor parses its files for
+them: a file's print is kept by its text, so only a file that changed is
+parsed, for its print. A mapping points into an input file, whose text is
+in the key, so an edit elsewhere leaves it where it was. The description
+binds declarations without their bodies, so what it reads is outside
+them; a body is left out of the print only where what the declaration is
+cannot depend on it, so these are kept in: a function's `=> e` with no
+return type written (its type is `e`'s), the body of a declaration whose
+signature says `some`, of a `const` or `comptime` one, and an accessor of a
+property whose type is not written.
+Comments and spacing outside those bodies are in the print, as the
+description gives types and values as written. `sable build --timings`
+counts the files parsed for the generators (`generator files parsed`) and
+the packages described (`generator packages described`), and splits
+`generate` into reading the files, the key (`generate: key`), parsing,
+describing, compiling the programs and running them. With
+`SABLE_CHECK_GENERATOR_KEYS=1` a package whose output was kept is
+described anyway, and a description other than the one kept with it is
+an error: the tests of the cache run with it, so a print that missed
+something the description reads shows there. The standard library's
+generators (`LibraryGenerators`) are kept as a package's are, so a build
+with nothing new to generate does not compile them.
+
+The language server keeps a package's runs for the life of its process, by
+the same key, and writes them to no disk (the standard library's it reads
+and writes as a build does): typing in a function body never runs a
+generator, and typing in a declaration runs only the runs it is in.
 
 Generators run in the SIL interpreter. They are slower than compiled code
 would be, but this affects only the build. What the generator writes is
@@ -320,15 +439,6 @@ compiled and optimised like any other source, so the program is as fast as if
 the code had been written by hand. Interpreting is also what makes §8.5
 possible: the interpreter gives a generator only what the rules allow, so a
 dependency's generator cannot touch the machine it runs on.
-
-What the standard library's own generators gave is kept in `$SABLE_HOME/cache`
-besides, with the compiler's other records of its library, so a build with
-nothing new to generate does not compile them. So is what a package's
-generators wrote over all its files, when they reported nothing: keyed by
-the generators, the package's files and inputs, and the same of the packages
-it depends on, so a build given the same — another project using the
-dependency, or the same one again — neither runs them nor parses the package's
-files for them (docs/05 §5.4, #471).
 
 A loose file (`sable run file.sb`) has no package, so it has no generators but
 the standard library's.

@@ -320,8 +320,14 @@ classes between those too (from 16 bytes, steps of at most a quarter above
 64), an array grown by appending starting at 32 bytes; each class has 64 KiB slabs of its own, mapped from the system aligned to
 their size, which count the blocks they have out and are unmapped when that
 reaches zero (but for one each class keeps): memory a program once held in
-small objects goes back to the system. `SABLE_STATS` reports the slabs held,
-the most held, and those given back. The compiler warns (S3460) of classes
+small objects goes back to the system. Each thread allocates from and frees
+to free blocks of its own without a lock, as many as it has lately needed
+of a class up to 64 KiB, and takes more from a slab it owns, which no other
+thread takes blocks from, so that objects of different threads share no
+cache line; a block freed on another thread goes back to its slab under the
+class's lock, held for a few instructions a slab, and a thread lets go of
+what it holds as it ends or runs out of work (#1250). `SABLE_STATS` reports
+the slabs held, the most held, and those given back. The compiler warns (S3460) of classes
 that hold one another strongly: the type-level strong-reference graph's
 cycles through two or more classes, broken by a `weak` or `unowned` field.
 

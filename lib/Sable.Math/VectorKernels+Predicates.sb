@@ -618,24 +618,31 @@ fn anyTestOf<T: SIMDScalar>(_ x: T[:], _ destination: inout Bool[], _ test: Numb
         checkRoom(destination.count, count)
     }
 
-    let zero = SIMD<T, 16>()
+    if mode == .Into && count >= 16 {
+        // Each vector's answers as sixteen bytes, 0 or 1, written at once
+        // over sixteen Bools; the last vector's from count - 16 on.
+        let yes = SIMD<U8, 16>(repeating: 1)
+        let no = SIMD<U8, 16>()
+        destination.withMutablePointer { start in
+            var i = 0
+            while i < count {
+                let at = count - i < 16 ? count - 16 : i
+                let passed = anyTestLanes(SIMD<T, 16>.load(from: x, at: at), test)
+                unsafe {
+                    start.storeBytes(of: SIMD.select(passed, yes, no), byteOffset: at)
+                }
+
+                i += 16
+            }
+        }
+
+        return false
+    }
+
     var i = 0
     while i < count {
         let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
-        let finite = (a - a).lanesEqual(zero)
-        let real = a.lanesEqual(a)
-        let passed = match test {
-            case .NaN              => ~real
-            case .Finite           => finite
-            case .Infinite         => ~finite & real
-            case .PositiveInfinity => ~finite & a.lanesGreater(than: zero)
-            case .NegativeInfinity => ~finite & a.lanesLess(than: zero)
-            case .Zero             => a.lanesEqual(zero)
-            case .RealNumber       => real
-            case .Canonical        => SIMDMask(repeating: true)
-            case _                 => SIMDMask<16>()
-        }
-
+        let passed = anyTestLanes(a, test)
         let valid = count - i < 16 ? count - i : 16
         if answered(passed.bits, valid, i, &destination, mode) {
             return mode == .Any
@@ -645,6 +652,25 @@ fn anyTestOf<T: SIMDScalar>(_ x: T[:], _ destination: inout Bool[], _ test: Numb
     }
 
     return undecided(false, mode)
+}
+
+/// Which lanes pass a test of any element type.
+@inline(always)
+fn anyTestLanes<T: SIMDScalar>(_ a: SIMD<T, 16>, _ test: NumberTest) -> SIMDMask<16> {
+    let zero = SIMD<T, 16>()
+    let finite = (a - a).lanesEqual(zero)
+    let real = a.lanesEqual(a)
+    return match test {
+        case .NaN              => ~real
+        case .Finite           => finite
+        case .Infinite         => ~finite & real
+        case .PositiveInfinity => ~finite & a.lanesGreater(than: zero)
+        case .NegativeInfinity => ~finite & a.lanesLess(than: zero)
+        case .Zero             => a.lanesEqual(zero)
+        case .RealNumber       => real
+        case .Canonical        => SIMDMask(repeating: true)
+        case _                 => SIMDMask<16>()
+    }
 }
 
 /// The tests of floats: by comparisons, and by the sign bit or the exponent

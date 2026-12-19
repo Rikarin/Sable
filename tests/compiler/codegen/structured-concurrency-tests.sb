@@ -616,6 +616,120 @@ fn main() async {
     box.task = b
     print("main ends")
 }
+//=== a-task-that-has-ended-lets-go-of-its-body
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+// An object keeping the task that serves it, whose body holds the object:
+// once the body has run, the task lets go of it and what it captured, so
+// the two do not keep each other (#1243).
+module Test
+import Sable.Concurrency
+
+@immutable
+final class Holder {
+    let task: Mutex<Task<Int>?> = Mutex(none)
+    let name = "held"
+
+    deinit { print("holder gone") }
+
+    init() {
+        let t = Task.spawn { return self.name.count }
+        task.withLock { $0 = t }
+    }
+}
+
+@main
+fn main() async {
+    let holder = Holder()
+    if let t = holder.task.withLock({ $0 }) {
+        print(await t.value)
+    }
+}
+//=== a-task-dropped-as-the-program-ends-lets-go-of-its-cancellation-handlers
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+// A task left waiting inside 'withTaskCancellationHandler' as the program
+// ends is dropped: the handler it installed is let go of with it, and not
+// run, and what the handler captured goes (#1247).
+module Test
+final class Noisy {
+    deinit { print("captured gone") }
+}
+
+@main
+fn main() async {
+    let gate = WaitList()
+    _ = Task.spawn {
+        let noisy = Noisy()
+        await withTaskCancellationHandler(operation: {
+            await gate.park()
+        }, onCancel: {
+            _ = noisy
+            print("handler ran")
+        })
+    }
+    await Task.yield()
+    print("main ends")
+}
+//=== a-task-dropped-while-a-call-has-a-range-of-an-array-lets-go-of-the-array
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+// A task left waiting in a call given a range of an array ('&xs[a..<b]')
+// as the program ends is dropped: the range is given back to the array,
+// which goes with its frame, as do a range of that range and one of an
+// object's array (#1248).
+module Test
+final class Noisy {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("\(name) gone") }
+}
+
+final class Holder {
+    var bytes: U8[] = [1, 2, 3, 4]
+    deinit { print("holder gone") }
+}
+
+fn wait<T>(_ range: inout T[:], _ gate: WaitList) async {
+    await gate.park()
+    print("woke with \(range.count)")
+}
+
+fn waitWithin(_ range: inout U8[:], _ gate: WaitList) async {
+    await wait(&range[1..<2], gate)
+}
+
+fn local(_ gate: WaitList) async {
+    var noisy = [Noisy("first"), Noisy("second"), Noisy("third")]
+    await wait(&noisy[0..<2], gate)
+    print(noisy.count)
+}
+
+fn parameter(_ bytes: inout U8[], _ gate: WaitList) async {
+    await waitWithin(&bytes[0..<3], gate)
+}
+
+fn field(_ holder: Holder, _ gate: WaitList) async {
+    await wait(&holder.bytes[1..<3], gate)
+}
+
+@main
+fn main() async {
+    let gate = WaitList()
+    _ = Task.spawn {
+        await local(gate)
+    }
+    _ = Task.spawn {
+        var bytes: U8[] = [1, 2, 3, 4]
+        await parameter(&bytes, gate)
+        print(bytes.count)
+    }
+    _ = Task.spawn {
+        await field(Holder(), gate)
+    }
+    await Task.yield()
+    print("main ends")
+}
 //=== reading-an-async-let-whose-child-may-throw-needs-try
 //@ run: check
 module Test

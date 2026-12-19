@@ -234,3 +234,222 @@ fn main() {
 module App
 
 public fn origin() -> String { return "none" }
+//=== an-always-generator-runs-for-the-packages-with-files-alone
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// An 'always: true' generator runs for each package that can see it and
+// has a module to write into (#1244): for 'app', and not for 'gen', a
+// package of generators alone with no file, where what it writes would
+// have no module to go in (S3234).
+cd app
+sable check -q
+files target/generated
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "1.0.0" }
+//--- gen/generators/helpers.sb
+module Helpers
+
+import Sable.Generators
+
+@generator("helpers", always: true)
+fn helpers(_ pkg: Package, into output: inout Output) {
+    output.add(file: "Helpers.sb", "public fn helped() -> String { return \"\(pkg.name)\" }\n")
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.path("gen", "../gen")],
+}
+//--- app/src/main.sb
+module App
+
+fn main() {
+    print(helped())
+}
+//=== a-package-sets-its-generators-step-limit
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A package's manifest sets the steps its generators may take
+// ('generatorStepLimit', #1226). 'spin' counts to 100,000: past a limit of
+// 1,000 it is stopped (S3231), and the error says how many steps it ran and
+// how to raise the limit; with 10,000,000 it writes its file. A limit
+// that is not a whole number of steps from 1 is an error at its field.
+cd app
+sable check -q
+copy edits/raised.sb app/package.sb
+sable check -q
+files target/generated
+copy edits/zero.sb app/package.sb
+sable check -q
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "1.0.0" }
+//--- gen/generators/spin.sb
+module Spin
+
+import Sable.Generators
+
+@generator("spin")
+fn spin(_ d: Declaration, into output: inout Output) {
+    var i = 0
+    while i < 100_000 {
+        i += 1
+    }
+
+    output.add(file: "\(d.name).spin.sb", "extension \(d.name) {\n    static var spun: Int => \(i)\n}\n")
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.path("gen", "../gen")],
+    generatorStepLimit: 1_000,
+}
+//--- app/src/lib.sb
+module App
+
+@spin
+public struct Wheel { }
+//--- edits/raised.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.path("gen", "../gen")],
+    generatorStepLimit: 10_000_000,
+}
+//--- edits/zero.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.path("gen", "../gen")],
+    generatorStepLimit: 0,
+}
+//=== an-import-only-a-generated-file-uses-is-used
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #1170: a file a generator writes beside one is compiled with its
+// imports, and what it names from them is a use. 'unused_import' reports
+// only the import neither file uses, and 'sable fix' removes only that one,
+// leaving a package that still checks.
+cd app
+sable check -q
+sable fix
+file src/lib.sb
+sable check -q
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0" }
+//--- app/src/lib.sb
+module App
+
+// For the generated file: it has the imports of the file it goes beside.
+import Sable.Collections
+import Sable.Text
+
+@shout
+public struct Greeting { }
+//--- app/generators/shout.sb
+module Shout
+
+import Sable.Generators
+
+@generator("shout")
+fn shout(_ d: Declaration, into output: inout Output) {
+    output.add(file: "\(d.name).shout.sb", "extension \(d.name) {\n    public fn shout() -> String {\n        let text = TextBuilder()\n        text.append(\"\(d.name)!\")\n        return text.build()\n    }\n}\n")
+}
+//=== a-doc-examples-declarations-are-given-to-its-generators
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #1210: a declaration a doc example's code starts a generator with is
+// lifted out of the example's test, onto the lines it was written on, and
+// given to the generators as a test file's is, under the example's '#if'
+// where it has one. One that shares a line with other code stays local,
+// and is refused as that.
+cd selfgen
+sable test --doc | grep -o test result: ok. \d+ passed; \d+ failed
+copy {case}/edits/lib.sb {case}/selfgen/src/lib.sb
+sable test --doc
+//--- selfgen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "selfgen", version: "0.1.0" }
+//--- selfgen/generators/page.sb
+module SelfgenGenerators
+
+import Sable.Generators
+
+@generator("page")
+fn page(_ declaration: Declaration, into output: inout Output) {
+    guard let text = declaration.trigger.arguments.first?.string else {
+        output.error("no text")
+        return
+    }
+
+    output.add(file: "\(declaration.name).page.sb", "extension \(declaration.name) {\n    static var text: String => #\"\(text.replacing("\n", with: " "))\"#\n    fn value() -> Int {\n        return 5\n    }\n}\n")
+}
+//--- selfgen/src/lib.sb
+module Selfgen
+
+/// A page.
+///
+/// ```sable
+/// @page("""
+///     <p>@(2 + 3)</p>
+///     """)
+/// final class Five { }
+///
+/// assert(Five.text.contains("2 + 3") && Five().value() == 5)
+/// ```
+public fn marker() -> Int => 1
+
+/// Two, under an '#if'.
+///
+/// ```sable os(macos, linux, windows)
+/// let base = 1
+/// @page("a")
+/// final class First { }
+///
+/// @page("b") final class Second { } // the second
+/// assert(First.text == "a" && Second.text == "b" && First().value() + base == 6)
+/// ```
+public fn twice() -> Int => 2
+//--- selfgen/tests/page-tests.sb
+module SelfgenTests
+
+import Sable.Testing
+import Selfgen
+
+@page("hello")
+final class Hello { }
+
+@test
+fn helloIsGenerated() {
+    expect(Hello.text == "hello")
+    expect(Hello().value() == 5)
+}
+//--- edits/lib.sb
+module Selfgen
+
+/// Not on lines of its own.
+///
+/// ```sable
+/// let x = 1; @page("c") final class Third { }
+/// ```
+public fn thrice() -> Int => 3

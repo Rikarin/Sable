@@ -44,7 +44,7 @@ import Sable.Time
 /// assert(server.takeReceived() == "hello".utf8Bytes())
 /// ```
 public struct TlsServerConnection: Sendable {
-    let options: TlsServerOptions
+    var options: TlsServerOptions
     let random: U8[]
     let keyShares: TlsKeyShare[]
     var state: ServerState = .WaitClientHello
@@ -291,6 +291,10 @@ public struct TlsServerConnection: Sendable {
                 let earlier = transcript
                 transcript.append(contentsOf: message)
                 let hello = try ClientHello.read(&body)
+                if options.keyLog != none && retriedSuite == none {
+                    options.keyLog = options.keyLog!.bound(clientHello: message)
+                }
+
                 if try chosenVersion(hello) == .Tls12 {
                     try answerTls12(hello)
                 } else if try answer(hello, message, earlier) {
@@ -644,6 +648,7 @@ public struct TlsServerConnection: Sendable {
             let early = TlsKeySchedule(suite, preSharedKey: ticket.preSharedKey)
             let secret = early.deriveSecret("c e traffic", transcriptHash: transcriptHash())
             records.quic!.secrets.append(TlsLevelSecret(level: .EarlyData, isOwn: false, secret: secret))
+            options.keyLog?.log("CLIENT_EARLY_TRAFFIC_SECRET", secret)
         }
 
         // Written where it is sent from, each length filled in after.
@@ -696,7 +701,11 @@ public struct TlsServerConnection: Sendable {
         var schedule = TlsKeySchedule(suite, preSharedKey: preSharedKey)
         schedule.advance(sharedSecret: shared)
         let helloHash = transcriptHash()
-        records.useKeys(own: schedule.deriveSecret("s hs traffic", transcriptHash: helloHash), peer: schedule.deriveSecret("c hs traffic", transcriptHash: helloHash))
+        let ownHandshake = schedule.deriveSecret("s hs traffic", transcriptHash: helloHash)
+        let peerHandshake = schedule.deriveSecret("c hs traffic", transcriptHash: helloHash)
+        options.keyLog?.log("CLIENT_HANDSHAKE_TRAFFIC_SECRET", peerHandshake)
+        options.keyLog?.log("SERVER_HANDSHAKE_TRAFFIC_SECRET", ownHandshake)
+        records.useKeys(own: ownHandshake, peer: peerHandshake)
 
         // Each message written in the flight, its lengths filled in after,
         // and then added to the transcript.
@@ -787,9 +796,15 @@ public struct TlsServerConnection: Sendable {
 
         let finishedHash = transcriptHash()
         schedule.advance()
-        clientApplicationSecret = schedule.deriveSecret("c ap traffic", transcriptHash: finishedHash)
-        exporterSecret = schedule.deriveSecret("exp master", transcriptHash: finishedHash)
-        records.useOwnKey(schedule.deriveSecret("s ap traffic", transcriptHash: finishedHash))
+        let clientSecret = schedule.deriveSecret("c ap traffic", transcriptHash: finishedHash)
+        let serverSecret = schedule.deriveSecret("s ap traffic", transcriptHash: finishedHash)
+        let exporter = schedule.deriveSecret("exp master", transcriptHash: finishedHash)
+        clientApplicationSecret = clientSecret
+        exporterSecret = exporter
+        options.keyLog?.log("CLIENT_TRAFFIC_SECRET_0", clientSecret)
+        options.keyLog?.log("SERVER_TRAFFIC_SECRET_0", serverSecret)
+        options.keyLog?.log("EXPORTER_SECRET", exporter)
+        records.useOwnKey(serverSecret)
         self.schedule = schedule
         return true
     }

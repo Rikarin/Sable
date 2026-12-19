@@ -172,7 +172,7 @@ inline; anything else is boxed on the heap with ARC. This is Swift's layout and
 the three-word threshold is the right one empirically.
 
 **Variable-size types cannot be existentials.** An `@inline_layout` struct with
-a `T[>..]` field has no statically known size, so it cannot go in the inline
+a `T[]` field has no statically known size, so it cannot go in the inline
 buffer and cannot be boxed without copying to a fixed layout. This is a
 restriction the programmer sees as a diagnostic, and it is the price of Pillar 5.
 
@@ -456,12 +456,12 @@ struct Box<T: ~Copyable> { private var value: T }
 
 `~Copyable` lifts the requirement; it does not ask for its opposite. A
 function, type or extension whose parameter says it takes copyable types as
-well: `extension<Element: ~Copyable> Element[>..]` gives its members to an
-`Int[>..]` as to a `File[>..]`. An extension of a named type says it of the
+well: `extension<Element: ~Copyable> Element[]` gives its members to an
+`Int[]` as to a `File[]`. An extension of a named type says it of the
 type's own parameter, `extension Box where T: ~Copyable`, which the type must
 already let be move-only (S3203). Of two members alike, one in an extension
 that says `~Copyable` and one in an extension that says nothing of it
-(`extension<Element> Element[>..]` beside the first, or `extension Box`
+(`extension<Element> Element[]` beside the first, or `extension Box`
 beside `extension Box where T: ~Copyable`), a call on a copyable element
 takes the second, which asks more of it, and a call on a move-only one the
 first, written for it.
@@ -766,9 +766,7 @@ members, not conformances — SYNTAX.md §11):
   anywhere, `insert(_:at:)` and `remove(at:)`, moving every element after
   the place up or down one. It is an array literal's type where nothing
   asks for another, so `var a = [8, 9]` can `append`; one that must not
-  change is a `let`. `T[>..]` and `T[>..<]` are its old spellings, read as
-  it until the pinned release reads `T[]` so; `sable fix --warn
-  old_array_spelling` rewrites them (docs/02 §2.5).
+  change is a `let`.
 - **The rest of editing in the middle** is `T[]`'s too
   (Array+Editing.sb): `insert(contentsOf:at:)`, `removeAll(where:)`,
   `retain(where:)`, `dedup()`, `truncate(to:)`, `drain`,

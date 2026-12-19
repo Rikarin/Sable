@@ -772,7 +772,7 @@ escaped and non-ASCII text, empty elements, nested sequences, a
 map, a date and a UUID; Sable writes a float as .NET's `XmlConvert` does
 (`3`, `1E-07`). Its head says how to make it again. Not compared, as the
 two map them differently: a union with a tag (`xsi:type` in .NET), and
-`byte[]`, base64 in .NET, where Sable's `U8[>..]` is a sequence of numbers
+`byte[]`, base64 in .NET, where Sable's `U8[]` is a sequence of numbers
 (`List<byte>` stands in for it).
 
 ## json: JSONTestSuite

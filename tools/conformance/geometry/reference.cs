@@ -190,7 +190,7 @@ var text = new StringBuilder();
 text.Append("module DotNetReference\n\n");
 text.Append($"// What .NET {Environment.Version.Major}'s System.Numerics gives for the inputs, made by\n");
 text.Append("// tools/conformance/geometry/reference.cs: not to be edited.\n\n");
-text.Append("public fn dotNetReference() -> Dictionary<String, F32[>..]> {\n    var table = Dictionary<String, F32[>..]>()\n");
+text.Append("public fn dotNetReference() -> Dictionary<String, F32[]> {\n    var table = Dictionary<String, F32[]>()\n");
 foreach (var name in names) {
     text.Append($"    table[\"{name}\"] = [");
     text.Append(string.Join(", ", table[name].Select(x => {

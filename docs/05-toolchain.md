@@ -501,7 +501,7 @@ a choice. A trap says what the target was called with.
 libFuzzer dictionary of tokens put into inputs whole; `--dict sable` is the
 language's own, from the lexer's tables (`TokenDictionary`), for a target that
 reads its source. `@fuzz(mutator: f)` names a function of the module,
-`f(_ input: U8[:], _ seed: U64) -> U8[>..]`, that makes another input of one:
+`f(_ input: U8[:], _ seed: U64) -> U8[]`, that makes another input of one:
 three inputs in four are its, the others libFuzzer's own. The mutator for Sable
 source edits whole nodes of the syntax tree — replaces one by another that can
 stand there, deletes, copies, trades, wraps or unwraps it — is the

@@ -437,7 +437,7 @@ references that write.
 
 ```sable
 struct Chunk {
-    var items: Node[>..]
+    var items: Node[]
     mutating fn at(_ i: Int) -> Node& { return &self.items[i] }   // roots(0): into self
 }
 
@@ -470,7 +470,7 @@ passed on or returned (S3067).
 
 One that may only be read, `&items[i]` of a `T&` parameter or a `let`, is
 referred to where it is too, and the array is neither copied nor changed:
-`fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }`. The reference
+`fn first<T>(_ items: T[]&) -> T& { return &items[0] }`. The reference
 only reads, and so may anything else meanwhile; changing the variable it is
 rooted in before its last use is S3062. An element of a `T[k]` is where the
 array is, as a field is, and holds nothing.
@@ -515,7 +515,7 @@ many elements as are stored (§ Ranges, "Indexing from the end").
 ```sable
 fn sortAll(_ s: inout Int[:]) { s.sort() }
 
-var xs: Int[>..] = [5, 4, 3, 2, 1]
+var xs: Int[] = [5, 4, 3, 2, 1]
 sortAll(&xs[1..<4])                 // [5, 2, 3, 4, 1]
 xs[^2...].reverse()                 // [5, 2, 3, 1, 4]
 var fixed: Int[] = [1, 2, 3, 4]
@@ -752,7 +752,7 @@ struct Work: Sendable {
 ```sable
 public open class Document: Serializable, Equatable {
     public var title: String
-    private var revisions: Revision[>..] = []
+    private var revisions: Revision[] = []
     public weak var owner: Workspace?
     public unowned let store: Store        // never nil, not retained
 
@@ -919,7 +919,7 @@ Nominal tagged unions with payloads.
 public union Shape {
     Circle(radius: F64)
     Rect(width: F64, height: F64)
-    Poly(points: Vec2[>..])
+    Poly(points: Vec2[])
     Empty
 }
 
@@ -1219,12 +1219,7 @@ An array type has no name to write parameters after, so an extension of every
 array of a kind declares them after the keyword, as a generic function does
 after `fn`:
 
-`T[>..]` and `T[>..<]` are read as `T[]` until the pinned release (the
-compiler that builds compiler/, tools/bootstrap/release.txt) reads `T[]` as
-the heap's array: lib/ and compiler/ write `T[>..]` until then.
-`sable fix --warn old_array_spelling` rewrites both to `T[]`; the lint is off
-by default (S3342). `T[..]` with no capacity is an error (S3422), outside an
-array extension.
+`T[..]` with no capacity is an error (S3422), outside an array extension.
 
 ```sable
 // every array on the heap, whatever its element
@@ -1307,7 +1302,7 @@ or the view traps — an array's first element always does.
 ```sable
 struct Vector3 { var x: F32; var y: F32; var z: F32 }   // 12 bytes, no padding
 
-let points: Vector3[>..] = [Vector3(x: 1, y: 2, z: 3), Vector3(x: 4, y: 5, z: 6)]
+let points: Vector3[] = [Vector3(x: 1, y: 2, z: 3), Vector3(x: 4, y: 5, z: 6)]
 let floats = points.reinterpreted(as: F32.self)        // F32[:], count 6, the same buffer
 let again = floats.reinterpreted(as: Vector3.self)     // and back
 let raw = points.bytes                                 // U8[:], count 24
@@ -1374,7 +1369,7 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   conformances that say two types say nothing, and an overload that fits
   without this is chosen over one that needs it.
 - An argument given for a reference says what the place is of: `first(xs)`, for
-  `fn first<T>(_ items: T[>..]&) -> T` and an `Int[>..]`, makes `T` an `Int`. An
+  `fn first<T>(_ items: T[]&) -> T` and an `Int[]`, makes `T` an `Int`. An
   overload that takes the value is chosen over it.
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
@@ -1473,7 +1468,7 @@ from a `var`, or in a `mutating` method.
 ```sable
 struct Document {
     var text: String
-    lazy var words: String[>..] = text.split(separator: ' ')   // split on the first read
+    lazy var words: String[] = text.split(separator: ' ')   // split on the first read
 }
 ```
 
@@ -1963,7 +1958,7 @@ The type of `T.self` is the metatype `T.Type` (written after a type's name,
 unless the type has a nested type called `Type`). Its one value is the type,
 known where the code is compiled — in generic code, in each instance —
 so it costs nothing: at run time it is the type's metadata, a constant.
-`Int?.Type` and `Int[>..].Type` are the metatypes of compound types. Two
+`Int?.Type` and `Int[].Type` are the metatypes of compound types. Two
 metatypes compare with `==` and `!=`: equal when they are the type of the
 same type, which in generic code is decided for each instance. A `T.Type`
 parameter infers `T`, and a metatype value reaches the type's static
@@ -2081,7 +2076,7 @@ it, and an array of `T` to an array of them; a result of `T.Type` is a
 
 Inside, `T` is a type like any other: `T[].self`, `T?.self` and
 `Box<T>.self` are types made at run time from the one opened, equal to
-the same types written out (`Label[].self`), and `T[>..]` an array of its
+the same types written out (`Label[].self`), and `T[]` an array of its
 values. That is how a generic type is made for a type known only at run
 time:
 
@@ -2852,8 +2847,8 @@ unowned(unsafe) let fast: Node      // no trap, no check
 
 region arena { }                    // scoped bump allocator
 let node = arena.alloc(Node(v: 1))  // a 'Node&' that writes: node.v = 2
-let tokens = arena.alloc(Token[>..]())  // a growable array held in the region
-lex(src, into: &tokens)             // an 'inout Token[>..]': what 'tokens' refers to
+let tokens = arena.alloc(Token[]())  // a growable array held in the region
+lex(src, into: &tokens)             // an 'inout Token[]': what 'tokens' refers to
 fn build(in r: region) -> Node&     // root inferred as 'r'; 'in' is the label
 let tree = build(in: arena)
 return tree.toOwned()               // a 'T&''s value copied out, to outlive the region
@@ -2928,8 +2923,8 @@ let templates = #embed(directory: "templates", matching: "**/*.html")
 for page in templates {                           // [(path: String, text: String)]
     print("\(page.path): \(page.text.count) bytes")
 }
-let logo = #embed("logo.png", bytes: true)       // U8[>..]
-let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: U8[>..])]
+let logo = #embed("logo.png", bytes: true)       // U8[]
+let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: U8[])]
 ```
 
 `#embed` puts files into the program as it is compiled: a file's text is a
@@ -2937,9 +2932,9 @@ let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: 
 `matching:` glob takes (every file without one), are an array of
 `(path: String, text: String)` literals in the ordinal order of their paths,
 each path relative to the directory and written with `/`. With `bytes: true`
-last, a file is its bytes as they are, a `U8[>..]` of literals (a constant,
+last, a file is its bytes as they are, a `U8[]` of literals (a constant,
 in read-only memory), and a directory's files are `(path: String, bytes:
-U8[>..])`: what is not text, images and fonts, is embedded so. In the glob, `*` is
+U8[])`: what is not text, images and fonts, is embedded so. In the glob, `*` is
 any run of characters but `/`, `?` one of them, and `**/` any number of
 directories. Paths are relative to the directory of the file that embeds them,
 and named by string literals. A file that is not there or is not UTF-8 (where

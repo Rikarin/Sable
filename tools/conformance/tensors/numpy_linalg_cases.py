@@ -118,7 +118,7 @@ fn expectClose(_ actual: F64[:], _ expected: F64[:], tolerance: F64 = 1e-9, file
 }}
 
 fn expectClose(_ actual: F32[:], _ expected: F64[:], file: String = #file, line: Int = #line) {{
-    var wide: F64[>..] = []
+    var wide: F64[] = []
     for v in actual {{
         wide.append(F64(v))
     }}
@@ -158,7 +158,7 @@ fn {name}DeterminantInverseAndSolve() {{
     // P A = L U.
     let lu = LUFactorization.factor(a)
     let rows = a.toArray()
-    var permuted: F64[>..] = []
+    var permuted: F64[] = []
     for i in 0..<{n} {{
         for j in 0..<{n} {{
             permuted.append(rows[lu.rowOrder[i] * {n} + j])
@@ -211,9 +211,9 @@ fn {name}QRAndSingularValues() {{
     expect(qr.q.shape == [{m}, {k}] && qr.r.shape == [{k}, {n}])
     expectOrthonormalColumns(qr.q)
     expectClose(Tensor.matmul(qr.q, qr.r).toArray(), a.toArray())
-    let theirs: F64[>..] = {elements(r)}
+    let theirs = {elements(r)}
     let ours = qr.r.toArray()
-    var signed: F64[>..] = []
+    var signed: F64[] = []
     for i in 0..<{k} {{
         let flip = (ours[i * {n} + i] < 0) != (theirs[i * {n} + i] < 0)
         for j in 0..<{n} {{
@@ -246,8 +246,8 @@ for name, a in [(n, a) for n, a in square] + rotations:
 fn {name}Eigenvalues() {{
     let a = {matrix(a)}
     let values = a.eigenvalues()!
-    var real: F64[>..] = []
-    var imaginary: F64[>..] = []
+    var real: F64[] = []
+    var imaginary: F64[] = []
     for v in values {{
         real.append(v.real)
         imaginary.append(v.imaginary)
@@ -255,7 +255,7 @@ fn {name}Eigenvalues() {{
 
     expectClose(real, {elements([v.real for v in values])})
     expectClose(imaginary, {elements([v.imag for v in values])})
-    var real32: F32[>..] = []
+    var real32: F32[] = []
     for v in narrowed(a).eigenvalues()! {{
         real32.append(v.real)
     }}

@@ -38,7 +38,7 @@ bridge between "I want a graph of objects" and "I do not want to pay for a heap"
 ```sable
 fn parse(src: String) -> Ast.Module {
     region arena {                      // reserve, bump, release in one store
-        let tokens = arena.alloc(Token[>..]())    // a Token[>..]& that writes
+        let tokens = arena.alloc(Token[]())    // a Token[]& that writes
         lex(src, into: &tokens)
         return parseModule(tokens, in: arena).toOwned()
     }                                   // whole arena released here
@@ -78,7 +78,7 @@ A `class` is a heap object with identity, a header, and a reference count.
 ```sable
 class Document {
     var title: String
-    private var revisions: Revision[>..]
+    private var revisions: Revision[]
     weak var owner: Workspace?
 }
 ```
@@ -443,7 +443,7 @@ to, until its last use. That is read off the types alone, the same for a
 closure, a requirement and a function of another package.
 
 ```sable
-fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }
+fn first<T>(_ items: T[]&) -> T& { return &items[0] }
 
 var xs = [1, 2]
 let r = first(xs)
@@ -524,7 +524,7 @@ order, with their sizes in the block.
 struct Order {
     id:       U64
     customer: U8[..32]       // inline, bounded at 32 bytes
-    lines:    Line[>..]      // grow-only inline array
+    lines:    Line[]         // growable array
     parent:   Order&<u32>?   // relative reference: 4 bytes, 0 means null
 }
 
@@ -588,7 +588,7 @@ reuse are `BufferPool`'s.
 
 `@inline_layout` is a conformance as well as a layout: every such struct
 conforms to `Sable.Core`'s `InlineLayout`, whose one requirement is
-`static fn fromBytes(_ bytes: U8[>..]) -> Decoded<Self>`, and the compiler
+`static fn fromBytes(_ bytes: U8[]) -> Decoded<Self>`, and the compiler
 writes the body for the struct's layout, as `@derive` writes `==`. Generic
 code asks for it by name (`fn load<T: InlineLayout>(…)`), and `Bytes.of`
 takes only a `T: InlineLayout`.
@@ -596,8 +596,8 @@ takes only a `T: InlineLayout`.
 ### Variant-sized unions
 
 ```sable
-union Shape   { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[>..]) }
-union Shape.. { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[>..]) }
+union Shape   { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[]) }
+union Shape.. { Circle(r: F32), Rect(w: F32, h: F32), Poly(pts: Vec2[]) }
 ```
 
 - **Fixed mode** (`Shape`) reserves the largest payload. Values are indexable
@@ -613,7 +613,7 @@ because the largest node is usually much larger than the median node.
 
 ### The array family
 
-Four spellings, one for each place the elements can be (#1167):
+Four spellings, one for each place the elements can be:
 
 | Type | Meaning | Resizable |
 |---|---|---|
@@ -628,11 +628,7 @@ an array may do is the root and exclusivity rules' (§2.4), whatever the kind:
 a `T[]` moves its elements when it grows, so a reference into one is checked
 as one into any value it owns is.
 
-`T[>..]` and `T[>..<]`, the old spellings of the growable heap arrays, are
-read as `T[]` until the pinned release (tools/bootstrap/release.txt), which
-builds compiler/ against lib/, reads `T[]` so; lib/ and compiler/ write
-`T[>..]` until then, and `sable fix --warn old_array_spelling` (S3342, off by
-default) rewrites them. `T[..]`, an inline capacity left out, is an error
+`T[..]`, an inline capacity left out, is an error
 (S3422) whose fix writes the count of the literal it is given; it is written
 only as an array extension's type, for every inline capacity.
 
@@ -746,8 +742,8 @@ reference into what a value owns (§2.4, "References into what a value
 owns"), held to its root by root inference and to its root's exclusive
 access until its last use.
 
-`String` is `U8[>..]` with a UTF-8 invariant. There is no list type beside
-the growable array: `T[>..]` inserts, removes and replaces runs anywhere
+`String` is `U8[]` with a UTF-8 invariant. There is no list type beside
+the growable array: `T[]` inserts, removes and replaces runs anywhere
 (docs/03 §3.9), as .NET's `List<T>` and Rust's `Vec<T>` do, and is a value,
 as Swift's `Array` is, not a Tier 2 object.
 
@@ -758,13 +754,13 @@ as Swift's `Array` is, not a Tier 2 object.
 ```sable
 @reflectable
 class Scene {                        // Tier 2: identity, observers, reflection
-    private var entities: Entity[>..] // Tier 0 inline array of Tier 0 structs
+    private var entities: Entity[] // Tier 0 inline array of Tier 0 structs
     private let frameArena: region    // Tier 1, reset every frame
 
     fn update(dt: F32) {
         frameArena.reset()                       // one store
         region frame = frameArena {
-            let visible = frame.alloc(Entity&[>..]())   // refs rooted in 'frame'
+            let visible = frame.alloc(Entity&[]())   // refs rooted in 'frame'
             cull(entities, into: visible)             // no allocation, no ARC
             for e in visible { e.step(dt) }           // borrowed, zero retains
         }                                             // released, one store
@@ -879,8 +875,8 @@ runs every test with it set, `--release` too.
    form is simpler to check. *Leaning: a value with a `region` type that cannot
    be stored in Tier 2 storage.*
 2. **COW containers vs inline arrays.** Two growable-array stories is one too
-   many. Can `List<T>` just be `T[>..]` in a Tier 2 box? *Settled: there is
-   no `List<T>`; `T[>..]` has its members, and is a value, not a box
+   many. Can `List<T>` just be `T[]` in a Tier 2 box? *Settled: there is
+   no `List<T>`; `T[]` has its members, and is a value, not a box
    (§2.5, #1168).*
 3. **Does `@inline_layout` compose with generics?** A `Box<T>` where `T` is
    variable-size needs layout to be computed per instantiation. Monomorphisation

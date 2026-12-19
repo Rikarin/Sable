@@ -67,7 +67,7 @@ for (var i = 0; i < moments.Length; i++) {
     output.Append($"        case {i} => OffsetDateTime.of(year: {m.Year}, month: {m.Month}, day: {m.Day}, hour: {m.Hour}, minute: {m.Minute}, second: {m.Second}, nanosecond: {m.Ticks * 100}, offset: UtcOffset.of(seconds: {m.OffsetMinutes * 60})!)!\n");
 }
 output.Append("        case _ => OffsetDateTime.of(year: 1970, month: 1, day: 1, offset: UtcOffset.utc)!\n    }\n}\n\n");
-output.Append("fn cases() -> PatternCase[>..] {\n    return [\n");
+output.Append("fn cases() -> PatternCase[] {\n    return [\n");
 var count = 0;
 for (var i = 0; i < moments.Length; i++) {
     var m = moments[i];

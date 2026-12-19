@@ -637,7 +637,7 @@ requirement changes the value there. A protocol's subscript requirement,
 of its indices is, and set as a mutating method of its indices and the new value: the table's entries hold its getter, and its setter for one `{ get set }`, in its
 place among the protocol's requirements; a settable property's setter is an entry after its getter.
 
-An array of a type parameter's values (`T[]`, `T[>..]`, `T[>..<]`) is a
+An array of a type parameter's values (`T[]`) is a
 buffer of them, as any array is: its object metadata — the element's size,
 and its copy and destroy — is made at run time from the element's type
 metadata (`sable_array_metadata`), once per element type, and the
@@ -920,7 +920,7 @@ it is a type (`where T == Int`), and that it is the same as another (`where A
 == B`); any number of them together. The template of one that names a type is
 made of that instance, `Box<Int>` or `Two<B, B>`, as every instance that
 conforms is one. What a record cannot ask — something of an associated type
-(`where T.Item == Int`), a type made of another argument (`where A == B[>..]`),
+(`where T.Item == Int`), a type made of another argument (`where A == B[]`),
 a generic protocol, a class — an instance made at run time does not conform
 by; one whose type arguments are known as it is compiled does, a `Box<any
 R>` among them, which meets `where T: R` as an `any R` is taken for an `R`.
@@ -1040,7 +1040,7 @@ the order their names have, with a member said twice once
 (`sable_union_type`), and a value goes in, and is asked which it holds, by
 the member's metadata (`union_inject`, `union_case_metadata`,
 `union_case_payload`). An **array, slice or optional** of type parameters
-given where a conformance is required (`xs.map` of a `T[>..]`) has the
+given where a conformance is required (`xs.map` of a `T[]`) has the
 template table of the extension that conforms it ("Arrays, slices and
 optionals", above); so has a structural union of errors, known by `|`, whose
 entries ask which case a value holds and call the case's own.
@@ -2232,7 +2232,7 @@ what to measure; without one, its whole body is timed:
 ```sable ignore
 @bench(arguments: [64, 65536], tags: ["hash"])
 fn digest(_ b: Bencher, _ size: Int) {
-    let bytes = U8[>..](repeating: 7, count: size)
+    let bytes = U8[](repeating: 7, count: size)
     b.bytesPerIteration = size
     let last = b.iterate { Sha256.hash(bytes) }
     b.check("\(last.bytes[0])")
@@ -2360,7 +2360,7 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   `__snapshots__/<file>.<test>.<name>.snap` beside the test's file.
   SABLE_UPDATE_SNAPSHOTS=1 (`sable test --bless`) writes it; one that is not
   there is a failure.
-- `forAll { (xs: Int[>..]) in … }` tries a body with a hundred arbitrary values,
+- `forAll { (xs: Int[]) in … }` tries a body with a hundred arbitrary values,
   small to large, the same each run unless a seed is given (docs/05 §5.1), and
   shows the simplest it does not hold of, with the seed that makes it again. A value is made from `Choices`, numbers drawn at random
   and kept; a failing one is shrunk by its choices rather than its value (as
@@ -4569,7 +4569,7 @@ provider.withScope { scope in
   also registered: as itself or `as:` what it conforms to, under `key:`. A
   generic type is registered for every type it is asked for as. Nothing is
   called through reflection.
-- **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` and `T[>..]` (every
+- **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` (every
   registration), `T?`, `@keyed(key)`, and a default value for what is not
   registered. Anything else is an error where the parameter is (S3232).
 - **`@container`** (the same) is a Sendable struct or class. It has the
@@ -4660,7 +4660,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
-| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[>..]`, as above |
+| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[]`, as above |
 | `Named`, `Keyed` | `key:` |
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
 | `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |
@@ -5925,7 +5925,7 @@ unsafe fn inflate(_ into: RawPtr<U8>, _ intoLength: RawPtr<CUnsignedLong>, _ fro
 fn version() -> CStr
 
 /// The bytes as zlib packs them.
-public fn compressed(_ bytes: U8[:]) throws(ZlibError) -> U8[>..] {
+public fn compressed(_ bytes: U8[:]) throws(ZlibError) -> U8[] {
     return try filled(Int(bound(CUnsignedLong(bytes.count)))) { (into: RawPtr<U8>, length: RawPtr<CUnsignedLong>) -> CInt in
         return bytes.withPointer { (from: RawPtr<U8>) -> CInt in
             unsafe {
@@ -5936,7 +5936,7 @@ public fn compressed(_ bytes: U8[:]) throws(ZlibError) -> U8[>..] {
 }
 
 /// The bytes zlib packed, 'length' of them at most.
-public fn decompressed(_ bytes: U8[:], upTo length: Int) throws(ZlibError) -> U8[>..] {
+public fn decompressed(_ bytes: U8[:], upTo length: Int) throws(ZlibError) -> U8[] {
     return try filled(length) { (into: RawPtr<U8>, length: RawPtr<CUnsignedLong>) -> CInt in
         return bytes.withPointer { (from: RawPtr<U8>) -> CInt in
             unsafe {
@@ -5947,8 +5947,8 @@ public fn decompressed(_ bytes: U8[:], upTo length: Int) throws(ZlibError) -> U8
 }
 
 // Room for a C function to fill, which says how much of it it filled.
-fn filled(_ room: Int, _ fill: (RawPtr<U8>, RawPtr<CUnsignedLong>) -> CInt) throws(ZlibError) -> U8[>..] {
-    var bytes = U8[>..](repeating: 0, count: room)
+fn filled(_ room: Int, _ fill: (RawPtr<U8>, RawPtr<CUnsignedLong>) -> CInt) throws(ZlibError) -> U8[] {
+    var bytes = U8[](repeating: 0, count: room)
     var length = CUnsignedLong(room)
     let code = bytes.withMutablePointer { (into: RawPtr<U8>) -> CInt in
         return Memory.withPointer(to: &length) { (place: RawPtr<CUnsignedLong>) -> CInt in fill(into, place) }
@@ -5974,7 +5974,7 @@ functions up. `InteropTests` builds and runs the example as it stands here.
 
 What holds it together:
 
-- **C's buffers are arrays.** `T[>..](adopting:count:release:context:)` makes
+- **C's buffers are arrays.** `T[](adopting:count:release:context:)` makes
   an array of plain values of memory C allocated, nothing copied, which owns
   it from then on: its last release calls `release(context)`.
   `withForeignArray` lends C's memory as an array for a call, nothing released
@@ -6042,7 +6042,7 @@ unsafe fn present(_ pixels: RawPtr<U8>, _ count: I32, _ width: I32)
 
 let width = 64
 let height = 48
-var pixels: U8[>..] = U8[>..](repeating: 0, count: width * height * 4)
+var pixels: U8[] = U8[](repeating: 0, count: width * height * 4)
 var frames = 0
 
 fn paint() {

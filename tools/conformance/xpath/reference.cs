@@ -145,7 +145,7 @@ output.Append("""
     // tools/conformance/xpath/reference.cs: do not change it by hand.
 
     /// The documents the cases are evaluated at.
-    public let xpathDocuments: String[>..] = [
+    public let xpathDocuments: String[] = [
 
     """);
 foreach (var document in documents) {
@@ -156,7 +156,7 @@ output.Append("""
     ]
 
     /// Each case: the document's index, the expression, and what it gives.
-    public let xpathCases: (Int, String, String)[>..] = [
+    public let xpathCases: (Int, String, String)[] = [
 
     """);
 foreach (var (index, expression) in cases) {

@@ -7,7 +7,7 @@
 // holding the value's bytes, copied on write. The bytes are the layout the
 // compiler describes for the runtime: the fixed-size fields first, packed,
 // then each variable-size field in declaration order — a bounded array's
-// count in the fewest bytes its bound needs, a grow-only one's as a LEB128
+// count in the fewest bytes its bound needs, an unbounded one's as a LEB128
 // varint, then the elements; a relative reference a signed offset from its
 // own address, 0 for null. Nothing in it is an absolute pointer, so the
 // bytes are the value wherever they are copied to.

@@ -1089,7 +1089,9 @@ def missing(requirements):
     compiler links `-fsanitize=fuzzer`, as `sable fuzz` asks: Apple's has no
     libFuzzer, and Ubuntu's clang has it with libclang-rt-<n>-dev), or
     `sanitizers` (what it links with `-fsanitize=address,undefined` runs, as
-    `sable fuzz --replay` needs). Two
+    `sable fuzz --replay` needs), or `llvm:<symbol>` (the sable-llvm the
+    compiler loads exports the symbol: a function of tools/llvm/shim.cpp a
+    release of the library may not have yet, #1233). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1120,6 +1122,11 @@ def missing(requirements):
             continue
         elif kind == "lldb":
             problem = lldb_problem(value == "python")
+            if problem:
+                return f"{need} ({problem})"
+            continue
+        elif kind == "llvm" and value:
+            problem = llvm_problem(value)
             if problem:
                 return f"{need} ({problem})"
             continue
@@ -1229,6 +1236,38 @@ def sanitizers_problem():
 
 
 @functools.cache
+def llvm_problem(symbol):
+    """Why the sable-llvm the compiler loads does not export the symbol, or
+    None: the library is looked for where the compiler looks
+    (compiler/src/CodeGen/LlvmLibrary.sb): $SABLE_LLVM_LIBRARY, beside
+    $SABLE, then $SABLE_HOME/llvm/<the pinned version>/, and its bytes are
+    searched for the symbol's name, which its export table holds."""
+    names = {"win32": "sable-llvm.dll", "darwin": "sable-llvm.dylib"}
+    name = names.get(sys.platform, "sable-llvm.so")
+    candidates = []
+    if os.environ.get("SABLE_LLVM_LIBRARY"):
+        candidates.append(os.environ["SABLE_LLVM_LIBRARY"])
+    sable = os.environ.get("SABLE") or default_sable()
+    if sable:
+        candidates.append(os.path.join(os.path.dirname(os.path.realpath(sable)), name))
+    version = None
+    pin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llvm", "release.txt")
+    if os.path.isfile(pin):
+        with open(pin, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("version "):
+                    version = line.split()[1]
+    home = os.environ.get("SABLE_HOME") or os.path.join(os.path.expanduser("~"), ".sable")
+    if version:
+        candidates.append(os.path.join(home, "llvm", version, name))
+    for path in candidates:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                found = symbol.encode() in f.read()
+            return None if found else f"{os.path.basename(path)} has no {symbol}"
+    return f"no {name} found"
+
+
 def target_problem(triple, links=False):
     """Why the C compiler (CC or clang) cannot write an object for a triple
     here, or with `links` a program, or None: which targets it has is how it

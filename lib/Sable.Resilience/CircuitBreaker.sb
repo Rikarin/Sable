@@ -111,7 +111,7 @@ public struct CircuitBreakerOptions<T>: Sendable {
 @immutable
 public final class CircuitBreakerControl: Sendable {
     let isolated: Atomic<Bool>
-    let breakers: Mutex<(any CircuitHandle)[]>
+    let breakers: Mutex<BreakerCircuit[]>
 
     public init() {
         isolated = Atomic(false)
@@ -126,7 +126,7 @@ public final class CircuitBreakerControl: Sendable {
                 return .Isolated
             }
 
-            let first = breakers.withLock { (all: inout (any CircuitHandle)[]) in all.isEmpty ? none : all[0] }
+            let first = breakers.withLock { (all: inout BreakerCircuit[]) in all.isEmpty ? none : all[0] }
             if let breaker = first {
                 return breaker.circuitState
             }
@@ -151,15 +151,40 @@ public final class CircuitBreakerControl: Sendable {
         }
     }
 
-    fn attach(_ breaker: any CircuitHandle) {
+    fn attach(_ breaker: BreakerCircuit) {
         breakers.withLock { $0.append(breaker) }
     }
 }
 
-// A breaker as its control sees it.
-protocol CircuitHandle: Sendable {
-    var circuitState: CircuitState { get }
-    fn reset()
+// A breaker as its control sees it: its state and clock, and not its
+// options, which hold the control, so that the two do not keep each other.
+@immutable
+final class BreakerCircuit: Sendable {
+    let state: Mutex<BreakerState>
+    let clock: ElapsedClock
+
+    init(_ clock: ElapsedClock) {
+        self.clock = clock
+        state = Mutex(BreakerState())
+    }
+
+    var circuitState: CircuitState {
+        get {
+            let now = clock.elapsed()
+            return state.withLock { (s: inout BreakerState) in
+                // An open circuit whose break is over lets the next call try.
+                if s.circuit == .Open && now >= s.openUntil {
+                    return .HalfOpen
+                }
+
+                return s.circuit
+            }
+        }
+    }
+
+    fn reset() {
+        state.withLock { $0 = BreakerState() }
+    }
 }
 
 // The calls of a stretch of the sampling duration.
@@ -220,36 +245,16 @@ struct BreakerState {
 }
 
 @immutable
-final class CircuitBreakerStrategy<T>: CircuitHandle {
+final class CircuitBreakerStrategy<T> {
     let options: CircuitBreakerOptions<T>
-    let state: Mutex<BreakerState>
-    let clock: ElapsedClock
+    let circuit: BreakerCircuit
 
     init(_ options: CircuitBreakerOptions<T>, _ clock: ElapsedClock) {
         self.options = options
-        self.clock = clock
-        state = Mutex(BreakerState())
+        circuit = BreakerCircuit(clock)
         if let control = options.control {
-            control.attach(self)
+            control.attach(circuit)
         }
-    }
-
-    var circuitState: CircuitState {
-        get {
-            let now = clock.elapsed()
-            return state.withLock { (s: inout BreakerState) in
-                // An open circuit whose break is over lets the next call try.
-                if s.circuit == .Open && now >= s.openUntil {
-                    return .HalfOpen
-                }
-
-                return s.circuit
-            }
-        }
-    }
-
-    fn reset() {
-        state.withLock { $0 = BreakerState() }
     }
 
     fn execute(_ next: @escaping @Sendable async () throws -> T, _ context: PipelineContext<T>) async throws -> T {
@@ -259,10 +264,10 @@ final class CircuitBreakerStrategy<T>: CircuitHandle {
             }
         }
 
-        let now = clock.elapsed()
+        let now = circuit.clock.elapsed()
         // Whether this call is the half-open circuit's try; the time left
         // where the call is refused.
-        let (probe, refused) = state.withLock { (s: inout BreakerState) -> (Bool, Duration?) in
+        let (probe, refused) = circuit.state.withLock { (s: inout BreakerState) -> (Bool, Duration?) in
             match s.circuit {
                 case .Closed => {
                     return (false, none)
@@ -298,8 +303,8 @@ final class CircuitBreakerStrategy<T>: CircuitHandle {
         let outcome = await capture(next)
         let failed = options.handles.test(outcome)
         let cancelled = outcome.error is CancellationError
-        let after = clock.elapsed()
-        let event = state.withLock { (s: inout BreakerState) -> String? in
+        let after = circuit.clock.elapsed()
+        let event = circuit.state.withLock { (s: inout BreakerState) -> String? in
             if probe {
                 s.probing = false
                 if cancelled {

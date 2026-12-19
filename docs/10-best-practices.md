@@ -195,7 +195,7 @@ fn main() {
     print(describe(Strip(length: 4))) // area 2.0
 
     // Here the types do differ.
-    let mixed: (any Shape)[>..] = [Square(side: 2), Strip(length: 4)]
+    let mixed: (any Shape)[] = [Square(side: 2), Strip(length: 4)]
     print(mixed.map { $0.area() }) // [4.0, 2.0]
 }
 ```
@@ -254,7 +254,7 @@ module Walks
 final class Element {
     let name: String
     weak var parent: Element? = none
-    private var children: Element[>..] = []
+    private var children: Element[] = []
 
     init(_ name: String) {
         self.name = name
@@ -363,7 +363,7 @@ fn double(_ values: inout Int[:]) {
 }
 
 fn main() {
-    var xs: Int[>..] = [1, 2, 3, 4]
+    var xs: Int[] = [1, 2, 3, 4]
     print(sum(xs[1...])) // 9
     double(&xs[..<2])
     print(xs) // [2, 4, 3, 4]
@@ -426,8 +426,8 @@ module Constants
 
 import Sable.Collections
 
-const fn squares(_ count: Int) -> Int[>..] {
-    var made: Int[>..] = []
+const fn squares(_ count: Int) -> Int[] {
+    var made: Int[] = []
     for i in 0..<count {
         made.append(i * i)
     }
@@ -528,7 +528,7 @@ async fn main() {
     async let b = cache.size("abc")
     print(await a + await b) // 500
 
-    let numbers: Int[>..] = [1, 2, 3, 4]
+    let numbers: Int[] = [1, 2, 3, 4]
     print(numbers.parallel.map { $0 * $0 }.sum()) // 30
 }
 ```
@@ -594,7 +594,7 @@ function's is: return a value from it.
 | `IDisposable`, `using` | `@noncopy` with `deinit`, `using let` | no call to forget |
 | `IEnumerable<T>` with `yield` | `some Sequence<T>` with `yield` | `any Sequence<T>` is boxed |
 | `Span<T>` | `T[:]` | may be stored: it shares the buffer |
-| `List<T>` as a parameter | `T[:]`, or `inout T[>..]` to add to it | an array is a value: assigning it gives a copy |
+| `List<T>` as a parameter | `T[:]`, or `inout T[]` to add to it | an array is a value: assigning it gives a copy |
 | `interface` parameter | `some P` | `any P` is the boxed one |
 | abstract class and `switch` on type | `union` and `match` | |
 | `Try…(out T)` | `T?`, or `throws(E)` | |

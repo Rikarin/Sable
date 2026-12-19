@@ -105,7 +105,7 @@ mandate:
 @inline_layout
 struct Order {
     id:     U64
-    lines:  Line[>..]        // grow-only inline array, capacity in the block
+    lines:  Line[]           // growable array, capacity in the block
     note:   U8[..64]         // inline string, bounded
     parent: Order&<u32>?     // relative reference, 4 bytes, 0 == null
 }

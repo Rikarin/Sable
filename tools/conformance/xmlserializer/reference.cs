@@ -63,7 +63,7 @@ module XmlSerializerReference
 // tools/conformance/xmlserializer/reference.cs: do not change it by hand.
 
 /// Each case: its name, the value as one line, and the value indented.
-public let xmlSerializerCases: (String, String, String)[>..] = [
+public let xmlSerializerCases: (String, String, String)[] = [
 
 """);
 
@@ -152,7 +152,7 @@ public class Texts {
 }
 
 public class Blob {
-    // A U8[>..] is a sequence of numbers in Sable, not bytes (byte[], base64).
+    // A U8[] is a sequence of numbers in Sable, not bytes (byte[], base64).
     [XmlArrayItem("item")] public List<byte> data = [];
 }
 

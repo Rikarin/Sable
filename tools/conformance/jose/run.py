@@ -111,7 +111,7 @@ def cookbook(root, left):
         "public struct SignedCase: Debug {",
     ]
     for name in ["section", "keys", "algorithms", "payload", "compact", "json", "flattened"]:
-        kind = "String?" if name in ("compact", "flattened") else ("String[>..]" if name in ("keys", "algorithms") else "String")
+        kind = "String?" if name in ("compact", "flattened") else ("String[]" if name in ("keys", "algorithms") else "String")
         out.append(f"    public let {name}: {kind}")
     out += ["    public let isReproducible: Bool\n", "    public fn debugDescription() -> String => section", "}\n"]
     for name, file in [
@@ -120,7 +120,7 @@ def cookbook(root, left):
         ("encryptionKey", "3_6.symmetric_key_encryption"),
     ]:
         out.append(f"public let {name} = {raw(compact(load(os.path.join(root, 'jwk', file + '.json'))))}\n")
-    out.append("public let signed: SignedCase[>..] = [")
+    out.append("public let signed: SignedCase[] = [")
     for file in sorted(glob.glob(os.path.join(root, "jws", "*.json"))) + [os.path.join(root, "curve25519", "jws.json")]:
         document = load(file)
         section = os.path.basename(file).split(".")[0].replace("_", ".")
@@ -144,14 +144,14 @@ def cookbook(root, left):
         "public struct EncryptedCase: Debug {",
     ]
     for name, kind in [
-        ("section", "String"), ("keys", "String[>..]"), ("plaintext", "String"), ("compact", "String?"), ("json", "String"),
+        ("section", "String"), ("keys", "String[]"), ("plaintext", "String"), ("compact", "String?"), ("json", "String"),
         ("flattened", "String?"),
     ]:
         out.append(f"    public let {name}: {kind}")
     out += [
         "\n    public fn debugDescription() -> String => section",
         "}\n",
-        "public let encrypted: EncryptedCase[>..] = [",
+        "public let encrypted: EncryptedCase[] = [",
     ]
     files = sorted(glob.glob(os.path.join(root, "jwe", "*.json")), key=lambda f: int(os.path.basename(f).split(".")[0].split("_")[1]))
     for file in files + [os.path.join(root, "curve25519", "ecdh-es.json")]:
@@ -218,11 +218,11 @@ def cose(root, left):
         "public struct CoseCase: Debug {",
     ]
     for name, kind in [
-        ("name", "String"), ("kind", "String"), ("keys", "String[>..]"), ("baseIv", "String"), ("external", "String"),
+        ("name", "String"), ("kind", "String"), ("keys", "String[]"), ("baseIv", "String"), ("external", "String"),
         ("cbor", "String"), ("plaintext", "String"), ("fails", "Bool"),
     ]:
         out.append(f"    public let {name}: {kind}")
-    out += ["", "    public fn debugDescription() -> String => name", "}", "", "public let coseCases: CoseCase[>..] = ["]
+    out += ["", "    public fn debugDescription() -> String => name", "}", "", "public let coseCases: CoseCase[] = ["]
     for directory in COSE_DIRECTORIES:
         for file in sorted(glob.glob(os.path.join(root, directory, "*.json"))):
             document = load(file)

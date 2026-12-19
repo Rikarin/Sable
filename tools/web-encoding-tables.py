@@ -147,7 +147,7 @@ def blocks():
         "import Sable.Text",
         "",
         "/// Every named block, in order, with its name in Blocks.txt.",
-        "public fn everyUnicodeBlock() -> (String, UnicodeRange)[>..] {",
+        "public fn everyUnicodeBlock() -> (String, UnicodeRange)[] {",
         "    return [",
     ]
     for first, last, name, ident in found:

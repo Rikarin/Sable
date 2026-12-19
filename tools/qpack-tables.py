@@ -55,13 +55,13 @@ def main():
     out.append("// Written by tools/qpack-tables.py from the RFC; do not edit.")
     out.append("")
     out.append("/// The static table's names, index 0 at position 0.")
-    out.append("let qpackStaticNames: String[>..] = [")
+    out.append("let qpackStaticNames: String[] = [")
     for _, name, _ in static:
         out.append(f'    "{name}",')
     out.append("]")
     out.append("")
     out.append("/// The static table's values, index 0 at position 0.")
-    out.append("let qpackStaticValues: String[>..] = [")
+    out.append("let qpackStaticValues: String[] = [")
     for _, _, value in static:
         out.append(f'    "{value}",')
     out.append("]")

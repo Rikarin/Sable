@@ -54,7 +54,7 @@ struct LookaheadAnswer {
 /// of it, at its place in this parser's text.
 struct ParsedHole {
     let node: GreenNode
-    let diagnostics: SableDiagnostic[>..]
+    let diagnostics: SableDiagnostic[]
 }
 
 /// The left-associative binary precedence levels, loosest first
@@ -89,7 +89,7 @@ public enum SourcePiece {
 public struct ParsedPiece {
     public let root: GreenNode
     public let endOfFile: GreenNode
-    public let diagnostics: SableDiagnostic[>..]
+    public let diagnostics: SableDiagnostic[]
 
     /// Its whole text: the source it was parsed from, byte for byte.
     public var fullText: String => root.fullText + endOfFile.fullText
@@ -97,7 +97,7 @@ public struct ParsedPiece {
 
 /// The parser of a file's tokens.
 public final class Parser {
-    let tokens: GreenNode[>..]
+    let tokens: GreenNode[]
 
     /// Tokens split in place, as the '>>' that closes two lists of generic
     /// arguments.
@@ -111,7 +111,7 @@ public final class Parser {
     var index: Int = 0
 
     /// Tokens skipped by error recovery, not yet on a token.
-    var skipped: GreenNode[>..] = []
+    var skipped: GreenNode[] = []
 
     /// Whether a '{' ends the expression being parsed: an 'if' condition, a
     /// 'for' sequence, a 'match' subject.
@@ -146,7 +146,7 @@ public final class Parser {
     /// through, and how many were lexed and looked at in the holes of
     /// strings. What a test holds to the text's length.
     var readAgain: Int = 0
-    var splitLog: (Int, GreenNode?)[>..] = []
+    var splitLog: (Int, GreenNode?)[] = []
     var member: Int = 0
     var memberCount: Int = 0
     var lookahead: Int = 0
@@ -181,7 +181,7 @@ public final class Parser {
     /// parse.
     var memberExtents = MemberExtents()
 
-    init(_ options: ParseOptions, _ tokens: GreenNode[>..], _ diagnostics: SableDiagnostic[:], reuse: IncrementalReuse? = none) {
+    init(_ options: ParseOptions, _ tokens: GreenNode[], _ diagnostics: SableDiagnostic[:], reuse: IncrementalReuse? = none) {
         self.options = options
         self.reuse = reuse
         self.tokens = tokens
@@ -900,7 +900,7 @@ public final class Parser {
 
     fn parseLabeledReference(_ expression: GreenNode) -> GreenNode {
         let openParen = eatToken(.OpenParenToken)
-        var labels: GreenNode[>..] = []
+        var labels: GreenNode[] = []
         while !at(.CloseParenToken) {
             let name = eatToken()
             labels.append(ReferenceLabelSyntax.make(nameToken: name, colonToken: eatToken(.ColonToken)))
@@ -1233,8 +1233,8 @@ public final class Parser {
 
     /// Whether a compound type written where an expression goes starts here:
     /// one followed by '.self', a collection type called, or one written
-    /// as no value could be, 'Int[>..]', 'Int[:]' or 'Int?' closing a
-    /// bracket, with a member after it: 'Int[>..].make()'. The rest,
+    /// as no value could be, 'Int[]', 'Int[:]' or 'Int?' closing a
+    /// bracket, with a member after it: 'Int[].make()'. The rest,
     /// 'Int?.make()', '[String: Int].make()' and '(Int, String).make()',
     /// are read as values are, and the binder finds the type they name.
     fn atCompoundTypeExpression() -> Bool {
@@ -1248,7 +1248,7 @@ public final class Parser {
         }
 
         var found = false
-        var growArray = false
+        var writesHeapArray = false
         var onlyType = false
         for offset in 0..<Parser.metatypeScanLimit {
             let kind = peekKind(offset)
@@ -1257,9 +1257,9 @@ public final class Parser {
                 break
             }
 
-            growArray = growArray || (kind == .OpenBracketToken && peekKind(offset + 1) == .GreaterToken)
-            onlyType = onlyType || growArray || (offset > 0 && writesOnlyType(offset))
-            if kind == .CloseBracketToken && peekKind(offset + 1) == .OpenParenToken && (growArray || at(.OpenBracketToken)) {
+            writesHeapArray = writesHeapArray || (offset > 0 && kind == .OpenBracketToken && peekKind(offset + 1) == .CloseBracketToken && Parser.canEndElementType(peekKind(offset - 1)))
+            onlyType = onlyType || writesHeapArray || (offset > 0 && writesOnlyType(offset))
+            if kind == .CloseBracketToken && peekKind(offset + 1) == .OpenParenToken && (writesHeapArray || at(.OpenBracketToken)) {
                 found = true
                 break
             }
@@ -1277,9 +1277,21 @@ public final class Parser {
         // capture list, and '[Dog.self, Cat.self]' an array literal.
         return lookahead(.CompoundType, { parser in
             let type = parser.parseType(beforeMember: true)
-            return (parser.at(.DotToken) && parser.peekKind(1) == .SelfKeyword) || (parser.at(.OpenParenToken) && (type.isKind(.DictionaryType) || type.isKind(.GrowArrayType)))
+            let heapArray = type.isKind(.FixedSizeArrayType) && parser.peekKind(-1) == .CloseBracketToken && parser.peekKind(-2) == .OpenBracketToken
+            return (parser.at(.DotToken) && parser.peekKind(1) == .SelfKeyword) || (parser.at(.OpenParenToken) && (type.isKind(.DictionaryType) || heapArray))
                 || (onlyType && (parser.at(.DotToken) || parser.at(.QuestionDotToken)))
         })
+    }
+
+    /// Whether a token can end the element type of 'T[]': a name, an
+    /// optional's '?', generic arguments' '>', a tuple's ')' or another
+    /// array's ']'. After anything else '[]' is an empty array literal.
+    static fn canEndElementType(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IdentifierToken, .CapitalSelfKeyword, .QuestionToken => true
+            case .GreaterToken, .CloseParenToken, .CloseBracketToken   => true
+            default                                                    => false
+        }
     }
 
     /// Whether the tokens at an offset past the first are a type's that no
@@ -1523,7 +1535,7 @@ public final class Parser {
 
     fn parseParenthesizedOrTupleCore() -> GreenNode {
         let openToken = eatToken()
-        var items: GreenNode[>..] = []
+        var items: GreenNode[] = []
         // '()' is the empty tuple.
         var simple = !at(.CloseParenToken)
         var onlyInner: GreenNode? = none
@@ -1598,7 +1610,7 @@ public final class Parser {
         if at(.ColonToken) {
             let colon = eatToken()
             let value = parseExpression()
-            var entries: GreenNode[>..] = [KeyValuePairSyntax.make(key: first, colonToken: colon, value: value)]
+            var entries = [KeyValuePairSyntax.make(key: first, colonToken: colon, value: value)]
             while let comma = tryEatToken(.CommaToken) {
                 entries.append(comma)
                 if at(.CloseBracketToken) {
@@ -1611,7 +1623,7 @@ public final class Parser {
             return DictionaryExpressionSyntax.make(openBracketToken: openToken, colonToken: none, entries: .list(entries), closeBracketToken: eatToken(.CloseBracketToken))
         }
 
-        var elements: GreenNode[>..] = [first]
+        var elements = [first]
         while let comma = tryEatToken(.CommaToken) {
             elements.append(comma)
             if at(.CloseBracketToken) {
@@ -1665,7 +1677,7 @@ public final class Parser {
             return .list([])
         }
 
-        var items: GreenNode[>..] = []
+        var items: GreenNode[] = []
         while true {
             items.append(parseItem())
             guard let comma = tryEatToken(.CommaToken) else {

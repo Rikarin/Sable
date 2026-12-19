@@ -169,7 +169,7 @@ not the compiler's symbols:
 | `location` | Where it is, for messages (§8.4) |
 
 Each type is given twice. `type` is the type as it is written in the source
-(`String?`, `Int[>..]`, `Pair<A, B>`). `resolved` is a `TypeRef`, what the
+(`String?`, `Int[]`, `Pair<A, B>`). `resolved` is a `TypeRef`, what the
 compiler resolved it to:
 
 | `TypeRef` member | What it is |
@@ -180,7 +180,7 @@ compiler resolved it to:
 | `text` | The whole type, as the compiler writes it |
 | `arguments` | Its generic arguments; an optional's or an array's element; a dictionary's key and value; a function's parameters, then its result |
 | `qualifiedName` | Its name with those of the types it is in: `Outer.Inner` |
-| `suffix` | An array's brackets, `[]` or `[>..]`; a function's `async` and `throws` |
+| `suffix` | An array's brackets, `[]` or `[:]`; a function's `async` and `throws` |
 | `isPublic`, `isFinal` | Whether it and all it is made of is public, and whether nothing derives from it |
 | `conformances` | Every protocol it conforms to, by name |
 | `attributes` | The attributes on its declaration, by name |

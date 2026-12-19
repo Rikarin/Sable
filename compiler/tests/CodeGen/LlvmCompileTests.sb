@@ -105,6 +105,124 @@ fn aMacOSProgramIsLinkedAsClangsDriverLinksIt() {
     expect(LlvmCompile.ld64LldArguments(["-g", "a.o", "-o", "prog"], target, files) == LlvmCompile.ld64LldArguments(["a.o", "-o", "prog"], target, files))
     let dylib = LlvmCompile.ld64LldArguments(["a.o", "-o", "libx.dylib", "-shared"], target, files)!
     expect(dylib.contains("-dylib"))
+
+    // ld64.lld has no '-r' (it warns, and links a program, which wants
+    // '_main'): a relocatable link is Apple's linker's, through clang.
+    expect(LlvmCompile.ld64LldArguments(["-r", "-nostdlib", "a.o", "b.o", "-o", "library.o"], target, files) == none)
+}
+
+/// 'fn <name>(n: i64)': a loop of n turns, each calling 'use' with its
+/// count, which nothing can see through.
+fn loopingFunction(_ n: LlvmNative, _ name: String) {
+    let c = n.c
+    let useType = c.functionType(n.void, n.list([n.i64]), 1, 0)
+    let found = "use".withCString { c.getNamedFunction(n.llvmModule, $0.pointer) }
+    let use = found.isNull ? "use".withCString { c.addFunction(n.llvmModule, $0.pointer, useType) } : found
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, c.functionType(n.void, n.list([n.i64]), 1, 0)) }
+    let blocks = (0..<4).map { _ in
+        "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    }
+
+    for block in blocks {
+        c.appendExistingBasicBlock(function, block)
+    }
+
+    let builder = c.createBuilderInContext(n.context)
+    c.positionBuilderAtEnd(builder, blocks[0])
+    let count = "".withCString { c.buildAlloca(builder, n.i64, $0.pointer) }
+    _ = c.buildStore(builder, c.constInt(n.i64, 0, 0), count)
+    _ = c.buildBr(builder, blocks[1])
+    c.positionBuilderAtEnd(builder, blocks[1])
+    let now = "".withCString { c.buildLoad2(builder, n.i64, count, $0.pointer) }
+    // LLVMIntSLT (40).
+    let more = "".withCString { c.buildICmp(builder, 40, now, c.getParam(function, 0), $0.pointer) }
+    _ = c.buildCondBr(builder, more, blocks[2], blocks[3])
+    c.positionBuilderAtEnd(builder, blocks[2])
+    _ = "".withCString { c.buildCall2(builder, useType, use, n.list([now]), 1, $0.pointer) }
+    // LLVMAdd (8).
+    _ = c.buildStore(builder, "".withCString { c.buildBinOp(builder, 8, now, c.constInt(n.i64, 1, 0), $0.pointer) }, count)
+    _ = c.buildBr(builder, blocks[1])
+    c.positionBuilderAtEnd(builder, blocks[3])
+    _ = c.buildRetVoid(builder)
+    c.disposeBuilder(builder)
+}
+
+/// '--emit asm' and an object at -O2, compiled in process: the assembly
+/// is clang's verbose kind, each function ended by '-- End function' and
+/// each loop's header named (NativeBuild.functionsOf, the alignment
+/// tests read both); and the header starts on a multiple of 32 bytes, as
+/// clang's '-falign-loops=32' has it, which no target machine the C API
+/// makes can be told (LlvmCompile.alignLoops).
+@test(arguments: ["arm64-apple-macosx11.0.0", "x86_64-unknown-linux-gnu"])
+fn aLoopsHeaderIsAlignedAndTheAssemblyIsClangs(_ triple: String) throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of(triple)
+    options.optLevel = "2"
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    loopingFunction(n, "turns")
+    let path = Path.join("\(root.path)", "program.s")
+    let built = LlvmCompile.compile(EmittedIr(n), path, options, unit: "program", as: .Assembly)
+    require(built.succeeded, built.output)
+    let assembly = try File.read(path)
+    expect(assembly.contains("-- End function"), assembly)
+    let lines = assembly.split("\n", maxSplits: .max, omittingEmpty: false).map { String($0) }
+    var aligned = false
+    for i in 0..<lines.count where lines[i].contains("Loop Header") {
+        // The header's '.p2align 5', just before its label (Apple's assembly puts the comment on a line of its own).
+        for back in 1...2 where i >= back && lines[i - back].trimmed().hasPrefix(".p2align") {
+            aligned = aligned || lines[i - back].trimmed().replacing("\t", with: " ").hasPrefix(".p2align 5")
+        }
+    }
+
+    expect(aligned, assembly)
+    expect(NativeBuild.functionsOf(assembly).map { $0.symbol }.contains { $0.hasSuffix("turns") }, assembly)
+}
+
+/// A macOS static library's units, LLVM bitcode, are joined in process
+/// into one object, as a relocatable link would join them (ld64.lld has no
+/// '-r'): every function of each, none made local, in one Mach-O object.
+@test
+fn bitcodeIsJoinedIntoOneObject() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("arm64-apple-macosx11.0.0")
+    options.optLevel = "2"
+    options.lto = .Thin
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    var inputs: String[] = []
+    for name in ["joined_one", "joined_two"] {
+        let n = LlvmNative(c, options.target, name: name)
+        loopingFunction(n, name)
+        let path = Path.join("\(root.path)", name + ".bc")
+        _ = path.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+        n.dispose()
+        inputs.append(path)
+    }
+
+    let object = Path.join("\(root.path)", "library.o")
+    let joined = LlvmCompile.joinBitcode(inputs, object, options)
+    require(joined.succeeded, joined.output)
+    let bytes = try File.readBytes(object)
+    // MH_MAGIC_64, little-endian.
+    expect(bytes.count > 4 && bytes[0] == 0xCF && bytes[1] == 0xFA && bytes[2] == 0xED && bytes[3] == 0xFE)
+    let names = String.fromUtf8Lossy(bytes)
+    expect(names.contains("_joined_one") && names.contains("_joined_two"), "a unit's function is missing")
+
+    // What is not bitcode is said, not joined.
+    let refused = LlvmCompile.joinBitcode([object], Path.join("\(root.path)", "again.o"), options)
+    expect(!refused.succeeded)
+    expect(refused.output.contains("cannot be joined"), refused.output)
 }
 
 @test
@@ -307,4 +425,62 @@ fn anObjectForThreadSanitizerIsInstrumented() throws {
     let names = String.fromUtf8Lossy(bytes)
     expect(names.contains("__tsan_func_entry"), "no __tsan_func_entry")
     expect(names.contains("tsan.module_ctor") || names.contains("__tsan_init"), "no __tsan_init")
+}
+
+/// A macOS object's constructors run in the order clang's do, by priority
+/// and then as listed: LLVM, its target machine not told 'UseInitArray',
+/// writes '__mod_init_func' in reverse, so the list is given it reversed
+/// and of one priority (LlvmCompile.structorsInOrder).
+@test
+fn aMacOSObjectsConstructorsRunInClangsOrder() throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("arm64-apple-macosx11.0.0")
+    options.optLevel = "1"
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    let type = c.functionType(n.void, n.list([]), 0, 0)
+    // Each calls what nothing sees through, or the optimiser drops it from the list.
+    let use = "use".withCString { c.addFunction(n.llvmModule, $0.pointer, type) }
+    let entryType = c.structTypeInContext(n.context, n.list([n.i32, n.pointer, n.pointer]), 3, 0)
+    var entries: LlvmRef[] = []
+    for (name, priority) in [("starts", 65535), ("sanitizes", 1), ("registers", 65535)] {
+        let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, type) }
+        let block = "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+        c.appendExistingBasicBlock(function, block)
+        let builder = c.createBuilderInContext(n.context)
+        c.positionBuilderAtEnd(builder, block)
+        _ = "".withCString { c.buildCall2(builder, type, use, n.list([]), 0, $0.pointer) }
+        _ = c.buildRetVoid(builder)
+        c.disposeBuilder(builder)
+        let parts = [c.constInt(n.i32, U64(priority), 0), function, c.constNull(n.pointer)]
+        entries.append(c.constStructInContext(n.context, n.list(parts), 3, 0))
+    }
+
+    let array = c.arrayType2(entryType, U64(entries.count))
+    let list = "llvm.global_ctors".withCString { c.addGlobal(n.llvmModule, array, $0.pointer) }
+    // LLVMAppendingLinkage (7).
+    c.setLinkage(list, 7)
+    c.setInitializer(list, c.constArray2(entryType, n.list(entries), U64(entries.count)))
+    let path = Path.join("\(root.path)", "program.s")
+    let built = LlvmCompile.compile(EmittedIr(n), path, options, unit: "program", as: .Assembly)
+    require(built.succeeded, built.output)
+    let assembly = try File.read(path)
+    var order: String[] = []
+    var inList = false
+    for line in assembly.split("\n", maxSplits: .max, omittingEmpty: false) {
+        let trimmed = String(line).trimmed()
+        if trimmed.hasPrefix(".section") {
+            inList = trimmed.contains("__mod_init_func")
+        } else if inList && trimmed.hasPrefix(".quad") {
+            order.append(trimmed.replacing("\t", with: " ").split(" ", maxSplits: .max, omittingEmpty: true).map { String($0) }.last ?? "")
+        }
+    }
+
+    expect(order == ["_sanitizes", "_starts", "_registers"], assembly)
 }

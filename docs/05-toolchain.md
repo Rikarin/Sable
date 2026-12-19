@@ -4970,6 +4970,38 @@ which wasm-ld could not find. lld in process links a Linux library too:
 `-fPIC`, which a library's link is given with its compile's flags, is the
 compile's, where before it sent the link to a clang that has no lld.
 
+**What macOS's first run found** (run 50479119022, macos-15 arm64; fixed
+on Windows by reading lld's and LLVM's sources against the failures, and
+by unit tests of what could be checked there; not yet run on a Mac).
+ld64.lld has no `-r`: its driver warns that it is not implemented and
+links a program, which wants `_main`, so a static library's units did not
+join (a dev build fell back to compiling the program whole) and a release
+one stopped with an abort. `ld64LldArguments` now gives no `-r`, which
+Apple's linker does through clang for objects, and a release library's
+bitcode is joined in process (`LlvmCompile.joinBitcode`:
+`LLVMLinkModules2`, the `lto<On>` pipeline, one object), as a relocatable
+link that optimises them would. LLVM writes a target's constructors in
+reverse where its machine is not told `UseInitArray`, Mach-O's as COFF's,
+after sorting them by priority, into the one `__mod_init_func`: a
+library's start ran before its describers were registered. An object's
+list is given LLVM in the order clang's run (by priority, then as listed),
+each of the default priority, reversed for LLVM to reverse back
+(`structorsInOrder`), its destructors the same. No target machine made through the C API is told clang's
+`-falign-loops` (`TargetOptions::LoopAlignment`; LLVM's `-align-loops`
+reaches only lld's LTO, which reads LLVM's code generation flags), so a
+module compiled in process gives each loop's latch `llvm.loop.align` 32
+(`LlvmCompile.alignLoops`; LLVM 23's branches are `LLVMUncondBr` and
+`LLVMCondBr`, 70 and 71); its assembly is verbose
+(`LLVMSetTargetMachineAsmVerbosity`), as clang's is, for `sable bench
+--emit asm`'s functions to end and its loops to be named where the IR is
+compiled whole (macOS). ld64.lld writes the debug map only for the symbols
+it keeps, so with `-x` dsymutil found none of a program's own functions:
+a macOS program with debug information and `strip = "local"` is stripped
+by `strip -x` after its `.dSYM` is made. The arm64 loop of 64-bit products
+that Xcode's clang vectorised is not vectorised by LLVM 23, in process or
+by clang 23. A case that fails now shows what its steps said and did not
+compare (`| -`, `stderr: none`).
+
 **Trampolines (#1233).** `SableLlvmDIBuilderCreateTrampoline` in the shim
 is `LLVMDIBuilderCreateFunction` with a trampoline's target
 (`targetFuncName`, `DW_AT_trampoline`), which no C API sets and which

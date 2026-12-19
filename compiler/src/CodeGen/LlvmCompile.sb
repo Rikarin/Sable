@@ -150,6 +150,14 @@ public struct LlvmCompileSettings {
         return LlvmCompileSettings(passes: pipeline, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: output, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
     }
 
+    /// The same for modules joined into one before any link
+    /// (LlvmCompile.joinBitcode): the link-time pipeline clang's '-flto'
+    /// link runs ('lto<On>'), written as an object.
+    fn joining() -> LlvmCompileSettings {
+        let level = passes.split("<", maxSplits: 1, omittingEmpty: false)[1]
+        return LlvmCompileSettings(passes: "lto<" + level, codeGen: codeGen, loopVectorization: loopVectorization, slpVectorization: slpVectorization, loopUnrolling: loopUnrolling, mergeFunctions: mergeFunctions, output: .Object, sections: sections, positionIndependent: positionIndependent, globalIsel: globalIsel, fastIsel: fastIsel, addressSignificance: addressSignificance, debuggerTuning: debuggerTuning)
+    }
+
     init(passes: String, codeGen: Int, loopVectorization: Bool, slpVectorization: Bool, loopUnrolling: Bool, mergeFunctions: Bool, output: LlvmOutput, sections: Bool, positionIndependent: Bool, globalIsel: Bool?, fastIsel: Bool, addressSignificance: Bool, debuggerTuning: Int) {
         self.passes = passes
         self.codeGen = codeGen
@@ -207,8 +215,10 @@ public struct LlvmCompile {
 
     /// Readies the target's code generator, and gives LLVM what clang gives
     /// it that the API has no setter for: loops aligned where the build
-    /// aligns code ('-falign-loops', LLVM's '-align-loops'). What could not
-    /// be, or none.
+    /// aligns code ('-falign-loops', LLVM's '-align-loops'). That reaches
+    /// the target options of a link's LTO in this process (lld reads LLVM's
+    /// code generation flags), not a target machine the C API makes, whose
+    /// loops are marked instead (alignLoops). What could not be, or none.
     static fn prepareProcess(_ c: LlvmApi, _ options: NativeOptions) -> String? {
         if let problem = LlvmCompile.initialize(c, options.targetOrHost.arch) {
             return problem
@@ -376,10 +386,18 @@ public struct LlvmCompile {
     /// symbol table a backtrace reads on Windows (a PDB's public symbols)
     /// leaves out: there they are made external. Nothing else links with
     /// the program, so no name can clash.
-    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool, adding: String[] = [], foreign: Bool = false) {
+    ///
+    /// 'joined': modules each made ready already, joined into this one
+    /// (joinBitcode): only named.
+    static fn prepare(_ n: LlvmNative, _ options: NativeOptions, unit: String, namesFrames: Bool, adding: String[] = [], foreign: Bool = false, joined: Bool = false) {
         let c = n.c
         let target = options.targetOrHost
         unit.withCString { c.setSourceFileName(n.llvmModule, $0.pointer, U64(unit.utf8Count)) }
+        if joined {
+            unit.withCString { c.setModuleIdentifier(n.llvmModule, $0.pointer, UInt(unit.utf8Count)) }
+            return
+        }
+
         if foreign {
             LlvmCompile.prepareForeign(n, options)
             return
@@ -557,7 +575,13 @@ public struct LlvmCompile {
     /// level's pipeline, as clang runs a sanitizer's at the pipeline's end
     /// (a fuzz harness's, FuzzBuild.compileHarness); 'framePointers' keeps
     /// every function's frame pointer ('-fno-omit-frame-pointer').
-    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none, foreign: Bool = false, adding: String[] = [], framePointers: Bool = false, instrumenting: String[] = []) -> NativeBuildResult {
+    /// 'joined': the module is units' bitcode joined into one
+    /// (joinBitcode), optimised by the link-time pipeline into an object.
+    ///
+    /// Assembly is written as clang writes it, verbose: each function's
+    /// '-- End function' (which NativeBuild.functionsOf ends it at where no
+    /// '.cfi_endproc' does, as on macOS) and each loop's header named.
+    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none, foreign: Bool = false, adding: String[] = [], framePointers: Bool = false, instrumenting: String[] = [], joined: Bool = false) -> NativeBuildResult {
         guard let n = ir.take() else {
             return NativeBuildResult(false, "error: the module of unit '\(unit)' was compiled already (a compiler bug)")
         }
@@ -572,7 +596,9 @@ public struct LlvmCompile {
         }
 
         let target = options.targetOrHost
-        let settings = wanted.map { LlvmCompileSettings.of(options).writing($0) } ?? LlvmCompileSettings.of(options)
+        let level = LlvmCompileSettings.of(options)
+        let chosen = joined ? level.joining() : level
+        let settings = wanted.map { chosen.writing($0) } ?? chosen
         let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.llvmTriple, objectName: path)
         if machine.isNull {
             return NativeBuildResult(false, "error: \(problem)")
@@ -582,7 +608,11 @@ public struct LlvmCompile {
             c.disposeTargetMachine(machine)
         }
 
-        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames, adding: adding, foreign: foreign)
+        if settings.output == .Assembly {
+            c.setTargetMachineAsmVerbosity(machine, 1)
+        }
+
+        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames, adding: adding, foreign: foreign, joined: joined)
         if framePointers {
             var function = c.getFirstFunction(n.llvmModule)
             while !function.isNull {
@@ -640,6 +670,10 @@ public struct LlvmCompile {
             return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
         }
 
+        if (settings.output == .Object || settings.output == .Assembly) && NativeBuild.alignsCode(options) {
+            LlvmCompile.alignLoops(n)
+        }
+
         if settings.output == .Object && target.family == .Linux && c.sableTargetMachine2 == none {
             LlvmCompile.structorsInArrays(n, "llvm.global_ctors", ".init_array")
             LlvmCompile.structorsInArrays(n, "llvm.global_dtors", ".fini_array")
@@ -647,6 +681,11 @@ public struct LlvmCompile {
 
         if settings.output == .Object && target.platform == .Windows && c.sableTargetMachine2 == none {
             LlvmCompile.constructorsReversed(n)
+        }
+
+        if (settings.output == .Object || settings.output == .Assembly) && target.family == .MacOS && c.sableTargetMachine2 == none {
+            LlvmCompile.structorsInOrder(n, "llvm.global_ctors")
+            LlvmCompile.structorsInOrder(n, "llvm.global_dtors")
         }
 
         let temporary = NativeObjects.temporaryFor(path)
@@ -690,6 +729,166 @@ public struct LlvmCompile {
         }
 
         return NativeBuildResult(true, "")
+    }
+
+    /// Units' bitcode ('inputs', each a file LlvmCompile.compile wrote as
+    /// bitcode) joined into one module, optimised by the link-time pipeline
+    /// and written as the object 'path': what a relocatable link ('-r') of
+    /// them does where it optimises them together, for a static library on
+    /// macOS, whose lld (ld64.lld) has no '-r' (lld's MachO driver warns
+    /// that it is not implemented, and links a program). Every symbol a
+    /// unit defines stays as it is, none internalised, as a relocatable
+    /// link leaves them for the program it goes into. What LLVM says of an
+    /// input it cannot read or join is the error.
+    public static fn joinBitcode(_ inputs: String[], _ path: String, _ options: NativeOptions) -> NativeBuildResult {
+        let c = LlvmLibrary.chosen()
+        if let problem = LlvmCompile.prepareProcess(c, options) {
+            return NativeBuildResult(false, "error: LLVM: \(problem)")
+        }
+
+        let context = c.contextCreate()
+        var joined = LlvmRef.null
+        var failure: String? = none
+        for input in inputs {
+            let (llvmModule, problem) = LlvmNative.reading(c, input, into: context)
+            if let said = problem {
+                failure = "error: '\(input)' cannot be joined into the library: \(said)"
+                break
+            }
+
+            if joined.isNull {
+                joined = llvmModule
+                continue
+            }
+
+            // What LLVM says as it joins them is caught, not left to its handler, which would end the process.
+            var heard: String[] = []
+            var refused = false
+            withCallback({ (info: RawPtr<Opaque>, _: RawPtr<Opaque>) in
+                let description = c.getDiagInfoDescription(LlvmRef(address: info.address))
+                heard.append(unsafe { CStr.viewing(description).string })
+                c.disposeMessage(description)
+            }) { function, handlerContext in
+                c.contextSetDiagnosticHandler(context, function, handlerContext)
+                // The input's module is the join's to dispose of.
+                refused = c.linkModules2(joined, llvmModule) != 0
+                c.contextSetDiagnosticHandler(context, .null, .null)
+            }
+
+            if refused {
+                failure = "error: '\(input)' cannot be joined into the library: \(heard.isEmpty ? "LLVM refused it" : heard.joined(separator: "; "))"
+                break
+            }
+        }
+
+        if let said = failure {
+            if !joined.isNull {
+                c.disposeModule(joined)
+            }
+
+            c.contextDispose(context)
+            return NativeBuildResult(false, said)
+        }
+
+        if joined.isNull {
+            c.contextDispose(context)
+            return NativeBuildResult(false, "error: a library of no units cannot be joined")
+        }
+
+        return LlvmCompile.compile(EmittedIr(LlvmNative(c, context: context, llvmModule: joined)), path, options, unit: "library", joined: true)
+    }
+
+    /// Each loop's header aligned to NativeBuild.loopAlignment, as clang's
+    /// '-falign-loops' has LLVM align it (TargetOptions' LoopAlignment,
+    /// which no target machine the C API or sable-llvm 23.1.5-1's shim makes
+    /// can be given, and which LLVM's '-align-loops' sets only for what
+    /// reads its code generation flags: lld's LTO): every branch back to a
+    /// block at or before its own (a loop's latch) is given the loop's
+    /// 'llvm.loop.align', the alignment the block placement takes for the
+    /// header where it is more than the target's own. A latch with loop
+    /// metadata of its own keeps it, the alignment added; a branch back that
+    /// is no latch is not read. Done to the optimised module, as the code
+    /// generator reads it.
+    static fn alignLoops(_ n: LlvmNative) {
+        let c = n.c
+        let loop = LlvmNative.kind(c, n.context, "llvm.loop")
+        let align = n.node([n.text("llvm.loop.align"), n.constant(n.i32, NativeBuild.loopAlignment)])
+        var bare = LlvmRef.null
+        // Each loop's own node, the alignment added: one for every latch that has it.
+        var made: Dictionary<Int, LlvmRef> = [:]
+        var function = c.getFirstFunction(n.llvmModule)
+        while !function.isNull {
+            var order: Dictionary<Int, Int> = [:]
+            var block = c.getFirstBasicBlock(function)
+            while !block.isNull {
+                order[block.address] = order.count
+                block = c.getNextBasicBlock(block)
+            }
+
+            block = c.getFirstBasicBlock(function)
+            while !block.isNull {
+                let at = order[block.address] ?? 0
+                let terminator = c.getBasicBlockTerminator(block)
+                var back = false
+                // A branch ('br': LLVM 23's LLVMUncondBr, 70, or LLVMCondBr, 71), as loops' latches end.
+                let opcode = terminator.isNull ? 0 : c.getInstructionOpcode(terminator)
+                if opcode == 70 || opcode == 71 {
+                    for i in 0..<Int(c.getNumSuccessors(terminator)) {
+                        if let to = order[c.getSuccessor(terminator, CUnsignedInt(i)).address], to <= at {
+                            back = true
+                        }
+                    }
+                }
+
+                if back {
+                    let had = c.getMetadata(terminator, loop)
+                    var node = LlvmRef.null
+                    if had.isNull {
+                        if bare.isNull {
+                            bare = n.selfReferring([align])
+                        }
+
+                        node = bare
+                    } else if let known = made[had.address] {
+                        node = known
+                    } else {
+                        var properties = LlvmCompile.loopProperties(n, had)
+                        properties.append(align)
+                        node = n.selfReferring(properties)
+                        made[had.address] = node
+                    }
+
+                    c.setMetadata(terminator, loop, c.metadataAsValue(n.context, node))
+                }
+
+                block = c.getNextBasicBlock(block)
+            }
+
+            function = c.getNextFunction(function)
+        }
+    }
+
+    /// What a loop's node says but itself, its first operand: its other
+    /// operands, as metadata. None of them is an alignment: nothing but
+    /// alignLoops gives one.
+    static fn loopProperties(_ n: LlvmNative, _ node: LlvmRef) -> LlvmRef[] {
+        let c = n.c
+        let count = Int(c.getMdNodeNumOperands(node))
+        var properties: LlvmRef[] = []
+        unsafe {
+            let operands = RawPtr<LlvmRef>.allocate(count: count > 0 ? count : 1)
+            c.getMdNodeOperands(node, operands)
+            for i in 0..<count {
+                let operand = operands.load(at: i)
+                if i > 0 && !operand.isNull {
+                    properties.append(c.valueAsMetadata(operand))
+                }
+            }
+
+            operands.deallocate()
+        }
+
+        return properties
     }
 
     /// An ELF object's constructors in '.init_array', as clang has LLVM
@@ -738,6 +937,61 @@ public struct LlvmCompile {
         }
 
         c.setInitializer(list, c.constArray2(c.typeOf(reversed[0]), n.list(reversed), U64(count)))
+    }
+
+    /// A Mach-O object's constructors, or destructors ('named'
+    /// "llvm.global_dtors"), in the order clang's are: by priority, the
+    /// list's order among those of one. LLVM sorts them so and then, where
+    /// its target machine is not told 'UseInitArray' (as with COFF,
+    /// constructorsReversed), writes them in reverse into the one
+    /// '__mod_init_func' (or '__mod_term_func'), which has no place for a
+    /// priority: a macOS library's start ran before its describers were
+    /// registered ("a value with no description"), and a constructor of
+    /// priority 1 (AddressSanitizer's) after the rest. So each entry is
+    /// given the default priority, in the order wanted, and the list is
+    /// reversed for LLVM to reverse it back. A workaround until the library
+    /// has SableLlvmTargetMachine2.
+    static fn structorsInOrder(_ n: LlvmNative, _ named: String) {
+        let c = n.c
+        let list = named.withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
+        if list.isNull {
+            return
+        }
+
+        let entries = c.getInitializer(list)
+        if entries.isNull || c.isNull(entries) != 0 {
+            return
+        }
+
+        let count = Int(c.getNumOperands(entries))
+        if count < 2 {
+            return
+        }
+
+        var given: (priority: U64, entry: LlvmRef)[] = []
+        for i in 0..<count {
+            let entry = c.getOperand(entries, CUnsignedInt(i))
+            given.append((priority: c.constIntGetZExtValue(c.getOperand(entry, 0)), entry: entry))
+        }
+
+        // Stable by priority, as LLVM sorts them; then last first.
+        var ordered: LlvmRef[] = []
+        var placed = Set<Int>()
+        while ordered.count < count {
+            var first = -1
+            for i in 0..<count {
+                if !placed.contains(i) && (first < 0 || given[i].priority < given[first].priority) {
+                    first = i
+                }
+            }
+
+            placed.insert(first)
+            let entry = given[first].entry
+            let parts = [c.constInt(n.i32, 65535, 0), c.getOperand(entry, 1), c.getOperand(entry, 2)]
+            ordered.insert(c.constStructInContext(n.context, n.list(parts), 3, 0), at: 0)
+        }
+
+        c.setInitializer(list, c.constArray2(c.typeOf(ordered[0]), n.list(ordered), U64(count)))
     }
 
     static fn structorsInArrays(_ n: LlvmNative, _ name: String, _ stem: String) {
@@ -1086,14 +1340,17 @@ public struct LlvmCompile {
     /// ld64.lld's arguments for what clang's driver is given to link for
     /// macOS, as clang 23 makes them ('clang -###', its Darwin toolchain):
     /// the architecture, the system's oldest version and the SDK's, the SDK,
-    /// '-dylib' or '-r', and the rest in order, '-Wl,' taken off, then
-    /// libSystem and compiler-rt's builtins where 'files' has them. None
-    /// where an argument is one this does not know, which is clang's to
-    /// link. '-g' asks nothing of the link: the build runs dsymutil after
-    /// it, as clang's driver would (NativeBuild.build).
+    /// '-dylib', and the rest in order, '-Wl,' taken off, then libSystem and
+    /// compiler-rt's builtins where 'files' has them. None where an argument
+    /// is one this does not know, which is clang's to link; and none for a
+    /// relocatable link ('-r'), which ld64.lld does not do (its driver
+    /// warns "Option `-r' is not yet implemented" and links a program,
+    /// which wants '_main'): Apple's linker does it, through clang. '-g'
+    /// asks nothing of the link: the build runs dsymutil after it, as
+    /// clang's driver would (NativeBuild.build, gatherDebugInfo).
     ///
-    /// Written from clang's driver and its '-###' on Windows; never run on
-    /// macOS (#1199).
+    /// Written from clang's driver and its '-###' on Windows; first run on
+    /// macOS by CI (#1199).
     public static fn ld64LldArguments(_ given: String[], _ target: NativeTarget, _ files: AppleLinkFiles) -> String[]? {
         guard target.platform == .MacOS && (target.arch == "x86_64" || target.arch == "arm64"), let minimum = target.minimumOs else {
             return none
@@ -1101,7 +1358,6 @@ public struct LlvmCompile {
 
         var output: String? = none
         var dylib = false
-        var relocatable = false
         var standard = true
         var rest: String[] = []
         var i = 0
@@ -1122,7 +1378,7 @@ public struct LlvmCompile {
             } else if argument == "-shared" || argument == "-dynamiclib" {
                 dylib = true
             } else if argument == "-r" {
-                relocatable = true
+                return none
             } else if argument == "-nostdlib" {
                 standard = false
             } else if argument == "-pthread" {
@@ -1156,9 +1412,7 @@ public struct LlvmCompile {
         arguments.append(contentsOf: ["-arch", target.arch, "-platform_version", "macos", oldest, files.sdkVersion ?? oldest, "-syslibroot", files.sdk])
         arguments.append(contentsOf: ["-mllvm", "-enable-linkonceodr-outlining", "-o", written])
         arguments.append(contentsOf: rest)
-        if relocatable {
-            arguments.append("-r")
-        } else if standard {
+        if standard {
             arguments.append("-lSystem")
             if let builtins = files.builtins {
                 arguments.append(builtins)

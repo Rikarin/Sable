@@ -142,7 +142,7 @@ In GitHub Actions, the repository is an action that installs the toolchain your
 workspace pins (or the latest), puts `sable` on the path and caches builds:
 
 ```yaml
-- uses: Rikarin/Sable@v0.21.0
+- uses: Rikarin/Sable@v0.22.0
 - run: sable build
 ```
 

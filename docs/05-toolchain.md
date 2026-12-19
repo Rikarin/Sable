@@ -2093,6 +2093,28 @@ planned above: declarations as symbols rather than source — binding them is
 still the front end's work on each build, over the interfaces' shorter
 text.
 
+**Generator runs** (#1208). The source generators (docs/08) run before the
+units are found, and what they wrote is source of the units like any other.
+Each run is kept in `$SABLE_HOME/cache/library-checked/<identity>/generated/`,
+its files and its messages, keyed by the generator program, the generator's
+name and the run's input: the declaration or the package's declarations it
+is given, in the form the program reads them, and for a package generator
+the manifest's `generatorInputs`, by path and text (docs/08 §8.6). A
+generator can read nothing else, so nothing else invalidates a run: a
+function body edited runs no generator, and a build whose runs are all kept
+neither compiles nor runs a generator program. A declaration edited runs
+the generators it is given to, an input file the package generators of its
+package, a generator's file every run of its program. `--timings` counts
+`generator runs` and `generator runs kept` (`-v` says them too, of a build
+that fails), and splits `generate` into parsing the packages' files,
+describing their declarations, which a build does whether or not the runs
+are kept, compiling the generator programs and running them
+(`generate: parse`, `describe`, `compile`, `run`). Measured on Den (an IDE
+on Anbu, whose generator is given 500 KB of markup) with a function body
+changed in a file the generator does not read: `generate` went from 15.4 s
+to 4.3 s, its run (14 s) and its program's compile (2.4 s) gone, parsing
+(1.3 s) and describing (2.5 s) left; the build from 42 s to 32 s.
+
 **What a rebuild lowers** (#921). The unit of reuse is the unit's object:
 a unit whose key is unchanged is neither checked, lowered, optimised nor
 emitted, and its object is linked as it was (ThinLTO's own cache, at the

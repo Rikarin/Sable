@@ -331,14 +331,55 @@ type-checks anything. The steps are:
 5. Parse what comes back with the package's features. Add the files after
    the package's own and compile the whole program.
 
-A run is keyed by the generator program's text, the toolchain and the run's
-input, and its result is kept. A declaration generator's input is one
-declaration with the types it uses, resolved. A package generator's input is
-every declaration with its attribute, and the inputs. Editing a declaration
-re-runs the declaration generators for that declaration, and the package
-generators whose input it is in. Editing a function body re-runs nothing. The
-language server uses the same cache, so typing in a function body never runs
-a generator.
+A run's output is kept, its messages with its files, keyed by all that
+can change it:
+
+- the generator program: its files, by path and text, the source of
+  `Sable.Generators` it is compiled with, and the compiler's identity
+  (docs/05 §5.4), which covers the toolchain and, with
+  `SABLE_LIBRARY_SOURCE`, the library it reads;
+- the generator's name;
+- the run's input, in the form the program reads it: for a declaration
+  generator, the declaration with the types it uses, resolved; for a
+  package generator, every declaration given to it (those of its `with:`
+  and of its dependencies' among them), the package's name, and each input
+  file's path and text.
+
+That is everything a generator can see. It runs in the interpreter with no
+effects (§8.5), so it cannot read a file, the clock or the environment, and
+it is compiled for no target: what the target or the profile changes
+reaches it only through the declarations it is given (a declaration behind
+`#if os(...)` or `#if DEBUG` is given or not), which are in its input. A
+location is given as an index into the run's declarations, not as a line,
+so a declaration that moves in its file keeps its key, and a kept message
+is reported where the declaration is now.
+
+A build keeps each run under `$SABLE_HOME/cache`, in the directory of the
+compiler's records of its library, which `sable cache` prunes and cleans.
+When every run of a generator program is kept, the program is neither
+compiled nor run; otherwise only the runs not kept are made. So editing a
+function body runs no generator. Editing a declaration runs the
+declaration generators for that declaration, and the package generators
+whose input it is in. Changing an input file runs the package generators
+of the package that lists it. Changing a generator's files runs that
+program's generators again, for every declaration. A run that trapped or
+ran out of steps (S3231) is not kept, and is made again by the next build.
+`sable build --timings` counts the runs made (`generator runs`) and those
+taken from what was kept (`generator runs kept`).
+
+What a package's generators wrote over all its files, when they reported
+nothing, is kept besides: keyed by the generators, the package's files and
+inputs, and the same of the packages it depends on, so a build given the
+same — another project using the dependency, or the same one again —
+neither runs them nor parses the package's files for them (docs/05 §5.4,
+#471). The standard library's generators (`LibraryGenerators`) are kept as
+a package's are, so a build with nothing new to generate does not compile
+them.
+
+The language server keeps a package's runs for the life of its process, by
+the same key, and writes them to no disk (the standard library's it reads
+and writes as a build does): typing in a function body never runs a
+generator, and typing in a declaration runs only the runs it is in.
 
 Generators run in the SIL interpreter. They are slower than compiled code
 would be, but this affects only the build. What the generator writes is
@@ -346,15 +387,6 @@ compiled and optimised like any other source, so the program is as fast as if
 the code had been written by hand. Interpreting is also what makes §8.5
 possible: the interpreter gives a generator only what the rules allow, so a
 dependency's generator cannot touch the machine it runs on.
-
-What the standard library's own generators gave is kept in `$SABLE_HOME/cache`
-besides, with the compiler's other records of its library, so a build with
-nothing new to generate does not compile them. So is what a package's
-generators wrote over all its files, when they reported nothing: keyed by
-the generators, the package's files and inputs, and the same of the packages
-it depends on, so a build given the same — another project using the
-dependency, or the same one again — neither runs them nor parses the package's
-files for them (docs/05 §5.4, #471).
 
 A loose file (`sable run file.sb`) has no package, so it has no generators but
 the standard library's.

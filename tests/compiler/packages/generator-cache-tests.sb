@@ -1,0 +1,343 @@
+//@ run: build -q
+// What a build's generators gave is kept by all that determines it (docs/08
+// §8.6, #1208): a run is not made again unless its generator program, the
+// declaration or package it is given, or the package's generator inputs
+// changed. '--timings' counts the runs the program made ('generator runs')
+// and those taken from what was kept ('generator runs kept').
+//=== a-body-change-runs-no-generator-and-an-input-change-runs-its-own
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// The first build runs both declarations' 'describe' and the package's
+// 'table'. A function body changed runs none: each comes from what was
+// kept, though the package's files are not the same. A field added to one
+// declaration runs 'describe' for it alone; a line changed in an input file
+// runs 'table' alone. What the program says follows each change.
+cd app
+sable build --timings | grep generator runs
+$ target/dev/app
+copy edits/body.sb app/src/main.sb
+sable build --timings | grep generator runs
+$ target/dev/app
+copy edits/shapes.sb app/src/shapes.sb
+sable build --timings | grep generator runs
+$ target/dev/app
+copy edits/colours.txt app/inputs/colours.txt
+sable build --timings | grep generator runs
+$ target/dev/app
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    generatorInputs: ["inputs/"],
+    dependencies: [.path("gen", "../gen")],
+}
+//--- app/inputs/colours.txt
+red
+green
+//--- app/src/shapes.sb
+module App
+
+@describe
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+@describe
+struct Size {
+    var width: Int
+}
+
+@table
+struct Colours { }
+//--- app/src/main.sb
+module App
+
+@main
+fn main() {
+    print(Point(x: 1, y: 2).describe())
+    print(Size(width: 3).describe())
+    print(Colours.all)
+}
+//--- edits/body.sb
+module App
+
+@main
+fn main() {
+    print("edited")
+    print(Point(x: 1, y: 2).describe())
+    print(Size(width: 3).describe())
+    print(Colours.all)
+}
+//--- edits/shapes.sb
+module App
+
+@describe
+struct Point {
+    var x: Int
+    var y: Int
+    var z: Int = 0
+}
+
+@describe
+struct Size {
+    var width: Int
+}
+
+@table
+struct Colours { }
+//--- edits/colours.txt
+red
+green
+blue
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "1.0.0" }
+//--- gen/generators/describe.sb
+module Describe
+
+import Sable.Generators
+import Sable.Text
+
+@generator("describe")
+fn describe(_ declaration: Declaration, into output: inout Output) {
+    var parts: String[] = []
+    for field in declaration.fields {
+        parts.append("\(field.name): \\(self.\(field.name))")
+    }
+
+    let all = parts.joined(separator: ", ")
+    output.add(file: "\(declaration.name).describe.sb", "extension \(declaration.name) {\n    fn describe() -> String {\n        return \"\(declaration.name) { \(all) }\"\n    }\n}\n")
+}
+
+@generator("table")
+fn table(_ pkg: Package, into output: inout Output) {
+    var names: String[] = []
+    for input in pkg.inputs {
+        for line in input.text.split("\n") {
+            if !line.isEmpty {
+                names.append(line)
+            }
+        }
+    }
+
+    let all = names.joined(separator: ", ")
+    output.add(file: "Colours.sb", "extension Colours {\n    static var all: String => \"\(all)\"\n}\n")
+}
+//=== a-kept-run-gives-the-build-a-fresh-run-gives
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// What the generators wrote is the same, to the byte, whether they ran or
+// their runs were kept: the first build runs them, the second (a body
+// changed) takes every run from what was kept, and the third, its target
+// and the records of the runs deleted, runs them again.
+cd app
+sable build --timings | grep generator runs
+$ {python} -I ../keep.py fresh
+copy edits/body.sb app/src/main.sb
+sable build --timings | grep generator runs
+$ {python} -I ../keep.py kept
+$ {python} -I ../compare.py fresh kept
+$ target/dev/app
+delete app/target
+$ {python} -I ../forget.py ../home
+sable build --timings | grep generator runs
+$ {python} -I ../compare.py fresh target/generated
+$ target/dev/app
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("gen", "../gen")],
+}
+//--- app/src/main.sb
+module App
+
+@describe
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+@main
+fn main() {
+    print(Point(x: 1, y: 2).describe())
+}
+//--- edits/body.sb
+module App
+
+@describe
+struct Point {
+    var x: Int
+    var y: Int
+}
+
+@main
+fn main() {
+    print("edited")
+    print(Point(x: 1, y: 2).describe())
+}
+//--- keep.py
+import shutil
+import sys
+
+shutil.copytree("target/generated", sys.argv[1])
+//--- forget.py
+import glob
+import shutil
+import sys
+
+for directory in glob.glob(sys.argv[1] + "/cache/library-checked/*/generated"):
+    shutil.rmtree(directory)
+//--- compare.py
+import filecmp
+import sys
+
+left, right = sys.argv[1], sys.argv[2]
+compared = filecmp.dircmp(left, right)
+
+
+def same(c):
+    if c.left_only or c.right_only or c.diff_files or c.funny_files:
+        return False
+    return all(same(sub) for sub in c.subdirs.values())
+
+
+print("same" if same(compared) else "different")
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "1.0.0" }
+//--- gen/generators/describe.sb
+module Describe
+
+import Sable.Generators
+import Sable.Text
+
+@generator("describe")
+fn describe(_ declaration: Declaration, into output: inout Output) {
+    var parts: String[] = []
+    for field in declaration.fields {
+        parts.append("\(field.name): \\(self.\(field.name))")
+    }
+
+    let all = parts.joined(separator: ", ")
+    output.add(file: "\(declaration.name).describe.sb", "extension \(declaration.name) {\n    fn describe() -> String {\n        return \"\(declaration.name) { \(all) }\"\n    }\n}\n")
+}
+//=== a-kept-runs-diagnostics-are-reported-again
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A run's messages are kept with what it wrote: a body changed takes the
+// run from what was kept, and its warning is reported again, where it
+// points. An error is too, and the build still fails: '-v' counts the
+// runs, as '--timings' does of a build that does not.
+cd app
+sable build --timings | grep generator runs|warning|-->
+copy edits/body.sb app/src/main.sb
+sable build --timings | grep generator runs|warning|-->
+copy edits/failing.sb app/src/main.sb
+sable build -v | grep Generators:|warning|error|-->
+copy edits/failing-body.sb app/src/main.sb
+sable build -v | grep Generators:|warning|error|-->
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("gen", "../gen")],
+}
+//--- app/src/main.sb
+module App
+
+@check
+struct Point {
+    var x: Int
+    var cache: Int
+}
+
+@main
+fn main() {
+    print(Point(x: 1, cache: 2).x)
+}
+//--- edits/body.sb
+module App
+
+@check
+struct Point {
+    var x: Int
+    var cache: Int
+}
+
+@main
+fn main() {
+    print("edited")
+    print(Point(x: 1, cache: 2).x)
+}
+//--- edits/failing.sb
+module App
+
+@check
+struct Point {
+    var x: Int
+    var cache: Int
+}
+
+@check
+union Shape {
+    Circle(radius: Int),
+}
+
+@main
+fn main() {
+    print(Point(x: 1, cache: 2).x)
+}
+//--- edits/failing-body.sb
+module App
+
+@check
+struct Point {
+    var x: Int
+    var cache: Int
+}
+
+@check
+union Shape {
+    Circle(radius: Int),
+}
+
+@main
+fn main() {
+    print("edited")
+    print(Point(x: 1, cache: 2).x)
+}
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "1.0.0" }
+//--- gen/generators/check.sb
+module Check
+
+import Sable.Generators
+
+@generator("check")
+fn check(_ declaration: Declaration, into output: inout Output) {
+    if declaration.keyword == "union" {
+        output.error("@check cannot be put on a union")
+        return
+    }
+
+    for field in declaration.fields {
+        if field.name == "cache" {
+            output.warning("'cache' is not checked", at: field.location)
+        }
+    }
+}

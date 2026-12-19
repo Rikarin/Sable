@@ -87,6 +87,15 @@ struct GenerationInput {
     /// The steps one declaration may take a generator.
     var stepLimit: Int = SourceGenerators.stepLimit
 
+    /// Whether its runs are kept on disk and taken from there (GeneratorRuns):
+    /// a build's are; the editor's, whose files change as they are typed,
+    /// are kept for the process alone. The standard library's are always.
+    var keep: Bool = false
+
+    /// Where a build's '--timings' records the parts of "generate": describing
+    /// the declarations, compiling the programs and running them.
+    var timings: BuildTimings? = none
+
     init(_ packageName: String, _ visible: GeneratorSet[], _ files: SourceFile[]) {
         self.packageName = packageName
         self.visible = visible
@@ -223,6 +232,11 @@ struct SourceGenerators {
     /// How many times a generator program has been run, for tests of the cache.
     static let executions: Atomic<Int> = Atomic(0)
 
+    /// How many runs the program made, and how many were taken from disk
+    /// instead (GeneratorRuns): what '--timings' counts.
+    static let ran: Atomic<Int> = Atomic(0)
+    static let reused: Atomic<Int> = Atomic(0)
+
     /// Runs a package's generators over its files, as 'input' describes them.
     static fn run(_ input: GenerationInput) -> GenerationResult {
         if input.visible.isEmpty {
@@ -231,7 +245,9 @@ struct SourceGenerators {
 
         var diagnostics: PlacedDiagnostic[] = []
         let byName = SourceGenerators.visible(input.visible, &diagnostics)
+        let described = BuildTimings.start(input.timings)
         let requests = SourceGenerators.requests(input, byName)
+        BuildTimings.end(input.timings, "generate: describe", described)
 
         var generated: GeneratedFile[] = []
         var modules = Set<String>()
@@ -258,20 +274,25 @@ struct SourceGenerators {
             }
 
             var outputs: RunOutput?[] = []
-            if generatorSet.isLibrary && SourceGenerators.allKept(group) {
-                // A library generator's, of this compiler's: nothing to compile or run.
+            let keep = generatorSet.isLibrary || input.keep
+            if keep && SourceGenerators.allKept(group) {
+                // Each run given the same before, by this compiler: nothing to compile or run.
                 for request in group {
                     outputs.append(SourceGenerators.runs.withLock({ $0[request.key] }))
                 }
             } else {
+                let compiling = BuildTimings.start(input.timings)
                 let compiled = SourceGenerators.compile(generatorSet)
+                BuildTimings.end(input.timings, "generate: compile", compiling)
                 diagnostics.append(contentsOf: compiled.diagnosticsFor(generatorSet))
                 guard let silModule = compiled.silModule else {
                     continue
                 }
 
+                let running = BuildTimings.start(input.timings)
                 outputs = SourceGenerators.execute(compiled, silModule, group, input.stepLimit, &diagnostics)
-                if generatorSet.isLibrary {
+                BuildTimings.end(input.timings, "generate: run", running)
+                if keep {
                     for i in 0..<group.count {
                         if let output = outputs[i] {
                             GeneratorRuns.write(group[i].key, SourceGenerators.kept(output))
@@ -308,15 +329,18 @@ struct SourceGenerators {
     }
 
     /// Whether every run of the group is known, in this process or on disk
-    /// (GeneratorRuns): what is read from disk is known from then on.
+    /// (GeneratorRuns): what is read from disk is known from then on, so
+    /// that with one run not known only that one is run.
     static fn allKept(_ group: GeneratorRun[]) -> Bool {
+        var all = true
         for request in group {
             if SourceGenerators.runs.withLock({ $0[request.key] }) != none {
                 continue
             }
 
             guard let kept = GeneratorRuns.read(request.key) else {
-                return false
+                all = false
+                continue
             }
 
             var messages: RunMessage[] = []
@@ -334,9 +358,10 @@ struct SourceGenerators {
             let output = RunOutput(messages, files, mappings: mappings)
             // Kept if no other thread kept one first (TryAdd).
             _ = SourceGenerators.runs.withLock({ $0.insert(output, forKey: request.key) })
+            SourceGenerators.reused.add(1)
         }
 
-        return true
+        return all
     }
 
     /// A run's output as GeneratorRuns keeps it.
@@ -823,6 +848,7 @@ struct SourceGenerators {
             }
         }
 
+        SourceGenerators.ran.add(pending.count)
         while !pending.isEmpty {
             let input = TextBuilder()
             var steps = 0

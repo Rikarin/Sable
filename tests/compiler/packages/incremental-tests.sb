@@ -5726,6 +5726,117 @@ public fn twice(_ f: @escaping () -> Int) -> Int {
 }
 
 var kept: (() -> Int)? = none
+//=== a-view-given-to-a-vectorised-function-of-another-unit-is-borrowed
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home SABLE_STATS=1
+//@ timeout: 1800
+// #1238: 'sum' is '@vectorised', which no inliner takes in, and the app's
+// unit, which does not see its body, borrows the view of 'x' it is given
+// each turn from its declaration, as the program compiled whole does: no
+// retain in the loop either way ('whole' matches nothing in the build by
+// units).
+cd app
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+sable build --profile whole | grep note:|error:
+$ target/whole/app | grep ^[0-9]|retains
+// '@inline(never)' rather than '@vectorised': borrowed all the same. (A
+// function with an attribute has its body in its unit's interface, so the
+// app's unit is compiled again, as for any change to such a body.)
+copy edits/sum-never.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+// Neither: the app's unit retains the view for each call of a function
+// that may be inlined.
+copy edits/sum-plain.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+// '@vectorised' again, keeping the view: the app's unit is compiled again
+// and borrows it, and 'sum' retains what it keeps, by units as whole.
+copy edits/sum-keeps.sb mini/src/mini.sb
+sable build --release --timings | grep Built app|whole
+$ target/release/app | grep ^[0-9]|retains
+sable build --profile whole | grep note:|error:
+$ target/whole/app | grep ^[0-9]|retains
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("mini", "../mini")],
+    profiles: [.named("whole", inherits: .release, codegenUnits: 1)],
+}
+//--- app/src/main.sb
+module App
+
+import Mini
+
+fn main() {
+    var x: F64[] = [1, 2, 3, 4]
+    var total = 0.0
+    for i in 0..<100 {
+        x[i % 4] = F64(i)
+        total += sum(x)
+    }
+
+    print(total)
+}
+//--- mini/package.sb
+import Sable.Build
+
+let manifest = Package { name: "mini", version: "0.1.0" }
+//--- mini/src/mini.sb
+module Mini
+
+@vectorised
+public fn sum(_ x: F64[:]) -> F64 {
+    var total = 0.0
+    for value in x {
+        total += value
+    }
+
+    return total
+}
+//--- edits/sum-never.sb
+module Mini
+
+@inline(never)
+public fn sum(_ x: F64[:]) -> F64 {
+    var total = 0.0
+    for i in 0..<x.count {
+        total += x[i]
+    }
+
+    return total
+}
+//--- edits/sum-plain.sb
+module Mini
+
+public fn sum(_ x: F64[:]) -> F64 {
+    var total = 0.0
+    for i in 0..<x.count {
+        total += x[i]
+    }
+
+    return total
+}
+//--- edits/sum-keeps.sb
+module Mini
+
+@vectorised
+public fn sum(_ x: F64[:]) -> F64 {
+    kept = x
+    var total = 0.0
+    for i in 0..<x.count {
+        total += x[i]
+    }
+
+    return total
+}
+
+var kept: F64[:] = []
 //=== units-of-one-package-that-call-one-another-are-checked-against-what-each-says
 //@ steps
 //@ requires: clang

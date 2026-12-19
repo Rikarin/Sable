@@ -366,9 +366,10 @@ the command exit 1 for one. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
 `--markdown`, `--csv` and `--json` write the results; `--history <path>` adds
-a row for each to a tab-separated file: the date, the commit (with `+` for
-uncommitted changes), the benchmark, its median in milliseconds an operation,
-and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
+a row for each to a tab-separated file: the date and time of the run (UTC,
+ISO 8601: `2026-12-18T09:05:03Z`), the commit (with `+` for uncommitted
+changes), the benchmark, its median in nanoseconds an operation with every
+digit `--json` gives, and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
 benchmarks were compiled to, each and its closures as functions of their own
 (what is inlined into them with them), in place of a run. The assembly is the
 program's as its link made it, where the link is lld's and optimises the

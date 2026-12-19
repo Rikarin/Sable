@@ -30,6 +30,19 @@ public final class EmittedIr {
     /// module is taken.
     public var text: String => take().map { LlvmEmitter.printed($0) } ?? ""
 
+    /// Whether the module defines a function of the name, a body and all;
+    /// false once it is taken.
+    public fn defines(_ name: String) -> Bool {
+        return held.withLock({ (state: inout LlvmNative?) in
+            guard let n = state else {
+                return false
+            }
+
+            let function = name.withCString { n.c.getNamedFunction(n.llvmModule, $0.pointer) }
+            return !function.isNull && n.c.isDeclaration(function) == 0
+        })
+    }
+
     /// Whether the module was taken already: compiled, or printed.
     public var isTaken: Bool => held.withLock { $0 == none }
 
@@ -210,6 +223,36 @@ public struct LlvmCompile {
             }
 
             return none
+        })
+    }
+
+    /// Gives LLVM, once a process, its options of what instruments a
+    /// program as clang's '-fsanitize=fuzzer,address' asks (clang's
+    /// SanitizerArgs and BackendUtil): SanitizerCoverage's edges with
+    /// indirect calls (level 4), its 8-bit counters inline and its table
+    /// of the blocks' addresses, comparisons traced, and on Linux the
+    /// stack's depth; AddressSanitizer's checks of a variable used out of
+    /// its scope. The passes themselves are in the pipeline
+    /// ('sancov-module', 'asan'); only these have no other way in. They
+    /// change nothing else the process compiles: no other pipeline has
+    /// those passes.
+    static fn askSanitizers(_ c: LlvmApi, _ target: NativeTarget) {
+        ready.withLock({ (done: inout Set<String>) in
+            if !done.insert("-sanitizer-coverage") {
+                return
+            }
+
+            var arguments: String[>..] = [
+                "sable", "-sanitizer-coverage-level=4", "-sanitizer-coverage-inline-8bit-counters", "-sanitizer-coverage-pc-table",
+                "-sanitizer-coverage-trace-compares", "-asan-use-after-scope",
+            ]
+            if target.family == .Linux {
+                arguments.append("-sanitizer-coverage-stack-depth")
+            }
+
+            arguments.withCStrings { strings in
+                "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
+            }
         })
     }
 
@@ -474,8 +517,12 @@ public struct LlvmCompile {
     /// (LlvmCompile.askRemarks).
     ///
     /// 'foreign': the module is clang's, not the emitter's: the runtime's
-    /// bitcode (prepareForeign).
-    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none, foreign: Bool = false) -> NativeBuildResult {
+    /// bitcode (prepareForeign). 'adding' names attributes every function
+    /// it defines is given, and 'instrumenting' passes run after the
+    /// level's pipeline, as clang runs a sanitizer's at the pipeline's end
+    /// (a fuzz harness's, FuzzBuild.compileHarness); 'framePointers' keeps
+    /// every function's frame pointer ('-fno-omit-frame-pointer').
+    public static fn compile(_ ir: EmittedIr, _ path: String, _ options: NativeOptions, unit: String, namesFrames: Bool = false, as wanted: LlvmOutput? = none, remarks: ((String) -> ())? = none, foreign: Bool = false, adding: String[>..] = [], framePointers: Bool = false, instrumenting: String[>..] = []) -> NativeBuildResult {
         guard let n = ir.take() else {
             return NativeBuildResult(false, "error: the module of unit '\(unit)' was compiled already (a compiler bug)")
         }
@@ -500,7 +547,17 @@ public struct LlvmCompile {
             c.disposeTargetMachine(machine)
         }
 
-        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames, foreign: foreign)
+        LlvmCompile.prepare(n, options, unit: unit, namesFrames: namesFrames, adding: adding, foreign: foreign)
+        if framePointers {
+            var function = c.getFirstFunction(n.llvmModule)
+            while !function.isNull {
+                if c.isDeclaration(function) == 0 {
+                    c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.Named("frame-pointer", "all")))
+                }
+
+                function = c.getNextFunction(function)
+            }
+        }
 
         // As clang verifies what it reads: what breaks LLVM's rules, debug
         // information among it, is the compiler's error, not a crash.
@@ -517,6 +574,9 @@ public struct LlvmCompile {
         c.passBuilderOptionsSetLoopInterleaving(given, settings.loopUnrolling ? 1 : 0)
         c.passBuilderOptionsSetMergeFunctions(given, settings.mergeFunctions ? 1 : 0)
         var failed = LlvmRef.null
+        var pipeline: String[>..] = [settings.passes]
+        pipeline.append(contentsOf: instrumenting)
+        let passes = pipeline.joined(separator: ",")
         if let heard = remarks {
             // LLVM calls it on this thread, as the passes run.
             withCallback({ (info: RawPtr<Opaque>, context: RawPtr<Opaque>) in
@@ -533,11 +593,11 @@ public struct LlvmCompile {
                 }
             }) { function, context in
                 c.contextSetDiagnosticHandler(n.context, function, context)
-                failed = settings.passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+                failed = passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
                 c.contextSetDiagnosticHandler(n.context, .null, .null)
             }
         } else {
-            failed = settings.passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+            failed = passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
         }
 
         c.disposePassBuilderOptions(given)

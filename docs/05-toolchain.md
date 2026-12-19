@@ -4599,12 +4599,15 @@ tuning, and on Windows the CodeView object name clang writes
 `UseInitArray` an ELF object's constructors go in `.ctors`, which neither
 glibc's start-up nor lld runs: tried in Docker (below), a program's
 conformances were never registered and it stopped at its first open
-service. So until the shim sets it, `LlvmCompile.constructorsInInitArray`
-does what LLVM's printer of objects would: each entry of
-`llvm.global_ctors` becomes a private pointer in `.init_array` (or
-`.init_array.<priority>`), in the comdat of what it is kept with, in
-priority order, on the optimised module of an ELF object (a workaround,
-noted on #1199). ThinLTO's and LTO's links are lld's, whose own options set
+service. Its destructors went in `.dtors`, which glibc does not run
+either: CI's first Linux run of the runtime compiled in process lost every
+coverage count and left the terminal as a program had set it. So until the
+shim sets it, `LlvmCompile.structorsInArrays` does what LLVM's printer of
+objects would: each entry of `llvm.global_ctors` becomes a private pointer
+in `.init_array` (or `.init_array.<priority>`), each of
+`llvm.global_dtors` one in `.fini_array`, in the comdat of what it is kept
+with, in priority order, on the optimised module of an ELF object (a
+workaround, noted on #1199). ThinLTO's and LTO's links are lld's, whose own options set
 `UseInitArray`.
 
 `tools/llvm/shim.cpp` has `SableLlvmTargetMachine2` for the next
@@ -4953,6 +4956,19 @@ printed program to Ubuntu's clang 18 too. `sable build --emit obj
 the pipeline, `tsan-module` and `function(tsan)`
 (`LlvmCompile.compileForThreadSanitizer`); clang compiles the runtime with
 the sanitizer and links the two.
+
+**What CI's first run found.** No test hands printed IR to a clang any
+more: CI's are older than LLVM 23 (Ubuntu's 18, Windows' 20), which cannot
+read `captures(none)`. The `-O2` cases of `llvm-facts-tests.sb` read
+`dump ir -O2 --after-llvm`, and `slot-lifetimes-tests.sb`'s frames are read
+from `sable dump asm -O2`, the module compiled to assembly in process as an
+object of it is. On wasm32 an F16 is still its bits, but widened and
+narrowed through a `half` (`bitcast`, then `fpext`, or `fptrunc`, then
+`bitcast`): LLVM 23's API has no `llvm.convert.from.fp16` or
+`.to.fp16`, and a module built through it called functions of those names,
+which wasm-ld could not find. lld in process links a Linux library too:
+`-fPIC`, which a library's link is given with its compile's flags, is the
+compile's, where before it sent the link to a clang that has no lld.
 
 **Trampolines (#1233).** `SableLlvmDIBuilderCreateTrampoline` in the shim
 is `LLVMDIBuilderCreateFunction` with a trampoline's target

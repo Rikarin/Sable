@@ -35,6 +35,15 @@ public struct SilPrinter {
     /// picks: the module's types, globals and tables, and those functions'
     /// bodies.
     public static fn print(_ silModule: SilModule, keepBlockOrder: Bool, include: ((SilFunction) -> Bool)?) -> String {
+        return SilPrinter.print(silModule, keepBlockOrder: keepBlockOrder, include: include, exact: false)
+    }
+
+    /// 'print(module, keepBlockOrder:, include:)'; with 'exact', each
+    /// function with what its debug information is made of besides (its
+    /// name as Sable writes it, what it forwards to, its scopes, each
+    /// location's scope), for SilParser to give back the function as it was
+    /// (KeptParts, #1228).
+    public static fn print(_ silModule: SilModule, keepBlockOrder: Bool, include: ((SilFunction) -> Bool)?, exact: Bool) -> String {
         let builder = TextBuilder()
 
         // Types first, each after the types it holds, so that the parser
@@ -202,7 +211,7 @@ public struct SilPrinter {
             }
 
             first = false
-            SilPrinter.print(function, builder, keepBlockOrder: keepBlockOrder)
+            SilPrinter.print(function, builder, keepBlockOrder: keepBlockOrder, exact: exact)
         }
 
         return builder.build()
@@ -494,7 +503,39 @@ public struct SilPrinter {
         return ordered
     }
 
-    static fn print(_ function: SilFunction, _ builder: TextBuilder, keepBlockOrder: Bool = false) {
+    /// The functions alone, with 'exact' (print(module, ...)): what a part
+    /// of a unit kept is lowered from again, read with the declarations of
+    /// the module it was lowered in (KeptParts).
+    public static fn printExact(_ functions: SilFunction[]) -> String {
+        let builder = TextBuilder()
+        for function in functions {
+            builder.append('\n')
+            SilPrinter.print(function, builder, keepBlockOrder: true, exact: true)
+        }
+
+        return builder.build()
+    }
+
+    /// Whether 'printExact' gives the function back as it is: not one that
+    /// has code inlined into it, or a coroutine's frame, which it does not
+    /// write.
+    public static fn printsExactly(_ function: SilFunction) -> Bool {
+        if function.hiddenFrame != none {
+            return false
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.inlinedSite != none || instruction.location?.inlined != none {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    static fn print(_ function: SilFunction, _ builder: TextBuilder, keepBlockOrder: Bool = false, exact: Bool = false) {
         var names: Dictionary<SilValue, String> = [:]
         var blocks: Dictionary<SilBlock, String> = [:]
         let ordered = SilPrinter.inPrintOrder(function)
@@ -583,6 +624,34 @@ public struct SilPrinter {
             builder.append(function.line)
         }
 
+        if exact {
+            if let display = function.displayName {
+                builder.append(" display ")
+                builder.append(SilPrinter.quote(display))
+            }
+
+            if let target = function.trampolineTarget {
+                builder.append(" trampoline @")
+                builder.append(target)
+            }
+
+            if function.derived {
+                builder.append(" derived")
+            }
+
+            if !function.scopes.isEmpty {
+                builder.append(" scopes(")
+                var firstScope = true
+                for scope in function.scopes {
+                    builder.append(firstScope ? "" : ", ")
+                    firstScope = false
+                    builder.append("\(scope.parent) \(scope.line) \(scope.column)")
+                }
+
+                builder.append(")")
+            }
+        }
+
         builder.append(" {\n")
 
         for block in ordered {
@@ -621,6 +690,10 @@ public struct SilPrinter {
                 if let location = instruction.location {
                     builder.append(" loc ")
                     builder.append(location.description)
+                    if exact && location.scope != 0 {
+                        builder.append(":")
+                        builder.append(location.scope)
+                    }
                 }
 
                 builder.append('\n')

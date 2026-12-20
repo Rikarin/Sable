@@ -2203,12 +2203,14 @@ default argument moved), in an ARC pass 6 either way, in `Binder.sb` 7
 either way — what those name is named all over; no change is fresh in 2–3
 s.
 
-**What a rebuild checks** (#1228). Within a unit compiled again nothing of
-the last build's front end is reused yet: every file of the unit is parsed
-from its source (the units kept, from their `.sbi`), and every body of it
-is bound, checked and lowered. What is kept is what a change reached: each
-unit of the program's own (a dependency's too, not the standard library's)
-writes, once it is compiled, `cache/fronts/<unit>.front`
+**What a rebuild checks** (#1228). A unit compiled again has every file
+parsed from its source (the units kept, from their `.sbi`); of a dev
+build's unit compiled in parts before, only the files a change reached
+are bound, checked and lowered, the rest taken from the last build
+(**Parts kept**, below); every other unit compiled again is bound,
+checked and lowered whole. What a change reached is said by a record each
+unit of the program's own (a dependency's too, not the standard
+library's) writes once it is compiled, `cache/fronts/<unit>.front`
 (`DeclarationFingerprints.sb`, the one place the representation is), under
 the unit's name rather than its key, so that the next build of the unit
 finds it whatever changed. It holds:
@@ -2262,16 +2264,127 @@ on their own, the summary of one lowered again because it changed is
 compared after its lowering in the same way, and the callers it reaches
 are lowered again.
 
-`--timings` counts `bodies checked` (every body of the units compiled),
-`bodies changed` (its own print, or new) and `bodies reached` (changed, or
-using a name whose fingerprint changed); with `-v` it names each body
-reached and the name that reached it (`reached: <unit>: <body> (uses
-<name>)`). What is still to be done: to bind, check and lower only the
-bodies reached, and take the rest of the unit — its other bodies' SIL and
-warnings — from the last build, which would make a one-body change check
-and lower one body. Parsing is not worth keeping between processes: a
-file's parse is about 0.5 ms a file (440 files in 0.2 s, most of them the
-kept units' `.sbi`).
+`--timings` counts `bodies checked` (every body of the units compiled
+but those of the files kept), `bodies changed` (its own print, or new)
+and `bodies reached` (changed, or using a name whose fingerprint changed);
+with `-v` it names each body reached and the name that reached it
+(`reached: <unit>: <body> (uses <name>)`). Parsing is not worth keeping
+between processes: a file's parse is about 0.5 ms a file (440 files in
+0.2 s, most of them the kept units' `.sbi`).
+
+**Parts kept** (#1228, `KeptParts.sb`, the one place the representation
+is). A unit compiled in parts (**Parts**, below) also writes
+`cache/fronts/<unit>.kept`: what it is compiled with (its key without its
+own files and without what it sees of other units: the settings, the
+toolchain, the standard library), the hash of what it sees (the other
+units' declarations it sees, and the program's extensions as its key
+takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
+are), each file's text hash, each body's place and text hash and whether
+it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
+always inlined it copies, the print hash of each function of the shared
+part, and which instances of generic functions each function asked for,
+with where it is. Each part emitted also saves its functions' SIL beside its object
+(`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
+declarations it is read with (`<hash>.head`).
+
+The next build of the unit with the same settings reaches: each body that
+is new, whose text or column changed, that was warned of, or that uses a
+name whose fingerprint (above) changed — a name's fingerprint takes in
+the types a type's layout, vtable or witnesses depend on, and #996's
+summary of a function; where what it sees changed, the shared part and
+the parts of the functions of other units' files it has (their generic
+functions' instances, the functions always inlined it copies); every
+body of a file whose imports changed (what a name finds there may be
+another declaration, #992); then, to a fixed point, each body asking for
+an instance in a part reached, with its part (the instance is lowered
+from its generic as it is now, never kept), and each part copying a
+function always inlined of a part reached. A place is in a name's
+fingerprint only where code a body lowers carries it (a generic's body, a
+field's initial value), so a line added above a declaration reaches only
+the bodies that lower its code. The parts of the files with no body reached are kept whole. Of a
+file with one, only the bodies reached are bound, checked and lowered
+(`Compilation.keepsBody`, `SilUnit.keepsBody`): the others are declared,
+as checked before, with what root inference said of them last as #1057's
+promises, and their SIL is read from the part's saved SIL, moved by the
+lines the bodies above them gained or lost, and spliced in before the
+part is emitted, with the closures and instances it has. A body kept
+keeps its warnings. Every file of the unit is parsed, for its
+declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
+of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
+what was kept, with what it says now over it. Only the parts reached are
+emitted, each keyed by the hash of its IR; the others' objects are linked
+as they were. In a dev build the functions of a part are emitted by
+name, so that a part's IR is the same whichever of its bodies were kept.
+
+What lowering made is then compared with what was kept, and the unit is
+lowered whole, in parts, as before, if: a function lowered belongs in a
+part kept that does not have it (an instance asked for anew); a function
+of the shared part kept is not the one kept; a vectorised function is
+lowered; an instance a kept part has is no longer asked for; a body kept
+has no saved SIL; lowering reports an error. The front record (above),
+made with the bodies kept as they were, may find a body kept reached
+after all — by a summary of #996 that lowering changed: it is lowered
+too, and the unit lowered again (`reached after lowering`), twice at
+most, then whole. A unit's first build in a cache, one built with other
+settings, the unit the program starts in compiled again with its key as
+it was (for what its shared part makes of the others': their globals'
+bodies, #522, what they ask, #953), one whose code tries each type that
+conforms to a protocol, a `const fn`'s body, and one with more than half
+its bodies reached are lowered whole too, and record what the next
+build keeps. A function always inlined is lowered wherever it is, for the
+parts written to copy. What the functions kept took of other units'
+functions is what those say now (each part records the other units'
+functions it calls), so a summary another unit changed reaches the bodies
+kept that call it — and another unit compiled again with its key as it
+was, as its `.relied` no longer holds (#1057), keeps its parts, reaching
+only those bodies; what a body reached no longer calls
+stays in `.relied` until the unit is lowered whole.
+
+`--timings` counts `files kept`, `files reached`, `bodies kept`,
+`functions from SIL kept` and `units kept in parts lowered whole`; with
+`-v`, `reached file: <file> (<why>)`, `kept none: <unit>: <why>`, `parts
+not kept: <why>` and `reached after lowering: <body> (<why>)`.
+`SABLE_CHECK_FRONT=1` checks a build that kept parts against the unit
+checked and lowered whole in the same process: each file is checked and
+its warnings compared with those kept and said now; each part written has
+the functions and the IR the whole unit's has; each part kept has the
+functions it had and the key the whole unit's lowering gives it; the
+shared part's functions are as kept; and the unit's roots, types and asks
+are the same, its relied at least as much. An internal error says which,
+and writes the IR of a part that differs (`<hash>.reached.ll`,
+`<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
+checking and lowering that body alone (and again with lines added above
+it), a generic's body, an instance asked for anew, an added overload, a
+changed signature, a new conformance and an extension changing what a
+name finds, each reaching and checking only the bodies that use it, a
+summary changed and one not, within a unit and across units, a unit
+compiled again for another unit's summary keeping its parts, under
+`SABLE_CHECK_FRONT`, and a case that the objects of a build from kept
+parts are those of a clean build, byte for byte. `sable test`'s harness
+is not kept so: its SIL passes run over the whole harness (inlining
+across its files, and removing what is not reached), so a part's code
+depends on other files' bodies; nor is an optimised build's, whose parts
+are LLVM's.
+
+Measured on compiler/ (macOS, M1 Max, load average 6–8 from other work,
+`-j 2`, a dev build, five edits each, the builds of the two compilers
+taking turns), a condition changed in a body of `Driver/ExplainCommand.sb`,
+whose unit has 52 files and 884 bodies: 6.4–6.8 s with every body of the
+unit checked and lowered (#1227's parts: bind 1.09 s, SIL 1.53 s, verify
+0.13 s, the parts' keys 0.28 s, the index 0.18 s), 4.6–5.8 s with its
+parts kept (1 body checked, 883 kept, 15 functions' SIL read back: bind
+0.80 s, SIL 0.61 s, verify and keys 3 ms, the index 0.06 s), the rest —
+parsing every file (0.2 s), declaring the program and binding its
+signatures (0.73 s), the link (0.9 s) — as it was. A build from nothing is
+as before (185.3 s and 186.7 s), as is the first build in parts (14.4 s
+and 14.2 s). On SableLang/Den (ported to 0.23.0 for the measurement; the
+unit of the edit has 193 files and 1,017 bodies; load average 10–17), a
+string changed in a body of `Den.Workspace/FileNaming.sb`: 24.1–28.2 s
+before #1227, 13.8–15.5 s with its parts, 6.5–8.1 s with parts kept (1
+body checked; the unit graph 4.1 s to 0.7 s and the index 2.9 s to
+0.08 s, SIL 1.44 s to 0.65 s, the parts' keys 0.47 s to 0.05 s; parsing
+every file 0.45 s); its build from nothing 700 s and 10.9 GB at most, 692 s
+and 10.7 GB with #1227's parts, 713 s and 9.9 GB before.
 
 Measured on compiler/ (macOS, M1 Max, load average 20–60 from other
 work, `-j 2`, a dev build), an `if` of four lines added at the top of a

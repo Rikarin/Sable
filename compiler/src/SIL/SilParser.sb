@@ -105,6 +105,20 @@ public final class SilParser {
         return try parser.parseModule()
     }
 
+    /// SIL read with the named types of 'known' where it declares one of
+    /// the same name: its code is of those (the module it is copied into,
+    /// KeptParts), and their declarations in the text are read and left.
+    public static fn parse(_ text: String, types known: SilModule) throws(SilParseError) -> SilModule {
+        let parser = try SilParser(text)
+        parser.known = known
+        return try parser.parseModule()
+    }
+
+    /// The module whose types the text's are ('parse(_:types:)'), and the
+    /// names of those taken.
+    var known: SilModule? = none
+    var borrowed = Set<String>()
+
     // ---- Tokens -------------------------------------------------------------
 
     static fn isLetterOrDigit(_ c: Char) -> Bool => c.isLetter || c.isDigit
@@ -410,7 +424,10 @@ public final class SilParser {
                 throw SilParseError("the type \(name) is declared twice", tokens[atName].line)
             }
 
-            if keyword.text == "sil_struct" {
+            if let theirs = known?.findType(name) {
+                silModule.borrowType(theirs)
+                borrowed.insert(name)
+            } else if keyword.text == "sil_struct" {
                 _ = silModule.addType(StructType(name))
             } else if keyword.text == "sil_enum" {
                 _ = silModule.addType(EnumType(name))
@@ -644,6 +661,19 @@ public final class SilParser {
     fn declared(_ what: String) throws(SilParseError) -> (type: NominalType?, name: String, line: Int) {
         let line = current.line
         let name = try typeName(what)
+        // One of 'known''s: its declaration read into one that is left.
+        if borrowed.contains(name), let theirs = silModule.findType(name) {
+            if theirs is StructType {
+                return (type: StructType(name), name: name, line: line)
+            }
+
+            if theirs is EnumType {
+                return (type: EnumType(name), name: name, line: line)
+            }
+
+            return (type: ClassType(name), name: name, line: line)
+        }
+
         return (type: silModule.findType(name), name: name, line: line)
     }
 
@@ -928,6 +958,33 @@ public final class SilParser {
             function.sourceFile = (try expect(.Text, "a file name")).text
             try expect(":")
             function.line = try count("a line")
+        }
+
+        // What SilPrinter.printExact writes besides.
+        if accept("display") {
+            function.displayName = (try expect(.Text, "a function's name as Sable writes it")).text
+        }
+
+        if accept("trampoline") {
+            function.trampolineTarget = (try expect(.Global, "a function")).text
+        }
+
+        if accept("derived") {
+            function.derived = true
+        }
+
+        if accept("scopes") {
+            try expect("(")
+            var scopes: SilScope[] = []
+            repeat {
+                let parent = try count("a scope's parent")
+                let scopeLine = try count("a line")
+                let column = try count("a column")
+                scopes.append(SilScope(parent, scopeLine, column))
+            } while accept(",")
+
+            try expect(")")
+            function.header.scopes = scopes
         }
 
         values = [:]
@@ -1336,7 +1393,12 @@ public final class SilParser {
             let sourceLine = try count("a line")
             try expect(":")
             let column = try count("a column")
-            instruction.location = SilLocation(sourceLine, column)
+            var scope = 0
+            if accept(":") {
+                scope = try count("a scope")
+            }
+
+            instruction.location = SilLocation(sourceLine, column, scope: scope)
         }
 
         if let named = result {

@@ -514,10 +514,22 @@ struct UnitParts {
     /// compiled ('check'): the problem, where a key missed what the code
     /// depends on. 'prepared' is told of the module once it is lowered for
     /// the emitter (LlvmEmitter.prepareParts), before it is split.
-    static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
+    static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none, keepsSil: Bool = false) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
         var started = BuildTimings.start(timings)
+        // What a later build lowers the bodies it keeps of a part written
+        // from (KeptParts), and the functions in an order that does not
+        // hang on which were lowered.
+        var texts: (head: String, parts: Dictionary<String, String>)? = none
+        if keepsSil {
+            texts = KeptParts.silTexts(silModule)
+        }
+
         LlvmEmitter.prepareParts(silModule)
         prepared?(silModule)
+        if keepsSil {
+            KeptParts.inOrder(silModule)
+        }
+
         let planned = UnitParts.plan(silModule, context, jobs: jobs)
         BuildTimings.end(timings, "parts: keys", started)
         started = BuildTimings.start(timings)
@@ -552,6 +564,17 @@ struct UnitParts {
             }
 
             parts.append((part: part, ir: LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: optimised, sources: sources, part: only)))
+        }
+
+        if let made = texts {
+            var written: (file: String, key: String)[] = []
+            for (part, ir) in parts {
+                if ir != none {
+                    written.append((file: part.file, key: part.key))
+                }
+            }
+
+            KeptParts.writeSil(context.directory, made, written)
         }
 
         return (parts: parts, problem: none)
@@ -654,7 +677,14 @@ struct UnitParts {
             _ = try? File.remove(Path.withoutExtension(marker) + ".key")
             _ = try? File.remove(Path.withoutExtension(marker) + ".ll")
             _ = try? File.remove(Path.withoutExtension(marker) + ".now.ll")
+            _ = try? File.remove(Path.withoutExtension(marker) + ".sil")
             _ = try? File.remove(marker)
+        })
+
+        // The declarations parts' SIL is read with (KeptParts.writeSil): a
+        // part whose are gone is lowered again.
+        IncrementalBuild.removeOldest(context.directory, ".head", 256, { head in
+            _ = try? File.remove(head)
         })
     }
 }

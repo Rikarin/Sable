@@ -117,6 +117,17 @@ public final class LlvmEmitter {
     /// featureCopies).
     var copyFeatures: Dictionary<String, String> = [:]
 
+    /// The part of a unit compiled in parts this emitter writes, or none
+    /// for the whole module (LlvmEmitterParts.sb).
+    var part: EmitPart? = none
+
+    /// Whether the module is a part of an optimised unit (UnitParts.groups):
+    /// then what the linker keeps one of is 'weak_odr' rather than
+    /// 'linkonce_odr' ('kept'), as another part may use it where its own
+    /// part does not, and LLVM's optimiser drops a 'linkonce_odr' definition
+    /// its module leaves unused.
+    var optimisedPart = false
+
     /// An emitter of a module for the target, built through LLVM's API: a
     /// compiler without the library stops here (LlvmLibrary.chosen).
     init(_ target: NativeTarget) {
@@ -169,8 +180,11 @@ extension LlvmEmitter {
     /// A unit of a build, as 'emit' or with debug information in
     /// 'debugDirectory' as 'emitWithDebugInfo': the module itself, for
     /// LlvmCompile.compile.
-    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?) -> EmittedIr {
+    /// 'part': only that part of the unit (LlvmEmitterParts.sb).
+    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, part: EmitPart? = none) -> EmittedIr {
         let emitter = LlvmEmitter(target)
+        emitter.part = part
+        emitter.optimisedPart = part != none && optimised
         if let directory = debugDirectory {
             emitter.debug = DebugInfo(directory, codeView: target.platform == .Windows, optimised: optimised, sources: sources, gdbScripts: target.family == .Linux)
         }
@@ -325,16 +339,20 @@ extension LlvmEmitter {
         LlvmEmitter.halfBitsSet.value = arch == "wasm32"
         relative = !windows && arch != "wasm32"
         checkExclusivity = silModule.checkExclusivity
-        debug?.begin(silModule)
+        debug?.begin(silModule, part: part)
 
         // Only what the program reaches is built: the library's other functions
         // are not. One unit of a separately compiled program cannot know what
         // the rest reaches, so it builds everything it has.
-        reachable = silModule.unit == none ? SilPassManager.reachable(silModule) : none
+        reachable = silModule.unit == none ? SilPassManager.reachable(silModule) : silModule.unit!.reached
 
         var emittedFunctions: SilFunction[] = []
         for function in silModule.functions {
             if let reached = reachable, !reached.contains(function.name) {
+                continue
+            }
+
+            if let only = part, !only.writes(function.name) {
                 continue
             }
 
@@ -351,6 +369,15 @@ extension LlvmEmitter {
             }
 
             profileTables(sites, silModule.profileFile ?? "", bodied, in: llvm)
+        }
+
+        // What the unit as a whole has goes in its shared part: the entry
+        // point's shim, what runs as the image is loaded, the globals, and
+        // the functions C calls by name. Another part has only what it
+        // writes for its own functions, and declares the globals.
+        if part?.shared == false {
+            emitPartRest(silModule)
+            return EmittedIr(native)
         }
 
         if let entry = silModule.entryPoint, let main = silModule.find(entry) {
@@ -455,7 +482,7 @@ extension LlvmEmitter {
         let numbers = LlvmBuilder(llvm)
         for (globalName, globalType) in silModule.globals {
             let exported = isExportedGlobal(globalName)
-            let linkage: LlvmLinkage = silModule.unit != none ? exported ? .Once : .HiddenOnce : exported ? .Local : .Internal
+            let linkage = silModule.unit != none ? exported ? .Once : kept(.HiddenOnce) : exported ? .Local : .Internal
             let apart = StaticObjects.definedApart(silModule, globalName)
             let name = globalStorageName(globalName)
             let type = LlvmEmitter.llvmType(globalType)
@@ -497,7 +524,7 @@ extension LlvmEmitter {
         foreignFunctions(silModule)
         exportedFunctions(silModule)
         if let unit = silModule.unit {
-            LlvmEmitter.externalDeclarations(llvm, unit, native)
+            LlvmEmitter.externalDeclarations(llvm, unit, native, parted: part == none ? none : silModule)
         }
 
         for name in comdatNames {
@@ -524,12 +551,16 @@ extension LlvmEmitter {
     /// define: the program's other functions, with the signatures their own
     /// units give them; what was called or named and never declared or
     /// defined.
-    static fn externalDeclarations(_ external: LlvmModule, _ unit: SilUnitInfo, _ native: LlvmNative) {
+    ///
+    /// 'parted': the unit's module, where this is one part of it: a
+    /// function another part defines is declared with its own signature.
+    static fn externalDeclarations(_ external: LlvmModule, _ unit: SilUnitInfo, _ native: LlvmNative, parted: SilModule? = none) {
         let prefix = "\"" + LlvmEmitter.symbolPrefix
         for given in native.undeclared() {
             if given.hasPrefix(prefix) {
                 let name = LlvmNative.unquoted(given)
-                LlvmEmitter.declareExternal(external, name.slice(from: LlvmEmitter.symbolPrefix.count, to: name.count), unit.external[name.slice(from: LlvmEmitter.symbolPrefix.count, to: name.count)])
+                let function = name.slice(from: LlvmEmitter.symbolPrefix.count, to: name.count)
+                LlvmEmitter.declareExternal(external, function, unit.external[function] ?? parted?.find(function)?.type)
             }
         }
     }

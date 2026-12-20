@@ -1,0 +1,94 @@
+module Compiler.CodeGen
+
+// A unit of a dev build compiled in parts (#1227, docs/05 §5.4, "Parts"):
+// the module of each part written apart, from the unit's SIL, so that a part
+// whose cache key (UnitParts, in the driver) is unchanged is neither written
+// nor compiled again.
+
+import Compiler.SIL
+import Sable.Collections
+
+/// One part of a unit compiled in parts: the functions it defines, by name,
+/// and the source file they come from, whose part it is. The shared part
+/// ('file' empty) has what no file does: the entry point's shim, what runs
+/// as the image is loaded, the globals, the functions C calls by name, and
+/// the functions of no file. Any other part has its functions and what
+/// they use: a type's metadata, a witness table, a helper, each written as
+/// every unit writes its own copy ('linkonce_odr', LlvmEmitterMetadata.sb);
+/// a function of another part, or a global, declared. A function always
+/// inlined ('copies') that its code calls and another part has is copied
+/// in, internal: LLVM's always-inliner, which runs at -O0, drops the
+/// other's once it is inlined there, as nothing there is left to call it.
+public struct EmitPart {
+    public let file: String
+    public let functions: Set<String>
+    public let copies: Set<String>
+
+    public init(_ file: String, _ functions: Set<String>, copies: Set<String> = Set()) {
+        self.file = file
+        self.functions = functions
+        self.copies = copies
+    }
+
+    public var shared: Bool => file.isEmpty
+
+    /// Whether the part writes the function: its own, or a copy.
+    public fn writes(_ function: String) -> Bool => functions.contains(function) || copies.contains(function)
+}
+
+extension LlvmEmitter {
+    /// What writing any part of the module changes in it, done once before
+    /// the parts are planned, so that each part is keyed by the SIL it is
+    /// written from: async functions made coroutines, and whether code is
+    /// compiled once (emitModule does the same for a whole module).
+    public static fn prepareParts(_ silModule: SilModule) {
+        AsyncLowering.run(silModule)
+        silModule.unspecialisedGenerics = silModule.functions.contains(where: { $0.isUnspecialised })
+    }
+
+    /// The rest of a part that is not the unit's shared one, once its
+    /// functions are written: what registers the generic classes whose
+    /// metadata it wrote, the runtime's records and declarations, each
+    /// global declared (the shared part defines them), the C functions its
+    /// code calls, and every function it names and does not define.
+    fn emitPartRest(_ silModule: SilModule) {
+        if let classes = genericClassRegistration(silModule) {
+            LlvmEmitter.constructors(llvm, [classes])
+        }
+
+        llvm.define(RuntimeRecord.metadata)
+        llvm.define(records.type)
+        llvm.define(RuntimeRecord.inlineSlot)
+        llvm.define(RuntimeRecord.objectHeader)
+        llvm.define(RuntimeRecord.stringHeader)
+        llvm.define(RuntimeRecord.arrayHeader)
+        for (globalName, globalType) in silModule.globals {
+            llvm.declareVariable(globalStorageName(globalName), LlvmEmitter.llvmType(globalType), hidden: true)
+            if silModule.lazyGlobals.contains(globalName) {
+                llvm.declareVariable(globalTokenName(globalName), .i64, hidden: true)
+            }
+        }
+
+        LlvmEmitter.declareRuntime(llvm, windows)
+        if windows {
+            comdatNames.append("sable_smul_overflow_i128")
+        }
+
+        LlvmEmitter.declareMetadata(llvm)
+        LlvmEmitter.declareIntrinsics(llvm)
+        LlvmEmitter.declareMath(llvm)
+        LlvmEmitter.declareRuntimeCalls(llvm)
+        LlvmEmitter.buildCounting(llvm, silModule.checkArc)
+        foreignFunctions(silModule)
+        cEntryWrappers(silModule)
+        if let unit = silModule.unit {
+            LlvmEmitter.externalDeclarations(llvm, unit, native, parted: silModule)
+        }
+
+        for name in comdatNames {
+            llvm.comdat(name)
+        }
+
+        debug?.metadata(llvm)
+    }
+}

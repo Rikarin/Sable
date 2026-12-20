@@ -1,0 +1,120 @@
+module Main
+
+// A test harness compiled in parts (#1227): 'sable test' checks and lowers
+// the program with its harness whole (TestHarness.compile), then writes it
+// as the one unit of a program compiled separately, in the parts a dev
+// build's unit has (UnitParts), each kept as an object by its key: a test
+// run after a change emits and compiles only the parts the change reached,
+// and links them with those kept.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+struct HarnessParts {
+    /// Where a test build keeps its parts, under the directory the tests'
+    /// own build writes to ('target'), and what keys them: the compiler's
+    /// executable — not the library it reads from a checkout, whose code is
+    /// in the parts' keys as any other — and the options the harness is
+    /// built with. None for a harness compiled whole: optimised, with debug
+    /// information, measuring coverage, written as IR, or for a machine
+    /// other than this one.
+    static fn context(_ options: TestOptions, _ targetDirectory: String, _ native: NativeOptions) -> UnitPartsContext? {
+        if options.optimise || options.debug || options.coverage || options.emitsIr {
+            return none
+        }
+
+        // Only for this machine's system and processor: a harness for
+        // another is built to be run elsewhere, once.
+        let target = native.targetOrHost
+        let host = NativeTarget.host
+        if target.runsOnDevice || target.platform != host.platform || target.arch != host.arch {
+            return none
+        }
+
+        let exclusivity = options.exclusivity == none ? "" : "\(options.exclusivity!)"
+        let salt = "\(IncrementalBuild.cacheVersion)|\(CompilerIdentity.executable)|\(LlvmLibrary.identity)|test|exclusivity=\(exclusivity)|docs=\(options.docExamples)|native=\(native.key)"
+        let directory = Path.join(Path.join(targetDirectory, "test-parts"), "objects")
+        if (try? Directory.create(directory, recursive: true)) == none {
+            return none
+        }
+
+        return UnitPartsContext(CacheKey.checksum(salt), [:], directory)
+    }
+
+    /// What a harness is known by in its cache ('UnitPartsContext.seen'):
+    /// the directory its tests are in, and whether it runs the doc examples.
+    /// One built for the first time is compiled whole, and in parts from its
+    /// next build on.
+    static fn name(_ directory: String, _ options: TestOptions) -> String => "test \(NativeBuild.fullPath(directory)) docs=\(options.docExamples)"
+
+    /// The harness's module made one unit of a program compiled separately,
+    /// which has every function it defines, and every global set up on
+    /// first use, whether or not its initialiser is left: what is linked
+    /// once is the unit's, seen by its parts (StaticObjects.definedApart).
+    /// What its code reaches is what a program compiled whole would write
+    /// ('SilUnitInfo.reached').
+    static fn asUnit(_ silModule: SilModule) {
+        let info = SilUnitInfo()
+        for function in silModule.functions {
+            info.owned.insert(function.name)
+        }
+
+        for global in silModule.lazyGlobals {
+            info.owned.insert(SilGen.globalInitPrefix + global)
+        }
+
+        info.reached = SilPassManager.reachable(silModule)
+        silModule.unit = info
+    }
+
+    /// Each file of the compilation by the hash of its text, which keys its
+    /// part.
+    static fn hashes(_ trees: SourceFile[]) -> Dictionary<String, String> {
+        var found: Dictionary<String, String> = [:]
+        for tree in trees {
+            found[tree.path] = CacheKey.checksum(tree.text)
+        }
+
+        return found
+    }
+
+    /// The parts written compiled, each beside those kept, and linked with
+    /// them, the object that registers their describers and the runtime,
+    /// to 'executable'; the parts not used collected after.
+    static fn build(_ result: HarnessResult, _ context: UnitPartsContext, _ executable: String, _ native: NativeOptions) -> NativeBuildResult {
+        let target = native.targetOrHost
+        if !target.hasRuntime {
+            return NativeBuildResult(false, NativeBuild.noRuntime(target))
+        }
+
+        let clangs = ClangPool(none)
+        let (keys, paths) = UnitParts.compile(result.parts, context, describers: result.describers, native, "harness", clangs)
+        if let failed = clangs.finish() {
+            return NativeBuildResult(false, "compiling '\(failed.0)' failed:\n\(failed.1)")
+        }
+
+        let runtime = NativeBuild.runtime(native, NativeBuild.ltoFlags(native, target.platform, NativeBuild.linksBitcodeFor(native)), .standard)
+        if !runtime.result.succeeded {
+            return NativeBuild.explained(runtime.result, native)
+        }
+
+        var linked = paths
+        if let registered = result.describers, let (made, object) = IncrementalBuild.describersObject([registered], describes: result.describes, library: false, native, context.directory) {
+            if !made.succeeded {
+                return made
+            }
+
+            linked.append(object)
+        }
+
+        linked.append(runtime.archive)
+        _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
+        let link = NativeObjects.link(linked, executable, options: native)
+        UnitParts.collect(context, keys)
+        return link
+    }
+}

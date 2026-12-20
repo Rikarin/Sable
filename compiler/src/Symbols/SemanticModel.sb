@@ -43,6 +43,10 @@ public final class SemanticModel {
     /// this model.
     public private(set) var bodiesBound: Bool = false
 
+    /// The spans of the bodies not bound, as kept (Compilation.keepsBody).
+    var keptBodies: TextSpan[] = []
+    var keptDeclarations = Set<SyntaxNode>()
+
     /// Each accessor's function, made once (keyed by the accessor's node):
     /// shared by a file's model and its member models, so that each asks
     /// for the same function.
@@ -590,7 +594,7 @@ public final class SemanticModel {
             }
 
             let declaration = statement.declaration.node
-            if FunctionDeclarationSyntax.cast(declaration) != none || compilation.getDeclaredSymbol(declaration) == none {
+            if FunctionDeclarationSyntax.cast(declaration) != none || compilation.getDeclaredSymbol(declaration) == none || inKeptBody(declaration) {
                 continue
             }
 
@@ -663,6 +667,12 @@ public final class SemanticModel {
             return
         }
 
+        if member == none && compilation.keepsBody?(unit.node) == true {
+            keptBodies.append(unit.node.span)
+            keptDeclarations.insert(unit.node)
+            return
+        }
+
         let binder = newBinder(scope, main)
         let body = binder.bindTopLevelCode(main, unit)
         bound[unit.node] = body
@@ -670,6 +680,45 @@ public final class SemanticModel {
         collect(binder, body)
         diagnostics.append(contentsOf: CompileTimeRules.checkBody(body, main))
         recordComptime(body, main)
+    }
+
+    /// Whether a body is kept (Compilation.keepsBody), and so not bound:
+    /// what is declared inside it is not bound either.
+    fn keeps(_ declaration: SyntaxNode, _ body: SyntaxNode) -> Bool {
+        // A member's model binds what lowering asks of a body kept.
+        guard member == none, compilation.keepsBody?(declaration) == true else {
+            return false
+        }
+
+        keptBodies.append(body.span)
+        keptDeclarations.insert(declaration)
+        return true
+    }
+
+    /// Whether 'syntax' is in a body this model kept, which a model of its
+    /// member binds when lowering asks for it (an instance of a generic
+    /// function kept).
+    public fn keptHolds(_ syntax: SyntaxNode) -> Bool {
+        if keptDeclarations.isEmpty {
+            return false
+        }
+
+        var at: SyntaxNode? = syntax
+        while let node = at {
+            if keptDeclarations.contains(node) {
+                return true
+            }
+
+            at = node.parent
+        }
+
+        return false
+    }
+
+    /// Whether a declaration is inside a body kept.
+    fn inKeptBody(_ declaration: SyntaxNode) -> Bool {
+        let start = declaration.span.start
+        return keptBodies.contains(where: { $0.start <= start && start < $0.start + $0.length })
     }
 
     fn bindAll<Member: SyntaxView>(_ members: SyntaxList<Member>, _ scope: FileScope) {
@@ -782,6 +831,11 @@ public final class SemanticModel {
         }
 
         if body == none && expressionBody == none {
+            return
+        }
+
+        // A const fn's body runs as other bodies are compiled: never kept.
+        if !function.isConst && keeps(declaration, body ?? expressionBody!) {
             return
         }
 
@@ -1116,6 +1170,10 @@ public final class SemanticModel {
             }
 
             let function = accessorFunction(accessor, owner, valueType)
+            if keeps(accessor.node, (accessor.body?.node ?? accessor.expressionBody?.node)!) {
+                continue
+            }
+
             let binder = newBinder(scope, function)
             if let body = accessor.body {
                 bound[accessor.node] = binder.bindFunctionBody(function, body)

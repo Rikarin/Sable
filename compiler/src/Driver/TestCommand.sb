@@ -484,7 +484,14 @@ struct TestCommand {
         let kept = TestCommand.keptHarness(options, trees, cache)
         var measuring: CoverageMap? = none
         if options.emitsIr || !TestCommand.reuseHarness(kept, executable) {
-            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none, target: options.target)
+            var native = NativeOptions.of(options.optimise, options.debug)
+            native.target = options.target
+            // Built before, in parts, of which only those a change reached
+            // are compiled again (HarnessParts); the first time, whole.
+            let partsContext = HarnessParts.context(options, targetDirectory, native)
+            let harnessName = HarnessParts.name(directory, options)
+            let inParts = partsContext?.seen(harnessName) == true ? partsContext : none
+            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none, target: options.target, parts: inParts)
 
             for warning in PackageBuilder.unsaid(result.warnings) {
                 Lines.writeError("\(warning)\(Platform.newline)\(Platform.newline)")
@@ -508,15 +515,17 @@ struct TestCommand {
                 return 0
             }
 
-            var native = NativeOptions.of(options.optimise, options.debug)
-            native.target = options.target
             if let problem = NativeBuild.missingRuntimeCompiler(native) {
                 Lines.writeError("sable: \(problem)\(Platform.newline)")
                 return 1
             }
 
-            let build = NativeBuild.build(result.emitted!, executable, native)
+            let build = inParts != none && result.emitted == none ? HarnessParts.build(result, inParts!, executable, native) : NativeBuild.build(result.emitted!, executable, native)
             result.emitted = none
+            if build.succeeded, let context = partsContext {
+                _ = try? File.write(context.seenPath(harnessName), harnessName + "\n")
+            }
+
             if !build.succeeded {
                 Lines.writeError(build.setup ? "sable: \(build.output)\(Platform.newline)" : "internal error: the native build failed:\(Platform.newline)")
                 if !build.setup {

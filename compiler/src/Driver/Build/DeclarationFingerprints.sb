@@ -7,15 +7,17 @@ module Main
 // every declaration of the program under it — the prints the unit
 // interfaces already hold (FileInterface: its top-level declarations, its
 // types' members with code other units lower, its extensions' members and
-// what each extension conforms to), each without its places
-// (DeclarationPrint.shape) — and the summaries of the functions of that name
+// what each extension conforms to), each with its places only where they
+// are in its code a body lowers (a generic's body, a field's initial
+// value: their lines are in the body's code) — and the summaries of the
+// functions of that name
 // that the unit's lowering took (#996: its own functions', and those it
 // relied on of other units). A body is reached by a change when its own
 // print changed, or a name it uses has another fingerprint now.
 //
-// The unit is still checked and lowered whole: the records say what a
-// change reaches, for '--timings' and '-v' to show, and for checking and
-// lowering only that to build on (#1228), as #1227's parts are to be keyed.
+// The records say what a change reaches, for '--timings' and '-v' to show,
+// and which bodies of a unit compiled in parts are checked and lowered
+// again (KeptParts).
 //
 // This is the one place the representation is: 'BodyPrint', 'FrontRecord'
 // (the '.front' file), 'NameFingerprints' and 'FrontReach'.
@@ -46,6 +48,8 @@ struct BodyPrint {
 struct ReachedBody {
     let shown: String
     let why: String?
+    var file: String = ""
+    var key: String = ""
 }
 
 /// What comparing a unit's bodies with the record of its last check found.
@@ -130,13 +134,13 @@ final class FrontRecord {
         for body in now.bodies {
             guard let print = before[body.key], print == body.print else {
                 reach.changed += 1
-                reach.reached.append(ReachedBody(shown: body.shown, why: none))
+                reach.reached.append(ReachedBody(shown: body.shown, why: none, file: KeptParts.fileOf(body.key), key: body.key))
                 continue
             }
 
             for name in body.names {
                 if (names[name] ?? "") != (now.names[name] ?? "") {
-                    reach.reached.append(ReachedBody(shown: body.shown, why: name))
+                    reach.reached.append(ReachedBody(shown: body.shown, why: name, file: KeptParts.fileOf(body.key), key: body.key))
                     break
                 }
             }
@@ -192,17 +196,67 @@ final class NameFingerprints {
         }
     }
 
-    /// A print without its places: a declaration moved by a line is the
-    /// same to the bodies using it.
-    static fn shapeOf(_ print: DeclarationPrint) -> String => print.shape.isEmpty ? print.fingerprint : print.shape
+    /// A print as the bodies using it see it: with the places a print has
+    /// only where code a body lowers carries them (FileInterface), so a
+    /// declaration moved by a line is the same to them unless they lower
+    /// its code.
+    static fn shapeOf(_ print: DeclarationPrint) -> String => print.fingerprint
 
     fn add(_ name: String, _ print: String) {
         prints[name, default: []].append(print)
     }
 
+    /// Of each type of the program by its name, the types its layout holds
+    /// (its stored properties', its cases' payloads') and those it inherits
+    /// and conforms to (DeclarationFingerprints.related): what a part of a
+    /// unit kept (KeptParts) has written of the type besides its print —
+    /// its size, its copies' retains, its tables — so a type's fingerprint
+    /// is theirs too.
+    var related: Dictionary<String, Set<String>> = [:]
+
     /// The name's fingerprint, its functions' summaries in 'summaries'
-    /// (by name, NameFingerprints.summaryNames) among it.
+    /// (by name, NameFingerprints.summaryNames) among it; a type's with
+    /// those of the types related to it, all the way down.
     fn of(_ name: String, _ summaries: Dictionary<String, String[]>) -> String {
+        let own = ownOf(name, summaries)
+        guard let first = related[name], !first.isEmpty else {
+            return own
+        }
+
+        let key = "related " + name
+        if summaries[name] == none, let known = made[key] {
+            return known
+        }
+
+        var seen = Set<String>()
+        seen.insert(name)
+        var pending: String[] = []
+        for next in first {
+            pending.append(next)
+        }
+
+        var held: String[] = []
+        while let next = pending.popLast() {
+            if !seen.insert(next) {
+                continue
+            }
+
+            held.append("\(next) \(ownOf(next, [:]))")
+            for further in related[next] ?? Set() {
+                pending.append(further)
+            }
+        }
+
+        held.sort()
+        let print = CacheKey.checksum(own + "\nholds\n" + held.joined(separator: "\n"))
+        if summaries[name] == none {
+            made[key] = print
+        }
+
+        return print
+    }
+
+    fn ownOf(_ name: String, _ summaries: Dictionary<String, String[]>) -> String {
         let declared = prints[name]
         let said = summaries[name]
         if declared == none && said == none {
@@ -417,6 +471,83 @@ struct DeclarationFingerprints {
         return BodyPrint(key: key, shown: shown, print: CacheKey.checksum(text.build()), names: InterfaceFingerprint.sorted(names))
     }
 
+    /// Of each type the files declare (not in a body), by its name, the
+    /// names its stored properties and its cases are written with, and
+    /// those of what it inherits and conforms to, its extensions'
+    /// conformances among them (NameFingerprints.related). Read from the
+    /// syntax alone, before anything is checked: asking the compilation
+    /// for the declarations' symbols this early declares them otherwise
+    /// than checking would. A file not parsed is a kept dependency's,
+    /// declared from its symbols: as it was, and not parsed for this.
+    static fn related(_ trees: SourceFile[]) -> Dictionary<String, Set<String>> {
+        var related: Dictionary<String, Set<String>> = [:]
+        for tree in trees {
+            if tree.isParsed {
+                DeclarationFingerprints.relate(InterfaceFingerprint.members(tree.root), &related)
+            }
+        }
+
+        return related
+    }
+
+    static fn relate(_ members: SyntaxNode[], _ related: inout Dictionary<String, Set<String>>) {
+        for member in members {
+            var names = Set<String>()
+            var owner: String? = none
+            if let extended = ExtensionDeclarationSyntax.cast(member) {
+                owner = InterfaceFingerprint.extendedName(extended)
+                if let bases = extended.baseTypes {
+                    DeclarationFingerprints.namesIn(bases.node, &names)
+                }
+            } else if !InterfaceFingerprint.membersOf(member).isEmpty || UnionDeclarationSyntax.cast(member) != none || EnumDeclarationSyntax.cast(member) != none {
+                let name = InterfaceFingerprint.declaredName(member)
+                owner = name == DeclarationPrint.everyone ? none : name
+                for child in InterfaceFingerprint.children(member) {
+                    guard let inner = child.node else {
+                        continue
+                    }
+
+                    // What it inherits and conforms to.
+                    if inner.kind == SableKind.BaseTypeList.raw {
+                        DeclarationFingerprints.namesIn(inner, &names)
+                    }
+                }
+
+                for inner in InterfaceFingerprint.membersOf(member) {
+                    if let field = FieldDeclarationSyntax.cast(inner) {
+                        if !FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw) {
+                            DeclarationFingerprints.namesIn(field.declarator.node, &names)
+                        }
+                    } else if inner.kind == SableKind.UnionCaseDeclaration.raw {
+                        DeclarationFingerprints.namesIn(inner, &names)
+                    }
+                }
+            }
+
+            if let type = owner {
+                names.remove(type)
+                if !names.isEmpty {
+                    related.modify(type, default: Set()) { held in
+                        for name in names {
+                            held.insert(name)
+                        }
+                    }
+                }
+            }
+
+            DeclarationFingerprints.relate(InterfaceFingerprint.membersOf(member), &related)
+        }
+    }
+
+    /// The names a node's tokens write.
+    static fn namesIn(_ node: SyntaxNode, _ names: inout Set<String>) {
+        for token in node.descendantTokens() {
+            if InterfaceFingerprint.isName(token) {
+                names.insert(token.text)
+            }
+        }
+    }
+
     /// The names of the named types a bound body's expressions have.
     static fn typeNames(_ node: BoundNode, _ names: inout Set<String>) {
         if let expression = node as? BoundExpression {
@@ -498,24 +629,67 @@ final class FrontRecords {
 
     /// Records a unit of the program's own, checked and lowered: 'roots'
     /// is what its lowering said of its functions, 'relied' what it took
-    /// of other units'.
-    fn add(_ unit: String, _ compilation: Compilation, _ trees: SourceFile[], roots: SortedDictionary<String, String>?, relied: SortedDictionary<String, String>?, _ timings: BuildTimings?) {
+    /// of other units'. Of a unit of which parts were kept ('keeping'), the
+    /// bodies kept are as the last record has them: where any of them is
+    /// reached now (by what lowering said of a function, #996), nothing is
+    /// recorded, and they are given back, for the unit to be lowered with
+    /// them.
+    @discardable
+    fn add(_ unit: String, _ compilation: Compilation, _ trees: SourceFile[], roots: SortedDictionary<String, String>?, relied: SortedDictionary<String, String>?, _ timings: BuildTimings?, keeping: KeptPlan? = none) -> ReachedBody[] {
         let started = BuildTimings.start(timings)
-        if names == none {
-            names = NameFingerprints(faces)
+        defer {
+            BuildTimings.end(timings, "front record", started)
         }
 
-        var summaries = NameFingerprints.summaryNames(roots)
-        for (name, words) in NameFingerprints.summaryNames(relied) {
-            summaries[name, default: []].append(contentsOf: words)
-            summaries[name]!.sort()
+        let summaries = FrontRecords.summaries(roots, relied)
+        let path = pathOf(unit)
+        let last = FrontRecord.read(path)
+        var bodies: BodyPrint[] = []
+        if let plan = keeping, let kept = last {
+            var reachedTrees: SourceFile[] = []
+            for tree in trees {
+                if !plan.keeps(tree.path) {
+                    reachedTrees.append(tree)
+                }
+            }
+
+            var oldByKey: Dictionary<String, BodyPrint> = [:]
+            var old: Dictionary<String, BodyPrint[]> = [:]
+            for body in kept.bodies {
+                old[KeptParts.fileOf(body.key), default: []].append(body)
+                oldByKey[body.key] = body
+            }
+
+            var fresh: Dictionary<String, BodyPrint[]> = [:]
+            for body in DeclarationFingerprints.bodies(compilation, reachedTrees) {
+                let taken = plan.keptKeys.contains(body.key) ? oldByKey[body.key] ?? body : body
+                fresh[KeptParts.fileOf(body.key), default: []].append(taken)
+            }
+
+            for tree in trees {
+                bodies.append(contentsOf: (plan.keeps(tree.path) ? old[tree.path] : fresh[tree.path]) ?? [])
+            }
+        } else {
+            bodies = DeclarationFingerprints.bodies(compilation, trees)
         }
 
-        let now = DeclarationFingerprints.record(salt, DeclarationFingerprints.bodies(compilation, trees), names!, summaries)
-        let path = Path.join(directory, IncrementalBuild.sanitise(unit) + ".front")
-        let reach = (FrontRecord.read(path) ?? FrontRecord("")).reach(now)
+        let now = DeclarationFingerprints.record(salt, bodies, namesNow(), summaries)
+        let reach = (last ?? FrontRecord("")).reach(now)
+        if let plan = keeping {
+            var kept: ReachedBody[] = []
+            for body in reach.reached {
+                if plan.keeps(body.file) || plan.keptKeys.contains(body.key) {
+                    kept.append(body)
+                }
+            }
+
+            if !kept.isEmpty {
+                return kept
+            }
+        }
+
         pending.append((path: path, record: now))
-        timings?.count("bodies checked", by: reach.checked)
+        timings?.count("bodies checked", by: reach.checked - (keeping?.keptBodyCount() ?? 0))
         timings?.count("bodies changed", by: reach.changed)
         timings?.count("bodies reached", by: reach.reached.count)
         if timings != none && GlobalOptions.current.verbosity == .Verbose {
@@ -524,7 +698,33 @@ final class FrontRecords {
             }
         }
 
-        BuildTimings.end(timings, "front record", started)
+        return []
+    }
+
+    /// A unit's record.
+    fn pathOf(_ unit: String) -> String => Path.join(directory, IncrementalBuild.sanitise(unit) + ".front")
+
+    /// The names' fingerprints in this build.
+    fn namesNow() -> NameFingerprints {
+        if let made = names {
+            return made
+        }
+
+        let made = NameFingerprints(faces)
+        names = made
+        return made
+    }
+
+    /// What lowering said of functions, by the names bodies call them by:
+    /// the unit's own ('roots') and those it took of others' ('relied').
+    static fn summaries(_ roots: SortedDictionary<String, String>?, _ relied: SortedDictionary<String, String>?) -> Dictionary<String, String[]> {
+        var summaries = NameFingerprints.summaryNames(roots)
+        for (name, words) in NameFingerprints.summaryNames(relied) {
+            summaries[name, default: []].append(contentsOf: words)
+            summaries[name]!.sort()
+        }
+
+        return summaries
     }
 
     /// Writes the records of the units compiled, once their objects are.

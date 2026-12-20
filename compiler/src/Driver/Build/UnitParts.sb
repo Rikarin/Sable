@@ -1,0 +1,772 @@
+module Main
+
+// A unit of a dev build compiled in parts (#1227, docs/05 §5.4, "Parts"):
+// one part a source file its functions come from, and a shared part, each
+// written (LlvmEmitter, EmitPart) and compiled to an object of its own, kept
+// by a key worked out from the unit's SIL before anything is written. A
+// part whose key is the same as when its object was compiled is neither
+// written nor compiled again: a one-body change compiles one part.
+//
+// This is the one place the parts are planned, keyed and kept: 'UnitPart',
+// 'UnitPartsContext' and 'UnitParts'.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Text
+import Sable.Time
+
+/// One part of a unit: the file its functions come from ('' for the shared
+/// part), their names, and its key.
+struct UnitPart {
+    let file: String
+    let functions: String[]
+    let key: String
+
+    /// The functions always inlined that its code calls and another part
+    /// has, copied in (EmitPart.copies).
+    var copies: String[] = []
+}
+
+/// What a unit compiled in parts is keyed and kept by, the same for every
+/// unit of a build: 'salt', what every part's code depends on (the build's
+/// settings and toolchain, and the text of the library's files, which the
+/// debug information carries); each of the program's files by its hash, which
+/// keys the part of the file (a body's lines, its locals' names, its scopes:
+/// all that its debug information says); and where the parts' objects are.
+final class UnitPartsContext {
+    var salt: String
+    var fileHashes: Dictionary<String, String>
+    let directory: String
+
+    /// The hash of each file of another unit whose text the debug
+    /// information carries (LlvmEmitter.emitUnit's 'sources'), by name: a
+    /// part is keyed by those its functions name.
+    var embedded: Dictionary<String, String> = [:]
+
+    init(_ salt: String, _ fileHashes: Dictionary<String, String>, _ directory: String) {
+        self.salt = salt
+        self.fileHashes = fileHashes
+        self.directory = directory
+    }
+
+    /// A part's object.
+    fn objectPath(_ key: String) -> String => Path.join(directory, key + ".o")
+
+    /// What says a part's object was compiled, written once it is: for the
+    /// shared part, its unit's describers' registration, which writing the
+    /// part names (SilUnitInfo.describers). Touched by each build that uses
+    /// it, for 'collect'.
+    fn markerPath(_ key: String) -> String => Path.join(directory, key + ".part")
+
+    /// Whether a part's object is kept.
+    fn kept(_ key: String) -> Bool => File.exists(objectPath(key)) && File.exists(markerPath(key))
+
+    /// What says a unit, by its name, was compiled before in this cache. A
+    /// unit compiled for the first time is compiled whole, as one object,
+    /// which costs less than its parts (each writes its own copies of the
+    /// metadata and witness tables it uses) when nothing of them can be
+    /// kept yet; it is split from its next compile on, once a change to it
+    /// can leave most of its parts as they were.
+    fn seenPath(_ unit: String) -> String => Path.join(directory, CacheKey.checksum(unit) + ".unit")
+
+    /// Whether the unit was compiled before ('seenPath').
+    fn seen(_ unit: String) -> Bool => File.exists(seenPath(unit))
+}
+
+struct UnitParts {
+    /// The format of the keys: bump when what a part is keyed by changes.
+    static var version: String => "sable-unit-parts-1"
+
+    /// The unit's parts, the shared one first, then a part a file in the
+    /// order of their names: the same on every build of the same input. A
+    /// function is in the part of its source file — an instance of a
+    /// generic in the part of the generic's, a closure or a thunk in the
+    /// part of what it was made for — and one of no file in the shared
+    /// part, as is each global's initialiser, which writes the global's
+    /// value where the shared part defines it (StaticObjects), and each
+    /// '@vectorised' function, whose builds call one another's by names
+    /// their module alone has (LlvmEmitterVectorised.sb).
+    static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, jobs: Int) -> UnitPart[] {
+        let (byFile, files) = UnitParts.byFile(silModule)
+
+        // Each function's print, several at once: the module is only read.
+        let functions = silModule.functions
+        let prints = unsafe {
+            (0..<functions.count).parallel.withDegree(jobs).map { i in UnitParts.functionPrint(functions[i]) }
+        }
+
+        var printOf: Dictionary<String, String> = [:]
+        for i in 0..<functions.count {
+            printOf[functions[i].name] = prints[i]
+        }
+
+        let types = ModuleTypes(silModule)
+        let shared = "\(UnitParts.version)\n\(context.salt)\n\(UnitParts.context(silModule, types))"
+        let common = CacheKey.checksum(shared)
+        var parts: UnitPart[] = []
+        for file in files {
+            let members = byFile[file] ?? []
+            var names: String[] = []
+            var inPart = Set<String>()
+            for function in members {
+                names.append(function.name)
+                inPart.insert(function.name)
+            }
+
+            let text = TextBuilder()
+            text.append("\(common)\npart \(file)\n")
+            // The shared part's compile unit is in the entry point's file.
+            if file.isEmpty, let entry = silModule.entryPoint, let found = silModule.find(entry) {
+                text.append("entry file \(found.sourceFile ?? "")\n")
+            }
+
+            if !file.isEmpty, let hash = context.fileHashes[file] {
+                text.append("file \(hash)\n")
+            }
+
+            for function in members {
+                text.append(printOf[function.name]!)
+                text.append(UnitParts.linkage(silModule, function.name))
+                text.append("\n")
+            }
+
+            let copies = UnitParts.copies(silModule, members, inPart)
+            var written = members
+            var writes = inPart
+            for name in copies {
+                text.append("copy \(printOf[name]!)\n")
+                written.append(silModule.find(name)!)
+                writes.insert(name)
+            }
+
+            for line in UnitParts.references(silModule, written, writes, file.isEmpty, printOf) {
+                text.append(line)
+                text.append("\n")
+            }
+
+            if !context.embedded.isEmpty {
+                for named in UnitParts.files(written).sorted() {
+                    if let hash = context.embedded[named] {
+                        text.append("embeds \(named) \(hash)\n")
+                    }
+                }
+            }
+
+            // The types its code names, and those they name; and for the
+            // shared part, which writes what the module's own text says,
+            // and every class's description for the debugger
+            // (DebugInfo.begin), those that text names and the classes.
+            var named = Set<String>()
+            UnitParts.names(text.build(), &named)
+            if file.isEmpty {
+                UnitParts.names(types.rest, &named)
+            }
+
+            text.append(types.named(named, classes: file.isEmpty))
+            let keyed = text.build()
+            var part = UnitPart(file: file, functions: names, key: CacheKey.checksum(keyed))
+            if UnitParts.checking {
+                // What the key is of, to compare with another build's.
+                _ = try? File.write(Path.join(context.directory, part.key + ".key"), shared + "\n" + keyed)
+            }
+
+            part.copies = copies
+            parts.append(part)
+        }
+
+        return parts
+    }
+
+    /// A function's SIL, and what its code is written with that the SIL
+    /// text leaves out: the names a debugger shows, what a thunk forwards
+    /// to, its scopes, its async frame, and where code inlined into it was
+    /// written.
+    static fn functionPrint(_ function: SilFunction) -> String {
+        let text = TextBuilder()
+        text.append(SilPrinter.print(function))
+        text.append("display \(function.displayName ?? "")\ntrampoline \(function.trampolineTarget ?? "")\nderived \(function.derived)\n")
+        text.append("frame \(function.hiddenFrame?.description ?? "")\n")
+        for frameField in function.hiddenFrame?.fields ?? [] {
+            text.append("  \(frameField.name): \(frameField.type.description)\n")
+        }
+
+        for scope in function.scopes {
+            text.append("scope \(scope.parent) \(scope.line) \(scope.column)\n")
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let site = instruction.inlinedSite {
+                    text.append("inlined site \(site)\n")
+                }
+
+                if let at = instruction.location {
+                    var inlined = at.inlined
+                    if inlined != none || at.scope != 0 {
+                        text.append("at \(at.line):\(at.column):\(at.scope)")
+                    }
+
+                    while let one = inlined {
+                        text.append(" in \(one.callee.name) \(one.callee.sourceFile ?? "") \(one.callee.line) \(one.at.line):\(one.at.column):\(one.at.scope)")
+                        inlined = one.at.inlined
+                    }
+
+                    if at.inlined != none || at.scope != 0 {
+                        text.append("\n")
+                    }
+                }
+            }
+        }
+
+        return text.build()
+    }
+
+    /// The source files the debug information of the functions names: each
+    /// one's own, and those of the functions inlined into it.
+    static fn files(_ functions: SilFunction[]) -> Set<String> {
+        var found = Set<String>()
+        for function in functions {
+            if let file = function.sourceFile {
+                found.insert(file)
+            }
+
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    var inlined = instruction.location?.inlined
+                    while let one = inlined {
+                        if let file = one.callee.sourceFile {
+                            found.insert(file)
+                        }
+
+                        inlined = one.at.inlined
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The instructions an optimised part is about, and the most parts an
+    /// optimised unit is split into (UnitParts.groups). A test sets the
+    /// size with SABLE_OPTIMISED_PART_SIZE, to split a small program.
+    static var optimisedSize: Int => Environment.variable("SABLE_OPTIMISED_PART_SIZE")?.toInt() ?? 60_000
+    static var optimisedMost: Int => 8
+
+    /// The unit's functions by the part they are in ('plan'), and the parts'
+    /// files, the shared part's ("") first.
+    static fn byFile(_ silModule: SilModule) -> (Dictionary<String, SilFunction[]>, String[]) {
+        var byFile: Dictionary<String, SilFunction[]> = [:]
+        for function in silModule.functions {
+            let file = function.name.hasPrefix(SilGen.globalInitPrefix) || function.name == SilGen.globalsInit || function.vectorised ? "" : function.sourceFile ?? ""
+            byFile[file, default: []].append(function)
+        }
+
+        var files: String[] = []
+        for (file, _) in byFile {
+            if !file.isEmpty {
+                files.append(file)
+            }
+        }
+
+        files.sort()
+        files.insert("", at: 0)
+        return (byFile, files)
+    }
+
+    /// An optimised unit's parts, after its SIL passes: runs of its files'
+    /// parts ('plan'), the shared one in the first, each of about 'size'
+    /// instructions and at most 'most' of them, so that LLVM optimises and
+    /// generates them side by side, ThinLTO inlining across them at the
+    /// link as across units. None, for a unit too small to split. The same
+    /// on every build of the same input; not cached, as the SIL passes
+    /// inline across the unit's files.
+    static fn groups(_ silModule: SilModule, size: Int, most: Int) -> EmitPart[] {
+        let (byFile, files) = UnitParts.byFile(silModule)
+        var weights: Int[] = []
+        var total = 0
+        for file in files {
+            var weight = 0
+            for function in byFile[file] ?? [] {
+                for block in function.blocks {
+                    weight += block.instructions.count
+                }
+            }
+
+            weights.append(weight)
+            total += weight
+        }
+
+        let share = total / (size > 0 ? size : 1)
+        let count = share < most ? share : most
+        if count < 2 {
+            return []
+        }
+
+        var parts: EmitPart[] = []
+        var members: SilFunction[] = []
+        var first = ""
+        var done = 0
+        for i in 0..<files.count {
+            if members.isEmpty {
+                first = files[i]
+            }
+
+            members.append(contentsOf: byFile[files[i]] ?? [])
+            done += weights[i]
+            // The cut after the file that reaches the next share of the
+            // whole; the last part takes what is left.
+            if i == files.count - 1 || (parts.count < count - 1 && done * count >= total * (parts.count + 1)) {
+                var names = Set<String>()
+                for function in members {
+                    names.insert(function.name)
+                }
+
+                parts.append(EmitPart(first, names, copies: Set(UnitParts.copies(silModule, members, names))))
+                members = []
+            }
+        }
+
+        return parts
+    }
+
+    /// The functions always inlined, or copied from another unit, with a
+    /// body, that the part's code calls and another part has, and those that those call, in the module's
+    /// order (EmitPart.copies).
+    static fn copies(_ silModule: SilModule, _ members: SilFunction[], _ inPart: Set<String>) -> String[] {
+        var found = Set<String>()
+        var work = members
+        while let function = work.popLast() {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    guard let reference = instruction as? FunctionRefInst, !inPart.contains(reference.function), !found.contains(reference.function) else {
+                        continue
+                    }
+
+                    // A function always inlined, or a unit's copy of another
+                    // unit's (SilUnitInfo.copied), internal wherever it is.
+                    if let callee = silModule.find(reference.function), !callee.blocks.isEmpty, callee.inline == .Always || silModule.unit?.copied.contains(callee.name) == true {
+                        found.insert(callee.name)
+                        work.append(callee)
+                    }
+                }
+            }
+        }
+
+        var ordered: String[] = []
+        if found.isEmpty {
+            return ordered
+        }
+
+        for function in silModule.functions {
+            if found.contains(function.name) {
+                ordered.append(function.name)
+            }
+        }
+
+        return ordered
+    }
+
+    /// How the unit links a function (LlvmEmitter.linkage).
+    static fn linkage(_ silModule: SilModule, _ name: String) -> String {
+        guard let unit = silModule.unit else {
+            return "linkage whole\n"
+        }
+
+        return unit.copied.contains(name) ? "linkage copied\n" : unit.owned.contains(name) ? "linkage owned\n" : "linkage once\n"
+    }
+
+    /// What every part of the module is keyed by: its text without its
+    /// functions and its types — globals, externs, exports, registrations,
+    /// witness tables — and its flags and constant tables. The types are
+    /// apart (ModuleTypes): a part is keyed by those its code names.
+    static fn context(_ silModule: SilModule, _ types: ModuleTypes) -> String {
+        let text = TextBuilder()
+        text.append(types.rest)
+        text.append("\nexclusivity \(silModule.checkExclusivity) arc \(silModule.checkArc) fields \(silModule.fieldDescriptors) deny-reflection \(silModule.denyReflection)")
+        text.append(" unspecialised \(silModule.unspecialisedGenerics) library \(silModule.isLibrary) entry \(silModule.entryPoint ?? "")\n")
+        var tables: String[] = []
+        for (name, value) in silModule.constantTables {
+            tables.append("table \(name) \(value)")
+        }
+
+        tables.sort()
+        for line in tables {
+            text.append(line)
+            text.append("\n")
+        }
+
+        return text.build()
+    }
+
+    /// The names SIL text writes: each run of letters, digits, '_', '$' and
+    /// '.', without the '$' a type is written after.
+    static fn names(_ text: String, _ into: inout Set<String>) {
+        let bytes = text.utf8Bytes()
+        var i = 0
+        while i < bytes.count {
+            var start = i
+            while i < bytes.count && UnitParts.inName(bytes[i]) {
+                i += 1
+            }
+
+            if i > start {
+                if bytes[start] == 0x24 && i > start + 1 {
+                    start += 1
+                }
+
+                into.insert(.fromUtf8Lossy(bytes[start..<i]))
+            }
+
+            i += 1
+        }
+    }
+
+    static fn inName(_ c: U8) -> Bool =>
+        (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x24 || c == 0x2E
+
+    /// What a part's code takes of the functions it names and does not
+    /// define: each one's signature and how it is linked. Where a part's
+    /// code is compiled for vectors (a '@vectorised' function's builds, or
+    /// one whose instructions need a processor's features), it copies what
+    /// it calls into itself (LlvmEmitterVectorised.sb): then what it calls,
+    /// and what that calls, is part of it whole. The shared part names the
+    /// entry point, the functions C calls, and those registered for types.
+    static fn references(_ silModule: SilModule, _ members: SilFunction[], _ inPart: Set<String>, _ shared: Bool, _ printOf: Dictionary<String, String>) -> String[] {
+        var named = SortedSet<String>()
+        var copies = false
+        for function in members {
+            copies = copies || function.vectorised
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        named.insert(reference.function)
+                    } else if let builtin = instruction as? BuiltinInst, SimdBuiltins.instructionFamily(builtin.name, builtin.operands.map { $0.type }) != none {
+                        copies = true
+                    }
+                }
+            }
+        }
+
+        if shared {
+            if let entry = silModule.entryPoint {
+                named.insert(entry)
+            }
+
+            for (name, _) in silModule.exports {
+                named.insert(name)
+            }
+        }
+
+        var lines: String[] = []
+        for name in named {
+            if inPart.contains(name) {
+                continue
+            }
+
+            if let function = silModule.find(name) {
+                lines.append("ref \(name) : \(function.type.description) vectorised \(function.vectorised) \(UnitParts.linkage(silModule, name).trimmed())")
+            } else {
+                lines.append("ref \(name) : \(silModule.unit?.external[name]?.description ?? "?") elsewhere")
+            }
+        }
+
+        // What vector code copies: every function it reaches, whole.
+        if copies {
+            var seen = Set<String>()
+            var work: String[] = []
+            for name in named {
+                work.append(name)
+            }
+
+            while let name = work.popLast() {
+                guard seen.insert(name), let function = silModule.find(name) else {
+                    continue
+                }
+
+                lines.append("copies \(printOf[name] ?? "")")
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let reference = instruction as? FunctionRefInst {
+                            work.append(reference.function)
+                        }
+                    }
+                }
+            }
+        }
+
+        return lines
+    }
+
+    /// Whether each part is written and its IR compared with what it was
+    /// when its object was compiled (SABLE_CHECK_PARTS=1): what finds a key
+    /// that misses something the code depends on.
+    static var checking: Bool => Environment.variable("SABLE_CHECK_PARTS") == "1"
+
+    /// The unit's parts (plan), each written whose object is not kept: in
+    /// order, a part with its IR, or with none where it is kept. The
+    /// shared part kept names the unit's describers' registration, as its
+    /// marker says. Under SABLE_CHECK_PARTS every part is written, kept or
+    /// not, and its IR compared with what it was when its object was
+    /// compiled ('check'): the problem, where a key missed what the code
+    /// depends on. 'prepared' is told of the module once it is lowered for
+    /// the emitter (LlvmEmitter.prepareParts), before it is split.
+    static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none, keepsSil: Bool = false) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
+        var started = BuildTimings.start(timings)
+        // What a later build lowers the bodies it keeps of a part written
+        // from (KeptParts), and the functions in an order that does not
+        // hang on which were lowered.
+        var texts: (head: String, parts: Dictionary<String, String>)? = none
+        if keepsSil {
+            texts = KeptParts.silTexts(silModule)
+        }
+
+        LlvmEmitter.prepareParts(silModule)
+        prepared?(silModule)
+        if keepsSil {
+            KeptParts.inOrder(silModule)
+        }
+
+        let planned = UnitParts.plan(silModule, context, jobs: jobs)
+        BuildTimings.end(timings, "parts: keys", started)
+        started = BuildTimings.start(timings)
+        defer {
+            BuildTimings.end(timings, "emit", started)
+        }
+
+        var parts: (part: UnitPart, ir: EmittedIr?)[] = []
+        let checks = UnitParts.checking
+        for part in planned {
+            let only = EmitPart(part.file, Set(part.functions), copies: Set(part.copies))
+            if checks {
+                let text = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: optimised, sources: sources, part: only).text
+                if let problem = UnitParts.check(context, part, text) {
+                    return (parts: [], problem: problem)
+                }
+            }
+
+            if context.kept(part.key) {
+                if part.file.isEmpty, let said = try? File.readLines(context.markerPath(part.key)), let first = said.first, !first.isEmpty {
+                    silModule.unit!.describers = first
+                }
+
+                timings?.count("parts reused")
+                parts.append((part: part, ir: none))
+                continue
+            }
+
+            timings?.count("parts emitted")
+            if timings != none && GlobalOptions.current.verbosity == .Verbose {
+                timings?.count("emitted: \(part.file.isEmpty ? "(shared)" : part.file)")
+            }
+
+            parts.append((part: part, ir: LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: optimised, sources: sources, part: only)))
+        }
+
+        if let made = texts {
+            var written: (file: String, key: String)[] = []
+            for (part, ir) in parts {
+                if ir != none {
+                    written.append((file: part.file, key: part.key))
+                }
+            }
+
+            KeptParts.writeSil(context.directory, made, written)
+        }
+
+        return (parts: parts, problem: none)
+    }
+
+    /// Each part written ('emit') compiled to its object, on 'clangs',
+    /// and its marker written once it is, naming for the shared part the
+    /// unit's describers' registration: every part's key and object, in
+    /// order, those kept among them.
+    static fn compile(_ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext, describers: String?, _ native: NativeOptions, _ name: String, _ clangs: ClangPool) -> (keys: String[], paths: String[]) {
+        var keys: String[] = []
+        var paths: String[] = []
+        for (part, emitted) in parts {
+            keys.append(part.key)
+            paths.append(context.objectPath(part.key))
+            guard let partModule = emitted else {
+                continue
+            }
+
+            let object = context.objectPath(part.key)
+            let marker = context.markerPath(part.key)
+            let said = part.file.isEmpty ? describers ?? "" : ""
+            let partName = part.file.isEmpty ? name : "\(name) \(part.file)"
+            clangs.start(partName, library: false) {
+                let made = LlvmCompile.compile(partModule, object, native, unit: partName)
+                if made.succeeded {
+                    _ = try? File.write(marker, said + "\n")
+                }
+
+                return made
+            }
+        }
+
+        return (keys: keys, paths: paths)
+    }
+
+    /// Under SABLE_CHECK_PARTS, the IR's hash of a part just written: kept
+    /// beside its object where none is ('<key>.ir'), else compared; what
+    /// is wrong, or none.
+    /// The IR itself is kept beside it ('<key>.ll'), and the IR that
+    /// differs from it written as '<key>.now.ll', to compare.
+    static fn check(_ context: UnitPartsContext, _ part: UnitPart, _ text: String) -> String? {
+        let path = Path.join(context.directory, part.key + ".ir")
+        let hash = CacheKey.checksum(text)
+        guard let kept = try? File.read(path) else {
+            _ = try? File.write(path, hash)
+            _ = try? File.write(Path.join(context.directory, part.key + ".ll"), text)
+            return none
+        }
+
+        if kept == hash {
+            return none
+        }
+
+        _ = try? File.write(Path.join(context.directory, part.key + ".now.ll"), text)
+        return "the part of '\(part.file.isEmpty ? "(shared)" : part.file)' is kept under key \(part.key), but its IR is not what it was when it was compiled (\(part.key).ll and .now.ll in \(context.directory))"
+    }
+
+    /// The objects of a unit compiled in parts, as its '.parts' file lists
+    /// them, each kept; none where one is missing.
+    static fn objects(_ partsPath: String, _ context: UnitPartsContext) -> String[]? {
+        guard let keys = try? File.readLines(partsPath), !keys.isEmpty else {
+            return none
+        }
+
+        var paths: String[] = []
+        for key in keys {
+            if key.isEmpty {
+                continue
+            }
+
+            if !context.kept(key) {
+                return none
+            }
+
+            paths.append(context.objectPath(key))
+        }
+
+        return paths
+    }
+
+    /// Marks the parts a build used, and past a limit removes the least
+    /// recently used, as IncrementalBuild.collect does the units' objects.
+    /// A part's object keeps its own time: the executable's debug map
+    /// names it by it.
+    static fn collect(_ context: UnitPartsContext, _ used: String[]) {
+        if !Directory.exists(context.directory) {
+            return
+        }
+
+        let now = UtcDateTime.now()
+        for key in used {
+            _ = try? File.setModified(context.markerPath(key), now)
+        }
+
+        let limit = 1024 > 4 * used.count ? 1024 : 4 * used.count
+        IncrementalBuild.removeOldest(context.directory, ".part", limit, { marker in
+            _ = try? File.remove(Path.withoutExtension(marker) + ".o")
+            _ = try? File.remove(Path.withoutExtension(marker) + ".ir")
+            _ = try? File.remove(Path.withoutExtension(marker) + ".key")
+            _ = try? File.remove(Path.withoutExtension(marker) + ".ll")
+            _ = try? File.remove(Path.withoutExtension(marker) + ".now.ll")
+            _ = try? File.remove(Path.withoutExtension(marker) + ".sil")
+            _ = try? File.remove(marker)
+        })
+
+        // The declarations parts' SIL is read with (KeptParts.writeSil): a
+        // part whose are gone is lowered again.
+        IncrementalBuild.removeOldest(context.directory, ".head", 256, { head in
+            _ = try? File.remove(head)
+        })
+    }
+}
+
+/// The types of a module, as SIL prints them, a line each, apart from the
+/// rest of its text: a type is in a module's list as lowering came to it,
+/// so one another unit's lowering came to first, in the same process, is in
+/// it with no code of the unit naming it, and a field added to one type
+/// changes the parts whose code names it, not every part.
+struct ModuleTypes {
+    /// The module's text without its functions and types.
+    let rest: String
+    let lines: String[]
+    let index: Dictionary<String, Int>
+    let names: Set<String>[]
+    let classes: Int[]
+
+    init(_ silModule: SilModule) {
+        let text = TextBuilder()
+        var lines: String[] = []
+        var index: Dictionary<String, Int> = [:]
+        var names: Set<String>[] = []
+        var classes: Int[] = []
+        for line in SilPrinter.print(silModule, keepBlockOrder: false, include: { _ in false }).split(separator: '\n') {
+            if line.hasPrefix("sil_struct ") || line.hasPrefix("sil_enum ") || line.hasPrefix("sil_class ") {
+                let words = line.split(separator: ' ')
+                index[words.count > 1 ? words[1] : ""] = lines.count
+                var named = Set<String>()
+                UnitParts.names(line, &named)
+                names.append(named)
+                if line.hasPrefix("sil_class ") {
+                    classes.append(lines.count)
+                }
+
+                lines.append(line)
+            } else {
+                text.append(line)
+                text.append("\n")
+            }
+        }
+
+        self.rest = text.build()
+        self.lines = lines
+        self.index = index
+        self.names = names
+        self.classes = classes
+    }
+
+    /// The lines of the types named (and of every class, 'classes'), and
+    /// of those they name, in the module's order.
+    fn named(_ named: Set<String>, classes: Bool) -> String {
+        var kept = Set<Int>()
+        var work: Int[] = []
+        if classes {
+            for i in self.classes {
+                kept.insert(i)
+                work.append(i)
+            }
+        }
+
+        for name in named {
+            if let i = index[name], !kept.contains(i) {
+                kept.insert(i)
+                work.append(i)
+            }
+        }
+
+        while let i = work.popLast() {
+            for name in names[i] {
+                if let j = index[name], !kept.contains(j) {
+                    kept.insert(j)
+                    work.append(j)
+                }
+            }
+        }
+
+        let text = TextBuilder()
+        for i in 0..<lines.count where kept.contains(i) {
+            text.append(lines[i])
+            text.append("\n")
+        }
+
+        return text.build()
+    }
+}

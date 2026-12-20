@@ -1245,24 +1245,12 @@ alone. A dev build with debug information, compiled so, runs
 none. A single file's `sable build` takes the same levels as `-O0` to
 `-O3`, `-Os` and `-Oz` (`-O2` by default), and `-g` alone builds at `-O0`.
 
-A single file's optimised build whose link optimises the whole program
-(lld, Apple's linker) splits its module into parts compiled side by side
-(#742): one a megabyte of IR, from two to sixteen, so that the parts are
-the same on every machine, as many compiled at once as `-j` says (one a
-processor by default), and the link, which merges them before it
-optimises, generates its code in as many partitions. The functions are
-dealt to the parts in the order of their names, each part the next run of
-them, so that an edit elsewhere moves no function to another part but
-those at a cut it shifts, nor what that function's part inlines (#804). An internal symbol
-another part uses is hidden in the parts and internal again after the
-link; a function always inlined, or a constant of literal data, is copied
-into each part that uses it, and another part's function small enough to
-inline is given to each part that calls it as `available_externally`, so
-that the part inlines it as the whole module did (#783). With debug
-information, for a library or a plugin host, the module stays whole, as
-`--emit llvm-ir` prints it.
-`SABLE_LLVM_PARTS=<n>` sets the number of parts (a test's, to split a
-small program).
+A single file's optimised build compiles its module whole, to one object.
+The split of #742, which dealt such a module's functions into parts
+compiled side by side and merged by the link, was in the IR text the
+compiler once handed to clang, and did not come back with LLVM in process;
+a unit's parts (§5.4, "Parts") are the dev build's, and an optimised one is
+not split (#1227).
 
 The opt-level is the program's own units'. The libraries it links — the
 standard library's unit and each registry or git dependency's — are
@@ -2215,12 +2203,14 @@ default argument moved), in an ARC pass 6 either way, in `Binder.sb` 7
 either way — what those name is named all over; no change is fresh in 2–3
 s.
 
-**What a rebuild checks** (#1228). Within a unit compiled again nothing of
-the last build's front end is reused yet: every file of the unit is parsed
-from its source (the units kept, from their `.sbi`), and every body of it
-is bound, checked and lowered. What is kept is what a change reached: each
-unit of the program's own (a dependency's too, not the standard library's)
-writes, once it is compiled, `cache/fronts/<unit>.front`
+**What a rebuild checks** (#1228). A unit compiled again has every file
+parsed from its source (the units kept, from their `.sbi`); of a dev
+build's unit compiled in parts before, only the files a change reached
+are bound, checked and lowered, the rest taken from the last build
+(**Parts kept**, below); every other unit compiled again is bound,
+checked and lowered whole. What a change reached is said by a record each
+unit of the program's own (a dependency's too, not the standard
+library's) writes once it is compiled, `cache/fronts/<unit>.front`
 (`DeclarationFingerprints.sb`, the one place the representation is), under
 the unit's name rather than its key, so that the next build of the unit
 finds it whatever changed. It holds:
@@ -2274,16 +2264,127 @@ on their own, the summary of one lowered again because it changed is
 compared after its lowering in the same way, and the callers it reaches
 are lowered again.
 
-`--timings` counts `bodies checked` (every body of the units compiled),
-`bodies changed` (its own print, or new) and `bodies reached` (changed, or
-using a name whose fingerprint changed); with `-v` it names each body
-reached and the name that reached it (`reached: <unit>: <body> (uses
-<name>)`). What is still to be done: to bind, check and lower only the
-bodies reached, and take the rest of the unit — its other bodies' SIL and
-warnings — from the last build, which would make a one-body change check
-and lower one body. Parsing is not worth keeping between processes: a
-file's parse is about 0.5 ms a file (440 files in 0.2 s, most of them the
-kept units' `.sbi`).
+`--timings` counts `bodies checked` (every body of the units compiled
+but those of the files kept), `bodies changed` (its own print, or new)
+and `bodies reached` (changed, or using a name whose fingerprint changed);
+with `-v` it names each body reached and the name that reached it
+(`reached: <unit>: <body> (uses <name>)`). Parsing is not worth keeping
+between processes: a file's parse is about 0.5 ms a file (440 files in
+0.2 s, most of them the kept units' `.sbi`).
+
+**Parts kept** (#1228, `KeptParts.sb`, the one place the representation
+is). A unit compiled in parts (**Parts**, below) also writes
+`cache/fronts/<unit>.kept`: what it is compiled with (its key without its
+own files and without what it sees of other units: the settings, the
+toolchain, the standard library), the hash of what it sees (the other
+units' declarations it sees, and the program's extensions as its key
+takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
+are), each file's text hash, each body's place and text hash and whether
+it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
+always inlined it copies, the print hash of each function of the shared
+part, and which instances of generic functions each function asked for,
+with where it is. Each part emitted also saves its functions' SIL beside its object
+(`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
+declarations it is read with (`<hash>.head`).
+
+The next build of the unit with the same settings reaches: each body that
+is new, whose text or column changed, that was warned of, or that uses a
+name whose fingerprint (above) changed — a name's fingerprint takes in
+the types a type's layout, vtable or witnesses depend on, and #996's
+summary of a function; where what it sees changed, the shared part and
+the parts of the functions of other units' files it has (their generic
+functions' instances, the functions always inlined it copies); every
+body of a file whose imports changed (what a name finds there may be
+another declaration, #992); then, to a fixed point, each body asking for
+an instance in a part reached, with its part (the instance is lowered
+from its generic as it is now, never kept), and each part copying a
+function always inlined of a part reached. A place is in a name's
+fingerprint only where code a body lowers carries it (a generic's body, a
+field's initial value), so a line added above a declaration reaches only
+the bodies that lower its code. The parts of the files with no body reached are kept whole. Of a
+file with one, only the bodies reached are bound, checked and lowered
+(`Compilation.keepsBody`, `SilUnit.keepsBody`): the others are declared,
+as checked before, with what root inference said of them last as #1057's
+promises, and their SIL is read from the part's saved SIL, moved by the
+lines the bodies above them gained or lost, and spliced in before the
+part is emitted, with the closures and instances it has. A body kept
+keeps its warnings. Every file of the unit is parsed, for its
+declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
+of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
+what was kept, with what it says now over it. Only the parts reached are
+emitted, each keyed by the hash of its IR; the others' objects are linked
+as they were. In a dev build the functions of a part are emitted by
+name, so that a part's IR is the same whichever of its bodies were kept.
+
+What lowering made is then compared with what was kept, and the unit is
+lowered whole, in parts, as before, if: a function lowered belongs in a
+part kept that does not have it (an instance asked for anew); a function
+of the shared part kept is not the one kept; a vectorised function is
+lowered; an instance a kept part has is no longer asked for; a body kept
+has no saved SIL; lowering reports an error. The front record (above),
+made with the bodies kept as they were, may find a body kept reached
+after all — by a summary of #996 that lowering changed: it is lowered
+too, and the unit lowered again (`reached after lowering`), twice at
+most, then whole. A unit's first build in a cache, one built with other
+settings, the unit the program starts in compiled again with its key as
+it was (for what its shared part makes of the others': their globals'
+bodies, #522, what they ask, #953), one whose code tries each type that
+conforms to a protocol, a `const fn`'s body, and one with more than half
+its bodies reached are lowered whole too, and record what the next
+build keeps. A function always inlined is lowered wherever it is, for the
+parts written to copy. What the functions kept took of other units'
+functions is what those say now (each part records the other units'
+functions it calls), so a summary another unit changed reaches the bodies
+kept that call it — and another unit compiled again with its key as it
+was, as its `.relied` no longer holds (#1057), keeps its parts, reaching
+only those bodies; what a body reached no longer calls
+stays in `.relied` until the unit is lowered whole.
+
+`--timings` counts `files kept`, `files reached`, `bodies kept`,
+`functions from SIL kept` and `units kept in parts lowered whole`; with
+`-v`, `reached file: <file> (<why>)`, `kept none: <unit>: <why>`, `parts
+not kept: <why>` and `reached after lowering: <body> (<why>)`.
+`SABLE_CHECK_FRONT=1` checks a build that kept parts against the unit
+checked and lowered whole in the same process: each file is checked and
+its warnings compared with those kept and said now; each part written has
+the functions and the IR the whole unit's has; each part kept has the
+functions it had and the key the whole unit's lowering gives it; the
+shared part's functions are as kept; and the unit's roots, types and asks
+are the same, its relied at least as much. An internal error says which,
+and writes the IR of a part that differs (`<hash>.reached.ll`,
+`<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
+checking and lowering that body alone (and again with lines added above
+it), a generic's body, an instance asked for anew, an added overload, a
+changed signature, a new conformance and an extension changing what a
+name finds, each reaching and checking only the bodies that use it, a
+summary changed and one not, within a unit and across units, a unit
+compiled again for another unit's summary keeping its parts, under
+`SABLE_CHECK_FRONT`, and a case that the objects of a build from kept
+parts are those of a clean build, byte for byte. `sable test`'s harness
+is not kept so: its SIL passes run over the whole harness (inlining
+across its files, and removing what is not reached), so a part's code
+depends on other files' bodies; nor is an optimised build's, whose parts
+are LLVM's.
+
+Measured on compiler/ (macOS, M1 Max, load average 6–8 from other work,
+`-j 2`, a dev build, five edits each, the builds of the two compilers
+taking turns), a condition changed in a body of `Driver/ExplainCommand.sb`,
+whose unit has 52 files and 884 bodies: 6.4–6.8 s with every body of the
+unit checked and lowered (#1227's parts: bind 1.09 s, SIL 1.53 s, verify
+0.13 s, the parts' keys 0.28 s, the index 0.18 s), 4.6–5.8 s with its
+parts kept (1 body checked, 883 kept, 15 functions' SIL read back: bind
+0.80 s, SIL 0.61 s, verify and keys 3 ms, the index 0.06 s), the rest —
+parsing every file (0.2 s), declaring the program and binding its
+signatures (0.73 s), the link (0.9 s) — as it was. A build from nothing is
+as before (185.3 s and 186.7 s), as is the first build in parts (14.4 s
+and 14.2 s). On SableLang/Den (ported to 0.23.0 for the measurement; the
+unit of the edit has 193 files and 1,017 bodies; load average 10–17), a
+string changed in a body of `Den.Workspace/FileNaming.sb`: 24.1–28.2 s
+before #1227, 13.8–15.5 s with its parts, 6.5–8.1 s with parts kept (1
+body checked; the unit graph 4.1 s to 0.7 s and the index 2.9 s to
+0.08 s, SIL 1.44 s to 0.65 s, the parts' keys 0.47 s to 0.05 s; parsing
+every file 0.45 s); its build from nothing 700 s and 10.9 GB at most, 692 s
+and 10.7 GB with #1227's parts, 713 s and 9.9 GB before.
 
 Measured on compiler/ (macOS, M1 Max, load average 20–60 from other
 work, `-j 2`, a dev build), an `if` of four lines added at the top of a
@@ -2298,6 +2399,155 @@ records, the same edit reaches 1 of the unit's 659 bodies (the unit is
 another cut once this change's files are in the package, 16 units), and
 making and comparing its record takes 38 ms; a build of every unit
 records 13,982 bodies in 0.67 s of 246 s.
+
+**Parts** (#1227). A dev build of a package — unoptimised, not a
+library's archive, a plugin, a hot-reloaded program or `--emit llvm-ir`;
+`sable test`'s harness too, below — emits and compiles a unit
+compiled again in parts (`UnitParts.sb`,
+`LlvmEmitterParts.sb`): one a source file of the unit, with the functions
+whose source file it is (an instance of a generic function is in the part
+of the file declaring it, wherever it is used), and a shared one with what
+no file has: the entry point's shim, what runs as the image is loaded,
+every global's storage and initialiser, the functions C calls by name, the
+`@vectorised` functions (whose builds name one another), and the functions
+of no file. Each part is a module of its own, written by the same emitter:
+what a part uses that every unit already writes its own copy of — a type's
+metadata, a witness table, a helper — it writes as every unit does
+(`linkonce_odr`, the linker keeps one); another part's function or a
+global it declares; a function always inlined that its code calls and
+another part has it copies in, internal, as LLVM's always-inliner drops a
+callee's body once it is inlined everywhere in its module. Debug
+information is per part, a compile unit each, the shared part's keeping
+every class's description for the formatters, as the unit's did.
+
+Each part is kept as `cache/objects/parts/<key>.o`, with a marker
+`<key>.part` beside it once it is compiled (the shared part's holds the
+unit's describers' registration, which a kept part is not written to
+learn), and the unit's `<key>.parts` lists them for the link. A part's key
+is a hash, after the unit's SIL is lowered and before it is emitted, of:
+the build's settings and the toolchain; the module's own text without its
+functions and types — globals, externs, exports, registrations, witness
+tables; the types the part's code names, and those they name (a class's
+with its vtable), so a field added changes the parts that use its type,
+and a type in the module's list only because another unit's lowering, in
+the same process, came to it first changes none (the shared part takes
+those the module's own text names too); its own file's text; each
+function's SIL print, with what the IR takes of it beyond the print (its
+scopes, inlined sites, display name, frame) and how the unit links it; the
+signature and linkage of each function of another part it calls, and the
+whole print of what a part compiled for vectors calls, which it copies;
+and the text of each file of another unit whose source the debug
+information carries, of those its functions name. So a body changed
+compiles its file's part again; a signature changed, its part and those of
+the files calling it; a generic body changed, the part of the file
+declaring it alone, as its instances are there; and a unit compiled again
+for another unit's change that reaches none of its code compiles nothing:
+`tests/compiler/packages/unit-parts-tests.sb` has a case of each, and one
+that two builds from nothing make the same parts, byte for byte.
+`--timings` counts `parts emitted` and `parts reused`, and `-v` names each
+part emitted (`emitted: <file>`). `SABLE_CHECK_PARTS=1` writes every part,
+kept or not, and compares its IR's hash with the one it had when its
+object was compiled (and keeps what each key is of, `<key>.key`, and the
+IR, `<key>.ll`, beside it): an internal error says which part's key missed
+what its code depends on, and writes the IR it has now as `<key>.now.ll`.
+`incremental-tests.sb`'s case that builds the program again from nothing
+after each change (`fresh.py`) runs so, as a unit compiled again is in
+parts and one compiled from nothing whole.
+Markers are touched as they are used; past `max(1024, 4 × parts in use)`
+the least recently used parts go.
+
+A unit compiled for the first time in a cache is compiled whole, as one
+object, and split from its next compile on (`<hash of its name>.unit` in
+`cache/objects/parts/` says it was compiled before): with nothing of its
+parts to keep, the whole costs less, as each part writes its own copies of
+the metadata, witness tables and helpers it uses (a build of compiler/ from
+nothing in parts took 3 min 41 s rather than 2 min 49 s: emit 36 s rather
+than 30 s, LLVM 270 s of processor time rather than 242 s, the link 1.65 s
+rather than 0.8 s for 1,186 objects rather than 16). The first change to a
+unit after that compiles all its parts, side by side.
+
+**Optimised units in parts** (#1227). An optimised build linked with
+ThinLTO (`lto = "thin"`, the release profile's default; not a library's
+archive, a plugin, a hot program or printed IR, nor one with debug
+information, which is compiled whole) splits a unit compiled again after
+its SIL passes (`UnitParts.groups`): runs of its files' parts, the shared
+one in the first, each of about 60,000 SIL instructions, at most 8, so
+that LLVM optimises and generates them side by side, as `-j` lets it.
+Whether the SIL passes inline across a unit's files: they do — the inliner
+copies in what the unit has the body of, its own functions from any file
+and the instances of generic ones it uses — and LLVM inlines what is left
+within each part, and ThinLTO across the parts at the link, as across
+units. What the linker keeps one of is `weak_odr` in such a part rather
+than `linkonce_odr`, as another part may use what its own does not, and a
+copy of another unit's function, internal, is copied into each part that
+calls it. The parts are not kept by keys of their own: the SIL passes
+inline across files, so a part would have to be keyed by what it inlines
+from every other; a unit changed is split and optimised again, and lld's
+ThinLTO cache (`cache/thinlto`, below) keeps the backends that did not
+change. As in a dev build, a unit is compiled whole the first time, and
+in parts from its next compile on, so a release build from nothing is as
+it was (the parts cost more in all: compiler/ from nothing in parts was
+307 s rather than 256 s). `SABLE_OPTIMISED_PART_SIZE` sets the size, a
+test's, to split a small program
+(`an-optimised-unit-compiled-again-is-optimised-in-parts` of
+`unit-parts-tests.sb`). With parts, the emitter and LLVM do work in
+proportion to the change; the front end, which checks and lowers the unit
+whole, is most of what is left (#1228, above).
+
+**A test harness in parts.** `sable test`, unoptimised, with no
+debug information, no coverage, no `--emit llvm-ir`, and for this machine
+(a harness for another is built once, to run there), still checks and
+lowers the program with its harness whole (`TestHarness.compile`), and runs
+its SIL passes; then writes it as the one unit of a program compiled
+separately (`HarnessParts.sb`): every function and global is the unit's,
+and what its code does not reach is left out as a program compiled whole
+leaves it (`SilUnitInfo.reached`). Its parts are a dev build's — one a file,
+the standard library's files the harness has among them, and a shared one,
+keyed in the same way, with each file's text — kept in
+`target/test-parts/objects` (beside the program's `target`, or the
+directory's under `tests/lib/<Module>`), and linked with the object that
+registers their describers and the runtime. The key's salt is the
+compiler's executable and the options (`--doc`, `--exclusivity`, the
+target), not a library read from a checkout, whose code the keys already
+have. As with a unit, a harness is built whole the first time, and in parts
+from its next build on. The tests run as before: the program is the same,
+in other objects. `unit-parts-tests.sb`'s
+`a-test-run-again-compiles-only-the-parts-a-change-reached` counts the
+parts. On `tests/lib/Sable.Text` (1,361 tests, 385 parts; the same machine;
+before is the 0.23.0 release, three runs each):
+
+| | before | after |
+|---|---|---|
+| nothing changed | 7.9 s | 5.4 s (native 0.67 s, the link) |
+| a body of a test changed | 7.9 s | 5.8 s (3 parts) |
+| a body of `Sable.Text/Base64.sb` changed (`SABLE_LIBRARY_SOURCE`) | 13.2 s | 11.1 s (2 parts) |
+| the first build in parts, once | — | 20.6 s (every part) |
+
+Most of what is left is the front end: the program checked twice (1.0 s,
+once to find the tests, once with the harness), lowered (1.25 s) and its
+passes run (1.0 s), and the tests' own 0.9 s. A change to the standard
+library's source checks and lowers it whole once more first (LibraryCheck,
+4.7 s), as before.
+
+Measured on compiler/ (macOS, M1 Max, a loaded machine, `-j 2`, each
+interleaved with the build before this change, `sable` built from the same
+commit without it):
+
+| | before | after |
+|---|---|---|
+| dev, from nothing (two runs) | 172.4 s, 74.9 s | 169.1 s, 78.0 s |
+| dev, a line added in a body of `Driver/ExplainCommand.sb`, the first time after a build from nothing | 16.9 s | 14.5 s (126 parts emitted) |
+| dev, the same, after (three runs) | 15.3–15.7 s | 5.85–5.95 s (1 part of 126; emit 10 ms, LLVM 45 ms) |
+| release, the same body (three runs, the first after a build from nothing) | 69.4 s, 27.0 s, 26.3 s | 41.8 s, 21.8 s, 21.7 s (5 parts; LLVM 11.3 s rather than 16.9 s) |
+
+The rest of a dev rebuild is the front end (bind about 0.95 s, SIL about
+1.35 s) and the link (0.85 s). A field added to `BuildTimings`, a class 14
+files name, compiles again 25 of the 542 parts of the 6 units it reaches
+(their shared parts, and the files whose code names the class or a type
+holding it), where before those 6 units were compiled whole;
+`SABLE_CHECK_PARTS` found the other 517 the same. A compiler built in
+release parts runs as fast as one built whole (`sable fmt --check lib
+compiler/src` 4.37 s of processor time either way).
 
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard

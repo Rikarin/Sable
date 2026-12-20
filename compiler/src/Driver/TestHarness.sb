@@ -34,7 +34,16 @@ struct HarnessResult {
     /// How many tests the program has (Compile's 'tests').
     var testCount: Int => tests.count
 
-    var succeeded: Bool => errors.isEmpty && emitted != none
+    /// The harness in parts (HarnessParts), in place of 'emitted': each
+    /// part with its IR, or none where its object is kept.
+    var parts: (part: UnitPart, ir: EmittedIr?)[] = []
+
+    /// The parts' describers' registration, and whether the harness
+    /// describes values, for the object that calls it as it starts.
+    var describers: String? = none
+    var describes: Bool = false
+
+    var succeeded: Bool => errors.isEmpty && (emitted != none || !parts.isEmpty)
 
     /// The harness emitted again from its SIL, for what wants the module
     /// once a build has compiled it ('sable bench --emit asm').
@@ -69,7 +78,7 @@ struct TestHarness {
     /// 'optLevel' is the level whose SIL passes are run (every one of them
     /// when none); 'apart' keeps each test a function of its own, inlined
     /// nowhere, to look at what it became. TestHarness.Compile.
-    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, target: NativeTarget? = none, profile: (any SilPass)? = none, madeAgain: Bool = false) -> HarnessResult {
+    static fn compile(_ trees: SourceFile[], kind: TestKind = .Test, docExamples: Bool = false, coverage: CoverageRequest? = none, documented: ((String) -> Bool)? = none, checkExclusivity: Bool = true, debugDirectory: String? = none, optLevel: String? = none, apart: Bool = false, target: NativeTarget? = none, profile: (any SilPass)? = none, madeAgain: Bool = false, parts: UnitPartsContext? = none) -> HarnessResult {
         var result = HarnessResult()
         var program = trees
         if docExamples {
@@ -182,7 +191,7 @@ struct TestHarness {
         // as every later one is (Pipeline.compileOnce, #750).
         if check != none && standard == none {
             check?.passed()
-            return TestHarness.compile(trees, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugDirectory: debugDirectory, optLevel: optLevel, apart: apart, target: target, profile: profile, madeAgain: true)
+            return TestHarness.compile(trees, kind: kind, docExamples: docExamples, coverage: coverage, documented: documented, checkExclusivity: checkExclusivity, debugDirectory: debugDirectory, optLevel: optLevel, apart: apart, target: target, profile: profile, madeAgain: true, parts: parts)
         }
 
         if apart {
@@ -237,6 +246,22 @@ struct TestHarness {
                 result.errors = ["internal error: \(error)"]
                 return result
             }
+        }
+
+        // In parts, unoptimised, with no debug information and no counters
+        // (HarnessParts): only the parts a change reached are written.
+        if let context = parts, !optimised, debugDirectory == none, coverage == none, silModule.profileSites == none {
+            context.fileHashes = HarnessParts.hashes(compilation.syntaxTrees)
+            result.describes = SilPassManager.describesValues(silModule)
+            let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target ?? NativeTarget.host, optimised: false, sources: none, jobs: GlobalOptions.current.jobs ?? 0, timings: none, prepared: HarnessParts.asUnit)
+            if let wrong = problem {
+                result.errors = ["internal error: \(wrong)"]
+                return result
+            }
+
+            result.parts = emitted
+            result.describers = silModule.unit?.describers
+            return result
         }
 
         // With '-g', debug information for lldb, the files found from the

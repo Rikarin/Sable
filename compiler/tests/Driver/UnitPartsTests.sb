@@ -1,0 +1,88 @@
+module Main
+
+// A unit's parts and their keys (#1227, Driver/Build/UnitParts.sb): a part a
+// source file and a shared one, each keyed by its functions' SIL and the
+// types its code names. What builds do with them is
+// tests/compiler/packages/unit-parts-tests.sb's. Run from the repository's
+// root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+fn planned(_ sil: String, _ root: String) throws -> UnitPart[] {
+    let silModule = try SilParser.parse(sil)
+    for function in silModule.functions {
+        function.sourceFile = function.name == "useA" ? "a.sb" : function.name == "useB" ? "b.sb" : none
+    }
+
+    return UnitParts.plan(silModule, UnitPartsContext("salt", [:], root), jobs: 1)
+}
+
+fn unitSil(a: String, b: String, unused: String) -> String {
+    return """
+        sil_struct A { \(a) }
+        sil_struct B { \(b) }
+        sil_struct Unused { \(unused) }
+
+        sil @useA : $(A) -> Int {
+        bb0(%0 : $A):
+          %1 = integer_literal $Int, 1
+          return %1
+        }
+
+        sil @useB : $(B) -> Int {
+        bb0(%0 : $B):
+          %1 = integer_literal $Int, 2
+          return %1
+        }
+
+        sil @main : $() -> () {
+        bb0:
+          return
+        }
+        """
+}
+
+/// The shared part first, then a part a file in the order of their names,
+/// each with the functions of its file; keyed the same on every plan.
+@test
+fn aUnitIsPlannedAsAPartAFileAndASharedOne() throws {
+    try withTemporaryDirectory({ root in
+        let sil = unitSil(a: "x: $Int", b: "y: $Int", unused: "z: $Int")
+        let parts = try planned(sil, root)
+        expect(parts.map({ $0.file }) == ["", "a.sb", "b.sb"], "\(parts.map({ $0.file }))")
+        expect(parts.map({ $0.functions }) == [["main"], ["useA"], ["useB"]], "\(parts.map({ $0.functions }))")
+        expect(try planned(sil, root).map({ $0.key }) == parts.map({ $0.key }))
+    })
+}
+
+/// A field added to a type changes the key of the part whose code names it
+/// (and the shared part's, which has every class and what the module's own
+/// text names), not another file's; a type no code names changes none.
+@test
+fn aTypeChangedChangesOnlyThePartsThatNameIt() throws {
+    try withTemporaryDirectory({ root in
+        let before = try planned(unitSil(a: "x: $Int", b: "y: $Int", unused: "z: $Int"), root).map({ $0.key })
+        let fieldAdded = try planned(unitSil(a: "x: $Int, w: $Int", b: "y: $Int", unused: "z: $Int"), root).map({ $0.key })
+        expect(fieldAdded[1] != before[1])
+        expect(fieldAdded[2] == before[2])
+
+        let unusedChanged = try planned(unitSil(a: "x: $Int", b: "y: $Int", unused: "z: $Bool"), root).map({ $0.key })
+        expect(unusedChanged == before, "\(unusedChanged) \(before)")
+    })
+}
+
+/// The names SIL text writes, a type's without the '$' it is written after.
+@test
+fn theNamesOfSilText() {
+    var names = Set<String>()
+    UnitParts.names("%3 = struct $Sable.Core.Pair(%1 : $Optional$String) : $[Int]", &names)
+    expect(names.contains("Sable.Core.Pair"))
+    expect(names.contains("Optional$String"))
+    expect(names.contains("Int"))
+    expect(!names.contains("$Int"))
+}

@@ -196,6 +196,10 @@ Other numbers change when a thread sleeps, and so which of a lock's sleeps
 and wakes meet: `tools/bench/rw-lock-churn.sb` makes RwLocks one after
 another with readers sleeping for writers, and fails a run that hangs. Run it
 a few hundred times after such a change (#1249 hung once in some 75 runs).
+`tools/bench/rw-lock-model.py` goes through every order in which a few
+threads can take the `RwLock`'s steps, and fails where one sleeps with nothing
+left to wake it: change it with the lock, and run it (`--fault all` too, which
+breaks a step at a time to see that it is found).
 
 ## Adding one
 

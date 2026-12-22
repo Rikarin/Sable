@@ -244,6 +244,9 @@ void sable_condition_broadcast(void *condition) {
 // it sleeps ('readers_asleep', 'writer_asleep') and then looks once more,
 // under 'inner'; whoever changes what is waited for does so and then looks
 // who sleeps: again one sees the other.
+//
+// tools/bench/rw-lock-model.py goes through every order of these steps, for a
+// few threads: it is changed with them.
 enum { RW_CROWDED = 64, RW_MOST_SLOTS = 64 };
 
 typedef struct RwSlot {

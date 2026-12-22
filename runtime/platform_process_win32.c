@@ -404,6 +404,10 @@ static bool open_stream(const ProcessSpec *spec, int which, HANDLE *stream, Plat
         free(name);
         break;
     }
+    case STDIO_TERMINAL:
+        // The system gives it its console's as it starts.
+        *stream = NULL;
+        return true;
     case STDIO_HANDLE:
         // A copy to be inherited, closed after as the others are: the handle stays this program's.
         return DuplicateHandle(GetCurrentProcess(), (HANDLE)spec->handles[which], GetCurrentProcess(), stream, 0, TRUE, DUPLICATE_SAME_ACCESS)
@@ -579,8 +583,11 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
         }
     }
 
+#ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+#define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
+#endif
     SIZE_T size = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    InitializeProcThreadAttributeList(NULL, 2, 0, &size);
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = malloc(size);
     if (attributes == NULL) {
         sable_trap("out of memory");
@@ -592,10 +599,17 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
     startup.StartupInfo.hStdInput = streams[0];
     startup.StartupInfo.hStdOutput = streams[1];
     startup.StartupInfo.hStdError = streams[2];
-    bool listed = InitializeProcThreadAttributeList(attributes, 1, 0, &size) != FALSE;
+    bool listed = InitializeProcThreadAttributeList(attributes, 2, 0, &size) != FALSE;
     bool ready = listed;
     if (listed && count > 0) {
         ready = UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, count * sizeof(HANDLE), NULL, NULL) != FALSE;
+    }
+
+    // Its console, a pseudoconsole: given by value, as the system has it.
+    // A stream that is NULL is the console's, and STARTF_USESTDHANDLES keeps
+    // the system from giving it this program's there.
+    if (ready && spec->has_terminal) {
+        ready = UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, (void *)spec->terminal, sizeof(void *), NULL, NULL) != FALSE;
     }
 
     startup.lpAttributeList = attributes;
@@ -669,7 +683,7 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
     process->id = (int64_t)child.dwProcessId;
     process->process = child.hProcess;
     process->job = job;
-    process->group = spec->session || spec->group == PROCESS_GROUP_OWN ? process->id : 0;
+    process->group = spec->session || spec->has_terminal || spec->group == PROCESS_GROUP_OWN ? process->id : 0;
     return true;
 }
 

@@ -259,7 +259,7 @@ static void close_all(int *fds, int count) {
 #if PROCESS_CAN_FORK
 // Where the child stopped — its exec, its directory, or becoming what it was
 // asked to be — and why, for the parent.
-enum { START_AT_EXEC = 0, START_AT_DIRECTORY = 1, START_AT_SETUP = 2 };
+enum { START_AT_EXEC = 0, START_AT_DIRECTORY = 1, START_AT_SETUP = 2, START_AT_TERMINAL = 3 };
 
 typedef struct StartFailure {
     int at;
@@ -309,7 +309,14 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
 
     // Its session or group, and its priority and processors, while it is
     // still this program's user, who may have more of them than it will.
-    if (spec->session ? setsid() < 0 : spec->group != 0 && setpgid(0, spec->group == PROCESS_GROUP_OWN ? 0 : (pid_t)spec->group) != 0) {
+    if (spec->session || spec->has_terminal ? setsid() < 0 : spec->group != 0 && setpgid(0, spec->group == PROCESS_GROUP_OWN ? 0 : (pid_t)spec->group) != 0) {
+        goto stopped;
+    }
+
+    // The session's terminal, which signals it: before anything of it could
+    // open another.
+    if (spec->has_terminal && ioctl((int)spec->terminal, TIOCSCTTY, 0) != 0) {
+        failure.at = START_AT_TERMINAL;
         goto stopped;
     }
 
@@ -452,6 +459,8 @@ static bool fork_child(const ProcessSpec *spec, const char *program, char **envi
     switch (failure.at) {
     case START_AT_DIRECTORY:
         return process_failed(error, PROCESS_ERROR_DIRECTORY, failure.code);
+    case START_AT_TERMINAL:
+        return process_failed(error, PROCESS_ERROR_TERMINAL, failure.code);
     case START_AT_SETUP:
         // Its user, group or priority refused: this user may not give them.
         return process_failed(error, failure.code == EPERM || failure.code == EACCES ? PROCESS_ERROR_PERMISSION : PROCESS_ERROR_OTHER, failure.code);
@@ -528,7 +537,7 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
 #else
 #if PROCESS_CAN_FORK
     // What posix_spawn cannot give it, a fork can.
-    if (spec->session || spec->group != 0 || spec->has_user || spec->has_user_group || spec->has_priority) {
+    if (spec->session || spec->has_terminal || spec->group != 0 || spec->has_user || spec->has_user_group || spec->has_priority) {
         return fork_child(spec, program, environment, streams, processors, pid, error);
     }
 #endif
@@ -574,6 +583,9 @@ static bool open_stream(const ProcessSpec *spec, int which, int *stream, Platfor
         *stream = clear_of_streams(*stream);
         return *stream >= 0 || process_failed(error, PROCESS_ERROR_FILE, which);
     }
+    case STDIO_TERMINAL:
+        *stream = fcntl((int)spec->terminal, F_DUPFD_CLOEXEC, 3);
+        return *stream >= 0 || process_failed(error, PROCESS_ERROR_TERMINAL, errno);
     case STDIO_HANDLE:
         // A copy, closed after as the others are: the handle stays this program's.
         *stream = fcntl((int)spec->handles[which], F_DUPFD_CLOEXEC, 3);
@@ -673,7 +685,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     }
 
     process->id = pid;
-    process->group = spec->session || spec->group == PROCESS_GROUP_OWN ? pid : spec->group;
+    process->group = spec->session || spec->has_terminal || spec->group == PROCESS_GROUP_OWN ? pid : spec->group;
     return started;
 }
 

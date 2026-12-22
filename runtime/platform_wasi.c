@@ -1633,6 +1633,11 @@ static int pty_mode(const Pty *pty) {
     return -1;
 }
 
+static intptr_t pty_terminal(const Pty *pty) {
+    (void)pty;
+    return -1;
+}
+
 static bool pty_attach(const char *name, bool controlling) {
     (void)name;
     (void)controlling;

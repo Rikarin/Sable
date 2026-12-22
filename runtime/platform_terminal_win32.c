@@ -278,12 +278,65 @@ static int terminal_read(int64_t milliseconds) {
 
 // ---- Pseudoterminals -------------------------------------------------------
 
-// Windows's (ConPTY) has no file that another program's streams can be made.
+// A pseudoconsole (ConPTY), which Windows 10 has since 1809: found as the
+// program runs, as an older one has none. It is no file that another program's
+// streams can be made, so has no name: a program is started in it.
 struct Pty {
-    int unused;
+    HANDLE typed, written; // this program's ends of its pipes
+    void *console;         // an HPCON
 };
 
+typedef struct PtyCalls {
+    HRESULT(WINAPI *create)(COORD, HANDLE, HANDLE, DWORD, void **);
+    HRESULT(WINAPI *resize)(void *, COORD);
+    void(WINAPI *close)(void *);
+} PtyCalls;
+
+static bool pty_calls(PtyCalls *calls) {
+    HMODULE library = GetModuleHandleW(L"kernel32.dll");
+    *(FARPROC *)&calls->create = GetProcAddress(library, "CreatePseudoConsole");
+    *(FARPROC *)&calls->resize = GetProcAddress(library, "ResizePseudoConsole");
+    *(FARPROC *)&calls->close = GetProcAddress(library, "ClosePseudoConsole");
+    return calls->create != NULL && calls->resize != NULL && calls->close != NULL;
+}
+
 static Pty *pty_open(void) {
+    PtyCalls calls;
+    if (!pty_calls(&calls)) {
+        return NULL;
+    }
+
+    Pty *pty = calloc(1, sizeof *pty);
+    if (pty == NULL) {
+        sable_trap("out of memory");
+    }
+
+    HANDLE reads = NULL, writes = NULL;
+    COORD size = { 80, 24 };
+    bool made = CreatePipe(&reads, &pty->typed, NULL, 0) && CreatePipe(&pty->written, &writes, NULL, 0)
+                && SUCCEEDED(calls.create(size, reads, writes, 0, &pty->console));
+    // The pseudoconsole has its own of these.
+    if (reads != NULL) {
+        CloseHandle(reads);
+    }
+
+    if (writes != NULL) {
+        CloseHandle(writes);
+    }
+
+    if (made) {
+        return pty;
+    }
+
+    if (pty->typed != NULL) {
+        CloseHandle(pty->typed);
+    }
+
+    if (pty->written != NULL) {
+        CloseHandle(pty->written);
+    }
+
+    free(pty);
     return NULL;
 }
 
@@ -292,32 +345,60 @@ static const char *pty_name(const Pty *pty) {
     return "";
 }
 
+// The pipes first: closing the pseudoconsole waits for what it has written
+// to be read, or not to be any more.
 static void pty_close(Pty *pty) {
-    (void)pty;
+    PtyCalls calls;
+    CloseHandle(pty->typed);
+    CloseHandle(pty->written);
+    if (pty_calls(&calls)) {
+        calls.close(pty->console);
+    }
+
+    free(pty);
 }
 
 static int pty_read(Pty *pty, int64_t milliseconds) {
-    (void)pty;
-    (void)milliseconds;
-    return TERMINAL_ENDED;
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        DWORD ready = 0, got = 0;
+        unsigned char byte;
+        if (!PeekNamedPipe(pty->written, NULL, 0, NULL, &ready, NULL)) {
+            return TERMINAL_ENDED;
+        }
+
+        if (ready > 0) {
+            return ReadFile(pty->written, &byte, 1, &got, NULL) && got == 1 ? byte : TERMINAL_ENDED;
+        }
+
+        if (milliseconds >= 0 && GetTickCount64() - start >= (ULONGLONG)milliseconds) {
+            return TERMINAL_NOTHING;
+        }
+
+        Sleep(1);
+    }
 }
 
 static bool pty_write(Pty *pty, int byte) {
-    (void)pty;
-    (void)byte;
-    return false;
+    unsigned char one = (unsigned char)byte;
+    DWORD put = 0;
+    return WriteFile(pty->typed, &one, 1, &put, NULL) && put == 1;
 }
 
 static bool pty_resize(Pty *pty, int columns, int rows) {
-    (void)pty;
-    (void)columns;
-    (void)rows;
-    return false;
+    PtyCalls calls;
+    COORD size = { (SHORT)columns, (SHORT)rows };
+    return pty_calls(&calls) && SUCCEEDED(calls.resize(pty->console, size));
 }
 
+// A console's mode is known to the programs in it alone.
 static int pty_mode(const Pty *pty) {
     (void)pty;
     return -1;
+}
+
+static intptr_t pty_terminal(const Pty *pty) {
+    return (intptr_t)pty->console;
 }
 
 static bool pty_attach(const char *name, bool controlling) {

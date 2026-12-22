@@ -84,7 +84,7 @@ SableString *sable_pty_name(int64_t pty) {
     return make_ctext(pty_name((Pty *)(intptr_t)pty));
 }
 
-enum { PTY_CALL_CLOSE, PTY_CALL_READ, PTY_CALL_WRITE, PTY_CALL_RESIZE, PTY_CALL_MODE };
+enum { PTY_CALL_CLOSE, PTY_CALL_READ, PTY_CALL_WRITE, PTY_CALL_RESIZE, PTY_CALL_MODE, PTY_CALL_TERMINAL };
 
 int64_t sable_pty_call(int64_t pty, int64_t call, int64_t argument) {
     Pty *one = (Pty *)(intptr_t)pty;
@@ -98,6 +98,8 @@ int64_t sable_pty_call(int64_t pty, int64_t call, int64_t argument) {
         return pty_write(one, (int)argument);
     case PTY_CALL_RESIZE:
         return pty_resize(one, (int)(argument >> 32), (int)(argument & 0x7fffffff));
+    case PTY_CALL_TERMINAL:
+        return pty_terminal(one);
     default:
         return pty_mode(one);
     }

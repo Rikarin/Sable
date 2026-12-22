@@ -889,7 +889,8 @@ static void file_map_advise(void *base, int64_t length, int advice);
 // What each of a child's standard streams is: this program's own, nothing,
 // a pipe to this program, or a file.
 // a handle of this program's (ipc.c's child end of a pipe), given as it is.
-enum { STDIO_INHERIT = 0, STDIO_NULL = 1, STDIO_PIPED = 2, STDIO_FILE = 3, STDIO_HANDLE = 4 };
+// Or the terminal it is started in (ProcessSpec's).
+enum { STDIO_INHERIT = 0, STDIO_NULL = 1, STDIO_PIPED = 2, STDIO_FILE = 3, STDIO_HANDLE = 4, STDIO_TERMINAL = 5 };
 
 // Why a program could not be started, by number: Sable.Process's
 // ProcessError.
@@ -904,6 +905,7 @@ enum {
     PROCESS_ERROR_OTHER = 7,
     PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
     PROCESS_ERROR_LOGON = 9,          // the user could not be logged on by the password given (Windows)
+    PROCESS_ERROR_TERMINAL = 10,      // the terminal it was to be started in is none, or not one it can have
 };
 
 typedef struct ProcessError {
@@ -932,6 +934,10 @@ typedef struct ProcessSpec {
     // after them, which the caller zeroes after; NULL: this program's.
     const char *logon_user;
     const char *logon_password;
+    // The pseudoterminal it is started in, its controlling terminal on POSIX
+    // (the program's end's descriptor), its console on Windows (an HPCON).
+    bool has_terminal;
+    intptr_t terminal;
 } ProcessSpec;
 
 #define PROCESS_GROUP_OWN (-1)
@@ -1277,6 +1283,8 @@ static bool pty_write(Pty *pty, int byte);
 static bool pty_resize(Pty *pty, int columns, int rows);
 // PTY_LINES, PTY_ECHO and PTY_SIGNALS as they are; -1 where it does not say.
 static int pty_mode(const Pty *pty);
+// What a ProcessSpec's terminal is, for a program to be started in it.
+static intptr_t pty_terminal(const Pty *pty);
 static bool pty_attach(const char *name, bool controlling);
 
 static char *current_directory(void);

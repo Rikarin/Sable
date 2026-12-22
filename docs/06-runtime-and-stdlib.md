@@ -1902,7 +1902,8 @@ Sable.Data          the database provider interface (ADO.NET's
                     PoolOptions); TestDriver, scripted, in memory (below)
 Sable.Process       Command (arguments, environment, directory, streams;
                     detached, processGroup, noWindow, userId, groupId,
-                    user(_:password:), priority, affinity; spawn, output, status), Child (piped
+                    user(_:password:), priority, affinity, terminal; spawn,
+                    output, status), Child (piped
                     streams, wait, tryWait, kill, kill(tree:), signal,
                     signalGroup), ExitStatus, Signal, Signals (on, handle,
                     raise), Process (run, open, openCommand, exit, abort,
@@ -3918,6 +3919,18 @@ place.
   system call itself; macOS forks for them, as `posix_spawn` cannot, and
   binds no process to processors. They go to `sable_process_spawn` as
   flags and as texts after the streams' files.
+- **In a pseudoterminal.** `Command.terminal` starts it in one this program
+  made (the descriptor of its slave, or on Windows an `HPCON`), its unsaid
+  streams the terminal's: `setsid` and `TIOCSCTTY` between the fork and the
+  exec, so on macOS too it forks, and
+  `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` beside the list of handles inherited
+  on Windows, where a stream left NULL is the console's. What says otherwise
+  (`detached`, `processGroup`, `noWindow`, a password) and a terminal that is
+  none or another session's are `ProcessError.Terminal`. On macOS a session's
+  leader that ends waits until its terminal's output is read, and the system
+  then takes the terminal from everyone: a program is read to its end, and
+  the next has a terminal of its own. The library makes no pseudoterminals;
+  the runtime does for its own tests (`Runtime.ptyOpen`).
 - **Opening a file.** `Process.open` opens a file or URL with the
   application the system has for it: `ShellExecuteEx` on Windows
   (`sable_process_open`), which is asked first whether any application
@@ -3965,8 +3978,10 @@ console's and the kitty protocol's.
   of its parent's.
 - **Ctrl+C** is `Signal.Interrupt` (`Console.interrupts`, in Sable.Process).
 - **Tests** run a test again under a pseudoterminal the runtime makes
-  (`Runtime.ptyOpen`, `ptyAttach`), type at it and read it; Windows' ConPTY
-  has no file a program's streams can be, so there they are skipped.
+  (`Runtime.ptyOpen`, `ptyAttach`; `Command.terminal` where it is to be the
+  test's own), type at it and read it. Windows' ConPTY has no file whose mode
+  they can ask, so there most are skipped, and what is undone at the end is
+  asked by a program in the pseudoconsole.
 
 ### Tracing and metrics
 

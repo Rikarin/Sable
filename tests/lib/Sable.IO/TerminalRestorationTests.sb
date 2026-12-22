@@ -23,7 +23,87 @@ fn whatIsNoTerminalIsRefused(temp: TemporaryFiles) throws {
     expectThrows(IoError.self) { _ = try Console.restoreAtEnd("x", output: file) }
 }
 
-#if !os(windows) && !os(wasi)
+fn overflow(_ n: Int) -> Int => n == .min ? 0 : overflow(n &+ 1) &+ 1
+
+fn count(_ text: String, in output: String) -> Int => output.split(text).count - 1
+
+#if os(windows)
+@extern("c", "GetConsoleMode")
+unsafe fn getConsoleMode(_ console: Int, _ mode: RawPtr<U32>) -> CInt
+
+@extern("c", "SetConsoleMode")
+unsafe fn setConsoleMode(_ console: Int, _ mode: U32) -> CInt
+
+fn mode(_ file: FileHandle) throws -> U32 {
+    var mode = [U32(0)]
+    try mode.withMutablePointer { at in
+        unsafe {
+            require(getConsoleMode(try file.systemHandle(), at) != 0)
+        }
+    }
+
+    return mode[0]
+}
+
+// The test in a pseudoconsole runs itself again there for each ending, and
+// says what the console's modes are after it: a console tells them to the
+// programs in it alone.
+@test(timeout: .minutes(2), skip(if: noPseudoterminal(), "no pseudoconsole: none before Windows 10 1809, or in the interpreter"))
+fn whatWasDoneIsUndoneHoweverTheProgramEndsOnWindows() async throws {
+    let test = "TerminalRestorationTests.whatWasDoneIsUndoneHoweverTheProgramEndsOnWindows"
+    if let ending = Runtime.environment("SABLE_TEST_ENDING") {
+        let first = try Console.restoreAtEnd("<never>", keepsMode: true)
+        unsafe {
+            require(setConsoleMode(try Console.standardInput.systemHandle(), 0) != 0)
+            require(setConsoleMode(try Console.standardOutput.systemHandle(), 0) != 0)
+        }
+
+        try Console.withRawMode { () throws(IoError) in
+            let second = try Console.restoreAtEnd("<2>")
+            try first.update("<1>\n")
+            require(first.isActive && second.isActive)
+            Console.write(ending)
+            Console.flush()
+            match ending {
+                case "exit"     => Runtime.exit(3)
+                case "trap"     => fatalError("on purpose")
+                case "overflow" => Console.write("\(overflow(0))")
+                case "fault" => {
+                    unsafe {
+                        RawPtr<Int>(address: 8).store(1)
+                    }
+                }
+                case _ => { }
+            }
+        }
+
+        return
+    }
+
+    let endings = ["return", "exit", "trap", "fault", "overflow"]
+    if isUnderTerminal() {
+        let input = try mode(Console.standardInput)
+        let output = try mode(Console.standardOutput)
+        for ending in endings {
+            let status = try await Command(Runtime.executablePath()).arguments(["--run-test", test]).environment("SABLE_TEST_ENDING", ending).stderr(.Null).status()
+            let isKept = try mode(Console.standardInput) == input && mode(Console.standardOutput) == output
+            Console.writeLine("\(ending) kept \(isKept) ended \(status.success)")
+            Console.flush()
+        }
+
+        return
+    }
+
+    let run = try runUnderTerminal(test, controlling: true)
+    for ending in endings {
+        expect(run.waitFor("\(ending) kept true ended \(ending == "return")", milliseconds: 60_000), "\(ending): \(run.output:?)")
+        expect(run.output.contains("\(ending)<2><1>"), "\(ending): \(run.output:?)")
+    }
+
+    expect(count("<1>", in: run.output) == endings.count && !run.output.contains("<never>"), "\(run.output:?)")
+    expect((await run.finish()).success)
+}
+#elseif !os(wasi)
 // The terminal's mode, as a package sets it that does not use Console: the
 // C library's struct termios, of which 128 bytes are enough on each system.
 @extern("c", "tcgetattr")
@@ -51,10 +131,6 @@ fn setRaw() {
         }
     }
 }
-
-fn overflow(_ n: Int) -> Int => n == .min ? 0 : overflow(n &+ 1) &+ 1
-
-fn count(_ text: String, in output: String) -> Int => output.split(text).count - 1
 
 // Ended in each way, the bytes are written once, the later asked for first
 // and what Console did in its place between them, and the mode is as it was,

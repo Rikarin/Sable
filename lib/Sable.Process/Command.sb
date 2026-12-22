@@ -53,6 +53,9 @@ public struct Command {
     var account: String?
     var secret: U8[]?
 
+    // The pseudoterminal it is started in.
+    var pseudoterminal: Int?
+
     /// The program run with no arguments, as this program is run: its
     /// directory, its variables, its streams.
     public init(_ program: String) {
@@ -72,6 +75,7 @@ public struct Command {
         processors = none
         account = none
         secret = none
+        pseudoterminal = none
     }
 
     /// The arguments it is given, after its own name, as text: what in one
@@ -348,6 +352,77 @@ public struct Command {
         return command
     }
 
+    /// Started in the pseudoterminal, which this program made and holds the
+    /// other end of: what is typed there is what it reads, what it writes is
+    /// read there, Ctrl+C typed interrupts it, and a resize reaches it
+    /// (`Signal.WindowChange` on POSIX). For a program that shows a
+    /// terminal, or tests one that needs it. What is given is the system's:
+    /// on POSIX the descriptor of the program's end (`openpty`'s `slave`), on
+    /// Windows the pseudoconsole (`CreatePseudoConsole`'s `HPCON`). It is
+    /// this program's to close after, and the child has no copy of the other
+    /// end.
+    ///
+    /// Go on reading what it writes until it has ended, and make a terminal
+    /// for each program: on macOS one that ends waits until all it wrote is
+    /// read, and the terminal then ends with it, for this program too.
+    ///
+    /// Its streams not said to be anything are the terminal's; one that is
+    /// said is what it is said to be, as `output` has its output and errors
+    /// piped. On POSIX it leads a session of its own, whose controlling
+    /// terminal this is, and so a process group, which `Child.signalGroup`
+    /// reaches. It is a `Child` as any other is. (On Windows a program that
+    /// is told of no Ctrl+C itself, as one started by `processGroup` is, hands
+    /// that on.)
+    ///
+    /// Throws `ProcessError.Terminal` for a descriptor that is no terminal
+    /// or is another session's (on Windows only 0 and -1 are known to be
+    /// none), and with `detached`, `processGroup`, `noWindow` or
+    /// `user(_:password:)`, which each say otherwise.
+    ///
+    /// ```sable
+    /// fn shell(in slave: Int) throws -> Child {
+    ///     return try Command("sh").environment("TERM", "xterm-256color").terminal(slave).spawn()
+    /// }
+    ///
+    /// do {
+    ///     _ = try Command("sh").terminal(3).detached().spawn()
+    /// } catch {
+    ///     assert(error.description() == "no program could be started in the terminal: it is to be detached, with no terminal")
+    /// }
+    /// ```
+    public fn terminal(_ handle: Int) -> Command {
+        var command = self
+        command.pseudoterminal = handle
+        return command
+    }
+
+    // The terminal refused with what says otherwise.
+    fn checkTerminal() throws(ProcessError) {
+        guard let terminal = pseudoterminal else {
+            return
+        }
+
+        if detaching {
+            throw .Terminal(why: "it is to be detached, with no terminal")
+        }
+
+        if group != none {
+            throw .Terminal(why: "it is to be in a process group, and leads the terminal's session")
+        }
+
+        if windowless {
+            throw .Terminal(why: "it is to have no window, and the terminal is its")
+        }
+
+        if account != none {
+            throw .Terminal(why: "it is to run as an account logged on by a password, which starts in no terminal")
+        }
+
+        if terminal == -1 || (terminal == 0 && Platform.os == "windows") {
+            throw .Terminal(why: "\(terminal) is none")
+        }
+    }
+
     // What 'files' has after the streams' for the runtime, as
     // sable_process_spawn reads it, and the flags that say so.
     fn startFlags(_ files: inout String[]) throws(ProcessError) -> Int {
@@ -444,10 +519,18 @@ public struct Command {
         }
 
         try ProcessError.check(directory)
+        try checkTerminal()
         var flags = 0
         var files: String[] = []
         var i = 0
         for stream in streams {
+            if stream == none && pseudoterminal != none {
+                flags = flags | (128 << i)
+                files.append("")
+                i += 1
+                continue
+            }
+
             let chosen = stream ?? (detaching ? .Null : .Inherit)
             try ProcessError.check(chosen.path)
             flags = flags | (chosen.kind << (2 * i))
@@ -471,6 +554,11 @@ public struct Command {
 
         flags = flags | (try startFlags(&files))
         try checkAccount()
+        if let terminal = pseudoterminal {
+            flags = flags | 16384
+            files.append("\(terminal)")
+        }
+
         let arguments = given.map { Command.system($0) }
         var handle = 0
         if let name = account {
@@ -538,7 +626,7 @@ public struct Command {
     /// }
     /// ```
     public fn output() async throws(ProcessError) -> Completed {
-        return try await capture([], stdin: streams[0] ?? Stdio.Null)
+        return try await capture([], stdin: streams[0] ?? (pseudoterminal == none ? .Null : none))
     }
 
     /// Run to its end, with the text to read, as UTF-8.
@@ -551,7 +639,7 @@ public struct Command {
         return try await capture(input, stdin: .Piped)
     }
 
-    fn capture(_ input: U8[], stdin: Stdio) async throws(ProcessError) -> Completed {
+    fn capture(_ input: U8[], stdin: Stdio?) async throws(ProcessError) -> Completed {
         var command = self
         command.streams = [stdin, streams[1] ?? Stdio.Piped, streams[2] ?? Stdio.Piped]
         let child = try command.spawn()

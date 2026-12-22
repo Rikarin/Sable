@@ -41,12 +41,18 @@ struct Recorder: DrawingSink {
     var calls: String[] = []
     var runs: GlyphRun[] = []
     var images: Image<Rgba8>[] = []
+    var transforms: Matrix3x2[] = [.identity]
+
+    /// Where each glyph's origin is drawn, with the first byte of its text.
+    var places: (U8, PointF)[] = []
 
     mutating fn pushTransform(_ transform: Matrix3x2) {
+        transforms.append(transform * transforms[transforms.count - 1])
         calls.append("transform \(transform.m11) \(transform.m12) \(transform.m21) \(transform.m22) \(transform.m31) \(transform.m32)")
     }
 
     mutating fn popTransform() {
+        transforms.removeLast()
         calls.append("pop transform")
     }
 
@@ -94,6 +100,12 @@ struct Recorder: DrawingSink {
     mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) {
         calls.append("glyphs \(run.text)")
         runs.append(run)
+        let bytes = run.text.utf8.toArray()
+        var pen = run.origin.x
+        for g in run.glyphs {
+            places.append((bytes[g.cluster], transforms[transforms.count - 1].transform(PointF(x: pen, y: run.origin.y))))
+            pen += F32(g.xAdvance) * run.font.metrics.scale(forSize: run.size)
+        }
     }
 }
 
@@ -891,6 +903,34 @@ fn baselineShiftsMoveSpansUpAndDown() {
     require(runOf(runs, "b") != none && runOf(runs, "c") != none && runOf(runs, "d") != none && runOf(runs, "e") != none)
     expect(runOf(runs, "b")!.origin.y < 10 && runOf(runs, "c")!.origin.y > 10)
     expect((runOf(runs, "d")!.origin.y - 8).abs() < 0.01 && (runOf(runs, "e")!.origin.y - 2).abs() < 0.01)
+}
+
+@test
+fn aFontWithoutOS2ShiftsAFifthDownAndTwoFifthsUp() {
+    // The test font with its OS/2 table's record named otherwise.
+    var bytes = try! File.readBytes(drawingData("fonts/SableTestSans.ttf"))
+    var renamed = 0
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        if bytes.readU32(at: at, endian: .Big) == 0x4F532F32 {
+            bytes[at + 3] = 0x58
+            renamed += 1
+        }
+    }
+
+    expect(renamed == 1)
+    let font = try! Font(bytes)
+    var options = SvgRenderOptions()
+    options.fonts = { _ in font }
+    // CSS Inline 3 5.2.2: with no metric for them, sub is a fifth of the em
+    // down, and super two fifths here (after Inkscape and usvg) up: 20 × 0.2
+    // = 4 and 20 × 0.4 = 8, whole or on a path.
+    for text in ["<text y='50' font-size='20'>a<tspan baseline-shift='super'>b</tspan><tspan baseline-shift='sub'>c</tspan></text>", "<text font-size='20'><textPath path='M 0 50 H 200'>a<tspan baseline-shift='super'>b</tspan><tspan baseline-shift='sub'>c</tspan></textPath></text>"] {
+        let places = record(svg(text), options: options).places
+        require(places.count == 3)
+        let ys = places.map { $0.1.y }
+        expect((ys[0] - 50).abs() < 0.02 && (ys[1] - 42).abs() < 0.02 && (ys[2] - 54).abs() < 0.02, "\(ys)")
+    }
 }
 
 @test

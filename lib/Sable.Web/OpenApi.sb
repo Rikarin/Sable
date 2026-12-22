@@ -291,12 +291,6 @@ public struct OpenApiOperation {
         schemas = JsonSchemaSet(referencePrefix: OpenApi.schemaPrefix)
     }
 
-    init(_ method: HttpMethod, path: String, schemas: JsonSchemaSet) {
-        self.method = method
-        self.path = path
-        self.schemas = schemas
-    }
-
     /// The schema of what the type writes as JSON, its named types
     /// definitions of the document's components.
     public fn schema<T: Serializable>(of type: T.Type) -> JsonValue {
@@ -533,7 +527,8 @@ public struct OpenApiOptions: Sendable {
 /// OpenAPI 3.1 documents of endpoints (`WebApplication.openApiDocument`,
 /// `mapOpenApi`). Each endpoint of known methods is an operation for each
 /// of them, under its route's path; one excluded (`excludeFromDescription`)
-/// is not.
+/// is not, and the document's schemas are only of the types that what is in
+/// it refers to.
 ///
 /// ```sable
 /// let app = WebApplication()
@@ -551,7 +546,7 @@ public struct OpenApi {
 
     /// The document of the endpoints.
     public static fn document(of endpoints: Endpoint[:], _ options: OpenApiOptions = OpenApiOptions()) -> JsonValue {
-        let schemas = JsonSchemaSet(referencePrefix: OpenApi.schemaPrefix)
+        var schemas: Member[] = []
         var paths: Member[] = []
         for endpoint in endpoints {
             let path = OpenApi.path(of: endpoint.template)
@@ -560,7 +555,9 @@ public struct OpenApi {
                     continue
                 }
 
-                var operation = OpenApiOperation(method, path: path, schemas: schemas)
+                // Its types' schemas are its own until it is known to be in
+                // the document.
+                var operation = OpenApiOperation(method, path: path)
                 if let name = endpoint.name {
                     operation.operationId = endpoint.methods.count > 1 ? "\(name)_\(key)" : name
                 }
@@ -593,7 +590,9 @@ public struct OpenApi {
                     operation.produces(status: 200)
                 }
 
-                OpenApi.add(member(key, operation.json()), at: path, &paths)
+                let written = operation.json()
+                OpenApi.add(member(key, written), at: path, &paths)
+                OpenApi.addSchemas(of: written, membersOf(operation.schemas.definitions), to: &schemas)
             }
         }
 
@@ -615,8 +614,8 @@ public struct OpenApi {
 
         members.append(member("paths", object(paths)))
         var components: Member[] = []
-        if !schemas.names.isEmpty {
-            components.append(member("schemas", schemas.definitions))
+        if !schemas.isEmpty {
+            components.append(member("schemas", object(schemas)))
         }
 
         if !options.schemes.isEmpty {
@@ -642,6 +641,50 @@ public struct OpenApi {
         }
 
         return document
+    }
+
+    /// The definitions the operation refers to, and those they refer to in
+    /// turn, added to the document's where it has none of their names: what
+    /// an operation left out, or a step that took back what a type said,
+    /// alone referred to is not in it.
+    static fn addSchemas(of operation: JsonValue, _ definitions: Member[], to schemas: inout Member[]) {
+        var reached: String[] = []
+        var pending = [operation]
+        while let value = pending.popLast() {
+            match value {
+                case .Array(let items) => pending.append(contentsOf: items)
+                case .Object(let members) => {
+                    for m in members {
+                        pending.append(m.value)
+                    }
+                }
+                case .Text(let reference) => {
+                    // A "$ref", or a discriminator's: into a definition, or
+                    // to a part of one.
+                    if !reference.hasPrefix(OpenApi.schemaPrefix) {
+                        continue
+                    }
+
+                    guard let tokens = try? pointerTokens(reference.replacing("#", with: "")), tokens.count >= 3 && !reached.contains(tokens[2]) else {
+                        continue
+                    }
+
+                    reached.append(tokens[2])
+                    for definition in definitions {
+                        if definition.key == tokens[2] {
+                            pending.append(definition.value)
+                        }
+                    }
+                }
+                default => { }
+            }
+        }
+
+        for definition in definitions {
+            if reached.contains(definition.key) && !schemas.contains(where: { $0.key == definition.key }) {
+                schemas.append(definition)
+            }
+        }
     }
 
     /// The method's key in a path item; none for one OpenAPI has no key of.

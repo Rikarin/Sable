@@ -493,6 +493,91 @@ fn endpointsAndGroupsSayMore() throws {
     expect(at(document, "/both", "post", "operationId") == #""both_post""#)
 }
 
+@derive(Serializable)
+struct Shown {
+    var part: ShownPart
+}
+
+@derive(Serializable)
+struct ShownPart {
+    var next: ShownPart[]
+    var name: String
+}
+
+@derive(Serializable)
+struct Secret {
+    var password: String
+    var part: SecretPart
+}
+
+@derive(Serializable)
+struct SecretPart {
+    var hash: String
+    var shown: ShownPart
+}
+
+enum Internal {
+    /// A type of the name of one a document has, and other fields.
+    @derive(Serializable)
+    struct Shown {
+        var salt: String
+    }
+}
+
+@test
+fn onlyTheTypesOfWhatADocumentHasAreInIt() throws {
+    let app = WebApplication()
+    app.post("/own") { (body: JsonBody<Secret>) in "x" }.excludeFromDescription()
+    app.get("/same") { () in JsonBody(Internal.Shown(salt: "s")) }.excludeFromDescription()
+    app.group("/group").excludeFromDescription().get("") { () -> JsonBody<Secret> in
+        throw HttpError.Cancelled
+    }
+
+    app.get("/transformed") { () -> JsonBody<Secret[]> in
+        throw HttpError.Cancelled
+    }
+
+    // Said by its type, and taken back.
+    app.get("/changed") { () -> JsonBody<Secret> in
+        throw HttpError.Cancelled
+    }.withOpenApi { operation in operation.responses.removeAll() }
+
+    app.get("/shown") { () -> JsonBody<Shown?> in
+        throw HttpError.Cancelled
+    }
+
+    app.get("/pet") { () in JsonBody(Pet(id: 1, name: "Rex", tag: none)) }
+    var options = OpenApiOptions()
+    options.transformOperations { operation in
+        operation.isExcluded = operation.isExcluded || operation.path == "/transformed"
+    }
+
+    options.transformDocument { document in
+        // What it adds itself is its own matter.
+        var schemas = membersOf(field(field(document, "components")!, "schemas")!)
+        schemas.append(member("Added", object([])))
+        document = try! replacing(document, "/components/schemas", object(schemas))
+    }
+
+    let document = try app.openApiDocument(options)
+    expect(keysOf(field(document, "paths")!) == ["/changed", "/shown", "/pet"])
+    let schemas = field(field(document, "components")!, "schemas")!
+    expect(keysOf(schemas) == ["ShownPart", "Shown", "Pet", "Added"])
+    expect(keysOf(field(field(schemas, "Shown")!, "properties")!) == ["part"])
+    let text = render(document)
+    expect(!text.contains("ecret") && !text.contains("password") && !text.contains("hash") && !text.contains("salt"))
+}
+
+@test
+fn aDocumentOfNoTypeLeftHasNoSchemas() throws {
+    let app = WebApplication()
+    app.get("/hidden") { () -> JsonBody<Secret> in
+        throw HttpError.Cancelled
+    }.excludeFromDescription()
+
+    expect(keysOf(try app.openApiDocument()) == ["openapi", "info", "paths"])
+}
+
 @test
 fn optionsSayWhatTheWholeApiIs() throws {
     let app = WebApplication()

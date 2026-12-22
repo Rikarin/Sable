@@ -151,13 +151,15 @@ final class Http3InstructionStream {
     }
 
     /// The bytes written after those before them; a failed write is the
-    /// connection's end, which the reads find.
+    /// connection's end, which the reads find. Every request counts on what
+    /// goes here: of a task that is cancelled as it waits, another writes
+    /// the rest.
     fn send(_ bytes: U8[]) async {
         if bytes.isEmpty {
             return
         }
 
-        var writing = pending.withLock { all in
+        let writing = pending.withLock { all in
             all.0.append(contentsOf: bytes)
             if all.1 {
                 return false
@@ -167,8 +169,31 @@ final class Http3InstructionStream {
             return true
         }
 
-        while writing {
-            let next = pending.withLock { all in
+        if writing {
+            await write([])
+        }
+    }
+
+    /// The bytes written, and those that come meanwhile.
+    fn write(_ first: U8[]) async {
+        var next = first
+        while true {
+            var written = 0
+            do {
+                try await stream.write(next, written: &written)
+            } catch {
+                if case .Cancelled = error {
+                    let rest = next[written..<next.count].toArray()
+                    let instructions = self
+                    unsafe {
+                        _ = Task.detached { await instructions.write(rest) }
+                    }
+
+                    return
+                }
+            }
+
+            next = pending.withLock { all in
                 let taken = all.0
                 all.0 = []
                 if taken.isEmpty {
@@ -179,9 +204,7 @@ final class Http3InstructionStream {
             }
 
             if next.isEmpty {
-                writing = false
-            } else {
-                try? await stream.write(next)
+                return
             }
         }
     }
@@ -530,7 +553,7 @@ final class Http3ClientConnection {
     /// The stream of a push that promised a GET of the target at the
     /// authority, once it has come, taken; none if none was promised, or it
     /// was cancelled while this waited.
-    fn takePush(_ requested: String, _ target: String) async -> (QuicStream, Http3FrameReader)? {
+    fn takePush(_ requested: String, _ target: String) async throws(HttpError) -> (QuicStream, Http3FrameReader)? {
         let authority = Http3ClientConnection.origin(requested)
         while true {
             let waiter = Oneshot<Bool>()
@@ -561,7 +584,18 @@ final class Http3ClientConnection {
                 return none
             }
 
+            // Cancelled, a oneshot gives none at once: to go round again
+            // would be never to wait.
             _ = await waiter.receive()
+            if Task.isCancelled {
+                state.withLock { all in
+                    for index in 0..<all.pushes.count {
+                        all.pushes[index].waiters.removeAll(where: { $0 === waiter })
+                    }
+                }
+
+                throw .Cancelled
+            }
         }
     }
 
@@ -741,7 +775,7 @@ final class Http3ClientConnection {
     /// ends, is the end of the request.
     fn exchange(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         if maxPushes > 0 && request.method == .get && request.body == none {
-            if let (pushStream, pushReader) = await takePush(request.authority, request.target) {
+            if let (pushStream, pushReader) = try await takePush(request.authority, request.target) {
                 pushReader.maxFrameSize = maxFieldSectionSize
                 return try await response(request, pushStream, pushReader, pushed: true)
             }
@@ -775,6 +809,12 @@ final class Http3ClientConnection {
             requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
             throw error
         } catch let error as IoError {
+            if case .Cancelled = error {
+                abandon(requestStream)
+                requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+                throw .Cancelled
+            }
+
             throw streamError(requestStream, error)
         } catch {
             throw .Io(.Failed(path: "\(error)"))
@@ -922,6 +962,14 @@ final class Http3ClientConnection {
             }
 
             _ = await waiter.receive()
+            if Task.isCancelled {
+                qpack.withLock { all in
+                    all.blocked.removeAll(where: { $0.1 === waiter })
+                }
+
+                abandon(stream)
+                throw .Cancelled
+            }
         }
     }
 
@@ -986,6 +1034,10 @@ final class Http3ClientConnection {
             }
 
             _ = await waiter.receive()
+            if Task.isCancelled {
+                state.withLock { $0.settingsWaiters.removeAll(where: { $0 === waiter }) }
+                throw .Cancelled
+            }
         }
 
         let tunnelStream = try await openRequestStream()
@@ -1099,8 +1151,13 @@ final class Http3ClientConnection {
         return .of(error)
     }
 
-    /// What a failed read of a response's frames says.
+    /// What a failed read of a response's frames says; one given up as its
+    /// task was cancelled lets the stream go.
     fn failed(_ stream: QuicStream, _ error: HttpError) -> HttpError {
+        if case .Cancelled = error {
+            abandon(stream)
+        }
+
         if case .Io(let failure) = error {
             return streamError(stream, failure)
         }
@@ -1124,6 +1181,10 @@ final class Http3BodyStream: AsyncReader {
 
     /// Whether it is a push's stream, on which no push may be promised.
     var pushed: Bool = false
+
+    /// Why a read failed: one after it fails too, rather than find the end
+    /// of a body that was cut off.
+    var broken: IoError? = none
 
     init(_ connection: Http3ClientConnection, _ stream: QuicStream, _ reader: Http3FrameReader) {
         self.connection = connection
@@ -1165,7 +1226,8 @@ final class Http3BodyStream: AsyncReader {
             return part
         } catch {
             end()
-            throw connection.failed(stream, error).asIoError
+            broken = connection.failed(stream, error).asIoError
+            throw broken!
         }
     }
 
@@ -1185,7 +1247,8 @@ final class Http3BodyStream: AsyncReader {
             return got
         } catch {
             end()
-            throw connection.failed(stream, error).asIoError
+            broken = connection.failed(stream, error).asIoError
+            throw broken!
         }
     }
 
@@ -1193,6 +1256,10 @@ final class Http3BodyStream: AsyncReader {
     /// next one read if not: false at the body's end.
     fn more() async throws(IoError) -> Bool {
         if ended {
+            if let error = broken {
+                throw error
+            }
+
             return false
         }
 
@@ -1253,7 +1320,8 @@ final class Http3BodyStream: AsyncReader {
             }
         } catch {
             end()
-            throw connection.failed(stream, error).asIoError
+            broken = connection.failed(stream, error).asIoError
+            throw broken!
         }
     }
 }

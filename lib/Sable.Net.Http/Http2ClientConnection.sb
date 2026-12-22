@@ -59,6 +59,10 @@ struct Http2State {
     /// Senders waiting for a window, or for room for a stream.
     var waiters: Oneshot<Bool>[] = []
 
+    /// Whether a task writes, and those that wait to, in their order.
+    var writing: Bool = false
+    var writers: Oneshot<Bool>[] = []
+
     /// Bytes of DATA read and not yet credited to the connection's window.
     var uncredited: Int = 0
 
@@ -83,7 +87,7 @@ struct Http2State {
 final class Http2ClientConnection {
     let transport: Transport
     let frames: Http2FrameReader
-    let writeLock: AsyncMutex = AsyncMutex()
+
     var encoder: HpackEncoder = HpackEncoder()
     var decoder: HpackDecoder
     let state: Mutex<Http2State> = Mutex(Http2State())
@@ -167,17 +171,100 @@ final class Http2ClientConnection {
         transport.close()
     }
 
-    /// The frames' bytes written, under the lock.
+    /// The frames' bytes written, once no other task writes.
     fn write(_ bytes: U8[:]) async throws(HttpError) {
-        await writeLock.lock()
+        try await lockWrites()
+        try await writeHeld(bytes)
+    }
+
+    /// The bytes written by the task that has the writes, which are let go
+    /// of. A write that is cancelled once it has begun throws at once, but
+    /// a part of a frame may have gone, and what another request wrote after
+    /// it would be taken for the rest: a task that is not cancelled sends
+    /// what is left, and lets go of the writes then.
+    fn writeHeld(_ bytes: U8[:]) async throws(HttpError) {
+        var unsent: U8[] = []
         do {
-            try await transport.send(bytes)
+            try await transport.send(bytes, unsent: &unsent)
         } catch {
-            writeLock.unlock()
+            if unsent.isEmpty {
+                unlockWrites()
+            } else {
+                finish(unsent)
+            }
+
             throw error
         }
 
-        writeLock.unlock()
+        unlockWrites()
+    }
+
+    fn finish(_ unsent: U8[]) {
+        let connection = self
+        unsafe {
+            _ = Task.detached {
+                do {
+                    try await connection.transport.finish(unsent)
+                } catch {
+                    connection.fail(error)
+                }
+
+                connection.unlockWrites()
+            }
+        }
+    }
+
+    /// Waits until no other task writes, in the order the tasks came, and
+    /// has the writes for this one. Cancelled as it waits, it has them not.
+    fn lockWrites() async throws(HttpError) {
+        let waiting = state.withLock { (all: inout Http2State) -> Oneshot<Bool>? in
+            if !all.writing {
+                all.writing = true
+                return none
+            }
+
+            let waiter = Oneshot<Bool>()
+            all.writers.append(waiter)
+            return waiter
+        }
+
+        guard let waiter = waiting else {
+            return
+        }
+
+        if await waiter.receive() == true {
+            return
+        }
+
+        let left = state.withLock { (all: inout Http2State) in
+            if let index = all.writers.firstIndex(where: { $0 === waiter }) {
+                all.writers.remove(at: index)
+                return true
+            }
+
+            return false
+        }
+
+        // Given them meanwhile: the next has its turn.
+        if !left {
+            unlockWrites()
+        }
+
+        throw .Cancelled
+    }
+
+    /// The writes let go of, to the task that has waited longest.
+    fn unlockWrites() {
+        let next = state.withLock { (all: inout Http2State) -> Oneshot<Bool>? in
+            if all.writers.isEmpty {
+                all.writing = false
+                return none
+            }
+
+            return all.writers.remove(at: 0)
+        }
+
+        next?.send(true)
     }
 
     /// The stream reset: the server is told, and the stream forgotten.
@@ -198,6 +285,15 @@ final class Http2ClientConnection {
             if state.withLock({ $0.retired && $0.streams.isEmpty }) {
                 close()
             }
+        }
+    }
+
+    /// The stream of a request given up, by a task that may be cancelled:
+    /// forgotten, and the server told by a task that is not.
+    fn giveUp(_ streamId: Int) {
+        let connection = self
+        unsafe {
+            _ = Task.detached { await connection.reset(streamId, .cancel) }
         }
     }
 
@@ -297,16 +393,22 @@ final class Http2ClientConnection {
                     }
                 }
             }
-        } else if hasBody {
-            do {
-                try await sendBody(streamId, request.body!)
-            } catch {
-                await reset(streamId, .cancel)
-                throw error
-            }
         }
 
-        let (status, kept, end) = try await head(streamId, events)
+        var answer: (Int, HttpHeaders, Bool)? = none
+        do {
+            if hasBody && request.body!.length != none {
+                try await sendBody(streamId, request.body!)
+            }
+
+            answer = try await head(streamId, events)
+        } catch {
+            // Given up at any point, cancelled or not, it keeps no stream.
+            giveUp(streamId)
+            throw error
+        }
+
+        let (status, kept, end) = answer!
         var length: Int? = none
         if let text = kept["content-length"] {
             length = try? HttpRange.number(text)
@@ -318,9 +420,7 @@ final class Http2ClientConnection {
         responseBody.onEnd = {
             if !stream.ended {
                 stream.ended = true
-                unsafe {
-                    _ = Task.detached { await connection.reset(streamId, .cancel) }
-                }
+                connection.giveUp(streamId)
             }
         }
 
@@ -358,7 +458,7 @@ final class Http2ClientConnection {
                 break
             }
 
-            _ = await waiter.receive()
+            try await wait(for: waiter)
         }
 
         var fields = HttpHeaders()
@@ -373,7 +473,15 @@ final class Http2ClientConnection {
         }
 
         let (streamId, events) = try await open(fields, ending: false)
-        let (status, kept, end) = try await head(streamId, events)
+        var answer: (Int, HttpHeaders, Bool)? = none
+        do {
+            answer = try await head(streamId, events)
+        } catch {
+            giveUp(streamId)
+            throw error
+        }
+
+        let (status, kept, end) = answer!
         if status < 200 || status >= 300 || end {
             if !end {
                 await reset(streamId, .cancel)
@@ -415,13 +523,18 @@ final class Http2ClientConnection {
                 break
             }
 
-            _ = await waiter.receive()
+            try await wait(for: waiter)
         }
 
         let events = ThrowingChannel<StreamEvent, HttpError>()
         var streamId = 0
-        await writeLock.lock()
+        var opening: U8[] = []
+        try await lockWrites()
         do {
+            if Task.isCancelled {
+                throw .Cancelled
+            }
+
             streamId = try state.withLock { (all: inout Http2State) throws(HttpError) in
                 if all.failure != none {
                     throw .Protocol(.refusedStream, "the connection ended before the request was sent")
@@ -451,18 +564,24 @@ final class Http2ClientConnection {
                 first = false
             }
 
-            try await transport.send(bytes)
+            opening = bytes
         } catch {
-            writeLock.unlock()
+            unlockWrites()
+            throw error
+        }
+
+        do {
+            try await writeHeld(opening)
+        } catch {
             if case .Io(_) = error {
                 fail(error)
                 throw .Protocol(.refusedStream, "the connection ended before the request was sent")
             }
 
+            giveUp(streamId)
             throw error
         }
 
-        writeLock.unlock()
         return (streamId, events)
     }
 
@@ -472,6 +591,10 @@ final class Http2ClientConnection {
     fn head(_ streamId: Int, _ events: ThrowingChannel<StreamEvent, HttpError>) async throws(HttpError) -> (Int, HttpHeaders, Bool) {
         while true {
             guard let got = try await events.receive() else {
+                if Task.isCancelled {
+                    throw .Cancelled
+                }
+
                 throw .Protocol(.cancel, "the stream ended before a response came")
             }
 
@@ -565,7 +688,19 @@ final class Http2ClientConnection {
                 return granted
             }
 
-            _ = await waiter.receive()
+            try await wait(for: waiter)
+        }
+    }
+
+    /// Waits until the waiter, one of the state's, is woken to look again;
+    /// `Cancelled`, and it is woken for nothing more, if the task is: a
+    /// oneshot gives none at once then, so that a loop that went on would
+    /// never wait.
+    fn wait(for waiter: Oneshot<Bool>) async throws(HttpError) {
+        _ = await waiter.receive()
+        if Task.isCancelled {
+            state.withLock { $0.waiters.removeAll(where: { $0 === waiter }) }
+            throw .Cancelled
         }
     }
 
@@ -802,16 +937,9 @@ final class Http2ClientConnection {
         }
 
         frames.maxFrameSize = Http2ClientConnection.ownMaxFrameSize
-        await writeLock.lock()
+        try await lockWrites()
         encoder.setMaxTableSize(tableSize)
-        do {
-            try await transport.send(Http2Frame(.settings, flags: Http2Frame.ack).encoded())
-        } catch {
-            writeLock.unlock()
-            throw error
-        }
-
-        writeLock.unlock()
+        try await writeHeld(Http2Frame(.settings, flags: Http2Frame.ack).encoded())
         _ = applied
     }
 
@@ -950,6 +1078,12 @@ final class Http2BodyStream: AsyncReader {
             }
 
             guard let got = event else {
+                // A channel gives none to a task cancelled as it waits: the
+                // body goes on, and has to be read or closed.
+                if Task.isCancelled {
+                    throw .Cancelled
+                }
+
                 ended = true
                 return false
             }

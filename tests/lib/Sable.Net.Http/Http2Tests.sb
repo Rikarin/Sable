@@ -837,3 +837,335 @@ fn anHttp2ConnectionPastItsLifetimeIsReplacedAndClosed() async throws {
     expect(await server.value == 3)
     expect(log.requests.map { $0.connection } == [0, 0, 1])
 }
+
+/// A server of one connection that tells each frame that comes, but its
+/// client's settings and windows, and answers a request for "/fast" at
+/// once and no other; "/part" has the head and a byte of its body.
+fn telling(_ listener: TcpListener, _ settings: Http2Settings, _ seen: Channel<Http2Frame>) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let reader = Http2FrameReader(tcp)
+    var decoder = HpackDecoder()
+    do {
+        _ = try await reader.readPreface()
+        try await tcp.write(settings.frame().encoded())
+        while let frame = try await reader.next() {
+            if frame.type == .settings && !frame.has(Http2Frame.ack) || frame.type == .windowUpdate {
+                continue
+            }
+
+            if frame.type == .headers {
+                let path = (try decoder.decode(frame.payload))[":path"]
+                let ok = block([":status", "200"])
+                if path == "/fast" {
+                    try await tcp.write(Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: frame.streamId, payload: ok).encoded())
+                } else if path == "/part" {
+                    try await tcp.write(
+                        frames([
+                            Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: frame.streamId, payload: ok),
+                            Http2Frame(.data, streamId: frame.streamId, payload: [1]),
+                        ]))
+                }
+            }
+
+            seen.trySend(frame)
+        }
+    } catch { }
+
+    seen.close()
+    tcp.close()
+}
+
+/// The next frame of the type the server saw.
+fn next(_ type: Http2FrameType, _ seen: Channel<Http2Frame>) async -> Http2Frame {
+    while let frame = await seen.receive() {
+        if frame.type == type {
+            return frame
+        }
+    }
+
+    fatalError("the connection ended first")
+}
+
+/// The frames of a client on a connection whose first request waits: once
+/// the second has come nothing is read until the gate opens, and then every
+/// frame, the requests after the first two answered, and the first when the
+/// second is reset, with the code kept.
+fn stalled(_ input: any AsyncReader, _ output: any AsyncWriter, _ asked: Promise<Bool, Never>, _ gate: Promise<Bool, Never>, _ code: Atomic<Int>) async throws {
+    let reader = Http2FrameReader(input)
+    _ = try await reader.readPreface()
+    var settings = Http2Settings()
+    settings.initialWindowSize = 0x7FFFFFFF
+    try await output.write(settings.frame().encoded())
+    try await output.write(Http2Frame.windowUpdate(0, 0x7FFFFFFF - 65535).encoded())
+    while let frame = try await reader.next() {
+        if frame.type == .headers && frame.streamId == 1 {
+            asked.succeed(true)
+        } else if frame.type == .headers && frame.streamId == 3 {
+            _ = await gate.value()
+        } else if frame.type == .headers && frame.streamId > 3 {
+            try await output.write(answer(frame.streamId))
+        } else if frame.type == .rstStream {
+            expect(frame.streamId == 3)
+            code.store(frame.errorCode.code)
+            try await output.write(answer(1))
+        } else if frame.type == .data {
+            expect(frame.streamId == 3 && code.load() == -1)
+        }
+    }
+}
+
+fn answer(_ id: Int) -> U8[] {
+    return frames([
+        Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: id, payload: block([":status", "200"])),
+        Http2Frame(.data, flags: Http2Frame.endStream, streamId: id, payload: "ok".utf8Bytes()),
+    ])
+}
+
+// A request given up while its write waits for the server to read is reset,
+// and the others of its connection go on: a task of the connection's sends
+// what is left of the frame. One that waits to write is given up as well.
+@test(arguments: [false, true], timeout: .seconds(60))
+fn aRequestCancelledInAWriteSparesTheOthersOfItsConnection(_ secure: Bool) async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let asked = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let accepted = Atomic(0)
+    let code = Atomic(-1)
+    let server = Task.spawn {
+        while let tcp = try? await listener.accept() {
+            accepted.add(1)
+            do {
+                if secure {
+                    let tls = try await TlsStream.accept(tcp, options: pki.serverOptions(["h2"]))
+                    try await stalled(tls, tls, asked, gate, code)
+                } else {
+                    try await stalled(tcp, tcp, asked, gate, code)
+                }
+            } catch { }
+
+            tcp.close()
+        }
+    }
+
+    let connections = directHandler { options in options.tls = pki.clientOptions() }
+    let client = HttpClient(connections)
+    let url = secure ? "https://localhost:\(listener.localAddress.port)/" : base(listener) + "/"
+    let ask = { (body: HttpBody?) in
+        var request = HttpRequest(body == none ? .get : .post, try! Url.parse(url), body: body)
+        request.version = .Http2
+        request.versionPolicy = .Exact
+        return request
+    }
+
+    unsafe {
+        let first = Task.spawn { (try? await client.send(ask(none)).body.text()) ?? "failed" }
+        _ = await asked.value()
+        let began = Promise<Bool, Never>()
+        // Of a length, so that its own task writes it; it never ends, and
+        // fills whatever room the system has.
+        let second = Task.spawn {
+            do {
+                _ = try await client.send(ask(HttpBody(stream: EndlessBody(began), length: .max)))
+            } catch {
+                return error.description()
+            }
+
+            return "answered"
+        }
+
+        _ = await began.value()
+        second.cancel()
+        // The gate is shut still.
+        expect(await second.value == HttpError.Cancelled.description())
+        let third = Task.spawn {
+            do {
+                _ = try await client.send(ask(none))
+            } catch {
+                return error.description()
+            }
+
+            return "answered"
+        }
+
+        third.cancel()
+        expect(await third.value == HttpError.Cancelled.description())
+        gate.succeed(true)
+        expect(await first.value == "ok")
+    }
+
+    expect(try await client.send(ask(none)).body.text() == "ok")
+    expect(accepted.load() == 1)
+    connections.closeConnections()
+    listener.close()
+    await server.value
+    expect(code.load() == Http2ErrorCode.cancel.code)
+}
+
+/// What the request throws once its client's timeout of a second is over
+/// on the clock, waited for after `reached` is.
+fn timesOut(_ connections: HttpClientHandler, _ request: HttpRequest, once reached: async () -> ()) async throws -> String {
+    let clock = TestClock()
+    let client = HttpClient(connections, timeout: .seconds(1), clock: clock)
+    // The request is the task's alone.
+    unsafe {
+        let asking = Task.spawn {
+            do {
+                _ = try await client.send(request)
+            } catch {
+                return error.description()
+            }
+
+            return "answered"
+        }
+
+        try await clock.waitForSleepers(1)
+        await reached()
+        await clock.advance(by: .seconds(1))
+        return await asking.value
+    }
+}
+
+// A request that times out before its response tells the server so and
+// keeps no stream, so any number may on one connection.
+@test(timeout: .seconds(60))
+fn aRequestThatTimesOutFreesItsStream() async throws {
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    var settings = Http2Settings()
+    settings.maxConcurrentStreams = 2
+    let given = settings
+    let server = Task.spawn { await telling(listener, given, seen) }
+    let connections = directHandler()
+    let url = base(listener)
+    for i in 0..<5 {
+        expect(try await timesOut(connections, priorKnowledge(.get, url + "/slow")) { _ = await next(.headers, seen) } == "no response within 1s")
+        let reset = await next(.rstStream, seen)
+        expect(reset.errorCode == .cancel && reset.streamId == i * 4 + 1)
+        expect(try await HttpClient(connections).send(priorKnowledge(.get, url + "/fast")).status == .ok)
+        _ = await next(.headers, seen)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
+// A request that waits for a stream to come free, or for the window its
+// body needs, stops waiting as it is cancelled, where it went round for
+// ever without waiting.
+@test(timeout: .seconds(60))
+fn aRequestThatWaitsForAStreamOrTheWindowIsCancelled() async throws {
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    var settings = Http2Settings()
+    settings.maxConcurrentStreams = 1
+    settings.initialWindowSize = 10
+    let given = settings
+    let server = Task.spawn { await telling(listener, given, seen) }
+    let connections = directHandler()
+    let url = base(listener)
+    expect(try await HttpClient(connections).send(priorKnowledge(.get, url + "/fast")).status == .ok)
+    // The settings are known from here.
+    _ = await next(.settings, seen)
+    let sent = priorKnowledge(.post, url + "/slow", body: HttpBody(bytes: U8[](repeating: 1, count: 1000)))
+    expect(try await timesOut(connections, sent) { expect((await next(.data, seen)).payload.count == 10) } == "no response within 1s")
+    expect((await next(.rstStream, seen)).errorCode == .cancel)
+
+    // One that holds the only stream, and one that waits for it.
+    let holding = Task.spawn { (try? await HttpClient(connections, timeout: none).send(priorKnowledge(.get, url + "/slow"))) != none }
+    _ = await next(.headers, seen)
+    for _ in 0..<3 {
+        expect(try await timesOut(connections, priorKnowledge(.get, url + "/fast")) { } == "no response within 1s")
+    }
+
+    holding.cancel()
+    expect(!(await holding.value))
+    expect((await next(.rstStream, seen)).errorCode == .cancel)
+    expect(try await HttpClient(connections).send(priorKnowledge(.get, url + "/fast")).status == .ok)
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
+// A tunnel waits for the server's settings, which may never come.
+@test(timeout: .seconds(60))
+fn aTunnelThatWaitsForTheSettingsIsCancelled() async throws {
+    let listener = listen()
+    let came = Oneshot<Bool>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let frames = Http2FrameReader(tcp)
+        _ = try? await frames.readPreface()
+        came.send(true)
+        while (try? await frames.next()) != none { }
+        tcp.close()
+    }
+
+    let target = "ws" + base(listener).dropFirst(4)
+    let asking = Task.spawn {
+        var options = WebSocketOptions()
+        options.version = .Http2
+        options.connection.useEnvironmentProxy = false
+        do {
+            _ = try await WebSocket.connect(target, options: options)
+        } catch {
+            if case .Cancelled = error {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    _ = await came.receive()
+    asking.cancel()
+    expect(await asking.value)
+    listener.close()
+    await server.value
+}
+
+// A read of a body that is cancelled is no end of the body: it throws, and
+// the body goes on, or is closed and resets its stream.
+@test(timeout: .seconds(60))
+fn aReadOfABodyThatIsCancelledThrows() async throws {
+    let listener = listen()
+    let seen = Channel<Http2Frame>()
+    let server = Task.spawn { await telling(listener, Http2Settings(), seen) }
+    let connections = directHandler()
+    let response = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/part"))
+    let body = response.body
+    expect(try await body.read(upTo: 10) == [1])
+    for _ in 0..<2 {
+        // The body is the task's until it is over.
+        unsafe {
+            let reading = Task.spawn {
+                do {
+                    _ = try await body.read(upTo: 10)
+                } catch {
+                    if case .Cancelled = error {
+                        return true
+                    }
+                }
+
+                return false
+            }
+
+            reading.cancel()
+            expect(await reading.value)
+        }
+    }
+
+    body.close()
+    let reset = await next(.rstStream, seen)
+    expect(reset.errorCode == .cancel)
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}

@@ -410,3 +410,46 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         return .InvalidData(what: "TLS: \(error.description())")
     }
 }
+
+extension TlsStream {
+    /// The bytes sealed, once nothing else is being sent, to be sent by the
+    /// caller: `nextSealed` gives the records until there are none, and lets
+    /// others send then. For a caller whose write, cancelled as it waits, is
+    /// finished by another task, as the records after it count on it.
+    package fn beginSending(_ bytes: U8[:]) async throws(IoError) {
+        do {
+            try seal(bytes)
+        } catch {
+            throw TlsStream<S>.ioError(error)
+        }
+
+        await sending.lock()
+    }
+
+    /// The records to be sent next; none, and others may send, once all are
+    /// taken.
+    package fn nextSealed() -> U8[] {
+        while true {
+            let sealed = takeOutgoing()
+            if !sealed.isEmpty {
+                return sealed
+            }
+
+            sending.unlock()
+            // As `flush` does.
+            if !hasOutgoing || !sending.tryLock() {
+                return []
+            }
+        }
+    }
+
+    /// The room of records sent, emptied, kept for the next.
+    package fn giveBack(_ room: U8[]) {
+        reuseOutgoing(room)
+    }
+
+    /// Others may send, though records are left: a write failed.
+    package fn endSending() {
+        sending.unlock()
+    }
+}

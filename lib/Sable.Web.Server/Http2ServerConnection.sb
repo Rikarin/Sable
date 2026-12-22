@@ -573,8 +573,16 @@ final class Http2ServerConnection: ServerConnection {
             bytes.append(contentsOf: Http2Frame.windowUpdate(id!, due.1).encoded())
         }
 
-        if !bytes.isEmpty {
-            try? await write(bytes)
+        if bytes.isEmpty {
+            return
+        }
+
+        // A handler's read may be cancelled, and a frame cut short with it:
+        // a task of the connection's writes it, once for half a window.
+        let connection = self
+        let updates = bytes
+        unsafe {
+            _ = Task.detached { try? await connection.write(updates) }
         }
     }
 
@@ -1152,6 +1160,10 @@ final class Http2ServerConnection: ServerConnection {
 
             _ = await waiter.receive()
             timer.sendWent(id)
+            if Task.isCancelled {
+                state.withLock { $0.waiters.removeAll(where: { $0 === waiter }) }
+                throw .Cancelled
+            }
         }
     }
 
@@ -1374,6 +1386,11 @@ final class Http2RequestStream: AsyncReader {
             }
 
             guard let got = event else {
+                // What a channel gives a task cancelled as it waits, too.
+                if Task.isCancelled {
+                    throw .Cancelled
+                }
+
                 ended = true
                 return false
             }

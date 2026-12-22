@@ -67,6 +67,69 @@ final class Transport: AsyncReader, AsyncWriter {
         }
     }
 
+    /// As `send`, but one cancelled as it waits leaves what has not gone in
+    /// 'unsent', for `finish` to send.
+    fn send(_ bytes: U8[:], unsent: inout U8[]) async throws(HttpError) {
+        do {
+            guard let secure = tls else {
+                try await tcp.write(bytes, unsent: &unsent)
+                return
+            }
+
+            try await secure.beginSending(bytes)
+            try await sendSealed(secure, unsent: &unsent)
+        } catch {
+            throw .of(error)
+        }
+    }
+
+    /// TLS's records sent until there are none, or until a write throws: one
+    /// that is cancelled keeps others from sending, as `finish` will.
+    fn sendSealed(_ secure: TlsStream<TcpStream>, unsent: inout U8[]) async throws(IoError) {
+        while true {
+            var sealed = secure.nextSealed()
+            if sealed.isEmpty {
+                return
+            }
+
+            do {
+                try await tcp.write(sealed, unsent: &unsent)
+            } catch {
+                if unsent.isEmpty {
+                    secure.endSending()
+                }
+
+                throw error
+            }
+
+            sealed.removeAll(keepingCapacity: true)
+            secure.giveBack(sealed)
+        }
+    }
+
+    /// What a cancelled `send` left sent, before anything else is.
+    fn finish(_ unsent: U8[]) async throws(HttpError) {
+        do {
+            guard let secure = tls else {
+                try await tcp.write(unsent)
+                return
+            }
+
+            // Of a task that is not cancelled: nothing is left again.
+            var left: U8[] = []
+            do {
+                try await tcp.write(unsent)
+            } catch {
+                secure.endSending()
+                throw error
+            }
+
+            try await sendSealed(secure, unsent: &left)
+        } catch {
+            throw .of(error)
+        }
+    }
+
     fn close() {
         tcp.close()
     }

@@ -3164,12 +3164,37 @@ processor has a family (`ProcessorInstructions`): asked once, by
 `sable_processor_has` (`runtime/processor.c`: CPUID, which on x86-64 asks
 SSSE3 and SSE4.1 with each and SSE4.2 with CRC-32C; `getauxval`, `sysctl`
 or `IsProcessorFeaturePresent` on AArch64), false under `SABLE_PORTABLE=1`
-and on any other processor. The code that uses them says so first: a
-function using one is compiled for its family (LLVM's `target-features`,
-`LlvmEmitterInstructions.sb`, an attribute group for each set of them,
-`NativeBuild.withHostAttributes`), and is inlined only into a caller that
-uses the same, or where it says `@inline(always)` (`Inliner.instructionsAllow`),
-so that nothing before the question is compiled for them. On a target
+and on any other processor. The code that uses them asks first, in the same
+function or in one that calls it, and may write either:
+
+- **A function that uses one without asking** (a kernel) is compiled for its
+  family (LLVM's `target-features`, `LlvmEmitterInstructions.sb`, an attribute
+  group for each set of them, `NativeBuild.withHostAttributes`): all of it, so
+  it is only to be called where the processor has the family. It is inlined
+  only into a caller that uses the same, or where it says `@inline(always)`
+  (`Inliner.instructionsAllow`).
+- **A function that asks itself** (`if Platform.processorHas(.Aes) { … }`)
+  runs on any processor, whatever it does before, beside and after the
+  question (#1654). It is compiled for each answer
+  (`LlvmEmitterGuarded.sb`), as a `@vectorised` one is for each width of
+  vectors: once for the family's features and once without, `$without`,
+  called by a function of its own name that is compiled for the baseline and
+  asks the runtime. So the loop with the question in it is compiled for the
+  family whole, and pays for no call at each instruction. A function that asks
+  for several families has a build for each set of them, each with those of
+  fewer features before it, and one for all where there are more than three.
+  In a build whose features an instruction is beyond, as the last one's, it is
+  a call of a function of that instruction alone.
+
+What is behind a question is found in the optimised function
+(`GuardedInstructions`): an instruction reached on only one side of a branch on
+the answer, on a `Bool` or an `enum` with no payloads that was kept, given or
+handed back (`let has = …`, a field, a parameter), or on whether a call threw;
+so also one in a helper that was inlined there. A comparison of numbers is not
+taken for a question, as a loop's is one: where a choice is kept as an `Int`,
+the function that uses the instruction is a kernel, and compiled as one. A
+closure's code, or that of a function not inlined, is a function of its own: a
+kernel, where the question is in the one that calls it. On a target
 without an instruction (WebAssembly; SHA-1's x86 form on AArch64) it traps,
 saying which. The interpreter computes every one, both architectures' SHA
 alike (`SilInterpreterInstructions.sb`), and answers `processorHas` as the

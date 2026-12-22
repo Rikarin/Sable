@@ -6,6 +6,11 @@
 // both ways (FIPS 197), CRCs of the catalogue's check input, products a bit
 // at a time. Where the processor has not the family, the known answer is
 // printed, so that every runner gives the same.
+// A function that asks for an instruction before it uses it (#1654) runs on a
+// processor without it, whatever it does beside the question: here vectors
+// AVX-512 or VEX-coded instructions would be used for. It is the functions'
+// features that say so on any machine: those of the plain names, but for a
+// kernel's, a closure's and a helper's that ask nothing, have none.
 //=== aes-rounds-encrypt-and-decrypt-fips-197s-vectors
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -1774,3 +1779,873 @@ fn encrypted(_ at: RawPtr<U8>, _ bytes: U8[]) -> SIMD<U8, 32> {
 /// compiled for the baseline.
 @inline(never)
 fn rounds(_ a: SIMD<U8, 32>, key: SIMD<U8, 32>) -> SIMD<U8, 32> => mixed(a.aesEncryptRound(key: key), key)
+//=== a-function-that-asks-runs-on-any-processor-1
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Text
+
+/// The issue's: the lanes' sum is worked beside the question.
+@inline(never)
+fn lanes(_ seed: U64) -> U64 {
+    let a = SIMD<U64, 8>([seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7])
+    if Platform.processorHas(.MultiplyAdd52) {
+        return a.multiplyAdd52Low(a, a)[1]
+    }
+
+    return (a &+ a &* a)[1]
+}
+
+/// The answer kept, and asked of in a loop.
+@inline(never)
+fn folded(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2> {
+    let has = Platform.processorHas(.CarrylessMultiply)
+    var sum = SIMD<U64, 2>(repeating: 0)
+    for word in words {
+        sum = sum ^ (has ? word.carrylessMultiplyLow(word) : squared(word[0]))
+    }
+
+    return sum
+}
+
+/// A number's carry-less square: a zero after each bit.
+fn squared(_ word: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 where ((word >> U64(i)) & 1) != 0 {
+        if i < 32 { low |= 1 << U64(2 * i) } else { high |= 1 << U64(2 * i - 64) }
+    }
+
+    return SIMD([low, high])
+}
+
+/// The question in one function, the instruction in a closure it calls and in one it hands on.
+@inline(never)
+fn mapped(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2>[] {
+    let one = { (word: SIMD<U64, 2>) in word.carrylessMultiplyLow(word) }
+    if Platform.processorHas(.CarrylessMultiply) && words.count > 1 {
+        var made = words.map({ $0.carrylessMultiplyLow($0) })
+        made.append(one(words[0]))
+        return made
+    }
+
+    var made = words.map({ squared($0[0]) })
+    made.append(squared(words[0][0]))
+    return made
+}
+
+/// The instruction in a helper inlined behind the question.
+@inline(always)
+fn helper(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a)
+
+@inline(never)
+fn helped(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => Platform.processorHas(.CarrylessMultiply) ? helper(a) : squared(a[0])
+
+/// Two families, and a register of 32 bytes given and handed back.
+@inline(never)
+fn wide(_ a: SIMD<U8, 32>, _ key: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    var sum = a &+ a
+    if Platform.processorHas(.Aes256) {
+        sum = sum ^ a.aesEncryptRound(key: a) ^ a.aesEncryptRound(key: a)
+    }
+
+    if Platform.processorHas(.Aes) {
+        let one = key.aesEncryptRound(key: key)
+        if one != key.aesEncryptRound(key: key) { return a }
+    }
+
+    return sum
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ a: SIMD<U64, 2>, _ total: inout U64) throws {
+    if Platform.processorHas(.CarrylessMultiply) {
+        total += a.carrylessMultiplyLow(a)[0]
+    } else {
+        total += squared(a[0])[0]
+    }
+
+    if total > 9 { throw Failed() }
+}
+
+@inline(never)
+async fn later(_ a: SIMD<U64, 2>) -> U64 {
+    await Task.yield()
+    if Platform.processorHas(.CarrylessMultiply) {
+        return a.carrylessMultiplyLow(a)[0]
+    }
+
+    return squared(a[0])[0]
+}
+
+/// Asked by its caller: compiled for the instruction, as before.
+@inline(never)
+fn kernel(_ a: SIMD<U64, 2>) -> U64 => a.carrylessMultiplyLow(a)[0]
+
+@main
+async fn main() {
+    print(lanes(1))
+    let words: SIMD<U64, 2>[] = [SIMD([3, 5]), SIMD([7, 1])]
+    print("\(folded(words)) \(mapped(words)) \(helped(words[0]))")
+    print("\(wide(SIMD<U8, 32>(repeating: 3), SIMD<U8, 16>(repeating: 1)))")
+    var total: U64 = 0
+    do {
+        try failing(words[0], &total)
+        try failing(words[0], &total)
+        print("not thrown")
+    } catch {
+        print("thrown \(total)")
+    }
+
+    print(await later(words[1]))
+    print(Platform.processorHas(.CarrylessMultiply) ? kernel(words[0]) : 5)
+}
+//=== a-function-that-asks-runs-on-any-processor-2
+//@ run: run -O2
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Text
+
+/// The issue's: the lanes' sum is worked beside the question.
+@inline(never)
+fn lanes(_ seed: U64) -> U64 {
+    let a = SIMD<U64, 8>([seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7])
+    if Platform.processorHas(.MultiplyAdd52) {
+        return a.multiplyAdd52Low(a, a)[1]
+    }
+
+    return (a &+ a &* a)[1]
+}
+
+/// The answer kept, and asked of in a loop.
+@inline(never)
+fn folded(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2> {
+    let has = Platform.processorHas(.CarrylessMultiply)
+    var sum = SIMD<U64, 2>(repeating: 0)
+    for word in words {
+        sum = sum ^ (has ? word.carrylessMultiplyLow(word) : squared(word[0]))
+    }
+
+    return sum
+}
+
+/// A number's carry-less square: a zero after each bit.
+fn squared(_ word: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 where ((word >> U64(i)) & 1) != 0 {
+        if i < 32 { low |= 1 << U64(2 * i) } else { high |= 1 << U64(2 * i - 64) }
+    }
+
+    return SIMD([low, high])
+}
+
+/// The question in one function, the instruction in a closure it calls and in one it hands on.
+@inline(never)
+fn mapped(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2>[] {
+    let one = { (word: SIMD<U64, 2>) in word.carrylessMultiplyLow(word) }
+    if Platform.processorHas(.CarrylessMultiply) && words.count > 1 {
+        var made = words.map({ $0.carrylessMultiplyLow($0) })
+        made.append(one(words[0]))
+        return made
+    }
+
+    var made = words.map({ squared($0[0]) })
+    made.append(squared(words[0][0]))
+    return made
+}
+
+/// The instruction in a helper inlined behind the question.
+@inline(always)
+fn helper(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a)
+
+@inline(never)
+fn helped(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => Platform.processorHas(.CarrylessMultiply) ? helper(a) : squared(a[0])
+
+/// Two families, and a register of 32 bytes given and handed back.
+@inline(never)
+fn wide(_ a: SIMD<U8, 32>, _ key: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    var sum = a &+ a
+    if Platform.processorHas(.Aes256) {
+        sum = sum ^ a.aesEncryptRound(key: a) ^ a.aesEncryptRound(key: a)
+    }
+
+    if Platform.processorHas(.Aes) {
+        let one = key.aesEncryptRound(key: key)
+        if one != key.aesEncryptRound(key: key) { return a }
+    }
+
+    return sum
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ a: SIMD<U64, 2>, _ total: inout U64) throws {
+    if Platform.processorHas(.CarrylessMultiply) {
+        total += a.carrylessMultiplyLow(a)[0]
+    } else {
+        total += squared(a[0])[0]
+    }
+
+    if total > 9 { throw Failed() }
+}
+
+@inline(never)
+async fn later(_ a: SIMD<U64, 2>) -> U64 {
+    await Task.yield()
+    if Platform.processorHas(.CarrylessMultiply) {
+        return a.carrylessMultiplyLow(a)[0]
+    }
+
+    return squared(a[0])[0]
+}
+
+/// Asked by its caller: compiled for the instruction, as before.
+@inline(never)
+fn kernel(_ a: SIMD<U64, 2>) -> U64 => a.carrylessMultiplyLow(a)[0]
+
+@main
+async fn main() {
+    print(lanes(1))
+    let words: SIMD<U64, 2>[] = [SIMD([3, 5]), SIMD([7, 1])]
+    print("\(folded(words)) \(mapped(words)) \(helped(words[0]))")
+    print("\(wide(SIMD<U8, 32>(repeating: 3), SIMD<U8, 16>(repeating: 1)))")
+    var total: U64 = 0
+    do {
+        try failing(words[0], &total)
+        try failing(words[0], &total)
+        print("not thrown")
+    } catch {
+        print("thrown \(total)")
+    }
+
+    print(await later(words[1]))
+    print(Platform.processorHas(.CarrylessMultiply) ? kernel(words[0]) : 5)
+}
+//=== a-function-that-asks-runs-on-any-processor-3
+//@ run: run -O2
+//@ env: SABLE_PORTABLE=1
+module Test
+
+import Sable.Text
+
+/// The issue's: the lanes' sum is worked beside the question.
+@inline(never)
+fn lanes(_ seed: U64) -> U64 {
+    let a = SIMD<U64, 8>([seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7])
+    if Platform.processorHas(.MultiplyAdd52) {
+        return a.multiplyAdd52Low(a, a)[1]
+    }
+
+    return (a &+ a &* a)[1]
+}
+
+/// The answer kept, and asked of in a loop.
+@inline(never)
+fn folded(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2> {
+    let has = Platform.processorHas(.CarrylessMultiply)
+    var sum = SIMD<U64, 2>(repeating: 0)
+    for word in words {
+        sum = sum ^ (has ? word.carrylessMultiplyLow(word) : squared(word[0]))
+    }
+
+    return sum
+}
+
+/// A number's carry-less square: a zero after each bit.
+fn squared(_ word: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 where ((word >> U64(i)) & 1) != 0 {
+        if i < 32 { low |= 1 << U64(2 * i) } else { high |= 1 << U64(2 * i - 64) }
+    }
+
+    return SIMD([low, high])
+}
+
+/// The question in one function, the instruction in a closure it calls and in one it hands on.
+@inline(never)
+fn mapped(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2>[] {
+    let one = { (word: SIMD<U64, 2>) in word.carrylessMultiplyLow(word) }
+    if Platform.processorHas(.CarrylessMultiply) && words.count > 1 {
+        var made = words.map({ $0.carrylessMultiplyLow($0) })
+        made.append(one(words[0]))
+        return made
+    }
+
+    var made = words.map({ squared($0[0]) })
+    made.append(squared(words[0][0]))
+    return made
+}
+
+/// The instruction in a helper inlined behind the question.
+@inline(always)
+fn helper(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a)
+
+@inline(never)
+fn helped(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => Platform.processorHas(.CarrylessMultiply) ? helper(a) : squared(a[0])
+
+/// Two families, and a register of 32 bytes given and handed back.
+@inline(never)
+fn wide(_ a: SIMD<U8, 32>, _ key: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    var sum = a &+ a
+    if Platform.processorHas(.Aes256) {
+        sum = sum ^ a.aesEncryptRound(key: a) ^ a.aesEncryptRound(key: a)
+    }
+
+    if Platform.processorHas(.Aes) {
+        let one = key.aesEncryptRound(key: key)
+        if one != key.aesEncryptRound(key: key) { return a }
+    }
+
+    return sum
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ a: SIMD<U64, 2>, _ total: inout U64) throws {
+    if Platform.processorHas(.CarrylessMultiply) {
+        total += a.carrylessMultiplyLow(a)[0]
+    } else {
+        total += squared(a[0])[0]
+    }
+
+    if total > 9 { throw Failed() }
+}
+
+@inline(never)
+async fn later(_ a: SIMD<U64, 2>) -> U64 {
+    await Task.yield()
+    if Platform.processorHas(.CarrylessMultiply) {
+        return a.carrylessMultiplyLow(a)[0]
+    }
+
+    return squared(a[0])[0]
+}
+
+/// Asked by its caller: compiled for the instruction, as before.
+@inline(never)
+fn kernel(_ a: SIMD<U64, 2>) -> U64 => a.carrylessMultiplyLow(a)[0]
+
+@main
+async fn main() {
+    print(lanes(1))
+    let words: SIMD<U64, 2>[] = [SIMD([3, 5]), SIMD([7, 1])]
+    print("\(folded(words)) \(mapped(words)) \(helped(words[0]))")
+    print("\(wide(SIMD<U8, 32>(repeating: 3), SIMD<U8, 16>(repeating: 1)))")
+    var total: U64 = 0
+    do {
+        try failing(words[0], &total)
+        try failing(words[0], &total)
+        print("not thrown")
+    } catch {
+        print("thrown \(total)")
+    }
+
+    print(await later(words[1]))
+    print(Platform.processorHas(.CarrylessMultiply) ? kernel(words[0]) : 5)
+}
+//=== a-function-that-asks-is-compiled-for-each-answer-1
+//@ run: build --emit llvm-ir -O0 --target x86_64-unknown-linux-gnu
+//@ view: grep -o (?m)^define (?=[^\n]*@"?sable\.Test\.)(?=[^\n]*#([0-9]+)\b[^\n]*\{$[\s\S]*^attributes #\1 = [^\n]*"target-features")[^\n]*@"?sable\.Test\.[^"(]*|^define [^\n]*@"sable\.Test\.[^"(]*\$without
+module Test
+
+import Sable.Text
+
+/// The issue's: the lanes' sum is worked beside the question.
+@inline(never)
+fn lanes(_ seed: U64) -> U64 {
+    let a = SIMD<U64, 8>([seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7])
+    if Platform.processorHas(.MultiplyAdd52) {
+        return a.multiplyAdd52Low(a, a)[1]
+    }
+
+    return (a &+ a &* a)[1]
+}
+
+/// The answer kept, and asked of in a loop.
+@inline(never)
+fn folded(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2> {
+    let has = Platform.processorHas(.CarrylessMultiply)
+    var sum = SIMD<U64, 2>(repeating: 0)
+    for word in words {
+        sum = sum ^ (has ? word.carrylessMultiplyLow(word) : squared(word[0]))
+    }
+
+    return sum
+}
+
+/// A number's carry-less square: a zero after each bit.
+fn squared(_ word: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 where ((word >> U64(i)) & 1) != 0 {
+        if i < 32 { low |= 1 << U64(2 * i) } else { high |= 1 << U64(2 * i - 64) }
+    }
+
+    return SIMD([low, high])
+}
+
+/// The question in one function, the instruction in a closure it calls and in one it hands on.
+@inline(never)
+fn mapped(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2>[] {
+    let one = { (word: SIMD<U64, 2>) in word.carrylessMultiplyLow(word) }
+    if Platform.processorHas(.CarrylessMultiply) && words.count > 1 {
+        var made = words.map({ $0.carrylessMultiplyLow($0) })
+        made.append(one(words[0]))
+        return made
+    }
+
+    var made = words.map({ squared($0[0]) })
+    made.append(squared(words[0][0]))
+    return made
+}
+
+/// The instruction in a helper inlined behind the question.
+@inline(always)
+fn helper(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a)
+
+@inline(never)
+fn helped(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => Platform.processorHas(.CarrylessMultiply) ? helper(a) : squared(a[0])
+
+/// Two families, and a register of 32 bytes given and handed back.
+@inline(never)
+fn wide(_ a: SIMD<U8, 32>, _ key: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    var sum = a &+ a
+    if Platform.processorHas(.Aes256) {
+        sum = sum ^ a.aesEncryptRound(key: a) ^ a.aesEncryptRound(key: a)
+    }
+
+    if Platform.processorHas(.Aes) {
+        let one = key.aesEncryptRound(key: key)
+        if one != key.aesEncryptRound(key: key) { return a }
+    }
+
+    return sum
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ a: SIMD<U64, 2>, _ total: inout U64) throws {
+    if Platform.processorHas(.CarrylessMultiply) {
+        total += a.carrylessMultiplyLow(a)[0]
+    } else {
+        total += squared(a[0])[0]
+    }
+
+    if total > 9 { throw Failed() }
+}
+
+@inline(never)
+async fn later(_ a: SIMD<U64, 2>) -> U64 {
+    await Task.yield()
+    if Platform.processorHas(.CarrylessMultiply) {
+        return a.carrylessMultiplyLow(a)[0]
+    }
+
+    return squared(a[0])[0]
+}
+
+/// Asked by its caller: compiled for the instruction, as before.
+@inline(never)
+fn kernel(_ a: SIMD<U64, 2>) -> U64 => a.carrylessMultiplyLow(a)[0]
+
+@main
+async fn main() {
+    print(lanes(1))
+    let words: SIMD<U64, 2>[] = [SIMD([3, 5]), SIMD([7, 1])]
+    print("\(folded(words)) \(mapped(words)) \(helped(words[0]))")
+    print("\(wide(SIMD<U8, 32>(repeating: 3), SIMD<U8, 16>(repeating: 1)))")
+    var total: U64 = 0
+    do {
+        try failing(words[0], &total)
+        try failing(words[0], &total)
+        print("not thrown")
+    } catch {
+        print("thrown \(total)")
+    }
+
+    print(await later(words[1]))
+    print(Platform.processorHas(.CarrylessMultiply) ? kernel(words[0]) : 5)
+}
+//=== a-function-that-asks-is-compiled-for-each-answer-2
+//@ run: build --emit llvm-ir -O2 --target x86_64-unknown-linux-gnu
+//@ view: grep -o (?m)^define (?=[^\n]*@"?sable\.Test\.)(?=[^\n]*#([0-9]+)\b[^\n]*\{$[\s\S]*^attributes #\1 = [^\n]*"target-features")[^\n]*@"?sable\.Test\.[^"(]*|^define [^\n]*@"sable\.Test\.[^"(]*\$without
+module Test
+
+import Sable.Text
+
+/// The issue's: the lanes' sum is worked beside the question.
+@inline(never)
+fn lanes(_ seed: U64) -> U64 {
+    let a = SIMD<U64, 8>([seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7])
+    if Platform.processorHas(.MultiplyAdd52) {
+        return a.multiplyAdd52Low(a, a)[1]
+    }
+
+    return (a &+ a &* a)[1]
+}
+
+/// The answer kept, and asked of in a loop.
+@inline(never)
+fn folded(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2> {
+    let has = Platform.processorHas(.CarrylessMultiply)
+    var sum = SIMD<U64, 2>(repeating: 0)
+    for word in words {
+        sum = sum ^ (has ? word.carrylessMultiplyLow(word) : squared(word[0]))
+    }
+
+    return sum
+}
+
+/// A number's carry-less square: a zero after each bit.
+fn squared(_ word: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 where ((word >> U64(i)) & 1) != 0 {
+        if i < 32 { low |= 1 << U64(2 * i) } else { high |= 1 << U64(2 * i - 64) }
+    }
+
+    return SIMD([low, high])
+}
+
+/// The question in one function, the instruction in a closure it calls and in one it hands on.
+@inline(never)
+fn mapped(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2>[] {
+    let one = { (word: SIMD<U64, 2>) in word.carrylessMultiplyLow(word) }
+    if Platform.processorHas(.CarrylessMultiply) && words.count > 1 {
+        var made = words.map({ $0.carrylessMultiplyLow($0) })
+        made.append(one(words[0]))
+        return made
+    }
+
+    var made = words.map({ squared($0[0]) })
+    made.append(squared(words[0][0]))
+    return made
+}
+
+/// The instruction in a helper inlined behind the question.
+@inline(always)
+fn helper(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a)
+
+@inline(never)
+fn helped(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => Platform.processorHas(.CarrylessMultiply) ? helper(a) : squared(a[0])
+
+/// Two families, and a register of 32 bytes given and handed back.
+@inline(never)
+fn wide(_ a: SIMD<U8, 32>, _ key: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    var sum = a &+ a
+    if Platform.processorHas(.Aes256) {
+        sum = sum ^ a.aesEncryptRound(key: a) ^ a.aesEncryptRound(key: a)
+    }
+
+    if Platform.processorHas(.Aes) {
+        let one = key.aesEncryptRound(key: key)
+        if one != key.aesEncryptRound(key: key) { return a }
+    }
+
+    return sum
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ a: SIMD<U64, 2>, _ total: inout U64) throws {
+    if Platform.processorHas(.CarrylessMultiply) {
+        total += a.carrylessMultiplyLow(a)[0]
+    } else {
+        total += squared(a[0])[0]
+    }
+
+    if total > 9 { throw Failed() }
+}
+
+@inline(never)
+async fn later(_ a: SIMD<U64, 2>) -> U64 {
+    await Task.yield()
+    if Platform.processorHas(.CarrylessMultiply) {
+        return a.carrylessMultiplyLow(a)[0]
+    }
+
+    return squared(a[0])[0]
+}
+
+/// Asked by its caller: compiled for the instruction, as before.
+@inline(never)
+fn kernel(_ a: SIMD<U64, 2>) -> U64 => a.carrylessMultiplyLow(a)[0]
+
+@main
+async fn main() {
+    print(lanes(1))
+    let words: SIMD<U64, 2>[] = [SIMD([3, 5]), SIMD([7, 1])]
+    print("\(folded(words)) \(mapped(words)) \(helped(words[0]))")
+    print("\(wide(SIMD<U8, 32>(repeating: 3), SIMD<U8, 16>(repeating: 1)))")
+    var total: U64 = 0
+    do {
+        try failing(words[0], &total)
+        try failing(words[0], &total)
+        print("not thrown")
+    } catch {
+        print("thrown \(total)")
+    }
+
+    print(await later(words[1]))
+    print(Platform.processorHas(.CarrylessMultiply) ? kernel(words[0]) : 5)
+}
+//=== a-function-that-asks-is-compiled-for-each-answer-3
+//@ run: build --emit llvm-ir -O0 --target aarch64-unknown-linux-gnu
+//@ view: grep -o (?m)^define (?=[^\n]*@"?sable\.Test\.)(?=[^\n]*#([0-9]+)\b[^\n]*\{$[\s\S]*^attributes #\1 = [^\n]*"target-features")[^\n]*@"?sable\.Test\.[^"(]*|^define [^\n]*@"sable\.Test\.[^"(]*\$without
+module Test
+
+import Sable.Text
+
+/// The issue's: the lanes' sum is worked beside the question.
+@inline(never)
+fn lanes(_ seed: U64) -> U64 {
+    let a = SIMD<U64, 8>([seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7])
+    if Platform.processorHas(.MultiplyAdd52) {
+        return a.multiplyAdd52Low(a, a)[1]
+    }
+
+    return (a &+ a &* a)[1]
+}
+
+/// The answer kept, and asked of in a loop.
+@inline(never)
+fn folded(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2> {
+    let has = Platform.processorHas(.CarrylessMultiply)
+    var sum = SIMD<U64, 2>(repeating: 0)
+    for word in words {
+        sum = sum ^ (has ? word.carrylessMultiplyLow(word) : squared(word[0]))
+    }
+
+    return sum
+}
+
+/// A number's carry-less square: a zero after each bit.
+fn squared(_ word: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 where ((word >> U64(i)) & 1) != 0 {
+        if i < 32 { low |= 1 << U64(2 * i) } else { high |= 1 << U64(2 * i - 64) }
+    }
+
+    return SIMD([low, high])
+}
+
+/// The question in one function, the instruction in a closure it calls and in one it hands on.
+@inline(never)
+fn mapped(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2>[] {
+    let one = { (word: SIMD<U64, 2>) in word.carrylessMultiplyLow(word) }
+    if Platform.processorHas(.CarrylessMultiply) && words.count > 1 {
+        var made = words.map({ $0.carrylessMultiplyLow($0) })
+        made.append(one(words[0]))
+        return made
+    }
+
+    var made = words.map({ squared($0[0]) })
+    made.append(squared(words[0][0]))
+    return made
+}
+
+/// The instruction in a helper inlined behind the question.
+@inline(always)
+fn helper(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a)
+
+@inline(never)
+fn helped(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => Platform.processorHas(.CarrylessMultiply) ? helper(a) : squared(a[0])
+
+/// Two families, and a register of 32 bytes given and handed back.
+@inline(never)
+fn wide(_ a: SIMD<U8, 32>, _ key: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    var sum = a &+ a
+    if Platform.processorHas(.Aes256) {
+        sum = sum ^ a.aesEncryptRound(key: a) ^ a.aesEncryptRound(key: a)
+    }
+
+    if Platform.processorHas(.Aes) {
+        let one = key.aesEncryptRound(key: key)
+        if one != key.aesEncryptRound(key: key) { return a }
+    }
+
+    return sum
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ a: SIMD<U64, 2>, _ total: inout U64) throws {
+    if Platform.processorHas(.CarrylessMultiply) {
+        total += a.carrylessMultiplyLow(a)[0]
+    } else {
+        total += squared(a[0])[0]
+    }
+
+    if total > 9 { throw Failed() }
+}
+
+@inline(never)
+async fn later(_ a: SIMD<U64, 2>) -> U64 {
+    await Task.yield()
+    if Platform.processorHas(.CarrylessMultiply) {
+        return a.carrylessMultiplyLow(a)[0]
+    }
+
+    return squared(a[0])[0]
+}
+
+/// Asked by its caller: compiled for the instruction, as before.
+@inline(never)
+fn kernel(_ a: SIMD<U64, 2>) -> U64 => a.carrylessMultiplyLow(a)[0]
+
+@main
+async fn main() {
+    print(lanes(1))
+    let words: SIMD<U64, 2>[] = [SIMD([3, 5]), SIMD([7, 1])]
+    print("\(folded(words)) \(mapped(words)) \(helped(words[0]))")
+    print("\(wide(SIMD<U8, 32>(repeating: 3), SIMD<U8, 16>(repeating: 1)))")
+    var total: U64 = 0
+    do {
+        try failing(words[0], &total)
+        try failing(words[0], &total)
+        print("not thrown")
+    } catch {
+        print("thrown \(total)")
+    }
+
+    print(await later(words[1]))
+    print(Platform.processorHas(.CarrylessMultiply) ? kernel(words[0]) : 5)
+}
+//=== a-function-that-asks-is-compiled-for-each-answer-4
+//@ run: build --emit llvm-ir -O2 --target aarch64-unknown-linux-gnu
+//@ view: grep -o (?m)^define (?=[^\n]*@"?sable\.Test\.)(?=[^\n]*#([0-9]+)\b[^\n]*\{$[\s\S]*^attributes #\1 = [^\n]*"target-features")[^\n]*@"?sable\.Test\.[^"(]*|^define [^\n]*@"sable\.Test\.[^"(]*\$without
+module Test
+
+import Sable.Text
+
+/// The issue's: the lanes' sum is worked beside the question.
+@inline(never)
+fn lanes(_ seed: U64) -> U64 {
+    let a = SIMD<U64, 8>([seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7])
+    if Platform.processorHas(.MultiplyAdd52) {
+        return a.multiplyAdd52Low(a, a)[1]
+    }
+
+    return (a &+ a &* a)[1]
+}
+
+/// The answer kept, and asked of in a loop.
+@inline(never)
+fn folded(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2> {
+    let has = Platform.processorHas(.CarrylessMultiply)
+    var sum = SIMD<U64, 2>(repeating: 0)
+    for word in words {
+        sum = sum ^ (has ? word.carrylessMultiplyLow(word) : squared(word[0]))
+    }
+
+    return sum
+}
+
+/// A number's carry-less square: a zero after each bit.
+fn squared(_ word: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 where ((word >> U64(i)) & 1) != 0 {
+        if i < 32 { low |= 1 << U64(2 * i) } else { high |= 1 << U64(2 * i - 64) }
+    }
+
+    return SIMD([low, high])
+}
+
+/// The question in one function, the instruction in a closure it calls and in one it hands on.
+@inline(never)
+fn mapped(_ words: SIMD<U64, 2>[]) -> SIMD<U64, 2>[] {
+    let one = { (word: SIMD<U64, 2>) in word.carrylessMultiplyLow(word) }
+    if Platform.processorHas(.CarrylessMultiply) && words.count > 1 {
+        var made = words.map({ $0.carrylessMultiplyLow($0) })
+        made.append(one(words[0]))
+        return made
+    }
+
+    var made = words.map({ squared($0[0]) })
+    made.append(squared(words[0][0]))
+    return made
+}
+
+/// The instruction in a helper inlined behind the question.
+@inline(always)
+fn helper(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a)
+
+@inline(never)
+fn helped(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => Platform.processorHas(.CarrylessMultiply) ? helper(a) : squared(a[0])
+
+/// Two families, and a register of 32 bytes given and handed back.
+@inline(never)
+fn wide(_ a: SIMD<U8, 32>, _ key: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    var sum = a &+ a
+    if Platform.processorHas(.Aes256) {
+        sum = sum ^ a.aesEncryptRound(key: a) ^ a.aesEncryptRound(key: a)
+    }
+
+    if Platform.processorHas(.Aes) {
+        let one = key.aesEncryptRound(key: key)
+        if one != key.aesEncryptRound(key: key) { return a }
+    }
+
+    return sum
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ a: SIMD<U64, 2>, _ total: inout U64) throws {
+    if Platform.processorHas(.CarrylessMultiply) {
+        total += a.carrylessMultiplyLow(a)[0]
+    } else {
+        total += squared(a[0])[0]
+    }
+
+    if total > 9 { throw Failed() }
+}
+
+@inline(never)
+async fn later(_ a: SIMD<U64, 2>) -> U64 {
+    await Task.yield()
+    if Platform.processorHas(.CarrylessMultiply) {
+        return a.carrylessMultiplyLow(a)[0]
+    }
+
+    return squared(a[0])[0]
+}
+
+/// Asked by its caller: compiled for the instruction, as before.
+@inline(never)
+fn kernel(_ a: SIMD<U64, 2>) -> U64 => a.carrylessMultiplyLow(a)[0]
+
+@main
+async fn main() {
+    print(lanes(1))
+    let words: SIMD<U64, 2>[] = [SIMD([3, 5]), SIMD([7, 1])]
+    print("\(folded(words)) \(mapped(words)) \(helped(words[0]))")
+    print("\(wide(SIMD<U8, 32>(repeating: 3), SIMD<U8, 16>(repeating: 1)))")
+    var total: U64 = 0
+    do {
+        try failing(words[0], &total)
+        try failing(words[0], &total)
+        print("not thrown")
+    } catch {
+        print("thrown \(total)")
+    }
+
+    print(await later(words[1]))
+    print(Platform.processorHas(.CarrylessMultiply) ? kernel(words[0]) : 5)
+}

@@ -1,0 +1,300 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// Which of the processor's instructions (SimdBuiltins.instructionFamily) a
+/// function uses only on one side of a question it asks itself (docs/06
+/// §6.4, "The processor's instructions"; #1654).
+///
+/// A function that uses an instruction is compiled for its features as a
+/// whole, and is its caller's to run only where the processor has them. One
+/// that asks first,
+///
+///     if Platform.processorHas(.MultiplyAdd52) { … }
+///
+/// runs on any processor, and only what is behind the question may use the
+/// features: the code generator compiles it once for each answer
+/// (LlvmEmitterInstructions.sb).
+///
+/// The question is a branch one side of which never comes to the
+/// instruction, on what may be an answer: 'sable_processor_has' itself, or a truth
+/// or a case that was given, loaded or called for, as a program may keep the
+/// answer or have a helper ask. A comparison of numbers the function has is
+/// none: a kernel's loop ends by one. Taken for a question, a branch costs a
+/// kernel one test where it is called; one that is not taken for it leaves
+/// the function its caller's to answer for.
+public struct GuardedInstructions {
+    /// A use, its features and where it is.
+    struct Use {
+        let builtin: BuiltinInst
+        let features: Set<String>
+        let block: SilBlock
+        let at: Int
+    }
+
+    /// The uses that are guarded; 'features' gives a builtin's, or none for
+    /// one that is no instruction of this architecture.
+    public static fn find(_ function: SilFunction, _ features: (BuiltinInst) -> Set<String>?) -> Set<SilInstruction> {
+        var uses: Use[] = []
+        for block in function.blocks {
+            for i in 0..<block.instructions.count {
+                if let builtin = block.instructions[i] as? BuiltinInst, let needed = features(builtin) {
+                    uses.append(Use(builtin: builtin, features: needed, block: block, at: i))
+                }
+            }
+        }
+
+        var guarded = Set<SilInstruction>()
+        if uses.isEmpty {
+            return guarded
+        }
+
+        // An async function's or a generator's code goes on where it last
+        // stopped: what was asked before is not in sight.
+        if let frame = function.entry.arguments.first, let type = frame.type as? ClassType, type.isCoroutineFrame {
+            for use in uses {
+                guarded.insert(use.builtin)
+            }
+
+            return guarded
+        }
+
+        let asked = GuardedInstructions.questions(function)
+        if asked.isEmpty {
+            return guarded
+        }
+
+        let tree = DominatorTree(function)
+        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
+        for block in function.blocks {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        var done: Set<String>[] = []
+        for use in uses {
+            if done.contains(where: { $0 == use.features }) {
+                continue
+            }
+
+            done.append(use.features)
+            // The first use in each block of these features, or of more.
+            var first: Dictionary<SilBlock, Int> = [:]
+            for other in uses {
+                if use.features.isSubset(of: other.features) && first[other.block] == none {
+                    first[other.block] = other.at
+                }
+            }
+
+            let escaping = GuardedInstructions.escaping(function, first, predecessors)
+            for (block, at) in asked {
+                // Used before it is asked, or whatever the answer.
+                if let earlier = first[block], earlier < at {
+                    continue
+                }
+
+                if !tree.reaches(block) || first.contains(where: { $0.0 !== block && tree.reaches($0.0) && tree.dominates($0.0, block) }) {
+                    continue
+                }
+
+                if at < block.instructions.count - 1 {
+                    // A check that ends the program: all that comes after.
+                    let after = GuardedInstructions.reached(block.successors, avoiding: none)
+                    for other in uses {
+                        if other.features == use.features && (other.block === block && other.at > at || after.contains(other.block)) {
+                            guarded.insert(other.builtin)
+                        }
+                    }
+
+                    continue
+                }
+
+                if !escaping.contains(block) {
+                    continue
+                }
+
+                let sides = block.successors.map { GuardedInstructions.reached([$0], avoiding: block) }
+                for other in uses {
+                    if other.features == use.features && sides.contains(where: { $0.contains(other.block) }) && sides.contains(where: { !$0.contains(other.block) }) {
+                        guarded.insert(other.builtin)
+                    }
+                }
+            }
+        }
+
+        return guarded
+    }
+
+    /// The blocks from the end of which the function may end with none of
+    /// the uses passed.
+    static fn escaping(_ function: SilFunction, _ uses: Dictionary<SilBlock, Int>, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> Set<SilBlock> {
+        var found = Set<SilBlock>()
+        var pending: SilBlock[] = []
+        for block in function.blocks {
+            if block.successors.isEmpty && found.insert(block) {
+                pending.append(block)
+            }
+        }
+
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            // Reached, a use is passed: what comes before it does not escape by it.
+            if uses[block] != none {
+                continue
+            }
+
+            for before in predecessors[block] ?? [] {
+                if found.insert(before) {
+                    pending.append(before)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The blocks reached from some, themselves with them, by no way through 'avoiding'.
+    static fn reached(_ from: SilBlock[], avoiding: SilBlock?) -> Set<SilBlock> {
+        var found = Set<SilBlock>()
+        var pending = from
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            if let avoided = avoiding, avoided === block {
+                continue
+            }
+
+            if found.insert(block) {
+                pending.append(contentsOf: block.successors)
+            }
+        }
+
+        return found
+    }
+
+    /// Where the function asks: a block and the place in it, its end for a
+    /// branch, before it for a check that ends the program.
+    static fn questions(_ function: SilFunction) -> (block: SilBlock, at: Int)[] {
+        var found: (block: SilBlock, at: Int)[] = []
+        for block in function.blocks {
+            for i in 0..<block.instructions.count {
+                let instruction = block.instructions[i]
+                var seen = Set<SilValue>()
+                var asks = false
+                if let check = instruction as? CondFailInst {
+                    asks = GuardedInstructions.mayAnswer(check.condition, itself: true, &seen)
+                } else if let branch = instruction as? CondBranchInst {
+                    asks = GuardedInstructions.mayAnswer(branch.operands[0], itself: false, &seen)
+                } else if let choice = instruction as? SwitchEnumInst {
+                    asks = GuardedInstructions.mayAnswer(choice.operands[0], itself: false, &seen)
+                } else if instruction is TryApplyInst {
+                    // 'try needs(.Aes)', which throws where there is none.
+                    asks = true
+                }
+
+                if asks {
+                    found.append((block: block, at: i))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a value may be, or be worked out from, what the processor was
+    /// asked; with 'itself', whether it is, in this function.
+    static fn mayAnswer(_ value: SilValue, itself: Bool, _ seen: inout Set<SilValue>) -> Bool {
+        if !seen.insert(value) {
+            return false
+        }
+
+        if let builtin = value as? BuiltinInst {
+            if builtin.name == "sable_processor_has" {
+                return true
+            }
+
+            return Simplify.onlyComputes(builtin) && GuardedInstructions.anyMayAnswer(builtin.operands, itself: itself, &seen)
+        }
+
+        if let argument = value as? SilArgument {
+            let block = argument.block
+            if block === block.function.entry {
+                return !itself && GuardedInstructions.isChoice(argument.type)
+            }
+
+            let at = block.arguments.firstIndex(where: { $0 === argument })!
+            for before in block.function.blocks {
+                if let branch = before.terminator as? BranchInst {
+                    if branch.target === block && GuardedInstructions.mayAnswer(branch.operands[at], itself: itself, &seen) {
+                        return true
+                    }
+                } else if let branch = before.terminator as? CondBranchInst {
+                    if branch.whenTrue === block && GuardedInstructions.mayAnswer(branch.operands[1 + at], itself: itself, &seen) {
+                        return true
+                    }
+
+                    if branch.whenFalse === block && GuardedInstructions.mayAnswer(branch.operands[1 + branch.trueArgumentCount + at], itself: itself, &seen) {
+                        return true
+                    }
+                } else if before.successors.contains(where: { $0 === block }) {
+                    // A call's result, or what an enum's case holds.
+                    if !itself && (before.terminator is TryApplyInst || GuardedInstructions.isChoice(argument.type)) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+
+        if value is IntegerLiteralInst || value is FloatLiteralInst || value is StringLiteralInst || value is MetadataInst || value is FunctionRefInst {
+            return false
+        }
+
+        if value is ApplyInst {
+            return !itself
+        }
+
+        if value is LoadInst || value is LoadBorrowInst {
+            var at = (value as! SilInstruction).operands[0]
+            while let inner = HeldStorage.around(at) {
+                at = inner
+            }
+
+            return !itself && (at is GlobalAddrInst || GuardedInstructions.isChoice(value.type))
+        }
+
+        if value is StructInst || value is TupleInst || value is EnumInst || value is CopyValueInst || value is StructExtractInst || value is TupleExtractInst {
+            if !itself && (value is StructExtractInst || value is TupleExtractInst) && GuardedInstructions.isChoice(value.type) {
+                return true
+            }
+
+            return GuardedInstructions.anyMayAnswer((value as! SilInstruction).operands, itself: itself, &seen)
+        }
+
+        return !itself && GuardedInstructions.isChoice(value.type)
+    }
+
+    static fn anyMayAnswer(_ values: SilValue[], itself: Bool, _ seen: inout Set<SilValue>) -> Bool {
+        for value in values {
+            if GuardedInstructions.mayAnswer(value, itself: itself, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// A truth, or one of an enum's cases that hold nothing.
+    static fn isChoice(_ type: SilType) -> Bool {
+        if type == .bool {
+            return true
+        }
+
+        guard let choice = type as? EnumType else {
+            return false
+        }
+
+        return choice.cases.allSatisfy({ $0.payload == none })
+    }
+}

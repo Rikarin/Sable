@@ -1,0 +1,328 @@
+module Compiler.CodeGen
+
+// A function that asks whether the processor has an instruction and then uses
+// it (GuardedInstructions, docs/06 §6.4; #1654). Compiled for the
+// instruction's features as a whole it would use them before the question
+// too, and end on a processor without them where it was asking. So it is
+// compiled once for each answer, as a '@vectorised' function is for each
+// width of vectors: for the features of all it asks for, and without them,
+// with a function of its own name, compiled for the baseline, that asks the
+// runtime and calls the one or the other. A loop with the question in it is
+// then compiled for the features whole.
+//
+// Without them, an instruction still there, behind a question the processor
+// answers no to, is a call of a function of that one instruction ('apart'),
+// which nothing inlines: it may be run after all, where the function asks for
+// several families and the processor has some.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+extension LlvmEmitter {
+    /// The most builds of a function beside the one without: more families,
+    /// of features that differ, are asked for all at once.
+    static var mostAnswers: Int => 3
+
+    /// ProcessorInstructions' cases by number, as the runtime is asked
+    /// (runtime/processor.c).
+    static var families: String[] => ["CarrylessMultiply", "Aes", "Sha1", "Sha256", "Sha512", "Crc32", "Crc32c", "Aes256", "Aes512", "Sha3", "MultiplyAdd52"]
+
+    /// The family of a builtin and its features on this architecture; none
+    /// for one that is no instruction of it.
+    fn instructionNeeds(_ builtin: BuiltinInst) -> (family: String, features: String[])? {
+        guard let family = SimdBuiltins.instructionFamily(builtin.name, builtin.operands.map { $0.type }), (SimdBuiltins.instructionArch(builtin.name) ?? arch) == arch,
+            let features = FunctionEmitter.featuresOf(family, arch) else {
+            return none
+        }
+
+        return (family: family, features: features)
+    }
+
+    /// The instructions the function uses only behind a question of its own.
+    fn guarded(_ function: SilFunction) -> Set<SilInstruction> {
+        if let known = guardedKnown[function.name] {
+            return known
+        }
+
+        let found = GuardedInstructions.find(function) { builtin in
+            self.instructionNeeds(builtin).map { Set($0.features) }
+        }
+
+        guardedKnown[function.name] = found
+        return found
+    }
+
+    /// The features of the instructions the function uses, those it asks for
+    /// itself only with 'guarded'.
+    fn instructionFeatures(_ function: SilFunction, guarded asked: Bool) -> Set<String> {
+        var features = Set<String>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, let needs = instructionNeeds(builtin), asked || !guarded(function).contains(builtin) {
+                    for feature in needs.features {
+                        features.insert(feature)
+                    }
+                }
+            }
+        }
+
+        return features
+    }
+
+    /// Writes a function that asks for its instructions, for each answer and
+    /// the choice among them; false, with nothing written, for any other.
+    fn chosenByInstructions(_ function: SilFunction) -> Bool {
+        let asked = guarded(function)
+        if asked.isEmpty {
+            return false
+        }
+
+        // What it uses unasked is its caller's to know of, and is in all.
+        let without = instructionFeatures(function, guarded: false)
+        var answers: (features: Set<String>, families: String[])[] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard asked.contains(instruction), let needs = instructionNeeds(instruction as! BuiltinInst) else {
+                    continue
+                }
+
+                let features = without.union(Set(needs.features))
+                if features == without {
+                    continue
+                }
+
+                if let same = answers.firstIndex(where: { $0.features == features }) {
+                    if !answers[same].families.contains(needs.family) {
+                        answers[same].families.append(needs.family)
+                    }
+                } else {
+                    answers.append((features: features, families: [needs.family]))
+                }
+            }
+        }
+
+        if answers.isEmpty {
+            return false
+        }
+
+        // Each with those before it: of families where one has another's
+        // features, as AVX-512's AES has AES's, the build for the lesser is
+        // whole where the processor lacks the greater.
+        answers.sort(by: { $0.features.count < $1.features.count })
+        for i in 1..<answers.count {
+            answers[i].features.formUnion(answers[i - 1].features)
+            for family in answers[i - 1].families {
+                if !answers[i].families.contains(family) {
+                    answers[i].families.append(family)
+                }
+            }
+        }
+
+        if answers.count > LlvmEmitter.mostAnswers {
+            answers = [answers[answers.count - 1]]
+        }
+
+        var chosen: (suffix: String, families: String[], entered: Bool)[] = []
+        for answer in answers.reversed() {
+            if let (suffix, entered) = answerBuild(function, answer.features) {
+                chosen.append((suffix: suffix, families: answer.families, entered: entered))
+            }
+        }
+
+        let last = without.isEmpty ? none : answerBuild(function, without)
+        var lastSuffix = "$without"
+        var lastEntered = false
+        if let (suffix, entered) = last {
+            lastSuffix = suffix
+            lastEntered = entered
+        } else {
+            // With what it uses unasked, as a function that asks nothing is.
+            FunctionEmitter(self, function, suffix: lastSuffix, copy: true, calls: "").emit()
+        }
+
+        let (body, given) = caller(function)
+        let places = lastEntered || chosen.contains(where: { $0.entered }) ? entryPlaces(body, function) : none
+        for (i, build) in chosen.enumerated() {
+            let next = body.block(named: "without\(i)")
+            for (j, family) in build.families.enumerated() {
+                let has = body.call(
+                    "sable_processor_has",
+                    .i1,
+                    [body.integer(.i64, LlvmEmitter.families.firstIndex(of: family)!)],
+                    attributes: LlvmAttributes(result: [.ZeroExtended]),
+                    as: .Given("has\(i).\(j)")
+                )
+                let there = body.block(named: j + 1 < build.families.count ? "asked\(i).\(j)" : "with\(i)")
+                body.branch(if: has, there, next)
+                body.start(there)
+            }
+
+            callAnswer(body, function, build.suffix, "with\(i)", given, build.entered ? places : none)
+            body.start(next)
+        }
+
+        callAnswer(body, function, lastSuffix, "without", given, lastEntered ? places : none)
+        print(body, function)
+        return true
+    }
+
+    fn callAnswer(_ body: LlvmBuilder, _ function: SilFunction, _ suffix: String, _ label: String, _ given: LlvmValue[], _ places: EntryPlaces?) {
+        if let placed = places {
+            entryCall(body, function, suffix, label, given, placed)
+        } else {
+            LlvmEmitter.returnCall(body, function.name + suffix, LlvmEmitter.llvmReturnType(function.type), given, "\(label).result", tail: true)
+        }
+    }
+
+    /// Writes the function compiled for the features, with the copies of
+    /// what it calls where they pass vectors otherwise than the baseline
+    /// does (featureCopies), and says its suffix and whether it is called by
+    /// an entry. None where it cannot be: what it passes vectors to has no
+    /// body to copy.
+    fn answerBuild(_ function: SilFunction, _ features: Set<String>) -> (suffix: String, entered: Bool)? {
+        let passesOtherwise = features.contains(where: { $0.hasPrefix("+avx") })
+        var fresh: SilFunction[] = []
+        let entered = passesOtherwise && LlvmEmitter.signatureHoldsVector(function.type)
+        if passesOtherwise {
+            let held = LlvmEmitter.returnsInMemory(function.type) || LlvmEmitter.throwsInMemory(function.type) || function.type.parameters.contains(where: { SilType.isInMemory($0) })
+            guard !(held && entered), let copies = buildCopies(function, builds: false) else {
+                return none
+            }
+
+            fresh = copies
+        }
+
+        let suffix = copySuffix(features)
+        fresh.removeAll(where: { !self.buildCopied.insert($0.name + suffix) })
+        // Copied already where a caller with its features reached it first.
+        if buildCopied.insert(function.name + suffix) {
+            FunctionEmitter(self, function, suffix: suffix, copy: true).emit()
+        }
+
+        for copy in fresh {
+            FunctionEmitter(self, copy, suffix: suffix, copy: true).emit()
+        }
+
+        if entered {
+            entry(function, suffix)
+        }
+
+        return (suffix: suffix, entered: entered)
+    }
+
+    /// Writes the functions of one instruction that were called.
+    fn writeApart() {
+        while !apartPending.isEmpty {
+            let (name, builtin, within) = apartPending.removeLast()
+            FunctionEmitter(self, within, copy: true).writeApart(name, builtin)
+        }
+    }
+}
+
+extension FunctionEmitter {
+    /// The features the function is compiled for beyond the target's: a
+    /// build's or a copy's, and those of the instructions it uses unasked.
+    var compiledFor: Set<String> {
+        get {
+            if let known = compiledForMade {
+                return known
+            }
+
+            var found = emitter.instructionFeatures(function, guarded: false)
+            for feature in (emitter.buildFeatures(suffix) ?? "").split(separator: ',') {
+                found.insert(String(feature))
+            }
+
+            compiledForMade = found
+            return found
+        }
+    }
+
+    /// Whether a value goes to and from a function of one instruction by its
+    /// place: a vector of more than 16 bytes, which AVX's registers would
+    /// carry and the baseline's not.
+    static fn placedApart(_ type: SilType) -> Bool {
+        guard let vector = type as? VectorType else {
+            return false
+        }
+
+        return vector.count * SilType.integerInfo(vector.element)!.bits > 128
+    }
+
+    /// One of the processor's instructions by a call of a function of its
+    /// own, compiled for its features and not inlined into this one, which
+    /// is not.
+    fn apart(_ builtin: BuiltinInst, _ operands: LlvmValue[]) -> LlvmValue {
+        var name = "$instruction." + builtin.name
+        for operand in builtin.operands {
+            name += "." + operand.type.description
+        }
+
+        if emitter.apartNames.insert(name) {
+            emitter.apartPending.append((name: name, builtin: builtin, within: function))
+        }
+
+        var given: LlvmValue[] = []
+        let type = LlvmEmitter.llvmType(builtin.type)
+        let result = FunctionEmitter.placedApart(builtin.type) ? scratch(type) : none
+        if let place = result {
+            given.append(place)
+        }
+
+        for i in 0..<operands.count {
+            if FunctionEmitter.placedApart(builtin.operands[i].type) {
+                let place = scratch(LlvmEmitter.llvmType(builtin.operands[i].type))
+                builder.store(operands[i], place)
+                given.append(place)
+            } else {
+                given.append(operands[i])
+            }
+        }
+
+        guard let place = result else {
+            return builder.call(LlvmEmitter.global(name), type, given)
+        }
+
+        builder.call(LlvmEmitter.global(name), .void, given)
+        return builder.load(type, place)
+    }
+
+    /// The function 'apart' calls.
+    fn writeApart(_ name: String, _ builtin: BuiltinInst) {
+        let type = LlvmEmitter.llvmType(builtin.type)
+        let placed = FunctionEmitter.placedApart(builtin.type)
+        var parameters: (type: LlvmType, name: String)[] = []
+        if placed {
+            parameters.append((type: .pointer, name: "result.place"))
+        }
+
+        for i in 0..<builtin.operands.count {
+            let operand = builtin.operands[i].type
+            parameters.append((type: FunctionEmitter.placedApart(operand) ? .pointer : LlvmEmitter.llvmType(operand), name: "p\(i)"))
+        }
+
+        let given = builder.define(LlvmEmitter.global(name), placed ? .void : type, parameters, attributes: LlvmAttributes(function: [.NoUnwind]), linkage: .Internal)
+        let entry = builder.block(named: "entry")
+        builder.place(entry)
+        builder.open(entry)
+        var operands: LlvmValue[] = []
+        for i in 0..<builtin.operands.count {
+            let value = given[placed ? i + 1 : i]
+            let operand = builtin.operands[i].type
+            operands.append(FunctionEmitter.placedApart(operand) ? builder.load(LlvmEmitter.llvmType(operand), value) : value)
+        }
+
+        let op = SimdBuiltins.op(builtin.name)
+        let made = emitter.arch == "x86_64" ? x86Instruction(op, builtin, operands) : armInstruction(op, builtin, operands)
+        if placed {
+            builder.store(made, given[0])
+            builder.returns()
+        } else {
+            builder.returns(made)
+        }
+
+        let features = emitter.instructionNeeds(builtin)!.features.joined(separator: ",")
+        builder.complete(attributes: [.NoInline, .Named("target-features", features)])
+    }
+}

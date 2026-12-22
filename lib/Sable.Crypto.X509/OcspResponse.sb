@@ -1,0 +1,414 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+import Sable.Time
+
+/// Why a responder gives no answer (OCSP's response status, RFC 6960
+/// §4.2.1). It is not signed, and anyone on the way may have sent it: it
+/// says that nothing is known, and no more.
+///
+/// ```sable
+/// assert(OcspRefusal.TryLater.der == [0x30, 0x03, 0x0A, 0x01, 0x03])
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum OcspRefusal: Int {
+    /// The request was not one.
+    MalformedRequest = 1
+
+    /// The responder failed.
+    InternalError = 2
+
+    /// It cannot answer for now.
+    TryLater = 3
+
+    /// It answers signed requests alone.
+    SignatureRequired = 5
+
+    /// It does not answer who asked.
+    Unauthorized = 6
+
+    /// The answer in DER, HTTP's `application/ocsp-response`.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try OcspResponse.parse(der: OcspRefusal.TryLater.der)
+    /// } catch {
+    ///     assert(error == .RevocationUnknown(reason: "the OCSP responder refused (status 3)"))
+    /// }
+    /// ```
+    public var der: U8[] => [0x30, 0x03, 0x0A, 0x01, (self as Int) unchecked as U8]
+}
+
+/// Whose key a responder says it signed with.
+@derive(Equatable, Debug)
+public union OcspResponderId: Sendable {
+    /// The one of a certificate of the name.
+    Name(DistinguishedName)
+
+    /// The one with the SHA-1 digest: of its bits, without its algorithm.
+    KeyHash(U8[])
+
+    fn isOf(_ certificate: Certificate) -> Bool {
+        return match self {
+            case .Name(let name)    => certificate.subject == name
+            case .KeyHash(let hash) => (try? OcspCertificateId.keyHash(certificate, .Sha1)) == hash
+        }
+    }
+}
+
+/// A responder's signed answer (OCSP's BasicOCSPResponse, RFC 6960) of
+/// whether certificates are revoked.
+///
+/// `check` is what to ask of one that has come from outside: until it has
+/// returned, nothing the response says is known to be true. A
+/// `CertificateVerifier` asks it of those in its `ocspResponses`.
+///
+/// ```sable
+/// let key = Ed25519PrivateKey.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+/// let request = try! OcspRequest(for: root, issuer: root)
+/// // The responder's side.
+/// let now = UtcDateTime.now()
+/// let answers = request.certificates.map { OcspAnswer($0, .Good, thisUpdate: now, nextUpdate: now.adding(.hours(12))) }
+/// let made = try! OcspResponse.issue(answers, by: root, signingKey: key, at: now, nonce: request.nonce)
+/// // The asker's.
+/// let response = try! OcspResponse.parse(der: made.der)
+/// let answer = try! response.check(root, issuer: root, nonce: request.nonce)
+/// assert(answer.status == .Good)
+/// ```
+public struct OcspResponse: Sendable {
+    /// How far a responder's clock may be before the asker's.
+    static let clockSkew: Int = 300
+
+    /// How many seconds an answer that does not say when there is newer
+    /// holds.
+    static let lifetimeWithoutNext: Int = 86_400
+
+    /// The most certificates a response that is read has.
+    static let maximumCertificates: Int = 16
+
+    /// Who signed it, as it says.
+    public let responder: OcspResponderId
+
+    /// When it was signed.
+    public let producedAt: UtcDateTime
+
+    /// What it says of certificates.
+    public let answers: OcspAnswer[]
+
+    /// The request's nonce, if it has it.
+    public let nonce: U8[]?
+
+    /// The certificates that came with it: the responder's own, if it is not
+    /// the authority itself.
+    public let certificates: Certificate[]
+
+    /// The response in DER, an OCSPResponse: HTTP's
+    /// `application/ocsp-response`.
+    public let der: U8[]
+
+    let signed: U8[]
+    let signatureAlgorithm: SignatureAlgorithm
+    let signature: U8[]
+    let unknownExtension: ObjectIdentifier?
+
+    /// A responder's answer in DER. One that is a refusal is a
+    /// `RevocationUnknown` error.
+    public static fn parse(der encoded: U8[:]) throws(CertificateError) -> OcspResponse {
+        var status = 0
+        var basic: U8[] = []
+        do {
+            var reader = AsnReader(encoded, rules: .Der)
+            var outer = try reader.readSequence()
+            try reader.finish()
+            status = try outer.readEnumerated()
+            if status == 0 {
+                var tagged = try outer.readExplicit(.context(0))
+                var typed = try tagged.readSequence()
+                try tagged.finish()
+                let type = try typed.readObjectIdentifier()
+                if type != KnownExtensions.ocspBasic {
+                    throw AsnError.Malformed(at: 0, reason: "a response of another kind: \(type)")
+                }
+
+                basic = (try typed.readOctetString()).toArray()
+                try typed.finish()
+                try outer.finish()
+            }
+        } catch {
+            throw .Malformed(reason: "not an OCSP response: \(error.description())")
+        }
+
+        if status != 0 {
+            throw .RevocationUnknown(reason: "the OCSP responder refused (status \(status))")
+        }
+
+        do {
+            return try OcspResponse(encoded, basic)
+        } catch {
+            throw .Malformed(reason: "not an OCSP response: \(error.description())")
+        }
+    }
+
+    init(_ encoded: U8[:], _ basic: U8[:]) throws(AsnError) {
+        var reader = AsnReader(basic, rules: .Der)
+        var outer = try reader.readSequence()
+        try reader.finish()
+        let signed = try outer.peekEncoded()
+        var data = try outer.readSequence()
+        signatureAlgorithm = try SignatureAlgorithm(reading: &outer)
+        let bits = try outer.readBitString()
+        if bits.unusedBits != 0 {
+            throw .Malformed(at: outer.position, reason: "a signature that is not whole bytes")
+        }
+
+        var certificates: Certificate[] = []
+        if outer.isNext(.context(0)) {
+            var tagged = try outer.readExplicit(.context(0))
+            var list = try tagged.readSequence()
+            try tagged.finish()
+            while !list.isAtEnd {
+                if certificates.count == OcspResponse.maximumCertificates {
+                    throw .OutOfRange(at: outer.position, reason: "more than \(OcspResponse.maximumCertificates) certificates")
+                }
+
+                let bytes = try list.readEncoded()
+                guard let one = try? Certificate.parse(der: bytes) else {
+                    throw .Malformed(at: outer.position, reason: "a certificate that is not one")
+                }
+
+                certificates.append(one)
+            }
+        }
+
+        try outer.finish()
+        if data.isNext(.context(0)) {
+            throw .Malformed(at: data.position, reason: "another version than 1")
+        }
+
+        if data.isNext(.context(1)) {
+            var tagged = try data.readExplicit(.context(1))
+            responder = .Name(try DistinguishedName(read: try tagged.readEncoded()))
+            try tagged.finish()
+        } else {
+            var tagged = try data.readExplicit(.context(2))
+            responder = .KeyHash((try tagged.readOctetString()).toArray())
+            try tagged.finish()
+        }
+
+        producedAt = (try data.readGeneralizedTime()).instant
+        var answers: OcspAnswer[] = []
+        var list = try data.readSequence()
+        while !list.isAtEnd {
+            answers.append(try OcspAnswer(reading: &list))
+        }
+
+        var nonce: U8[]? = none
+        var unknown: ObjectIdentifier? = none
+        if data.isNext(.context(1)) {
+            var tagged = try data.readExplicit(.context(1))
+            let extensions = try CertificateExtension.readAll(&tagged)
+            try tagged.finish()
+            nonce = try OcspRequest.readNonce(extensions)
+            for each in extensions {
+                if each.isCritical && each.identifier != KnownExtensions.ocspNonce {
+                    unknown = each.identifier
+                }
+            }
+        }
+
+        try data.finish()
+        self.answers = answers
+        self.nonce = nonce
+        unknownExtension = unknown
+        self.certificates = certificates
+        self.signed = signed.toArray()
+        signature = bits.bytes.toArray()
+        der = encoded.toArray()
+    }
+
+    /// Whether it says something of the certificate, of the issuer.
+    public fn covers(_ certificate: Certificate, issuer: Certificate) -> Bool {
+        for each in answers {
+            if each.certificate.isOf(certificate, issuer: issuer) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The answer for the certificate, once it is known to be good at the
+    /// time. The issuer is one that is trusted already, of a path a
+    /// `CertificateVerifier` found, and it must have signed the response:
+    /// itself, or by a responder whose certificate came with it, that the
+    /// issuer issued with its own key for signing OCSP's
+    /// (`KeyPurpose.ocspSigning`), and which holds at the time.
+    ///
+    /// The answer must hold at the time: from its `thisUpdate`, five minutes
+    /// before which are given to clocks that differ, to its `nextUpdate`, or
+    /// for a day where it has none. If a nonce is given, the response must
+    /// have it; an answer may be an old one, within its times, where none
+    /// is.
+    ///
+    /// `Revoked` if the certificate is; `RevocationUnknown` if the response
+    /// says nothing of it, or that it is not known; `Invalid` and the others
+    /// if the response is not to be believed.
+    @discardable
+    public fn check(_ certificate: Certificate, issuer: Certificate, at time: UtcDateTime = UtcDateTime.now(), nonce wanted: U8[]? = none) throws(CertificateError) -> OcspAnswer {
+        return try self.check(certificate, issuer, time, wanted, lists: [])
+    }
+
+    /// The same, the responder's certificate asked for in the lists.
+    fn check(_ certificate: Certificate, _ issuer: Certificate, _ time: UtcDateTime, _ wanted: U8[]?, lists: CertificateRevocationList[]) throws(CertificateError) -> OcspAnswer {
+        try self.checkSigner(issuer, time, lists)
+        if let wanted {
+            if nonce != wanted {
+                throw .Invalid(reason: "the OCSP response for \(certificate.subject) is not of the request's nonce")
+            }
+        }
+
+        if let unknownExtension {
+            throw .Invalid(reason: "the OCSP response for \(certificate.subject) has a critical extension that is not known: \(unknownExtension)")
+        }
+
+        // Every answer there is must hold, so that none is left out.
+        var found: OcspAnswer? = none
+        for each in answers {
+            if each.certificate.isOf(certificate, issuer: issuer) {
+                try each.check(certificate.subject, at: time)
+                found = found ?? each
+            }
+        }
+
+        guard let answer = found else {
+            throw .RevocationUnknown(reason: "the OCSP response says nothing of \(certificate.subject)")
+        }
+
+        return answer
+    }
+
+    /// That the issuer signed it, or one of those whose certificates came
+    /// with it that may answer for the issuer.
+    fn checkSigner(_ issuer: Certificate, _ time: UtcDateTime, _ lists: CertificateRevocationList[]) throws(CertificateError) {
+        if responder.isOf(issuer) && self.isSigned(by: issuer) {
+            return
+        }
+
+        var problem = CertificateError.Invalid(reason: "the OCSP response is not signed by \(issuer.subject), nor by a responder of its")
+        for each in certificates {
+            if !responder.isOf(each) {
+                continue
+            }
+
+            do {
+                if !(each.purposes?.contains(.ocspSigning) ?? false) {
+                    throw .NotForPurpose(reason: "\(each.subject) is not for signing OCSP responses")
+                }
+
+                if !(each.keyUsage?.contains(.DigitalSignature) ?? true) {
+                    throw .NotForPurpose(reason: "the key of \(each.subject) is not for signatures")
+                }
+
+                // Issued by the issuer itself: no authority in between.
+                var verifier = CertificateVerifier(roots: TrustStore([issuer]))
+                verifier.revocationLists = lists
+                _ = try verifier.verify(each, purpose: none, at: time)
+                if self.isSigned(by: each) {
+                    return
+                }
+            } catch {
+                problem = error
+            }
+        }
+
+        throw problem
+    }
+
+    /// Whether the certificate's key signed it. Whether that is a responder's
+    /// is not asked.
+    fn isSigned(by certificate: Certificate) -> Bool {
+        guard let key = try? certificate.publicKey() else {
+            return false
+        }
+
+        return signatureAlgorithm.isValid(signature, for: signed, key: key)
+    }
+
+    /// An answer, signed: a responder's side. `signer` is the certificates'
+    /// issuer, or has a certificate of its for signing OCSP's
+    /// (`KeyPurpose.ocspSigning`), which goes with the response. `nonce` is
+    /// the request's.
+    public static fn issue(
+        _ answers: OcspAnswer[:],
+        by signer: Certificate,
+        signingKey: PrivateKey,
+        at time: UtcDateTime = UtcDateTime.now(),
+        nonce: U8[]? = none,
+        algorithm given: SignatureAlgorithm? = none
+    ) throws(CertificateError) -> OcspResponse {
+        let algorithm = try SignatureAlgorithm.chosen(given, for: signingKey)
+        if try signer.publicKey() != signingKey.publicKey {
+            throw .Invalid(reason: "the key to sign with is not that of \(signer.subject)")
+        }
+
+        if answers.isEmpty {
+            throw .Invalid(reason: "an OCSP response about no certificate")
+        }
+
+        let keyHash = try OcspCertificateId.keyHash(signer, .Sha1)
+        var signed: U8[] = []
+        do {
+            signed = try OcspResponse.written(answers, keyHash, time, nonce)
+        } catch {
+            throw .Invalid(reason: error.description())
+        }
+
+        let isDelegated = signer.purposes?.contains(.ocspSigning) ?? false
+        let basic = try SignedDer.write(signed, algorithm, signingKey, certificates: isDelegated ? [signer] : [])
+        do {
+            let writer = AsnWriter(rules: .Der)
+            try writer.beginSequence()
+            try writer.writeEnumerated(0)
+            try writer.beginExplicit(.context(0))
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(KnownExtensions.ocspBasic)
+            try writer.writeOctetString(basic)
+            try writer.endSequence()
+            try writer.endExplicit()
+            try writer.endSequence()
+            signed = try writer.bytes()
+        } catch {
+            throw .Invalid(reason: error.description())
+        }
+
+        return try .parse(der: signed)
+    }
+
+    /// The ResponseData that is signed.
+    static fn written(_ answers: OcspAnswer[:], _ keyHash: U8[], _ time: UtcDateTime, _ nonce: U8[]?) throws(AsnError) -> U8[] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.beginExplicit(.context(2))
+        try writer.writeOctetString(keyHash)
+        try writer.endExplicit()
+        try writer.writeGeneralizedTime(time.withOffset(.utc), omitFraction: true)
+        try writer.beginSequence()
+        for each in answers {
+            try each.write(writer)
+        }
+
+        try writer.endSequence()
+        if let nonce {
+            try writer.beginExplicit(.context(1))
+            try writer.beginSequence()
+            try OcspRequest.nonceExtension(nonce).write(writer)
+            try writer.endSequence()
+            try writer.endExplicit()
+        }
+
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+}

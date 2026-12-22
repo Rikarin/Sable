@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The PKCS #12, encrypted PKCS #8, CMS and RFC 3161 timestamp files of
+"""The PKCS #12, encrypted PKCS #8, CMS, RFC 3161 timestamp and OCSP files of
 Sable.Crypto's and Sable.Crypto.X509's tests, made by OpenSSL 3 (3.4 or
 later, for PBMAC1):
 
@@ -7,8 +7,9 @@ later, for PBMAC1):
 
 Each run makes new keys, so the files differ from those under tests/lib but
 for their kinds. The tests take tests/lib/Sable.Crypto/pkcs8/*,
-tests/lib/Sable.Crypto.X509/pkcs12/*, tests/lib/Sable.Crypto.X509/cms/* and
-tests/lib/Sable.Crypto.X509/timestamp/* from the directory, and read them knowing only the passwords below.
+tests/lib/Sable.Crypto.X509/pkcs12/*, tests/lib/Sable.Crypto.X509/cms/*,
+tests/lib/Sable.Crypto.X509/timestamp/* and tests/lib/Sable.Crypto.X509/ocsp/*
+from the directory, and read them knowing only the passwords below.
 """
 
 import os
@@ -33,7 +34,7 @@ def main():
 
     openssl = sys.argv[1]
     directory = pathlib.Path(sys.argv[2])
-    for part in ("pkcs8", "pkcs12", "cms", "timestamp"):
+    for part in ("pkcs8", "pkcs12", "cms", "timestamp", "ocsp"):
         (directory / part).mkdir(parents=True, exist_ok=True)
 
     (directory / "openssl.cnf").write_text("[req]\ndistinguished_name = name\n[name]\n")
@@ -139,6 +140,26 @@ def main():
     make(*reply, "-section", "tsa_short", "-queryfile", "timestamp/request-sha384.tsq", "-out", "timestamp/reply-refused.tsr")
     for name in ("root.crt", "tsa.crt", "tsa.key"):
         (directory / "timestamp" / name).write_bytes((directory / name).read_bytes())
+
+    # OCSP: the root's own answers, and those of a responder it issued, for
+    # a certificate that is good, one that is revoked and one not known.
+    make("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ocsp.key", "-out", "ocsp.csr", "-subj", "/CN=Sable Test OCSP")
+    make("x509", "-req", "-in", "ocsp.csr", "-CA", "root.crt", "-CAkey", "root.key", "-out", "ocsp.crt", "-days", "7300", "-extfile", "-",
+         data=b"keyUsage=critical,digitalSignature\nextendedKeyUsage=OCSPSigning\nsubjectKeyIdentifier=hash\nnoCheck=ignored\n")
+    for number, name in ((0x1001, "good"), (0x1002, "revoked"), (0x1003, "unknown")):
+        make("x509", "-req", "-in", "ec.csr", "-CA", "root.crt", "-CAkey", "root.key", "-out", f"ocsp/{name}.crt", "-days", "7300",
+             "-set_serial", str(number), "-extfile", "-", data=b"authorityInfoAccess=OCSP;URI:http://ocsp.example/\n")
+    (directory / "index.txt").write_text(
+        "V\t20500101000000Z\t\t1001\tunknown\t/CN=Sable Test EC\n"
+        "R\t20500101000000Z\t260101000000Z,keyCompromise\t1002\tunknown\t/CN=Sable Test EC\n", newline="\n")
+    ask = ["ocsp", "-issuer", "root.crt"]
+    make(*ask, "-cert", "ocsp/good.crt", "-reqout", "ocsp/request.der")
+    make(*ask, "-sha256", "-cert", "ocsp/good.crt", "-cert", "ocsp/revoked.crt", "-cert", "ocsp/unknown.crt", "-no_nonce", "-reqout", "ocsp/request-all.der")
+    answer = ["ocsp", "-index", "index.txt", "-CA", "root.crt", "-ndays", "7"]
+    make(*answer, "-rsigner", "ocsp.crt", "-rkey", "ocsp.key", "-reqin", "ocsp/request.der", "-respout", "ocsp/response.der")
+    make(*answer, "-rsigner", "ocsp.crt", "-rkey", "ocsp.key", "-resp_key_id", "-reqin", "ocsp/request-all.der", "-respout", "ocsp/response-all.der")
+    make(*answer, "-rsigner", "root.crt", "-rkey", "root.key", "-resp_no_certs", "-reqin", "ocsp/request.der", "-respout", "ocsp/response-root.der")
+    (directory / "ocsp" / "root.crt").write_bytes((directory / "root.crt").read_bytes())
 
 
 if __name__ == "__main__":

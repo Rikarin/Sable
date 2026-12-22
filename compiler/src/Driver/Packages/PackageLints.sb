@@ -5,8 +5,7 @@ module Main
 // server, so that a file has the same lints in an editor as in CI.
 //
 // A lint may ask who uses a declaration (unused_internal), so a package's
-// files are linted as one program: its library's, its binaries' entry files,
-// and those under 'tests/' and 'benches/', as 'sable test' builds them. What
+// files are linted as one program: its library's, its binaries', and those under 'tests/' and 'benches/', as 'sable test' builds them. What
 // only a test or one binary uses is used. A binary that cannot be in that
 // program is compiled with the library alone, and linted there (apart); of
 // its file the others know the names it writes.
@@ -62,27 +61,26 @@ struct PackageFiles {
     /// The directories, each with a separator at its end.
     let directories: String[]
 
-    /// 'src/bin/', where only a binary's entry file is compiled.
+    /// 'src/bin/', where only a binary's files are compiled.
     let binaries: String
 
-    /// The library's root file and the binaries' entry files, wherever they are.
-    let named: Set<String>
+    /// The library's root file, wherever it is.
+    let library: String?
+
+    /// The binaries' files, wherever they are.
+    let folders: BinaryFolders
 
     init(_ member: LocalPackage) {
         let under = { (name: String) in LspWorkspace.fullPath(Path.join(member.directory, name)) + LspWorkspace.separator }
         directories = ["src", "tests", "benches"].map { under($0) }
         binaries = under("src") + "bin" + LspWorkspace.separator
-        var files = Set(member.bins.map { LspWorkspace.fullPath($0.path) })
-        if let library = member.libraryFile {
-            files.insert(LspWorkspace.fullPath(library))
-        }
-
-        named = files
+        library = member.libraryFile.map { LspWorkspace.fullPath($0) }
+        folders = BinaryFolders(member.directory, member.binaryEntries, library)
     }
 
     fn has(_ path: String) -> Bool {
         let full = LspWorkspace.fullPath(path)
-        return named.contains(full) || !full.hasPrefix(binaries) && directories.contains(where: { full.hasPrefix($0) })
+        return full == library || !folders.owners(full).isEmpty || !full.hasPrefix(binaries) && directories.contains(where: { full.hasPrefix($0) })
     }
 }
 
@@ -107,7 +105,8 @@ struct PackageLints {
 
         for bin in member.bins {
             let files = try PackageBuilder.program(graph, member.name, bin, generated, target: target)
-            programs.append(LintProgram(files: files, linted: [files[0]]))
+            let mine = PackageLints.names(graph, member, bin.sources)
+            programs.append(LintProgram(files: files, linted: files.filter { mine.contains($0.path) }))
         }
 
         if let written = tests {
@@ -117,12 +116,14 @@ struct PackageLints {
             programs.append(LintProgram(files: files, linted: files.filter { paths.contains($0.path) }))
         }
 
-        // Each knows what the others' own files write.
+        // Each knows what the others' own files write, but for a file it
+        // has itself, which two binaries of one folder share.
         for i in 0..<programs.count {
+            let here = Set(programs[i].files.map { $0.path })
             var elsewhere: SourceFile[] = []
             for (j, other) in programs.enumerated() {
                 if j != i {
-                    elsewhere.append(contentsOf: other.linted)
+                    elsewhere.append(contentsOf: other.linted.filter { !here.contains($0.path) })
                 }
             }
 
@@ -139,9 +140,15 @@ struct PackageLints {
     static fn of(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?, target: NativeTarget? = none) throws(PackageError) -> PackageLints {
         let resolved = graph.packages[member.name]!
         let written = tests ?? generated
-        var entries: SourceFile[] = []
-        for bin in member.bins {
-            entries.append(try PackageBuilder.parse(graph, resolved, bin.path, false, target))
+        let bins = member.bins
+        var binaries: SourceFile[][] = []
+        for bin in bins {
+            var trees: SourceFile[] = []
+            for file in bin.sources {
+                trees.append(try PackageBuilder.parse(graph, resolved, file, false, target))
+            }
+
+            binaries.append(trees)
         }
 
         var testTrees: SourceFile[] = []
@@ -151,16 +158,24 @@ struct PackageLints {
             }
         }
 
-        let alone = PackageLints.apart(entries, testTrees)
+        let alone = PackageLints.apart(binaries, testTrees)
         let own = PackageLints.handWritten(graph, member)
         var files: SourceFile[] = []
         var linted: SourceFile[] = []
-        for (i, entry) in entries.enumerated() {
-            if !alone.contains(entry.path) {
-                files.append(entry)
-                linted.append(entry)
-                for path in written.forOrigin(member.bins[i].path) {
-                    files.append(try PackageBuilder.parse(graph, resolved, path, false, target))
+        var placed = Set<String>()
+        for (i, trees) in binaries.enumerated() {
+            if alone.contains(i) {
+                continue
+            }
+
+            // A file of two binaries is in the program once.
+            for (j, tree) in trees.enumerated() {
+                if placed.insert(tree.path) {
+                    files.append(tree)
+                    linted.append(tree)
+                    for path in written.forOrigin(bins[i].sources[j]) {
+                        files.append(try PackageBuilder.parse(graph, resolved, path, false, target))
+                    }
                 }
             }
         }
@@ -174,12 +189,30 @@ struct PackageLints {
             files.append(TestHarness.testingImport(files[0]))
         }
 
-        let others = entries.filter { alone.contains($0.path) }
+        var others: SourceFile[] = []
+        for i in 0..<binaries.count {
+            if alone.contains(i) {
+                others.append(contentsOf: binaries[i].filter { !placed.contains($0.path) })
+            }
+        }
+
         var apart: LintProgram[] = []
-        for (i, entry) in entries.enumerated() {
-            if alone.contains(entry.path) {
-                let program = try PackageBuilder.program(graph, member.name, member.bins[i], generated, target: target)
-                apart.append(LintProgram(files: program, linted: [program[0]]))
+        for (i, trees) in binaries.enumerated() {
+            if alone.contains(i) {
+                // A file is linted once, where it is first; what the
+                // binaries it shares files with write is a use of what those
+                // declare.
+                let fresh = Set(trees.map { $0.path }.filter { placed.insert($0) })
+                let program = try PackageBuilder.program(graph, member.name, bins[i], generated, target: target)
+                let mine = Set(trees.map { $0.path })
+                var elsewhere: SourceFile[] = []
+                for (j, other) in binaries.enumerated() {
+                    if j != i && other.contains(where: { mine.contains($0.path) }) {
+                        elsewhere.append(contentsOf: other.filter { !mine.contains($0.path) })
+                    }
+                }
+
+                apart.append(LintProgram(files: program, linted: program.filter { fresh.contains($0.path) }, elsewhere: elsewhere))
             }
         }
 
@@ -258,11 +291,16 @@ struct PackageLints {
         return compiled
     }
 
-    /// A member's files that are linted: its library's, its binaries' entry
-    /// files, its tests and its benches.
+    /// A member's files that are linted: its library's, its binaries', its
+    /// tests and its benches, each once.
     static fn own(_ member: LocalPackage) -> String[] {
         var files = member.librarySources()
-        files.append(contentsOf: member.bins.map { $0.path })
+        for file in member.bins.flatMap({ $0.sources }) {
+            if !files.contains(file) {
+                files.append(file)
+            }
+        }
+
         files.append(contentsOf: PackageBuilder.testFiles(member))
         let covered = PackageFiles(member)
         return files.filter { covered.has($0) }
@@ -307,28 +345,39 @@ struct PackageLints {
         return Set(paths.map { PackageGenerators.fileName(graph, resolved, $0) })
     }
 
-    /// The entry files that cannot be in one program with the others and
-    /// the tests, by their paths: one that declares a name an earlier entry
-    /// or a test file declares in the same module ('main', for two binaries
-    /// of one module), and one that starts with statements where there is
-    /// another, as a program has one such file (S2008).
-    static fn apart(_ entries: SourceFile[], _ tests: SourceFile[]) -> Set<String> {
-        var alone = Set<String>()
-        if entries.isEmpty {
+    /// The binaries, by their places, that cannot be in one program with the
+    /// others and the tests: one that declares a name an earlier one or a
+    /// test file declares in the same module ('main', for two binaries of
+    /// one module), and one whose entry, its first file, starts with
+    /// statements where there is another, as a program has one such file
+    /// (S2008). A file two binaries have is in the program once.
+    static fn apart(_ binaries: SourceFile[][], _ tests: SourceFile[]) -> Set<Int> {
+        var alone = Set<Int>()
+        if binaries.isEmpty {
             return alone
         }
 
-        let modules = Set(entries.map { $0.moduleName ?? Compilation.impliedEntryModule })
+        var modules = Set<String>()
+        for trees in binaries {
+            for (j, tree) in trees.enumerated() {
+                modules.insert(tree.moduleName ?? (j == 0 ? Compilation.impliedEntryModule : ""))
+            }
+        }
+
         var taken = Compilation.declaredNames(tests.filter { modules.contains($0.header.moduleName ?? "") }, extensions: false)
-        for entry in entries {
-            let names = Compilation.declaredNames([entry], extensions: false)
-            let statements = CompilationUnitSyntax.cast(entry.root).map { Compilation.firstTopLevelStatement($0) != none } ?? false
-            if statements && entries.count > 1 || !names.isDisjoint(with: taken) {
-                alone.insert(entry.path)
+        var placed = Set<String>()
+        for (i, trees) in binaries.enumerated() {
+            let names = Compilation.declaredNames(trees.filter { !placed.contains($0.path) }, extensions: false)
+            let statements = CompilationUnitSyntax.cast(trees[0].root).map { Compilation.firstTopLevelStatement($0) != none } ?? false
+            if statements && binaries.count > 1 || !names.isDisjoint(with: taken) {
+                alone.insert(i)
                 continue
             }
 
             taken = taken.union(names)
+            for tree in trees {
+                placed.insert(tree.path)
+            }
         }
 
         return alone

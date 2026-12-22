@@ -110,12 +110,12 @@ struct LanguageProjects {
                 File.exists(path) ? SourceFile(deferred: path, Library.source(path), PackageGenerators.optionsFor(graph, own, false)) : none
             }
 
-            // A file compiled on its own with the package's library: a
-            // binary's entry, or a file outside every package that the
+            // A file compiled with the package's library: a binary's entry,
+            // with the binary's other files, or a file outside every package that the
             // editor has read with this one, as 'sable repl' in it reads an
             // entry (#1215).
-            let withLibrary = { (label: String, path: String) in
-                let files = member.librarySources().map { LanguageProjectFile($0, project.features, attributes.types, attributes.members) }
+            let withLibrary = { (label: String, path: String, others: String[]) in
+                let files = [others, member.librarySources()].flatMap({ $0 }).map { LanguageProjectFile($0, project.features, attributes.types, attributes.members) }
                 let library = Set(files.map { LspWorkspace.fullPath($0.path) })
                 let alone = LanguageProject("\(name) \(label)", path, project.features, [files, dependencies].flatMap { $0 })
                 alone.lints = project.lints
@@ -131,16 +131,44 @@ struct LanguageProjects {
                 return alone
             }
 
-            project.scratch = { path in withLibrary(Path.fileName(path), path) }
-            let bins = member.bins
-            let alone = bins.isEmpty ? Set<String>() : PackageLints.apart(bins.compactMap { read($0.path) }, PackageBuilder.testFiles(member).compactMap { read($0) })
-            for bin in bins {
-                if !alone.contains(bin.path) {
+            project.scratch = { path in withLibrary(Path.fileName(path), path, []) }
+            let bins = member.bins.filter { File.exists($0.path) }
+            let alone = bins.isEmpty ? Set<Int>() : PackageLints.apart(bins.map { $0.sources.compactMap { read($0) } }, PackageBuilder.testFiles(member).compactMap { read($0) })
+            // A file is of the project it is linted in (PackageLints.of):
+            // the package's, where a binary in that has it, else the first
+            // binary's.
+            var placed = Set<String>()
+            for (i, bin) in bins.enumerated() {
+                if !alone.contains(i) {
+                    placed.formUnion(Set(bin.others))
+                }
+            }
+
+            for (i, bin) in bins.enumerated() {
+                if !alone.contains(i) {
                     continue
                 }
 
-                project.apart.append(bin.path)
-                projects.append(withLibrary(bin.name, bin.path))
+                let binary = withLibrary(bin.name, bin.path, bin.others)
+                if !bin.others.isEmpty && placed.isDisjoint(with: Set(bin.others)) {
+                    binary.claims = Path.directory(bin.path)
+                }
+
+                for file in bin.sources {
+                    if !placed.contains(file) {
+                        project.apart.append(file)
+                    }
+                }
+
+                // Another binary of its folder uses what its files declare.
+                for (j, other) in bins.enumerated() {
+                    if j != i && !Set(other.others).isDisjoint(with: Set(bin.others)) {
+                        binary.apart.append(other.path)
+                    }
+                }
+
+                placed.formUnion(Set(bin.others))
+                projects.append(binary)
             }
 
             let generators = Path.join(member.directory, SourceGenerators.directoryName)

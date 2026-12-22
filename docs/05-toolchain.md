@@ -50,7 +50,8 @@ sable <name> [args...]             a package's command: runs sable-<name> (below
 
 **A program's entry file.** `sable run file.sb` and `sable build file.sb`
 take one file as the program's entry file; in a package it is `src/main.sb`,
-or an `.executable`'s `path:`. The entry file may start with statements
+an `.executable`'s `path:`, or one under `src/bin/`, and the program may have
+other files with it (§5.2.2). The entry file may start with statements
 rather than a `main` (docs/01 §1.7, #845): its top-level statements, in
 order, are the program's `main`, and with no `module` line it is in the
 module `Main`. A file holding only `print("hello")` is a program `sable run`
@@ -128,7 +129,9 @@ given another meaning is, and is said in the release's notes. The types:
 module of the library, and the modules its files import, as a build with
 those features resolves them for this machine, those that one it imports
 hands on with `public import` among them, by name. A binary among a
-member's `targets` has its entry file's `module` and `imports`. What a
+member's `targets` has the `files` of its program (#1423, §5.2.2), the entry
+first, that file's `module`, and as `imports` the modules they import but
+their own. What a
 source generator writes is not read.
 
 At a workspace's root, a member that no command can work on (§5.2.3) is
@@ -918,6 +921,26 @@ let manifest = Package {
   optionally `org/name`. No part is a name Windows keeps for a device (`con`,
   `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`), which no directory can
   have there, nor is it `self`, whose module would be the keyword `Self`.
+- `targets:` are the library and the executables. With none, `src/lib.sb` is
+  the library's root, `src/main.sb` an executable with the package's name,
+  and each `src/bin/<name>.sb` and `src/bin/<name>/main.sb` one called
+  `<name>`.
+- An executable's program is its entry file and every other `.sb` file of
+  the entry's folder and below (#1423): `.executable("app", path:
+  "cli/main.sb")` is `cli/**/*.sb`, and `src/bin/app/main.sb` is
+  `src/bin/app/**/*.sb`. They are the executable's alone, not the library's,
+  which cannot use them, and every command takes them so: `build`, `check`,
+  `lint`, `fix`, `doc`, `test --affected`, `tree --json` and the language
+  server. The folder counts where it is one of the executable's own: an
+  entry directly in `src/`, in `src/bin/`, in the package's directory or
+  another that holds these, or anywhere under `tests/` or `benches/` or
+  outside the package, is a program of that one file. A folder inside it
+  with a `package.sb` or a `workspace.sb` is another package's.
+- Executables may share a folder: with `tools/one.sb` and `tools/two.sb`
+  both entries, each program is its entry and the folder's files that are no
+  executable's entry, so what they share is compiled into each. Where one's
+  folder is inside another's (`cli/main.sb` and `cli/admin/main.sb`), the
+  files in it are the inner one's.
 - There is no `module` line: each manifest is a module of its own, so the
   manifests of a workspace's members never clash, and no package's code can
   see one.

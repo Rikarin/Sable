@@ -31,7 +31,20 @@ final class LocalPackage {
             throw .manifest([ManifestError(file: manifest.file, line: 0, key: "package", message: "this is a virtual workspace manifest, not a package")])
         }
 
-        return LocalPackage(directory, manifest)
+        // The manifest's own names are read as unlike (Manifest); those
+        // found by their places are compared here.
+        let made = LocalPackage(directory, manifest)
+        if manifest.bins.isEmpty {
+            let bins = made.binaryEntries
+            for (i, bin) in bins.enumerated() {
+                if let other = bins[0..<i].first(where: { $0.name == bin.name }) {
+                    let places = [other.path, bin.path].map { Workspace.relativePath($0, made.directory) }
+                    throw .manifest([ManifestError(file: manifest.file, line: 0, key: "targets", message: "two executables are called '\(bin.name)': \(places[0]) and \(places[1])")])
+                }
+            }
+        }
+
+        return made
     }
 
     var name: String => manifest.pkg!.name
@@ -81,8 +94,18 @@ final class LocalPackage {
     }
 
     /// The binaries: the '[[bin]]' tables, else 'src/main.sb' (named for the
-    /// package) and each 'src/bin/*.sb'.
+    /// package), each 'src/bin/*.sb' and each 'src/bin/<name>/main.sb'; with
+    /// the files of their folders (BinaryFolders).
     var bins: BinTarget[] {
+        get {
+            let entries = binaryEntries
+            let folders = BinaryFolders(directory, entries, libraryFile)
+            return entries.enumerated().map { (i, bin) in BinTarget(name: bin.name, path: bin.path, others: folders.others(i)) }
+        }
+    }
+
+    /// The binaries by their entry files alone.
+    var binaryEntries: BinTarget[] {
         get {
             if !manifest.bins.isEmpty {
                 return manifest.bins.map { BinTarget(name: $0.name, path: LocalPackage.asListed(directory, $0.path)) }
@@ -95,18 +118,17 @@ final class LocalPackage {
             }
 
             let binDirectory = Path.join(source, "bin")
-            if LocalPackage.lists(source, "bin"), let names = try? Directory.list(binDirectory) {
-                var files: String[] = []
-                for file in names {
-                    let path = Path.join(binDirectory, file)
-                    if file.hasSuffix(".sb") && File.exists(path) {
-                        files.append(path)
+            if LocalPackage.lists(source, "bin"), var names = try? Directory.list(binDirectory) {
+                names.sort()
+                for entry in names {
+                    let path = Path.join(binDirectory, entry)
+                    if Directory.exists(path) {
+                        if LocalPackage.lists(path, "main.sb") {
+                            bins.append(BinTarget(name: entry, path: Path.join(path, "main.sb")))
+                        }
+                    } else if entry.hasSuffix(".sb") {
+                        bins.append(BinTarget(name: Path.withoutExtension(entry), path: path))
                     }
-                }
-
-                files.sort()
-                for file in files {
-                    bins.append(BinTarget(name: Path.withoutExtension(Path.fileName(file)), path: file))
                 }
             }
 
@@ -120,9 +142,9 @@ final class LocalPackage {
         return parts[parts.count - 1]
     }
 
-    /// The library's files: every '.sb' under 'src/' but the binaries' entry
-    /// files and 'src/bin/', sorted, so a package of many files is compiled
-    /// the same way every time.
+    /// The library's files: every '.sb' under 'src/' but the binaries' files
+    /// (BinaryFolders) and 'src/bin/', sorted, so a package of many files is
+    /// compiled the same way every time.
     fn librarySources() -> String[] {
         let source = Path.join(directory, "src")
         var files: String[] = []
@@ -136,24 +158,14 @@ final class LocalPackage {
             }
         }
 
-        if let library = libraryFile, !files.contains(where: { FilePath($0) == FilePath(library) }), File.exists(library) {
-            files.append(library)
+        let library = libraryFile
+        if let root = library, !files.contains(where: { FilePath($0) == FilePath(root) }), File.exists(root) {
+            files.append(root)
         }
 
-        var binPaths = Set<FilePath>()
-        for bin in bins {
-            binPaths.insert(FilePath(bin.path))
-        }
-
+        let folders = BinaryFolders(directory, binaryEntries, library)
         let binDirectory = FilePath(source).appending("bin")
-        var kept: String[] = []
-        for file in files {
-            let path = FilePath(file)
-            if !binPaths.contains(path) && !path.starts(with: binDirectory) {
-                kept.append(file)
-            }
-        }
-
+        var kept = files.filter { folders.owners($0).isEmpty && !FilePath($0).starts(with: binDirectory) }
         kept.sort()
         return kept
     }
@@ -507,7 +519,7 @@ final class Workspace {
         var failed: Dictionary<String, PackageError> = [:]
         for entry in listed {
             match entry {
-                case .Usable(let member) => read[member.directory] = member
+                case .Usable(let member)   => read[member.directory] = member
                 case .Unusable(let member) => failed[member.directory] = member.isMissing ? none : member.error
             }
         }

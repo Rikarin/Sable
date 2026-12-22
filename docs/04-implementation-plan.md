@@ -3044,8 +3044,9 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   packages), and what the target cannot do (`lto` written where the link
   takes no bitcode, `strip` and `rpath` on Windows) have no effect.
 - **Packages of many files.** A package is every `.sb` under `src/`:
-  `src/main.sb` (or `[[bin]]`, or `src/bin/*.sb`) is a binary's entry, the
-  rest is the library. A binary is compiled with its package's library and
+  `src/main.sb` (or `[[bin]]`, `src/bin/*.sb` or `src/bin/*/main.sb`) is a
+  binary's entry, whose folder's other files are the binary's where it has a
+  folder of its own (docs/05 §5.2.2), and the rest is the library. A binary is compiled with its package's library and
   every dependency's, each file parsed with its own package's features (so
   `#if feature(x)` works). `Pipeline.Compile` takes many trees, and reports
   each error against its own file. Output goes to `target/dev/` or

@@ -368,43 +368,47 @@ extension SilGen {
     /// which the initialiser hands the runtime to run as the program ends
     /// (sable_global_at_exit), the last set up first.
     fn lowerFirstUseInitialisers() {
-        let unitType = FunctionType([], .unit)
         for global in firstUseGlobals {
-            guard let initial = global.model.getFieldInitializer(global.field), let container = global.field.containingSymbol,
-                let declared = globalsByField[global.field] else {
-                continue
-            }
+            lowerFirstUse(global)
+        }
+    }
 
-            let target = BoundFieldAccess(initial.syntax, none, global.field)
-            let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
-            let own = SilFunction(SilGen.globalInitPrefix + global.name, unitType)
-            FunctionLowering(self, .synthesized(SilGen.globalInitPrefix + global.name, container), own, textOf(global.model.tree), .empty)
-                .lower(BoundBlock(initial.syntax, [], [assignment]))
-            own.removeUnreachableBlocks()
-            makeImmortal(own, [global.field])
-            var made = [own]
-            if !declared.type.isTrivial && !global.field.isImmortal {
-                let teardown = SilFunction(SilGen.globalDeinitPrefix + global.name, unitType)
-                let entry = teardown.addBlock()
-                _ = entry.append(DestroyAddrInst(entry.append(GlobalAddrInst(declared.name, declared.type))))
-                _ = entry.append(ReturnInst(none))
-                made.append(teardown)
-                for block in own.blocks {
-                    guard let returned = block.instructions.last as? ReturnInst else {
-                        continue
-                    }
+    fn lowerFirstUse(_ global: (field: FieldSymbol, name: String, model: SemanticModel)) {
+        let unitType = FunctionType([], .unit)
+        guard let initial = global.model.getFieldInitializer(global.field), let container = global.field.containingSymbol,
+            let declared = globalsByField[global.field] else {
+            return
+        }
 
-                    block.instructions.removeLast()
-                    _ = block.append(BuiltinInst(SilBuiltins.globalAtExit, .unit, [block.append(FunctionRefInst(teardown.name, unitType))]))
-                    _ = block.append(returned)
+        let target = BoundFieldAccess(initial.syntax, none, global.field)
+        let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
+        let own = SilFunction(SilGen.globalInitPrefix + global.name, unitType)
+        FunctionLowering(self, .synthesized(SilGen.globalInitPrefix + global.name, container), own, textOf(global.model.tree), .empty)
+            .lower(BoundBlock(initial.syntax, [], [assignment]))
+        own.removeUnreachableBlocks()
+        makeImmortal(own, [global.field])
+        var made = [own]
+        if !declared.type.isTrivial && !global.field.isImmortal {
+            let teardown = SilFunction(SilGen.globalDeinitPrefix + global.name, unitType)
+            let entry = teardown.addBlock()
+            _ = entry.append(DestroyAddrInst(entry.append(GlobalAddrInst(declared.name, declared.type))))
+            _ = entry.append(ReturnInst(none))
+            made.append(teardown)
+            for block in own.blocks {
+                guard let returned = block.instructions.last as? ReturnInst else {
+                    continue
                 }
-            }
 
-            for function in made {
-                _ = silModule.add(function)
-                if let info = silModule.unit {
-                    info.owned.insert(function.name)
-                }
+                block.instructions.removeLast()
+                _ = block.append(BuiltinInst(SilBuiltins.globalAtExit, .unit, [block.append(FunctionRefInst(teardown.name, unitType))]))
+                _ = block.append(returned)
+            }
+        }
+
+        for function in made {
+            _ = silModule.add(function)
+            if let info = silModule.unit {
+                info.owned.insert(function.name)
             }
         }
     }
@@ -443,6 +447,18 @@ extension SilGen {
         }
 
         let ordered = orderGlobals()
+        if lazyGlobals {
+            cyclicGlobals = Set()
+        } else if unit != none, let first = ordered.first(where: { cyclicGlobals.contains($0.field) }) {
+            // Each unit reads the program's own without a check, and only
+            // this one knows that one of these is checked: the whole does.
+            unsupported(first.field.declarations[0], "'\(SilGen.globalName(first.field))', whose initial value may need itself, compiled separately")
+        }
+
+        for global in ordered where cyclicGlobals.contains(global.field) {
+            silModule.lazyGlobals.insert(global.name)
+            lowerFirstUse(global)
+        }
 
         // Where the initialiser is said to be: the first global's
         // declaration, or the entry point's for a library's constant whose
@@ -456,7 +472,9 @@ extension SilGen {
         let unit = FunctionType([], .unit)
         var statements: BoundStatement[] = []
         for global in ordered {
-            if isGivenConstant(global.field) {
+            // One that may need itself is set up through its token, in place
+            // of its value: 'FunctionLowering.discarded' lowers it so.
+            if isGivenConstant(global.field) || cyclicGlobals.contains(global.field) {
                 let target = BoundFieldAccess(syntax, none, global.field)
                 statements.append(BoundExpressionStatement(syntax, BoundAssignment(syntax, target, target)))
                 continue
@@ -501,7 +519,7 @@ extension SilGen {
         initFunction.removeUnreachableBlocks()
         startGlobals(initFunction)
         var orderedFields: FieldSymbol[] = []
-        for global in ordered {
+        for global in ordered where !cyclicGlobals.contains(global.field) {
             orderedFields.append(global.field)
         }
 
@@ -514,7 +532,7 @@ extension SilGen {
         while i >= 0 {
             let global = globalsByField[ordered[i].field]!
             // An immortal global's objects are never released.
-            if !global.type.isTrivial && !ordered[i].field.isImmortal {
+            if !global.type.isTrivial && !ordered[i].field.isImmortal && !cyclicGlobals.contains(ordered[i].field) {
                 _ = entryBlock.append(DestroyAddrInst(entryBlock.append(GlobalAddrInst(global.name, global.type))))
             }
 
@@ -1001,6 +1019,11 @@ extension SilGen {
             }
 
             all.append(contentsOf: owner.typeParameters)
+        }
+
+        // The class it is called on, where it gives an object of that.
+        if let own = symbol.dynamicSelf {
+            all.append(own)
         }
 
         // A subscript's accessor, its subscript's own: 'subscript<K>' (#1124).

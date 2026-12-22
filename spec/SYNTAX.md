@@ -195,9 +195,13 @@ is loaded, before C first calls into it, in the same order, the library's own
 package last (#1149). Reading one
 costs nothing but the read, but for a dependency's compiled apart, which
 checks first that it was set up. Two that need each other have
-no order, which is an error (S3411). A call through a protocol, or of a method
-subclasses override, may go to any of the program's types: what their own
-members read comes first too, where that leaves an order. For a value worked
+no order, which is an error (S3411). A call through a protocol, of a method
+subclasses override or of a closure counts for what it is known to reach: by
+the type of the value, or of what a global `let` holds. Where it is not known,
+it may go to any of the program's types: what their own members read comes
+first too, where that leaves an order; where it does not, the global is set up
+when it is first reached, and reading it while its own initial value is being
+worked out traps rather than giving nothing. For a value worked
 out when it is first asked for, a type has `lazy` properties (§13).
 
 The standard library's are the exception, as Swift's globals are: each is

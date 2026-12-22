@@ -249,6 +249,104 @@ fn linkedSourcesFollowAnyOfTheirs() {
     expect(own.isCancellationRequested)
 }
 
+// How many objects there are more, once the body has run so many times.
+fn left(after rounds: Int, _ body: () -> Void) -> Int {
+    body()
+    let before = MemoryStatistics.current().liveObjects
+    for _ in 0..<rounds {
+        body()
+    }
+
+    return MemoryStatistics.current().liveObjects - before
+}
+
+// Linked again and again to tokens that live on, whatever becomes of the
+// source, it leaves nothing with them (#1643). Tests run beside this one:
+// far fewer than one object a round is none.
+@test
+fn aLinkedSourceLeavesNothingWithItsParents() {
+    let a = CancellationTokenSource()
+    let b = CancellationTokenSource()
+    let rounds = 100000
+    let dropped = left(after: rounds) { _ = CancellationTokenSource.linked([a.token]) }
+    let droppedOfTwo = left(after: rounds) { _ = CancellationTokenSource.linked([a.token, .never, b.token]) }
+    let cancelled = left(after: rounds) { CancellationTokenSource.linked([a.token, b.token]).cancel() }
+    let nested = left(after: rounds) {
+        let inner = CancellationTokenSource.linked([CancellationTokenSource.linked([a.token, b.token]).token])
+        expect(!inner.isCancellationRequested)
+    }
+
+    // By one of its parents, with a handler that outlives it; the other
+    // parent has nothing of it after.
+    let byParent = left(after: rounds) {
+        let c = CancellationTokenSource()
+        _ = CancellationTokenSource.linked([a.token, c.token]).token.register { }
+        c.cancel()
+    }
+
+    // A handler never undone, of a parent that goes.
+    let abandoned = left(after: rounds) {
+        let c = CancellationTokenSource()
+        let d = CancellationTokenSource()
+        _ = CancellationTokenSource.linked([c.token, d.token]).token.register { }
+    }
+
+    let already = CancellationTokenSource()
+    already.cancel()
+    let late = left(after: rounds) {
+        expect(CancellationTokenSource.linked([a.token, already.token, b.token]).isCancellationRequested)
+    }
+
+    for (what, count) in [("dropped", dropped), ("of two", droppedOfTwo), ("cancelled", cancelled), ("nested", nested), ("by a parent", byParent), ("abandoned", abandoned), ("late", late)] {
+        expect(count < rounds, "\(what): \(count) objects left")
+    }
+
+    expect(!a.isCancellationRequested && !b.isCancellationRequested)
+}
+
+@test
+fn whatWaitsOnALinkedSourceHearsOfItsParentsThoughItIsLetGoOf() {
+    let a = CancellationTokenSource()
+    let b = CancellationTokenSource()
+    let heard = Atomic(0)
+    let undone = Atomic(0)
+    _ = CancellationTokenSource.linked([a.token, b.token]).token.register { heard.add(1) }
+    let token = CancellationTokenSource.linked([a.token, b.token]).token
+    let nested = CancellationTokenSource.linked([CancellationTokenSource.linked([b.token]).token]).token
+    let registration = token.register { undone.add(1) }
+    expect(registration.unregister() && !token.isCancellationRequested)
+    b.cancel()
+    a.cancel()
+    expect(heard.load() == 1 && undone.load() == 0)
+    expect(token.isCancellationRequested && nested.isCancellationRequested)
+}
+
+// A parent cancelled as the source is let go of, or cancelled, on another
+// thread: a handler runs once, whichever comes first.
+@test
+async fn aLinkedSourceMayGoAsItsParentIsCancelled() {
+    for round in 0..<1200 {
+        let a = CancellationTokenSource()
+        let b = CancellationTokenSource()
+        let heard = Atomic(0)
+        var linked: CancellationTokenSource? = .linked([a.token, b.token])
+        if round % 3 != 0 {
+            _ = linked!.token.register { heard.add(1) }
+        }
+
+        let job = Task.spawn { a.cancel() }
+        let other = Task.spawn { b.cancel() }
+        if round % 3 == 2 {
+            linked!.cancel()
+        }
+
+        linked = none
+        await job.value
+        await other.value
+        assertEqual(heard.load(), round % 3 == 0 ? 0 : 1)
+    }
+}
+
 @test
 fn aSourceCancelsAfterADelay() async {
     let source = CancellationTokenSource()

@@ -3709,7 +3709,8 @@ from means *never*: a deadline is made with `saturatingAdding`
 and any other that is past the clock's end is the same, and a number of
 seconds read from a setting that is more than a `Duration` holds is
 `Duration.max` (`PoolOptions`, `CacheEntryOptions`). It neither traps nor
-comes at once.
+comes at once. On the wall clock, whose moments reach much further than a
+Duration, `Duration.max` from now is 292 years on.
 
 ### Dates, times and time zones
 

@@ -390,3 +390,59 @@ async fn whatTheHostWasBuiltWithIsThere() {
     expect(host.logging.minimumLevel == none)
     expect(host.configuration.value("Sable:No:Such:Key") == none)
 }
+
+// Every time the host counts, set to never, on a clock whose end is nearer
+// than the 292 years of a Duration (#1643): nothing comes, and nothing
+// stops the program.
+@test
+fn aTimeOfDurationMaxIsNever() async throws {
+    let clock = TestClock(at: UtcDateTime.fromUnix(Int.max - 1000))
+    let record = Record()
+    let checks = HealthChecks()
+    let builder = quietBuilder(FakeHostClock())
+    builder.clock = HostClock(clock)
+    builder.options.startupTimeout = .max
+    builder.options.shutdownTimeout = .max
+    builder.services.add("a", Recorded("a", record))
+    builder.services.addRecurring(every: .max) { _cancellation in record.add("due") }
+    builder.services.addHealthChecks(checks, publishers: [ClosureHealthCheckPublisher { _report in record.add("published") }], options: HealthCheckPublishing(delay: .max, period: .max))
+    builder.services.addWorker("sleeper") { context, cancellation in
+        try await context.sleep(for: .max, cancellation: cancellation)
+        record.add("slept")
+    }
+
+    let stop = Promise<Bool, Never>()
+    builder.services.addWorker("slow") { _context, cancellation in
+        _ = await cancellation.cancellationRequested()
+        record.add("asked")
+        _ = await stop.value()
+    }
+
+    let host = try await builder.build()
+    let running = Task.spawn { await outcome(host) }
+    await record.awaitLine("run-a")
+    // The job's, the publisher's and the worker's.
+    try await clock.waitForSleepers(3)
+    await clock.advance(by: .seconds(500))
+    host.lifetime.requestStop()
+    await record.awaitLine("asked")
+    await clock.advance(by: .seconds(400))
+    expect(!host.lifetime.stopped.isCancellationRequested)
+    stop.succeed(true)
+    assertEqual(await running.value, "")
+    expect(record.count("due") == 0 && record.count("published") == 0 && record.count("slept") == 0)
+}
+
+// The host's own clock, asked to sleep for longer than a Duration holds, or
+// until a time long past.
+@test
+fn theSystemsClockSleepsUntilAnyTime() async {
+    let sleeper = Task.spawn { (try? await HostClock.system.sleep(until: .fromUnix(.max))) == none }
+    let forever = Task.spawn { (try? await HostClock.system.sleep(for: .max)) == none }
+    await Task.settle()
+    sleeper.cancel()
+    forever.cancel()
+    expect(await sleeper.value)
+    expect(await forever.value)
+    expect((try? await HostClock.system.sleep(until: .fromUnix(.min))) != none)
+}

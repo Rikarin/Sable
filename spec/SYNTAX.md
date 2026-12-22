@@ -2404,7 +2404,14 @@ expression of literals alone (`29 << 112`, `-(1 + 2)`, `~0`): the type of a
 operand of `-`, `+` or `~` the operator's. With no context they are `Int` and
 `F64`. An array literal's literals take the element type its context asks for,
 or else the type of its other elements: `[0x54, 0x5A, version]` with
-`version: U8` is a `U8` array.
+`version: U8` is a `U8` array. A dictionary literal's keys do so among
+themselves, and its values among theirs. Where every element is numbers written
+out, they are `F64` if any is a float, in whatever order: `[1, 2.5]` is an
+`F64[]`, `["a": 1, "b": 2.5]` a `[String: F64]` and `[1: "a", 2.5: "b"]` an
+`[F64: String]`. It is so, too, of numbers inside an element that is itself a
+literal, a tuple or a conditional: `[[1], [2.5]]` is an `F64[][]` and
+`[c ? 1 : 2, 2.5]` an `F64[]`. A `Set` is made from an array literal, whose
+elements are the set's: `Set<F64>([1, 2.5])`.
 
 ### Interpolation and format specs
 

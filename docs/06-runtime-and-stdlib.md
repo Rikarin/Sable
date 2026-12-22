@@ -3948,8 +3948,21 @@ console's and the kitty protocol's.
   for each signal that ends a program and has no handler of the program's
   (`Signals` keep theirs; one let go gets the runtime's again): the handler
   undoes, and sends the signal again to do what it did. SIGTSTP undoes, stops,
-  and on going on puts raw mode back. On Windows the console handler does it
-  for Ctrl+C and Ctrl+Break the program does not catch.
+  and on going on does it all again. On Windows the console handler does it
+  for Ctrl+C, Ctrl+Break and the window closed that the program does not
+  catch, and an unhandled exception's filter for a crash.
+- **What a package does to the terminal** in ways `Console` does not know
+  (mouse reporting, bracketed paste, a keyboard protocol, a mode it sets
+  itself) it has undone the same way by `Console.restoreAtEnd`: bytes to
+  write as the program ends and as it goes on after a stop, and the terminal's
+  mode as it is then. It is data, as what undoes it may run in a signal's
+  handler on the thread that crashed: kept in a place of its own in the
+  runtime (`runtime/terminal_notes.c`: 8 notes, 512 bytes a text, each text
+  held twice so that a new one is written where no handler reads), with a
+  descriptor of its own of the terminal. Each part of a program has its own;
+  all of them, and `Console`'s, are undone in the reverse of the order they
+  were done in, once, by whoever comes first. A process forked undoes nothing
+  of its parent's.
 - **Ctrl+C** is `Signal.Interrupt` (`Console.interrupts`, in Sable.Process).
 - **Tests** run a test again under a pseudoterminal the runtime makes
   (`Runtime.ptyOpen`, `ptyAttach`), type at it and read it; Windows' ConPTY

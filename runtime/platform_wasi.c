@@ -1562,6 +1562,27 @@ static void terminal_show(int shown) {
 static void terminal_restore(void) {
 }
 
+__attribute__((unused)) static int64_t terminal_note_open(int64_t input, int64_t output) {
+    (void)input;
+    (void)output;
+    return TERMINAL_NOTE_NONE;
+}
+
+__attribute__((unused)) static bool terminal_note_write(int64_t note, const char *ending, size_t ending_length, const char *resuming,
+    size_t resuming_length) {
+    (void)note, (void)ending, (void)ending_length, (void)resuming, (void)resuming_length;
+    return true;
+}
+
+__attribute__((unused)) static bool terminal_note_is(int64_t note) {
+    (void)note;
+    return false;
+}
+
+__attribute__((unused)) static void terminal_note_close(int64_t note) {
+    (void)note;
+}
+
 __attribute__((unused)) static void terminal_watch(void) {
 }
 

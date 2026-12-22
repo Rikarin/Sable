@@ -1,0 +1,228 @@
+module TerminalRestorationTests
+
+// Console.restoreAtEnd (Sable.IO): what a program did at a terminal undone
+// however it ends. Run with
+//     tools/stdlib-coverage.sh Sable.IO
+// Each test runs itself again under a pseudoterminal (TerminalSupport).
+
+import IoSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Interop
+import Sable.Process
+import Sable.Testing
+import TerminalSupport
+
+@test
+fn whatIsNoTerminalIsRefused(temp: TemporaryFiles) throws {
+    let file = try File.open(temp.path.appending("file"), options: .writing)
+    let error = expectThrows(IoError.self) { _ = try Console.restoreAtEnd("x", output: file) }
+    let said = error!.description()
+    expect(said.contains("file") && said.contains("is none"), said)
+    file.close()
+    expectThrows(IoError.self) { _ = try Console.restoreAtEnd("x", output: file) }
+}
+
+#if !os(windows) && !os(wasi)
+// The terminal's mode, as a package sets it that does not use Console: the
+// C library's struct termios, of which 128 bytes are enough on each system.
+@extern("c", "tcgetattr")
+unsafe fn getMode(_ descriptor: CInt, _ mode: RawPtr<U8>) -> CInt
+
+@extern("c", "tcsetattr")
+unsafe fn setMode(_ descriptor: CInt, _ when: CInt, _ mode: RawPtr<U8>) -> CInt
+
+@extern("c", "cfmakeraw")
+unsafe fn makeRaw(_ mode: RawPtr<U8>)
+
+@extern("c", "fork")
+unsafe fn forkProcess() -> CInt
+
+@extern("c", "waitpid")
+unsafe fn waitProcess(_ id: CInt, _ status: Int, _ options: CInt) -> CInt
+
+fn setRaw() {
+    var mode = U8[](repeating: 0, count: 128)
+    mode.withMutablePointer { at in
+        unsafe {
+            require(getMode(0, at) == 0)
+            makeRaw(at)
+            require(setMode(0, 0, at) == 0)
+        }
+    }
+}
+
+fn overflow(_ n: Int) -> Int => n == .min ? 0 : overflow(n &+ 1) &+ 1
+
+fn count(_ text: String, in output: String) -> Int => output.split(text).count - 1
+
+// Ended in each way, the bytes are written once, the later asked for first
+// and what Console did in its place between them, and the mode is as it was,
+// though the program set it itself.
+@test(skip(if: noTerminal(), "no pseudoterminal that is a file: none on Windows, on WASI or in the interpreter"))
+fn whatWasDoneIsUndoneHoweverTheProgramEnds() async throws {
+    if isUnderTerminal() {
+        let ending = Runtime.environment("SABLE_TEST_ENDING") ?? ""
+        let first = try Console.restoreAtEnd("<never>", keepsMode: true)
+        setRaw()
+        Console.withAlternateScreen {
+            Console.withRawMode {
+                let second = try! Console.restoreAtEnd("<second>")
+                try! first.update("<first>")
+                require(first.isActive && second.isActive)
+                Console.write("ready")
+                Console.flush()
+                match ending {
+                    case "restore" => {
+                        second.restore()
+                        second.restore()
+                        require(!second.isActive && first.isActive)
+                    }
+                    case "exit"  => Runtime.exit(3)
+                    case "abort" => _ = Runtime.raiseSignal(6)
+                    case "trap"  => fatalError("on purpose")
+                    // As an error does that leaves main.
+                    case "throw"    => uncaughtError(IoError.TimedOut)
+                    case "overflow" => Console.write("\(overflow(0))")
+                    case "fault" => {
+                        unsafe {
+                            RawPtr<Int>(address: 8).store(1)
+                        }
+                    }
+                    case "term"      => _ = Runtime.raiseSignal(15)
+                    case "hangup"    => _ = Runtime.raiseSignal(1)
+                    case "interrupt" => _ = Runtime.raiseSignal(2)
+                    case _           => { }
+                }
+            }
+        }
+
+        return
+    }
+
+    let endings = [
+        ("return", 0), ("restore", 0), ("exit", 3), ("abort", 134), ("trap", 134), ("throw", 1), ("overflow", 134), ("fault", 139), ("term", 143), ("hangup", 129),
+        ("interrupt", 130),
+    ]
+    for (ending, code) in endings {
+        let run = try runUnderTerminal("TerminalRestorationTests.whatWasDoneIsUndoneHoweverTheProgramEnds", environment: ["SABLE_TEST_ENDING": ending])
+        let status = await run.finish()
+        let output = run.output
+        expect(output.contains("ready"), "\(ending): \(output:?)")
+        expect(output.contains("<second>\u{1B}[?1049l<first>"), "\(ending): \(output:?)")
+        expect(count("<second>", in: output) == 1 && count("<first>", in: output) == 1 && !output.contains("<never>"), "\(ending): \(output:?)")
+        expect(run.isCooked, ending)
+        expect(status.shellStatus == code, "\(ending): \(status.description())")
+    }
+}
+
+// Undone while it is stopped, and done again, in the order it was, as it goes
+// on.
+@test(skip(if: noTerminal(), "no pseudoterminal that is a file: none on Windows, on WASI or in the interpreter"))
+fn whatWasDoneIsUndoneWhileStoppedAndDoneAgainAfter() async throws {
+    if isUnderTerminal() {
+        let first = try Console.restoreAtEnd("<first>", resuming: "<again>", keepsMode: true)
+        setRaw()
+        let second = try Console.restoreAtEnd("<second>", resuming: "<also>")
+        Console.write("stopping")
+        Console.flush()
+        _ = Runtime.raiseSignal(Platform.os == "macos" ? 18 : 20)
+        Console.write("resumed")
+        _ = Console.readLine()
+        require(first.isActive && second.isActive)
+        return
+    }
+
+    let run = try runUnderTerminal("TerminalRestorationTests.whatWasDoneIsUndoneWhileStoppedAndDoneAgainAfter")
+    expect(run.waitFor("stopping<second><first>"), run.output)
+    // A continue sent before it has stopped is lost: sent until it goes on.
+    var isResumed = false
+    for _ in 0..<100 {
+        run.send(.Continue)
+        if run.waitFor("resumed", milliseconds: 100) {
+            isResumed = true
+            break
+        }
+    }
+
+    expect(isResumed && run.output.contains("<again><also>resumed"), run.output)
+    expect(run.isRaw)
+    run.type("\n")
+    expect((await run.finish()).success)
+    expect(count("<second>", in: run.output) == 2 && count("<first>", in: run.output) == 2, run.output)
+    expect(run.isCooked)
+}
+
+@test(skip(if: noTerminal(), "no pseudoterminal that is a file: none on Windows, on WASI or in the interpreter"))
+fn aChildForkedUndoesNothingOfItsParents() async throws {
+    if isUnderTerminal() {
+        let mine = try Console.restoreAtEnd("<mine>", keepsMode: true)
+        setRaw()
+        unsafe {
+            let child = forkProcess()
+            if child == 0 {
+                _ = Runtime.raiseSignal(15)
+            }
+
+            require(waitProcess(child, 0, 0) == child)
+        }
+
+        require(mine.isActive)
+        Console.write("child ended")
+        _ = Console.readLine()
+        return
+    }
+
+    let run = try runUnderTerminal("TerminalRestorationTests.aChildForkedUndoesNothingOfItsParents")
+    expect(run.waitFor("child ended"), run.output)
+    expect(run.isRaw && !run.output.contains("<mine>"), run.output)
+    run.type("\n")
+    expect((await run.finish()).success)
+    expect(count("<mine>", in: run.output) == 1, run.output)
+}
+
+// The terminal by its name, closed after: what is undone is written to it all
+// the same, where standard output is a file.
+@test(skip(if: noTerminal(), "no pseudoterminal that is a file: none on Windows, on WASI or in the interpreter"))
+fn theTerminalMayBeAnyFileOfItAndIsKept() async throws {
+    if isUnderTerminal() {
+        let terminal = try File.open("/dev/tty", options: .writing)
+        let undone = try Console.restoreAtEnd("<tty>", keepsMode: true, input: terminal, output: terminal)
+        terminal.close()
+        setRaw()
+        Console.write("ready")
+        Console.flush()
+        require(undone.isActive)
+        Runtime.exit(0)
+    }
+
+    let run = try runUnderTerminal("TerminalRestorationTests.theTerminalMayBeAnyFileOfItAndIsKept", controlling: true)
+    expect((await run.finish()).success)
+    expect(run.output.contains("ready<tty>"), run.output)
+    expect(run.isCooked)
+}
+
+@test(skip(if: noTerminal(), "no pseudoterminal that is a file: none on Windows, on WASI or in the interpreter"))
+fn eightPartsOfAProgramMayAskEachForAShortText() async throws {
+    if isUnderTerminal() {
+        let long = expectThrows(IoError.self) { _ = try Console.restoreAtEnd("x".repeated(513)) }
+        var asked: TerminalRestoration[] = []
+        for i in 0..<8 {
+            asked.append(try Console.restoreAtEnd("<\(i)>"))
+        }
+
+        let ninth = expectThrows(IoError.self) { _ = try Console.restoreAtEnd("") }
+        asked[3].restore()
+        asked[3] = try Console.restoreAtEnd("<again>")
+        expectThrows(IoError.self) { try asked[0].update("", resuming: "x".repeated(513)) }
+        try asked[0].update("y".repeated(512))
+        Console.write("|\(long!.description())|\(ninth!.description())|")
+        Runtime.exit(0)
+    }
+
+    let run = try runUnderTerminal("TerminalRestorationTests.eightPartsOfAProgramMayAskEachForAShortText")
+    expect((await run.finish()).success, run.output)
+    expect(run.output.contains("more than 512 bytes") && run.output.contains("more than 8 parts"), run.output)
+    expect(run.output.contains("|<again><7><6><5><4><2><1>" + "y".repeated(512)), run.output)
+}
+#endif

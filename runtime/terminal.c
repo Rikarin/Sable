@@ -35,6 +35,27 @@ void sable_terminal_show(int64_t shown) {
     terminal_show((int)shown);
 }
 
+// What is to be undone at a terminal of the program's own files however the
+// program ends (Console.restoreAtEnd): platform.h's terminal_note_open and
+// the rest. One caller at a time (Console's lock).
+int64_t sable_terminal_note_open(int64_t input, int64_t output) {
+    return terminal_note_open(input, output);
+}
+
+bool sable_terminal_note_write(int64_t note, int64_t ending, int64_t ending_length, int64_t resuming, int64_t resuming_length) {
+    return terminal_note_write(note, (const char *)(intptr_t)ending, (size_t)ending_length, (const char *)(intptr_t)resuming, (size_t)resuming_length);
+}
+
+bool sable_terminal_note_is(int64_t note) {
+    return terminal_note_is(note);
+}
+
+// What was written before is shown first.
+void sable_terminal_note_close(int64_t note) {
+    fflush(stdout);
+    terminal_note_close(note);
+}
+
 // A byte typed, within so many milliseconds, or however long for less than
 // none; or TERMINAL_ENDED, TERMINAL_NOTHING. What was written is shown
 // first.

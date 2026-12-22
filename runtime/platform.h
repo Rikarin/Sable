@@ -1241,6 +1241,21 @@ static size_t terminal_status_erasing(int lines, char *text);
 // handler.
 static void terminal_restore(void);
 
+// What else is to be undone at a terminal as the program ends, noted: bytes
+// to write to the output's, and the modes of both put back as they are now,
+// where an input is given (else -1). Of a note, an order: the later is undone
+// before the earlier, and what Console did at its place among them.
+// TERMINAL_NOTE_NONE where one is no terminal, TERMINAL_NOTE_FULL where there
+// is no place for another. One caller at a time, for all of these.
+enum { TERMINAL_NOTE_NONE = 0, TERMINAL_NOTE_FULL = -1 };
+static int64_t terminal_note_open(int64_t input, int64_t output);
+// The bytes to write as the program ends, and as it goes on after it was
+// stopped, in place of those before; false for more than there is room for.
+static bool terminal_note_write(int64_t note, const char *ending, size_t ending_length, const char *resuming, size_t resuming_length);
+// Whether it is yet to be undone; and undone now, if it is.
+static bool terminal_note_is(int64_t note);
+static void terminal_note_close(int64_t note);
+
 // The signals that would end the program watched, when there is anything to
 // undo: called where one is no longer caught.
 static void terminal_watch(void);

@@ -56,33 +56,106 @@ static void terminal_write(const char *text) {
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, (DWORD)strlen(text), &written, NULL);
 }
 
+// No signal comes between a thing's being taken to be undone and its undoing:
+// the system tells of a console's event on a thread of its own.
+typedef int TerminalHeld;
+
+static TerminalHeld terminal_hold(void) {
+    return 0;
+}
+
+static void terminal_release(TerminalHeld before) {
+    (void)before;
+}
+
+static void terminal_mode_undo(void) {
+    SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), terminal_before);
+}
+
+// The console of a note: where its bytes are written, a handle of its own, as
+// the program's may be closed and its number another's; and the modes its
+// input and output had, where they are to be put back.
+typedef struct TerminalPlace {
+    HANDLE output, input;
+    DWORD output_before, input_before;
+} TerminalPlace;
+
+static bool terminal_place_open(TerminalPlace *place, int64_t input, int64_t output) {
+    HANDLE own = GetCurrentProcess();
+    place->input = NULL;
+    if (!GetConsoleMode((HANDLE)(intptr_t)output, &place->output_before)
+        || (input >= 0 && !GetConsoleMode((HANDLE)(intptr_t)input, &place->input_before))
+        || !DuplicateHandle(own, (HANDLE)(intptr_t)output, own, &place->output, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return false;
+    }
+
+    if (input >= 0 && !DuplicateHandle(own, (HANDLE)(intptr_t)input, own, &place->input, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(place->output);
+        return false;
+    }
+
+    return true;
+}
+
+static void terminal_place_undo(TerminalPlace *place, const char *text, size_t length) {
+    // The bytes are read as escape sequences whatever the mode is now.
+    DWORD mode, written;
+    if (length > 0 && GetConsoleMode(place->output, &mode)) {
+        DWORD wanted = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        bool changed = mode != wanted && SetConsoleMode(place->output, wanted) != FALSE;
+        WriteFile(place->output, text, (DWORD)length, &written, NULL);
+        if (changed) {
+            SetConsoleMode(place->output, mode);
+        }
+    }
+
+    if (place->input != NULL) {
+        SetConsoleMode(place->output, place->output_before);
+        SetConsoleMode(place->input, place->input_before);
+    }
+}
+
+static void terminal_place_close(TerminalPlace *place) {
+    CloseHandle(place->output);
+    if (place->input != NULL) {
+        CloseHandle(place->input);
+    }
+}
+
+// Windows forks no process.
+static void terminal_own(void) {
+}
+
+#include "terminal_notes.c"
+
 static void terminal_restore(void) {
-    LONG shown = InterlockedExchange(&terminal_shown, 0);
-    if (shown & TERMINAL_ALTERNATE) {
-        terminal_write("\x1b[?1049l");
-    }
-
-    if (shown & TERMINAL_NO_CURSOR) {
-        terminal_write("\x1b[?25h");
-    }
-
+    terminal_undo_all();
     // The lines of status on standard error's console erased.
-    int lines = (int)(shown >> TERMINAL_STATUS_SHIFT);
+    int lines = (int)(InterlockedExchange(&terminal_shown, 0) >> TERMINAL_STATUS_SHIFT);
     if (lines > 0) {
         char text[32];
         DWORD written;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, (DWORD)terminal_status_erasing(lines, text), &written, NULL);
     }
+}
 
-    if (InterlockedExchange(&terminal_mode_now, 0) != 0) {
-        SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), terminal_before);
-    }
+// An exception nothing handles, which ends the program as this returns: with
+// what else was to hear of it told after.
+static LPTOP_LEVEL_EXCEPTION_FILTER terminal_next_filter;
+static volatile LONG terminal_filtering;
+
+static LONG WINAPI terminal_unhandled(EXCEPTION_POINTERS *exception) {
+    terminal_restore();
+    return terminal_next_filter != NULL ? terminal_next_filter(exception) : EXCEPTION_CONTINUE_SEARCH;
 }
 
 // The console's events are platform_process_win32.c's handler's, which puts
 // the terminal back before one that ends the program.
 static void terminal_watch(void) {
     console_events();
+    if (InterlockedExchange(&terminal_filtering, 1) == 0) {
+        terminal_next_filter = SetUnhandledExceptionFilter(terminal_unhandled);
+    }
 }
 
 static int terminal_mode(int mode) {
@@ -105,6 +178,7 @@ static int terminal_mode(int mode) {
 
     if (before == 0) {
         terminal_before = now;
+        __atomic_store_n(&terminal_mode_order, terminal_next_order(), __ATOMIC_SEQ_CST);
     }
 
     DWORD raw = (terminal_before & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
@@ -124,6 +198,7 @@ static int terminal_mode(int mode) {
 
 static void terminal_show(int shown) {
     terminal_watch();
+    terminal_order_shown(shown);
     InterlockedExchange(&terminal_shown, shown);
 }
 

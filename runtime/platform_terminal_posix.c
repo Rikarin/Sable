@@ -35,14 +35,14 @@ static pid_t terminal_owner;
 
 // A change by a program in the background would stop it (SIGTTOU), which is
 // no time for that: what it left behind is put back all the same.
-static bool terminal_apply(const struct termios *mode) {
+static bool terminal_apply(int terminal, const struct termios *mode) {
     sigset_t output, before;
     sigemptyset(&output);
     sigaddset(&output, SIGTTOU);
     pthread_sigmask(SIG_BLOCK, &output, &before);
     int done;
     // TCSANOW, as waiting for output to drain waits for who reads it.
-    while ((done = tcsetattr(STDIN_FILENO, TCSANOW, mode)) != 0 && errno == EINTR) {
+    while ((done = tcsetattr(terminal, TCSANOW, mode)) != 0 && errno == EINTR) {
     }
 
     pthread_sigmask(SIG_SETMASK, &before, NULL);
@@ -64,10 +64,9 @@ static struct termios terminal_raw(int mode) {
     return raw;
 }
 
-static void terminal_write(const char *text) {
-    size_t left = strlen(text);
+static void terminal_put(int terminal, const char *text, size_t left) {
     while (left > 0) {
-        ssize_t put = write(STDOUT_FILENO, text, left);
+        ssize_t put = write(terminal, text, left);
         if (put > 0) {
             text += put;
             left -= (size_t)put;
@@ -77,53 +76,164 @@ static void terminal_write(const char *text) {
     }
 }
 
-// What there is to undo, undone, and still noted. Safe in a signal's
-// handler; nothing in a child forked from this program.
-static void terminal_undo(void) {
-    if (terminal_owner != getpid()) {
-        return;
+static void terminal_write(const char *text) {
+    terminal_put(STDOUT_FILENO, text, strlen(text));
+}
+
+// No signal's handler runs between a thing's being taken to be undone and its
+// undoing, which it would find done; nor does a background program's write
+// stop it.
+typedef sigset_t TerminalHeld;
+
+static TerminalHeld terminal_hold(void) {
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &before);
+    return before;
+}
+
+static void terminal_release(TerminalHeld before) {
+    int error = errno;
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    errno = error;
+}
+
+static void terminal_mode_undo(void) {
+    terminal_apply(STDIN_FILENO, &terminal_before);
+}
+
+// The terminal of a note: where its bytes are written, a descriptor of its
+// own, as the program's may be closed and its number another file's; and the
+// mode it had, and had as the program was stopped, where it is to be put back.
+typedef struct TerminalPlace {
+    int output, input;
+    struct termios before, stopped;
+} TerminalPlace;
+
+static bool terminal_place_open(TerminalPlace *place, int64_t input, int64_t output) {
+    place->input = -1;
+    if (isatty((int)output) != 1 || (input >= 0 && tcgetattr((int)input, &place->before) != 0)) {
+        return false;
     }
 
-    int shown = __atomic_load_n(&terminal_shown, __ATOMIC_ACQUIRE);
-    if (shown & TERMINAL_ALTERNATE) {
-        terminal_write("\x1b[?1049l");
+    place->output = fcntl((int)output, F_DUPFD_CLOEXEC, 3);
+    if (place->output >= 0 && input >= 0) {
+        place->input = fcntl((int)input, F_DUPFD_CLOEXEC, 3);
+        place->stopped = place->before;
     }
 
-    if (shown & TERMINAL_NO_CURSOR) {
-        terminal_write("\x1b[?25h");
+    if (place->output < 0 || (input >= 0 && place->input < 0)) {
+        if (place->output >= 0) {
+            close(place->output);
+        }
+
+        return false;
     }
 
-    if (__atomic_load_n(&terminal_mode_now, __ATOMIC_ACQUIRE) != 0) {
-        terminal_apply(&terminal_before);
+    return true;
+}
+
+static void terminal_place_undo(TerminalPlace *place, const char *text, size_t length) {
+    terminal_put(place->output, text, length);
+    if (place->input >= 0) {
+        terminal_apply(place->input, &place->before);
     }
+}
+
+static void terminal_place_close(TerminalPlace *place) {
+    close(place->output);
+    if (place->input >= 0) {
+        close(place->input);
+    }
+}
+
+static void terminal_own(void);
+
+#include "terminal_notes.c"
+
+// What a parent of a fork is to undo is not its child's: forgotten there, as
+// the child begins to change its terminal itself.
+static void terminal_own(void) {
+    pid_t own = getpid();
+    if (terminal_owner != 0 && terminal_owner != own) {
+        __atomic_store_n(&terminal_mode_now, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&terminal_shown, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&terminal_readers, 0, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < TERMINAL_NOTES; i++) {
+            if (__atomic_exchange_n(&terminal_notes[i].order, 0, __ATOMIC_SEQ_CST) != 0) {
+                terminal_place_close(&terminal_notes[i].place);
+            }
+        }
+    }
+
+    terminal_owner = own;
+}
+
+// Undone while the program is stopped, and still noted; and done again after,
+// in the order it was. Safe in a signal's handler; nothing in a child forked
+// from this program.
+static void terminal_stopping(void) {
+    __atomic_add_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
+    int64_t order = INT64_MAX;
+    for (int i; (i = terminal_step(&order, true)) >= 0;) {
+        if (i < TERMINAL_NOTES) {
+            TerminalNote *note = &terminal_notes[i];
+            const TerminalTexts *texts = terminal_texts(note);
+            if (note->place.input >= 0) {
+                tcgetattr(note->place.input, &note->place.stopped);
+            }
+
+            terminal_place_undo(&note->place, texts->bytes[0], texts->length[0]);
+        } else if (i == TERMINAL_IS_MODE) {
+            terminal_mode_undo();
+        } else {
+            terminal_write(i == TERMINAL_IS_SCREEN ? "\x1b[?1049l" : "\x1b[?25h");
+        }
+    }
+
+    __atomic_sub_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
+}
+
+static void terminal_going_on(void) {
+    __atomic_add_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
+    int64_t order = 0;
+    for (int i; (i = terminal_step(&order, false)) >= 0;) {
+        if (i < TERMINAL_NOTES) {
+            TerminalNote *note = &terminal_notes[i];
+            const TerminalTexts *texts = terminal_texts(note);
+            if (note->place.input >= 0) {
+                terminal_apply(note->place.input, &note->place.stopped);
+            }
+
+            terminal_put(note->place.output, texts->bytes[1], texts->length[1]);
+        } else if (i == TERMINAL_IS_MODE) {
+            struct termios raw = terminal_raw(__atomic_load_n(&terminal_mode_now, __ATOMIC_ACQUIRE));
+            terminal_apply(STDIN_FILENO, &raw);
+        } else {
+            terminal_write(i == TERMINAL_IS_SCREEN ? "\x1b[?1049h" : "\x1b[?25l");
+        }
+    }
+
+    __atomic_sub_fetch(&terminal_readers, 1, __ATOMIC_SEQ_CST);
 }
 
 // The lines of status on standard error's terminal erased, as the program
 // ends: not as it is stopped, when they stay as they are drawn.
 static void terminal_erase_status(int shown) {
     int lines = shown >> TERMINAL_STATUS_SHIFT;
-    if (lines <= 0 || terminal_owner != getpid()) {
+    if (lines <= 0) {
         return;
     }
 
     char text[32];
-    const char *left = text;
-    size_t count = terminal_status_erasing(lines, text);
-    while (count > 0) {
-        ssize_t put = write(STDERR_FILENO, left, count);
-        if (put > 0) {
-            left += put;
-            count -= (size_t)put;
-        } else if (errno != EINTR) {
-            return;
-        }
-    }
+    terminal_put(STDERR_FILENO, text, terminal_status_erasing(lines, text));
 }
 
 static void terminal_restore(void) {
-    terminal_undo();
-    terminal_erase_status(__atomic_exchange_n(&terminal_shown, 0, __ATOMIC_ACQ_REL));
-    __atomic_store_n(&terminal_mode_now, 0, __ATOMIC_RELEASE);
+    if (terminal_owner == getpid()) {
+        terminal_undo_all();
+        terminal_erase_status(__atomic_exchange_n(&terminal_shown, 0, __ATOMIC_ACQ_REL));
+    }
 }
 
 // The signals that end a program, or stop it, and that a handler can do
@@ -149,7 +259,11 @@ static void on_terminal_signal(int number) {
     // Stopped: it stops here, and goes on from here, with the terminal as
     // the program had it. What was on the alternate screen is the program's
     // to draw again (SIGCONT).
-    terminal_undo();
+    bool owner = terminal_owner == getpid();
+    if (owner) {
+        terminal_stopping();
+    }
+
     sigaction(number, &nothing, &own);
     sigset_t stop, before;
     sigemptyset(&stop);
@@ -158,19 +272,8 @@ static void on_terminal_signal(int number) {
     pthread_sigmask(SIG_UNBLOCK, &stop, &before);
     pthread_sigmask(SIG_SETMASK, &before, NULL);
     sigaction(number, &own, NULL);
-    int mode = __atomic_load_n(&terminal_mode_now, __ATOMIC_ACQUIRE);
-    if (mode != 0) {
-        struct termios raw = terminal_raw(mode);
-        terminal_apply(&raw);
-    }
-
-    int shown = __atomic_load_n(&terminal_shown, __ATOMIC_ACQUIRE);
-    if (shown & TERMINAL_ALTERNATE) {
-        terminal_write("\x1b[?1049h");
-    }
-
-    if (shown & TERMINAL_NO_CURSOR) {
-        terminal_write("\x1b[?25l");
+    if (owner) {
+        terminal_going_on();
     }
 
     errno = error;
@@ -183,7 +286,7 @@ static void on_terminal_signal(int number) {
 // and SA_NODEFER on a handler the exec reset, so a program whose parent
 // caught the signal so (LLVM in the compiler) finds them on SIG_DFL.
 static void terminal_watch(void) {
-    if (__atomic_load_n(&terminal_mode_now, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&terminal_shown, __ATOMIC_ACQUIRE) == 0) {
+    if (__atomic_load_n(&terminal_mode_now, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&terminal_shown, __ATOMIC_ACQUIRE) == 0 && !terminal_noted()) {
         return;
     }
 
@@ -210,7 +313,7 @@ static int terminal_mode(int mode) {
     }
 
     if (mode == 0) {
-        bool done = terminal_apply(&terminal_before);
+        bool done = terminal_apply(STDIN_FILENO, &terminal_before);
         __atomic_store_n(&terminal_mode_now, 0, __ATOMIC_RELEASE);
         return done ? before : -1;
     }
@@ -220,11 +323,15 @@ static int terminal_mode(int mode) {
     }
 
     // Noted first: a signal from here on puts back what there was.
-    terminal_owner = getpid();
+    terminal_own();
+    if (before == 0) {
+        __atomic_store_n(&terminal_mode_order, terminal_next_order(), __ATOMIC_SEQ_CST);
+    }
+
     __atomic_store_n(&terminal_mode_now, mode, __ATOMIC_RELEASE);
     terminal_watch();
     struct termios raw = terminal_raw(mode);
-    if (!terminal_apply(&raw)) {
+    if (!terminal_apply(STDIN_FILENO, &raw)) {
         __atomic_store_n(&terminal_mode_now, before, __ATOMIC_RELEASE);
         return -1;
     }
@@ -233,7 +340,8 @@ static int terminal_mode(int mode) {
 }
 
 static void terminal_show(int shown) {
-    terminal_owner = getpid();
+    terminal_own();
+    terminal_order_shown(shown);
     __atomic_store_n(&terminal_shown, shown, __ATOMIC_RELEASE);
     terminal_watch();
 }

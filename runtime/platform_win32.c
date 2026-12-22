@@ -350,6 +350,7 @@ _Noreturn static void stop_trapped(void) {
 // with the exception's code, as Windows would end it, but before Windows
 // Error Reporting is asked to report it or show its dialog.
 static LONG WINAPI end_unreported(EXCEPTION_POINTERS *exception) {
+    terminal_restore();
     TerminateProcess(GetCurrentProcess(), (UINT)exception->ExceptionRecord->ExceptionCode);
     return EXCEPTION_EXECUTE_HANDLER;
 }

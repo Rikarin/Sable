@@ -1,0 +1,199 @@
+module QuicLimitTests
+
+// Numbers at the ends of what a variable-length integer holds, 0 and
+// 2^62 - 1 (RFC 9000 §16), in every frame a QuicEngine (Sable.Net.Quic)
+// reads: each is taken, or closes the connection with an error of the
+// transport's, and none ends the program.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicRogue
+import QuicSupport
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+let most: Int = QuicVarint.max
+
+/// An ACK of a packet and one range more, the gap before it and its
+/// length as given.
+fn ack(_ largest: Int, delay: Int = 0, gap: Int, length: Int) -> U8[] {
+    return varints([0x02], [largest, delay, 1, 0, gap, length])
+}
+
+/// A server given a client's Initial packet of the frames.
+fn serverGiven(_ frames: U8[]) -> QuicEngine {
+    let datagram = initialDatagram(destination: [1, 2, 3, 4, 5, 6, 7, 8], source: [9, 9, 9, 9], frames: frames)
+    return QuicEngine.accepting(datagram, from: clientAddress, options: QuicTestIdentity().serverOptions(), now: .origin)!
+}
+
+/// Whether an engine goes on, or closed for a fault of its peer's.
+fn isAnswered(_ engine: QuicEngine) -> Bool {
+    guard let error = engine.error else {
+        return !engine.isClosing
+    }
+
+    if case .Transport(_, _, let byPeer) = error {
+        return !byPeer
+    }
+
+    return false
+}
+
+@test(arguments: [
+    // An ACK Range whose smallest packet number is negative is a
+    // FRAME_ENCODING_ERROR (RFC 9000 §19.3.1): the gap and the length
+    // together past 2^63, each too large alone, and each one too large.
+    (QuicVarint.max, QuicVarint.max, QuicVarint.max),
+    (QuicVarint.max, QuicVarint.max, 0),
+    (QuicVarint.max, 0, QuicVarint.max),
+    (QuicVarint.max, QuicVarint.max - 1, 0),
+    (QuicVarint.max, 0, QuicVarint.max - 1),
+    (1, 0, 0),
+    (2, 0, 1),
+    (2, 1, 0),
+])
+fn anAckRangeBelowPacket0IsAFrameEncodingError(largest: Int, gap: Int, length: Int) {
+    var server = serverGiven(ack(largest, gap: gap, length: length))
+    expect(server.error?.code == QuicTransportError.frameEncodingError.code, "\(server.error:?)")
+    expect(server.poll(now: Instant.origin) != none)
+}
+
+@test
+fn anAckRangeDownToPacket0IsRead() {
+    // Well formed, so what is wrong with it is that no such packet was
+    // sent (RFC 9000 §13.1).
+    for (largest, gap, length) in [(2, 0, 0), (most, most - 2, 0), (most, 0, most - 2)] {
+        let server = serverGiven(ack(largest, gap: gap, length: length))
+        expect(server.error?.code == QuicTransportError.protocolViolation.code, "\(server.error:?)")
+    }
+}
+
+@test
+fn aClientGivenAnAckRangeBelowPacket0ClosesTheConnection() {
+    // RFC 9000 §19.3.1, in an Initial packet of the server's, whose keys
+    // anyone who saw the client's first datagram has (RFC 9001 §5.2).
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: .origin)
+    let first = client.poll(now: .origin)!
+    let frames = ack(most, gap: most, length: most)
+    var header: U8[] = [0xC3, 0, 0, 0, 1, 8]
+    header.append(contentsOf: first[15..<23])
+    header.append(contentsOf: [1, 7, 0, 0x40, U8(4 + frames.count + 16), 0, 0, 0, 0])
+    let keys = QuicPacketKeys.initial(connectionId: first[6..<14], client: false)
+    client.receive(keys.protect(header: header, numberLength: 4, packetNumber: 0, payload: frames), from: serverAddress, now: .origin)
+    expect(client.error?.code == QuicTransportError.frameEncodingError.code, "\(client.error:?)")
+}
+
+@test
+fn aListenerGivenAnAckRangeBelowPacket0GoesOn() async throws {
+    // RFC 9000 §19.3.1: the datagram is answered with CONNECTION_CLOSE, in
+    // an Initial packet, and the next client is served.
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let datagram = initialDatagram(destination: [1, 2, 3, 4, 5, 6, 7, 8], source: [9, 9, 9, 9], frames: ack(most, gap: most, length: most))
+    let answer = try require(await ask(listener, datagram))
+    expect((answer[0] & 0xF0) == 0xC0 && answer[6..<10].toArray() == [9, 9, 9, 9])
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    await connection.close(errorCode: 0)
+    listener.close()
+}
+
+/// Every way to take so many of the numbers, in order.
+fn choices(_ of: Int[], _ count: Int) -> Int[][] {
+    var all: Int[][] = [[]]
+    for _ in 0..<count {
+        var longer: Int[][] = []
+        for each in all {
+            for number in of {
+                var next = each
+                next.append(number)
+                longer.append(next)
+            }
+        }
+
+        all = longer
+    }
+
+    return all
+}
+
+@test
+fn everyFrameOfNumbersAtTheirLimitsIsTakenOrClosesTheConnection() {
+    // The frames of RFC 9000 §19 and RFC 9221 §4, by type: how many
+    // variable-length integers each has, and what comes after them.
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.maxDatagramFrameSize = 1200
+    let established = RogueClient(identity, serverOptions: options)
+    require(established.server.isEstablished)
+    let kinds: (U8, Int, U8[])[] = [
+        (0x04, 3, []), (0x05, 2, []), (0x06, 2, [1]), (0x07, 1, [1]),
+        (0x08, 1, [1]), (0x09, 1, [1]), (0x0A, 2, [1]), (0x0B, 2, [1]),
+        (0x0C, 2, [1]), (0x0D, 2, [1]), (0x0E, 3, [1]), (0x0F, 3, [1]),
+        (0x10, 1, []), (0x11, 2, []), (0x12, 1, []), (0x13, 1, []),
+        (0x14, 1, []), (0x15, 2, []), (0x16, 1, []), (0x17, 1, []),
+        (0x18, 2, joined([8], pattern(24))), (0x19, 1, []),
+        (0x1C, 3, []), (0x1D, 2, []), (0x31, 1, [1]),
+    ]
+    var count = 0
+    for (type, numbers, rest) in kinds {
+        for chosen in choices(varintLimits, numbers) {
+            var peer = established
+            peer.send(joined(varints([type], chosen), rest))
+            let closed = type == 0x1C || type == 0x1D
+            expect(closed || isAnswered(peer.server), "\(type:x) \(chosen): \(peer.server.error:?)")
+            // What is reckoned of them later: what may be sent, and when.
+            if let id = try? peer.server.openStream(bidirectional: false), let stream = id {
+                _ = try? peer.server.write(stream, pattern(3000))
+            }
+
+            peer.turn()
+            count += 1
+        }
+    }
+
+    expect(count > 1000)
+}
+
+@test
+fn everyAckOfNumbersAtTheirLimitsIsTakenOrClosesTheConnection() {
+    // ACK and ACK_ECN (RFC 9000 §19.3), in 1-RTT packets: the largest,
+    // the delay, one range more, the first's length, the gap and the
+    // length, and the counts of §19.3.2.
+    let established = RogueClient(QuicTestIdentity())
+    require(established.server.isEstablished)
+    let ends = [0, 1, most]
+    for chosen in choices(ends, 5) {
+        let numbers = [chosen[0], chosen[1], 1, chosen[2], chosen[3], chosen[4]]
+        var peer = established
+        peer.drain()
+        peer.send(varints([0x02], numbers))
+        expect(isAnswered(peer.server), "\(numbers): \(peer.server.error:?)")
+        peer.turn()
+    }
+
+    for chosen in choices(ends, 6) {
+        // Two ACKs of the first packets, the counts of one after the
+        // other's.
+        var peer = established
+        peer.drain()
+        peer.send(varints([0x03], [0, 0, 0, 0, chosen[0], chosen[1], chosen[2]]))
+        peer.server.sendSomething()
+        peer.drain()
+        peer.send(varints([0x03], [1, 0, 0, 0, chosen[3], chosen[4], chosen[5]]))
+        expect(isAnswered(peer.server), "\(chosen): \(peer.server.error:?)")
+        peer.turn()
+    }
+}
+
+extension QuicEngine {
+    /// Something to acknowledge: a byte on a new stream, if it may open
+    /// one.
+    mutating fn sendSomething() {
+        if let id = try? openStream(bidirectional: false), let stream = id {
+            _ = try? write(stream, [1])
+        }
+    }
+}

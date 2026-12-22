@@ -365,7 +365,15 @@ public final class BuildCache {
             }
 
             var fields: Dictionary<String, String> = [:]
+            var options: String[] = []
+            var dependencies: String[] = []
             for line in text.lines() {
+                if line.hasPrefix("option ") {
+                    options.append(line.slice(from: 7, to: line.count))
+                } else if line.hasPrefix("dependency ") {
+                    dependencies.append(line.slice(from: 11, to: line.count))
+                }
+
                 let bytes = line.utf8Bytes()
                 guard let equals = bytes.firstIndex(of: 0x3D), equals > 0, !line.hasPrefix("option "), !line.hasPrefix("dependency ") else {
                     continue
@@ -379,7 +387,13 @@ public final class BuildCache {
 
             let stamp = Path.join(directory, BuildCache.usedFile)
             let used = (try? File.metadata(File.exists(stamp) ? stamp : file))?.modified ?? UtcDateTime.unixEpoch
-            entries.append(CacheEntry(directory, fields["kind"] ?? "?", fields["package"] ?? "?", fields["target"] ?? "?", fields["profile"] ?? "", fields["compiler"] == identity, used, BuildCache.size(directory)))
+            var entry = CacheEntry(directory, fields["kind"] ?? "?", fields["package"] ?? "?", fields["target"] ?? "?", fields["profile"] ?? "", fields["compiler"] == identity, used, BuildCache.size(directory))
+            entry.version = fields["version"] ?? ""
+            entry.source = fields["source"] ?? ""
+            entry.options = options
+            entry.features = (fields["features"] ?? "").split(",").filter({ !$0.isEmpty }).map({ "\($0)" })
+            entry.dependencies = dependencies
+            entries.append(entry)
         }
 
         entries.sort(by: { a, b in a.lastUsed < b.lastUsed })
@@ -387,8 +401,8 @@ public final class BuildCache {
     }
 
     /// Removes the entries another compiler wrote, those no build has used
-    /// in 'days' days, and what a build that was stopped left half-made more
-    /// than an hour ago: what was removed, and how many bytes. Nothing
+    /// in 'days' days, and what a build that was stopped left half-made
+    /// (removeAbandoned): what was removed, and how many bytes. Nothing
     /// removed is lost: a build makes it again.
     public fn prune(_ days: Int) -> (removed: String[], bytes: Int) {
         let now = UtcDateTime.now()
@@ -405,10 +419,25 @@ public final class BuildCache {
             removed.append(entry.directory)
         }
 
-        for directory in interrupted(now.adding(.hours(-1))) {
-            bytes += BuildCache.size(directory)
-            BuildCache.remove(directory)
-            removed.append(directory)
+        let abandoned = removeAbandoned()
+        removed.append(contentsOf: abandoned.removed)
+        return (removed: removed, bytes: bytes + abandoned.bytes)
+    }
+
+    /// Removes the entries that builds stopped part-way were making
+    /// (AtomicDirectory.isAbandoned), which nothing would finish: what was
+    /// removed, and how many bytes. A build does so as it starts (#1414).
+    @discardable
+    public fn removeAbandoned() -> (removed: String[], bytes: Int) {
+        let now = UtcDateTime.now()
+        var removed: String[] = []
+        var bytes = 0
+        for directory in unfinished() {
+            if AtomicDirectory.isAbandoned(directory, now) {
+                bytes += BuildCache.size(directory)
+                BuildCache.remove(directory)
+                removed.append(directory)
+            }
         }
 
         return (removed: removed, bytes: bytes)
@@ -422,7 +451,7 @@ public final class BuildCache {
             doomed.append(entry.directory)
         }
 
-        for directory in interrupted(none) {
+        for directory in unfinished() {
             doomed.append(directory)
         }
 
@@ -434,9 +463,8 @@ public final class BuildCache {
         return bytes
     }
 
-    /// The entries a build was making when it stopped, last written before
-    /// 'before' (any time when none).
-    fn interrupted(_ before: UtcDateTime?) -> String[] {
+    /// The entries being made, by a build running now or one that stopped.
+    public fn unfinished() -> String[] {
         guard Directory.exists(root), let names = try? Directory.list(root) else {
             return []
         }
@@ -447,12 +475,6 @@ public final class BuildCache {
             let bytes = name.utf8Bytes()
             if bytes.count <= 32 || !String.fromUtf8Lossy(bytes[32...]).hasPrefix(AtomicDirectory.temporaryMarker) || !Directory.exists(directory) {
                 continue
-            }
-
-            if let limit = before {
-                guard let metadata = try? File.metadata(directory), metadata.modified < limit else {
-                    continue
-                }
             }
 
             found.append(directory)
@@ -504,6 +526,14 @@ public struct CacheEntry {
     public let lastUsed: UtcDateTime
     public let bytes: Int
 
+    /// What else keys it (CacheKey): what two entries that read alike may
+    /// differ by.
+    public var version: String = ""
+    public var source: String = ""
+    public var options: String[] = []
+    public var features: String[] = []
+    public var dependencies: String[] = []
+
     public init(_ directory: String, _ kind: String, _ packageName: String, _ target: String, _ profile: String, _ current: Bool, _ lastUsed: UtcDateTime, _ bytes: Int) {
         self.directory = directory
         self.kind = kind
@@ -513,5 +543,84 @@ public struct CacheEntry {
         self.current = current
         self.lastUsed = lastUsed
         self.bytes = bytes
+    }
+
+    /// What each entry is told from the others by that are the same kind of
+    /// the same package, for the same target and profile, by the same
+    /// compiler (#1412): its version, the options and flags ('-flto'), the
+    /// modules and the features that not all of them have, and where there
+    /// is none of those, its source or what it was built against. Nothing
+    /// for one that is alone.
+    public static fn details(_ entries: CacheEntry[]) -> String[][] {
+        var alike: Dictionary<String, Int[]> = [:]
+        for i in 0..<entries.count {
+            let entry = entries[i]
+            alike["\(entry.packageName)\n\(entry.kind)\n\(entry.target)\n\(entry.profile)\n\(entry.current)", default: []].append(i)
+        }
+
+        var details: String[][] = []
+        for _ in entries {
+            details.append([])
+        }
+
+        for (_, group) in alike {
+            if group.count == 1 {
+                continue
+            }
+
+            let told = group.map({ entries[$0].parts })
+            for (at, i) in group.enumerated() {
+                for part in told[at] {
+                    if !told.allSatisfy({ $0.contains(part) }) && !details[i].contains(part) {
+                        details[i].append(part)
+                    }
+                }
+            }
+
+            // Told apart by no more than what one of them lacks, or by none.
+            let before = details
+            for i in group {
+                let rest = group.filter({ $0 != i && before[$0] == before[i] })
+                if rest.isEmpty {
+                    continue
+                }
+
+                if rest.contains(where: { entries[$0].source != entries[i].source }) {
+                    details[i].append("source \(CacheEntry.short(entries[i].source))")
+                } else if rest.contains(where: { entries[$0].dependencies != entries[i].dependencies }) {
+                    details[i].append("built on \(CacheEntry.short(CacheKey.checksum(entries[i].dependencies.joined(separator: "\n"))))")
+                }
+            }
+        }
+
+        return details
+    }
+
+    /// What it was made with, each part on its own: the version, each flag,
+    /// each module, each other option, each feature.
+    var parts: String[] {
+        get {
+            var parts = [version]
+            for option in options {
+                guard let (name, value) = option.splitOnce("=") else {
+                    parts.append(option)
+                    continue
+                }
+
+                match name {
+                    case "flags", "clang" => parts.append(contentsOf: value.split(" ").filter({ !$0.isEmpty }).map({ "\($0)" }))
+                    case "modules"        => parts.append(contentsOf: value.split(",").filter({ !$0.isEmpty }).map({ "\($0)" }))
+                    default               => parts.append("\(name) \(CacheEntry.short("\(value)"))")
+                }
+            }
+
+            parts.append(contentsOf: features.map({ "feature \($0)" }))
+            return parts
+        }
+    }
+
+    /// The start of a hash, which tells it from others; any other text whole.
+    static fn short(_ text: String) -> String {
+        return text.utf8Count == 64 && text.allSatisfy({ $0.isAsciiHexDigit }) ? text.slice(from: 0, to: 8) : text
     }
 }

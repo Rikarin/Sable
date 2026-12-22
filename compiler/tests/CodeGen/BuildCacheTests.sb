@@ -201,22 +201,35 @@ fn pruneRemovesWhatNoBuildUsedAndWhatAStoppedBuildLeft() throws {
         let now = UtcDateTime.now()
         try File.setModified(Path.join(stale, ".used"), now.adding(.days(-40)))
 
-        // A build stopped half-way through making an entry, two hours ago.
-        let interrupted = AtomicDirectory.temporaryFor(Path.join(root, cacheKeyFor(cache, "stopped").hash))
+        // A build stopped half-way through making an entry: its process is
+        // gone (no system has one of this identifier).
+        let stopped = Path.join(root, cacheKeyFor(cache, "stopped").hash)
+        let interrupted = stopped + "\(AtomicDirectory.temporaryMarker)2147483646-0123"
         try Directory.create(interrupted)
-        try File.setModified(interrupted, now.adding(.hours(-2)))
+        try File.write(Path.join(interrupted, "half.o"), "half")
+
+        // One whose process is there, two days ago: its identifier is
+        // another process's now. And one a build is making.
+        let old = AtomicDirectory.temporaryFor(stopped)
+        try Directory.create(old)
+        try File.setModified(old, now.adding(.days(-2)))
+        let making = AtomicDirectory.temporaryFor(stopped)
+        try Directory.create(making)
+        expect(ordinalSorted(cache.unfinished()) == ordinalSorted([interrupted, old, making]))
 
         // And a fetched package, which is the package cache's to collect.
         let fetched = Path.join(root, "numbers-1.0.0")
         try Directory.create(fetched)
 
         let (removed, _) = cache.prune(30)
-        expect(ordinalSorted(removed) == ordinalSorted([stale, interrupted]), "\(removed)")
+        expect(ordinalSorted(removed) == ordinalSorted([stale, interrupted, old]), "\(removed)")
         expect(Directory.exists(used))
         expect(Directory.exists(fetched))
+        expect(cache.unfinished() == [making])
 
         expect(cache.clean() > 0)
         expect(cache.entries().isEmpty)
+        expect(cache.unfinished().isEmpty)
         expect(Directory.exists(fetched))
     })
 }
@@ -365,4 +378,30 @@ fn theRuntimesArchiveHoldsItsObjects() throws {
         expect(runtime.result.succeeded, runtime.result.output)
         expect(!NativeBuild.isShort(runtime.archive, runtime.objects))
     })
+}
+
+fn keyedEntry(_ profile: String, _ options: String[], features: String[] = [], source: String = "a", version: String = "1") -> CacheEntry {
+    var entry = CacheEntry("d", "runtime", "sable-runtime", "t", profile, true, .unixEpoch, 1)
+    entry.version = version
+    entry.source = source
+    entry.options = options
+    entry.features = features
+    return entry
+}
+
+/// Entries that read alike are told apart by what not all of them have, and
+/// one that is alone, or of another profile, by nothing (#1412).
+@test
+fn whatEntriesThatReadAlikeDifferByIsTold() {
+    let dev = keyedEntry("dev", ["flags=-O0"])
+    let plain = keyedEntry("release", ["flags=-O2 -falign-loops=32"])
+    let lto = keyedEntry("release", ["flags=-O2 -falign-loops=32 -flto"])
+    expect(CacheEntry.details([dev, plain]) == [[], []])
+    expect(CacheEntry.details([dev, plain, lto]) == [[], [], ["-flto"]])
+
+    let core = keyedEntry("dev", ["modules=Sable.Core,Sable.Text"], features: ["fast"])
+    let whole = keyedEntry("dev", ["modules=Sable.Core"], source: "b")
+    expect(CacheEntry.details([core, whole]) == [["Sable.Text", "feature fast"], []])
+    expect(CacheEntry.details([whole, keyedEntry("dev", ["modules=Sable.Core"])]) == [["source b"], ["source a"]])
+    expect(CacheEntry.details([keyedEntry("dev", []), keyedEntry("dev", [], version: "2")]) == [["1"], ["2"]])
 }

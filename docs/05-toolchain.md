@@ -105,7 +105,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
 | `target` | `target list` | `triple`, `release` (null for a sysroot no pin names), `state` (`installed`, `not installed`, `another sysroot`, `provided`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
-| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `directory` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `directory` |
 | `lint` | `lint --list` | `name`, `level` (the default), `code`, `description` |
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
@@ -3387,11 +3387,17 @@ and the first to rename keeps it. A unit whose archive does not link, or
 whose `.abi` disagrees with the program's, makes the build compile the
 program whole, as with any unit.
 
-`sable cache list` shows the entries with the fetched packages; `sable cache
+`sable cache list` shows the entries with the fetched packages, each with the
+profile it was made for (the runtime's too), and where two are of the same
+package, target and profile, what tells each from the others: a version, a
+flag, a module, a feature, as in `(release, -flto)` (#1412). `sable cache
 prune [--max-age <days>]` removes the entries another build of the compiler
 wrote, and its records that a library checks cleanly (below), the entries,
 packages and evaluated manifests no build has used in that many days
-(default 30), and what an interrupted build left half-made; `sable cache
+(default 30), and what an interrupted build left half-made: a
+`<hash>.tmp-<pid>-…` directory whose process is gone, or that is older than
+a day. A build removes those too as it starts, and `sable cache list` counts
+what is unfinished, being made or left, in its last line (#1414); `sable cache
 clean` removes everything, the records too. `sable cache warm [--target <triple>]
 [--profile dev|release]` makes the entries a build for that target and
 profile needs now: the runtime, and the standard library alone and with each

@@ -71,7 +71,8 @@ struct CacheCommand {
 
         let cache = BuildCache.standard
         let entries = cache.entries()
-        for entry in entries {
+        let details = CacheEntry.details(entries)
+        for (i, entry) in entries.enumerated() {
             if json {
                 let line = JsonLine()
                 line.string("type", "buildEntry")
@@ -81,6 +82,7 @@ struct CacheCommand {
                 line.string("kind", entry.kind)
                 line.string("target", entry.target)
                 PackageOperations.optional(line, "profile", entry.profile.isEmpty ? none : entry.profile)
+                PackageOperations.optional(line, "detail", details[i].isEmpty ? none : details[i].joined(separator: ", "))
                 line.number("bytes", entry.bytes)
                 line.string("lastUsed", entry.lastUsed.iso8601())
                 line.boolean("current", entry.current)
@@ -88,7 +90,12 @@ struct CacheCommand {
                 continue
             }
 
-            let what = "\(entry.packageName) \(entry.kind) for \(entry.target)\(entry.profile.isEmpty ? "" : " (\(entry.profile))")"
+            var said = details[i]
+            if !entry.profile.isEmpty {
+                said.insert(entry.profile, at: 0)
+            }
+
+            let what = "\(entry.packageName) \(entry.kind) for \(entry.target)\(said.isEmpty ? "" : " (\(said.joined(separator: ", ")))")"
             Lines.out("\(Path.fileName(entry.directory))  \(CacheCommand.padRight(what, 60)) \(CacheCommand.padLeft(CacheCommand.describe(entry.bytes), 10))  used \(CacheCommand.date(entry.lastUsed))\(entry.current ? "" : "  (another compiler's)")")
         }
 
@@ -102,6 +109,13 @@ struct CacheCommand {
             entryBytes += entry.bytes
         }
 
+        // What builds running now are making, or stopped ones left.
+        let unfinished = cache.unfinished()
+        var unfinishedBytes = 0
+        for directory in unfinished {
+            unfinishedBytes += BuildCache.size(directory)
+        }
+
         if json {
             let line = JsonLine()
             line.string("type", "cacheSummary")
@@ -109,12 +123,14 @@ struct CacheCommand {
             line.number("packageBytes", packageBytes)
             line.number("buildEntries", entries.count)
             line.number("buildBytes", entryBytes)
+            line.number("unfinishedEntries", unfinished.count)
+            line.number("unfinishedBytes", unfinishedBytes)
             line.string("directory", PackageEnvironment.cacheDirectory)
             Lines.out(line.build())
             return 0
         }
 
-        Lines.out("\(packages.count) package(s), \(CacheCommand.describe(packageBytes)); \(entries.count) build entr\(entries.count == 1 ? "y" : "ies"), \(CacheCommand.describe(entryBytes)); in \(PackageEnvironment.cacheDirectory)")
+        Lines.out("\(packages.count) package(s), \(CacheCommand.describe(packageBytes)); \(entries.count) build entr\(entries.count == 1 ? "y" : "ies"), \(CacheCommand.describe(entryBytes))\(unfinished.isEmpty ? "" : "; \(unfinished.count) unfinished, \(CacheCommand.describe(unfinishedBytes))"); in \(PackageEnvironment.cacheDirectory)")
         return 0
     }
 
@@ -292,7 +308,6 @@ struct CacheCommand {
     static fn collect(_ days: Int) -> (removed: String[], bytes: Int) {
         let now = UtcDateTime.now()
         let cutoff = now.adding(.days(-days))
-        let hourAgo = now.adding(.hours(-1))
         var removed: String[] = []
         var bytes = 0
         let root = PackageEnvironment.cacheDirectory
@@ -303,9 +318,7 @@ struct CacheCommand {
                     continue
                 }
 
-                let written = (try? File.metadata(directory))?.modified ?? now
-                let interrupted = name.contains(AtomicDirectory.temporaryMarker) && written < hourAgo
-                if interrupted || File.exists(Path.join(directory, SourceStore.checksumFile)) && CacheCommand.lastUsed(directory) < cutoff {
+                if AtomicDirectory.isAbandoned(directory, now) || File.exists(Path.join(directory, SourceStore.checksumFile)) && CacheCommand.lastUsed(directory) < cutoff {
                     bytes += BuildCache.size(directory)
                     _ = try? Directory.remove(directory, recursive: true)
                     removed.append(directory)

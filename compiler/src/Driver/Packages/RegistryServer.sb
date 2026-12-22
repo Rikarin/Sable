@@ -132,8 +132,8 @@ struct RegistryServer {
     /// standard output. At port 0, at a port the system chooses, which the
     /// line saying it serves names.
     static fn serve(_ root: String, _ address: String) throws(PackageError) {
-        guard let port = RegistryServer.portOf(address) else {
-            throw PackageError("'\(address)' is not an address to listen at: http://127.0.0.1:<port>/")
+        guard let (url, endpoint) = RegistryServer.listening(address) else {
+            throw PackageError("'\(address)' is not an address to listen at: http://127.0.0.1:<port>/, another address of this machine's (http://[::1]:<port>/) or, for every one it has, http://0.0.0.0:<port>/")
         }
 
         do {
@@ -142,9 +142,7 @@ struct RegistryServer {
             throw PackageError("\(root): \(error)")
         }
 
-        let host = RegistryServer.hostOf(address)
-        let basePath = RegistryServer.basePathOf(address)
-        let endpoint = host == "127.0.0.1" || host == "localhost" ? .loopback(port: port) : ServerEndpoint.any(port: port)
+        let basePath = RegistryServer.unescape(url.path)
         let failure: String? = Thread.blockOn {
             let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { request in
                 let reply = await RegistryServer.handle(root, basePath, request)
@@ -160,7 +158,7 @@ struct RegistryServer {
             }
 
             // Port 0 is one the system chose: the address said is the one served.
-            let bound = port == 0 ? address.replacing("://\(host):0", with: "://\(host):\(server.ports.first ?? 0)") : address
+            let bound = url.port == 0 ? "http://\(url.hostname):\(server.ports.first ?? 0)\(url.path)" : address
             Lines.error("     Serving the registry in \(root) at \(bound)")
             do {
                 try await server.run(cancellation: .never)
@@ -176,54 +174,25 @@ struct RegistryServer {
         }
     }
 
-    static fn hostOf(_ address: String) -> String {
-        var rest = address
-        if let (_, after) = rest.splitOnce(":"), rest.hasPrefix("http") {
-            rest = String(after.dropFirst(2))
-        }
-
-        if let (before, _) = rest.splitOnce("/") {
-            rest = before
-        }
-
-        if let (before, _) = rest.splitOnce(":") {
-            rest = before
-        }
-
-        return rest
-    }
-
-    /// The path the address serves under, '/' and the path's own:
-    /// '/' for 'http://127.0.0.1:8742/', '/sable/' for
-    /// 'http://127.0.0.1:8742/sable/'.
-    static fn basePathOf(_ address: String) -> String {
-        var rest = address
-        if address.hasPrefix("http://") {
-            rest = String(address.dropFirst(7))
-        }
-
-        guard let (_, after) = rest.splitOnce("/") else {
-            return "/"
-        }
-
-        return RegistryServer.unescape("/" + after)
-    }
-
-    static fn portOf(_ address: String) -> Int? {
-        if !address.hasPrefix("http://") {
+    /// Where to listen for the address 'http://<host>:<port>/<path>': at
+    /// the address its host is, loopback for 'localhost', and every one the
+    /// machine has only for '0.0.0.0' and '[::]'. None for what is no such
+    /// URL, and for a host by any other name, which says no address here.
+    static fn listening(_ address: String) -> (url: Url, endpoint: ServerEndpoint)? {
+        guard let url = try? Url.parse(address), url.scheme == "http" else {
             return none
         }
 
-        var rest = String(address.dropFirst(7))
-        if let (before, _) = rest.splitOnce("/") {
-            rest = before
+        let port = url.effectivePort ?? 80
+        if url.hostname == "localhost" {
+            return (url: url, endpoint: .loopback(port: port))
         }
 
-        guard let (_, port) = rest.splitOnce(":") else {
-            return 80
+        guard let host = try? IpAddress.parse(url.hostname.trimmingPrefix("[").trimmingSuffix("]")) else {
+            return none
         }
 
-        return try? Int.parse(port)
+        return (url: url, endpoint: host.isUnspecified ? .any(port: port) : ServerEndpoint(SocketAddress(host, port: port)))
     }
 
     /// One request answered, and logged.

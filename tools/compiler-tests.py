@@ -1104,7 +1104,8 @@ def missing(requirements):
     `sanitizers` (what it links with `-fsanitize=address,undefined` runs, as
     `sable fuzz --replay` needs), or `llvm:<symbol>` (the sable-llvm the
     compiler loads exports the symbol: a function of tools/llvm/shim.cpp a
-    release of the library may not have yet, #1233). Two
+    release of the library may not have yet, #1233), or `ipv6` (this
+    machine has IPv6's loopback address, ::1). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1148,6 +1149,8 @@ def missing(requirements):
             if problem:
                 return f"{need} ({problem})"
             continue
+        elif need == "ipv6":
+            ok = has_ipv6()
         elif need == "clang++":
             problem = cxx_problem()
             if problem:
@@ -1158,6 +1161,18 @@ def missing(requirements):
         if not ok:
             return need
     return None
+
+
+@functools.cache
+def has_ipv6():
+    """Whether a socket can listen at ::1, as in some containers none can."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
 
 
 @functools.cache

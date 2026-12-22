@@ -3878,7 +3878,11 @@ every entry and archive as it does a directory's, so the server is trusted
 to keep packages, not to vouch for them; the server checks besides that an
 archive's `package.sb`, evaluated, is the package and version its entry claims.
 `sable registry serve --root <dir>` is the reference server, and `sable
-registry token` issues its tokens (only their hashes are kept).
+registry token` issues its tokens (only their hashes are kept). It listens at
+the address of its `--listen` URL and no other, `http://127.0.0.1:8742/` where
+there is none: `http://[::1]:<port>/`, `localhost` for loopback, another
+address of the machine's, or every one it has for `0.0.0.0` and `[::]` alone.
+A path in the URL is one it serves under; a host's name is refused.
 
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for
 the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —

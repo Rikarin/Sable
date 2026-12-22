@@ -18,7 +18,9 @@ import Sable.Transactions
 /// A statement checks for cancellation before it starts, and cancelling
 /// the task while it runs asks the database to stop it (the driver's
 /// `cancel()`): it throws `CancellationError`. A `DataError` of kind
-/// `.Connection` leaves the connection broken, which a pool drops.
+/// `.Connection`, or an error that is no `DataError`, leaves the connection
+/// broken, which a pool drops: what the database still has open on it is
+/// not known.
 ///
 /// Rows let go of before their end are closed, and a transaction let go of
 /// while open is rolled back, before the next statement runs; a pool drops
@@ -80,7 +82,8 @@ public final class Connection {
     /// broken.
     public var isOpen: Bool => !closed && !broken
 
-    /// Whether the driver reported it broken: the connection was lost.
+    /// Whether it is broken: it was lost, or something failed that leaves
+    /// what is open on it unknown (a rollback, say). It runs nothing more.
     public var isBroken: Bool => broken
 
     /// Whether a transaction is open on it.
@@ -106,9 +109,7 @@ public final class Connection {
         try await ready()
         let link = self.link
         return try await call(cancellable: true) {
-            let result = try await link.execute(statement)
-            try await result.close()
-            return result.rowsAffected
+            return try await finish(try await link.execute(statement))
         }
     }
 
@@ -253,7 +254,13 @@ public final class Connection {
 
     fn start(_ options: TransactionOptions) async throws -> DataTransaction {
         let link = self.link
-        try await call(cancellable: true) { try await link.begin(options) }
+        do {
+            try await call(cancellable: true) { try await link.begin(options) }
+        } catch {
+            await clearTransaction()
+            throw error
+        }
+
         serials += 1
         transactionSerial = serials
         return DataTransaction(self, options, serials)
@@ -426,9 +433,40 @@ public final class Connection {
         }
     }
 
+    // After a begin or a commit that threw: a transaction it left open on
+    // the database rolled back. Where that throws too, whether one is open
+    // is not known, and the connection is broken.
+    fn clearTransaction() async {
+        if broken {
+            return
+        }
+
+        do {
+            try await link.rollback()
+        } catch {
+            broken = true
+        }
+    }
+
+    // A statement's result finished: how many rows it changed. One whose
+    // closing throws is closed again before the next statement, as rows let
+    // go of are.
+    fn finish(_ result: any DriverResult) async throws -> Int {
+        do {
+            try await result.close()
+        } catch {
+            abandonedResults.append(result)
+            throw error
+        }
+
+        return result.rowsAffected
+    }
+
     // What the operation gives; while it runs, cancelling the task asks the
     // driver to stop it, and what it throws then is CancellationError. A
-    // DataError of kind .Connection leaves the connection broken.
+    // DataError of kind .Connection leaves the connection broken, and so
+    // does an error the driver did not make a DataError, which may have
+    // come in the middle of anything.
     fn call<R>(cancellable: Bool, _ operation: async () throws -> R) async throws -> R {
         do {
             if !cancellable {
@@ -442,6 +480,8 @@ public final class Connection {
                 if failure.kind == .Connection {
                     broken = true
                 }
+            } else if !(error is CancellationError) {
+                broken = true
             }
 
             if cancellable && Task.isCancelled && !(error is CancellationError) {

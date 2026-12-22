@@ -1,0 +1,307 @@
+module ConnectionStateTests
+
+// What a connection's failures leave open on the database (Sable.Data,
+// #1544): it is made sure of before the connection is lent again, or the
+// connection is broken and the pool drops it. Against a driver whose
+// database is in a transaction or not, and whose steps fail as they are
+// told, leaving it as it was. Run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Concurrency
+import Sable.Data
+import Sable.Testing
+import Sable.Transactions
+
+// An error of a driver's that is no DataError.
+struct WireError: Error {
+    init() { }
+}
+
+// What the database did, and which steps fail, how often.
+struct LooseState {
+    var log: String[] = []
+    var failing: [String: (Int, any Error)] = [:]
+    var connects: Int = 0
+
+    init() { }
+}
+
+// A driver whose begin fails after the transaction was begun, whose commit
+// fails with it still open, and whose results fail to close.
+@immutable
+final class LooseDriver: DataDriver {
+    let state: Mutex<LooseState>
+
+    init() {
+        state = Mutex(LooseState())
+    }
+
+    var name: String => "loose"
+
+    var log: String[] => state.withLock { $0.log }
+
+    var connects: Int => state.withLock { $0.connects }
+
+    // The step throws the error, so many times.
+    fn fail(_ step: String, _ error: any Error, times: Int = 1) {
+        state.withLock { $0.failing[step] = (times, error) }
+    }
+
+    fn write(_ entry: String) {
+        state.withLock { $0.log.append(entry) }
+    }
+
+    fn check(_ step: String) throws {
+        let error = state.withLock { (state: inout LooseState) -> (any Error)? in
+            guard let (times, error) = state.failing[step] else {
+                return none
+            }
+
+            if times == 0 {
+                return none
+            }
+
+            state.failing[step] = (times - 1, error)
+            return error
+        }
+
+        if let error = error {
+            write(step + " failed")
+            throw error
+        }
+    }
+
+    async fn connect(_ settings: ConnectionString) throws -> any DriverConnection {
+        state.withLock { $0.connects += 1 }
+        return LooseConnection(self)
+    }
+}
+
+@immutable
+final class LooseConnection: DriverConnection {
+    let driver: LooseDriver
+    let open: Atomic<Bool>
+
+    init(_ driver: LooseDriver) {
+        self.driver = driver
+        open = Atomic(false)
+    }
+
+    var serverVersion: String => "1"
+
+    async fn execute(_ statement: Statement) throws -> any DriverResult {
+        try driver.check("execute")
+        driver.write(statement.sql + (open.load() ? " in a transaction" : ""))
+        return LooseResult(driver)
+    }
+
+    async fn prepare(_ sql: String) throws -> any DriverStatement {
+        return LooseStatement(self, sql)
+    }
+
+    async fn begin(_ options: TransactionOptions) throws {
+        open.store(true)
+        try driver.check("begin")
+        driver.write("begin")
+    }
+
+    async fn commit() throws {
+        try driver.check("commit")
+        open.store(false)
+        driver.write("commit")
+    }
+
+    async fn rollback() throws {
+        try driver.check("rollback")
+        if !open.load() {
+            throw DataError(.Other, "no transaction is open")
+        }
+
+        open.store(false)
+        driver.write("rollback")
+    }
+
+    fn cancel() { }
+
+    async fn ping() -> Bool {
+        return true
+    }
+
+    async fn close() { }
+}
+
+@immutable
+final class LooseStatement: DriverStatement {
+    let connection: LooseConnection
+    let sql: String
+
+    init(_ connection: LooseConnection, _ sql: String) {
+        self.connection = connection
+        self.sql = sql
+    }
+
+    async fn execute(_ parameters: Parameter[]) throws -> any DriverResult {
+        return try await connection.execute(Statement(sql))
+    }
+
+    async fn close() { }
+}
+
+final class LooseResult: DriverResult {
+    let driver: LooseDriver
+
+    init(_ driver: LooseDriver) {
+        self.driver = driver
+    }
+
+    var columns: Column[] => [Column("n")]
+
+    var rowsAffected: Int => 1
+
+    async fn next() throws -> DataValue[]? {
+        return [.Int(1)]
+    }
+
+    async fn close() throws {
+        try driver.check("close")
+    }
+}
+
+let busy = DataError(.Conflict, "database is locked")
+
+fn pooled(_ driver: any DataDriver) -> DataSource {
+    return DataSource(driver: driver, connectionString: ConnectionString(), options: PoolOptions(maximumCount: 1))
+}
+
+@test
+fn aCommitThatLeavesTheTransactionOpenIsRolledBack() async throws {
+    let driver = LooseDriver()
+    let pool = pooled(driver)
+    driver.fail("commit", busy)
+    let error = await expectThrows(DataError.self) {
+        try await pool.transaction { transaction in
+            _ = try await transaction.connection.execute("INSERT 1")
+        }
+    }
+
+    expect(error?.kind == .Conflict && pool.idleCount == 1)
+    _ = try await pool.execute("INSERT 2")
+    try await pool.transaction { _ in }
+    expect(driver.log == ["begin", "INSERT 1 in a transaction", "commit failed", "rollback", "INSERT 2", "begin", "commit"])
+    expect(driver.connects == 1)
+}
+
+@test
+fn aCommitWhoseRollbackFailsTooBreaksTheConnection() async throws {
+    let driver = TestDriver()
+    let pool = pooled(driver)
+    driver.fail("COMMIT", busy)
+    driver.fail("ROLLBACK", DataError(.Other, "no"))
+    let error = await expectThrows(DataError.self) { try await pool.transaction { _ in } }
+    expect(error?.kind == .Conflict && pool.count == 0 && driver.openCount == 0)
+    _ = try await pool.execute("INSERT 2")
+    expect(driver.log == ["connect", "begin", "connect", "INSERT 2"])
+}
+
+@test
+fn aCommitThatFailsEndsATransactionBegunByHand() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    driver.fail("COMMIT", busy)
+    expect(await expectThrows(DataError.self) { try await transaction.commit() }?.kind == .Conflict)
+    expect(!transaction.isActive && !connection.inTransaction && connection.isOpen)
+    driver.succeed("COMMIT")
+    try await connection.begin().commit()
+    expect(driver.log == ["connect", "begin", "rollback", "begin", "commit"])
+}
+
+@test
+fn aBeginThatFailsHalfwayIsRolledBack() async throws {
+    let driver = LooseDriver()
+    let pool = pooled(driver)
+    driver.fail("begin", busy)
+    expect(await expectThrows(DataError.self) { try await pool.transaction { _ in } }?.kind == .Conflict)
+    _ = try await pool.execute("INSERT 1")
+    expect(driver.log == ["begin failed", "rollback", "INSERT 1"] && driver.connects == 1)
+}
+
+@test
+fn aRollbackThatFailsIsNotLentAgain() async throws {
+    let driver = TestDriver()
+    let pool = pooled(driver)
+    driver.fail("ROLLBACK", DataError(.Other, "no"))
+    _ = await expectThrows(WireError.self) { try await pool.transaction { _ in
+        throw WireError()
+    } }
+
+    expect(pool.count == 0 && driver.openCount == 0)
+}
+
+@test
+fn anErrorThatIsNoDataErrorBreaksTheConnection() async throws {
+    let driver = LooseDriver()
+    let pool = pooled(driver)
+    driver.fail("execute", WireError())
+    _ = await expectThrows(WireError.self) { _ = try await pool.execute("INSERT 1") }
+    expect(pool.count == 0)
+    driver.fail("execute", busy)
+    _ = await expectThrows(DataError.self) { _ = try await pool.execute("INSERT 2") }
+    expect(pool.idleCount == 1 && driver.connects == 2)
+}
+
+@test(arguments: ["execute", "prepared", "rows"])
+fn aResultThatFailsToCloseIsClosedAgain(how: String) async throws {
+    let driver = LooseDriver()
+    let pool = pooled(driver)
+    let run: async () throws -> Void = {
+        try await pool.withConnection { connection in
+            if how == "execute" {
+                _ = try await connection.execute("A")
+            } else if how == "prepared" {
+                _ = try await connection.prepare("A").execute()
+            } else {
+                try await connection.query("A").close()
+            }
+        }
+    }
+
+    // Once: the connection goes on, once it is closed.
+    driver.fail("close", busy)
+    expect(await expectThrows(DataError.self) { try await run() }?.kind == .Conflict)
+    _ = try await pool.execute("B")
+    expect(driver.log == ["A", "close failed", "B"] && driver.connects == 1)
+
+    // Again before the next statement: the connection is dropped for
+    // another.
+    driver.fail("close", busy, times: 2)
+    expect(await expectThrows(DataError.self) { try await run() }?.kind == .Conflict)
+    _ = try await pool.execute("C")
+    expect(driver.connects == 2 && driver.log.last == "C")
+}
+
+@test
+fn aScopeCancelledBeforeItCommitsRollsItsConnectionBack() async throws {
+    let driver = TestDriver()
+    let pool = pooled(driver)
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let running = Task.spawn {
+        await expectThrows(TransactionError.self) {
+            try await Transaction.scope {
+                _ = try await pool.execute("INSERT 1")
+                reached.succeed(true)
+                _ = await gate.value()
+            }
+        }
+    }
+
+    _ = await reached.value()
+    running.cancel()
+    gate.succeed(true)
+    expect(await running.value != none)
+    expect(driver.log == ["connect", "begin read committed", "INSERT 1", "rollback"])
+    _ = try await pool.execute("INSERT 2")
+    expect(driver.openCount == 1)
+}

@@ -4491,7 +4491,12 @@ the query layer, `sable-db`, which no driver is part of.
   runs nothing else (`DataErrorKind.Usage`), as a reader without MARS. Rows
   let go of before their end are closed, and a transaction let go of while
   open rolled back, before the connection's next statement; a pool drops a
-  connection that comes back with either still open.
+  connection that comes back with either still open. A connection whose
+  state is not known is closed, never pooled: after a begin or a commit
+  that throws the transaction is rolled back, as a database may leave it
+  open (SQLite's `SQLITE_BUSY`), and where a rollback, a second closing of
+  a statement's rows or a second phase throws, or the driver throws what is
+  no `DataError`, the connection is broken.
 - **Errors are typed.** `DataError` carries the database's `SqlState` and
   a `DataErrorKind` read from its class (08 and 28 `Connection`, 22
   `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`, 57014

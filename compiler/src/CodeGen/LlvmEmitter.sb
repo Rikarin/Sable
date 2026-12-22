@@ -73,15 +73,11 @@ public final class LlvmEmitter {
     /// The objects '@immortal' globals hold that are laid out as globals of
     /// their own, and the globals that are constants so (#761).
     var staticObjects: StaticObjects = .empty
+
+    /// What is found of the whole module, shared by the parts it is written in.
+    var facts: EmitFacts = EmitFacts()
     var reachable: Set<String>? = none
     var inherited: Set<ClassType>? = none
-
-    /// Which parameters' headers each function may read (StackHeaders),
-    /// once a function makes an object in its frame.
-    var headerReadersMade: Dictionary<String, Bool[]>? = none
-
-    /// Which parameters' flags word each function may look at (StackHeaders.flagLookers), with them.
-    var flagLookersMade: Dictionary<String, Bool[]>? = none
 
     var countedReferences: Dictionary<SilType, Int[][]?> = [:]
 
@@ -180,10 +176,15 @@ extension LlvmEmitter {
     /// A unit of a build, as 'emit' or with debug information in
     /// 'debugDirectory' as 'emitWithDebugInfo': the module itself, for
     /// LlvmCompile.compile.
-    /// 'part': only that part of the unit (LlvmEmitterParts.sb).
-    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, part: EmitPart? = none) -> EmittedIr {
+    /// 'part': only that part of the unit (LlvmEmitterParts.sb), with
+    /// what the parts written before it found of the module in 'facts'.
+    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, part: EmitPart? = none, facts: EmitFacts? = none) -> EmittedIr {
         let emitter = LlvmEmitter(target)
         emitter.part = part
+        if let known = facts {
+            emitter.facts = known
+        }
+
         emitter.optimisedPart = part != none && optimised
         if let directory = debugDirectory {
             emitter.debug = DebugInfo(directory, codeView: target.platform == .Windows, optimised: optimised, sources: sources, gdbScripts: target.family == .Linux)
@@ -273,12 +274,13 @@ extension LlvmEmitter {
     /// a function makes an object in its frame.
     var headerReaders: Dictionary<String, Bool[]> {
         get {
-            if let made = headerReadersMade {
+            if let made = facts.headerReaders {
                 return made
             }
 
             let made = StackHeaders.summarise(silModule!)
-            headerReadersMade = made
+            facts.headerReaders = made
+            facts.found += 1
             return made
         }
     }
@@ -287,12 +289,13 @@ extension LlvmEmitter {
     /// whose header it does not read: an object lent to one has the word.
     var flagLookers: Dictionary<String, Bool[]> {
         get {
-            if let made = flagLookersMade {
+            if let made = facts.flagLookers {
                 return made
             }
 
             let made = StackHeaders.flagLookers(silModule!, headerReaders)
-            flagLookersMade = made
+            facts.flagLookers = made
+            facts.found += 1
             return made
         }
     }
@@ -327,14 +330,12 @@ extension LlvmEmitter {
 
         AsyncLowering.run(silModule)
         self.silModule = silModule
-        staticObjects = .of(silModule)
+        staticObjects = facts.objects(silModule)
 
         // Code compiled once, for a call that opens a Type or polymorphic recursion, may make a generic class's object.
         silModule.unspecialisedGenerics = silModule.functions.contains(where: { $0.isUnspecialised })
 
         inherited = none
-        headerReadersMade = none
-        flagLookersMade = none
         TypeLayout.pointerBytes = arch == "wasm32" ? 4 : 8
         LlvmEmitter.halfBitsSet.value = arch == "wasm32"
         relative = !windows && arch != "wasm32"

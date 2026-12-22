@@ -2515,7 +2515,9 @@ registers their describers and the runtime. The key's salt is the
 compiler's executable and the options (`--doc`, `--exclusivity`, the
 target), not a library read from a checkout, whose code the keys already
 have. As with a unit, a harness is built whole the first time, and in parts
-from its next build on. The tests run as before: the program is the same,
+from its next build on: each package's harness for itself, as a workspace's
+packages share one cache (from nothing, in parts costs two to three times
+the whole, #1421). The tests run as before: the program is the same,
 in other objects. `unit-parts-tests.sb`'s
 `a-test-run-again-compiles-only-the-parts-a-change-reached` counts the
 parts. On `tests/lib/Sable.Text` (1,361 tests, 385 parts; the same machine;

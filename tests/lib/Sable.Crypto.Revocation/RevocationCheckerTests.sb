@@ -1,0 +1,385 @@
+module RevocationCheckerTests
+
+// Whether certificates are revoked, asked online (Sable.Crypto.Revocation):
+// of responders and lists that answer, answer wrongly or do not, by a clock
+// that is given and a network that is a table. Run with
+// tools/stdlib-coverage.sh Sable.Crypto.Revocation.
+
+import RevocationSupport
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.Revocation
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let responder = "http://ocsp.example/"
+let second = "http://ocsp2.example/"
+let listed = "http://crl.example/root.crl"
+
+fn checker(_ network: Network, _ whenUnknown: UnknownRevocation = .Refuse, clock: TestClock<UtcDateTime> = TestClock(at: now), _ change: (inout RevocationOptions) -> () = { _ in }) -> RevocationChecker {
+    var options = RevocationOptions()
+    change(&options)
+    return RevocationChecker(client: HttpClient(network, timeout: none), whenUnknown: whenUnknown, options: options, clock: clock)
+}
+
+/// Why it is not known, or what else is wrong; none where it is good.
+fn problem(_ checker: RevocationChecker, _ path: Certificate[]) async -> CertificateError? {
+    do {
+        _ = try await checker.check(path)
+        return none
+    } catch {
+        return error
+    }
+}
+
+fn unknown(_ why: String) -> CertificateError {
+    return .RevocationUnknown(reason: "whether CN=Leaf is revoked is not known: \(why)")
+}
+
+@test
+fn aResponderIsAsked() async throws {
+    let (root, network) = (Authority(), Network())
+    let leaf = root.issued(ocsp: [responder], lists: [listed])
+    network.at(responder) { root.answer($0) }
+    let found = try await checker(network).check([leaf, root.certificate])
+    guard case .Ocsp(let response, let from) = found[0] else {
+        expect(false, "an answer")
+        return
+    }
+
+    expect(found.count == 1 && found[0].isKnown && from == responder && network.uris == [responder])
+    let line = network.asked[0]
+    expect(line.method == "POST" && line.contentType == "application/ocsp-request" && line.onlyGlobal)
+    // What was fetched serves a verifier that asks nobody.
+    var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    verifier.ocspResponses = [response]
+    _ = try verifier.verify(leaf, purpose: none, at: now)
+
+    network.at(responder) { root.answer($0, .Revoked(at: now, reason: .KeyCompromise)) }
+    for policy in [UnknownRevocation.Refuse, .Accept] {
+        expect(await problem(checker(network, policy), [leaf, root.certificate]) == .Revoked(subject: "CN=Leaf"))
+    }
+
+    expect(try await checker(network).check([root.certificate]).isEmpty)
+}
+
+/// A responder that does not say what can be believed.
+@derive(Equatable, Debug)
+enum Failing: Sendable {
+    Absent
+    Status
+    Refuses
+    Garbage
+    Empty
+    Unknown
+    Outdated
+    AnotherNonce
+    Impostor
+}
+
+@test(arguments: [
+    (Failing.Absent, "'http://ocsp.example/' has no address"), (.Status, "the response was 503 Service Unavailable"), (.Refuses, "the OCSP responder refused (status 3)"),
+    (.Garbage, "not an OCSP response"), (.Empty, "not an OCSP response"), (.Unknown, "the OCSP responder does not know CN=Leaf"),
+    (.Outdated, "the OCSP answer for CN=Leaf is out of date"), (.AnotherNonce, "the OCSP response for CN=Leaf is not of the request's nonce"),
+    (.Impostor, "the OCSP response is not signed by CN=Root, nor by a responder of its"),
+])
+fn whatIsNoAnswerIsNotTakenForOne(_ failing: Failing, _ why: String) async throws {
+    let (root, impostor, network) = (Authority(), Authority(), Network())
+    match failing {
+        case .Absent       => { }
+        case .Status       => network.at(responder, status: .serviceUnavailable)
+        case .Refuses      => network.at(responder) { _ in OcspRefusal.TryLater.der }
+        case .Garbage      => network.at(responder) { _ in [1, 2, 3] }
+        case .Empty        => network.at(responder) { _ in [] }
+        case .Unknown      => network.at(responder) { root.answer($0, .Unknown) }
+        case .Outdated     => network.at(responder) { root.answer($0, from: now.adding(.hours(-2))) }
+        case .AnotherNonce => network.at(responder) { root.answer($0, nonce: [1, 2, 3]) }
+        // Its word that a certificate is revoked is no better.
+        case .Impostor => network.at(responder) { impostor.answer($0, .Revoked(at: now, reason: none)) }
+    }
+
+    let alone = [root.issued(ocsp: [responder]), root.certificate]
+    let refused = await problem(checker(network), alone)
+    expect("\(refused!)".contains("whether CN=Leaf is revoked is not known: \(responder): \(why)"), "\(refused!)")
+    let taken = try await checker(network, .Accept).check(alone)
+    expect(!taken[0].isKnown)
+
+    // The next responder, and then the list, is asked.
+    network.at(second) { root.answer($0) }
+    network.at(listed) { _ in root.list() }
+    if case .Ocsp(_, let from) = (try await checker(network).check([root.issued(ocsp: [responder, second], lists: [listed]), root.certificate]))[0] {
+        expect(from == second)
+    } else {
+        expect(false, "the second responder's answer")
+    }
+
+    let leaf = root.issued(ocsp: [responder], lists: [listed])
+    if case .List(let list, let from) = (try await checker(network).check([leaf, root.certificate]))[0] {
+        expect(from == listed && list.entry(for: leaf) == none)
+    } else {
+        expect(false, "the list")
+    }
+
+    network.at(listed) { _ in root.list([leaf]) }
+    expect(await problem(checker(network, .Accept), [leaf, root.certificate]) == .Revoked(subject: "CN=Leaf"))
+}
+
+@test
+fn anAnswerWithoutTheNonceIsTakenUnlessItMustHaveIt() async throws {
+    let (root, network) = (Authority(), Network())
+    let path = [root.issued(ocsp: [responder]), root.certificate]
+    network.at(responder) { root.answer($0, hasNonce: false) }
+    expect(await problem(checker(network), path) == none)
+    expect(await problem(checker(network) { $0.requiresNonce = true }, path) == unknown("\(responder): the OCSP response for CN=Leaf is not of the request's nonce"))
+    network.at(responder) { root.answer($0) }
+    expect(await problem(checker(network) { $0.requiresNonce = true }, path) == none)
+}
+
+@test
+fn aListMustSayAllOfTheCertificate() async throws {
+    let (root, other, network) = (Authority(), Authority("Other"), Network())
+    let path = [root.issued(lists: [listed]), root.certificate]
+    let outdated = root.list(from: now.adding(.days(-3)))
+    let partial = root.list { $0.issuingDistributionPoint = IssuingDistributionPoint(uri: listed, reasons: .KeyCompromise) }
+    let authorities = root.list { $0.issuingDistributionPoint = IssuingDistributionPoint(uri: listed, scope: .AuthorityCertificates) }
+    for (bytes, why) in [
+        (outdated, "the revocation list of CN=Root is out of date"), (partial, "the revocation list is of some reasons alone"),
+        (authorities, "the revocation list of CN=Root is not of CN=Leaf"), (other.list(), "the revocation list of CN=Other is not of CN=Leaf"),
+        (Authority().list(), "the revocation list of CN=Root is not signed with its key"),
+    ] {
+        network.at(listed) { _ in bytes }
+        expect(await problem(checker(network), path) == unknown("\(listed): \(why)"))
+    }
+
+    // Points of another issuer's lists, of some reasons, or not of HTTP.
+    let points = [
+        CrlDistributionPoint(names: [.Uri(listed)], issuer: [.Directory(other.certificate.subject)]), CrlDistributionPoint(uri: listed, reasons: .KeyCompromise),
+    ]
+    network.at(listed) { _ in root.list() }
+    let before = network.asked.count
+    expect(await problem(checker(network), [root.issued(points: points), root.certificate]) == .RevocationUnknown(reason: "CN=Leaf names no responder and no list"))
+    expect(await problem(checker(network), [root.issued(lists: ["ldap://crl.example/cn=Root", "file:///etc/passwd"]), root.certificate]) == unknown("ldap://crl.example/cn=Root: not a URL of http or https"))
+    expect(network.asked.count == before)
+}
+
+@test
+fn everyCertificateButTheLastIsAsked() async throws {
+    let (root, network) = (Authority(), Network())
+    let middle = Authority("Middle", of: root) { $0.crlDistributionPoints = [CrlDistributionPoint(uri: listed)] }
+    let leaf = middle.issued(ocsp: [responder])
+    let path = [leaf, middle.certificate, root.certificate]
+    network.at(responder) { middle.answer($0) }
+    network.at(listed) { _ in root.list() }
+    expect(try await checker(network).check(path).count == 2)
+    network.at(listed) { _ in root.list([middle.certificate]) }
+    expect(await problem(checker(network), path) == .Revoked(subject: "CN=Middle"))
+}
+
+@test
+fn answersHaveLimits() async throws {
+    let (root, network) = (Authority(), Network())
+    network.at(responder) { root.answer($0) }
+    network.at(listed) { _ in root.list() }
+    let asks = [root.issued(ocsp: [responder]), root.certificate]
+    let lists = [root.issued(lists: [listed]), root.certificate]
+    expect(await problem(checker(network) { $0.maximumResponseSize = 100 }, asks) == unknown("\(responder): the body is longer than 100 bytes"))
+    expect(await problem(checker(network) { $0.maximumListSize = 100 }, lists) == unknown("\(listed): the body is longer than 100 bytes"))
+
+    // A certificate that names a great many responders.
+    let many = (0..<50).map { "http://ocsp\($0).example/" }
+    let start = network.asked.count
+    expect(!(try await checker(network, .Accept).check([root.issued(ocsp: many), root.certificate]))[0].isKnown)
+    expect(network.asked.count - start == 16)
+    expect(await problem(checker(network) { $0.maximumFetches = 0 }, asks) == unknown("\(responder): the check has made 0 requests"))
+}
+
+@test
+fn aResponderThatHangsIsLeft() async throws {
+    let (root, network, clock) = (Authority(), Network(), TestClock(at: now))
+    network.hangs(at: responder)
+    network.hangs(at: second)
+    network.at(listed) { _ in root.list() }
+    let path = [root.issued(ocsp: [responder, second], lists: [listed]), root.certificate]
+    let asking = checker(network, clock: clock) {
+        $0.timeout = .seconds(4)
+        $0.totalTimeout = .seconds(9)
+    }
+
+    let done = Task.spawn { await problem(asking, path) }
+    await clock.advance(by: .seconds(3))
+    expect(network.uris == [responder])
+    await clock.advance(by: .seconds(1))
+    expect(network.uris == [responder, second])
+    await clock.advance(by: .seconds(4))
+    expect(await done.value == none && network.uris == [responder, second, listed])
+
+    // All the time there is, together.
+    let short = checker(network, clock: clock) {
+        $0.timeout = .seconds(4)
+        $0.totalTimeout = .seconds(6)
+    }
+
+    network.hangs(at: listed)
+    let start = clock.now()
+    let left = Task.spawn { (await problem(short, path), clock.now()) }
+    await clock.advance(by: .seconds(100))
+    let (why, ended) = await left.value
+    expect(why == unknown("\(responder): no answer within 4s") && ended == start.adding(.seconds(6)))
+    expect(network.uris.count == 5)
+}
+
+// A task that is cancelled does not take the certificate, not even where
+// one that is not known is taken.
+@test
+fn aCancelledCheckTakesNothing() async throws {
+    let (root, network) = (Authority(), Network())
+    network.hangs(at: responder)
+    network.hangs(at: "http://ca.example/middle.crt")
+    let asking = checker(network, .Accept)
+    let path = [root.issued(ocsp: [responder]), root.certificate]
+    let done = Task.spawn { await problem(asking, path) }
+    await Task.settle()
+    done.cancel()
+    expect(await done.value == .RevocationUnknown(reason: "the check was cancelled"))
+
+    let leaf = Authority("Middle", of: root).issued(issuers: ["http://ca.example/middle.crt"])
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    let verifying = Task.spawn {
+        do {
+            _ = try await asking.verify(leaf, by: verifier, purpose: none)
+            return ""
+        } catch {
+            return error.description()
+        }
+    }
+
+    await Task.settle()
+    verifying.cancel()
+    expect(await verifying.value == "the check was cancelled")
+}
+
+@test
+fn missingIssuersAreFetched() async throws {
+    let (root, network) = (Authority(), Network())
+    let (first, next) = ("http://ca.example/first.p7c", "http://ca.example/next.crt")
+    let upper = Authority("Upper", of: root) { $0.crlDistributionPoints = [CrlDistributionPoint(uri: listed)] }
+    let lower = Authority("Lower", of: upper) {
+        $0.crlDistributionPoints = [CrlDistributionPoint(uri: "http://crl.example/upper.crl")]
+        $0.authorityInformation = [.issuers(next)]
+    }
+
+    let leaf = lower.issued(ocsp: [responder], issuers: ["http://ca.example/gone.crt", first])
+    network.at(responder) { lower.answer($0) }
+    network.at(listed) { _ in root.list() }
+    network.at("http://crl.example/upper.crl") { _ in upper.list() }
+    let bundle = try certificatesOnly([Authority("Lower").certificate, root.certificate, lower.certificate])
+    network.at(first) { _ in bundle }
+    network.at(next) { _ in upper.certificate.der }
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    let path = try await checker(network).verify(leaf, by: verifier, purpose: none)
+    expect(path == [leaf, lower.certificate, upper.certificate, root.certificate])
+    expect(network.uris == ["http://ca.example/gone.crt", first, next, responder, "http://crl.example/upper.crl", listed])
+
+    // Nothing is fetched that is there.
+    let start = network.uris.count
+    _ = try await checker(network).verify(leaf, by: verifier, intermediates: [upper.certificate, lower.certificate], purpose: none)
+    expect(network.uris.count == start + 3)
+
+    // The list is asked of the path that was found.
+    network.at("http://crl.example/upper.crl") { _ in upper.list([lower.certificate]) }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .Revoked(subject: "CN=Lower"))
+}
+
+fn verifying(_ checker: RevocationChecker, _ certificate: Certificate, _ verifier: CertificateVerifier) async -> CertificateError? {
+    do {
+        _ = try await checker.verify(certificate, by: verifier, purpose: none)
+        return none
+    } catch {
+        return error
+    }
+}
+
+// What is fetched is no more trusted than what a peer sends, and leads
+// nowhere for ever.
+@test
+fn whatIsFetchedIsNotTrusted() async throws {
+    let (root, network) = (Authority(), Network())
+    let place = "http://ca.example/issuer.crt"
+    let verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    // An authority of somebody's own.
+    let stranger = Authority("Stranger")
+    let leaf = stranger.issued(issuers: [place], points: [])
+    network.at(place) { _ in stranger.certificate.der }
+    expect(await verifying(checker(network, .Accept), leaf, verifier) == .UnknownIssuer(issuer: "CN=Stranger"))
+    expect(network.uris == [place])
+    // Another of the name, a certificate that is none, and nothing.
+    for bytes in [Authority("Stranger").certificate.der, [1, 2, 3], U8[]()] {
+        network.at(place) { _ in bytes }
+        expect(await verifying(checker(network, .Accept), leaf, verifier) == .UnknownIssuer(issuer: "CN=Stranger"))
+    }
+
+    // Two that name each other's issuer.
+    let a = Authority("A", of: stranger) { $0.authorityInformation = [.issuers(place)] }
+    network.at(place) { _ in a.certificate.der }
+    expect(await verifying(checker(network, .Accept), a.issued(issuers: [place]), verifier) == .UnknownIssuer(issuer: "CN=A"))
+    // Other failures are not for fetching.
+    let start = network.uris.count
+    expect(await verifying(checker(network, .Accept), Authority("Root").issued(issuers: [place]), verifier) == .InvalidSignature(subject: "CN=Leaf"))
+    expect(network.uris.count == start)
+}
+
+// A certificate that names an address of this machine is not followed there
+// but by leave.
+@test
+fn aPrivateAddressIsAskedOnlyByLeave() async throws {
+    let root = Authority()
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let uri = "http://127.0.0.1:\(listener.port)/root.crl"
+    let list = root.list()
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        var head: U8[] = []
+        while !String.fromUtf8Lossy(head).contains("\r\n\r\n") {
+            let more = try! await connection.read(upTo: 4096)
+            if more.isEmpty {
+                break
+            }
+
+            head.append(contentsOf: more)
+        }
+
+        try! await connection.write("HTTP/1.1 200 OK\r\nContent-Length: \(list.count)\r\nConnection: close\r\n\r\n".utf8Bytes())
+        try! await connection.write(list)
+        connection.close()
+        return String.fromUtf8Lossy(head)
+    }
+
+    var connections = HttpConnectionOptions()
+    connections.useEnvironmentProxy = false
+    let client = HttpClient(HttpClientHandler(options: connections))
+    let path = [root.issued(lists: [uri]), root.certificate]
+    let careful = RevocationChecker(client: client, whenUnknown: .Refuse, clock: TestClock(at: now))
+    expect(await problem(careful, path) == unknown("\(uri): the request was not sent: 127.0.0.1 has no address that is global"))
+
+    var options = RevocationOptions()
+    options.allowsPrivateAddresses = true
+    let allowed = RevocationChecker(client: client, whenUnknown: .Refuse, options: options, clock: TestClock(at: now))
+    expect(try await allowed.check(path)[0].isKnown)
+    expect(await server.value.hasPrefix("GET /root.crl HTTP/1.1\r\n"))
+    listener.close()
+}
+
+// By the system's time, as a program makes one.
+@test
+fn theSystemsTimeIsTheUsual() async throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: key.publicKey, by: root, signingKey: key)
+    let checker = RevocationChecker(client: HttpClient(Network()), whenUnknown: .Accept)
+    expect(try await checker.verify(leaf, by: CertificateVerifier(roots: TrustStore([root])), purpose: none) == [leaf, root])
+}

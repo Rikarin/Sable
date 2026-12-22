@@ -1637,7 +1637,9 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
-                    tunnels); RetryHandler; HttpClientFactory (named
+                    tunnels); a request for a URL someone else wrote kept
+                    to global addresses (HttpRequest.onlyGlobalAddresses);
+                    RetryHandler; HttpClientFactory (named
                     clients, their handler steps, handlers made again
                     after a lifetime; "HTTP client factory", below) and
                     its handlers: BearerTokenHandler (a token refreshed
@@ -2083,12 +2085,20 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     ChaCha20-Poly1305; recipients direct, by AES key wrap
                     or RSA-OAEP; Partial IVs)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
-                    constraints, host names, revocation lists), TrustStore
+                    constraints, host names, revocation lists, OCSP's
+                    responses), TrustStore
                     (the system's stores), CertificateBuilder,
                     CertificateRequest, CertificateRevocationListBuilder,
                     Pkcs12 (and PEM bundles),
                     CmsSignedData, CmsEnvelopedData, TimestampRequest and
-                    TimestampToken (RFC 3161)
+                    TimestampToken (RFC 3161), OcspRequest and
+                    OcspResponse (RFC 6960), a responder's side with them
+Sable.Crypto.Revocation
+                    RevocationChecker (responders, revocation lists and
+                    missing issuers asked over HTTP by a client that is
+                    given, what is done where nobody answers told by the
+                    caller, RevocationOptions its limits), over
+                    Sable.Net.Http, which imports Sable.Crypto.X509
 Sable.Crypto.DataProtection
                     DataProtector (purpose-scoped AES-GCM payloads naming
                     their key, purposes in a hierarchy),
@@ -5170,10 +5180,9 @@ What #604 asked for that is not here, and why:
   before it is sent, which a streamed body cannot have; a challenge of
   either alone is given back as the 401 it is. Few servers offer them
   without SHA-256 or MD5 beside.
-- **OCSP stapling.** Sable.Crypto.X509 has no OCSP (X.509, below):
-  revocation is by the lists a verifier is given. A stapled response
-  that is not checked is worth nothing, and checking one is reading
-  OCSP's responses and their signers' certificates. Not yet: with OCSP.
+- **OCSP stapling.** A TLS client does not ask for a stapled response, nor
+  does a server send one. What checks one is there (`OcspResponse`, X.509,
+  below), and a server has one fetched by `RevocationChecker`. Not yet.
 - **A datagram's destination and interface** (`IP_PKTINFO`, .NET's
   `ReceiveMessageFrom`) and sending from a chosen source address. It is
   recvmsg's and sendmsg's control data on each system (`IP_PKTINFO` and
@@ -5992,8 +6001,42 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
 - **Hosts** are matched by RFC 9525: alternative names alone, "*." for one
   label before two or more. A name is ASCII: Sable.Net's `Idna` makes one.
   Sable.Net is not imported, so that what makes connections can use this.
-- **Revocation** is by the lists a verifier is given; there is no OCSP, and
-  nothing is fetched.
+- **Revocation** is by the lists (`revocationLists`) and OCSP's responses
+  (`ocspResponses`) a verifier is given; one that covers a certificate of
+  the path and does not hold is an error, not passed over. A response is its
+  issuer's own, or a responder's whose certificate came with it: issued by
+  that very issuer, valid at the time, and for OCSP signing by name, "any
+  purpose" not being enough. It holds from its `thisUpdate`, five minutes
+  given to clocks that differ, to its `nextUpdate`, or for a day where it has
+  none; the signature is over the bytes that came. `OcspResponse.issue` and
+  `CertificateRevocationListBuilder` are an authority's side.
+- **Asked online** (`RevocationChecker` of Sable.Crypto.Revocation, a module
+  of its own because Sable.Net.Http imports this one): the responders a
+  certificate names, then its lists, through the `HttpClient` that is given,
+  once the path is known to be trusted; `verify` also fetches issuers that
+  are missing (AIA), which are trusted no more than what a peer sends. What
+  is done where nobody answers is an argument with no default
+  (`UnknownRevocation.Refuse` or `.Accept`): both are wrong for someone, and
+  neither should be so unseen. That a certificate is revoked is an error
+  under either, and a check that is cancelled takes nothing. A request has a
+  limit of time and of bytes, and a check one of time and of requests. A
+  certificate's URLs are somebody else's, so a request for one goes only to
+  global addresses (`HttpRequest.onlyGlobalAddresses`: each address is looked
+  at as it is connected to, redirects' too, and a proxy, which would ask for
+  the address itself, is refused) unless `allowsPrivateAddresses` is set. A
+  nonce is sent, and an answer with another refused; one without is taken
+  unless `requiresNonce` is set, as most public responders sign answers
+  beforehand. Lists of some reasons alone, lists of another issuer's and
+  delta lists do not show that a certificate is good. Nothing is cached: the
+  evidence a check returns is what to keep. LDAP is not asked, nor is OCSP
+  sent by GET.
+- **Names, places and lists.** `DistinguishedName.parse` reads the text of
+  RFC 4514, which its description writes. A certificate's OCSP responders,
+  its issuer's own certificate and its lists' distribution points are typed
+  (`authorityInformation`, `crlDistributionPoints`), read and built. A
+  `CertificateRevocationListBuilder` makes a list, and the next one from the
+  one before; a list of one distribution point, or of users' or
+  authorities' certificates alone, is asked about those only.
 - **The system's roots.** macOS: the Security framework's anchors and the TLS
   trust settings of the user and the administrator; Windows: the ROOT store,
   for servers, without the Disallowed one. Both libraries are loaded when

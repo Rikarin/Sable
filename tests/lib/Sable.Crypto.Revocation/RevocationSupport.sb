@@ -1,0 +1,164 @@
+module RevocationSupport
+
+// What the tests of Sable.Crypto.Revocation share: an authority, and a
+// network that is a table of what is at each URI, with no sockets.
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net.Http
+import Sable.Serialize.Asn1
+import Sable.Time
+
+/// When the tests are.
+public let now: UtcDateTime = UtcDateTime.of(year: 2026, month: 6, day: 1, hour: 0, minute: 0, second: 0)!
+
+/// An authority, and what it issues and says.
+public struct Authority: Sendable {
+    public let certificate: Certificate
+    public let key: PrivateKey
+
+    /// One that signs its own certificate.
+    public init(_ name: String = "Root") {
+        key = EcdsaPrivateKey<P256>.generate().anyKey
+        certificate = try! Authority.builder(name, isAuthority: true).selfSigned(with: key)
+    }
+
+    /// One of another's.
+    public init(_ name: String, of parent: Authority, _ change: (inout CertificateBuilder) -> () = { _ in }) {
+        key = EcdsaPrivateKey<P256>.generate().anyKey
+        var builder = Authority.builder(name, isAuthority: true)
+        change(&builder)
+        certificate = try! builder.issued(to: key.publicKey, by: parent.certificate, signingKey: parent.key)
+    }
+
+    static fn builder(_ name: String, isAuthority: Bool) -> CertificateBuilder {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: name), isAuthority: isAuthority)
+        builder.notBefore = now.adding(.days(-1))
+        builder.notAfter = now.adding(.days(90))
+        return builder
+    }
+
+    /// A certificate that names the responders and the lists.
+    public fn issued(_ name: String = "Leaf", ocsp: String[] = [], lists: String[] = [], issuers: String[] = [], points: CrlDistributionPoint[] = []) -> Certificate {
+        var builder = Authority.builder(name, isAuthority: false)
+        builder.authorityInformation = ocsp.map { AuthorityInformation.ocsp($0) }
+        builder.authorityInformation.append(contentsOf: issuers.map { AuthorityInformation.issuers($0) })
+        builder.crlDistributionPoints = lists.map { CrlDistributionPoint(uri: $0) }
+        builder.crlDistributionPoints.append(contentsOf: points)
+        return try! builder.issued(to: Ed25519PrivateKey.generate().publicKey.anyKey, by: certificate, signingKey: key)
+    }
+
+    /// Its list, with those that are revoked.
+    public fn list(_ revoked: Certificate[] = [], from: UtcDateTime = now, _ change: (inout CertificateRevocationListBuilder) -> () = { _ in }) -> U8[] {
+        var builder = CertificateRevocationListBuilder(number: 1)
+        builder.thisUpdate = from
+        builder.nextUpdate = from.adding(.days(1))
+        for each in revoked {
+            builder.revoke(each, at: from)
+        }
+
+        change(&builder)
+        return (try! builder.issued(by: certificate, signingKey: key)).der
+    }
+
+    /// Its answer to a request, of the same status for all that is asked.
+    public fn answer(_ request: U8[], _ status: OcspStatus = .Good, from: UtcDateTime = now, nonce: U8[]? = none, hasNonce: Bool = true) -> U8[] {
+        let asked = try! OcspRequest.parse(der: request)
+        let answers = asked.certificates.map { OcspAnswer($0, status, thisUpdate: from, nextUpdate: from.adding(.hours(1))) }
+        return (try! OcspResponse.issue(answers, by: certificate, signingKey: key, at: from, nonce: hasNonce ? nonce ?? asked.nonce : none)).der
+    }
+}
+
+/// What is at a URI.
+struct Site: Sendable {
+    let answer: @Sendable (U8[]) -> HttpResponse
+
+    init(_ answer: @escaping @Sendable (U8[]) -> HttpResponse) {
+        self.answer = answer
+    }
+}
+
+/// A network: what answers at each URI, given what was posted. Nothing
+/// else is there.
+@immutable
+public final class Network: HttpHandler {
+    let sites: Mutex<[String: Site]> = Mutex([:])
+    let log: Mutex<HttpRequestLine[]> = Mutex([])
+
+    /// Never opened: what is asked at a URI of `hangs` waits.
+    let gate: Oneshot<Bool> = Oneshot()
+    let hanging: Mutex<String[]> = Mutex([])
+
+    public init() { }
+
+    /// What was asked, in its order.
+    public var asked: HttpRequestLine[] => log.withLock { $0 }
+
+    /// The URIs asked, in their order.
+    public var uris: String[] => asked.map { $0.uri }
+
+    public fn at(_ uri: String, _ answer: @escaping @Sendable (U8[]) -> U8[]) {
+        sites.withLock { $0[uri] = Site { body in HttpResponse(.ok, body: HttpBody(bytes: answer(body))) } }
+    }
+
+    public fn at(_ uri: String, status: HttpStatus) {
+        sites.withLock { $0[uri] = Site { _ in HttpResponse(status) } }
+    }
+
+    /// Whoever asks at the URI waits until it is cancelled.
+    public fn hangs(at uri: String) {
+        hanging.withLock { $0.append(uri) }
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let uri = request.url.href
+        log.withLock { $0.append(HttpRequestLine(method: request.method.name, uri: uri, contentType: request.body?.contentType, onlyGlobal: request.onlyGlobalAddresses)) }
+        if hanging.withLock({ $0.contains(uri) }) {
+            _ = await gate.receive()
+            throw .Cancelled
+        }
+
+        let body = request.body
+        let bytes = body == none ? [] : try await body!.bytes()
+        guard let site = sites.withLock({ $0[uri] }) else {
+            throw .Io(.HostNotFound(host: uri))
+        }
+
+        return site.answer(bytes)
+    }
+}
+
+/// What a request was.
+public struct HttpRequestLine: Sendable {
+    public let method: String
+    public let uri: String
+    public let contentType: String?
+    public let onlyGlobal: Bool
+}
+
+/// The certificates in a CMS message that nobody signed, as authorities
+/// give their own (a `.p7c`).
+public fn certificatesOnly(_ certificates: Certificate[]) throws(AsnError) -> U8[] {
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 7, 2]))
+    try writer.beginExplicit(.context(0))
+    try writer.beginSequence()
+    try writer.writeInt(1)
+    try writer.writeEncoded([0x31, 0])
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 7, 1]))
+    try writer.endSequence()
+    try writer.beginSequence(tag: .context(0))
+    for each in certificates {
+        try writer.writeEncoded(each.der)
+    }
+
+    try writer.endSequence()
+    try writer.writeEncoded([0x31, 0])
+    try writer.endSequence()
+    try writer.endExplicit()
+    try writer.endSequence()
+    return try writer.bytes()
+}

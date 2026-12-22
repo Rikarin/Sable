@@ -1,0 +1,334 @@
+module Sable.Crypto.Revocation
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto.X509
+import Sable.Net
+import Sable.Net.Http
+import Sable.Time
+
+/// Asks online whether certificates are revoked: the responders they name
+/// (OCSP, RFC 6960) and, where none says, the revocation lists they name
+/// (RFC 5280); and fetches issuers that a peer did not send. .NET's
+/// `X509Chain` with `X509RevocationMode.Online`, told what to do where
+/// nobody answers.
+///
+/// Everything goes through the client given. What is asked is what a
+/// certificate says, so it is asked only once a `CertificateVerifier` has
+/// found a path from it to one that is trusted; `verify` does both. An
+/// issuer that is missing is all that is fetched before that, on the word of
+/// a certificate that anyone may have made. `RevocationOptions` limits the
+/// requests, their time and the bytes of their answers, and keeps them from
+/// addresses that are not global. Nothing is kept: a program that asks often
+/// keeps the evidence itself, or gives a client whose handler keeps
+/// responses. Who asks a responder tells it which certificate it has met.
+///
+/// ```sable
+/// import Sable.Crypto
+/// let key = Ed25519PrivateKey.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+/// var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Leaf"))
+/// builder.crlDistributionPoints = [CrlDistributionPoint(uri: "http://crl.example/root.crl")]
+/// let leaf = try! builder.issued(to: Ed25519PrivateKey.generate().publicKey.anyKey, by: root, signingKey: key)
+///
+/// var list = CertificateRevocationListBuilder(number: 1)
+/// let fake = FakeHttpHandler()
+/// fake.respond(.ok, bytes: (try! list.issued(by: root, signingKey: key)).der)
+/// list.revoke(leaf, reason: .KeyCompromise)
+/// fake.respond(.ok, bytes: (try! list.issued(by: root, signingKey: key)).der)
+///
+/// let checker = RevocationChecker(client: HttpClient(fake), whenUnknown: .Refuse)
+/// assert((try! await checker.check([leaf, root]))[0].isKnown)
+/// do {
+///     _ = try await checker.check([leaf, root])
+/// } catch {
+///     assert(error == .Revoked(subject: "CN=Leaf"))
+/// }
+/// ```
+@immutable
+public final class RevocationChecker {
+    /// What sends the requests.
+    public let client: HttpClient
+
+    /// What is done where it is not known whether one is revoked.
+    public let whenUnknown: UnknownRevocation
+
+    /// Where, for how long and how much it asks.
+    public let options: RevocationOptions
+
+    let now: () -> UtcDateTime
+    let ask: async (Url, U8[]?, Int, Duration) throws -> U8[]
+
+    /// One that asks through the client, by the system's time.
+    public convenience init(client: HttpClient, whenUnknown: UnknownRevocation, options: RevocationOptions = RevocationOptions()) {
+        self.init(client: client, whenUnknown: whenUnknown, options: options, clock: SystemClock())
+    }
+
+    /// One that asks through the client, by the clock's time.
+    public init<C: Clock>(client: HttpClient, whenUnknown: UnknownRevocation, options: RevocationOptions = RevocationOptions(), clock: C) where C.Instant == UtcDateTime {
+        self.client = client
+        self.whenUnknown = whenUnknown
+        self.options = options
+        now = { clock.now() }
+        let onlyGlobal = !options.allowsPrivateAddresses
+        ask = { url, body, most, limit in
+            try await withTimeout(limit, clock: clock) { try await RevocationChecker.answer(client, url, posting: body, most, onlyGlobal: onlyGlobal) }
+        }
+    }
+
+    /// The path from the certificate to one the verifier trusts, none of it
+    /// revoked. As `CertificateVerifier.verify`, whose errors it throws; an
+    /// issuer that is not among the intermediates is fetched from where the
+    /// certificate it issued says; and then `check` is asked of the path.
+    ///
+    /// ```sable
+    /// import Sable.Crypto
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    /// let leaf = try! CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: key.publicKey, by: root, signingKey: key)
+    /// let checker = RevocationChecker(client: HttpClient(FakeHttpHandler()), whenUnknown: .Refuse)
+    /// do {
+    ///     _ = try await checker.verify(leaf, by: CertificateVerifier(roots: TrustStore([root])), purpose: none)
+    /// } catch {
+    ///     assert(error == .RevocationUnknown(reason: "CN=Leaf names no responder and no list"))
+    /// }
+    /// ```
+    public fn verify(_ certificate: Certificate, by verifier: CertificateVerifier, intermediates: Certificate[:] = [], host: String? = none, purpose: KeyPurpose? = .serverAuth) async throws(CertificateError) -> Certificate[] {
+        let budget = self.budget()
+        var known = intermediates.toArray()
+        while true {
+            var failure: CertificateError? = none
+            do {
+                let path = try verifier.verify(certificate, intermediates: known, host: host, purpose: purpose, at: now())
+                _ = try await self.check(path, budget)
+                return path
+            } catch {
+                guard case .UnknownIssuer(_) = error else {
+                    throw error
+                }
+
+                failure = error
+            }
+
+            if !(try await self.findIssuer(certificate, &known, budget)) {
+                throw failure!
+            }
+        }
+    }
+
+    /// That none of the path's certificates is revoked, each issued by the
+    /// one after it: what a `CertificateVerifier` gave. The last is trusted,
+    /// and not asked about. How it is known of each of the others, in their
+    /// order.
+    ///
+    /// `Revoked` if one is, whatever `whenUnknown` is. An answer that is not
+    /// its issuer's, does not hold at the time or cannot be read is none.
+    /// `RevocationUnknown` where there is none, under
+    /// `UnknownRevocation.Refuse`, and where the task was cancelled, under
+    /// either.
+    public fn check(_ path: Certificate[:]) async throws(CertificateError) -> RevocationEvidence[] {
+        return try await self.check(path.toArray(), self.budget())
+    }
+
+    fn check(_ path: Certificate[], _ budget: FetchBudget) async throws(CertificateError) -> RevocationEvidence[] {
+        var found: RevocationEvidence[] = []
+        var i = 0
+        while i + 1 < path.count {
+            let evidence = try await self.evidence(path[i], path[i + 1], budget)
+            if case .Unknown(let reason) = evidence {
+                if whenUnknown == .Refuse {
+                    throw .RevocationUnknown(reason: reason)
+                }
+            }
+
+            found.append(evidence)
+            i += 1
+        }
+
+        return found
+    }
+
+    fn budget() -> FetchBudget {
+        return FetchBudget(left: options.maximumFetches, until: now().adding(options.totalTimeout))
+    }
+
+    /// What the certificate's responders say, or else its lists.
+    fn evidence(_ certificate: Certificate, _ issuer: Certificate, _ budget: FetchBudget) async throws(CertificateError) -> RevocationEvidence {
+        var reason: String? = none
+        for uri in certificate.ocspLocations {
+            do {
+                let request = try OcspRequest(for: certificate, issuer: issuer)
+                let bytes = try await self.fetch(uri, budget, options.maximumResponseSize, posting: request.der)
+                let response = try OcspResponse.parse(der: bytes)
+                let isBound = options.requiresNonce || response.nonce != none
+                try response.check(certificate, issuer: issuer, at: now(), nonce: isBound ? request.nonce : none)
+                return .Ocsp(response, from: uri)
+            } catch {
+                reason = try self.passed(error, reason, uri)
+            }
+        }
+
+        for point in certificate.crlDistributionPoints {
+            // A list of another issuer's, or of some reasons alone, does not
+            // say that the certificate is good.
+            if !point.issuer.isEmpty || point.reasons != none {
+                continue
+            }
+
+            for uri in point.uris {
+                do {
+                    let bytes = try await self.fetch(uri, budget, options.maximumListSize)
+                    let list = try CertificateRevocationList.parse(der: bytes)
+                    try list.check(certificate, issuer: issuer, at: now())
+                    if list.issuingDistributionPoint?.reasons != none {
+                        throw .RevocationUnknown(reason: "the revocation list is of some reasons alone")
+                    }
+
+                    return .List(list, from: uri)
+                } catch {
+                    reason = try self.passed(error, reason, uri)
+                }
+            }
+        }
+
+        return .Unknown(reason: reason.map { "whether \(certificate.subject) is revoked is not known: \($0)" } ?? "\(certificate.subject) names no responder and no list")
+    }
+
+    /// The first reason there was no answer, where the error is one: that the
+    /// certificate is revoked is an answer, and a task that is cancelled has
+    /// no use for the next.
+    fn passed(_ error: CertificateError, _ reason: String?, _ uri: String) throws(CertificateError) -> String {
+        if case .Revoked(_) = error {
+            throw error
+        }
+
+        if Task.isCancelled {
+            throw .RevocationUnknown(reason: "the check was cancelled")
+        }
+
+        return reason ?? "\(uri): \(error.description())"
+    }
+
+    /// Whether an issuer that was missing was fetched, and is now among those
+    /// known: that of the certificate, or of one that leads on from it.
+    fn findIssuer(_ certificate: Certificate, _ known: inout Certificate[], _ budget: FetchBudget) async throws(CertificateError) -> Bool {
+        var reached = [certificate]
+        var i = 0
+        while i < reached.count {
+            let last = reached[i]
+            i += 1
+            if last.isSelfIssued {
+                continue
+            }
+
+            for each in known {
+                if each.subject == last.issuer && !reached.contains(each) {
+                    reached.append(each)
+                }
+            }
+
+            for uri in last.issuerLocations {
+                if !budget.asks(uri) {
+                    continue
+                }
+
+                do {
+                    let bytes = try await self.fetch(uri, budget, options.maximumResponseSize)
+                    for each in try RevocationChecker.certificates(bytes) {
+                        if each.subject == last.issuer && !known.contains(each) && last.isSigned(by: try each.publicKey()) {
+                            known.append(each)
+                            return true
+                        }
+                    }
+                } catch {
+                    if Task.isCancelled {
+                        throw .RevocationUnknown(reason: "the check was cancelled")
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The certificates of what an authority gives as its own: one in DER,
+    /// or a CMS message of some.
+    static fn certificates(_ bytes: U8[:]) throws(CertificateError) -> Certificate[] {
+        if let one = try? Certificate.parse(der: bytes) {
+            return [one]
+        }
+
+        return try CmsSignedData.parse(der: bytes).certificates
+    }
+
+    /// What is at the URI, or answers what is posted there: within the
+    /// budget, and in no more bytes than the most.
+    fn fetch(_ uri: String, _ budget: FetchBudget, _ most: Int, posting body: U8[]? = none) async throws(CertificateError) -> U8[] {
+        guard let url = try? Url.parse(uri), url.scheme == "http" || url.scheme == "https" else {
+            throw .RevocationUnknown(reason: "not a URL of http or https")
+        }
+
+        var limit = options.timeout
+        let left = budget.until.durationSince(now())
+        if left < limit {
+            limit = left
+        }
+
+        if limit <= .zero {
+            throw .RevocationUnknown(reason: "the check has taken \(options.totalTimeout)")
+        }
+
+        if !budget.take() {
+            throw .RevocationUnknown(reason: "the check has made \(options.maximumFetches) requests")
+        }
+
+        do {
+            return try await ask(url, body, most, limit)
+        } catch let error as TimeoutError {
+            throw .RevocationUnknown(reason: "no answer within \(limit)")
+        } catch {
+            throw .RevocationUnknown(reason: error.description())
+        }
+    }
+
+    /// The bytes a request is answered with, no more than the most.
+    static fn answer(_ client: HttpClient, _ url: Url, posting body: U8[]?, _ most: Int, onlyGlobal: Bool) async throws(HttpError) -> U8[] {
+        var request = HttpRequest(body == none ? .get : .post, url)
+        request.onlyGlobalAddresses = onlyGlobal
+        if let body {
+            request.body = HttpBody(bytes: body, contentType: "application/ocsp-request")
+            request.headers.set("Accept", "application/ocsp-response")
+        }
+
+        let response = try await client.send(request)
+        if response.status != .ok {
+            response.body.close()
+            throw .Status(response.status)
+        }
+
+        return try await response.body.bytes(limit: most)
+    }
+}
+
+/// What a check may still ask.
+final class FetchBudget {
+    var left: Int
+    let until: UtcDateTime
+    var asked: Set<String> = Set()
+
+    init(left: Int, until: UtcDateTime) {
+        self.left = left
+        self.until = until
+    }
+
+    /// Whether another request may be made, which is then counted.
+    fn take() -> Bool {
+        left -= 1
+        return left >= 0
+    }
+
+    /// Whether the URI was not yet asked for an issuer; it is, from now.
+    fn asks(_ uri: String) -> Bool {
+        return asked.insert(uri)
+    }
+}

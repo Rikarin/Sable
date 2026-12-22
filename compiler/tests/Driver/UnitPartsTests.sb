@@ -14,13 +14,13 @@ import Sable.Collections
 import Sable.IO
 import Sable.Testing
 
-fn planned(_ sil: String, _ root: String) throws -> UnitPart[] {
+fn planned(_ sil: String, _ root: String, described: Bool = true) throws -> UnitPart[] {
     let silModule = try SilParser.parse(sil)
     for function in silModule.functions {
         function.sourceFile = function.name == "useA" ? "a.sb" : function.name == "useB" ? "b.sb" : none
     }
 
-    return UnitParts.plan(silModule, UnitPartsContext("salt", [:], root), jobs: 1)
+    return UnitParts.plan(silModule, UnitPartsContext("salt", [:], root), ModuleFacts(silModule), described: described, jobs: 1)
 }
 
 fn unitSil(a: String, b: String, unused: String) -> String {
@@ -89,14 +89,15 @@ fn threeParts() throws -> SilModule {
     return silModule
 }
 
-/// Writing a unit in parts goes through all of its functions no more often
-/// than writing it whole, and writes no function twice, whatever is kept:
-/// nothing, every part but one, or all of them, for which it does neither.
+/// Writing a unit in parts goes through all of its functions once at most
+/// for each of the three things ModuleFacts works out, not again for each
+/// part, and writes no function twice, whatever is kept: nothing, every part
+/// but one, or all of them (whose keys may ask what a function reads).
 @test
 fn aUnitInPartsIsNoMoreWorkThanItIsWhole() throws {
     try withTemporaryDirectory({ root in
         let whole = try threeParts()
-        let facts = EmitFacts()
+        let facts = ModuleFacts(whole)
         _ = LlvmEmitter.emitUnit(whole, debugDirectory: none, target: .host, optimised: false, sources: none, facts: facts)
         expect(facts.found > 0)
 
@@ -110,7 +111,7 @@ fn aUnitInPartsIsNoMoreWorkThanItIsWhole() throws {
             expect(written.count == writes, "\(written.count) of \(writes)")
             let functions = written.flatMap { $0.part.functions }
             expect(Set(functions).count == functions.count && functions.count <= whole.functions.count, "\(functions)")
-            expect(context.found <= (writes == 0 ? 0 : facts.found), "\(context.found) of \(facts.found), \(writes) written")
+            expect(context.found <= 3, "\(context.found), \(writes) written")
             for (part, _) in writes == 3 ? parts.dropLast(1) : parts {
                 try File.write(context.objectPath(part.key), "")
                 try File.write(context.markerPath(part.key), "\n")
@@ -132,6 +133,48 @@ fn aTypeChangedChangesOnlyThePartsThatNameIt() throws {
 
         let unusedChanged = try planned(unitSil(a: "x: $Int", b: "y: $Int", unused: "z: $Bool"), root).map({ $0.key })
         expect(unusedChanged == before, "\(unusedChanged) \(before)")
+    })
+}
+
+/// A caller that lends an object to a function of another file leaves the
+/// object's header out where that one does not read it, but for a build with
+/// debug information: so it is keyed by whether it does (#1419).
+@test
+fn aPartIsKeyedByWhatACalleeReadsOfAnObjectsHeader() throws {
+    fn unit(_ body: String) -> String {
+        return """
+            sil_class C { x: $Int }
+
+            sil @useA : $(C) -> Int {
+            bb0(%0 : $C):
+              %1 = function_ref @useB : $(C) -> Int
+              %2 = apply %1(%0) : $(C) -> Int
+              return %2
+            }
+
+            sil @useB : $(C) -> Int {
+            bb0(%0 : $C):
+              \(body)
+              %9 = integer_literal $Int, 2
+              return %9
+            }
+
+            sil @main : $() -> () {
+            bb0:
+              return
+            }
+            """
+    }
+
+    try withTemporaryDirectory({ root in
+        let reads = "%1 = copy_value %0\n  destroy_value %1"
+        for described in [true, false] {
+            let without = try planned(unit(""), root, described: described)
+            let with = try planned(unit(reads), root, described: described)
+            expect(without[1].file == "a.sb")
+            expect((without[1].key == with[1].key) == described)
+            expect(without[2].key != with[2].key)
+        }
     })
 }
 

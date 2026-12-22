@@ -47,7 +47,7 @@ final class UnitPartsContext {
     var embedded: Dictionary<String, String> = [:]
 
     /// How many times writing the last unit's parts went through all its
-    /// functions (EmitFacts.found), for a test to count.
+    /// functions (ModuleFacts.found), for a test to count.
     var found: Int = 0
 
     init(_ salt: String, _ fileHashes: Dictionary<String, String>, _ directory: String) {
@@ -102,8 +102,10 @@ struct UnitParts {
     /// part, as is each global's initialiser, which writes the global's
     /// value where the shared part defines it (StaticObjects), and each
     /// '@vectorised' function, whose builds call one another's by names
-    /// their module alone has (LlvmEmitterVectorised.sb).
-    static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, jobs: Int) -> UnitPart[] {
+    /// their module alone has (LlvmEmitterVectorised.sb). 'described': the
+    /// parts have debug information, with which no object is made without
+    /// its header, so none depends on what its callees read of one.
+    static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, _ facts: ModuleFacts, described: Bool, jobs: Int) -> UnitPart[] {
         let (byFile, files) = UnitParts.byFile(silModule)
 
         // Each function's print, several at once: the module is only read.
@@ -147,7 +149,7 @@ struct UnitParts {
                 text.append("\n")
             }
 
-            let copies = UnitParts.copies(silModule, members, inPart)
+            let copies = UnitParts.copies(silModule, members, inPart, facts)
             var written = members
             var writes = inPart
             for name in copies {
@@ -156,7 +158,7 @@ struct UnitParts {
                 writes.insert(name)
             }
 
-            for line in UnitParts.references(silModule, written, writes, file.isEmpty, printOf) {
+            for line in UnitParts.references(silModule, written, writes, file.isEmpty, printOf, described ? none : facts) {
                 text.append(line)
                 text.append("\n")
             }
@@ -300,6 +302,7 @@ struct UnitParts {
     /// inline across the unit's files.
     static fn groups(_ silModule: SilModule, size: Int, most: Int) -> EmitPart[] {
         let (byFile, files) = UnitParts.byFile(silModule)
+        let facts = ModuleFacts(silModule)
         var weights: Int[] = []
         var total = 0
         for file in files {
@@ -339,7 +342,7 @@ struct UnitParts {
                     names.insert(function.name)
                 }
 
-                parts.append(EmitPart(first, names, copies: Set(UnitParts.copies(silModule, members, names))))
+                parts.append(EmitPart(first, names, copies: Set(UnitParts.copies(silModule, members, names, facts))))
                 members = []
             }
         }
@@ -350,7 +353,7 @@ struct UnitParts {
     /// The functions always inlined, or copied from another unit, with a
     /// body, that the part's code calls and another part has, and those that those call, in the module's
     /// order (EmitPart.copies).
-    static fn copies(_ silModule: SilModule, _ members: SilFunction[], _ inPart: Set<String>) -> String[] {
+    static fn copies(_ silModule: SilModule, _ members: SilFunction[], _ inPart: Set<String>, _ facts: ModuleFacts) -> String[] {
         var found = Set<String>()
         var work = members
         while let function = work.popLast() {
@@ -370,18 +373,7 @@ struct UnitParts {
             }
         }
 
-        var ordered: String[] = []
-        if found.isEmpty {
-            return ordered
-        }
-
-        for function in silModule.functions {
-            if found.contains(function.name) {
-                ordered.append(function.name)
-            }
-        }
-
-        return ordered
+        return found.isEmpty ? [] : facts.inOrder(found).map({ $0.name })
     }
 
     /// How the unit links a function (LlvmEmitter.linkage).
@@ -449,7 +441,9 @@ struct UnitParts {
     /// it calls into itself (LlvmEmitterVectorised.sb): then what it calls,
     /// and what that calls, is part of it whole. The shared part names the
     /// entry point, the functions C calls, and those registered for types.
-    static fn references(_ silModule: SilModule, _ members: SilFunction[], _ inPart: Set<String>, _ shared: Bool, _ printOf: Dictionary<String, String>) -> String[] {
+    /// 'facts', where an object may be made in a frame with no header: what
+    /// each reads of one it is lent (ModuleFacts.reads).
+    static fn references(_ silModule: SilModule, _ members: SilFunction[], _ inPart: Set<String>, _ shared: Bool, _ printOf: Dictionary<String, String>, _ facts: ModuleFacts?) -> String[] {
         var named = SortedSet<String>()
         var copies = false
         for function in members {
@@ -482,7 +476,7 @@ struct UnitParts {
             }
 
             if let function = silModule.find(name) {
-                lines.append("ref \(name) : \(function.type.description) vectorised \(function.vectorised) \(UnitParts.linkage(silModule, name).trimmed())")
+                lines.append("ref \(name) : \(function.type.description) vectorised \(function.vectorised) \(UnitParts.linkage(silModule, name).trimmed())\(facts.map({ " " + $0.reads(name) }) ?? "")")
             } else {
                 lines.append("ref \(name) : \(silModule.unit?.external[name]?.description ?? "?") elsewhere")
             }
@@ -544,7 +538,8 @@ struct UnitParts {
             KeptParts.inOrder(silModule)
         }
 
-        let planned = UnitParts.plan(silModule, context, jobs: jobs)
+        let facts = ModuleFacts(silModule)
+        let planned = UnitParts.plan(silModule, context, facts, described: debugDirectory != none, jobs: jobs)
         BuildTimings.end(timings, "parts: keys", started)
         started = BuildTimings.start(timings)
         defer {
@@ -553,7 +548,6 @@ struct UnitParts {
 
         var parts: (part: UnitPart, ir: EmittedIr?)[] = []
         let checks = UnitParts.checking
-        let facts = EmitFacts()
         defer {
             context.found = facts.found
         }

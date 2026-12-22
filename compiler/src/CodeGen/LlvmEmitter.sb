@@ -75,9 +75,12 @@ public final class LlvmEmitter {
     var staticObjects: StaticObjects = .empty
 
     /// What is found of the whole module, shared by the parts it is written in.
-    var facts: EmitFacts = EmitFacts()
     var reachable: Set<String>? = none
     var inherited: Set<ClassType>? = none
+
+    /// What is worked out once from the whole module, for every part of it
+    /// (ModuleFacts): given by what writes the parts, else made here.
+    var facts: ModuleFacts? = none
 
     var countedReferences: Dictionary<SilType, Int[][]?> = [:]
 
@@ -123,6 +126,10 @@ public final class LlvmEmitter {
     /// part does not, and LLVM's optimiser drops a 'linkonce_odr' definition
     /// its module leaves unused.
     var optimisedPart = false
+
+    /// The functions the module written has, in the SIL module's order:
+    /// the part's, or all.
+    var written: SilFunction[] = []
 
     /// The functions the module names and does not define (EmittedIr.names).
     var namedElsewhere: String[] = []
@@ -179,15 +186,12 @@ extension LlvmEmitter {
     /// A unit of a build, as 'emit' or with debug information in
     /// 'debugDirectory' as 'emitWithDebugInfo': the module itself, for
     /// LlvmCompile.compile.
-    /// 'part': only that part of the unit (LlvmEmitterParts.sb), with
-    /// what the parts written before it found of the module in 'facts'.
-    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, part: EmitPart? = none, facts: EmitFacts? = none) -> EmittedIr {
+    /// 'part': only that part of the unit (LlvmEmitterParts.sb), 'facts'
+    /// those of the module, the same for each.
+    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, part: EmitPart? = none, facts: ModuleFacts? = none) -> EmittedIr {
         let emitter = LlvmEmitter(target)
+        emitter.facts = facts
         emitter.part = part
-        if let known = facts {
-            emitter.facts = known
-        }
-
         emitter.optimisedPart = part != none && optimised
         if let directory = debugDirectory {
             emitter.debug = DebugInfo(directory, codeView: target.platform == .Windows, optimised: optimised, sources: sources, gdbScripts: target.family == .Linux)
@@ -273,36 +277,6 @@ extension LlvmEmitter {
         return list
     }
 
-    /// Which parameters' headers each function may read (StackHeaders), once
-    /// a function makes an object in its frame.
-    var headerReaders: Dictionary<String, Bool[]> {
-        get {
-            if let made = facts.headerReaders {
-                return made
-            }
-
-            let made = StackHeaders.summarise(silModule!)
-            facts.headerReaders = made
-            facts.found += 1
-            return made
-        }
-    }
-
-    /// Which parameters' flags word each function may look at, of those
-    /// whose header it does not read: an object lent to one has the word.
-    var flagLookers: Dictionary<String, Bool[]> {
-        get {
-            if let made = facts.flagLookers {
-                return made
-            }
-
-            let made = StackHeaders.flagLookers(silModule!, headerReaders)
-            facts.flagLookers = made
-            facts.found += 1
-            return made
-        }
-    }
-
     /// True for a class no other class inherits from, in a whole program;
     /// one unit of a program compiled separately cannot know the others'.
     fn isLeaf(_ type: ClassType) -> Bool {
@@ -333,7 +307,11 @@ extension LlvmEmitter {
 
         AsyncLowering.run(silModule)
         self.silModule = silModule
-        staticObjects = facts.objects(silModule)
+        if facts == none {
+            facts = ModuleFacts(silModule)
+        }
+
+        staticObjects = facts!.staticObjects
 
         // Code compiled once, for a call that opens a Type or polymorphic recursion, may make a generic class's object.
         silModule.unspecialisedGenerics = silModule.functions.contains(where: { $0.isUnspecialised })
@@ -351,12 +329,9 @@ extension LlvmEmitter {
         reachable = silModule.unit == none ? SilPassManager.reachable(silModule) : silModule.unit!.reached
 
         var emittedFunctions: SilFunction[] = []
-        for function in silModule.functions {
+        written = part.map({ facts!.functions($0) }) ?? silModule.functions
+        for function in written {
             if let reached = reachable, !reached.contains(function.name) {
-                continue
-            }
-
-            if let only = part, !only.writes(function.name) {
                 continue
             }
 

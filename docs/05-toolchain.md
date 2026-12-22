@@ -2466,7 +2466,12 @@ scopes, inlined sites, display name, frame) and how the unit links it; the
 signature and linkage of each function of another part it calls, and the
 whole print of what a part compiled for vectors calls, which it copies;
 and the text of each file of another unit whose source the debug
-information carries, of those its functions name. So a body changed
+information carries, of those its functions name; and, in a build without
+debug information (`sable test`'s), what each function of another part it
+calls reads of the header of an object it is lent, as the caller may leave
+the header out. That, and the objects laid out as globals, are worked out
+from the unit's whole module once, for the emitters of all its parts
+(`ModuleFacts`, #1419). So a body changed
 compiles its file's part again; a signature changed, its part and those of
 the files calling it; a generic body changed, the part of the file
 declaring it alone, as its instances are there; and a unit compiled again

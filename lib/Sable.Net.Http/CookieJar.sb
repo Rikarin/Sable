@@ -62,11 +62,22 @@ public struct Cookie: Sendable {
 @immutable
 public final class CookieJar {
     let kept: Mutex<Cookie[]> = Mutex([])
+    let suffixes: PublicSuffixes
     let time: () -> UtcDateTime
 
     /// A jar that tells expiry by the time the closure gives: the system's
-    /// by default.
-    public init(time: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.now() }) {
+    /// by default. No cookie is kept for a whole public suffix, as `com` or
+    /// `co.uk` is (RFC 6265 §5.3): by what the library knows, or by the
+    /// Public Suffix List given.
+    ///
+    /// ```sable
+    /// let jar = CookieJar()
+    /// jar.store("sid=1; Domain=com; Path=/", from: try! Url.parse("https://evil.com/"))
+    /// jar.store("sid=1; Domain=co.uk", from: try! Url.parse("https://evil.co.uk/"))
+    /// assert(jar.cookies.isEmpty)
+    /// ```
+    public init(publicSuffixes: PublicSuffixes = .builtIn, time: @escaping @Sendable () -> UtcDateTime = { UtcDateTime.now() }) {
+        suffixes = publicSuffixes
         self.time = time
     }
 
@@ -112,10 +123,17 @@ public final class CookieJar {
     }
 
     /// What a `Set-Cookie` field of a response from the URL says, kept: a
-    /// cookie whose domain is not the URL's host or above it is not, nor
-    /// a Secure one set over cleartext; an expired one removes the one it
-    /// names.
+    /// cookie whose domain is not the URL's host or above it is not, nor one
+    /// of a public suffix or of a part of an IP address (RFC 6265 §5.3,
+    /// §5.1.3) — where either is the host itself, the cookie is the host's
+    /// alone — nor a Secure one set over cleartext; an expired one removes the one it
+    /// names. One with a CR, LF or NUL is not kept.
     public fn store(_ setCookie: String, from url: Url) {
+        // What no `Cookie` field could send back.
+        if !HttpHeaders.isFieldValue(setCookie) {
+            return
+        }
+
         let parts = setCookie.split(';')
         if parts.isEmpty {
             return
@@ -133,6 +151,7 @@ public final class CookieJar {
         }
 
         let host = url.hostname.asciiLowercased()
+        let isAddress = CookieJar.isAddress(url)
         var cookie = Cookie(name: name, value: value, domain: host, path: CookieJar.defaultPath(url))
         let now = time()
         var i = 1
@@ -157,12 +176,17 @@ public final class CookieJar {
                         continue
                     }
 
-                    if host != domain && !host.hasSuffix("." + domain) {
+                    if !CookieJar.matches(host, isAddress: isAddress, domain) {
+                        return
+                    }
+
+                    let shared = !isAddress && !suffixes.contains(domain)
+                    if !shared && domain != host {
                         return
                     }
 
                     cookie.domain = domain
-                    cookie.hostOnly = false
+                    cookie.hostOnly = !shared
                 }
                 case "path" => {
                     if argument.hasPrefix("/") {
@@ -215,6 +239,21 @@ public final class CookieJar {
         add(cookie)
     }
 
+    /// Whether the URL's host is an IP address, which no domain is above.
+    static fn isAddress(_ url: Url) -> Bool {
+        return match url.host {
+            case .Some(.Ipv4(_)) => true
+            case .Some(.Ipv6(_)) => true
+            default              => false
+        }
+    }
+
+    /// Whether the host matches the domain (RFC 6265 §5.1.3): it is the
+    /// domain, or a name, not an address, under it.
+    static fn matches(_ host: String, isAddress: Bool, _ domain: String) -> Bool {
+        return host == domain || !isAddress && host.hasSuffix("." + domain)
+    }
+
     /// The path a cookie set without one is sent under: the URL's, to its
     /// last '/' (RFC 6265 §5.1.4).
     static fn defaultPath(_ url: Url) -> String {
@@ -239,11 +278,12 @@ public final class CookieJar {
     /// longest paths first.
     public fn cookies(for url: Url) -> Cookie[] {
         let host = url.hostname.asciiLowercased()
+        let isAddress = CookieJar.isAddress(url)
         let path = url.path.isEmpty ? "/" : url.path
         let secure = url.scheme == "https" || url.scheme == "wss"
         var matched: Cookie[] = []
         for cookie in cookies {
-            let domainMatches = cookie.hostOnly ? host == cookie.domain : (host == cookie.domain || host.hasSuffix("." + cookie.domain))
+            let domainMatches = cookie.hostOnly ? host == cookie.domain : CookieJar.matches(host, isAddress: isAddress, cookie.domain)
             if !domainMatches || (cookie.secure && !secure) {
                 continue
             }

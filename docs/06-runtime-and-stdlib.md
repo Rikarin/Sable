@@ -5508,7 +5508,11 @@ the usage and a pointer to `--help` to the standard error with 2.
   one that `takesSeveral` takes every value after one occurrence, up to the
   next option or `--` (`-D A B`, clap's `num_args(1..)`), and its help
   writes it `<define>...`. `ArgumentToken.read` is the reading before any
-  option is known, which Sable.Configuration's provider shares.
+  option is known, which Sable.Configuration's provider shares, and
+  `ArgumentToken.isNegativeNumber` what both take for a negative number
+  after an option: `-` and a digit (`-5`, `-0.5`, not `-.5`). The parser
+  takes one as the option's value whatever options are named by a digit;
+  the provider unless a switch of its mappings is written so.
 - **Fallbacks.** An option not given is its environment variable's value,
   then its default; `isRequired` makes it an error to have neither.
   `choices` limits its values.

@@ -4833,7 +4833,9 @@ known only as `any Request`.
   `onEvicted` is told of each entry that leaves and why (`EvictionReason`),
   outside the lock. `getOrCreate(key) { … }` makes what is missing once,
   however many tasks ask at a time: they wait for one `Promise`, and what it
-  throws they all throw. Time is a `Clock`'s, so a `TestClock` expires
+  throws they all throw. A key set or removed, or a cache cleared, while its
+  value is made wins over that value, which was made of what was there
+  before: only those who had asked get it, and it is not kept. Time is a `Clock`'s, so a `TestClock` expires
   entries in a test. `statistics` are .NET's `MemoryCacheStatistics`; with a
   `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
   A read takes no lock, as .NET's does: an entry is a node of raw memory
@@ -4856,7 +4858,10 @@ known only as `any Request`.
   once for all who ask; values are `Serializable` and go to the distributed
   cache as CBOR (Sable.Serialize.Cbor), after their tags and the tags'
   generations. `removeByTag` makes a tag's entries gone at once in memory
-  and for whoever reads the distributed cache next.
+  and for whoever reads the distributed cache next. An entry with tags asks
+  the distributed cache for their generations before it is made or set, one
+  read a tag, so that a removal by another process does not make it one
+  that every other misses.
 - **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
 
 Over `benchmarks/library/memory-cache` (four tasks, a million reads of

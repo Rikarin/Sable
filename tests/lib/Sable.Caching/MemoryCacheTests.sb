@@ -422,3 +422,99 @@ async fn removingAnExpiredEntryGivesNone() {
     expect(cache.statistics.evictions == 2 && cache.count == 0)
     assertEqual(departures.all, "a=1 Expired, b=2 Expired, c=3 Removed")
 }
+
+// What happens to a key while its value is being made.
+@derive(Equatable, Debug)
+enum Meanwhile {
+    Set
+    Removed
+    Cleared
+    SetAndRemoved
+}
+
+// It wins over what is made, which was made of what was there before: only
+// those who asked before get that (#1644).
+@test(arguments: [Meanwhile.Set, .Removed, .Cleared, .SetAndRemoved], [true, false])
+async fn whatHappensToAKeyWhileItsValueIsMadeWins(what: Meanwhile, fails: Bool) {
+    let departures = Departures()
+    let cache = watched(departures)
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let first = Task.spawn {
+        return (try? await cache.getOrCreate("k") {
+            reached.succeed(true)
+            _ = await gate.value()
+            if fails {
+                throw CancellationError()
+            }
+
+            return 1
+        }) ?? -1
+    }
+
+    _ = await reached.value()
+    // Waits for the first's.
+    let waiting = Task.spawn { (try? await cache.getOrCreate("k") { 9 }) ?? -1 }
+    await Task.settle()
+    match what {
+        case .Set     => cache.set("k", 2)
+        case .Removed => expect(cache.remove("k") == none)
+        case .Cleared => cache.clear()
+        case .SetAndRemoved => {
+            cache.set("k", 5)
+            expect(cache.remove("k") == 5)
+        }
+    }
+
+    // One who asks from now on does not wait for the first's.
+    let isMade = Promise<Bool, Never>()
+    let makes = Promise<Bool, Never>()
+    let second = Task.spawn {
+        return try! await cache.getOrCreate("k") {
+            isMade.succeed(true)
+            _ = await makes.value()
+            return 3
+        }
+    }
+
+    if what != .Set {
+        _ = await isMade.value()
+    }
+
+    gate.succeed(true)
+    let old = fails ? -1 : 1
+    assertEqual(await first.value, old)
+    assertEqual(await waiting.value, old)
+    // The first landing leaves the second's making as it is.
+    expect(cache.get("k") == (what == .Set ? 2 : none))
+    makes.succeed(true)
+    let new = what == .Set ? 2 : 3
+    assertEqual(await second.value, new)
+    expect(cache.get("k") == new)
+    assertEqual(try! await cache.getOrCreate("k") { 4 }, new)
+    assertEqual(departures.all, what == .SetAndRemoved ? "k=5 Removed" : "")
+}
+
+// The making may do it itself; another key's making is not disturbed.
+@test
+async fn aMakingThatSetsOrRemovesItsOwnKeyIsNotKept() {
+    let cache = MemoryCache<String, Int>()
+    let set = try! await cache.getOrCreate("a") {
+        cache.set("a", 2)
+        return 1
+    }
+
+    let removed = try! await cache.getOrCreate("b") {
+        cache.remove("b")
+        return 1
+    }
+
+    let other = try! await cache.getOrCreate("c") {
+        cache.set("d", 2)
+        cache.remove("d")
+        return 1
+    }
+
+    assertEqual([set, removed, other], [1, 1, 1])
+    expect(cache.get("a") == 2 && cache.get("b") == none && cache.get("c") == 1)
+}

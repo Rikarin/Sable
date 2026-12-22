@@ -13,7 +13,9 @@ import Sable.Time
 /// An entry may have tags; `removeByTag` makes every entry that had the tag
 /// as it was set gone, in memory at once, and in the distributed cache for
 /// whoever reads it next, here or elsewhere. What another process removes
-/// is gone from this one's memory when the entry's memory expiration comes.
+/// is gone from this one's memory when the entry's memory expiration comes,
+/// or when it next makes, sets or reads from the distributed cache an entry
+/// of the tag: each asks there how often each of its tags was removed.
 ///
 /// What is being made while its key is removed or set, or one of its tags
 /// removed, was made of what was there before: those who asked for it
@@ -137,7 +139,7 @@ public final class HybridCache {
 
         // The tags as they are before it is made: one removed meanwhile
         // makes it old.
-        let generations = tags.map { generation($0) }.toArray()
+        let generations = try await self.generations(of: tags)
         let value = try await make()
         let entry = HybridEntry(value: value, tags: tags, generations: generations)
         if isCurrent(key, flight) {
@@ -153,7 +155,7 @@ public final class HybridCache {
 
     /// Sets the key's value in both, with the tags.
     public async fn set<T: Serializable & Sendable>(_ key: String, _ value: T, tags: String[] = [], options: CacheEntryOptions? = none) throws {
-        let entry = HybridEntry(value: value, tags: tags, generations: tags.map { generation($0) }.toArray())
+        let entry = HybridEntry(value: value, tags: tags, generations: try await generations(of: tags))
         supersede(key)
         try await put(key, entry, value, options)
     }
@@ -212,6 +214,26 @@ public final class HybridCache {
 
     fn generation(_ tag: String) -> Int {
         return state.withLock { (held: inout HybridState) in held.generations[tag] ?? 0 }
+    }
+
+    // How often each tag has been removed, here or by another process: an
+    // entry written with fewer would be as good as gone to every process
+    // that knows of the removal.
+    async fn generations(of tags: String[]) throws -> Int[] {
+        var all: Int[] = []
+        for tag in tags {
+            if let distributed = distributed {
+                if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
+                    if let theirs = HybridCache.sharedGeneration(shared) {
+                        noteGeneration(tag, theirs)
+                    }
+                }
+            }
+
+            all.append(generation(tag))
+        }
+
+        return all
     }
 
     fn noteGeneration(_ tag: String, _ generation: Int) {

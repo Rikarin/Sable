@@ -225,7 +225,12 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Sets the key's value, with the entry options, or the cache's own.
     /// Where there is no room, an entry goes; it may be this one.
     public fn set(_ key: Key, _ value: Value, options: CacheEntryOptions? = none) {
-        let entry = options ?? entryOptions
+        put(key, value, options ?? entryOptions, madeBy: none)
+    }
+
+    // Sets the key's value; one that a flight made, only if the key was
+    // neither set nor removed meanwhile, and the flight has landed.
+    fn put(_ key: Key, _ value: Value, _ entry: CacheEntryOptions, madeBy flight: Promise<Value, any Error>?) {
         if (entry.expiresAfter != none || entry.sliding != none) && !timed.load(ordering: .Relaxed) {
             timed.store(true)
         }
@@ -235,6 +240,14 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         Runtime.share(value)
         let tokens = entry.expiresWhen
         let (left, stamp) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+            if let flight = flight {
+                if !held.land(key, flight) {
+                    return (held.taken(), 0)
+                }
+            } else {
+                held.supersede(key)
+            }
+
             held.set(key, value, entry, time)
             let stamp = tokens.isEmpty ? 0 : held.trigger(key)
             return (held.taken(), stamp)
@@ -289,6 +302,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     public fn remove(_ key: Key) -> Value? {
         let time = self.time()
         let (value, left) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+            held.supersede(key)
             let value = held.remove(key, time)
             return (value, held.taken())
         }
@@ -324,6 +338,11 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// options where there is none. However many ask for a key at a time,
     /// it is made once, and those who ask while it is wait for it: what it
     /// throws, they all do, and nothing is set.
+    ///
+    /// What is being made while its key is set or removed, or the cache
+    /// cleared, was made of what was there before: those who asked for it
+    /// before get it, and it is not kept, so that whoever asks after gets
+    /// what was set, or what is made after the removal.
     ///
     /// ```sable
     /// let cache = MemoryCache<Int, String>()
@@ -379,21 +398,13 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
                 made = try await make()
             }
 
-            set(key, made!, options: entry)
-            landed(key)
+            put(key, made!, entry, madeBy: flight)
             flight.succeed(made!)
             return made!
         } catch {
-            landed(key)
+            withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in _ = held.land(key, flight) }
             flight.fail(error)
             throw error
-        }
-    }
-
-    fn landed(_ key: Key) {
-        withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
-            held.flights.remove(key)
-            held.changed = true
         }
     }
 

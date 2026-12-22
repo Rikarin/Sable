@@ -417,3 +417,47 @@ fn aReadThisEndAbortsThrows() async throws {
     await serverConnection.close(errorCode: 0)
     listener.close()
 }
+
+/// Whether nothing has the client's port, once no task can go on: a
+/// connection that only waits for its time to be over has it still.
+fn isFree(_ port: Int) async -> Bool {
+    await Task.settle()
+    guard let socket = try? UdpSocket.bind(SocketAddress(.v4Any, port: port)) else {
+        return false
+    }
+
+    socket.close()
+    return true
+}
+
+// RFC 9000 §10.2: an end that closes its socket, and so answers nothing that
+// still comes, need not wait out the draining period: 3 s of a connection no
+// server answered, which `connect` gives up beside one that was, and a
+// program could not end before.
+@test(timeout: .seconds(60))
+fn aConnectionGivenUpLetsItsSocketGoAtOnce() async throws {
+    let identity = QuicTestIdentity()
+    let silent = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let address = silent.localAddress
+    let connecting = Task.spawn { (try? await QuicConnection.connect(to: address, host: "localhost", options: identity.clientOptions())) == none }
+    let port = (try await silent.receive()).source.port
+    expect(!(await isFree(port)))
+    connecting.cancel()
+    expect(await connecting.value)
+    expect(await isFree(port))
+    silent.close()
+}
+
+@test(timeout: .seconds(60))
+fn aClientItsServerClosesLetsItsSocketGoAtOnce() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let accepting = Task.spawn { try! await listener.accept() }
+    let connection = try await dial(identity, listener)
+    let server = await accepting.value
+    let port = server.remoteAddress.port
+    await server.close(errorCode: 7)
+    await expectThrows(QuicError.self) { _ = try await connection.acceptStream() }
+    expect(await isFree(port))
+    listener.close()
+}

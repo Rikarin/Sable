@@ -461,7 +461,8 @@ public final class QuicConnection {
         }
     }
 
-    /// The connection given up without a word to the peer: its task ends.
+    /// The connection given up without a word to the peer: its task ends,
+    /// at once unless its socket goes on without it (`drainsSocket`).
     fn abandon() {
         shared.withLock { $0.engine.drain(.Closed, .now()) }
         kick()
@@ -552,6 +553,14 @@ public final class QuicConnection {
         }
     }
 
+    /// Whether a connection that is draining keeps its ids for a while, so
+    /// that what still comes for them is not answered as unknown: only where
+    /// the socket stays open for others, a listener's. One that closes with
+    /// the connection answers nothing, and the state need not be kept (RFC
+    /// 9000 §10.2): three probe timeouts, which are 3 s where no answer ever
+    /// came, that a program would end later for.
+    var drainsSocket: Bool => !ownsSocket && !(listener?.isClosed ?? true)
+
     /// The connection's task: what the engine has to send sent, then what
     /// comes, or its next timer, waited for, until the connection is
     /// closed.
@@ -576,7 +585,7 @@ public final class QuicConnection {
             while more {
                 outgoing.removeAll(keepingCapacity: true)
                 sizes.removeAll(keepingCapacity: true)
-                let (address, next, ended, ecn, preferred) = shared.withLock { (state: inout QuicShared) in
+                let (address, next, ended, draining, ecn, preferred) = shared.withLock { (state: inout QuicShared) in
                     while sizes.count < QuicConnection.sendBatch {
                         guard let size = state.engine.poll(now: now, appendingTo: &outgoing) else {
                             break
@@ -587,11 +596,11 @@ public final class QuicConnection {
 
                     state.wake()
 
-                    return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.ecnCodepoint, state.engine.usesPreferredAddress)
+                    return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.isDraining, state.engine.ecnCodepoint, state.engine.usesPreferredAddress)
                 }
 
                 deadline = next
-                closed = ended
+                closed = ended || draining && !drainsSocket
                 tellAborted()
                 more = sizes.count == QuicConnection.sendBatch
                 if sizes.isEmpty {

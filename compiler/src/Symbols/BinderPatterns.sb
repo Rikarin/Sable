@@ -113,9 +113,12 @@ extension Binder {
         }
 
         if let range = RangePatternSyntax.cast(node) {
-            let lower = range.left.map { bindPattern($0, inputType) }
-            let upper = range.right.map { bindPattern($0, inputType) }
-            return BoundRangePattern(node, inputType, lower, upper)
+            // Over an optional it matches the value held, as a literal does.
+            if let optional = inputType as? OptionalTypeSymbol {
+                return BoundSomePattern(node, optional, bindRangePattern(range, optional.underlyingType))
+            }
+
+            return bindRangePattern(range, inputType)
         }
 
         if let tuple = TuplePatternSyntax.cast(node) {
@@ -183,7 +186,7 @@ extension Binder {
     /// Swift's expression pattern does; 'let x' binds (SYNTAX.md §15, #890).
     /// The value matched is held in a local of the pattern's own, which
     /// the '==' reads.
-    fn bindExpressionPattern(_ binding: BindingPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+    fn bindExpressionPattern(_ binding: BindingPatternSyntax, _ inputType: TypeSymbol, _ kind: BinaryOperatorKind = .Equal, _ symbol: String = "==") -> BoundPattern {
         let node = binding.node
         let name = binding.identifier.text
 
@@ -207,16 +210,80 @@ extension Binder {
             return BoundErrorPattern(node)
         }
 
-        return comparedPattern(node, inputType, value, binding.identifier)
+        return comparedPattern(node, inputType, value, binding.identifier, kind, symbol)
+    }
+
+    /// 'case lo...9', 'case Int.min..<0', 'case "a"..."f"': the values from
+    /// one bound to the other. A bound is a literal, or a value as a name in
+    /// a case is (bindExpressionPattern), compared with '>=' for the lower
+    /// and '<=' or '<' for the upper (#1400).
+    fn bindRangePattern(_ range: RangePatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        let isHalfOpen = range.operatorToken.kind == SableKind.DotDotLessToken.raw
+        let lower = range.left.map { bindRangeBound($0, inputType, .GreaterThanOrEqual, ">=") }
+        let upper = range.right.map { bindRangeBound($0, inputType, isHalfOpen ? .LessThan : .LessThanOrEqual, isHalfOpen ? "<" : "<=") }
+        return BoundRangePattern(range.node, inputType, lower, upper)
+    }
+
+    fn bindRangeBound(_ bound: PatternSyntax, _ inputType: TypeSymbol, _ kind: BinaryOperatorKind, _ symbol: String) -> BoundPattern {
+        let made = bindRangeBoundCore(bound, inputType, kind, symbol)
+        record(bound.node, made)
+        return made
+    }
+
+    fn bindRangeBoundCore(_ bound: PatternSyntax, _ inputType: TypeSymbol, _ kind: BinaryOperatorKind, _ symbol: String) -> BoundPattern {
+        let node = bound.node
+        if let parenthesized = ParenthesizedPatternSyntax.cast(node) {
+            return bindRangeBound(parenthesized.pattern, inputType, kind, symbol)
+        }
+
+        if let literal = LiteralPatternSyntax.cast(node) {
+            let before = diagnosticBag.items.count + diagnosticBag.suppressedErrors
+            let written = bindLiteralPattern(literal, inputType)
+
+            // A number's or a Char's is compared as it is; another type's
+            // through the type's own operator.
+            guard let plain = written as? BoundLiteralPattern, !inputType.isError, !core.isNumeric(inputType), !inputType.equals(core.char),
+                diagnosticBag.items.count + diagnosticBag.suppressedErrors == before else {
+                return written
+            }
+
+            return comparedPattern(node, inputType, BoundLiteral(node, inputType, plain.value), literal.token, kind, symbol)
+        }
+
+        if let binding = BindingPatternSyntax.cast(node), binding.letOrVarKeyword == none, !binding.identifier.isMissing {
+            return bindExpressionPattern(binding, inputType, kind, symbol)
+        }
+
+        if let member = UnionCasePatternSyntax.cast(node) {
+            var owner = inputType
+            if let qualifier = member.qualifier {
+                owner = sub(compilation.typeBinder.bindType(qualifier, containingSymbol, scope))
+            }
+
+            if owner.isError {
+                return BoundErrorPattern(node)
+            }
+
+            if let compared = staticComparedPattern(member, owner, inputType, kind, symbol) {
+                return compared
+            }
+        }
+
+        // A bound that is missing has been reported.
+        if !inputType.isError && !node.descendantTokens().contains(where: { $0.isMissing }) {
+            error(.ERR_PatternTypeMismatch, node.span, "'\(node.text.trimmed())' is no bound of a range: a bound is a literal, or a constant, a variable or a static property named")
+        }
+
+        return BoundErrorPattern(node)
     }
 
     /// The value matched, held in a local of the pattern's own, '==' to
-    /// 'value'.
-    fn comparedPattern(_ node: SyntaxNode, _ inputType: TypeSymbol, _ value: BoundExpression, _ token: SyntaxToken) -> BoundPattern {
+    /// 'value', or, for a range's bound, compared with it as 'kind' says.
+    fn comparedPattern(_ node: SyntaxNode, _ inputType: TypeSymbol, _ value: BoundExpression, _ token: SyntaxToken, _ kind: BinaryOperatorKind = .Equal, _ symbol: String = "==") -> BoundPattern {
         let subject = LocalSymbol("$case", containingSymbol, node, false)
         subject.typeResolver = { inputType }
         let held = BoundBindingPattern(node, inputType, subject)
-        let compared = bindBinaryOperator(node, .Equal, BoundLocalAccess(node, subject), value, token, symbolOverride: "==")
+        let compared = bindBinaryOperator(node, kind, BoundLocalAccess(node, subject), value, token, symbolOverride: symbol)
         if compared.hasError {
             return BoundErrorPattern(node)
         }
@@ -227,7 +294,7 @@ extension Binder {
     /// 'case Kinds.adler', 'case .zero': a static of a type, not a case of
     /// it, compared as 'case adler' would be (#890). None where the name
     /// is not a static property alone, which the case pattern reports.
-    fn staticComparedPattern(_ pattern: UnionCasePatternSyntax, _ owner: TypeSymbol, _ inputType: TypeSymbol) -> BoundPattern? {
+    fn staticComparedPattern(_ pattern: UnionCasePatternSyntax, _ owner: TypeSymbol, _ inputType: TypeSymbol, _ kind: BinaryOperatorKind = .Equal, _ symbol: String = "==") -> BoundPattern? {
         guard pattern.argumentList == none, let named = owner as? NamedTypeSymbol else {
             return none
         }
@@ -242,7 +309,7 @@ extension Binder {
             return BoundErrorPattern(pattern.node)
         }
 
-        return comparedPattern(pattern.node, inputType, value, pattern.identifier)
+        return comparedPattern(pattern.node, inputType, value, pattern.identifier, kind, symbol)
     }
 
     fn bindLiteralPattern(_ pattern: LiteralPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {

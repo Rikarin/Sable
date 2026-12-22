@@ -1744,6 +1744,7 @@ that names the missing cases.
 case 42                        // literal
 case 1, 2, 3                   // alternatives
 case 1...9                     // range
+case Int.min..<limit           // ... from or to a value named
 case let x                     // binding (irrefutable)
 case let x where x > 0         // binding with guard
 case _                         // wildcard
@@ -1807,6 +1808,15 @@ with `is T`). The value's type needs an `==` with the subject's. A record
 pattern's `{ name }` still binds its field, which it names. Outside a case —
 `let (a, b) = pair`, `for (key, value) in d`, `if let (a, _) = e` — a pattern
 only takes a value apart, and its bare names bind.
+
+A range's bounds are literals or such names: `case lo...9`, `case Int.min..<0`,
+`case 0...Limits.top`, `case "a"..<stop`. The case matches a value `>=` to the
+lower bound and `<=` (`<` for `..<`) to the upper, so the value's type needs
+those operators with the bound's; the upper bound is read only for a value the
+lower one lets through. Over an optional it matches the value held, as a
+literal does. Anything else is no bound (S6000). Exhaustiveness counts what a
+range of literals covers; one with a named bound covers nothing it can count,
+so a `match` on them needs a `default` or a `case let`.
 
 ### `=>` in a `where` clause
 

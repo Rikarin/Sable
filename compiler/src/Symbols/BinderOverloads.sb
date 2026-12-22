@@ -838,6 +838,7 @@ extension Binder {
         let slots = Binder.align(function, labels, arguments.count)
         var literalWanted: TypeSymbol[] = []
         var literalArguments: BoundExpression[] = []
+        var elementLiterals: ElementLiteral[] = []
         for i in 0..<arguments.count {
             if slots[i] >= function.parameters.count {
                 break
@@ -863,6 +864,21 @@ extension Binder {
             if isNumericLiteral(arguments[i]) {
                 literalWanted.append(wanted)
                 literalArguments.append(arguments[i])
+                continue
+            }
+
+            // '[.A, .B]' for an 'S: Sequence' where S.Element == K is a
+            // 'K[]', once what K is is known (#1404).
+            if let literal = Binder.elementLiteral(function, wanted, arguments[i], inferrable) {
+                elementLiterals.append(literal)
+                if let array = arguments[i] as? BoundArray, isNumberArray(array) {
+                    let element = outer.apply(literal.element)
+                    for number in array.asWritten ?? [] {
+                        literalWanted.append(element)
+                        literalArguments.append(number)
+                    }
+                }
+
                 continue
             }
 
@@ -955,6 +971,9 @@ extension Binder {
 
         Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         Binder.inferFromConformances(function, outer, inferrable, &map)
+        if !elementLiterals.isEmpty && settleElementLiterals(elementLiterals, outer, inferrable, &map, last: false) {
+            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+        }
 
         if !literals {
             literalWanted = []
@@ -972,6 +991,10 @@ extension Binder {
             }
 
             _ = Binder.unifyWrapping(wanted, argument.type, inferrable, &map)
+        }
+
+        if literals && !elementLiterals.isEmpty && settleElementLiterals(elementLiterals, outer, inferrable, &map, last: true) {
+            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
         // What only a literal settled says the rest: 'init(each a: A) where
@@ -1263,18 +1286,7 @@ extension Binder {
         // it makes: 'Stopwatch()', of 'extension Stopwatch where C ==
         // MonotonicClock', is a Stopwatch<MonotonicClock>. So does a static
         // function called through the type named bare.
-        var requirements: SameTypeRequirement[] = []
-        for requirement in function.sameTypeRequirements {
-            requirements.append(requirement)
-        }
-
-        if let declaredIn = function.containingSymbol as? ExtensionSymbol, !declaredIn.sameTypeRequirements.isEmpty,
-            function.functionKind == .Initializer || function.isStatic {
-            for requirement in declaredIn.sameTypeRequirements {
-                requirements.append(requirement)
-            }
-        }
-
+        let requirements = Binder.requirementsInferredFrom(function)
         if requirements.isEmpty {
             return
         }

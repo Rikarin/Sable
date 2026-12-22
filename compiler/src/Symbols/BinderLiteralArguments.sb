@@ -1,0 +1,140 @@
+module Compiler.Symbols
+
+// An array or dictionary literal passed for an 'S: Sequence' whose elements a
+// requirement names, 'where S.Element == K': S is the 'K[]' or the dictionary
+// the requirement asks for, whatever the literal would be alone, so
+// 'Set<K>([.A, .B])' types its elements by the set's (#1404).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A literal given for a type parameter whose 'Element' a requirement names.
+struct ElementLiteral {
+    let parameter: TypeParameterSymbol
+
+    /// The 'Element' of the requirement, and what it must be.
+    let associated: TypeParameterSymbol
+    let element: TypeSymbol
+    let argument: BoundExpression
+    let isDictionary: Bool
+
+    init(_ parameter: TypeParameterSymbol, _ associated: TypeParameterSymbol, _ element: TypeSymbol, _ argument: BoundExpression, isDictionary: Bool) {
+        self.parameter = parameter
+        self.associated = associated
+        self.element = element
+        self.argument = argument
+        self.isDictionary = isDictionary
+    }
+}
+
+extension Binder {
+    /// The same-type requirements a call of the function infers from: its
+    /// own, and its constrained extension's where it makes the type
+    /// extended, or is called through it named bare.
+    static fn requirementsInferredFrom(_ function: FunctionSymbol) -> SameTypeRequirement[] {
+        var requirements = function.sameTypeRequirements
+        if let declaredIn = function.containingSymbol as? ExtensionSymbol, function.functionKind == .Initializer || function.isStatic {
+            requirements.append(contentsOf: declaredIn.sameTypeRequirements)
+        }
+
+        return requirements
+    }
+
+    /// 'argument' as a literal whose elements a requirement on the parameter
+    /// it is passed for names, or none where it is no literal, or nothing
+    /// names them.
+    static fn elementLiteral(_ function: FunctionSymbol, _ wanted: TypeSymbol, _ argument: BoundExpression, _ inferrable: TypeParameterSymbol[]) -> ElementLiteral? {
+        guard let parameter = Binder.unwrapped(wanted) as? TypeParameterSymbol, inferrable.contains(where: { $0 === parameter }), let written = ExpressionSyntax.cast(argument.syntax) else {
+            return none
+        }
+
+        let node = Binder.unparenthesised(written).node
+        let isDictionary = DictionaryExpressionSyntax.cast(node) != none
+        if !isDictionary && ArrayExpressionSyntax.cast(node) == none {
+            return none
+        }
+
+        for requirement in Binder.requirementsInferredFrom(function) {
+            for (named, element) in [(requirement.left, requirement.right), (requirement.right, requirement.left)] {
+                if let member = named as? DependentMemberTypeSymbol, member.name == "Element", let base = member.baseType as? TypeParameterSymbol, base === parameter {
+                    return ElementLiteral(parameter, member.associated, element, argument, isDictionary: isDictionary)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Settles the parameters the literals are given for, whose elements'
+    /// type is known by now. Whether any was.
+    fn settleElementLiterals(_ literals: ElementLiteral[], _ outer: TypeSubstitution, _ inferrable: TypeParameterSymbol[], _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>, last: Bool) -> Bool {
+        var settled = false
+        for literal in literals {
+            if map[literal.parameter] != none {
+                continue
+            }
+
+            var element = Binder.combine(outer, TypeSubstitution(map)).apply(literal.element)
+            if Binder.mentionsUnsettled(element, inferrable, map) {
+                // Nothing but the literal's own elements says what they are.
+                for own in ownElementTypes(literal, last: last) {
+                    _ = TypeSubstitution.unify(element, said(own, inferrable), inferrable, &map)
+                }
+
+                element = Binder.combine(outer, TypeSubstitution(map)).apply(literal.element)
+            }
+
+            if !element.isError && !Binder.mentionsUnsettled(element, inferrable, map), let type = literalType(of: element, literal) {
+                map[literal.parameter] = type
+                settled = true
+            } else if last {
+                settled = Binder.unifyWrapping(literal.parameter, said(literal.argument.type, inferrable), inferrable, &map) || settled
+            }
+        }
+
+        return settled
+    }
+
+    /// The types a literal's elements have of their own. Those of numbers
+    /// alone are as weak as numbers are, and are asked with them.
+    fn ownElementTypes(_ literal: ElementLiteral, last: Bool) -> TypeSymbol[] {
+        if literal.isDictionary {
+            return []
+        }
+
+        if let types = typedElements(literal.argument) {
+            return types
+        }
+
+        guard let array = literal.argument as? BoundArray, let type = array.type as? ArrayTypeSymbol, last || !isNumberArray(array) else {
+            return []
+        }
+
+        return [type.elementType]
+    }
+
+    /// An array literal of numeric literals.
+    fn isNumberArray(_ array: BoundArray) -> Bool {
+        guard let written = array.asWritten else {
+            return false
+        }
+
+        return !written.isEmpty && written.allSatisfy({ self.isNumericLiteral($0) })
+    }
+
+    /// The array, or for a dictionary literal the dictionary, whose elements
+    /// are of the type; none where it has others.
+    fn literalType(of element: TypeSymbol, _ literal: ElementLiteral) -> TypeSymbol? {
+        var type: TypeSymbol = ArrayTypeSymbol(element, .Grow)
+        if literal.isDictionary {
+            guard let dictionary = core.dictionary, let pair = element as? TupleTypeSymbol, pair.elementTypes.count == 2 else {
+                return none
+            }
+
+            type = dictionary.construct(pair.elementTypes)
+        }
+
+        return AssociatedTypes.member(type, literal.associated).equals(element) ? type : none
+    }
+}

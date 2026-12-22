@@ -656,6 +656,11 @@ that only its context can type — `.zero`, `Complex.i`, `Complex.polar(…)`,
 type an operator that takes the other operand has there, which may be another:
 `instant + .seconds(2)` is a `Duration`'s. Evaluation is still left to right.
 
+An array literal for an `S: Sequence` is typed by what a requirement says of
+its elements: for `where S.Element == K`, `[.A, .B]` is a `K[]`, and S that
+array (`Set<K>([.A, .B])`). So is a dictionary literal, where the elements are
+pairs. Where nothing says what the elements are, the literal's own do.
+
 **Public signatures are always fully explicit.** This is a hard rule: it makes
 module interfaces stable, makes error messages local, and makes parallel
 type-checking of modules trivially possible.

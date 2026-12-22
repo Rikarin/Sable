@@ -4489,8 +4489,9 @@ the query layer, `sable-db`, which no driver is part of.
 - **Rows stream.** `query` gives a `RowStream`, an `AsyncSequence` of
   rows read off the wire as they come; while one is open the connection
   runs nothing else (`DataErrorKind.Usage`), as a reader without MARS. Rows
-  let go of before their end are closed, and a transaction let go of while
-  open rolled back, before the connection's next statement; a pool drops a
+  let go of before their end are closed, a transaction let go of while
+  open rolled back, and a prepared statement closed meanwhile or let go of
+  freed, before the connection's next statement; a pool drops a
   connection that comes back with either still open. A connection whose
   state is not known is closed, never pooled: after a begin or a commit
   that throws the transaction is rolled back, as a database may leave it

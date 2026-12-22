@@ -22,8 +22,9 @@ import Sable.Transactions
 /// broken, which a pool drops: what the database still has open on it is
 /// not known.
 ///
-/// Rows let go of before their end are closed, and a transaction let go of
-/// while open is rolled back, before the next statement runs; a pool drops
+/// Rows let go of before their end are closed, a transaction let go of
+/// while open is rolled back, and a prepared statement let go of is freed,
+/// before the next statement runs; a pool drops
 /// a connection that comes back with either still open.
 ///
 /// ```sable
@@ -61,6 +62,10 @@ public final class Connection {
     // their end, to close before the next statement.
     var streamSerial: Int = 0
     var abandonedResults: (any DriverResult)[] = []
+
+    // Prepared statements closed while rows were being read, or let go of,
+    // to free before the next statement.
+    var closedStatements: (any DriverStatement)[] = []
     var serials: Int = 0
 
     /// A connection over the driver's: what a driver's own tests, and a
@@ -336,6 +341,7 @@ public final class Connection {
         forget()
         streamSerial = 0
         abandonedResults = []
+        closedStatements = []
         await link.close()
     }
 
@@ -409,9 +415,9 @@ public final class Connection {
         }
     }
 
-    // Rows let go of before their end closed, and a transaction let go of
-    // while open rolled back: a failure of either leaves the connection
-    // broken.
+    // Rows let go of before their end closed, a transaction let go of while
+    // open rolled back, a failure of either leaving the connection broken,
+    // and prepared statements closed meanwhile freed.
     fn settle() async {
         while !abandonedResults.isEmpty {
             let result = abandonedResults.removeLast()
@@ -429,6 +435,13 @@ public final class Connection {
                 try await link.rollback()
             } catch {
                 broken = true
+            }
+        }
+
+        while !closedStatements.isEmpty {
+            let statement = closedStatements.removeLast()
+            if !broken {
+                await statement.close()
             }
         }
     }

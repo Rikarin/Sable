@@ -234,3 +234,61 @@ fn aDriverOfStandardSqlGetsSavepointsAndBatchesFromTheDefaults() async throws {
     expect(await expectThrows(DataError.self) { try await link.commitPrepared("x") }?.kind == .Usage)
     expect(await expectThrows(DataError.self) { try await link.rollbackPrepared("x") }?.kind == .Usage)
 }
+
+// A statement closed, or let go of, while rows are being read is freed once
+// the connection is free, before its next statement (#1545).
+@test(arguments: [true, false])
+fn aPreparedStatementClosedWhileItsRowsAreReadIsFreed(closes: Bool) async throws {
+    let driver = TestDriver()
+    driver.on("select", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    let connection = try await connect(driver)
+    var prepared: PreparedStatement? = try await connection.prepare("select")
+    let rows = try await prepared!.query()
+    _ = try await rows.next()
+    if closes {
+        await prepared!.close()
+    }
+
+    prepared = none
+    expect(driver.log == ["connect", "prepare select", "run select"])
+    expect((try await rows.next())?[0] == .Int(2))
+    try await rows.close()
+    _ = try await connection.execute("next")
+    _ = try await connection.execute("last")
+    expect(driver.log == ["connect", "prepare select", "run select", "unprepare select", "next", "last"])
+}
+
+@test
+fn aPreparedStatementIsFreedOnceTheRowsLetGoOfAreClosed() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let prepared = try await connection.prepare("select")
+    var rows: RowStream? = try await prepared.query()
+    expect(!rows!.isClosed)
+    rows = none
+    await prepared.close()
+    await prepared.close()
+    expect(driver.log == ["connect", "prepare select", "run select", "unprepare select"])
+}
+
+@test
+fn aPreparedStatementOfAClosedConnectionIsGoneWithIt() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let prepared = try await connection.prepare("select")
+    await connection.close()
+    await prepared.close()
+    expect(!prepared.isOpen && driver.log == ["connect", "prepare select", "close"])
+}
+
+@test
+fn aPooledConnectionFreesAStatementBeforeItIsLentAgain() async throws {
+    let driver = TestDriver()
+    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    try await pool.withConnection { connection in
+        _ = try await connection.prepare("select").execute()
+    }
+
+    _ = try await pool.execute("next")
+    expect(driver.log == ["connect", "prepare select", "run select", "unprepare select", "next"])
+}

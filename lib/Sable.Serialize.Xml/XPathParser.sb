@@ -78,18 +78,29 @@ struct XPathStep {
     let predicates: XPathExpression[]
 }
 
-/// An expression, as a tree.
+/// An operand of a chain, and the operator before it: which one, and where.
+struct XPathOperand {
+    let op: Int
+    let expression: XPathExpression
+    let offset: Int
+}
+
+/// An expression, as a tree. A chain of operators of one precedence is one
+/// node, its operands evaluated from the left: the tree is then as deep as
+/// the parser's own nesting, which has a limit, however long the text is.
 union XPathExpression {
     Literal(String)
     Number(F64)
     Variable(name: String, offset: Int)
     Function(index: Int, arguments: XPathExpression[], offset: Int)
-    Or(XPathExpression, XPathExpression)
-    And(XPathExpression, XPathExpression)
-    Compare(op: Int, XPathExpression, XPathExpression)
-    Arithmetic(op: Int, XPathExpression, XPathExpression)
+    Or(XPathExpression[])
+    And(XPathExpression[])
+    Compare(XPathExpression, rest: XPathOperand[])
+    Arithmetic(XPathExpression, rest: XPathOperand[])
     Negate(XPathExpression)
-    Union(XPathExpression, XPathExpression, offset: Int)
+
+    /// The first operand, and those after a `|`.
+    Union(XPathExpression, rest: XPathOperand[])
 
     /// A location path: from the root, from the context node, or from what
     /// a filter expression gives (`start`).
@@ -288,40 +299,44 @@ final class XPathParser {
             throw fail("an expression nested too deep", token.offset)
         }
 
-        var left = try parseAnd()
+        var operands = [try parseAnd()]
         while isOperatorName("or") {
             at += 1
-            left = .Or(left, try parseAnd())
+            operands.append(try parseAnd())
         }
 
         depth -= 1
-        return left
+        return operands.count == 1 ? operands[0] : .Or(operands)
     }
 
     fn parseAnd() throws(XPathError) -> XPathExpression {
-        var left = try parseEquality()
+        var operands = [try parseEquality()]
         while isOperatorName("and") {
             at += 1
-            left = .And(left, try parseEquality())
+            operands.append(try parseEquality())
         }
 
-        return left
+        return operands.count == 1 ? operands[0] : .And(operands)
     }
 
     fn parseEquality() throws(XPathError) -> XPathExpression {
-        var left = try parseRelational()
+        let first = try parseRelational()
+        var rest: XPathOperand[] = []
         while isSymbol("=") || isSymbol("!=") {
+            let offset = token.offset
             let op = token.text == "=" ? xpathEqual : xpathNotEqual
             at += 1
-            left = .Compare(op: op, left, try parseRelational())
+            rest.append(XPathOperand(op: op, expression: try parseRelational(), offset: offset))
         }
 
-        return left
+        return rest.isEmpty ? first : .Compare(first, rest: rest)
     }
 
     fn parseRelational() throws(XPathError) -> XPathExpression {
-        var left = try parseAdditive()
+        let first = try parseAdditive()
+        var rest: XPathOperand[] = []
         while isSymbol("<") || isSymbol("<=") || isSymbol(">") || isSymbol(">=") {
+            let offset = token.offset
             let op = match token.text {
                 case "<"  => xpathLess
                 case "<=" => xpathLessOrEqual
@@ -330,52 +345,64 @@ final class XPathParser {
             }
 
             at += 1
-            left = .Compare(op: op, left, try parseAdditive())
+            rest.append(XPathOperand(op: op, expression: try parseAdditive(), offset: offset))
         }
 
-        return left
+        return rest.isEmpty ? first : .Compare(first, rest: rest)
     }
 
     fn parseAdditive() throws(XPathError) -> XPathExpression {
-        var left = try parseMultiplicative()
+        let first = try parseMultiplicative()
+        var rest: XPathOperand[] = []
         while isSymbol("+") || isSymbol("-") {
+            let offset = token.offset
             let op = token.text == "+" ? xpathAdd : xpathSubtract
             at += 1
-            left = .Arithmetic(op: op, left, try parseMultiplicative())
+            rest.append(XPathOperand(op: op, expression: try parseMultiplicative(), offset: offset))
         }
 
-        return left
+        return rest.isEmpty ? first : .Arithmetic(first, rest: rest)
     }
 
     fn parseMultiplicative() throws(XPathError) -> XPathExpression {
-        var left = try parseUnary()
+        let first = try parseUnary()
+        var rest: XPathOperand[] = []
         while token.kind == xpathStar || isOperatorName("div") || isOperatorName("mod") {
+            let offset = token.offset
             let op = token.kind == xpathStar ? xpathMultiply : token.text == "div" ? xpathDivide : xpathModulo
             at += 1
-            left = .Arithmetic(op: op, left, try parseUnary())
+            rest.append(XPathOperand(op: op, expression: try parseUnary(), offset: offset))
         }
 
-        return left
+        return rest.isEmpty ? first : .Arithmetic(first, rest: rest)
     }
 
     fn parseUnary() throws(XPathError) -> XPathExpression {
-        if isSymbol("-") {
+        var signs = 0
+        while isSymbol("-") {
             at += 1
-            return .Negate(try parseUnary())
+            signs += 1
         }
 
-        return try parseUnion()
+        let operand = try parseUnion()
+        if signs == 0 {
+            return operand
+        }
+
+        // Two signs undo each other, but make a number of it.
+        return signs % 2 == 1 ? .Negate(operand) : .Negate(.Negate(operand))
     }
 
     fn parseUnion() throws(XPathError) -> XPathExpression {
-        var left = try parsePath()
+        let first = try parsePath()
+        var rest: XPathOperand[] = []
         while isSymbol("|") {
             let offset = token.offset
             at += 1
-            left = .Union(left, try parsePath(), offset: offset)
+            rest.append(XPathOperand(op: 0, expression: try parsePath(), offset: offset))
         }
 
-        return left
+        return rest.isEmpty ? first : .Union(first, rest: rest)
     }
 
     // Whether the name token at i is followed by `(`.

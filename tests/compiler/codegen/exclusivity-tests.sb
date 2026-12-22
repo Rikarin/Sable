@@ -778,3 +778,154 @@ fn main() {
     g(&x, &y)
     print(x + y)
 }
+
+// A build without the checks (docs/02 §2.3) keeps the array an element or a
+// range is lent from: moved out of its place for the call, and put back over
+// what was stored there meanwhile (#1589).
+//=== an-array-is-held-while-its-elements-are-lent
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Item {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("item \(n) freed")
+        n = -1
+    }
+}
+
+struct Row {
+    var items: Item[]
+}
+
+final class Owner {
+    var xs = [1, 2, 3, 4]
+    var items = [Item(1), Item(2)]
+    var rows = [Row(items: [Item(3), Item(4)])]
+}
+
+fn range(_ part: inout Int[:], _ owner: Owner, _ other: Int[]) {
+    part[0] = 9
+    owner.xs = other
+    print("lent \(part), there \(owner.xs)")
+    part[1] = 8
+}
+
+fn cleared(_ part: inout Int[:], _ owner: Owner) {
+    owner.xs.removeAll()
+    owner.xs.append(5)
+    part[0] = 7
+}
+
+fn element(_ item: inout Item, _ owner: Owner) {
+    owner.items = []
+    print("item \(item.n), \(owner.items.count) there")
+    item = Item(5)
+}
+
+fn nested(_ part: inout Item[:], _ owner: Owner) {
+    owner.rows = []
+    print("nested \(part[0].n)")
+}
+
+fn aliased(_ part: inout Int[:], _ all: inout Int[]) {
+    all = [5]
+    part[0] = 6
+    print("aliased \(part)")
+}
+
+fn whole(_ xs: inout Int[], _ owner: Owner) {
+    cleared(&xs[1..<3], owner)
+    xs.append(6)
+}
+
+fn narrower(_ part: inout Int[:], _ owner: Owner) {
+    cleared(&part[0..<1], owner)
+}
+
+fn failing(_ part: inout Int[:], _ owner: Owner) throws {
+    owner.xs = []
+    part[0] = 3
+    throw ParseError()
+}
+
+struct ParseError: Error { }
+
+fn main() {
+    let owner = Owner()
+    range(&owner.xs[2..<4], owner, [1])
+    print("\(owner.xs)")
+    range(&owner.xs[0..<2], owner, [7, 7, 7, 7, 7])
+    print("\(owner.xs)")
+    cleared(&owner.xs[1..<3], owner)
+    print("\(owner.xs)")
+    whole(&owner.xs, owner)
+    print("\(owner.xs)")
+    narrower(&owner.xs[1..<3], owner)
+    print("\(owner.xs)")
+    do {
+        try failing(&owner.xs[0..<1], owner)
+    } catch {
+        print("thrown, \(owner.xs)")
+    }
+
+    let same = owner
+    aliased(&owner.xs[0..<2], &same.xs)
+    print("\(owner.xs)")
+    element(&owner.items[0], owner)
+    print("\(owner.items.map({ $0.n }))")
+    nested(&owner.rows[0].items[0..<1], owner)
+    print("\(owner.rows.count)")
+    let clear = { owner.xs = [] }
+    owner.xs[0..<3].sort(by: { a, b in
+        clear()
+        return a > b
+    })
+    print("\(owner.xs)")
+}
+
+// Nothing is moved, retained or released where the call cannot reach the array.
+//=== an-array-the-call-cannot-reach-is-not-held
+//@ run: build {file} --emit sil -O2 --exclusivity=unchecked
+//@ view: grep ^sil @Test\.|load \[take\] .* \d+:5$|array_lend_range|array_empty
+module Test
+
+final class Owner {
+    var xs = [1, 2, 3, 4]
+    var other = 0
+}
+
+@inline(never)
+fn change(_ part: inout Int[:], _ owner: Owner) {
+    part[0] = 9
+    owner.other = 1
+}
+
+@inline(never)
+fn replace(_ part: inout Int[:], _ owner: Owner) {
+    owner.xs = []
+    part[0] = 9
+}
+
+@inline(never)
+fn lends(_ owner: Owner) {
+    change(&owner.xs[1..<3], owner)
+}
+
+@inline(never)
+fn reaches(_ owner: Owner) {
+    replace(&owner.xs[1..<3], owner)
+}
+
+fn main() {
+    let owner = Owner()
+    lends(owner)
+    reaches(owner)
+    print("\(owner.xs)")
+}

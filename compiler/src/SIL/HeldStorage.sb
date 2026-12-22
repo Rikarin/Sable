@@ -1,0 +1,437 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// Keeps an array's elements while a call has one of them, or a range,
+/// 'inout' (docs/02 §2.3, "Exclusivity"; #1589).
+///
+/// 'f(&o.xs[i], o)' gives the call the place of an element in the buffer
+/// 'o.xs' holds. Nothing may touch 'o.xs' until it returns, which a build
+/// with the dynamic checks makes sure of. One without them does not look,
+/// but what breaks the rule must not free memory the call uses: so the array
+/// is moved out of its place for the call, which leaves an empty one there,
+/// and put back after it, over whatever was stored there meanwhile. It is
+/// neither retained nor released.
+///
+/// The lowering says where, with 'access_hold' and 'access_put_back' around
+/// the call: markers, which no pass takes for a use (SharedStorage.isMarker).
+/// 'prune' takes out those that nothing between may reach the place of, so
+/// that the passes see the rest of the code as it is, and 'run' turns what is
+/// left into the moves once the passes are done, asking again: a call that
+/// was inlined, or a deinit that writes no such field, needs nothing held.
+struct HeldStorage {
+    static let hold: String = "access_hold"
+    static let putBack: String = "access_put_back"
+
+    static fn isMarker(_ name: String) -> Bool => name == HeldStorage.hold || name == HeldStorage.putBack
+
+    /// The array or slice whose buffer an address is in, the outermost where
+    /// one is in another: 'o.grid' of 'o.grid[i].cells[j].n'. Moved out of
+    /// its place, all that is in it is out of reach. None for an address in
+    /// no buffer.
+    static fn lender(_ address: SilValue) -> SilValue? {
+        var found: SilValue? = none
+        var at = address
+        while true {
+            if let element = at as? BuiltinInst, element.name == "array_element_addr" || element.name == "array_element_addr_unique" {
+                guard let place = element.operands[0].type as? AddressType else {
+                    return found
+                }
+
+                if place.pointee is ArrayType || place.pointee is SliceType {
+                    found = element.operands[0]
+                }
+
+                at = element.operands[0]
+            } else if let inner = HeldStorage.around(at) {
+                at = inner
+            } else {
+                return found
+            }
+        }
+    }
+
+    /// Whether only this function's code can name the place: a variable of
+    /// its own that no closure keeps.
+    static fn isOwn(_ address: SilValue) -> Bool {
+        var at = address
+        while let inner = HeldStorage.around(at) {
+            at = inner
+        }
+
+        return at is AllocStackInst
+    }
+
+    /// The place an address is a part of; none for one that is no part.
+    static fn around(_ address: SilValue) -> SilValue? {
+        if let field = address as? StructElementAddrInst {
+            return field.address
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return element.address
+        }
+
+        if let payload = address as? EnumPayloadAddrInst {
+            return payload.address
+        }
+
+        return none
+    }
+
+    /// Before the passes: the markers of what needs nothing held, gone; all
+    /// of them where the accesses are checked.
+    static fn prune(_ silModule: SilModule) {
+        var reach: PlaceWrites? = none
+        for function in silModule.functions {
+            let holds = HeldStorage.holds(function)
+            if holds.isEmpty {
+                continue
+            }
+
+            if silModule.checkExclusivity {
+                HeldStorage.drop(function)
+                continue
+            }
+
+            let writes = reach ?? PlaceWrites(silModule)
+            reach = writes
+            for hold in holds {
+                let (ends, reached) = HeldStorage.ends(of: hold, writes)
+                if reached && !HeldStorage.isOwn(hold.operands[0]) {
+                    continue
+                }
+
+                var markers = ends
+                markers.append(hold)
+                for marker in markers {
+                    let block = marker.block!
+                    block.instructions.remove(at: SilEdit.indexOf(block.instructions, marker))
+                }
+            }
+        }
+    }
+
+    static fn holds(_ function: SilFunction) -> BuiltinInst[] {
+        var found: BuiltinInst[] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let marker = instruction as? BuiltinInst, marker.name == HeldStorage.hold {
+                    found.append(marker)
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn drop(_ function: SilFunction) {
+        for block in function.blocks {
+            block.instructions.removeAll(where: { ($0 as? BuiltinInst).map({ HeldStorage.isMarker($0.name) }) ?? false })
+        }
+    }
+
+    static fn run(_ silModule: SilModule) {
+        var reach: PlaceWrites? = none
+        for function in silModule.functions {
+            let holds = HeldStorage.holds(function)
+            if holds.isEmpty {
+                continue
+            }
+
+            if !silModule.checkExclusivity {
+                let writes = reach ?? PlaceWrites(silModule)
+                reach = writes
+                var dominators: DominatorTree? = none
+                for hold in holds where !HeldStorage.isOwn(hold.operands[0]) {
+                    let (ends, reached) = HeldStorage.ends(of: hold, writes)
+                    if !reached {
+                        continue
+                    }
+
+                    let tree = dominators ?? DominatorTree(function)
+                    dominators = tree
+                    if ends.allSatisfy({ $0.block === hold.block || tree.dominates(hold.block!, $0.block!) }) {
+                        HeldStorage.move(hold, ends)
+                    }
+                }
+            }
+
+            HeldStorage.drop(function)
+        }
+    }
+
+    /// Where the array is put back, on every path from where it is held,
+    /// and whether something on the way may reach its place.
+    static fn ends(of hold: BuiltinInst, _ writes: PlaceWrites) -> (ends: BuiltinInst[], reached: Bool) {
+        let place = hold.operands[0]
+        var ends: BuiltinInst[] = []
+        var reached = false
+        var seen = Set<SilBlock>()
+        var pending = [hold.block!]
+        var from = SilEdit.indexOf(hold.block!.instructions, hold) + 1
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            var ended = false
+            for i in from..<block.instructions.count {
+                let instruction = block.instructions[i]
+                if let marker = instruction as? BuiltinInst, SharedStorage.isMarker(marker.name) {
+                    if marker.name == HeldStorage.putBack && marker.operands[0] === place {
+                        ends.append(marker)
+                        ended = true
+                        break
+                    }
+
+                    continue
+                }
+
+                reached = reached || writes.may(instruction, reach: place)
+            }
+
+            from = 0
+            if ended {
+                continue
+            }
+
+            for successor in block.successors {
+                if seen.insert(successor) {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return (ends: ends, reached: reached)
+    }
+
+    /// The array moved out of its place at 'hold', and back at each of 'ends'.
+    static fn move(_ hold: BuiltinInst, _ ends: BuiltinInst[]) {
+        let place = hold.operands[0]
+        let held = LoadInst(place, .Take)
+        held.isHeld = true
+        let empty = BuiltinInst("array_empty", held.type)
+        HeldStorage.insert([held, empty, StoreInst(empty, place, .Init)], before: hold)
+        for end in ends {
+            // Whoever shares the object shares what was in it already.
+            let back = StoreInst(held, place, .Assign)
+            back.intoFresh = true
+            HeldStorage.insert([back], before: end)
+        }
+    }
+
+    static fn insert(_ added: SilInstruction[], before: SilInstruction) {
+        let block = before.block!
+        var at = SilEdit.indexOf(block.instructions, before)
+        for instruction in added {
+            instruction.block = block
+            instruction.location = before.location
+            block.instructions.insert(instruction, at: at)
+            at += 1
+        }
+    }
+}
+
+/// What a function may write that other code can name: the fields of objects
+/// and the globals it stores to, takes from or hands a builtin, with those
+/// of all it calls. What it writes through an address it was given is its
+/// caller's to answer for.
+final class PlaceWrites {
+    let silModule: SilModule
+
+    /// What each function writes itself, and what it calls; none for
+    /// anything: a deinit run, a call of what is not known.
+    var own: Dictionary<String, (fields: Set<ObjectField>, calls: Set<String>)?> = [:]
+
+    /// The same with all it calls.
+    var whole: Dictionary<String, Set<ObjectField>?> = [:]
+
+    init(_ silModule: SilModule) {
+        self.silModule = silModule
+    }
+
+    /// Whether the instruction, run while the array at 'place' is lent, may
+    /// put another in that place, or change it there.
+    fn may(_ instruction: SilInstruction, reach place: SilValue) -> Bool {
+        var fields = Set<ObjectField>()
+        var calls = Set<String>()
+        if !add(instruction, lent: place, &fields, &calls) {
+            return true
+        }
+
+        for call in calls {
+            guard let written = everything(call) else {
+                return true
+            }
+
+            fields.formUnion(written)
+        }
+
+        if fields.isEmpty {
+            return false
+        }
+
+        // Of a place this function was given, any field may be the one.
+        guard let field = PlaceWrites.root(place).field else {
+            return true
+        }
+
+        return fields.contains(field)
+    }
+
+    /// The fields and globals a function and all it calls write; none for anything.
+    fn everything(_ name: String) -> Set<ObjectField>? {
+        if let known = whole[name] {
+            return known
+        }
+
+        var fields = Set<ObjectField>()
+        var seen = Set<String>()
+        seen.insert(name)
+        var pending = [name]
+        while !pending.isEmpty {
+            guard let written = ownOf(pending.removeLast()) else {
+                whole[name] = .Some(none)
+                return none
+            }
+
+            fields.formUnion(written.fields)
+            for call in written.calls {
+                if seen.insert(call) {
+                    pending.append(call)
+                }
+            }
+        }
+
+        whole[name] = fields
+        return fields
+    }
+
+    fn ownOf(_ name: String) -> (fields: Set<ObjectField>, calls: Set<String>)? {
+        if let known = own[name] {
+            return known
+        }
+
+        let found = written(by: name)
+        own[name] = found
+        return found
+    }
+
+    fn written(by name: String) -> (fields: Set<ObjectField>, calls: Set<String>)? {
+        guard let function = silModule.find(name), !function.blocks.isEmpty else {
+            return none
+        }
+
+        var fields = Set<ObjectField>()
+        var calls = Set<String>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if !add(instruction, lent: none, &fields, &calls) {
+                    return none
+                }
+            }
+        }
+
+        return (fields: fields, calls: calls)
+    }
+
+    /// Adds what an instruction writes and calls; false where that is not
+    /// known. What it writes in the elements of the array at 'lent' is the
+    /// use the array is lent for.
+    fn add(_ instruction: SilInstruction, lent: SilValue?, _ fields: inout Set<ObjectField>, _ calls: inout Set<String>) -> Bool {
+        if let load = instruction as? LoadInst {
+            return load.kind != .Take || write(load.address, lent, &fields)
+        }
+
+        if let store = instruction as? StoreInst {
+            return !(store.kind == .Assign && silModule.mayRunDeinit(store.value.type)) && write(store.address, lent, &fields)
+        }
+
+        if let destroy = instruction as? DestroyValueInst {
+            return !silModule.mayRunDeinit(destroy.value.type)
+        }
+
+        if let destroy = instruction as? DestroyAddrInst {
+            return !silModule.mayRunDeinit((destroy.address.type as! AddressType).pointee)
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            if SharedStorage.isMarker(builtin.name) {
+                return true
+            }
+
+            if SilBuiltins.runsWork(builtin.name) || SilVerifier.consumed(builtin).contains(where: { silModule.mayRunDeinit(builtin.operands[$0].type) }) {
+                return false
+            }
+
+            for operand in builtin.operands where operand.type is AddressType {
+                if !write(operand, lent, &fields) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        var callee: SilValue? = none
+        if let apply = instruction as? ApplyInst {
+            callee = apply.callee
+        } else if let tryApply = instruction as? TryApplyInst {
+            callee = tryApply.callee
+        } else {
+            return true
+        }
+
+        guard let called = callee as? FunctionRefInst else {
+            return false
+        }
+
+        // A place it is given it may write.
+        for operand in instruction.operands where operand.type is AddressType {
+            if !write(operand, lent, &fields) {
+                return false
+            }
+        }
+
+        calls.insert(called.function)
+        return true
+    }
+
+    fn write(_ address: SilValue, _ lent: SilValue?, _ fields: inout Set<ObjectField>) -> Bool {
+        if let place = lent, let from = HeldStorage.lender(address), from === place {
+            return true
+        }
+
+        let (known, field) = PlaceWrites.root(address)
+        if let written = field {
+            fields.insert(written)
+        }
+
+        return known
+    }
+
+    /// The object's field, or the global, an address is in; known and none
+    /// for a variable of the function's own, or a place it was given.
+    static fn root(_ address: SilValue) -> (known: Bool, field: ObjectField?) {
+        var at = address
+        while true {
+            if let field = at as? RefElementAddrInst {
+                return (known: true, field: ObjectWrites.declared(field.reference.type as! ClassType, field.fieldIndex))
+            }
+
+            if let global = at as? GlobalAddrInst {
+                return (known: true, field: ObjectField("@" + global.global, 0))
+            }
+
+            if at is AllocStackInst || at is SilArgument {
+                return (known: true, field: none)
+            }
+
+            if let inner = HeldStorage.around(at) {
+                at = inner
+            } else if let element = at as? BuiltinInst, let within = element.operands.first, within.type is AddressType {
+                at = within
+            } else {
+                return (known: false, field: none)
+            }
+        }
+    }
+}

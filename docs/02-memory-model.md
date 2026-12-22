@@ -351,6 +351,20 @@ programs that want it. A read of a class's `let` field is never checked: the
 initialiser wrote it before anything could read it, and nothing can change it
 after.
 
+A program that breaks the rule in a build without the checks is wrong, and what
+such a build does with it is limited as follows:
+
+- **An element or a range of an array lent** (`f(&o.xs[i])`, `f(&o.xs[a..<b])`,
+  a part of an element, one of an array in an array) stays in memory for the
+  whole call. The array is moved out of its place where the call may reach that
+  place, and put back after it: meanwhile the place reads as an empty array, and
+  what was stored there is dropped when the call returns.
+- **A whole place lent** (`f(&o.item)`) is written and read where it is, so the
+  callee sees what else is stored there. This is **not memory safe**: what the
+  callee has borrowed out of the place (`g(item)`, `for x in items`) is freed
+  when something replaces the value there. Programs that cannot rule that out
+  are built with `--exclusivity=checked`.
+
 ---
 
 ## 2.4 Root inference — borrow checking without annotations

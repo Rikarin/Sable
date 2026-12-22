@@ -54,7 +54,7 @@ public struct Quaternion: Hashable, Sendable {
     }
 
     /// The rotation by the angle, in radians, about the axis, which is made
-    /// unit; none about an axis that is zero.
+    /// unit, however short; none about an axis that is zero.
     public init(axis direction: Vector3, angle radians: F32) {
         let unit = direction.normalized()
         if unit.isZero {
@@ -158,17 +158,38 @@ public struct Quaternion: Hashable, Sendable {
     /// ```
     public var angle: F32 => 2 * F32.acos(normalized().w.abs().minimum(1))
 
-    /// The axis of the rotation, of length 1; y where nothing is turned.
+    /// The axis of the rotation, of length 1, however small the turn; y
+    /// where nothing is turned.
     public var axis: Vector3 {
         get {
             let vector = xyz
-            let squared = vector.lengthSquared
-            return squared < 0.000000000001 ? .unitY : vector * (1 / squared.squareRoot())
+            return vector.isZero ? .unitY : vector.normalized()
         }
     }
 
-    /// The rotation of length 1; the identity for one too short to have it.
+    /// The rotation of length 1, of any length there is; the identity for
+    /// the zero quaternion, and NaNs for one with a component that is
+    /// infinite or NaN.
     public fn normalized() -> Quaternion {
+        let squared = lengthSquared
+        if unlikely(!(squared >= leastSquare && squared < F32.infinity)) {
+            return rescaledUnit()
+        }
+
+        return self * (1 / squared.squareRoot())
+    }
+
+    // The same where the square of the length is out of F32's range, or has
+    // lost its precision there.
+    @inline(never)
+    fn rescaledUnit() -> Quaternion {
+        return components.isZero ? .identity : Quaternion(components.rescaledUnit())
+    }
+
+    // A blend of two rotations by the shorter way, made unit: 0.7 long at
+    // the least, so its square needs no care, and a loop of blends has no
+    // call in it and is vectorised. The identity where the two were none.
+    fn blendUnit() -> Quaternion {
         let squared = lengthSquared
         if squared < 0.000000000001 {
             return .identity
@@ -180,14 +201,22 @@ public struct Quaternion: Hashable, Sendable {
     /// The vector part negated: of a rotation, the rotation back.
     public var conjugate: Quaternion => Quaternion(-x, -y, -z, w)
 
-    /// The rotation back, of any length; the identity for one too short.
+    /// The rotation back, of any length whose inverse is in F32's range; the
+    /// identity for the zero quaternion.
     public fn inverted() -> Quaternion {
         let squared = lengthSquared
-        if squared < 0.000000000001 {
+        if squared >= leastSquare && squared < F32.infinity {
+            return conjugate * (1 / squared)
+        }
+
+        if components.isZero {
             return .identity
         }
 
-        return conjugate * (1 / squared)
+        // q*/|q|² is (sq)*/|sq|² times s.
+        let scale = squared < leastSquare ? upscale : downscale
+        let scaled = conjugate * scale
+        return scaled * (1 / scaled.lengthSquared) * scale
     }
 
     /// The dot product: below 0 where the two take the opposite ways to what
@@ -218,8 +247,8 @@ public struct Quaternion: Hashable, Sendable {
         }
     }
 
-    /// The rotation so far from this one to the other, at a steady speed by
-    /// the shorter way; the amount is held to 0...1.
+    /// The rotation so far from this one to the other, both of length 1, at a
+    /// steady speed by the shorter way; the amount is held to 0...1.
     ///
     /// ```sable
     /// let to = Quaternion(axis: .up, angle: 1)
@@ -233,7 +262,7 @@ public struct Quaternion: Hashable, Sendable {
         let cosine = product * sign
         // So near that the arc is a line, and its sine nothing to divide by.
         if cosine > 0.9999 {
-            return (self * (1 - t) + other * (t * sign)).normalized()
+            return (self * (1 - t) + other * (t * sign)).blendUnit()
         }
 
         // By arithmetic alone, not the platform's libm: the same bits everywhere.
@@ -246,12 +275,12 @@ public struct Quaternion: Hashable, Sendable {
         return self * (sines[1] * inverse) + other * (sines[2] * inverse * sign)
     }
 
-    /// The rotation so far from this one to the other, in a line by the
-    /// shorter way and made unit: near `slerp` for the small steps of a
+    /// The rotation so far from this one to the other, both of length 1, in a
+    /// line by the shorter way and made unit: near `slerp` for the small steps of a
     /// blend, and cheaper; the amount is held to 0...1.
     public fn nlerp(to other: Quaternion, by amount: F32) -> Quaternion {
         let sign: F32 = dot(other) < 0 ? -1 : 1
-        return lerp(to: other * sign, by: saturate(amount)).normalized()
+        return lerp(to: other * sign, by: saturate(amount)).blendUnit()
     }
 
     /// The components so far from these to the other's, as they are: neither

@@ -674,6 +674,150 @@ final class Gated: AsyncReader {
     }
 }
 
+/// A server that answers each request with the head and the bytes, or not
+/// at all, and says how its body then ended: whether as a whole one.
+@immutable
+final class Listening: HttpHandler {
+    let ended: Channel<Bool> = Channel()
+    let answer: U8[]?
+
+    init(_ answer: U8[]?) {
+        self.answer = answer
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let body = request.body!
+        let ended = self.ended
+        unsafe {
+            _ = Task.detached {
+                do {
+                    while !(try await body.read(upTo: 64)).isEmpty { }
+                    ended.trySend(true)
+                } catch {
+                    ended.trySend(false)
+                }
+            }
+        }
+
+        guard let bytes = answer else {
+            _ = await Oneshot<Bool>().receive()
+            throw .Cancelled
+        }
+
+        return HttpResponse(.ok, headers: grpcFields(), body: HttpBody(bytes: bytes))
+    }
+}
+
+@test(arguments: [false, true])
+fn theRequestsOfACancelledCallAreNotAWholeStream(_ answered: Bool) async throws {
+    let server = Listening(answered ? [] : none)
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: server)
+    let call = try await Health.start(channel, method)
+    try await call.send(GrpcHealthCheckRequest(service: "one"))
+    if answered {
+        _ = try await call.headers()
+    }
+
+    call.cancel()
+    await call.complete()
+    expect(await server.ended.receive() == false)
+}
+
+@test
+fn theRequestsOfACallThatFailsAreNotAWholeStream() async throws {
+    // A response that is no message, and a deadline.
+    let broken = Listening(GrpcFrame.encode([0xFF]))
+    let call = try await Health.start(try GrpcChannel("http://127.0.0.1:1", over: broken), method)
+    await expectThrows(GrpcStatus.self) { _ = try await call.receive() }
+    expect(await broken.ended.receive() == false)
+    let silent = Listening(none)
+    let late = try await Health.start(try GrpcChannel("http://127.0.0.1:1", over: silent), method, options: GrpcCallOptions(timeout: .milliseconds(10)))
+    expect(await silent.ended.receive() == false)
+    expect(late.status!.code == .deadlineExceeded)
+}
+
+/// A server that takes a request and reads its body only when the test asks,
+/// saying whether it had ended as a whole one.
+@immutable
+final class Holding: HttpHandler {
+    let asks: Channel<Bool> = Channel()
+    let ended: Channel<Bool> = Channel()
+    let fails: Bool
+
+    init(fails: Bool) {
+        self.fails = fails
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        let body = request.body!
+        let (asks, ended) = (self.asks, self.ended)
+        unsafe {
+            _ = Task.detached {
+                while (await asks.receive()) != none {
+                    ended.trySend((try? await body.read(upTo: 64)) != none)
+                }
+            }
+        }
+
+        if !fails {
+            _ = await Oneshot<Bool>().receive()
+        }
+
+        throw .Cancelled
+    }
+}
+
+@test
+fn whatStillReadsTheRequestsOfAFailedCallFindsNoEnd() async throws {
+    // As HTTP/2 does, which sends them from a task of their own: it may ask
+    // for more only once the call is over.
+    let server = Holding(fails: true)
+    let call = try await Health.start(try GrpcChannel("http://127.0.0.1:1", over: server), method)
+    await expectThrows(GrpcStatus.self) { _ = try await call.receive() }
+    for _ in 0..<100 {
+        server.asks.trySend(true)
+        expect(await server.ended.receive() == false)
+    }
+
+    server.asks.close()
+}
+
+@test
+fn aCancelledCallLetsGoOfWhatSends() async throws {
+    let server = Holding(fails: false)
+    let call = try await Health.start(try GrpcChannel("http://127.0.0.1:1", over: server), method)
+    // Each is more than is sent ahead of a server that reads nothing.
+    let large = GrpcHealthCheckRequest(service: "x".repeated(1 << 20))
+    let senders = (0..<3).map { _ in
+        Task.spawn {
+            do {
+                try await call.send(large)
+                return GrpcStatusCode.ok
+            } catch {
+                return error.code
+            }
+        }
+    }
+
+    await Task.yield()
+    call.cancel()
+    for sender in senders {
+        expect(await sender.value == .cancelled)
+    }
+
+    server.asks.close()
+}
+
+@test
+fn theRequestsOfACompletedCallAreAWholeStream() async throws {
+    let server = Listening([])
+    let call = try await Health.start(try GrpcChannel("http://127.0.0.1:1", over: server), method)
+    try await call.send(GrpcHealthCheckRequest(service: "one"))
+    await call.complete()
+    expect(await server.ended.receive() == true)
+    call.cancel()
+}
+
 @test
 fn responsesComeUntilTheCallEnds() async throws {
     let fake = FakeHttpHandler()
@@ -888,6 +1032,33 @@ fn theServerSaysWhetherAndWhenToTryAgain() async throws {
     serving(later)
     expect(try await Health.unary(retrying(later), method, GrpcHealthCheckRequest()).status == .Serving)
     expect(later.requests.count == 2)
+}
+
+@test(arguments: ["-1", "-9999999999999999999999", "2147483648", "9999999999999999", "9223372036854775808", "1.5", "soon", ""])
+fn aPushbackThatIsNoWaitIsNoRetry(_ millis: String) async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: pushback(14, millis))
+    serving(fake)
+    expect(await unaryFailure(fake, retrying(fake).options)!.code == .unavailable)
+    expect(fake.requests.count == 1)
+}
+
+@test
+fn theLongestPushbackIsPastTheDeadline() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: pushback(14, "2147483647"))
+    serving(fake)
+    expect(await unaryFailure(fake, retrying(fake, timeout: "\"timeout\": \"20s\", ").options)!.code == .unavailable)
+    expect(fake.requests.count == 1)
+}
+
+@test(arguments: ["9223372036854775807", "-9223372036854775808", "9223372036854775808", "99999999999999999999999"])
+fn aStatusOfAnyNumberIsAFailure(_ number: String) async {
+    let fake = FakeHttpHandler()
+    var headers = grpcFields()
+    headers.add("grpc-status", number)
+    fake.respond(.ok, headers: headers)
+    expect(await unaryFailure(fake)!.code != .ok)
 }
 
 @test

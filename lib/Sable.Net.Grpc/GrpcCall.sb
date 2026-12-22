@@ -45,7 +45,8 @@ struct GrpcCallState {
 /// once it has ended; a status not `ok` is thrown, by `receive` and by
 /// `send` once the call has ended. `cancel` ends the call, and its
 /// deadline (`GrpcCallOptions.timeout`) ends it `deadlineExceeded`; the
-/// server is told of either, whether or not it has answered.
+/// server is told of either, whether or not it has answered, by its
+/// stream's reset: only `complete` ends the requests as all there are.
 ///
 /// A task cancelled while it waits for a response is thrown `cancelled`,
 /// and the call goes on: another task may read it, or `cancel` it. `unary`
@@ -58,6 +59,9 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// What later requests are written to; none for a call whose one
     /// request went with its head (unary and server-streaming).
     let writer: PipeWriter?
+
+    /// What has the requests end with an error, once the call fails.
+    let requests: GrpcRequestsCut
     let compressed: Bool
     let maxReceive: Int
     let web: GrpcWebMode?
@@ -66,9 +70,10 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     let reading: AsyncMutex = AsyncMutex()
     let writing: AsyncMutex = AsyncMutex()
 
-    init(_ method: String, _ writer: PipeWriter?, _ compressed: Bool, _ maxReceive: Int, _ web: GrpcWebMode?) {
+    init(_ method: String, _ writer: PipeWriter?, _ requests: GrpcRequestsCut, _ compressed: Bool, _ maxReceive: Int, _ web: GrpcWebMode?) {
         self.method = method
         self.writer = writer
+        self.requests = requests
         self.compressed = compressed
         self.maxReceive = maxReceive
         self.web = web
@@ -111,7 +116,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
         let contentType = web?.contentType ?? "application/grpc"
         var writer: PipeWriter? = none
-        var body: HttpBody
+        let requests = GrpcRequestsCut()
+        let body: HttpBody
         if let message = single {
             var frame = GrpcFrame.encode(message: message, compressed: options.compressed)
             if web == .Text {
@@ -122,7 +128,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         } else {
             let pipe = Pipe()
             writer = pipe.writer
-            body = HttpBody(stream: pipe.reader, contentType: contentType)
+            body = HttpBody(stream: GrpcRequestStream(pipe.reader, requests), contentType: contentType)
         }
 
         var request = HttpRequest(.post, try channel.url(method), headers: headers, body: body)
@@ -131,7 +137,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             request.versionPolicy = .Exact
         }
 
-        let call = GrpcCall<Request, Response>(method, writer, options.compressed, channel.options.maxReceiveMessageSize, web)
+        let call = GrpcCall<Request, Response>(method, writer, requests, options.compressed, channel.options.maxReceiveMessageSize, web)
         // The deadline runs from before the request is sent: the server's
         // reset at its own may come before this task runs again.
         if let timeout = options.timeout {
@@ -146,10 +152,9 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                     let response = try await sender.send(request)
                     call.arrived(response)
                 } catch {
+                    // The body is not closed: one that is reads as ended,
+                    // to what may still be sending it.
                     call.end(.of(error))
-                    // What the request's body was to send is not read: what
-                    // writes to it is let go.
-                    body.close()
                 }
             }
 
@@ -256,11 +261,13 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
             var wait = Duration.nanoseconds(.random(in: 0...policy.backoff(after: attempt).totalNanoseconds))
             if let pushback = call.pushback() {
-                guard let millis = try? Int.parse(pushback), millis >= 0 else {
+                // A signed number of 32 bits: one below 0, or that is none,
+                // says not to try again.
+                guard let millis = try? I32.parse(pushback), millis >= 0 else {
                     return call
                 }
 
-                wait = .milliseconds(millis)
+                wait = .milliseconds(Int(millis))
             }
 
             if let timeout = options.timeout, clock.now().durationSince(begun).saturatingAdd(wait) >= timeout {
@@ -352,11 +359,23 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             return
         }
 
+        if status.code != .ok {
+            requests.cut()
+        }
+
         timer?.cancel()
         head.send(true)
         if let writer = self.writer {
             unsafe {
-                _ = Task.detached { await writer.complete() }
+                _ = Task.detached {
+                    // What waits for room is let go, whether or not anything
+                    // reads the requests still.
+                    if status.code != .ok {
+                        await writer.cancelPendingFlush()
+                    }
+
+                    await writer.complete()
+                }
             }
         }
 
@@ -394,6 +413,11 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         await writing.lock()
+        if let failure = failed() {
+            writing.unlock()
+            throw failure
+        }
+
         do {
             try await writer.write(frame)
         } catch {
@@ -419,6 +443,18 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
         }
 
         writing.unlock()
+        if let failure = failed() {
+            throw failure
+        }
+    }
+
+    // What the call ended with, if that is a failure.
+    fn failed() -> GrpcStatus? {
+        guard let ended = state.withLock({ $0.status }), ended.code != .ok else {
+            return none
+        }
+
+        return ended
     }
 
     /// No more requests: the server is told the stream has ended.

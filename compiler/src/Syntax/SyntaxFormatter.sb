@@ -25,9 +25,25 @@ public struct SyntaxFormatter {
     /// The file formatted: its root, a compilation unit, which owns its end
     /// of file.
     public static fn format(_ root: SyntaxNode) -> String {
+        return SyntaxFormatter.formatBranches(root).text
+    }
+
+    /// The file formatted, every branch of its '#if's with it, so that what
+    /// comes out does not depend on what the tree was parsed for; and where
+    /// each branch starts (its directive) that does not parse, which is
+    /// left as it is.
+    public static fn formatBranches(_ root: SyntaxNode) -> (text: String, unread: Int[]) {
+        let directives = ConditionalDirective.of(root)
+        if !directives.isEmpty, let blocks = ConditionalBlock.of(directives) {
+            var branches = BranchFormatter(root.fullText, directives, blocks)
+            if let formatted = branches.format() {
+                return formatted
+            }
+        }
+
         let writer = FormatWriter()
         writer.writeNode(root, root.kind)
-        return writer.finish()
+        return (text: writer.finish(), unread: [])
     }
 
     /// Source text formatted directly.
@@ -119,6 +135,14 @@ final class FormatWriter {
 
     /// Tokens written so far.
     var tokens: Int = 0
+
+    /// True when what was written last ends its line whatever follows: a
+    /// line comment or a directive.
+    var lineIsClosed: Bool = false
+
+    /// Where each '#if', '#elseif', '#else' and '#endif' was written, its
+    /// indentation included, in order.
+    var directiveLines: TextSpan[] = []
 
     var groups: FormatGroup[] = []
     var braces: OpenBrace[] = []
@@ -248,7 +272,7 @@ final class FormatWriter {
         }
 
         // '} else {' and '} catch {' read better than a break between.
-        if Shape.continuesTheLineBefore(kind, parentKind) && pendingLines > 0 {
+        if Shape.continuesTheLineBefore(kind, parentKind) && pendingLines > 0 && !lineIsClosed {
             pendingLines = 0
             pendingSpace = true
         }
@@ -457,6 +481,13 @@ final class FormatWriter {
             for _ in 0..<(shift.spaces > 0 ? shift.spaces : 0) {
                 output.insert(0x20, at: shift.at)
             }
+
+            // The lines after move with the text.
+            var i = directiveLines.count - 1
+            while i >= 0 && shift.spaces > 0 && directiveLines[i].start >= shift.at {
+                directiveLines[i] = TextSpan(start: directiveLines[i].start + shift.spaces, length: directiveLines[i].length)
+                i -= 1
+            }
         }
     }
 
@@ -496,6 +527,7 @@ final class FormatWriter {
                 breakLine(0, structural: false)
                 let indentation = previous == SableKind.WhitespaceTrivia.raw ? trivia[index - 1].text : ""
                 writeVerbatim(indentation + item.text.trimmedEnd(), indent: false)
+                noteDirective(item.text)
                 wroteLine = true
                 sawNewLine = false
                 blankLines = 0
@@ -511,7 +543,11 @@ final class FormatWriter {
 
                 write(item.text.trimmedEnd())
                 breakLine(0, structural: false)
+                lineIsClosed = true
                 wroteLine = true
+                if kind == SableKind.DirectiveTrivia.raw {
+                    noteDirective(item.text)
+                }
 
                 // The newline that ends this comment is its own, not a blank
                 // line before whatever follows.
@@ -622,6 +658,13 @@ final class FormatWriter {
         return inactive
     }
 
+    /// Keeps where the directive just written is, if it is a conditional.
+    fn noteDirective(_ text: String) {
+        if ConditionalDirective.read(text, at: 0) != none {
+            directiveLines.append(TextSpan(from: lineStart(output.count), to: output.count))
+        }
+    }
+
     // ---- Output primitives ---------------------------------------------------
 
     fn write(_ text: String) {
@@ -633,6 +676,7 @@ final class FormatWriter {
         output.append(contentsOf: text.utf8Bytes())
         started = true
         structuralBreak = false
+        lineIsClosed = false
         atBodyStart = false
     }
 
@@ -646,8 +690,10 @@ final class FormatWriter {
         output.append(contentsOf: text.trimmedEnd(where: { c in c == '\n' || c == '\r' }).utf8Bytes())
         started = true
         structuralBreak = false
+        lineIsClosed = false
         atBodyStart = false
         breakLine(0, structural: false)
+        lineIsClosed = true
     }
 
     fn flush(_ indenting: Bool) {

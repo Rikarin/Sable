@@ -8,7 +8,9 @@ module Compiler.Syntax
 //
 //     sable test compiler/src compiler/tests
 
+import Sable.Collections
 import Sable.IO
+import Sable.Syntax
 import Sable.Testing
 import Sable.Text
 
@@ -85,4 +87,123 @@ fn formattingTwiceIsFormattingOnce(_ directory: String) throws {
     }
 
     expect(count > 10)
+}
+
+// ---- Every branch of an '#if' (#1350) ------------------------------------------
+
+/// The text formatted as each system parses it, with 'DEBUG' defined and not.
+fn formattedAnywhere(_ source: String) -> Set<String> {
+    var results = Set<String>()
+    for os in ["windows", "linux", "macos", "wasi"] {
+        for symbols in [Set<String>(), Set(["DEBUG"])] {
+            results.insert(SyntaxFormatter.format(source, ParseOptions(targetOs: os, targetArch: "x86_64", symbols: symbols)))
+        }
+    }
+
+    return results
+}
+
+@test(arguments: ["os(windows)", "os(linux)", "os(macos)", "DEBUG", "!DEBUG"])
+fn everyBranchIsFormattedWhateverTheHost(_ condition: String) {
+    let source = "module M\n\nfn f() -> Int {\n#if \(condition)\nlet a   =  1\nreturn a\n#else\nlet b   =  2\nreturn b\n#endif\n}\n"
+    let wanted = "module M\n\nfn f() -> Int {\n    #if \(condition)\n    let a = 1\n    return a\n    #else\n    let b = 2\n    return b\n    #endif\n}\n"
+    expect(formattedAnywhere(source) == Set([wanted]))
+    expect(formattedAnywhere(wanted) == Set([wanted]))
+}
+
+@test
+fn nestedBranchesAreFormattedWhateverTheHost() {
+    let source = """
+        module M
+        fn f() {
+        #if os(windows)
+        a( )
+        #if DEBUG
+        b( )
+        #elseif arch(arm64)
+        c( )
+        #endif
+        #elseif os(linux)
+        #error("not yet")
+        d( )
+        #else
+        #if DEBUG
+        e( )
+        #else
+        g( )
+        #endif
+        #endif
+        #if DEBUG
+        if x { h( ) }
+        #endif
+        }
+        """
+    let wanted = """
+        module M
+
+        fn f() {
+            #if os(windows)
+            a()
+            #if DEBUG
+            b()
+            #elseif arch(arm64)
+            c()
+            #endif
+            #elseif os(linux)
+            #error("not yet")
+            d()
+            #else
+            #if DEBUG
+            e()
+            #else
+            g()
+            #endif
+            #endif
+            #if DEBUG
+            if x { h() }
+            #endif
+        }
+
+        """
+    expect(formattedAnywhere(source) == Set([wanted]))
+    expect(formattedAnywhere(wanted) == Set([wanted]))
+}
+
+/// A branch that does not parse stays as it is, and the others are
+/// formatted beside it.
+@test
+fn aBranchThatDoesNotParseIsLeftAsItIs() {
+    let source = "module M\n#if A\nthis is ( nonsense\n   }}\n#elseif B\nfn  f( ) { }\n#else\nfn  g( ) { }\n#endif\n#if A\nfn  h( ) { }\n#endif\n"
+    let wanted = "module M\n\n#if A\nthis is ( nonsense\n   }}\n#elseif B\nfn f() { }\n#else\nfn g() { }\n#endif\n#if A\nfn h() { }\n#endif\n"
+    expect(formattedAnywhere(source) == Set([wanted]))
+    let unread = SyntaxFormatter.formatBranches(SyntaxNode(ParsedFile.parse(source, .host).root)).unread
+    expect(unread == [9])
+}
+
+/// Two '#if's of one condition may open and close one thing.
+@test
+fn branchesThatParseOnlyTogetherAreFormattedTogether() {
+    let source = "module M\n#if os(windows)\nfn  f( ) {\n#else\nfn  g( ) {\nif  a {\n#endif\nb( )\n#if !os(windows)\n}\n#endif\n}\n"
+    let results = formattedAnywhere(source)
+    expect(results.count == 1)
+    expect(results.contains(where: { $0.contains("fn f() {\n") }))
+    expect(results.contains(where: { $0.contains("fn g() {\n    if a {\n") }))
+}
+
+/// What looks like a directive in a string of an inactive branch is none:
+/// such a file is formatted as its own system parses it.
+@test
+fn aStringThatHoldsADirectiveKeepsIt() {
+    let source = "module M\n#if A\nlet a = \"\"\"\n#if B\nx\n#endif\n\"\"\"\n#endif\nlet  b = 1\n"
+    for text in formattedAnywhere(source) {
+        expect(text.contains("\"\"\"\n#if B\nx\n#endif\n\"\"\"\n"))
+        expect(text.contains("let b = 1\n"))
+    }
+}
+
+/// '} else {' is not joined over a comment or a directive.
+@test
+fn anElseStaysOffACommentsAndADirectivesLine() {
+    let source = "fn f() {\n    if a {\n        b()\n    } // c\n    else {\n        d()\n    }\n    if a {\n        b()\n    }\n    #if A\n    else {\n        d()\n    }\n    #endif\n}\n"
+    expect(formattedAnywhere(source) == Set([source.replacing("    }\n    if a", with: "    }\n\n    if a")]))
 }

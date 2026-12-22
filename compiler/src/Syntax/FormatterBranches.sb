@@ -1,0 +1,341 @@
+module Compiler.Syntax
+
+// The branches of a file's '#if's as the formatter sees them (#1350). A
+// tree has the branches its parse options take, and the text of the others
+// as it is, so one tree formatted leaves what another machine's would not.
+// Here the file is parsed as many times as it takes for each branch to be
+// in a tree, whatever its condition says, each tree is formatted, and the
+// result put together of the parts between the directives, each from the
+// first tree that has it.
+
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// An '#if', '#elseif', '#else' or '#endif' of a file, where it is.
+struct ConditionalDirective {
+    let position: Int
+    let name: String
+    let condition: String
+
+    /// The directive a line of trivia is, or none for another ('#error').
+    static fn read(_ text: String, at position: Int) -> ConditionalDirective? {
+        for name in ["if", "elseif", "else", "endif"] {
+            let length = name.utf8Count + 1
+            if text.hasPrefix("#" + name) && (text.utf8Count == length || !SyntaxFacts.isIdentifierContinue(Lexer.scalar(text, length))) {
+                return ConditionalDirective(position: position, name: name, condition: Lexer.trimmed(Lexer.slice(text, length, text.utf8Count)))
+            }
+        }
+
+        return none
+    }
+
+    /// Those of a file, in order.
+    static fn of(_ root: SyntaxNode) -> ConditionalDirective[] {
+        var found: ConditionalDirective[] = []
+        for token in root.descendantTokens() {
+            var at = token.position
+            for piece in token.green.leadingTrivia {
+                if piece.kind == SableKind.DirectiveTrivia.raw, let directive = ConditionalDirective.read(piece.text, at: at) {
+                    found.append(directive)
+                }
+
+                at += piece.width
+            }
+        }
+
+        return found
+    }
+}
+
+/// An '#if' to its '#endif'.
+struct ConditionalBlock {
+    var branches: ConditionalBranch[] = []
+
+    /// How many parses its branches take, one of them in each: a branch
+    /// takes as many as the block inside it that takes most.
+    var parses: Int {
+        get {
+            var sum = 0
+            for branch in branches {
+                sum += branch.parses
+            }
+
+            return sum
+        }
+    }
+
+    /// The blocks of a file, or none where a directive has no partner.
+    static fn of(_ directives: ConditionalDirective[]) -> ConditionalBlock[]? {
+        var at = 0
+        let blocks = ConditionalBlock.read(directives, &at)
+        return at == directives.count ? blocks : none
+    }
+
+    /// The blocks from the directive of that number, which moves to the
+    /// first that is not part of one.
+    static fn read(_ directives: ConditionalDirective[], _ at: inout Int) -> ConditionalBlock[]? {
+        var blocks: ConditionalBlock[] = []
+        while at < directives.count && directives[at].name == "if" {
+            var block = ConditionalBlock()
+            repeat {
+                let opening = at
+                at += 1
+                guard let inside = ConditionalBlock.read(directives, &at), at < directives.count else {
+                    return none
+                }
+
+                block.branches.append(ConditionalBranch(directive: opening, blocks: inside))
+            } while directives[at].name != "endif"
+
+            at += 1
+            blocks.append(block)
+        }
+
+        return blocks
+    }
+}
+
+/// A branch: the directive that opens it, by its number, and the blocks in it.
+struct ConditionalBranch {
+    let directive: Int
+    let blocks: ConditionalBlock[]
+
+    var parses: Int {
+        get {
+            var most = 1
+            for block in blocks {
+                most = most.max(other: block.parses)
+            }
+
+            return most
+        }
+    }
+
+    fn holds(_ number: Int) -> Bool {
+        return directive == number || blocks.contains(where: { $0.branches.contains(where: { $0.holds(number) }) })
+    }
+}
+
+/// A file parsed with one branch of each '#if' and formatted.
+struct FormattedParse {
+    let text: String
+
+    /// Where each directive's line is in the text, without its line break.
+    let lines: TextSpan[]
+
+    /// The branches taken, by their directives' numbers.
+    let taken: Set<Int>
+
+    /// Whether each directive is in text that was read as code.
+    let directiveRead: Bool[]
+
+    /// Whether the text before each directive, and after the last, was.
+    let partRead: Bool[]
+
+    /// The part before the directive of that number, or after the last.
+    fn part(_ number: Int) -> String {
+        let start = number == 0 ? 0 : lines[number - 1].end + 1
+        return Lexer.slice(text, start, number < lines.count ? lines[number].start : text.utf8Count)
+    }
+}
+
+/// Formats a file with every branch of its '#if's.
+struct BranchFormatter {
+    let text: String
+    let directives: ConditionalDirective[]
+    let blocks: ConditionalBlock[]
+    var parses: FormattedParse[] = []
+    var tried: Set<Int>[] = []
+
+    init(_ text: String, _ directives: ConditionalDirective[], _ blocks: ConditionalBlock[]) {
+        self.text = text
+        self.directives = directives
+        self.blocks = blocks
+    }
+
+    /// The systems a file is parsed for where choosing its branches by
+    /// their place gave no file that parses: two '#if's of one condition
+    /// may go together.
+    static let targets: (os: String, arch: String)[] = [("linux", "x86_64"), ("macos", "arm64"), ("windows", "x86_64"), ("linux", "arm64"), ("macos", "x86_64"), ("windows", "arm64")]
+
+    /// The file formatted, and where each '#if', '#elseif' or '#else' is
+    /// whose branch does not parse and was left as it is; none where the
+    /// file parses with no choice of branches.
+    mutating fn format() -> (text: String, unread: Int[])? {
+        var most = 1
+        for block in blocks {
+            most = most.max(other: block.parses)
+        }
+
+        for i in 0..<most {
+            var taken = Set<Int>()
+            BranchFormatter.choose(blocks, i, &taken)
+            parse(taken)
+        }
+
+        if !unreadBranches().isEmpty {
+            for target in BranchFormatter.targets {
+                var taken = Set<Int>()
+                choose(blocks, for: ParseOptions(targetOs: target.os, targetArch: target.arch), &taken)
+                parse(taken)
+            }
+        }
+
+        // Each branch left, on its own in a file that parses without it.
+        for branch in unreadBranches() {
+            for i in 0..<parses.count.min(other: 3) {
+                if isRead(branch + 1) {
+                    break
+                }
+
+                var taken = parses[i].taken
+                BranchFormatter.switchTo(branch, blocks, &taken)
+                parse(taken)
+            }
+        }
+
+        if parses.isEmpty {
+            return none
+        }
+
+        var result = ""
+        for i in 0..<directives.count {
+            result += parses[firstRead(part: i)].part(i)
+            let from = parses[parses.firstIndex(where: { $0.directiveRead[i] }) ?? 0]
+            result += Lexer.slice(from.text, from.lines[i].start, from.lines[i].end) + "\n"
+        }
+
+        result += parses[firstRead(part: directives.count)].part(directives.count)
+        var unread: Int[] = []
+        for branch in unreadBranches() {
+            if !parses[0].part(branch + 1).trimmed().isEmpty {
+                unread.append(directives[branch].position)
+            }
+        }
+
+        return (text: result, unread: unread)
+    }
+
+    fn firstRead(part number: Int) -> Int => parses.firstIndex(where: { $0.partRead[number] }) ?? 0
+
+    fn isRead(_ part: Int) -> Bool => parses.contains(where: { $0.partRead[part] })
+
+    /// The branches in no parse yet, by their directives' numbers.
+    fn unreadBranches() -> Int[] {
+        var found: Int[] = []
+        for i in 0..<directives.count {
+            if directives[i].name != "endif" && !isRead(i + 1) {
+                found.append(i)
+            }
+        }
+
+        return found
+    }
+
+    /// Picks a branch of each block for the parse of that number, so that
+    /// each branch is picked for one of as many as the blocks take.
+    static fn choose(_ blocks: ConditionalBlock[], _ number: Int, _ taken: inout Set<Int>) {
+        for block in blocks {
+            var left = number.min(other: block.parses - 1)
+            for branch in block.branches {
+                if left < branch.parses {
+                    taken.insert(branch.directive)
+                    BranchFormatter.choose(branch.blocks, left, &taken)
+                    break
+                }
+
+                left -= branch.parses
+            }
+        }
+    }
+
+    /// Picks the branches a target's build takes.
+    fn choose(_ blocks: ConditionalBlock[], for options: ParseOptions, _ taken: inout Set<Int>) {
+        for block in blocks {
+            for branch in block.branches {
+                let directive = directives[branch.directive]
+                if directive.name == "else" || options.takes(directive.condition) {
+                    taken.insert(branch.directive)
+                    choose(branch.blocks, for: options, &taken)
+                    break
+                }
+            }
+        }
+    }
+
+    /// Picks a branch, and those it is in, instead of the others of their
+    /// blocks.
+    static fn switchTo(_ number: Int, _ blocks: ConditionalBlock[], _ taken: inout Set<Int>) {
+        for block in blocks {
+            guard let wanted = block.branches.first(where: { $0.holds(number) }) else {
+                continue
+            }
+
+            for branch in block.branches {
+                taken.remove(branch.directive)
+            }
+
+            taken.insert(wanted.directive)
+            BranchFormatter.switchTo(number, wanted.blocks, &taken)
+        }
+    }
+
+    /// Parses the file with the branches picked and formats it; keeps it
+    /// where it parses, with the same directives.
+    mutating fn parse(_ taken: Set<Int>) {
+        if tried.contains(taken) {
+            return
+        }
+
+        tried.append(taken)
+        var options = ParseOptions(targetOs: "", targetArch: "")
+        var positions = Set<Int>()
+        for number in taken {
+            positions.insert(directives[number].position)
+        }
+
+        options.takenBranches = positions
+        let file = ParsedFile.parse(text, options)
+        // A branch for what no build supports says so with '#error'.
+        if file.diagnostics.contains(where: { $0.severity == .Error && $0.code != .ERR_UserError }) {
+            return
+        }
+
+        // A string or a comment may hold a line that looks like a directive
+        // where it is not read.
+        let root = SyntaxNode(file.root)
+        let found = ConditionalDirective.of(root)
+        if found.map({ $0.position }) != directives.map({ $0.position }) {
+            return
+        }
+
+        let writer = FormatWriter()
+        writer.writeNode(root, root.kind)
+        let formatted = writer.finish()
+        if writer.directiveLines.count != directives.count {
+            return
+        }
+
+        var directiveRead: Bool[] = []
+        var partRead = [true]
+        var around: Bool[] = []
+        for i in 0..<directives.count {
+            let name = directives[i].name
+            if name == "if" {
+                around.append(partRead[i])
+            }
+
+            let outside = around[around.count - 1]
+            directiveRead.append(outside)
+            if name == "endif" {
+                around.removeLast()
+                partRead.append(outside)
+            } else {
+                partRead.append(outside && taken.contains(i))
+            }
+        }
+
+        parses.append(FormattedParse(text: formatted, lines: writer.directiveLines, taken: taken, directiveRead: directiveRead, partRead: partRead))
+    }
+}

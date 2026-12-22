@@ -976,3 +976,37 @@ fn aBodyIsHeldToTheLengthARequestDeclaresOverHttp3(_ length: String, _ parts: In
     let got = read.withLock { $0 }
     expect(got == (whole ? "5" : length == "5" || length == "0" ? "failed" : none), "\(got:?)")
 }
+
+// A client that gives a request up cancels its handler, which neither reads
+// nor writes meanwhile: by RESET_STREAM, by STOP_SENDING, and by closing the
+// connection.
+@test(arguments: ["reset", "stopped", "closed"], timeout: .seconds(60))
+fn aRequestOverHttp3IsAbortedOnceItsClientGivesItUp(_ how: String) async throws {
+    let pki = TestPki()
+    let gate = Gate()
+    let aborted = Gate()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        let told = Oneshot<Bool>()
+        _ = request.aborted.register { told.send(true) }
+        gate.arrive()
+        _ = await told.receive()
+        aborted.arrive()
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    try await stream.write(http3Head("POST", "/"))
+    await gate.waitedAt()
+    match how {
+        case "reset"   => { stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code) }
+        case "stopped" => { stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code) }
+        default        => { await quic.close(errorCode: 0) }
+    }
+
+    await aborted.waitedAt()
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}

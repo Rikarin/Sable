@@ -373,3 +373,47 @@ fn aHostWhoseServerRefusesTheHandshakeThrowsAtOnce() async {
     expect(failed)
     listener.close()
 }
+
+// What this end no longer reads did not come whole: neither a read that
+// waits nor one after it looks like the peer's end. One whose end had come
+// ends.
+@test(timeout: .seconds(60))
+fn aReadThisEndAbortsThrows() async throws {
+    let identity = QuicTestIdentity()
+    let listener = listen(identity)
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        try! await stream.write([1])
+        let other = try! await connection.acceptStream()
+        try! await other.write([2])
+        other.finishWriting()
+        return (connection, stream, other)
+    }
+
+    let connection = try await dial(identity, listener)
+    let stream = try await connection.openStream(bidirectional: true)
+    try await stream.write([1])
+    expect(try await stream.read(upTo: 10) == [1])
+    let reading = Task.spawn { (try? await stream.read(upTo: 10)) == none }
+    await Task.settle()
+    // The peer answers nothing, and is not waited for.
+    stream.abortRead(errorCode: 7)
+    expect(await reading.value)
+    await expectThrows { _ = try await stream.read(upTo: 10) }
+    await expectThrows {
+        var room = U8[](repeating: 0, count: 4)
+        _ = try await stream.read(into: &room[0...])
+    }
+
+    expect(same(stream.error, .Closed))
+    let whole = try await connection.openStream(bidirectional: true)
+    try await whole.write([1])
+    expect(try await whole.readAll() == [2])
+    whole.abortRead(errorCode: 7)
+    expect(try await whole.readAll() == [])
+    let (serverConnection, _, _) = await server.value
+    await connection.close(errorCode: 0)
+    await serverConnection.close(errorCode: 0)
+    listener.close()
+}

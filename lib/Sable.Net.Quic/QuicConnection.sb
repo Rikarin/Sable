@@ -32,6 +32,9 @@ struct QuicShared {
     var engine: QuicEngine
     var waiters: Oneshot<Bool>[] = []
 
+    /// What is told each stream the peer resets or asks to stop.
+    var onStreamAborted: ((Int) -> ())? = none
+
     /// Whether a listener has handed the connection to `accept`.
     var isAnnounced: Bool = false
 
@@ -581,6 +584,7 @@ public final class QuicConnection {
 
                 deadline = next
                 closed = ended
+                tellAborted()
                 more = sizes.count == QuicConnection.sendBatch
                 if sizes.isEmpty {
                     break
@@ -746,10 +750,40 @@ public final class QuicConnection {
         }
     }
 
+    /// Has 'told' called with the number of each stream the peer resets or
+    /// asks to stop from now on, by the connection's task: what a server
+    /// learns of a request's cancelling by, which neither reads its stream
+    /// nor writes it then.
+    package fn onStreamAborted(_ told: @escaping @Sendable (Int) -> ()) {
+        shared.withLock { (state: inout QuicShared) in
+            state.onStreamAborted = told
+            state.engine.abortedStreams = []
+        }
+    }
+
+    fn tellAborted() {
+        let (streams, told) = shared.withLock { (state: inout QuicShared) -> (Int[], ((Int) -> ())?) in
+            guard let all = state.engine.abortedStreams, !all.isEmpty else {
+                return ([], none)
+            }
+
+            state.engine.abortedStreams = []
+            return (all, state.onStreamAborted)
+        }
+
+        for id in streams {
+            told?(id)
+        }
+    }
+
     /// The connection ended: its calls wake to its error, its socket closes
     /// if it is its own, and its listener forgets it.
     fn finish() {
-        shared.withLock { $0.wake() }
+        shared.withLock { (state: inout QuicShared) in
+            state.wake()
+            state.onStreamAborted = none
+        }
+
         inbox.close()
         if ownsSocket {
             socket.close()

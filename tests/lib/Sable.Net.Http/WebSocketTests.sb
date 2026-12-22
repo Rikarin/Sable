@@ -835,3 +835,42 @@ fn anAnswerOfCompressionIsOneToTheOffer(_ answer: String, _ taken: Bool) async t
     expect((socket != none) == taken)
     expect(!taken || socket!.isCompressed)
 }
+
+/// A connection whose other end takes nothing until it is ended.
+@immutable
+final class Stuck: AsyncWriter {
+    let over: Promise<Bool, Never> = Promise()
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        _ = await over.value()
+        throw .Disconnected
+    }
+}
+
+// A ping waits behind a message the other end does not take: the keep-alive
+// goes on, and ends the connection in its time.
+@test(arguments: [true, false], timeout: .seconds(60))
+fn theKeepAliveEndsAConnectionThatTakesNothing(_ sending: Bool) async throws {
+    let clock = TestClock()
+    let input = Pipe()
+    let writer = Stuck()
+    let socket = WebSocket.over(input.reader, writer: writer, WebSocket.agree(HttpHeaders()), ending: { writer.over.succeed(true) })
+    let message = Task.spawn {
+        if sending {
+            _ = try? await socket.send(text: "hello")
+        }
+    }
+
+    await Task.settle()
+    let keeping = Task.spawn { await socket.keepAlive(every: .seconds(10), timeout: .seconds(25), clock: clock) }
+    for _ in 0..<3 {
+        try await clock.waitForSleepers()
+        await clock.advance(by: .seconds(10))
+        await Task.settle()
+    }
+
+    await keeping.value
+    await message.value
+    expect(socket.isClosed && socket.closeStatus == .goingAway)
+    await input.writer.complete()
+}

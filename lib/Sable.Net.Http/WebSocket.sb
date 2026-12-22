@@ -1125,6 +1125,9 @@ public final class WebSocket {
     /// proxies, and finds one that is gone. Once nothing has come from the
     /// other end for the timeout — no pong, no message — the WebSocket is
     /// closed with 1001 and its connection ended, and what reads it ends.
+    /// A ping that waits, behind a message the other end does not take,
+    /// holds none of this up: no other is sent meanwhile, and the
+    /// connection is ended without the close, which would wait as well.
     /// Returns once it is closed; run it beside what reads.
     ///
     /// ```sable ignore
@@ -1134,6 +1137,9 @@ public final class WebSocket {
     public fn keepAlive<C: Clock>(every interval: Duration, timeout: Duration? = none, clock: C) async {
         var seen = framesReceived.load()
         var heardAt = clock.now()
+        // The ping being written, if one is; whether one could not be.
+        let pinging = Atomic(false)
+        let broken = Atomic(false)
         while !isClosed {
             do {
                 try await clock.sleep(for: interval)
@@ -1141,7 +1147,7 @@ public final class WebSocket {
                 return
             }
 
-            if isClosed {
+            if isClosed || broken.load() {
                 return
             }
 
@@ -1152,15 +1158,33 @@ public final class WebSocket {
                 heardAt = now
             } else if let most = timeout {
                 if now.durationSince(heardAt) >= most {
+                    if writeLock.isLocked {
+                        closeSent = true
+                        closed(.goingAway)
+                        ending()
+                        return
+                    }
+
                     _ = await failing(.goingAway, "nothing came within the keep-alive's timeout")
                     return
                 }
             }
 
-            do {
-                try await ping()
-            } catch {
-                return
+            if pinging.exchange(true) {
+                continue
+            }
+
+            let socket = self
+            unsafe {
+                _ = Task.detached {
+                    do {
+                        try await socket.ping()
+                    } catch {
+                        broken.store(true)
+                    }
+
+                    pinging.store(false)
+                }
             }
         }
     }

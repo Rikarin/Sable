@@ -43,6 +43,10 @@ struct Http3ServerState {
     /// The streams of the requests and pushes being answered.
     var answering: QuicStream[] = []
 
+    /// What cancels each request handled (`HttpServerRequest.aborted`), by
+    /// its stream's number.
+    var aborts: (Int, CancellationTokenSource)[] = []
+
     /// Whether the client's control stream has been read as far as what
     /// came with its SETTINGS (a MAX_PUSH_ID sent with them, as a client
     /// sends it), and the pushes waiting for it: a request on a stream of
@@ -176,6 +180,15 @@ final class Http3ServerConnection: ServerConnection {
             return
         }
 
+        let requests = state
+        quic.onStreamAborted { id in
+            let source = requests.withLock { all in
+                all.aborts.first(where: { $0.0 == id })?.1
+            }
+
+            source?.cancel()
+        }
+
         idle()
         while true {
             var taken: QuicStream? = none
@@ -230,6 +243,11 @@ final class Http3ServerConnection: ServerConnection {
 
             all.finished = waiter
             return true
+        }
+
+        // The connection is over, and so is every request on it.
+        for (_, source) in state.withLock({ $0.aborts }) {
+            source.cancel()
         }
 
         if waiting {
@@ -467,6 +485,16 @@ final class Http3ServerConnection: ServerConnection {
         body.outer = outer
         source.trailersTo = outer
         let aborted = CancellationTokenSource()
+        let over = state.withLock { all in
+            all.aborts.append((stream.id, aborted))
+            return all.readerDone
+        }
+
+        // One reset already, or whose connection is over, is not told of.
+        if over || stream.isAbortedByPeer {
+            aborted.cancel()
+        }
+
         let served = HttpServerRequest(
             request.method, target: request.path, headers: request.headers, body: outer, bodyState: bodyState, version: .Http3, scheme: request.scheme,
             authority: request.authority, connection: info, aborted: aborted.token)
@@ -526,6 +554,10 @@ final class Http3ServerConnection: ServerConnection {
         state.withLock { all in
             if let index = all.answering.firstIndex(where: { $0.id == id }) {
                 all.answering.remove(at: index)
+            }
+
+            if let index = all.aborts.firstIndex(where: { $0.0 == id }) {
+                all.aborts.remove(at: index)
             }
         }
     }

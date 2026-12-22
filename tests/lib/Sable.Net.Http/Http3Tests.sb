@@ -2103,3 +2103,41 @@ fn aResponseIsHeldToTheLengthItSaysOverHttp3(_ length: String, _ parts: Int[], _
     script.raw = frames(all)
     expect((await failure(script) == none) == (parts == [2, 3]))
 }
+
+// RFC 9114 §4.1: a server may answer without the rest of the request's
+// body, and say so with H3_NO_ERROR; its response is a whole one.
+@test(timeout: .seconds(60))
+fn aResponseThatStopsTheRequestsBodyIsTakenOverHttp3() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let server = Task.spawn {
+        guard let connection = try? await listener.accept(), let first = try? await connection.acceptStream() else {
+            return
+        }
+
+        // Its own unidirectional streams may come first.
+        var stream = first
+        while !stream.isBidirectional {
+            guard let another = try? await connection.acceptStream() else {
+                return
+            }
+
+            stream = another
+        }
+
+        try! await stream.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: "not read".utf8Bytes())]))
+        stream.finishWriting()
+        stream.abortRead(errorCode: Http3ErrorCode.noError.code)
+        _ = try? await connection.acceptStream()
+        while (try? await connection.acceptStream()) != none { }
+    }
+
+    let connections = http3Handler(pki)
+    // More than the window the server never opens again.
+    let body = HttpBody(bytes: U8[](repeating: 1, count: 8 << 20))
+    let response = try await HttpClient(connections).send(http3Request(.post, "https://localhost:\(listener.localAddress.port)/", body: body))
+    expect(try await response.body.text() == "not read")
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

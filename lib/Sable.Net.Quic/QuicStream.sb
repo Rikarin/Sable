@@ -7,6 +7,17 @@ import Sable.IO
 import Sable.Net
 import Sable.Net.Tls
 
+/// Why a stream's calls threw.
+struct QuicStreamFailure {
+    /// The last of them.
+    var last: QuicError? = none
+
+    /// Why nothing more is read, if not for the peer's end: the code the
+    /// peer reset the stream with, or -1 once this end aborted the reading.
+    /// Every read after it throws: what came was not whole.
+    var cut: Int? = none
+}
+
 /// A stream of a `QuicConnection`: bytes in order, one way or both, beside
 /// the connection's other streams. As a reader and a writer it throws
 /// IoError; `error` says, in QUIC's terms, why the last call threw —
@@ -41,7 +52,7 @@ import Sable.Net.Tls
 @immutable
 public final class QuicStream: AsyncReader, AsyncWriter {
     let connection: QuicConnection
-    let failure: Mutex<QuicError?> = Mutex(none)
+    let failure: Mutex<QuicStreamFailure> = Mutex(QuicStreamFailure())
 
     /// The stream's number (RFC 9000 §2.1): its low bits say which end
     /// opened it, and whether it is both ends'.
@@ -72,7 +83,7 @@ public final class QuicStream: AsyncReader, AsyncWriter {
     public var canWrite: Bool => isBidirectional || isLocal
 
     /// Why the last call threw, in QUIC's terms.
-    public var error: QuicError? => failure.withLock { $0 }
+    public var error: QuicError? => failure.withLock { $0.last }
 
     /// Up to so many bytes, as soon as any have come; none once the peer
     /// has finished. Disconnected if the peer reset the stream.
@@ -82,9 +93,14 @@ public final class QuicStream: AsyncReader, AsyncWriter {
         }
 
         do {
-            return try await connection.read(id, upTo: count)
+            let got = try await connection.read(id, upTo: count)
+            if got.isEmpty {
+                try checkEnd()
+            }
+
+            return got
         } catch {
-            throw fail(error)
+            throw failRead(error)
         }
     }
 
@@ -95,9 +111,50 @@ public final class QuicStream: AsyncReader, AsyncWriter {
         }
 
         do {
-            return try await connection.read(id, into: &bytes)
+            let got = try await connection.read(id, into: &bytes)
+            if got == 0 {
+                try checkEnd()
+            }
+
+            return got
         } catch {
-            throw fail(error)
+            throw failRead(error)
+        }
+    }
+
+    /// Throws where a read gave nothing for another reason than the peer's
+    /// end.
+    fn checkEnd() throws(QuicError) {
+        if let why = failure.withLock({ $0.cut }) {
+            if why < 0 {
+                throw .Closed
+            }
+
+            throw .StreamAborted(why)
+        }
+    }
+
+    fn failRead(_ error: QuicError) -> IoError {
+        if case .StreamAborted(let code) = error {
+            // The peer's answer to this end's own STOP_SENDING, if there
+            // was one.
+            let why = failure.withLock { all in
+                all.cut = all.cut ?? code
+                return all.cut!
+            }
+
+            return fail(why < 0 ? .Closed : error)
+        }
+
+        return fail(error)
+    }
+
+    /// Whether the peer reset the stream or asked it to stop, as far as
+    /// what has come says.
+    package var isAbortedByPeer: Bool {
+        get {
+            let id = self.id
+            return connection.shared.withLock { $0.engine.isAborted(id) }
         }
     }
 
@@ -166,10 +223,17 @@ public final class QuicStream: AsyncReader, AsyncWriter {
     }
 
     /// What is still to come is not wanted: the peer is asked to stop, with
-    /// the application's code (STOP_SENDING).
+    /// the application's code (STOP_SENDING). A read that waits, and any
+    /// after it, throws, unless the end had come.
     public fn abortRead(errorCode: Int) {
-        let id = self.id
-        try? connection.change { engine in engine.abortRead(id, errorCode: errorCode) }
+        let (id, failure) = (self.id, self.failure)
+        try? connection.change { engine in
+            if !engine.isFinished(id) {
+                failure.withLock { $0.cut = $0.cut ?? -1 }
+            }
+
+            engine.abortRead(id, errorCode: errorCode)
+        }
     }
 
     /// The stream's priority: those of a higher one send first. 0 at
@@ -180,7 +244,7 @@ public final class QuicStream: AsyncReader, AsyncWriter {
     }
 
     fn fail(_ error: QuicError) -> IoError {
-        failure.withLock { $0 = error }
+        failure.withLock { $0.last = error }
         return error.asIoError
     }
 }

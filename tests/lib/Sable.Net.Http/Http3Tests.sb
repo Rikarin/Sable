@@ -2021,6 +2021,7 @@ fn aRequestGivenUpOverHttp3IsToldTheServer() async throws {
     let pki = TestPki()
     let listener = listenHttp3(pki)
     let came = Oneshot<Bool>()
+    let givenUp = Oneshot<Bool>()
     let server = Task.spawn {
         guard let connection = try? await listener.accept(), let request = try? await connection.acceptStream() else {
             return "nothing came"
@@ -2036,7 +2037,11 @@ fn aRequestGivenUpOverHttp3IsToldTheServer() async throws {
             stream = another
         }
 
+        // Written only once the request is over: the test's clock moves when
+        // no task can go on, which two ends that write and read without end
+        // may never come to.
         came.send(true)
+        _ = await givenUp.receive()
         let bytes = U8[](repeating: 0x21, count: 100_000)
         while (try? await stream.write(bytes)) != none { }
         let told = stream.error
@@ -2050,10 +2055,102 @@ fn aRequestGivenUpOverHttp3IsToldTheServer() async throws {
 
     let connections = http3Handler(pki)
     let thrown = try await timesOutHttp3(connections, "https://localhost:\(listener.localAddress.port)/") { _ = await came.receive() }
+    givenUp.send(true)
     expect(thrown == "no response within 1s")
     expect(await server.value == "\(Http3ErrorCode.requestCancelled.code)")
     connections.closeConnections()
     listener.close()
+}
+
+/// A request's body of one byte, read once 'ready' has a value and the task
+/// that reads it, told of by 'reached', is cancelled.
+final class CancelledBody: AsyncReader {
+    let ready: Channel<Bool>
+    let reached: Oneshot<Bool>
+    var isRead: Bool = false
+
+    init(_ ready: Channel<Bool>, _ reached: Oneshot<Bool>) {
+        self.ready = ready
+        self.reached = reached
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if isRead {
+            return []
+        }
+
+        isRead = true
+        _ = await ready.receive()
+        reached.send(true)
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+
+        return [1]
+    }
+}
+
+// Frames that are passed over notice that the request was given up, though
+// all of them are there and none is waited for: a server that sent them
+// without end would have kept the request for as long.
+@test(arguments: ["the response", "its body"], timeout: .seconds(60))
+fn framesPassedOverEndForARequestGivenUpOverHttp3(_ what: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let sent = Channel<Bool>(capacity: 1)
+    var all = [Http3Frame(0x21, payload: []), Http3Frame(0x40, payload: [1, 2, 3])]
+    all.insert(Http3Frame(Http3Frame.headers, payload: statusSection("200")), at: what == "its body" ? 0 : 2)
+    all.append(Http3Frame(Http3Frame.data, payload: [7]))
+    let raw = frames(all)
+    let server = Task.spawn {
+        guard let connection = try? await listener.accept() else {
+            return
+        }
+
+        var kept: QuicStream[] = []
+        while let stream = try? await connection.acceptStream() {
+            kept.append(stream)
+            if stream.isBidirectional {
+                // Flushed, it is with the client.
+                try? await stream.write(raw)
+                try? await stream.flush()
+                sent.trySend(true)
+            }
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let reached = Oneshot<Bool>()
+    let asking = Task.spawn {
+        do {
+            if what == "its body" {
+                let response = try await client.send(http3Request(.get, url))
+                _ = await sent.receive()
+                reached.send(true)
+                while !Task.isCancelled {
+                    await Task.yield()
+                }
+
+                return "read \(try await response.body.read(upTo: 10))"
+            }
+
+            let body = HttpBody(stream: CancelledBody(sent, reached), length: 1)
+            // Not by a client, whose time limit says so itself.
+            return "answered \(try await connections.send(http3Request(.post, url, body: body)).status)"
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    _ = await reached.receive()
+    asking.cancel()
+    let outcome = await asking.value
+    expect(outcome.contains("Cancelled"), outcome)
+    connections.closeConnections()
+    listener.close()
+    await server.value
 }
 
 @test(timeout: .seconds(60))

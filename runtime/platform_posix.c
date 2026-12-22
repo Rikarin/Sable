@@ -3407,18 +3407,46 @@ static int64_t process_id(void) {
     return (int64_t)getpid();
 }
 
-// The path this program was started by: argv[0], made absolute when it
-// names a file. A name without a '/' was found on PATH, and is given as it
-// is, for process_run to find the same way.
+#if !SABLE_IOS
+static char *find_program(const char *name);
+#endif
+
+// The program's file, absolute, the links to it followed: the system's word
+// for it, as argv[0] is only what the caller said (a shell gives a program
+// it found on PATH its bare name). Where the system does not say (Linux
+// with no /proc, a file replaced since), what argv[0] names, found on PATH
+// when it has no '/'; and that as it is where nothing is there.
 static char *executable_path(int argc, char **argv) {
+#if defined(__APPLE__)
+    char path[PATH_MAX];
+    uint32_t length = sizeof path;
+    if (_NSGetExecutablePath(path, &length) == 0) {
+        char *resolved = realpath(path, NULL);
+        if (resolved != NULL) {
+            return resolved;
+        }
+    }
+#elif defined(__linux__)
+    char *resolved = realpath("/proc/self/exe", NULL);
+    if (resolved != NULL) {
+        return resolved;
+    }
+#endif
+
     if (argc < 1 || argv[0] == NULL) {
         return NULL;
     }
 
-    if (strchr(argv[0], '/') != NULL) {
-        char *resolved = realpath(argv[0], NULL);
-        if (resolved != NULL) {
-            return resolved;
+#if SABLE_IOS
+    char *found = strdup(argv[0]);
+#else
+    char *found = find_program(argv[0]);
+#endif
+    if (found != NULL) {
+        char *named = realpath(found, NULL);
+        free(found);
+        if (named != NULL) {
+            return named;
         }
     }
 

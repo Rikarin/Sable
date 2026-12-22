@@ -56,13 +56,16 @@ import Sable.Concurrency
 
 public struct SilVerifier {
     /// The problems of each function, in the module's order, then of its
-    /// types. Each function is checked with a table of what initialisers
-    /// store of its own, so that what its check finds does not hang on
-    /// which were checked before it — an initialiser that calls itself is
-    /// worked out from where it is asked — and with 'jobs' other than 1 the
-    /// functions are checked on that many threads (0 for as many as there
-    /// are workers), which only read the module.
-    public static fn verify(_ silModule: SilModule, jobs: Int = 1) -> String[] {
+    /// types. What an initialiser stores is worked out once for all of them
+    /// (SharedFields), but where it calls itself: that is worked out from
+    /// where it is asked, for each function by itself, so that what a check
+    /// finds does not hang on which were checked before it. With 'jobs'
+    /// other than 1 the functions are checked on that many threads (0 for as
+    /// many as there are workers), which only read the module.
+    public static fn verify(_ silModule: SilModule, jobs: Int = 1) -> String[] => SilVerifier.verify(silModule, jobs: jobs, SharedFields())
+
+    /// The same, counting in 'shared' the work the checks of objects do.
+    static fn verify(_ silModule: SilModule, jobs: Int = 1, _ shared: SharedFields) -> String[] {
         // Once its async functions are coroutines, a module holds values as
         // bits across their suspensions, which ownership does not describe.
         if silModule.asyncLowered {
@@ -74,12 +77,12 @@ public struct SilVerifier {
         let threads = SilPassManager.threads(jobs, functions)
         if threads == 1 {
             for function in functions {
-                errors.append(contentsOf: SilVerifier.verify(function, silModule, InitialisedFields()))
+                errors.append(contentsOf: SilVerifier.verify(function, silModule, InitialisedFields(shared)))
             }
         } else {
             let found = unsafe {
                 (0..<functions.count).parallel.withDegree(threads).map { i in
-                    return SilVerifier.verify(functions[i], silModule, InitialisedFields())
+                    return SilVerifier.verify(functions[i], silModule, InitialisedFields(shared))
                 }
             }
 
@@ -128,7 +131,7 @@ public struct SilVerifier {
         return errors
     }
 
-    public static fn verify(_ function: SilFunction, _ silModule: SilModule? = none) -> String[] => SilVerifier.verify(function, silModule, InitialisedFields())
+    public static fn verify(_ function: SilFunction, _ silModule: SilModule? = none) -> String[] => SilVerifier.verify(function, silModule, InitialisedFields(SharedFields()))
 
     static fn verify(_ function: SilFunction, _ silModule: SilModule?, _ initialised: InitialisedFields) -> String[] {
         var errors: String[] = []
@@ -272,7 +275,7 @@ public struct SilVerifier {
         }
 
         // ---- Objects ----------------------------------------------------------
-        SilVerifier.verifyObjects(function, silModule, initialised, error)
+        SilVerifier.verifyObjects(function, dominators.order, silModule, initialised, error)
 
         return errors
     }
@@ -858,76 +861,99 @@ public struct SilVerifier {
 
     /// Walks the blocks from the entry carrying the live stack allocations,
     /// which every path into a block must agree on.
-    static fn verifyStack(_ function: SilFunction, _ error: (SilBlock?, String) -> ()) {
-        var onEntry: Dictionary<SilBlock, AllocStackInst[]> = [:]
-        onEntry[function.entry] = []
+    static fn verifyStack(_ function: SilFunction, _ error: @escaping (SilBlock?, String) -> ()) {
+        let slots = StackSlots()
+        // What is live as a block is entered, by its last slot: -1 for none.
+        var onEntry: Dictionary<SilBlock, Int> = [:]
+        onEntry[function.entry] = -1
         let pending = Deque<SilBlock>()
         pending.append(function.entry)
-        var done = Set<SilBlock>()
+        // The loads and stores of slots, looked at once the slots are known.
+        var uses: (instruction: SilInstruction, block: SilBlock, slot: AllocStackInst, top: Int)[] = []
+        // A use found dead comes before what stops the walk after it.
+        fn stop(_ block: SilBlock, _ message: String) {
+            if !SilVerifier.reportDeadSlot(slots, uses, error) {
+                error(block, message)
+            }
+        }
 
         while let block = pending.removeFirst() {
-            if !done.insert(block) {
-                continue
-            }
-
-            var stack = onEntry[block]!
+            var top = onEntry[block]!
             for instruction in block.instructions {
                 if let alloc = instruction as? AllocStackInst {
-                    stack.append(alloc)
+                    top = slots.add(alloc, above: top)
                     continue
                 }
 
                 if let dealloc = instruction as? DeallocStackInst {
-                    if stack.isEmpty || !(stack[stack.count - 1] == dealloc.address) {
-                        error(block, "dealloc_stack does not free the most recent live alloc_stack")
+                    if top < 0 || !(slots.slots[top] == dealloc.address) {
+                        stop(block, "dealloc_stack does not free the most recent live alloc_stack")
                         return
                     }
 
-                    stack.removeLast()
+                    top = slots.below[top]
                     continue
                 }
 
-                if SilVerifier.usesDeadSlot(instruction, stack) {
-                    error(block, "'\(instruction.opcode)' uses stack storage that is not live")
-                    return
+                if let slot = SilVerifier.slotUsed(instruction) {
+                    uses.append((instruction: instruction, block: block, slot: slot, top: top))
                 }
 
-                if (instruction is ReturnInst || instruction is ThrowInst) && !stack.isEmpty {
-                    error(block, "leaves the function with \(stack.count) stack allocation(s) still live")
+                if (instruction is ReturnInst || instruction is ThrowInst) && top >= 0 {
+                    stop(block, "leaves the function with \(slots.depth(top)) stack allocation(s) still live")
                     return
                 }
             }
 
             for successor in block.successors {
                 if let existing = onEntry[successor] {
-                    if !SilVerifier.same(existing, stack) {
-                        error(successor, "is entered with different stack allocations live on different paths")
+                    if existing != top {
+                        stop(successor, "is entered with different stack allocations live on different paths")
                         return
                     }
 
                     continue
                 }
 
-                onEntry[successor] = stack
+                onEntry[successor] = top
                 pending.append(successor)
             }
         }
+
+        _ = SilVerifier.reportDeadSlot(slots, uses, error)
     }
 
-    /// A load, store or destroy_addr of a stack slot not among those live.
-    static fn usesDeadSlot(_ instruction: SilInstruction, _ stack: AllocStackInst[]) -> Bool {
-        var address: SilValue? = none
+    /// The stack slot a load, store or destroy_addr reads or writes; none
+    /// for any other instruction or address.
+    static fn slotUsed(_ instruction: SilInstruction) -> AllocStackInst? {
         if let load = instruction as? LoadInst {
-            address = load.address
-        } else if let store = instruction as? StoreInst {
-            address = store.address
-        } else if let destroy = instruction as? DestroyAddrInst {
-            address = destroy.address
+            return load.address as? AllocStackInst
         }
 
-        if let slot = address as? AllocStackInst {
-            // From the end: what is used is mostly what was made last.
-            return stack.lastIndex(of: slot) == none
+        if let store = instruction as? StoreInst {
+            return store.address as? AllocStackInst
+        }
+
+        if let destroy = instruction as? DestroyAddrInst {
+            return destroy.address as? AllocStackInst
+        }
+
+        return none
+    }
+
+    /// Reports the first use of a slot that is not live where it is, if
+    /// there is one.
+    static fn reportDeadSlot(
+        _ slots: StackSlots,
+        _ uses: (instruction: SilInstruction, block: SilBlock, slot: AllocStackInst, top: Int)[],
+        _ error: (SilBlock?, String) -> (),
+    ) -> Bool {
+        let live = slots.numbered()
+        for use in uses {
+            if !live.isLive(slots.place[use.slot], use.top) {
+                error(use.block, "'\(use.instruction.opcode)' uses stack storage that is not live")
+                return true
+            }
         }
 
         return false
@@ -1638,11 +1664,15 @@ public struct SilVerifier {
     /// function stores on every path to its 'return' counts as stored.
     static fn verifyObjects(
         _ function: SilFunction,
+        _ order: SilBlock[],
         _ silModule: SilModule?,
         _ initialised: InitialisedFields,
         _ error: (SilBlock?, String) -> (),
     ) {
         var names: Dictionary<SilValue, String>? = none
+        // Where the function's values are used, found for its first object:
+        // each object is then followed through its own uses alone.
+        var places: FunctionPlaces? = none
         for block in function.blocks {
             for instruction in block.instructions {
                 // An unassigned local's box is zero until the local is assigned.
@@ -1655,7 +1685,9 @@ public struct SilVerifier {
                     continue
                 }
 
-                guard let early = SilVerifier.firstEarlyUse(function, alloc, requiredFields, silModule, initialised) else {
+                let known = places ?? FunctionPlaces(function, order, initialised)
+                places = known
+                guard let early = SilVerifier.firstEarlyUse(known, alloc, requiredFields, silModule, initialised) else {
                     continue
                 }
 
@@ -1685,14 +1717,14 @@ public struct SilVerifier {
     /// the object, or reads a field, before a field it needs is stored on
     /// every path to it; none when there is none.
     static fn firstEarlyUse(
-        _ function: SilFunction,
+        _ places: FunctionPlaces,
         _ alloc: AllocRefInst,
         _ requiredFields: Int[],
         _ silModule: SilModule?,
         _ initialised: InitialisedFields,
     ) -> (instruction: SilInstruction, fieldIndex: Int)? {
         var found: (instruction: SilInstruction, fieldIndex: Int)? = none
-        SilVerifier.walk(function, alloc, alloc.classType.fields.count, silModule, initialised, { instruction, stored, needed in
+        SilVerifier.walk(places, alloc, alloc.classType.fields.count, requiredFields, silModule, initialised, { instruction, stored, needed in
             if found != none {
                 return
             }
@@ -1713,28 +1745,35 @@ public struct SilVerifier {
     /// an object — or when no path returns.
     static fn initialised(_ function: SilFunction, _ silModule: SilModule?, _ initialised: InitialisedFields) -> Set<Int>? {
         if let known = initialised.known[function.name] {
+            initialised.assumed = true
             return known
         }
 
         if initialised.unknown.contains(function.name) {
+            initialised.assumed = true
             return none
         }
 
         if function.blocks.isEmpty || function.entry.arguments.isEmpty {
-            initialised.unknown.insert(function.name)
             return none
         }
 
         guard let selfType = function.entry.arguments[0].type as? ClassType else {
-            initialised.unknown.insert(function.name)
             return none
+        }
+
+        if let known = initialised.shared.find(function.name) {
+            return known.fields
         }
 
         // Assumed to store nothing while it is worked out, so that an
         // initialiser that calls itself ends.
         initialised.known[function.name] = Set()
+        let assumedBefore = initialised.assumed
+        initialised.assumed = false
         var atReturn: Set<Int>? = none
-        SilVerifier.walk(function, function.entry.arguments[0], selfType.fields.count, silModule, initialised, { instruction, stored, _ in
+        let places = FunctionPlaces(function, SilVerifier.reversePostorder(function), initialised)
+        SilVerifier.walk(places, function.entry.arguments[0], selfType.fields.count, none, silModule, initialised, { instruction, stored, _ in
             if instruction is ReturnInst {
                 if let sofar = atReturn {
                     atReturn = sofar.intersection(stored)
@@ -1744,7 +1783,12 @@ public struct SilVerifier {
             }
         })
 
-        if let result = atReturn {
+        if !initialised.assumed {
+            // It took nothing assumed: the same whoever asks.
+            initialised.known.remove(function.name)
+            initialised.shared.keep(function.name, atReturn)
+            initialised.assumed = assumedBefore
+        } else if let result = atReturn {
             initialised.known[function.name] = result
         } else {
             initialised.known.remove(function.name)
@@ -1771,14 +1815,23 @@ public struct SilVerifier {
     /// An address of a part of what its operand addresses.
     static fn isProjection(_ instruction: SilInstruction) -> Bool => instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst
 
-    /// Follows an object through a function: the fields stored on every
-    /// path to each instruction, which 'visit' is given with the fields
-    /// that instruction needs — none for all of them, as when it uses the
-    /// object as a whole. A return is visited too.
+    /// Follows an object through a function, from where it is made: the
+    /// fields stored on every path to each instruction, which 'visit' is
+    /// given with the fields that instruction needs — none for all of them,
+    /// as when it uses the object as a whole. A return is visited too, for
+    /// the function's 'self'.
+    ///
+    /// With 'until', fields of an object made in the function, it is
+    /// followed no further than where they are all stored: past there no
+    /// use can come before one of them, as a field stored stays stored. So
+    /// what an object costs is its uses, and the blocks it goes through
+    /// before it is whole, and not the function's size: a function may make
+    /// very many (#1628).
     static fn walk(
-        _ function: SilFunction,
+        _ places: FunctionPlaces,
         _ root: SilValue,
         _ fields: Int,
+        _ until: Int[]?,
         _ silModule: SilModule?,
         _ initialised: InitialisedFields,
         _ visit: @escaping (SilInstruction, Set<Int>, Int[]?) -> (),
@@ -1788,74 +1841,58 @@ public struct SilVerifier {
             everything.insert(i)
         }
 
-        let order = SilVerifier.reversePostorder(function)
-
         // The object under other names: upcast, copied, cast back. And the
-        // address of each of its fields, and what is inside them.
+        // address of each of its fields, and what is inside them. With them,
+        // the instructions a step does something for: what uses the object
+        // or a field of it, and, of the function's 'self', the returns.
         var aliases = Set<SilValue>()
         aliases.insert(root)
         var fieldOf: Dictionary<SilValue, Int> = [:]
-        for block in order {
-            for instruction in block.instructions {
-                if SilVerifier.isAlias(instruction) && aliases.contains(instruction.operands[0]) {
-                    aliases.insert(instruction)
-                } else if let element = instruction as? RefElementAddrInst, aliases.contains(element.reference) {
-                    fieldOf[element] = element.fieldIndex
-                } else if SilVerifier.isProjection(instruction), let inside = fieldOf[instruction.operands[0]] {
-                    fieldOf[instruction] = inside
-                }
-            }
-        }
-
-        // The instructions a step does something for: what makes the object,
-        // what uses it or a field of it, and the returns. A function makes
-        // many objects, each used by a few of its instructions (#934).
+        var used = Set<SilInstruction>()
         var steps: Dictionary<SilBlock, SilInstruction[]> = [:]
-        for block in order {
-            var uses: SilInstruction[] = []
-            for instruction in block.instructions {
-                if instruction == root || instruction is ReturnInst || instruction.operands.contains(where: { aliases.contains($0) || fieldOf[$0] != none }) {
-                    uses.append(instruction)
+        var pending = [root]
+        while !pending.isEmpty {
+            let value = pending.removeLast()
+            for instruction in places.uses.of(value) {
+                initialised.shared.count(1)
+                // An unreachable block's uses are no path's.
+                guard let block = instruction.block, places.position[block] != none else {
+                    continue
+                }
+
+                if SilVerifier.isAlias(instruction) && aliases.contains(instruction.operands[0]) {
+                    if aliases.insert(instruction) {
+                        pending.append(instruction)
+                    }
+                } else if let element = instruction as? RefElementAddrInst, aliases.contains(element.reference) {
+                    if fieldOf[element] == none {
+                        fieldOf[element] = element.fieldIndex
+                        pending.append(element)
+                    }
+                } else if SilVerifier.isProjection(instruction), let inside = fieldOf[instruction.operands[0]], fieldOf[instruction] == none {
+                    fieldOf[instruction] = inside
+                    pending.append(instruction)
+                }
+
+                if used.insert(instruction) {
+                    steps[block, default: []].append(instruction)
                 }
             }
-
-            steps[block] = uses
         }
 
-        // Stored on every path in: everything, until the object is made.
-        var storedOut: Dictionary<SilBlock, Set<Int>> = [:]
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in order {
-            predecessors[block] = []
-        }
-
-        for block in order {
-            for successor in block.successors {
-                predecessors[successor, default: []].append(block)
-            }
-        }
-
-        fn storedIn(_ block: SilBlock) -> Set<Int> {
-            if block == function.entry {
-                return root is SilArgument ? Set() : everything
-            }
-
-            var stored = everything
-            for predecessor in predecessors[block] ?? [] {
-                if let from = storedOut[predecessor] {
-                    stored.formIntersection(from)
+        if until == none {
+            for block in places.order {
+                if let last = block.terminator, last is ReturnInst, used.insert(last) {
+                    steps[block, default: []].append(last)
                 }
             }
+        }
 
-            return stored
+        for (block, unordered) in steps where unordered.count > 1 {
+            steps[block] = unordered.sorted(by: { places.indexOf($0) < places.indexOf($1) })
         }
 
         fn step(_ instruction: SilInstruction, _ stored: inout Set<Int>, _ visiting: Bool) {
-            if instruction == root {
-                stored.removeAll() // a new object: nothing stored yet
-                return
-            }
-
             if instruction is ReturnInst && visiting {
                 visit(instruction, stored, [])
             }
@@ -1944,37 +1981,53 @@ public struct SilVerifier {
         }
 
         // To a fixed point — the sets only shrink, so it is reached — and
-        // then once more, visiting.
-        var changed = true
-        while changed {
-            changed = false
-            for block in order {
-                var stored = storedIn(block)
-                for instruction in steps[block]! {
-                    step(instruction, &stored, false)
+        // then once more, visiting. In 'entering', what is stored on every
+        // path found so far to a block; in the block that makes the object,
+        // nothing is, where it is made. A path on which it is whole says
+        // nothing of the fields 'until' names, and is left out.
+        let start = (root as? SilInstruction)?.block ?? places.function.entry
+        var entering: Dictionary<SilBlock, Set<Int>> = [:]
+        entering[start] = Set()
+        let waiting = Deque<SilBlock>()
+        waiting.append(start)
+        while let block = waiting.removeFirst() {
+            initialised.shared.count(1)
+            var stored = entering[block]!
+            for instruction in steps[block] ?? [] {
+                step(instruction, &stored, false)
+            }
+
+            if let wanted = until, wanted.allSatisfy({ stored.contains($0) }) {
+                continue
+            }
+
+            for successor in block.successors where successor != start {
+                guard let before = entering[successor] else {
+                    entering[successor] = stored
+                    waiting.append(successor)
+                    continue
                 }
 
-                if !SilVerifier.sameFields(storedOut[block], stored) {
-                    storedOut[block] = stored
-                    changed = true
+                let both = before.intersection(stored)
+                if both.count != before.count {
+                    entering[successor] = both
+                    waiting.append(successor)
                 }
             }
         }
 
-        for block in order {
-            var stored = storedIn(block)
+        var reached: SilBlock[] = []
+        for (block, _) in entering where steps[block] != none {
+            reached.append(block)
+        }
+
+        reached.sort(by: { places.position[$0]! < places.position[$1]! })
+        for block in reached {
+            var stored = entering[block]!
             for instruction in steps[block]! {
                 step(instruction, &stored, true)
             }
         }
-    }
-
-    static fn sameFields(_ previous: Set<Int>?, _ stored: Set<Int>) -> Bool {
-        if let known = previous {
-            return known == stored
-        }
-
-        return false
     }
 
     // =======================================================================
@@ -2135,13 +2188,159 @@ public struct SilVerifier {
     }
 }
 
+/// The stack slots of a function, each above the one last live where it is
+/// allocated: a tree, as an alloc_stack is met once. What is live at a point
+/// is then its last slot and all below, known by that slot alone, so two
+/// paths' are compared, and handed to a block, without a list of them.
+final class StackSlots {
+    var slots: AllocStackInst[] = []
+
+    /// The place of the slot below each, always a smaller one; -1 for none.
+    var below: Int[] = []
+    var place: Dictionary<AllocStackInst, Int> = [:]
+
+    init() { }
+
+    fn add(_ slot: AllocStackInst, above top: Int) -> Int {
+        let at = slots.count
+        slots.append(slot)
+        below.append(top)
+        place[slot] = at
+        return at
+    }
+
+    fn depth(_ top: Int) -> Int {
+        var count = 0
+        var at = top
+        while at >= 0 {
+            count += 1
+            at = below[at]
+        }
+
+        return count
+    }
+
+    /// Each slot numbered as a walk of the tree comes to it.
+    fn numbered() -> LiveSlots {
+        var size = Int[](repeating: 1, count: slots.count)
+        var i = slots.count - 1
+        while i >= 0 {
+            if below[i] >= 0 {
+                size[below[i]] += size[i]
+            }
+
+            i -= 1
+        }
+
+        var number = Int[](repeating: 0, count: slots.count)
+        var free = Int[](repeating: 1, count: slots.count)
+        var root = 0
+        for i in 0..<slots.count {
+            let under = below[i]
+            if under < 0 {
+                number[i] = root
+                root += size[i]
+            } else {
+                number[i] = free[under]
+                free[under] += size[i]
+            }
+
+            free[i] = number[i] + 1
+        }
+
+        return LiveSlots(number: number, size: size)
+    }
+}
+
+/// Each slot's number in a walk of their tree, and how many are above it,
+/// itself counted: those numbered from it on.
+struct LiveSlots {
+    let number: Int[]
+    let size: Int[]
+
+    /// Whether the slot is among those live where 'top' is the last.
+    fn isLive(_ slot: Int?, _ top: Int) -> Bool {
+        guard let at = slot, top >= 0 else {
+            return false
+        }
+
+        return number[at] <= number[top] && number[top] < number[at] + size[at]
+    }
+}
+
+/// A function's blocks in reverse postorder with their places in it, and
+/// where each value is used: what following an object through it asks, the
+/// same for every object it makes.
+final class FunctionPlaces {
+    let function: SilFunction
+    let order: SilBlock[]
+    let uses: Uses
+    var position: Dictionary<SilBlock, Int> = [:]
+
+    /// Each instruction's place in its block.
+    var index: Dictionary<SilInstruction, Int> = [:]
+
+    init(_ function: SilFunction, _ order: SilBlock[], _ initialised: InitialisedFields) {
+        self.function = function
+        self.order = order
+        uses = Uses(function)
+        position.reserveCapacity(order.count)
+        for (b, block) in order.enumerated() {
+            position[block] = b
+            initialised.shared.count(block.instructions.count)
+            for (i, instruction) in block.instructions.enumerated() {
+                index[instruction] = i
+            }
+        }
+    }
+
+    fn indexOf(_ instruction: SilInstruction) -> Int => index[instruction]!
+}
+
 /// What each function stores of its 'self', an object, on every path to
-/// its 'return', worked out once for all the functions of a module: by the
-/// function's name, and apart, the functions for which that cannot be
-/// known (the C#'s Dictionary<SilFunction, HashSet<int>?>).
+/// its 'return' (none where that cannot be known), worked out once for all
+/// the functions of a module, whichever thread asks first (the C#'s
+/// Dictionary<SilFunction, HashSet<int>?>). Only what took nothing assumed
+/// of an initialiser being worked out (InitialisedFields) is here.
+@immutable
+final class SharedFields {
+    let found: Mutex<Dictionary<String, StoredFields>> = Mutex([:])
+
+    /// The instructions, uses and blocks looked at to follow objects: what a
+    /// test bounds the work by (#1628).
+    let work: Atomic<Int> = Atomic(0)
+
+    init() { }
+
+    fn find(_ name: String) -> StoredFields? => found.withLock({ $0[name] })
+
+    fn keep(_ name: String, _ fields: Set<Int>?) {
+        found.withLock({ $0[name] = StoredFields(fields: fields) })
+    }
+
+    fn count(_ looked: Int) {
+        work.add(looked, ordering: .Relaxed)
+    }
+}
+
+/// What a function stores of its 'self': none where that cannot be known.
+struct StoredFields {
+    let fields: Set<Int>?
+}
+
+/// The initialisers one function's check has worked out that took what is
+/// assumed of one that calls itself, or are being worked out: by the
+/// function's name, and apart, those for which it cannot be known.
 final class InitialisedFields {
     var known: Dictionary<String, Set<Int>> = [:]
     var unknown: Set<String> = Set()
 
-    init() { }
+    /// Whether the walk under way took one of them.
+    var assumed: Bool = false
+
+    let shared: SharedFields
+
+    init(_ shared: SharedFields) {
+        self.shared = shared
+    }
 }

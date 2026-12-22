@@ -599,8 +599,18 @@ extension Parser {
             imports.append(parseImportDeclaration())
         }
 
+        var start = moduleDeclaration?.width ?? 0
+        for declaration in imports {
+            start += declaration.width
+        }
+
         let members = parseMembers(attributes, { pending in self.parseTopLevelMember(pending) }, .EndOfFile, .TopLevel)
         let eof = eatToken()
+        if !Parser.holdsStatements(members) {
+            reportStraySemicolons(members, start)
+            return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: members, endOfFileToken: eof)
+        }
+
         return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: Parser.topLevelBindings(members), endOfFileToken: eof)
     }
 
@@ -635,7 +645,9 @@ extension Parser {
     /// a modifier nor an attribute, and is not the terse field 'x: F32'
     /// ('outer: for' is a labelled loop). A 'let' or 'var' is parsed as a
     /// declaration here, and made a statement once the file is known to
-    /// hold statements (topLevelBindings).
+    /// hold statements (topLevelBindings). A ';' is an empty statement, and
+    /// an error where the file turns out to hold no other
+    /// (reportStraySemicolons).
     fn atTopLevelStatement() -> Bool {
         if atSoftKeywordAsValue() {
             return true
@@ -650,7 +662,7 @@ extension Parser {
             case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .ComptimeKeyword, .ConstKeyword, .LetKeyword, .VarKeyword        => return false
             case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword, .PrefixKeyword, .PostfixKeyword                         => return false
             case .ImportKeyword, .ModuleKeyword, .AtToken, .CaseKeyword, .DefaultKeyword, .ElseKeyword, .CatchKeyword, .WhereKeyword        => return false
-            case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .SemicolonToken, .BadToken, .EndOfFile                             => return false
+            case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .BadToken, .EndOfFile                                              => return false
             case let kind where SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken                                                     => return atTopLevelLabel()
             default                                                                                                                         => return true
         }
@@ -720,23 +732,46 @@ extension Parser {
         }
     }
 
-    /// A file's members, its 'let' and 'var' declarations made statements
-    /// when it holds any: the top-level bindings of a program's entry file
-    /// are locals of its 'main' (docs/01 §1.7), not globals. One with a
-    /// modifier, accessors or a ',' after it stays a declaration.
-    static fn topLevelBindings(_ members: GreenNode) -> GreenNode {
-        var holdsStatements = false
+    /// Whether a file's members hold a statement: a ';' alone makes no
+    /// file a program's.
+    static fn holdsStatements(_ members: GreenNode) -> Bool {
         for i in 0..<members.slotCount {
-            if let member = members.slot(i), member.isKind(.TopLevelStatement) {
-                holdsStatements = true
-                break
+            if let member = members.slot(i), member.isKind(.TopLevelStatement) && !Parser.isStraySemicolon(member) {
+                return true
             }
         }
 
-        if !holdsStatements {
-            return members
-        }
+        return false
+    }
 
+    /// Whether a member of a file is a ';' on its own.
+    static fn isStraySemicolon(_ member: GreenNode) -> Bool {
+        return member.isKind(.TopLevelStatement) && (member.slot(0)?.isKind(.EmptyStatement) ?? false)
+    }
+
+    /// Among declarations alone a ';' separates nothing, as among a type's
+    /// members: each is no declaration.
+    fn reportStraySemicolons(_ members: GreenNode, _ start: Int) {
+        var at = start
+        for i in 0..<members.slotCount {
+            guard let member = members.slot(i) else {
+                continue
+            }
+
+            if Parser.isStraySemicolon(member) {
+                diagnostics.error(.ERR_ExpectedDeclaration, TextSpan(start: at + member.leadingWidth, length: 1), "expected a declaration but found ';'")
+            }
+
+            at += member.width
+        }
+    }
+
+    /// The members of a file that holds statements, its 'let' and 'var'
+    /// declarations made statements too: the top-level bindings of a
+    /// program's entry file are locals of its 'main' (docs/01 §1.7), not
+    /// globals. One with a modifier, accessors or a ',' after it stays a
+    /// declaration.
+    static fn topLevelBindings(_ members: GreenNode) -> GreenNode {
         var items: GreenNode[] = []
         for i in 0..<members.slotCount {
             if let member = members.slot(i) {

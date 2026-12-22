@@ -82,7 +82,10 @@ Three consequences are deliberate and worth stating:
   parenthesise it instead.
 
 A `;` may be written explicitly to put several statements on one line. The
-formatter removes redundant ones.
+formatter removes redundant ones. One with no statement before it (after a
+block's `}`, or a second `;`) is an empty statement, in a body and at the top
+level of a file that holds statements alike. Among declarations, a type's
+members or those of a file that holds no statement, it is an error (S1008).
 
 ## 5. Keywords
 

@@ -753,6 +753,47 @@ fn anOutputCachesTagsHoldNoMoreThanItKeeps() async throws {
     expect(!(await cached(app, "/")))
 }
 
+// A cache whose reads wait at a gate, as one across a network does.
+@immutable
+final class GatedCache: DistributedCache {
+    let cache: MemoryDistributedCache = MemoryDistributedCache()
+    let gate: Channel<Int> = Channel()
+
+    init() { }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        _ = await gate.receive()
+        return try await cache.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        try await cache.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws {
+        try await cache.refresh(key)
+    }
+
+    async fn remove(_ key: String) throws {
+        try await cache.remove(key)
+    }
+}
+
+@test
+fn cacheChecksAtOneTimeDoNotMeet() async throws {
+    let cache = GatedCache()
+    let check = DistributedCacheHealthCheck(cache)
+    let first = Task.spawn { (try? await check.check())?.status }
+    let second = Task.spawn { (try? await check.check())?.status }
+    // Both have written, and wait to read; the first to read removes its own
+    // before the other reads.
+    await Task.settle()
+    await cache.gate.send(1)
+    await Task.settle()
+    await cache.gate.send(2)
+    expect(await first.value == HealthStatus.Healthy && await second.value == HealthStatus.Healthy)
+}
+
 @test(arguments: ["gzip;q=0", "gzip;Q=0", "gzip; Q=0.0, br;Q=0"])
 fn aWeightIsReadInEitherCase(_ header: String) {
     expect(ContentEncoding.preferred(header, among: ["gzip"]) == none)

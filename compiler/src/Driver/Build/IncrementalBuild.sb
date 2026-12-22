@@ -1266,12 +1266,43 @@ struct IncrementalBuild {
         }
 
         let extensions = IncrementalBuild.hash(allExtensions.joined(separator: "\n"))
-        let conformances = IncrementalBuild.conformances(extending, types)
+        // The conformances the program's extensions declare that reach each
+        // unit: of the types it can see, those it and the units it depends
+        // on declare and the standard library's (#1413).
+        let conforming = extending.contains(where: { $0.conforms })
+        var libraryTypes = Set<String>()
+        var unitTypes: Set<String>[] = []
+        if conforming {
+            for tree in standard.trees {
+                InterfaceFingerprint.addTypeWords(tree.text, to: &libraryTypes)
+            }
+
+            for unit in own {
+                unitTypes.append(InterfaceFingerprint.declaredTypeNames(unit.trees))
+            }
+        }
+
+        let libraryConformances = IncrementalBuild.conformances(extending, types, seen: libraryTypes)
+        var conformances: String[] = []
+        for k in 0..<own.count {
+            if !conforming {
+                conformances.append("none")
+                continue
+            }
+
+            var seen = libraryTypes.union(unitTypes[k])
+            for j in dependencies[k] {
+                seen.formUnion(unitTypes[j])
+            }
+
+            conformances.append(IncrementalBuild.conformances(extending, types, seen: seen))
+        }
+
         // Whether the metadata a unit writes carries field descriptors: in
         // the libraries' entries by their options (codeOptions).
         let fields = settings.fieldDescriptors ? "\nfields" : ""
-        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(conformances)\(fields)")
-        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, conformances)
+        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(libraryConformances)\(fields)")
+        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, libraryConformances)
         standard.entry = standardEntry
 
         // A dependency's entry: its source, and the entries it was compiled
@@ -1295,7 +1326,7 @@ struct IncrementalBuild {
                 }
 
                 var options = settings.forLibrary.codeOptions
-                options.append("conformances=\(conformances)")
+                options.append("conformances=\(conformances[i])")
                 var entries = [standardEntry.hash]
                 for dependency in owner.dependencies {
                     if let index = byName[dependency], let entry = own[index].entry {
@@ -1336,7 +1367,6 @@ struct IncrementalBuild {
         // conform a type, any unit may lower an extension's ('apart'), as
         // what meets the conformance. And an extension's other members, for
         // what their signatures mention.
-        let conforming = conformances != "none"
         var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, apart: Bool, module: String)[]> = [:]
         for d in 0..<own.count {
             for j in 0..<faces[d].count {
@@ -1368,9 +1398,9 @@ struct IncrementalBuild {
         for k in 0..<own.count {
             let visible = IncrementalBuild.visibleModules(facts[k], allModules)
             let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, extensionShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
             own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
-            own[k].sees = IncrementalBuild.hash("\(k == 0 ? extensions : conformances)\n\(seen)")
+            own[k].sees = IncrementalBuild.hash("\(k == 0 ? extensions : conformances[k])\n\(seen)")
         }
 
         timings?.count("declarations keyed by name", by: used)
@@ -2158,9 +2188,10 @@ struct IncrementalBuild {
         }
 
         // The standard library's entry, with its interface, for a program
-        // that conforms nothing by extension: proof that the library checks cleanly, which
-        // a fresh process then need not learn again.
-        if conformances == "none", let kept = standard.library, File.exists(kept.interfacePath) {
+        // that conforms no type of the library's by extension: proof that the
+        // library checks cleanly, which a fresh process then need not learn
+        // again.
+        if libraryConformances == "none", let kept = standard.library, File.exists(kept.interfacePath) {
             LibraryCheck.markChecked(standard.trees, program[0].options, cache.root)
         }
 
@@ -2989,11 +3020,11 @@ struct IncrementalBuild {
 
     /// The fingerprint of what of the program's extensions reaches a unit
     /// that depends on none of them (ConformingExtensions); "none" for a
-    /// program that conforms nothing by extension, so that every such program
-    /// links the same archive of the standard library. Their shape, without
+    /// program that conforms nothing the unit sees ('seen') by extension, so
+    /// that every such program links the same archive of the standard library. Their shape, without
     /// places: where it is in its file is nothing to such a unit (#921).
-    static fn conformances(_ extending: ExtensionPrint[], _ types: DeclaredTypes) -> String {
-        let shapes = ConformingExtensions.shapes(extending, types)
+    static fn conformances(_ extending: ExtensionPrint[], _ types: DeclaredTypes, seen: Set<String>) -> String {
+        let shapes = ConformingExtensions.shapes(extending, types, seen: seen)
         return shapes.isEmpty ? "none" : IncrementalBuild.hash(shapes.joined(separator: "\n"))
     }
 

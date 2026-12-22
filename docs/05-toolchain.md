@@ -2871,8 +2871,9 @@ unit's key has the shape of every extension of the units it depends on, and,
 for each member the unit names, what its signature mentions: `dot.hid()`
 lays out the `Hidden` it returns, though the unit never writes that name
 (before #995 such a unit was kept when `Hidden` changed, and read its fields
-where they had been). One kind of extension still reaches every unit, the
-standard library's included: a conformance. The metadata of a type lists the
+where they had been). One kind of extension still reaches a unit that does not
+depend on its own,
+the standard library's included: a conformance. The metadata of a type lists the
 protocols it conforms to with the functions that meet them, which is how
 `value as? any P` finds them, and each unit that makes a value of the type
 writes that metadata, the linker keeping one. So a unit that puts an `Int` in
@@ -2882,7 +2883,9 @@ that conform a type, and of those that may declare what meets a conformance,
 since an overload beside it changes its name: those of the same type, of a
 class when a class is conformed (it may inherit the member), and of what is
 not known to be a type, such as a protocol, whose extensions give its
-defaults (`ConformingExtensions`). A program that conforms nothing by an
+defaults (`ConformingExtensions`). Of those, a unit has the ones of a type it
+can see: one that it, a unit it depends on or the standard library declares
+(#1413). A program that conforms nothing by an
 extension has none, and links the standard library's archive every such
 program shares, whatever members it adds to the library's types. The body of
 a member of an extension of `Int`, or of any type the program does not
@@ -3376,9 +3379,12 @@ The key is a SHA-256 over:
 - the enabled features, and the keys of the entries it was compiled
   against: a dependency's, the standard library's and those of its own
   dependencies (the standard library depends on nothing kept);
-- and the fingerprint of the conformances the program's extensions declare,
-  which the library's types' metadata lists — none, in most programs, so
-  they all link one archive.
+- and the fingerprint of the conformances the program's extensions declare
+  of the types the library can see, its own and those of what it depends on,
+  whose metadata lists them — none, in most programs, so they all link one
+  archive. A conformance of a type of the program's own (`@derive`) is not
+  among them: the library names no such type, and stays the entry it was
+  (#1413).
 
 An entry is made in a temporary directory beside where it goes and renamed
 into place, so builds running at once and the language server see it whole

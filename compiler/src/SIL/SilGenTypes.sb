@@ -1275,16 +1275,19 @@ extension SilGen {
 
     /// The box an existential keeps a value of one type in: a subclass of
     /// 'existentialBoxRoot', so that which type it holds is the box's class
-    /// — what 'is' and 'as?' ask at run time.
-    public fn existentialBox(_ value: SilType) -> ClassType {
-        let name = "any$box$of$\(SilGen.sanitise(value.description))"
+    /// — what 'is' and 'as?' ask at run time. 'described' is the type of
+    /// the value's metadata ('metadataType'): a '@flags' enum's value is an
+    /// integer, but the box of one is no box of an 'Int' (#1652).
+    public fn existentialBox(_ described: SilType) -> ClassType {
+        let value = FlagsType.stored(described)
+        let name = "any$box$of$\(SilGen.sanitise(described.description))"
         if let existing = silModule.findType(name) as? ClassType {
             return existing
         }
 
         let made = ClassType(name)
         made.superclass = existentialBoxRoot()
-        made.typeArguments = [value]
+        made.typeArguments = [described]
         let box = silModule.addType(made)
         box.fields.append((name: "value", type: value))
         if let known = silModule.findType("any$Error"), known == value {
@@ -1294,7 +1297,7 @@ extension SilGen {
         // A cast asks for what an optional holds in a box of its own (#1386).
         if let optional = FunctionLowering.optionalOf(value) {
             optionalsHeld()
-            boxer(optional.payload)
+            boxer((described as? FlagsType)?.parts.first ?? optional.payload)
         }
 
         return box
@@ -1602,12 +1605,50 @@ extension SilGen {
 
         // An array of them, whose tables are of its elements' too.
         if let arrayType = type as? ArrayTypeSymbol {
-            if let array = loweredType as? ArrayType, let of = metadataType(arrayType.elementType, array.element) as? FlagsType {
-                return ArrayType(of)
+            if let array = loweredType as? ArrayType {
+                let of = metadataType(arrayType.elementType, array.element)
+                return of == array.element ? loweredType : ArrayType(of)
             }
 
-            if let slice = loweredType as? SliceType, let of = metadataType(arrayType.elementType, slice.element) as? FlagsType {
-                return SliceType(of)
+            if let slice = loweredType as? SliceType {
+                let of = metadataType(arrayType.elementType, slice.element)
+                return of == slice.element ? loweredType : SliceType(of)
+            }
+        }
+
+        // An optional of one, and a union that may hold one (#1652).
+        if let optionalType = type as? OptionalTypeSymbol, let optional = FunctionLowering.optionalOf(loweredType) {
+            let of = metadataType(optionalType.underlyingType, optional.payload)
+            return of == optional.payload ? loweredType : FlagsType(TypeMetadata.displayName(of) + "?", loweredType, [of])
+        }
+
+        if let unionType = StructuralUnionTypeSymbol.of(type), let enumType = loweredType as? EnumType, TypeMetadata.isStructuralUnion(enumType) {
+            // One that holds itself, 'Json = Int | Json[]', is described as it
+            // is lowered: what it holds has no end to write out.
+            if describedUnions.contains(enumType) {
+                unionsInThemselves.insert(enumType)
+                return loweredType
+            }
+
+            describedUnions.insert(enumType)
+            defer {
+                describedUnions.remove(enumType)
+            }
+
+            var parts: SilType[] = []
+            var holdsOne = false
+            for each in enumType.cases {
+                guard let payload = each.payload, let member = unionType.cases.first(where: { self.lower($0).map({ $0 == payload }) ?? false }) else {
+                    return loweredType
+                }
+
+                let of = metadataType(member, payload)
+                holdsOne = holdsOne || of != payload
+                parts.append(of)
+            }
+
+            if holdsOne && !unionsInThemselves.contains(enumType) {
+                return FlagsType(parts.map({ TypeMetadata.displayName($0) }).joined(separator: " | "), loweredType, parts)
             }
         }
 

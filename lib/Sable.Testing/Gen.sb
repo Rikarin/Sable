@@ -189,23 +189,36 @@ extension Gen where T: FixedWidthInteger {
     public static fn number(in range: ClosedRange<T>) -> Gen<T> {
         let least = range.lowerBound
         let greatest = range.upperBound
-        // How far the simplest is from each end, as unsigned numbers are.
+        // How far the simplest is from each end, in the type's own bits: from 0
+        // to its least number is a distance that it holds as a negative one.
+        let bits = U128.max >> U128(128 - T.bitWidth)
         let simplest = least > T.zero ? least : greatest < T.zero ? greatest : T.zero
-        let above = U128.truncating(greatest.wrappingSub(simplest))
-        let below = U128.truncating(simplest.wrappingSub(least))
+        let above = U128.truncating(greatest.wrappingSub(simplest)) & bits
+        let below = U128.truncating(simplest.wrappingSub(least)) & bits
         return Gen((choices) => {
             // Over it, and then under: as likely as there are more of them.
             let under = below > 0 && (above == 0 || choices.draw(upTo: 1) == 1)
-            let room = U64.truncating(under ? below : above)
-            let offset = T.truncating(U128(arbitraryBits(choices, upTo: room)))
+            let offset = T.truncating(arbitraryDistance(choices, upTo: under ? below : above))
             return under ? simplest.wrappingSub(offset) : simplest.wrappingAdd(offset)
         })
     }
 }
 
+// Any of the numbers to the limit, the limit itself now and then: past 64
+// bits, those above them first.
+fn arbitraryDistance(_ choices: Choices, upTo limit: U128) -> U128 {
+    let most = U64.truncating(limit >> 64)
+    if most == 0 {
+        return U128(arbitraryBits(choices, upTo: .truncating(limit)))
+    }
+
+    let high = arbitraryBits(choices, upTo: most)
+    return U128(high) << 64 | U128(arbitraryBits(choices, upTo: high == most ? .truncating(limit) : .max))
+}
+
 extension Gen where T: FloatingPoint {
     /// Numbers of the range, its lower end the simplest, and its ends among
-    /// them.
+    /// them; between infinite ends, the finite numbers.
     ///
     /// ```sable
     /// forAll(Gen.float(in: 0.0...1.0)) { x in expect(x * x <= x) }
@@ -214,12 +227,21 @@ extension Gen where T: FloatingPoint {
     public static fn float(in range: ClosedRange<T>) -> Gen<T> {
         let least = range.lowerBound
         let greatest = range.upperBound
-        let length = greatest - least
+        // The ends of what is between them, which are finite.
+        let low = least > -T.greatestFiniteMagnitude ? least : -T.greatestFiniteMagnitude
+        let high = greatest < T.greatestFiniteMagnitude ? greatest : T.greatestFiniteMagnitude
+        let length = high - low
         let steps: U64 = 1 << 53
         return Gen((choices) => {
-            let part = T.rounding(wideValue: F64(arbitraryBits(choices, upTo: steps)) / F64(steps))
-            let value = least + length * part
-            return value < greatest ? value : greatest
+            let step = arbitraryBits(choices, upTo: steps)
+            if step == 0 || step == steps {
+                return step == 0 ? least : greatest
+            }
+
+            let part = T.rounding(wideValue: F64(step) / F64(steps))
+            // A length past the greatest number is none: a part of each end.
+            let value = length.isFinite ? low + length * part : low * T.rounding(wideValue: F64(steps - step) / F64(steps)) + high * part
+            return value < low ? low : value < high ? value : high
         })
     }
 }

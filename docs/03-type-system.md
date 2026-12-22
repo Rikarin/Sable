@@ -50,8 +50,11 @@ That is so wherever the box is made: in generic code with `T` the union, in
 code compiled once for every type (docs/06 §6.2), and in another unit or
 package, as the code that asks the box cannot know which type was written
 where it was made. Only the value itself is so: an array, a tuple or an
-optional of unions is boxed as the type it is (a boxed `(Int | String)?` is
-no `Int`, as a boxed `Int?` is none).
+optional of unions is boxed as the type it is. A box holding an optional keeps
+it, so `type(of:)` one is `Int?`, but `is`, `as?`, `as!` and the patterns ask
+the optional first and then what it holds, at any depth: a boxed `(3 as Int?)`
+or `(3 as (Int | String)?)` is an `Int`, and a boxed `none` is not
+(SYNTAX.md §16, "Casts and tests").
 
 The other way, a value is one of a union where it is one of the union's
 types: `x is (Int | String)`, `x as? (Int | String)` and the patterns ask an

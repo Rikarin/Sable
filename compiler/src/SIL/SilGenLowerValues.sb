@@ -322,8 +322,12 @@ extension FunctionLowering {
     /// here not to be a class, and of an existential's box, an 'any Error' or
     /// a value only its metadata knows, whether its dynamic type is a class.
     fn objectTest(_ test: BoundTypeTest) -> SilValue? {
+        if isExistential(test.operand.type) {
+            return existentialTest(test)
+        }
+
         let known = sub(test.operand.type)
-        let held = isExistential(test.operand.type) || isAnyError(test.operand.type)
+        let held = isAnyError(test.operand.type)
         let opaque = isOpaqueHere(test.operand.type)
         if !held && !opaque {
             if known is TypeParameterSymbol {
@@ -339,7 +343,7 @@ extension FunctionLowering {
 
         var metadata: SilValue
         if held {
-            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [boxHolding(value)]))
+            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [value]))
         } else {
             guard let opaqueMetadata = metadataOf(known) else {
                 end(value)
@@ -355,8 +359,9 @@ extension FunctionLowering {
     }
 
     /// 'x is Named', 'x is Name' of a value only its metadata knows: of an
-    /// optional, at any depth, whether what it holds is one, none not, as
-    /// 'x as? Named' asks; of any other, whether its dynamic type is one.
+    /// optional, at any depth, and of an existential, which may hold one
+    /// (#1386), whether what it holds is one, none not, as 'x as? Named'
+    /// asks; of any other, whether its dynamic type is one.
     fn opaqueTest(_ test: BoundTypeTest, _ metadata: SilValue, _ wanted: SilType) -> SilValue? {
         guard let value = borrow(test.operand), let opaque = value.type as? OpaqueType else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
@@ -368,7 +373,8 @@ extension FunctionLowering {
         let answer = after.addArgument(.bool)
         let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
         let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
-        jump(CondBranchInst(optional, held, [], plain, []))
+        let existential = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Existential.value))]))
+        jump(CondBranchInst(emit(BuiltinInst("or_Bool", .bool, [optional, existential])), held, [], plain, []))
 
         current = held
         generator.erasesAny()

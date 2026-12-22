@@ -844,8 +844,10 @@ extension SilGen {
     /// what the box holds ('registryCast'); an instance of a generic
     /// protocol, whose slots may be variant, has each type of the program
     /// that conforms tried in turn instead, the first the box holds given
-    /// Q's witnesses for it. Made once per type, the same in every unit of a
-    /// program, since every unit sees every declaration.
+    /// Q's witnesses for it. Of a box that holds an optional, what that holds
+    /// is asked next, 'none' none ('looksInOptionals', #1386). Made once per
+    /// type, the same in every unit of a program, since every unit sees every
+    /// declaration.
     public fn existentialCast(_ target: TypeSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
         guard let wanted = lower(target), let optional = lower(OptionalTypeSymbol(target)) as? EnumType else {
             return none
@@ -861,6 +863,12 @@ extension SilGen {
         let cast = SilFunction(name, type)
         let entry = cast.addBlock()
         let box = entry.addArgument(root)
+        if ClassBound.isAnyObjectProtocol(target) {
+            heldObjectCast(cast, entry, box, optional)
+            _ = silModule.add(cast)
+            return (name: name, type: type)
+        }
+
         if target.equals(core.anyError) || wanted == anyErrorType() {
             heldErrorCast(entry, box, optional, at)
             madeBoxCast(cast, target, at)
@@ -1102,5 +1110,90 @@ extension SilGen {
         } else if silModule.unit != none {
             _ = existentialBox(anyErrorType())
         }
+
+        if silModule.holdsOptionals || silModule.unit != none {
+            looksInOptionals(cast)
+        }
+    }
+
+    /// 'x as? AnyObject' of an existential's box: the object it holds, or
+    /// the object an optional it holds does, where that is one.
+    fn heldObjectCast(_ cast: SilFunction, _ entry: SilBlock, _ box: SilValue, _ optional: EnumType) {
+        let metadata = entry.append(BuiltinInst("box_dynamic_type", .metadata, [box]))
+        let kind = entry.append(BuiltinInst("metadata_kind", .int, [metadata]))
+        let isClass = entry.append(BuiltinInst("cmp_eq_Int", .bool, [kind, entry.append(IntegerLiteralInst(.int, MetadataKind.Class.value))]))
+        let isObject = entry.append(BuiltinInst("metadata_equal", .bool, [metadata, entry.append(MetadataInst(.object))]))
+        let yes = cast.addBlock()
+        let no = cast.addBlock()
+        _ = entry.append(CondBranchInst(entry.append(BuiltinInst("or_Bool", .bool, [isClass, isObject])), yes, [], no, []))
+        let object = yes.append(BuiltinInst("opaque_copy_as", .object, [yes.append(BuiltinInst("box_held", SilGen.heldValue, [box]))]))
+        _ = yes.append(ReturnInst(yes.append(EnumInst(optional, optional.caseIndex("Some"), object))))
+        asksUnwrapped(cast, no, box, optional)
+    }
+
+    /// An existential may hold an optional from now on (#1386): every cast
+    /// function made, and each made later, looks in it.
+    fn optionalsHeld() {
+        if silModule.holdsOptionals {
+            return
+        }
+
+        silModule.holdsOptionals = true
+        if silModule.unit == none {
+            for each in boxCasts {
+                looksInOptionals(each.function)
+            }
+        }
+    }
+
+    /// Has a cast function that finds what the box holds is not asked for
+    /// ask what that holds, where it is an optional: 'x as? Int' of an 'any
+    /// Any' made of an 'Int?' (#1386). The optional itself is asked first,
+    /// so 'x as? Int?' gives it as it is.
+    fn looksInOptionals(_ cast: SilFunction) {
+        guard let optional = cast.type.result as? EnumType else {
+            return
+        }
+
+        let box = cast.blocks[0].arguments[0]
+        var returning: (block: SilBlock, value: SilValue)[] = []
+        for block in cast.blocks {
+            // One that gives some, or none for good, asks nothing more.
+            if let last = block.instructions.last as? ReturnInst, let value = last.value, !(value is EnumInst) {
+                returning.append((block: block, value: value))
+            }
+        }
+
+        let someIndex = optional.caseIndex("Some")
+        for each in returning {
+            let one = cast.addBlock()
+            let other = cast.addBlock()
+            _ = FunctionLowering.payload(one, optional.cases[someIndex].payload)
+            each.block.instructions.removeLast()
+            _ = each.block.append(SwitchEnumInst(each.value, [(caseIndex: someIndex, target: one)], other))
+            _ = one.append(ReturnInst(each.value))
+            if !optional.isTrivial {
+                _ = other.append(DestroyValueInst(each.value))
+            }
+
+            asksUnwrapped(cast, other, box, optional)
+        }
+    }
+
+    /// The end of a cast function that has found nothing in the box itself:
+    /// itself asked of the box of what an optional the box holds does, or
+    /// none.
+    fn asksUnwrapped(_ cast: SilFunction, _ block: SilBlock, _ box: SilValue, _ optional: EnumType) {
+        let boxes = optionalBoxRoot()
+        let unwrapped = block.append(BuiltinInst("box_unwrapped", boxes, [box]))
+        let present = cast.addBlock()
+        let absent = cast.addBlock()
+        let held = FunctionLowering.payload(present, existentialBoxRoot())
+        _ = block.append(SwitchEnumInst(unwrapped, [(caseIndex: boxes.caseIndex("Some"), target: present)], absent))
+        let found = present.append(ApplyInst(present.append(FunctionRefInst(cast.name, cast.type)), optional, [held]))
+        _ = present.append(DestroyValueInst(unwrapped))
+        _ = present.append(ReturnInst(found))
+        _ = absent.append(DestroyValueInst(unwrapped))
+        _ = absent.append(ReturnInst(absent.append(EnumInst(optional, optional.caseIndex("None"), none))))
     }
 }

@@ -2282,6 +2282,12 @@ true (S3240 warns).
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 
+Of an existential that holds an optional they ask first whether that optional is
+one, and then, at any depth, of the value it holds: of `let x: any Any = (3 as
+Int?)`, `x is Int?`, `x is Int` and `x is Comparable` are true and `x as?
+Int` is `3`; of `(none as Int?)`, only `x is Int?` is. `type(of: x)` stays
+`Int?`.
+
 Of a structural union they ask the same of the value it holds, whichever case
 that is: of an `Int | Dog | Cat`, `u as? Cat`, `u is Animal`, `u as? any Named`
 for the cases that conform, and `u as? (Dog | Int)` for a narrower union.

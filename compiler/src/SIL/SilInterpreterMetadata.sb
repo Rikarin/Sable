@@ -960,7 +960,49 @@ extension SilInterpreter {
             }
         }
 
+        // What an optional the box holds does, asked in turn (#1386).
+        if !result, let opened = try unwrappedBox(box, depth), let within = opened as? HeapObject {
+            result = try castOpened(within, to, place, depth)
+            try release(within.type, within, depth)
+        }
+
         return result
+    }
+
+    /// What the optional a box holds does, in a box of its own, or none:
+    /// the runtime's 'sable_box_unwrapped' (#1386).
+    fn unwrappedBox(_ outer: HeapObject, _ depth: Int) throws(SilTrap) -> AnyValue {
+        let box = try SilInterpreter.boxInnermost(outer)
+        let type = box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type
+        guard metadataOf(type).described.kind == .Optional, let optional = type as? EnumType, let present = optional.cases.firstIndex(where: { $0.name == "Some" }),
+            let wrapped = optional.cases[present].payload, let value = box.fields[0] as? EnumValue else {
+            return none
+        }
+
+        if value.caseIndex == present {
+            try retain(wrapped, value.payload)
+            let boxed = try boxedOpaque(value.payload, metadataOf(wrapped), depth)
+
+            // Of an existential made of another instance's (#1399), that one's box.
+            guard let given = boxed as? HeapObject else {
+                return boxed
+            }
+
+            let inner = try SilInterpreter.boxInnermost(given)
+            if inner !== given {
+                try retain(inner.type, inner)
+                try release(given.type, given, depth)
+            }
+
+            return inner
+        }
+
+        // 'none' of an 'Int??' is an 'Int?' too, 'none' of it.
+        guard metadataOf(wrapped).described.kind == .Optional, let inner = wrapped as? EnumType, let absent = inner.cases.firstIndex(where: { $0.name == "None" }) else {
+            return none
+        }
+
+        return try boxedOpaque(EnumValue(absent, none), metadataOf(wrapped), depth)
     }
 
     /// The object a value is as an 'any Error', or none where its type does
@@ -1430,6 +1472,15 @@ extension SilInterpreter {
                 }
 
                 return Answer(EnumValue(result.caseIndex("Some"), try boxedOpaque(value, type, depth)))
+            }
+
+            case "box_unwrapped" => {
+                let result = builtin.type as! EnumType
+                if let held = try unwrappedBox(try SilInterpreter.alive(operands[0]! as! HeapObject), depth) {
+                    return Answer(EnumValue(result.caseIndex("Some"), held))
+                }
+
+                return Answer(EnumValue(result.caseIndex("None"), none))
             }
 
             case "existential_cast" => {

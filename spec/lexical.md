@@ -38,7 +38,11 @@ is one character. Identifiers are compared after NFC normalisation, so
 conventional for "unused" but carries no special meaning except that `_`
 alone is the wildcard and is not an identifier.
 
-Escaped identifiers for keyword collisions: `` `class` ``, `` `match` ``.
+Escaped identifiers for keyword collisions: `` `class` ``, `` `match` ``. The
+backticks are not part of the name: `` `size` `` and `size` are one name,
+wherever it is declared or used (a type, a function, a case, a variable, a
+property, a parameter, a label), and a message and `sable doc` write them only
+where the name needs them.
 
 ## 4. Statement terminators (the newline rule)
 

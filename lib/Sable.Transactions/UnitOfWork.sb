@@ -13,7 +13,10 @@ import Sable.Concurrency
 /// `commit` runs the changes in the order registered, in a `Required`
 /// scope: in the transaction current, if any, and with it current, so what
 /// they open enlists in it. Where one throws, or the transaction rolls
-/// back after, the changes made are undone, the last first.
+/// back after, the changes made are undone, the last first. Rolled back
+/// while a change is being made (a scope's timeout, `rollback()` from
+/// another task), that change is undone as it comes back, and those after
+/// it are not made.
 ///
 /// ```sable
 /// let saved = Mutex<String[]>([])
@@ -56,7 +59,9 @@ public final class UnitOfWork: Sendable {
     /// Makes the changes that wait, in a `Required` transaction scope, and
     /// clears them: those made are undone if one throws, which is thrown,
     /// or if the transaction rolls back. Joining a transaction, the changes
-    /// are made now and kept or undone as it ends.
+    /// are made now and kept or undone as it ends. Throws
+    /// `TransactionError.Aborted` where the transaction rolls back
+    /// meanwhile, once the change being made then is undone.
     public fn commit() async throws {
         let changes = pending.withLock { (p: inout Change[]) in
             let taken = p
@@ -70,10 +75,18 @@ public final class UnitOfWork: Sendable {
 
         try await Transaction.scope(.Required) {
             let made = UndoLog()
-            try Transaction.current!.enlist(made)
+            let transaction = Transaction.current!
+            try transaction.enlist(made)
             for change in changes {
+                if transaction.status == .Aborted {
+                    try transaction.checkActive()
+                }
+
                 try await change.make()
-                made.add(change)
+                if !made.add(change) {
+                    await change.undo()
+                    try transaction.checkActive()
+                }
             }
         }
     }
@@ -92,17 +105,27 @@ final class Change: Sendable {
 }
 
 // The undoing of the changes a unit of work has made, in its transaction:
-// run, the last first, if it rolls back; dropped if it commits.
+// run, the last first, if it rolls back; dropped if it commits. Once it
+// has rolled back it takes no more, as nothing would undo them: none.
 @immutable
 final class UndoLog: TransactionResource {
-    let made: Mutex<Change[]>
+    let made: Mutex<Change[]?>
 
     init() {
         made = Mutex([])
     }
 
-    fn add(_ change: Change) {
-        made.withLock { $0.append(change) }
+    // The change kept, to be undone; false once rolled back, when it is the
+    // caller's to undo.
+    fn add(_ change: Change) -> Bool {
+        return made.withLock { (m: inout Change[]?) in
+            if m == none {
+                return false
+            }
+
+            m!.append(change)
+            return true
+        }
     }
 
     fn prepare() async throws -> PrepareVote {
@@ -114,9 +137,9 @@ final class UndoLog: TransactionResource {
     }
 
     fn rollback() async {
-        let taken = made.withLock { (m: inout Change[]) in
-            let all = m
-            m = []
+        let taken = made.withLock { (m: inout Change[]?) in
+            let all = m ?? []
+            m = none
             return all
         }
 

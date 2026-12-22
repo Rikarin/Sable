@@ -4440,7 +4440,9 @@ that commits across every resource enlisted in it, or across none.
 - **`UnitOfWork`** gathers changes, each the work that makes it and the
   work that undoes it, and makes them in order in a `Required` scope on
   `commit()`; where one throws, or the transaction rolls back after, those
-  made are undone, the last first. A change made through an enlisted
+  made are undone, the last first; one being made as the transaction rolls
+  back (its timeout, say) is undone as it comes back, and no more are made.
+  A change made through an enlisted
   resource needs no undo; one made where there is no transaction (a file,
   a service) does.
 - **The tier is core.** System.Transactions is the BCL's, and the data

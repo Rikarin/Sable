@@ -2208,6 +2208,84 @@ public struct ConformanceChecker {
             return "it is 'mutating', and the requirement is not"
         }
 
+        return candidate.typeParameters.isEmpty ? none : ConformanceChecker.asksMore(requirement, candidate, proto, arguments, route, view)
+    }
+
+    /// What a generic witness asks of its type parameters that the
+    /// requirement does not say of its own, so that a call through the
+    /// protocol may give one that is not so; none where it asks the same or
+    /// less.
+    static fn asksMore(
+        _ requirement: FunctionSymbol,
+        _ candidate: FunctionSymbol,
+        _ proto: NamedTypeSymbol,
+        _ arguments: TypeSubstitution,
+        _ route: ConformanceRoute,
+        _ view: TypeSubstitution
+    ) -> String? {
+        // Parameters that stand for either's, held to what the requirement says.
+        var wanted: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var given: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var standIns: TypeParameterSymbol[] = []
+        for i in 0..<requirement.typeParameters.count {
+            let parameter = requirement.typeParameters[i]
+            let standIn = TypeParameterSymbol(candidate.typeParameters[i].name, requirement, none, i)
+            standIn.allowsNoncopyable = parameter.allowsNoncopyable
+            standIn.valueType = parameter.valueType
+            standIns.append(standIn)
+            wanted[parameter] = standIn
+            given[candidate.typeParameters[i]] = standIn
+        }
+
+        let required = TypeSubstitution(wanted)
+        let asked = TypeSubstitution(given)
+        let expected = { (type: TypeSymbol) in
+            route.pinned.apply(ConformanceChecker.expectedType(type, required, arguments, proto, route.giver))
+        }
+
+        let actual = { (type: TypeSymbol) in
+            route.pinned.apply(asked.apply(ConformanceChecker.actualType(type, candidate, view, route.giver)))
+        }
+
+        for i in 0..<standIns.count {
+            standIns[i].constraints = requirement.typeParameters[i].constraints.map(expected)
+        }
+
+        var same = TypeEquivalence.requirementsOf(route.within)
+        same.append(contentsOf: requirement.sameTypeRequirements.map({ SameTypeRequirement(expected($0.left), expected($0.right)) }))
+        var conformances = TypeEquivalence.conformanceRequirementsOf(route.within)
+        conformances.append(contentsOf: requirement.conformanceRequirements.map({ ConformanceRequirement(expected($0.subject), expected($0.constraint)) }))
+        let known = TypeEquivalence.forRequirements(same, conformances)
+
+        let more = { (condition: String) in "it asks '\(condition)', and the requirement does not" }
+        for i in 0..<standIns.count {
+            let parameter = candidate.typeParameters[i]
+            let standIn = standIns[i]
+            if (parameter.valueType == none) != (standIn.valueType == none) {
+                return ""
+            }
+
+            if let value = parameter.valueType, let wantedValue = standIn.valueType, !value.equals(wantedValue) {
+                return more("\(parameter.name): \(value.toDisplayString())")
+            }
+
+            if standIn.allowsNoncopyable && !parameter.allowsNoncopyable {
+                return more("\(parameter.name): Copyable")
+            }
+
+            for constraint in parameter.constraints where !Conversions.satisfies(known.canonical(standIn), actual(constraint), known) {
+                return more("\(parameter.name): \(constraint.toDisplayString())")
+            }
+        }
+
+        for condition in candidate.sameTypeRequirements where !known.areSame(actual(condition.left), actual(condition.right)) {
+            return more("\(condition.left.toDisplayString()) == \(condition.right.toDisplayString())")
+        }
+
+        for condition in candidate.conformanceRequirements where !Conversions.satisfies(known.canonical(actual(condition.subject)), actual(condition.constraint), known) {
+            return more("\(condition.subject.toDisplayString()): \(condition.constraint.toDisplayString())")
+        }
+
         return none
     }
 

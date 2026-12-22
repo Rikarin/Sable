@@ -132,6 +132,11 @@ conformance is of. The checker and the code generator ask one rule
 - it does nothing the requirement does not say: it is not `mutating`, `async`
   or `throws` for one that is none of these. The other way round is fine: a
   member that does not change the value meets a `mutating` requirement;
+- it asks no more of its type parameters than the requirement does of its
+  own: `fn f<T: Equatable>(_ x: T)` does not meet `fn f<T>(_ x: T)`, which may
+  be called with a `T` that is not `Equatable`, and nor does one with a `where`
+  condition that does not follow from the requirement's. One that asks less
+  does;
 - every type the conformance covers has it. A member of `extension W where T:
   Sized` meets no requirement of `extension W: Named`, which is of a `W` of
   anything, though some have it. It does meet one of `extension W: Named where

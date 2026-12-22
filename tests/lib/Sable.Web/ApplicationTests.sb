@@ -7,6 +7,7 @@ module ApplicationTests
 
 import Sable.Concurrency
 import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
@@ -454,4 +455,33 @@ fn createdWritesItsBodyAsJsonDoes() async throws {
     let app = WebApplication()
     app.post("/") { () in TypedResults.created("/x", JsonBody(F64.nan)) }
     expect((await app.handle(HttpServerRequest(.post, "/"))).status == .internalServerError)
+}
+
+// Where the machine has no IPv6 (a container's, say), every address is every
+// one of IPv4's (#1657); and the log says which it is.
+@test(arguments: ["*", "+", "[::]"])
+fn everyAddressIsListenedOnWithIpv6OrWithoutAndLogged(_ host: String) async throws {
+    try skip(if: Platform.os == "wasi", "WASI's sockets have no dual stack")
+    let six = try? TcpListener.bind(SocketAddress(.v6Any, port: 0), dualStack: true)
+    six?.close()
+    let sink = InMemoryLogSink()
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    builder.host.logging.sinks = [sink]
+    builder.host.configuration.addValues(["Urls": "http://\(host):0"])
+    let app = try await builder.build()
+    app.get("/") { () in "here" }
+    let answered = Promise<Bool, Never>()
+    _ = app.host!.lifetime.started.register {
+        _ = Task.detached {
+            answered.succeed(await answers(app, "127.0.0.1"))
+            app.stop()
+        }
+    }
+
+    try await app.run()
+    expect(await answered.value())
+    let at = (six == none ? "0.0.0.0" : "[::]") + ":\(app.ports[0])"
+    let lines = sink.records.filter { $0.message == "listening" }
+    expect(lines.count == 1 && "\(lines[0].field("address") ?? "none")" == at, "\(lines)")
 }

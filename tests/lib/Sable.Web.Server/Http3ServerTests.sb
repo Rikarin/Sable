@@ -160,13 +160,13 @@ fn http3NeedsCertificates() async {
 
 /// A raw client of QUIC: its connection, and its control stream with
 /// SETTINGS sent unless told otherwise.
-fn rawHttp3(_ port: Int, _ pki: TestPki) async throws -> QuicConnection {
+fn rawHttp3(_ port: Int, _ pki: TestPki, at address: IpAddress = .v4Loopback) async throws -> QuicConnection {
     var options = QuicClientOptions(tls: pki.clientOptions(["h3"]))
     options.connection.maxInboundUnidirectionalStreams = 10
     // A server's close that comes late is not waited for the default 30 s:
     // `isEnded` tells the server's close from the idle timeout's.
     options.connection.idleTimeout = .seconds(5)
-    return try await .connect(to: SocketAddress(.v4Loopback, port: port), host: "localhost", options: options)
+    return try await .connect(to: SocketAddress(address, port: port), host: "localhost", options: options)
 }
 
 @test
@@ -1076,4 +1076,66 @@ fn aResponsesBodyClosedBeforeItsEndIsCutOff(_ version: HttpVersion) async throws
     expect(got == none)
     connections.closeConnections()
     await running.stop()
+}
+
+// Every address, on a machine with IPv6, without it or with it turned off
+// (#1657): the address says which, and clients of each family the machine
+// has are answered, over TCP and over QUIC.
+@test(arguments: [HttpProtocols.all, .http3Only, .http1AndHttp2], timeout: .seconds(60))
+fn anEndpointOfEveryAddressListensWithIpv6OrWithout(_ protocols: HttpProtocols) async throws {
+    let six = try? TcpListener.bind(SocketAddress(.v6Any, port: 0), dualStack: true)
+    six?.close()
+    let pki = TestPki()
+    var options = HttpServerOptions()
+    var endpoint = ServerEndpoint.any(port: 0).tls(pki.serverOptions())
+    endpoint.protocols = protocols
+    options.endpoints = [endpoint]
+    let running = await start(options) { request in text("\(request.version)") }
+    guard case .Tcp(let address) = running.server.addresses[0] else {
+        fail("no TCP address")
+        return
+    }
+
+    expect(address.ip == (six == none ? IpAddress.v4Any : .v6Any) && address.port > 0, "\(address)")
+    let connections = pki.trustingHandler()
+    // Turned off, IPv6 has its every address, but no loopback's.
+    let loopback = try? TcpListener.bind(SocketAddress(.v6Loopback, port: 0))
+    loopback?.close()
+    if protocols.http3 {
+        for at in loopback == none ? [IpAddress.v4Loopback] : [.v4Loopback, .v6Loopback] {
+            let quic = try await rawHttp3(address.port, pki, at: at)
+            await quic.close(errorCode: 0)
+        }
+    }
+
+    if protocols.http2 {
+        expect(try await HttpClient(connections).getText("https://localhost:\(address.port)/") == "HTTP/2")
+    }
+
+    connections.closeConnections()
+    await running.stop()
+}
+
+// One in use is an error still, not a reason for another.
+@test(arguments: [HttpProtocols.http3Only, .http1AndHttp2])
+fn anEndpointOfEveryAddressInUseIsAnError(_ protocols: HttpProtocols) async throws {
+    let family = (try? UdpSocket.bind(SocketAddress(.v6Any, port: 0))) == none ? IpAddress.v4Any : .v6Any
+    let udp = protocols.http3 ? try UdpSocket.bind(SocketAddress(family, port: 0)) : none
+    let tcp = protocols.http3 ? none : try TcpListener.bind(SocketAddress(family, port: 0), dualStack: family == .v6Any)
+    var options = HttpServerOptions()
+    var endpoint = ServerEndpoint.any(port: udp?.localAddress.port ?? tcp!.port).tls(TestPki().serverOptions())
+    endpoint.protocols = protocols
+    options.endpoints = [endpoint]
+    let server = HttpServer(options: options) { request in text("ok") }
+    do {
+        try await server.start(cancellation: .never)
+        expect(false, "it listens at \(server.addresses)")
+    } catch {
+        if case .AddressInUse(_)? = error as? IoError { } else {
+            expect(false, "\(error)")
+        }
+    }
+
+    udp?.close()
+    tcp?.close()
 }

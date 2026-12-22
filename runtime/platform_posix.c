@@ -2895,12 +2895,16 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
             break;
         case NET_OPTION_BROADCAST: done = socket_set(fd, SOL_SOCKET, SO_BROADCAST, number); break;
         case NET_OPTION_DONT_FRAGMENT:
+            // IPv4's option on a dual-stack socket too, for its IPv4
+            // datagrams; an IPv6-only one may refuse it.
 #if defined(__linux__)
-            done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_DONTFRAG, number != 0)
-                       : socket_set(fd, IPPROTO_IP, IP_MTU_DISCOVER, number != 0 ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT);
+            done = socket_set(fd, IPPROTO_IP, IP_MTU_DISCOVER, number != 0 ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT);
 #else
-            done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_DONTFRAG, number != 0) : socket_set(fd, IPPROTO_IP, IP_DONTFRAG, number != 0);
+            done = socket_set(fd, IPPROTO_IP, IP_DONTFRAG, number != 0);
 #endif
+            if (six) {
+                done = socket_set(fd, IPPROTO_IPV6, IPV6_DONTFRAG, number != 0);
+            }
             break;
         case NET_OPTION_HEADER_INCLUDED: done = !six && socket_set(fd, IPPROTO_IP, IP_HDRINCL, number != 0); errno = six ? EINVAL : errno; break;
         case NET_OPTION_ECN:

@@ -496,6 +496,8 @@ def cleaned(data, directory):
     for path in dict.fromkeys([os.path.realpath(directory), directory]):
         text = text.replace(path, "{case}").replace(path.replace("\\", "/"), "{case}")
     text = text.replace(ROOT, "{root}").replace(ROOT.replace("\\", "/"), "{root}")
+    # The port the system chose for a web server, in the line that logs it.
+    text = LISTENING.sub(r"\1{port}", text)
     # A path under them as Windows writes it, with '\': as the others do.
     return SEPARATED.sub(lambda m: m.group(1) + m.group(2).replace("\\", "/"), text)
 
@@ -1317,6 +1319,7 @@ def target_problem(triple, links=False):
     return f"'{compiler}' cannot build for it: {error}"
 
 
+LISTENING = re.compile(r"(\bSable\.Web: listening address=\S*:)\d+\b")
 SEPARATED = re.compile(r"(\{case\}|\{root\})((?:[\\/][^\s\\/:'\"`]+)*\\[^\s\\:'\"`]+(?:[\\/][^\s\\/:'\"`]+)*)")
 
 

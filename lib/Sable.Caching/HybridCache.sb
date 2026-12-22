@@ -15,6 +15,11 @@ import Sable.Time
 /// whoever reads it next, here or elsewhere. What another process removes
 /// is gone from this one's memory when the entry's memory expiration comes.
 ///
+/// What is being made while its key is removed or set, or one of its tags
+/// removed, was made of what was there before: those who asked for it
+/// before get it, and it is not kept, so that whoever asks after a removal
+/// returned gets what is made after it.
+///
 /// ```sable
 /// let cache = HybridCache(distributed: MemoryDistributedCache())
 /// let made = Atomic(0)
@@ -102,41 +107,58 @@ public final class HybridCache {
         }
 
         do {
-            let entry = try await read(key, tags, options, make)
-            landed(key)
+            let entry = try await read(key, flight, tags, options, make)
+            landed(key, flight)
             flight.succeed(entry)
             return entry.value as! T
         } catch {
-            landed(key)
+            landed(key, flight)
             flight.fail(error)
             throw error
         }
     }
 
     // The distributed cache's, or made and set: the flight's own work.
-    async fn read<T: Serializable & Sendable>(_ key: String, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) throws -> HybridEntry {
+    async fn read<T: Serializable & Sendable>(_ key: String, _ flight: Promise<HybridEntry, any Error>, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) throws -> HybridEntry {
         if let distributed = distributed {
             if let bytes = try await distributed.get(key) {
                 if let entry = try await decoded(bytes, T.self) {
-                    local.set(key, entry, options: localOptions)
+                    if isCurrent(key, flight) {
+                        local.set(key, entry, options: localOptions)
+                        if !isCurrent(key, flight) {
+                            local.remove(key)
+                        }
+                    }
+
                     return entry
                 }
             }
         }
 
+        // The tags as they are before it is made: one removed meanwhile
+        // makes it old.
+        let generations = tags.map { generation($0) }.toArray()
         let value = try await make()
-        let entry = HybridEntry(value: value, tags: tags, generations: tags.map { generation($0) }.toArray())
-        try await set(key, entry, value, options)
+        let entry = HybridEntry(value: value, tags: tags, generations: generations)
+        if isCurrent(key, flight) {
+            try await put(key, entry, value, options)
+            // Removed as it was being set, it may have been set after.
+            if !isCurrent(key, flight) {
+                try await drop(key)
+            }
+        }
+
         return entry
     }
 
     /// Sets the key's value in both, with the tags.
     public async fn set<T: Serializable & Sendable>(_ key: String, _ value: T, tags: String[] = [], options: CacheEntryOptions? = none) throws {
         let entry = HybridEntry(value: value, tags: tags, generations: tags.map { generation($0) }.toArray())
-        try await set(key, entry, value, options)
+        supersede(key)
+        try await put(key, entry, value, options)
     }
 
-    async fn set<T: Serializable>(_ key: String, _ entry: HybridEntry, _ value: T, _ options: CacheEntryOptions?) throws {
+    async fn put<T: Serializable>(_ key: String, _ entry: HybridEntry, _ value: T, _ options: CacheEntryOptions?) throws {
         local.set(key, entry, options: options.map { HybridCache.shorter($0, localOptions) } ?? localOptions)
         if let distributed = distributed {
             try await distributed.set(key, try HybridCache.payload(entry, value), options: options ?? entryOptions)
@@ -145,6 +167,11 @@ public final class HybridCache {
 
     /// Takes the key's entry out of both.
     public async fn remove(_ key: String) throws {
+        supersede(key)
+        try await drop(key)
+    }
+
+    async fn drop(_ key: String) throws {
         local.remove(key)
         if let distributed = distributed {
             try await distributed.remove(key)
@@ -195,9 +222,24 @@ public final class HybridCache {
         }
     }
 
-    fn landed(_ key: String) {
+    // What is being made for the key is no longer what it is to have: who
+    // asks from now on does not wait for it, and it is not kept.
+    fn supersede(_ key: String) {
         state.withLock { (held: inout HybridState) in
             _ = held.flights.remove(key)
+        }
+    }
+
+    // Whether what the flight makes is still what the key is to have.
+    fn isCurrent(_ key: String, _ flight: Promise<HybridEntry, any Error>) -> Bool {
+        return state.withLock { (held: inout HybridState) in held.flights[key] === flight }
+    }
+
+    fn landed(_ key: String, _ flight: Promise<HybridEntry, any Error>) {
+        state.withLock { (held: inout HybridState) in
+            if held.flights[key] === flight {
+                held.flights.remove(key)
+            }
         }
     }
 

@@ -4084,6 +4084,10 @@ the declarations but cannot read, write or run anything.
 
 - `sable fmt` has **no options**. One style, enforced, settled by argument once
   and then never again. Go's decision, and it was correct.
+  A formatted file's lines end in LF on every system, whatever they were
+  written with: those inside a multi-line string, a raw string and a block
+  comment too. No string changes its value by it, as each line break in one
+  is an LF however the file writes it (spec/lexical.md §1).
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always

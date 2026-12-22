@@ -1,25 +1,36 @@
 module Sable.Diagnostics.OpenTelemetry
 
+import Sable.Collections
 import Sable.Diagnostics
 import Sable.Math
+import Sable.Text
 
 /// Metrics in Prometheus' text exposition format (0.0.4), or in
 /// OpenMetrics', for a scrape of /metrics to be answered with, as
 /// OpenTelemetry's Prometheus exporter maps them: names with '.' and other
 /// characters as '_', the unit as a suffix ("s" as "_seconds", "By" as
-/// "_bytes"), a counter's ending "_total", an up-down counter a gauge, and
-/// a histogram's buckets cumulative, with "+Inf" last; an exponential
-/// histogram's at the bounds of its buckets. The resource, where given, is
+/// "_bytes", "By/s" as "_bytes_per_second"), a counter's ending "_total"
+/// once, an up-down counter a gauge, and a histogram's buckets cumulative,
+/// with "+Inf" last; an exponential histogram's at the bounds of its
+/// buckets. The resource, where given, is
 /// the series `target_info`, its attributes the labels; in OpenMetrics, a
 /// counter's sample and each bucket of a histogram carry an exemplar, the
 /// last kept in it, with its span's 'trace_id' and 'span_id'.
+///
+/// Every sample has its meter's name and version as the labels
+/// 'otel_scope_name' and 'otel_scope_version' (left out where empty), which
+/// tell apart the metrics of one name of two meters: those are one family,
+/// written once, with the first description there is. A metric of another
+/// type than its family's is left out, and so is a second sample of the
+/// same labels, since a scraper may refuse the whole page for either.
+/// Attributes whose keys become one label have their values joined by ';'.
 ///
 /// ```sable
 /// let metric = MetricData {
 ///     meter: "web", meterVersion: "", name: "http.server.requests", unit: "", description: "Requests served.",
 ///     kind: .Counter, isInteger: true, points: [MetricPoint { attributes: [KeyValue("route", "/a")], value: .Sum(3.0) }], time: 0,
 /// }
-/// assert(PrometheusText.format([metric]) == "# HELP http_server_requests_total Requests served.\n# TYPE http_server_requests_total counter\nhttp_server_requests_total{route=\"/a\"} 3\n")
+/// assert(PrometheusText.format([metric]) == "# HELP http_server_requests_total Requests served.\n# TYPE http_server_requests_total counter\nhttp_server_requests_total{route=\"/a\",otel_scope_name=\"web\"} 3\n")
 /// ```
 public struct PrometheusText {
     /// The content type of the text format, or of OpenMetrics'.
@@ -37,122 +48,153 @@ public struct PrometheusText {
     /// assert(PrometheusText.format([], resource: resource, openMetrics: true).hasPrefix("# HELP target Target metadata\n# TYPE target info\n"))
     /// ```
     public static fn format(_ metrics: MetricData[], resource: Resource? = none, openMetrics: Bool = false) -> String {
-        var text = ""
+        let text = TextBuilder()
         if let target = resource {
             if !target.attributes.isEmpty {
                 let family = openMetrics ? "target" : "target_info"
-                text = "# HELP \(family) Target metadata\n# TYPE \(family) \(openMetrics ? "info" : "gauge")\n"
-                text = text + "target_info" + PrometheusText.labels(target.attributes, "") + " 1\n"
+                text.append("# HELP \(family) Target metadata\n# TYPE \(family) \(openMetrics ? "info" : "gauge")\n")
+                text.append("target_info{" + PrometheusText.labels(target.attributes) + "} 1\n")
             }
         }
 
-        for metric in metrics {
-            let kind = metric.kind
-            let isCounter = kind == .Counter || kind == .ObservableCounter
-            let isHistogram = kind == .Histogram
-            let base = PrometheusText.name(metric.name, metric.unit)
-            let name = isCounter ? base + "_total" : base
-            let family = openMetrics ? base : name
-            let type = isCounter ? "counter" : (isHistogram ? "histogram" : "gauge")
-            if !metric.description.isEmpty {
-                text = text + "# HELP \(family) \(PrometheusText.escaped(metric.description, quote: false))\n"
-            }
-
-            text = text + "# TYPE \(family) \(type)\n"
-            if openMetrics && !metric.unit.isEmpty && PrometheusText.unit(metric.unit) != "" {
-                text = text + "# UNIT \(family) \(PrometheusText.unit(metric.unit))\n"
-            }
-
-            for point in metric.points {
-                match point.value {
-                    case .Sum(let n) => {
-                        let exemplar = openMetrics && isCounter ? PrometheusText.exemplar(point.exemplars, from: -F64.infinity, to: .infinity) : ""
-                        text = text + name + PrometheusText.labels(point.attributes, "") + " " + PrometheusText.number(n, metric.isInteger) + exemplar + "\n"
-                    }
-                    case .Gauge(let n) => {
-                        text = text + name + PrometheusText.labels(point.attributes, "") + " " + PrometheusText.number(n, metric.isInteger) + "\n"
-                    }
-                    case .Histogram(let h) => {
-                        var running = 0
-                        for i in 0..<h.counts.count {
-                            running += h.counts[i]
-                            let bound = i < h.boundaries.count ? PrometheusText.number(h.boundaries[i], false) : "+Inf"
-                            var exemplar = ""
-                            if openMetrics {
-                                let low = i == 0 ? -F64.infinity : h.boundaries[i - 1]
-                                let high = i < h.boundaries.count ? h.boundaries[i] : .infinity
-                                exemplar = PrometheusText.exemplar(point.exemplars, from: low, to: high)
-                            }
-
-                            text = text + name + "_bucket" + PrometheusText.labels(point.attributes, bound) + " \(running)" + exemplar + "\n"
-                        }
-
-                        text = text + PrometheusText.totals(name, point.attributes, h.sum, h.count)
-                    }
-                    case .ExponentialHistogram(let h) => {
-                        var running = h.zeroCount
-                        text = text + name + "_bucket" + PrometheusText.labels(point.attributes, "0") + " \(running)\n"
-                        for i in 0..<h.counts.count {
-                            running += h.counts[i]
-                            let bound = PrometheusText.power(F64(h.offset + i + 1), h.scale)
-                            text = text + name + "_bucket" + PrometheusText.labels(point.attributes, PrometheusText.number(bound, false)) + " \(running)\n"
-                        }
-
-                        text = text + name + "_bucket" + PrometheusText.labels(point.attributes, "+Inf") + " \(h.count)\n"
-                        text = text + PrometheusText.totals(name, point.attributes, h.sum, h.count)
-                    }
-                    default => { }
-                }
-            }
+        for family in PrometheusText.families(metrics, openMetrics) {
+            family.write(into: text, openMetrics)
         }
 
         if openMetrics {
-            text = text + "# EOF\n"
+            text.append("# EOF\n")
         }
 
-        return text
+        return text.build()
     }
 
-    /// The Prometheus name of an instrument of the name and unit.
+    // The metrics by the family each is of, in the order of each family's
+    // first: a family has one TYPE line in a scrape, so the metrics of its
+    // name from every meter are written under one. One of a type that is not
+    // its family's is dropped, as the specification says of conflicting
+    // types.
+    static fn families(_ metrics: MetricData[], _ openMetrics: Bool) -> PrometheusFamily[] {
+        var families: PrometheusFamily[] = []
+        // The family of each name a sample has, and of each family's own.
+        var known: [String: Int] = [:]
+        for metric in metrics {
+            var made = PrometheusFamily(metric, openMetrics)
+            let at = known[made.family]
+            if at != known[made.name] || (at != none && families[at!].type != made.type) {
+                continue
+            }
+
+            if let i = at {
+                families[i].take(metric)
+                continue
+            }
+
+            known[made.family] = families.count
+            known[made.name] = families.count
+            made.take(metric)
+            families.append(made)
+        }
+
+        return families
+    }
+
+    /// The Prometheus name of an instrument of the name and unit, without
+    /// what its kind adds (a counter's "_total"): every run of characters
+    /// but letters, digits and ':' one '_', and the unit after it, unless it
+    /// ends in that.
     ///
     /// ```sable
     /// assert(PrometheusText.name("http.server.request.duration", "s") == "http_server_request_duration_seconds")
     /// assert(PrometheusText.name("queue-size", "{item}") == "queue_size")
+    /// assert(PrometheusText.name("disk.io", "By/s") == "disk_io_bytes_per_second")
     /// ```
     public static fn name(_ name: String, _ unit: String) -> String {
-        var bytes: U8[] = []
-        for b in name.utf8.toArray() {
-            let ok = b.isAsciiAlphanumeric || b == 0x5F || b == 0x3A
-            bytes.append(ok ? b : 0x5F)
-        }
-
-        if !bytes.isEmpty && bytes[0] >= 0x30 && bytes[0] <= 0x39 {
-            bytes.insert(0x5F, at: 0)
-        }
-
-        var text = PrometheusText.ascii(bytes)
+        let text = PrometheusText.sanitized(name, colons: true)
         let suffix = PrometheusText.unit(unit)
-        if !suffix.isEmpty && !text.hasSuffix("_" + suffix) {
-            text = text + "_" + suffix
+        return suffix.isEmpty || text.hasSuffix("_" + suffix) ? text : text + "_" + suffix
+    }
+
+    // A counter's name without "_total", the unit after it: "_total" is the
+    // last suffix, written once whether the instrument's name has it or not.
+    static fn counterName(_ name: String, _ unit: String) -> String {
+        let text = PrometheusText.sanitized(name, colons: true)
+        let isTotal = text.hasSuffix("_total") && text.count > 6
+        return PrometheusText.name(isTotal ? text.slice(from: 0, to: text.count - 6) : text, unit)
+    }
+
+    // The text as a name: each run of other characters than letters, digits,
+    // '_' and (a metric's only) ':' as one '_', and '_' before a digit it
+    // begins with.
+    static fn sanitized(_ text: String, colons: Bool) -> String {
+        var bytes: U8[] = []
+        for b in text.utf8 {
+            if b.isAsciiAlphanumeric || (colons && b == 0x3A) {
+                if bytes.isEmpty && b >= 0x30 && b <= 0x39 {
+                    bytes.append(0x5F)
+                }
+
+                bytes.append(b)
+            } else if bytes.isEmpty || bytes[bytes.count - 1] != 0x5F {
+                bytes.append(0x5F)
+            }
         }
 
-        return text
+        return bytes.isEmpty ? "_" : PrometheusText.ascii(bytes)
     }
 
     // A unit as Prometheus' suffix: UCUM's common units by name, an
-    // annotation ("{request}") as nothing.
+    // annotation ("{request}") as nothing, and one over another as "_per_",
+    // the second in the singular ("By/s" as "bytes_per_second").
     static fn unit(_ unit: String) -> String {
-        if unit.isEmpty || unit.hasPrefix("{") {
-            return ""
+        let plain = PrometheusText.withoutAnnotations(unit)
+        guard let (over, under) = plain.splitOnce("/") else {
+            return plain.isEmpty ? "" : PrometheusText.unitNames[plain] ?? PrometheusText.sanitized(plain, colons: false)
         }
 
-        let names = [
-            "s": "seconds", "ms": "milliseconds", "us": "microseconds", "ns": "nanoseconds", "min": "minutes", "h": "hours",
-            "By": "bytes", "KiBy": "kibibytes", "MiBy": "mebibytes", "KBy": "kilobytes", "MBy": "megabytes", "1": "ratio",
-            "%": "percent", "Hz": "hertz", "Cel": "celsius", "m": "meters", "V": "volts", "A": "amperes", "J": "joules", "W": "watts",
-        ]
-        return names[unit] ?? PrometheusText.name(unit, "")
+        // "{request}/s" and "1/s" are so many a second.
+        let first = over == "1" || over.isEmpty ? "" : PrometheusText.unitNames[over] ?? PrometheusText.sanitized(over, colons: false)
+        if under.isEmpty {
+            return first
+        }
+
+        let second = "per_" + (PrometheusText.perUnitNames[under] ?? PrometheusText.sanitized(under, colons: false))
+        return first.isEmpty ? second : first + "_" + second
     }
+
+    static fn withoutAnnotations(_ unit: String) -> String {
+        if !unit.contains("{") {
+            return unit
+        }
+
+        let kept = TextBuilder()
+        var inside = false
+        for c in unit {
+            if c == '{' {
+                inside = true
+            } else if c == '}' {
+                inside = false
+            } else if !inside {
+                kept.append(c)
+            }
+        }
+
+        return kept.build()
+    }
+
+    // The specification's table of units, and "1", which its SDKs name.
+    static let unitNames: [String: String] = [
+        "d": "days", "h": "hours", "min": "minutes", "s": "seconds", "ms": "milliseconds", "us": "microseconds", "ns": "nanoseconds",
+        "By": "bytes", "KiBy": "kibibytes", "MiBy": "mebibytes", "GiBy": "gibibytes", "TiBy": "tebibytes",
+        "kBy": "kilobytes", "KBy": "kilobytes", "MBy": "megabytes", "GBy": "gigabytes", "TBy": "terabytes",
+        "m": "meters", "V": "volts", "A": "amperes", "J": "joules", "W": "watts", "g": "grams", "Cel": "celsius", "Hz": "hertz",
+        "%": "percent", "1": "ratio",
+    ]
+
+    // The units things are counted over, in the singular; "m" a minute there,
+    // as OpenTelemetry's other SDKs have it.
+    static let perUnitNames: [String: String] = [
+        "s": "second", "m": "minute", "min": "minute", "h": "hour", "d": "day", "w": "week", "mo": "month", "y": "year",
+    ]
 
     /// An OpenMetrics exemplar of a sample: the last of those kept whose
     /// value is above 'from' and at most 'to' (a bucket's bounds), with its
@@ -191,8 +233,7 @@ public struct PrometheusText {
                     time = time + "." + digits
                 }
 
-                let shown = labels.isEmpty ? "{}" : PrometheusText.labels(labels, "")
-                return " # " + shown + " " + PrometheusText.number(exemplar.value, false) + " " + time
+                return " # {" + PrometheusText.labels(labels) + "} " + PrometheusText.number(exemplar.value, false) + " " + time
             }
 
             i -= 1
@@ -201,27 +242,50 @@ public struct PrometheusText {
         return ""
     }
 
-    static fn totals(_ name: String, _ attributes: KeyValue[], _ sum: F64, _ count: Int) -> String {
-        let labels = PrometheusText.labels(attributes, "")
-        return name + "_sum" + labels + " " + PrometheusText.number(sum, false) + "\n" + name + "_count" + labels + " \(count)\n"
-    }
-
-    // The point's labels, and 'le' where it is a bucket's.
-    static fn labels(_ attributes: KeyValue[], _ le: String) -> String {
-        if attributes.isEmpty && le.isEmpty {
-            return ""
-        }
-
-        var parts: String[] = []
+    // The attributes as the labels between a sample's braces, "" for none.
+    // Of keys that become one label's name, the values are joined by ';' in
+    // the order of the keys as they were, so that no label is written twice.
+    // Where the sample is a bucket's family's, the bound's label 'le' is not
+    // an attribute's: that is "exported_le", as Prometheus names a label that
+    // clashes with one of its own.
+    static fn labels(_ attributes: KeyValue[], isHistogram: Bool = false) -> String {
+        var labels: PrometheusLabel[] = []
         for attribute in attributes {
-            parts.append(PrometheusText.name(attribute.key, "") + "=\"" + PrometheusText.escaped(attribute.value.description(), quote: true) + "\"")
+            var name = PrometheusText.sanitized(attribute.key, colons: false)
+            if isHistogram && name == "le" {
+                name = "exported_le"
+            }
+
+            labels.append(PrometheusLabel { name: name, key: attribute.key, value: attribute.value.description() })
         }
 
-        if !le.isEmpty {
-            parts.append("le=\"" + le + "\"")
+        let text = TextBuilder()
+        for i in 0..<labels.count {
+            var same: PrometheusLabel[] = []
+            var isFirst = true
+            for j in 0..<labels.count {
+                if labels[j].name == labels[i].name {
+                    isFirst = isFirst && j >= i
+                    same.append(labels[j])
+                }
+            }
+
+            if !isFirst {
+                continue
+            }
+
+            same.sort(by: (a, b) => a.key < b.key)
+            if !text.isEmpty {
+                text.append(',')
+            }
+
+            text.append(labels[i].name)
+            text.append("=\"")
+            text.append(PrometheusText.escaped(same.map { $0.value }.joined(separator: ";"), quote: true))
+            text.append('"')
         }
 
-        return "{" + parts.joined(separator: ",") + "}"
+        return text.build()
     }
 
     // '\' and a line break escaped, and '"' in a label's value.
@@ -235,7 +299,7 @@ public struct PrometheusText {
     }
 
     static fn number(_ value: F64, _ isInteger: Bool) -> String {
-        if isInteger || (value == value.rounded() && value < 1e15 && value > -1e15) {
+        if value.abs() < (isInteger ? 9e18 : 1e15) && value == value.rounded() {
             return "\(Int(value))"
         }
 
@@ -263,5 +327,137 @@ public struct PrometheusText {
         unsafe {
             return Runtime.stringFromValidUtf8(bytes)
         }
+    }
+}
+
+// A label as it is made of an attribute.
+struct PrometheusLabel {
+    let name: String
+    let key: String
+    let value: String
+}
+
+// The metrics of one name, from whatever meters: written under one HELP,
+// TYPE and UNIT.
+struct PrometheusFamily {
+    // The family's name, and its samples', which differ for a counter in
+    // OpenMetrics.
+    let family: String
+    let name: String
+    let type: String
+    var unit: String = ""
+    var description: String = ""
+    var metrics: MetricData[] = []
+
+    init(_ metric: MetricData, _ openMetrics: Bool) {
+        let isCounter = metric.kind == .Counter || metric.kind == .ObservableCounter
+        let base = isCounter ? PrometheusText.counterName(metric.name, metric.unit) : PrometheusText.name(metric.name, metric.unit)
+        name = isCounter ? base + "_total" : base
+        family = openMetrics ? base : name
+        type = isCounter ? "counter" : (metric.kind == .Histogram ? "histogram" : "gauge")
+    }
+
+    mutating fn take(_ metric: MetricData) {
+        metrics.append(metric)
+        if description.isEmpty {
+            description = metric.description
+        }
+
+        if unit.isEmpty {
+            unit = PrometheusText.unit(metric.unit)
+        }
+    }
+
+    fn write(into text: TextBuilder, _ openMetrics: Bool) {
+        if !description.isEmpty {
+            text.append("# HELP \(family) \(PrometheusText.escaped(description, quote: false))\n")
+        }
+
+        text.append("# TYPE \(family) \(type)\n")
+        if openMetrics && !unit.isEmpty {
+            text.append("# UNIT \(family) \(unit)\n")
+        }
+
+        var written = Set<String>()
+        for metric in metrics {
+            for point in metric.points {
+                var attributes = point.attributes
+                if !metric.meter.isEmpty {
+                    attributes.append(KeyValue("otel_scope_name", metric.meter))
+                }
+
+                if !metric.meterVersion.isEmpty {
+                    attributes.append(KeyValue("otel_scope_version", metric.meterVersion))
+                }
+
+                let labels = PrometheusText.labels(attributes, isHistogram: type == "histogram")
+                if written.insert(labels) {
+                    write(point, metric.isInteger, labels, into: text, openMetrics)
+                }
+            }
+        }
+    }
+
+    fn write(_ point: MetricPoint, _ isInteger: Bool, _ labels: String, into text: TextBuilder, _ openMetrics: Bool) {
+        match point.value {
+            case .Sum(let n) => {
+                let exemplar = openMetrics && type == "counter" ? PrometheusText.exemplar(point.exemplars, from: -F64.infinity, to: .infinity) : ""
+                sample("", labels, PrometheusText.number(n, isInteger) + exemplar, into: text)
+            }
+            case .Gauge(let n) => {
+                sample("", labels, PrometheusText.number(n, isInteger), into: text)
+            }
+            case .Histogram(let h) => {
+                var running = 0
+                for i in 0..<h.counts.count {
+                    running += h.counts[i]
+                    let bound = i < h.boundaries.count ? PrometheusText.number(h.boundaries[i], false) : "+Inf"
+                    var exemplar = ""
+                    if openMetrics {
+                        let low = i == 0 ? -F64.infinity : h.boundaries[i - 1]
+                        let high = i < h.boundaries.count ? h.boundaries[i] : .infinity
+                        exemplar = PrometheusText.exemplar(point.exemplars, from: low, to: high)
+                    }
+
+                    bucket(labels, bound, "\(running)" + exemplar, into: text)
+                }
+
+                sample("_sum", labels, PrometheusText.number(h.sum, false), into: text)
+                sample("_count", labels, "\(h.count)", into: text)
+            }
+            case .ExponentialHistogram(let h) => {
+                var running = h.zeroCount
+                bucket(labels, "0", "\(running)", into: text)
+                for i in 0..<h.counts.count {
+                    running += h.counts[i]
+                    let bound = PrometheusText.power(F64(h.offset + i + 1), h.scale)
+                    bucket(labels, PrometheusText.number(bound, false), "\(running)", into: text)
+                }
+
+                bucket(labels, "+Inf", "\(h.count)", into: text)
+                sample("_sum", labels, PrometheusText.number(h.sum, false), into: text)
+                sample("_count", labels, "\(h.count)", into: text)
+            }
+            default => { }
+        }
+    }
+
+    fn bucket(_ labels: String, _ bound: String, _ value: String, into text: TextBuilder) {
+        let le = "le=\"" + bound + "\""
+        sample("_bucket", labels.isEmpty ? le : labels + "," + le, value, into: text)
+    }
+
+    fn sample(_ suffix: String, _ labels: String, _ value: String, into text: TextBuilder) {
+        text.append(name)
+        text.append(suffix)
+        if !labels.isEmpty {
+            text.append('{')
+            text.append(labels)
+            text.append('}')
+        }
+
+        text.append(' ')
+        text.append(value)
+        text.append('\n')
     }
 }

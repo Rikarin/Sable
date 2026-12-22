@@ -4019,7 +4019,11 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   span it was made in; a view's dropped attributes stay on them.
   `PrometheusText` writes metrics in Prometheus' text format or
   OpenMetrics', and `mapPrometheusScrapingEndpoint()` (Sable.Web) answers a
-  scrape with it.
+  scrape with it. Names and labels are by OpenTelemetry's Prometheus
+  mapping: a family is written once for all meters, which the labels
+  `otel_scope_name` and `otel_scope_version` tell apart; keys that become
+  one label have their values joined by `;`; `By/s` is
+  `_bytes_per_second`; `_total` is written once.
 - **The library instruments itself** (`Instrumentation`), recording only
   where a listener or a reader is, and never inside
   `Instrumentation.suppressed`, which the exporter's own requests are: an

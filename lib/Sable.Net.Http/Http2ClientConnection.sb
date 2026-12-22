@@ -269,18 +269,18 @@ final class Http2ClientConnection {
 
     /// The stream reset: the server is told, and the stream forgotten.
     fn reset(_ streamId: Int, _ code: Http2ErrorCode) async {
-        let had = state.withLock { all in
-            guard let stream = all.streams[streamId] else {
-                return false
+        let live = state.withLock { all in
+            let found = all.streams[streamId]
+            if found != none {
+                all.streams[streamId] = none
+                all.wake()
             }
 
-            stream.events.close()
-            all.streams[streamId] = none
-            all.wake()
-            return true
+            return found
         }
 
-        if had {
+        if let stream = live {
+            await discard(stream.events)
             try? await write(Http2Frame.rstStream(streamId, code).encoded())
             if state.withLock({ $0.retired && $0.streams.isEmpty }) {
                 close()
@@ -289,11 +289,48 @@ final class Http2ClientConnection {
     }
 
     /// The stream of a request given up, by a task that may be cancelled:
-    /// forgotten, and the server told by a task that is not.
-    fn giveUp(_ streamId: Int) {
+    /// forgotten, if its end has not come, and the server told by a task
+    /// that is not.
+    fn giveUp(_ streamId: Int, _ events: ThrowingChannel<StreamEvent, HttpError>) {
         let connection = self
         unsafe {
-            _ = Task.detached { await connection.reset(streamId, .cancel) }
+            _ = Task.detached {
+                await connection.reset(streamId, .cancel)
+                await connection.discard(events)
+            }
+        }
+    }
+
+    /// What is queued of a stream nobody will read let go of, and credited
+    /// to the connection, whose window it took and would shut for every
+    /// other stream (RFC 9113 §6.9). Closed with an error, by the task that
+    /// queues, a head that came is still given before it. Each frame is
+    /// taken once, by this or by the body's reader.
+    fn discard(_ events: ThrowingChannel<StreamEvent, HttpError>, _ error: HttpError? = none) async {
+        if error == none {
+            events.close()
+        }
+
+        var count = 0
+        var heads: StreamEvent[] = []
+        while let event = events.tryReceive() {
+            if case .Data(let bytes, _) = event {
+                count += bytes.count
+            } else {
+                heads.append(event)
+            }
+        }
+
+        if let why = error {
+            for head in heads {
+                events.trySend(head)
+            }
+
+            events.close(error: why)
+        }
+
+        if count > 0 {
+            await credit(none, streamUsed: 0, count)
         }
     }
 
@@ -404,7 +441,7 @@ final class Http2ClientConnection {
             answer = try await head(streamId, events)
         } catch {
             // Given up at any point, cancelled or not, it keeps no stream.
-            giveUp(streamId)
+            giveUp(streamId, events)
             throw error
         }
 
@@ -423,7 +460,7 @@ final class Http2ClientConnection {
         responseBody.onEnd = {
             if !stream.ended {
                 stream.ended = true
-                connection.giveUp(streamId)
+                connection.giveUp(streamId, events)
             }
         }
 
@@ -480,7 +517,7 @@ final class Http2ClientConnection {
         do {
             answer = try await head(streamId, events)
         } catch {
-            giveUp(streamId)
+            giveUp(streamId, events)
             throw error
         }
 
@@ -581,7 +618,7 @@ final class Http2ClientConnection {
                 throw .Protocol(.refusedStream, "the connection ended before the request was sent")
             }
 
-            giveUp(streamId)
+            giveUp(streamId, events)
             throw error
         }
 
@@ -760,7 +797,7 @@ final class Http2ClientConnection {
                         }
 
                         if let reset = stream {
-                            reset.events.close(error: .Protocol(code, "the server reset the stream"))
+                            await discard(reset.events, .Protocol(code, "the server reset the stream"))
                         }
                     }
                     case 4 => {
@@ -775,10 +812,10 @@ final class Http2ClientConnection {
                         }
                     }
                     case 7 => {
-                        received(goaway: frame)
+                        await received(goaway: frame)
                     }
                     case 8 => {
-                        try received(windowUpdate: frame)
+                        try await received(windowUpdate: frame)
                     }
                     default => { }
                 }
@@ -842,7 +879,10 @@ final class Http2ClientConnection {
             // A frame of nothing takes nothing of the window: there may be
             // any number, and none is kept.
             if end || !bytes.isEmpty {
-                live.events.trySend(.Data(bytes, end))
+                if case .Closed = live.events.trySend(.Data(bytes, end)) {
+                    // Let go of meanwhile.
+                    await credit(none, streamUsed: 0, bytes.count)
+                }
             }
 
             if end {
@@ -929,6 +969,10 @@ final class Http2ClientConnection {
             if delta != 0 {
                 for (id, var stream) in all.streams {
                     stream.sendWindow += delta
+                    if stream.sendWindow > 0x7FFFFFFF {
+                        throw .Protocol(.flowControlError, "SETTINGS_INITIAL_WINDOW_SIZE takes a window past 2^31-1")
+                    }
+
                     all.streams[id] = stream
                 }
             }
@@ -949,7 +993,7 @@ final class Http2ClientConnection {
     /// The largest frame this end takes: the default, as its settings say.
     static var ownMaxFrameSize: Int => 16384
 
-    fn received(goaway frame: Http2Frame) {
+    fn received(goaway frame: Http2Frame) async {
         if frame.payload.count < 8 {
             return
         }
@@ -970,11 +1014,11 @@ final class Http2ClientConnection {
         }
 
         for stream in refused {
-            stream.events.close(error: .Protocol(.refusedStream, "the server ended the connection before the stream"))
+            await discard(stream.events, .Protocol(.refusedStream, "the server ended the connection before the stream"))
         }
     }
 
-    fn received(windowUpdate frame: Http2Frame) throws(HttpError) {
+    fn received(windowUpdate frame: Http2Frame) async throws(HttpError) {
         if frame.payload.count != 4 {
             throw .Protocol(.frameSizeError, "a WINDOW_UPDATE is not 4 bytes")
         }
@@ -984,7 +1028,7 @@ final class Http2ClientConnection {
             throw .Protocol(.protocolError, "a WINDOW_UPDATE of 0")
         }
 
-        try state.withLock { (all: inout Http2State) throws(HttpError) in
+        let overrun = try state.withLock { (all: inout Http2State) throws(HttpError) -> StreamState? in
             if frame.streamId == 0 {
                 all.sendWindow += increment
                 if all.sendWindow > 0x7FFFFFFF {
@@ -992,10 +1036,20 @@ final class Http2ClientConnection {
                 }
             } else if var stream = all.streams[frame.streamId] {
                 stream.sendWindow += increment
+                if stream.sendWindow > 0x7FFFFFFF {
+                    return stream
+                }
+
                 all.streams[frame.streamId] = stream
             }
 
             all.wake()
+            return none
+        }
+
+        if let stream = overrun {
+            stream.events.close(error: .Protocol(.flowControlError, "a stream's window is past 2^31-1"))
+            await reset(frame.streamId, .flowControlError)
         }
     }
 }
@@ -1025,15 +1079,11 @@ final class Http2BodyStream: AsyncReader {
         self.ended = ended
     }
 
-    // Let go of unread: a stream nobody reads would keep a connection that
-    // closes once its streams end.
+    // Let go of unread: a stream nobody reads would be kept, and the
+    // connection's window shut by it.
     deinit {
         if !ended {
-            let connection = self.connection
-            let id = streamId
-            unsafe {
-                _ = Task.detached { await connection.reset(id, .cancel) }
-            }
+            connection.giveUp(streamId, events)
         }
     }
 
@@ -1129,7 +1179,7 @@ final class Http2BodyStream: AsyncReader {
 
         if received > length || end && received != length {
             ended = true
-            connection.giveUp(streamId)
+            connection.giveUp(streamId, events)
             throw .InvalidData(what: "a response's body is not as long as its Content-Length")
         }
     }
@@ -1186,6 +1236,7 @@ final class Http2Tunnel: AsyncReader, AsyncWriter {
     fn close() {
         let connection = self.connection
         let id = body.streamId
+        let events = body.events
         let reading = !body.ended
         body.ended = true
         if finished {
@@ -1197,6 +1248,7 @@ final class Http2Tunnel: AsyncReader, AsyncWriter {
             _ = Task.detached {
                 if reading {
                     await connection.reset(id, .cancel)
+                    await connection.discard(events)
                 } else {
                     try? await connection.write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: id).encoded())
                 }

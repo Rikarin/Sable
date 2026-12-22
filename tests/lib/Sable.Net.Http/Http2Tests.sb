@@ -1219,6 +1219,116 @@ fn aResponseWithNoBodyMaySayAnyLength() async throws {
     _ = await server.value
 }
 
+/// A server that answers each request on the one connection with 3 MB, as
+/// far as the connection's window lets it, ended as 'how' says ("whole",
+/// "open", or "reset"), and tells once the client has taken them in.
+fn threeMegabytes(_ listener: TcpListener, _ how: String, _ taken: Channel<Bool>) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let size = 192 * 16384
+    let reader = Http2FrameReader(tcp)
+    var window = 65535
+    var waiting: Int[] = []
+    do {
+        _ = try await reader.readPreface()
+        try await tcp.write(Http2Settings().frame().encoded())
+        while let frame = try await reader.next() {
+            if frame.type == .windowUpdate && frame.streamId == 0 {
+                window += number(frame.payload, 0)
+            } else if frame.type == .headers {
+                waiting.append(frame.streamId)
+            } else if frame.type == .ping {
+                taken.trySend(true)
+            }
+
+            if !waiting.isEmpty && window >= size {
+                let id = waiting.remove(at: 0)
+                window -= size
+                try await tcp.write(Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: id, payload: block([":status", "200"])).encoded())
+                for i in 0..<192 {
+                    let last = i == 191 && how == "whole"
+                    try await tcp.write(Http2Frame(.data, flags: last ? Http2Frame.endStream : 0, streamId: id, payload: U8[](repeating: 1, count: 16384)).encoded())
+                }
+
+                if how == "reset" {
+                    try await tcp.write(Http2Frame.rstStream(id, .internalError).encoded())
+                }
+
+                // Answered once all before it has been taken in.
+                try await tcp.write(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)).encoded())
+            }
+        }
+    } catch { }
+
+    tcp.close()
+}
+
+// What is queued of a response nobody reads is credited to the connection
+// (RFC 9113 §6.9): 24 MB in all, where its window is 16.
+@test(arguments: [("whole", true), ("whole", false), ("open", true), ("open", false), ("reset", true)], timeout: .seconds(60))
+fn responsesLetGoOfUnreadDoNotShutTheConnectionsWindow(_ how: String, _ closed: Bool) async throws {
+    let listener = listen()
+    let taken = Channel<Bool>()
+    let server = Task.spawn { await threeMegabytes(listener, how, taken) }
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let url = base(listener) + "/"
+    for _ in 0..<8 {
+        let response = try await client.send(priorKnowledge(.get, url))
+        expect(await taken.receive() == true)
+        if closed {
+            response.body.close()
+        }
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
+// RFC 9113 §6.9.1, §6.9.2: no window goes past 2^31-1. The connection's, or
+// one by SETTINGS, ends the connection; a stream's resets the stream.
+@test(arguments: ["settings", "a stream", "the connection"], timeout: .seconds(60))
+fn aWindowPastItsMostIsAnErrorOfTheServers(_ what: String) async {
+    let listener = listen()
+    let told = Channel<Int>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let reader = Http2FrameReader(tcp)
+        do {
+            _ = try await reader.readPreface()
+            try await tcp.write(Http2Settings().frame().encoded())
+            while let frame = try await reader.next() {
+                if frame.type == .headers {
+                    let update = Http2Frame.windowUpdate(what == "the connection" ? 0 : 1, 0x7FFFFFFF - (what == "settings" ? 65535 : 0)).encoded()
+                    try await tcp.write(update)
+                    if what == "settings" {
+                        try await tcp.write([0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0])
+                    }
+                } else if frame.type == .rstStream {
+                    told.trySend(frame.errorCode.code)
+                } else if frame.type == .goaway {
+                    told.trySend(100 + number(frame.payload, 4))
+                }
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    await expectThrows { _ = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")) }
+    expect(await told.receive() == (what == "a stream" ? 3 : 103))
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
 // RFC 7541 §4.2: of sizes changed between two blocks, the smallest is said
 // and then the last.
 @test(arguments: [
@@ -1244,4 +1354,9 @@ fn theSmallestTableSizeSinceTheLastBlockIsSaidFirst(_ sizes: Int[], _ said: U8[]
     let next = encoder.encode(fields)
     expect((next[0] & 0xE0) != 0x20)
     expect(try decoder.decode(next)["x-a"] == "1")
+}
+
+/// The 32 bits of a frame's payload at the place.
+fn number(_ bytes: U8[:], _ at: Int) -> Int {
+    return Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
 }

@@ -1,0 +1,209 @@
+module Compiler.Symbols
+
+// Which instance of a generic protocol a member is reached through, where a
+// type has the protocol of several: 'p.take("x")' of a 'P: H<Int> &
+// H<String>' is the 'take' of 'H<String>' (#1665). The lookup finds the
+// member once, with a substitution for each instance.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+extension Binder {
+    /// The instance of a generic protocol that a member is of, read through
+    /// a substitution: 'H<Int>'. None for a member of anything else.
+    static fn protocolInstance(_ member: Symbol, _ substitution: TypeSubstitution) -> TypeSymbol? {
+        let declaredIn = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
+        guard let definition = declaredIn?.originalDefinition, definition.typeKind == .Protocol, !definition.typeParameters.isEmpty else {
+            return none
+        }
+
+        return definition.construct(definition.typeParameters.map { substitution.apply($0) })
+    }
+
+    static fn areOfOneInstance(_ a: Symbol, _ throughA: TypeSubstitution, _ b: Symbol, _ throughB: TypeSubstitution) -> Bool {
+        guard let first = Binder.protocolInstance(a, throughA), let second = Binder.protocolInstance(b, throughB) else {
+            return false
+        }
+
+        return first.equals(second)
+    }
+
+    /// Notes the instances 'other' reads 'member' through that 'substitution'
+    /// does not yet.
+    static fn addInstances(_ member: Symbol, _ other: TypeSubstitution, _ substitution: TypeSubstitution, _ instances: inout TypeSubstitution[]) {
+        for each in Binder.eachInstance(other) {
+            guard let instance = Binder.protocolInstance(member, each) else {
+                return
+            }
+
+            let isKnown = Binder.protocolInstance(member, substitution).map({ $0.equals(instance) }) ?? false
+            if !isKnown && !instances.contains(where: { known in
+                Binder.protocolInstance(member, known).map({ $0.equals(instance) }) ?? false
+            }) {
+                instances.append(Binder.combine(each, TypeSubstitution(substitution.map)))
+            }
+        }
+    }
+
+    /// What a member may be read through, the one found first before the
+    /// others: one for each instance.
+    static fn eachInstance(_ substitution: TypeSubstitution) -> TypeSubstitution[] {
+        if substitution.instances.isEmpty {
+            return [substitution]
+        }
+
+        var each = [TypeSubstitution(substitution.map)]
+        each.append(contentsOf: substitution.instances)
+        return each
+    }
+
+    /// The instance a call's arguments fit best, and of several they fit
+    /// alike, the one that gives what the context asks for. None, and
+    /// reported, where that leaves none or more than one.
+    fn instanceCalled(_ candidates: FunctionSymbol[], _ arguments: BoundExpression[], _ labels: String?[], _ given: TypeSubstitution, _ at: SyntaxNode, _ expectedType: TypeSymbol? = none) -> TypeSubstitution? {
+        if given.instances.isEmpty {
+            return given
+        }
+
+        let each = Binder.eachInstance(given)
+        var fitting: (through: TypeSubstitution, candidate: FunctionSymbol)[] = []
+        var reasons: String[] = []
+        for supertypes in [false, true] {
+            var least = Int.max
+            for through in each {
+                for candidate in candidates {
+                    guard let cost = score(candidate, arguments, labels, through, byHeaders: false, supertypes: supertypes) else {
+                        if !supertypes, let instance = Binder.protocolInstance(candidate, through) {
+                            reasons.append("of '\(instance.toDisplayString())', \(rejection ?? "it does not fit")")
+                        }
+
+                        continue
+                    }
+
+                    if cost < least {
+                        least = cost
+                        fitting = []
+                    }
+
+                    // A requirement and its default are of one instance.
+                    if cost == least && !fitting.contains(where: { Binder.areOfOneInstance($0.candidate, $0.through, candidate, through) }) {
+                        fitting.append((through: through, candidate: candidate))
+                    }
+                }
+            }
+
+            if !fitting.isEmpty {
+                break
+            }
+        }
+
+        // An argument's own error is reported, or the overloads' is.
+        if fitting.isEmpty && (reasons.count < each.count || arguments.contains(where: { TypeSubstitution.containsError($0.type) && !Binder.waitsForItsType($0) })) {
+            return each[0]
+        }
+
+        if fitting.isEmpty {
+            error(.ERR_NoMatchingOverload, at.span, "'\(candidates[0].name)' cannot be called with these arguments: \(reasons.joined(separator: "; "))")
+            return none
+        }
+
+        // What another protocol gives is the same through each.
+        if fitting.count == 1 || fitting.contains(where: { Binder.protocolInstance($0.candidate, $0.through) == none }) {
+            return fitting[0].through
+        }
+
+        if let wanted = expectedType {
+            let giving = fitting.filter { conversions.hasImplicitConversion($0.through.apply($0.candidate.returnType), wanted, sourceIsLiteral: false) }
+            if giving.count == 1 {
+                return giving[0].through
+            }
+        }
+
+        reportInstances(fitting[0].candidate, fitting.map { $0.through }, at)
+        return none
+    }
+
+    /// The instance of whose function 'group' names a value is wanted: the
+    /// one of the function type 'wanted'.
+    fn instanceTaken(_ group: BoundFunctionGroup, _ wanted: FunctionTypeSymbol?) -> TypeSubstitution? {
+        let given = group.substitution ?? TypeSubstitution.empty
+        if given.instances.isEmpty {
+            return given
+        }
+
+        let each = Binder.eachInstance(given)
+        var cheapest = Int.max
+        var fitting: TypeSubstitution[] = []
+        for through in each {
+            for candidate in group.candidates {
+                guard let type = wanted, let inferred = inferFromFunctionType(candidate, through, type), let kind = conversions.classify(Binder.ownFunctionType(candidate, inferred), type, false) else {
+                    continue
+                }
+
+                if Binder.protocolInstance(candidate, through) == none {
+                    return through
+                }
+
+                if Conversions.cost(kind) < cheapest {
+                    cheapest = Conversions.cost(kind)
+                    fitting = []
+                }
+
+                if Conversions.cost(kind) == cheapest && !fitting.contains(where: { Binder.areOfOneInstance(candidate, $0, candidate, through) }) {
+                    fitting.append(through)
+                }
+            }
+        }
+
+        if fitting.count == 1 {
+            return fitting[0]
+        }
+
+        // None is of the type wanted, which is said as of any function.
+        if fitting.isEmpty && wanted != none {
+            return each[0]
+        }
+
+        reportInstances(group.candidates[0], fitting.isEmpty ? each : fitting, group.syntax)
+        return none
+    }
+
+    /// Whether a property is read through several instances of a protocol
+    /// that need not give the same: reported, and true. A requirement whose
+    /// type speaks of none of the protocol's parameters is met by one
+    /// property for all.
+    fn isOfSeveralInstances(_ field: FieldSymbol, _ substitution: TypeSubstitution, _ at: SyntaxNode) -> Bool {
+        if substitution.instances.isEmpty {
+            return false
+        }
+
+        let each = Binder.eachInstance(substitution)
+        guard let instance = Binder.protocolInstance(field, each[0]), each.contains(where: { !(Binder.protocolInstance(field, $0)?.equals(instance) ?? true) }) else {
+            return false
+        }
+
+        if !(field.containingSymbol is ExtensionSymbol) && each.allSatisfy({ $0.apply(field.type).equals(each[0].apply(field.type)) }) {
+            return false
+        }
+
+        reportInstances(field, each, at)
+        return true
+    }
+
+    /// Reports a member that is of several instances of its protocol, with
+    /// nothing that says which (S3008).
+    fn reportInstances(_ member: Symbol, _ through: TypeSubstitution[], _ at: SyntaxNode) {
+        var names: String[] = []
+        for each in through {
+            if let name = Binder.protocolInstance(member, each)?.toDisplayString(), !names.contains(name) {
+                names.append(name)
+            }
+        }
+
+        let quoted = names.map { "'\($0)'" }.joined(separator: " and ")
+        let hint = Binder.isStaticMember(member) || member.name == "init"
+            ? "reach it through a type parameter held to one of them, 'T: \(names[0])'"
+            : "say which, as in '(value as any \(names[0])).\(member.name)'"
+        error(.ERR_AmbiguousOverload, at.span, "'\(member.name)' is ambiguous between that of \(quoted): \(hint)")
+    }
+}

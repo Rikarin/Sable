@@ -558,9 +558,11 @@ extension Binder {
         // case of another union shares no tag with the input, and one of the
         // same name and a different payload would be taken for the input's.
         if pattern.qualifier != none && !named.isError {
+            // One that says its type arguments is that instance's alone.
             var sameType = false
             if let input = inputType as? NamedTypeSymbol {
-                sameType = input.originalDefinition.equals(named.originalDefinition)
+                let says = pattern.qualifier.map({ $0.node.descendantTokens().contains(where: { $0.kind == SableKind.LessToken.raw }) }) ?? false
+                sameType = says ? input.equals(named) : input.originalDefinition.equals(named.originalDefinition)
             }
 
             if !sameType {
@@ -690,6 +692,15 @@ extension Binder {
             return BoundErrorPattern(pattern.node)
         }
 
+        // A value of one type is none of another: 'P { x: 1 }' of a 'Q', or a
+        // 'Box<Int>' of a 'Box<String>'. A class's may be a subclass's.
+        if let input = inputType as? NamedTypeSymbol, input.typeKind != .Protocol, named.typeKind != .Protocol, !input.isReferenceType, !named.isReferenceType, !input.equals(named) {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "a '\(input.toDisplayString())' is no '\(named.toDisplayString())'")
+            return BoundErrorPattern(pattern.node)
+        }
+
+        // Each field as this instance of a generic type has it (#1665).
+        let through = TypeSubstitution.forType(named)
         for field in pattern.fields {
             let name = field.nameToken.name
             var member: FieldSymbol? = none
@@ -706,15 +717,16 @@ extension Binder {
                 continue
             }
 
+            let type = through.apply(matched.type)
             if let sub = field.pattern {
-                fields.append(BoundRecordPatternField(matched, bindPattern(sub, matched.type)))
+                fields.append(BoundRecordPatternField(matched, bindPattern(sub, type)))
                 continue
             }
 
             // '{ name }' binds the field to a local of the same name.
             let local = LocalSymbol(name, containingSymbol, field.node, declaringMutable)
-            local.typeResolver = { matched.type }
-            fields.append(BoundRecordPatternField(matched, BoundBindingPattern(field.node, matched.type, declarePatternName(local, matched.type, field.nameToken.span))))
+            local.typeResolver = { type }
+            fields.append(BoundRecordPatternField(matched, BoundBindingPattern(field.node, type, declarePatternName(local, type, field.nameToken.span))))
         }
 
         // Naming the input's own type, or none, tests nothing; naming a

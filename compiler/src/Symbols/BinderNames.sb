@@ -374,6 +374,12 @@ extension Binder {
             unmetOnSelf = "'\(Binder.selfTypeOf(outer).toDisplayString())' has '\(name)' only where \(unmet)"
         }
 
+        // A type nested in one of those around the enclosing type, itself
+        // among them: 'Way.On' in the body of 'S.Way' (#1665).
+        if let type = nestedAround(name, syntax) {
+            return bindMemberGroup(syntax, none, [type], none)
+        }
+
         // Then the bodies the enclosing type itself was declared in.
         let farther = localTypes(name, true)
         if !farther.isEmpty {
@@ -473,6 +479,18 @@ extension Binder {
         }
 
         return BoundError(syntax)
+    }
+
+    /// The type or alias of the name that a type around the enclosing one
+    /// declares, as a type written there names it.
+    fn nestedAround(_ name: String, _ syntax: SyntaxNode) -> Symbol? {
+        guard let enclosing = enclosingType(), enclosing.originalDefinition.containingSymbol is NamedTypeSymbol,
+            let found = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false), found.containingSymbol is NamedTypeSymbol,
+            found is NamedTypeSymbol || found is AliasSymbol else {
+            return none
+        }
+
+        return found
     }
 
     /// The property whose accessor is being bound, if any.
@@ -718,6 +736,10 @@ extension Binder {
                 }
 
                 receiver = implicitSelf(syntax, type)
+            }
+
+            if isOfSeveralInstances(field, substitution, syntax) {
+                return BoundError(syntax)
             }
 
             // A lazy property of a value is computed by its first read, which
@@ -1342,13 +1364,12 @@ extension Binder {
         }
 
         if type is TypeParameterSymbol || type is DependentMemberTypeSymbol {
+            var parts: TypeSymbol[] = []
             for constraint in AssociatedTypes.constraintsOf(type, conversions.equivalence) {
-                if let found = lookupMemberCore(constraint, name, outer, &visited, selfType, wanted) {
-                    return found
-                }
+                parts.append(contentsOf: CompositionTypeSymbol.partsOf(constraint))
             }
 
-            return none
+            return lookupInParts(parts, name, outer, &visited, selfType, wanted)
         }
 
         // An optional's members are Optional's, its Wrapped what it holds.
@@ -1365,10 +1386,18 @@ extension Binder {
         }
 
         if let composition = type as? CompositionTypeSymbol {
-            for part in composition.parts {
-                if let found = lookupMemberCore(part, name, outer, &visited, selfType, wanted) {
-                    return found
-                }
+            return lookupInParts(composition.parts, name, outer, &visited, selfType, wanted)
+        }
+
+        return none
+    }
+
+    /// The members the first of the types held to has of the name, and the
+    /// overloads those after it add.
+    fn lookupInParts(_ parts: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+        for i in 0..<parts.count {
+            if let found = lookupMemberCore(parts[i], name, outer, &visited, selfType, wanted) {
+                return i + 1 == parts.count ? found : withProtocolOverloads(found, parts.dropFirst(i + 1).toArray(), name, outer, &visited, selfType, wanted)
             }
         }
 
@@ -1412,6 +1441,7 @@ extension Binder {
     fn withProtocolOverloads(_ found: MemberLookup, _ bases: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup {
         var members = found.members
         var substitution = found.substitution
+        var instances = substitution.instances
         for baseType in bases {
             guard let base = baseType as? NamedTypeSymbol, base.typeKind == .Protocol || base.typeKind == .Class || base.typeKind == .Actor else {
                 continue
@@ -1447,10 +1477,20 @@ extension Binder {
             if added {
                 substitution = Binder.combine(substitution, inherited.substitution)
             }
+
+            // The same member again, of another instance of its protocol.
+            for member in inherited.members where members.contains(where: { $0 === member }) {
+                Binder.addInstances(member, inherited.substitution, substitution, &instances)
+            }
         }
 
-        if members.count == found.members.count {
+        if members.count == found.members.count && instances.count == found.substitution.instances.count {
             return found
+        }
+
+        if !instances.isEmpty {
+            substitution = TypeSubstitution(substitution.map)
+            substitution.instances = instances
         }
 
         return MemberLookup(members, found.owner, substitution)
@@ -1594,7 +1634,13 @@ extension Binder {
             map[parameter] = outer.apply(parameter)
         }
 
-        return TypeSubstitution(map)
+        let combined = TypeSubstitution(map)
+        if !outer.instances.isEmpty || !inner.instances.isEmpty {
+            combined.instances = outer.instances.map { Binder.combine($0, TypeSubstitution(inner.map)) }
+            combined.instances.append(contentsOf: inner.instances.map { Binder.combine(TypeSubstitution(outer.map), $0) })
+        }
+
+        return combined
     }
 
     /// The concrete type behind an opaque or existential wrapper.

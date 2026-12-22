@@ -47,11 +47,14 @@ public final class ExistentialRequirement {
 extension SilGen {
     /// The requirement of an existential's protocols by its key ('area',
     /// 'get$name'), or none when none of them, nor what they refine, has it.
-    public fn requirementOf(_ layout: StructType, _ key: String) -> ExistentialRequirement? {
+    /// Of a generic protocol of several instances, 'any H<Int> & H<String>',
+    /// that of 'instance' where one is given (#1665).
+    public fn requirementOf(_ layout: StructType, _ key: String, of instance: NamedTypeSymbol? = none) -> ExistentialRequirement? {
         let parts = layoutProtocolsOf(layout)
+        var only = instance
         fn search(_ part: Int, _ protocolType: NamedTypeSymbol, _ path: Int[], _ depth: Int) -> ExistentialRequirement? {
             let requirements = genericRequirements(protocolType)
-            if let entry = requirements.firstIndex(where: { $0.key == key }) {
+            if only.map({ $0.equals(protocolType) }) ?? true, let entry = requirements.firstIndex(where: { $0.key == key }) {
                 return ExistentialRequirement(part, path, protocolType, entry, requirements[entry].member, genericEntryType(protocolType, requirements[entry].member))
             }
 
@@ -82,6 +85,16 @@ extension SilGen {
             }
         }
 
+        // One that is by variance is held as the instance it is.
+        if only != none {
+            only = none
+            for i in 0..<parts.count {
+                if let found = search(i, parts[i], [], 0) {
+                    return found
+                }
+            }
+        }
+
         return none
     }
 
@@ -89,8 +102,9 @@ extension SilGen {
     /// ('any Sub' as 'any Base'): which of its tables, then the bases from
     /// there. None when none of its protocols is or refines it.
     public fn tablePath(_ parts: NamedTypeSymbol[], _ wanted: NamedTypeSymbol) -> (part: Int, path: Int[])? {
+        var itself = true
         fn search(_ protocolType: NamedTypeSymbol, _ path: Int[], _ depth: Int) -> Int[]? {
-            if protocolType.originalDefinition === wanted.originalDefinition {
+            if itself ? protocolType.equals(wanted) : protocolType.originalDefinition === wanted.originalDefinition {
                 return path
             }
 
@@ -121,9 +135,12 @@ extension SilGen {
             return (part: own, path: [])
         }
 
-        for i in 0..<parts.count {
-            if let path = search(parts[i], [], 0) {
-                return (part: i, path: path)
+        for each in [true, false] {
+            itself = each
+            for i in 0..<parts.count {
+                if let path = search(parts[i], [], 0) {
+                    return (part: i, path: path)
+                }
             }
         }
 
@@ -146,7 +163,12 @@ extension SilGen {
     /// the existential's table with the value where the box holds it, its
     /// arguments, and the metadata.
     public fn existentialRequirementThunk(_ layout: StructType, _ key: String, _ requirement: ExistentialRequirement, _ closure: ThickFunctionType) -> String {
-        let thunkName = "\(layout.name)$\(SilGen.sanitise(key))$bound"
+        var thunkName = "\(layout.name)$\(SilGen.sanitise(key))$bound"
+        if requirement.protocolType.isConstructed {
+            // One for each table that may hold the requirement.
+            thunkName += requirement.path.reduce("$\(requirement.part)", { "\($0).\($1)" })
+        }
+
         if silModule.find(thunkName) != none {
             return thunkName
         }

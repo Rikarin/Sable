@@ -321,7 +321,7 @@ extension FunctionLowering {
             if isRequirementOf(existentialReceiver, key) && !FunctionLowering.opensForResult(callee, callee.returnType, callee.thrownType)
                 && generator.ownShape(callee) == none {
                 checkExclusivity(call, callee, callee.isMutating)
-                return existentialCall(existentialReceiver, key, call.arguments, call, callee)
+                return existentialCall(existentialReceiver, key, call.arguments, call, callee, of: instanceAsked(callee, call.substitution))
             }
 
             let original = call
@@ -1278,11 +1278,12 @@ extension FunctionLowering {
         }
 
         // A generic requirement's witness has its own parameters, standing
-        // for what the call gave the requirement's, in order.
-        if callee !== call.function && callee.typeParameters.count == call.function.typeParameters.count {
-            for i in 0..<callee.typeParameters.count {
-                if map[callee.typeParameters[i]] == none, let given = call.substitution.lookup(call.function.typeParameters[i]) {
-                    map[callee.typeParameters[i]] = sub(given)
+        // for what the call gave the requirement's, in order; a 'some P' of
+        // the requirement's stands for the type of what is passed to it.
+        if callee !== call.function, let pairs = callee.paired(with: call.function) {
+            for each in pairs where each.mine.opaqueParameter == none && map[each.mine] == none {
+                if let given = each.theirs.opaqueParameter == none ? call.substitution.lookup(each.theirs) : SilGen.opaqueGiven(call, each.theirs) {
+                    map[each.mine] = sub(given)
                 }
             }
         }
@@ -1337,7 +1338,7 @@ extension FunctionLowering {
         }
 
         if let concrete = receiverType as? NamedTypeSymbol {
-            return implementationByArguments(concrete, call) ?? SilGen.implementation(concrete, call.function)
+            return implementationByArguments(concrete, call.function, call.substitution, call.arguments.map { sub($0.type) }) ?? SilGen.implementation(concrete, call.function)
         }
 
         if let array = receiverType as? ArrayTypeSymbol {
@@ -1351,12 +1352,23 @@ extension FunctionLowering {
         return none
     }
 
+    /// The instance of its generic protocol that a requirement is used
+    /// through: 'H<String>' for the 'take' of 'p.take("x")'. None for one of
+    /// a protocol that is not generic.
+    fn instanceAsked(_ requirement: FunctionSymbol, _ asking: TypeSubstitution) -> NamedTypeSymbol? {
+        guard let owner = SilGen.ownerOf(requirement)?.originalDefinition, owner.typeKind == .Protocol, !owner.typeParameters.isEmpty else {
+            return none
+        }
+
+        return owner.construct(owner.typeParameters.map { sub(asking.apply($0)) })
+    }
+
     /// Of a type that conforms to several instances of one generic protocol
     /// — 'Provides<Int>' and 'Provides<String>' — the member that takes
-    /// what the call gives; none for any other.
-    fn implementationByArguments(_ concrete: NamedTypeSymbol, _ call: BoundCall) -> FunctionSymbol? {
-        guard let protocolType = SilGen.ownerOf(call.function)?.originalDefinition, protocolType.typeKind == .Protocol,
-            !protocolType.typeParameters.isEmpty, !SilGen.isExtensionOnly(call.function) else {
+    /// what a use of the requirement gives; none for any other.
+    fn implementationByArguments(_ concrete: NamedTypeSymbol, _ requirement: FunctionSymbol, _ asking: TypeSubstitution, _ given: TypeSymbol[]) -> FunctionSymbol? {
+        guard let protocolType = SilGen.ownerOf(requirement)?.originalDefinition, protocolType.typeKind == .Protocol,
+            !protocolType.typeParameters.isEmpty, !SilGen.isExtensionOnly(requirement) else {
             return none
         }
 
@@ -1384,21 +1396,21 @@ extension FunctionLowering {
         }
 
         var sight = ConformanceSight(concrete, protocolType)
-        let rule = WitnessRule(concrete, call.function)
+        let rule = WitnessRule(concrete, requirement)
 
         // 'fn G<Int>.get()' is for the conformance it names, which the call
         // says: its protocol's type parameters are the call's.
         var asked: TypeSymbol[] = []
         for parameter in protocolType.typeParameters {
-            asked.append(sub(call.substitution.apply(parameter)))
+            asked.append(sub(asking.apply(parameter)))
         }
 
         for level in levels {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
-                guard let f = member as? FunctionSymbol, let named = f.explicitProtocol as? NamedTypeSymbol, named.originalDefinition === protocolType, f.name == call.function.name,
-                    f.isStatic == call.function.isStatic, f.parameters.count == call.function.parameters.count, SilGen.sameLabels(f, call.function), sight.counts(f), rule.allows(f),
-                    (0..<asked.count).allSatisfy({ own.apply(named.typeArguments[$0]).equals(asked[$0]) }), !SilGen.implementsOverload(f, call.function, protocolType) else {
+                guard let f = member as? FunctionSymbol, let named = f.explicitProtocol as? NamedTypeSymbol, named.originalDefinition === protocolType, f.name == requirement.name,
+                    f.isStatic == requirement.isStatic, f.parameters.count == requirement.parameters.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f),
+                    (0..<asked.count).allSatisfy({ own.apply(named.typeArguments[$0]).equals(asked[$0]) }), !SilGen.implementsOverload(f, requirement, protocolType) else {
                     continue
                 }
 
@@ -1406,20 +1418,15 @@ extension FunctionLowering {
             }
         }
 
-        if call.arguments.isEmpty {
+        if given.isEmpty {
             return none
-        }
-
-        var given: TypeSymbol[] = []
-        for argument in call.arguments {
-            given.append(sub(argument.type))
         }
 
         for level in levels {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
-                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == call.function.name, f.isStatic == call.function.isStatic, f.typeParameters.isEmpty,
-                    f.parameters.count == given.count, SilGen.sameLabels(f, call.function), sight.counts(f), rule.allows(f) else {
+                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == requirement.name, f.isStatic == requirement.isStatic, f.typeParameters.isEmpty,
+                    f.parameters.count == given.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f) else {
                     continue
                 }
 
@@ -1487,9 +1494,9 @@ extension FunctionLowering {
     ///
     /// 'requirement': the requirement called, whose parameters say which
     /// closures its witnesses do not keep.
-    fn existentialCall(_ receiver: BoundExpression, _ slot: String, _ argumentExpressions: BoundExpression[], _ at: BoundNode, _ requirement: FunctionSymbol? = none) -> SilValue? {
+    fn existentialCall(_ receiver: BoundExpression, _ slot: String, _ argumentExpressions: BoundExpression[], _ at: BoundNode, _ requirement: FunctionSymbol? = none, of instance: NamedTypeSymbol? = none) -> SilValue? {
         let layout = lowerType(receiver.type) as? StructType
-        guard let existentialLayout = layout, let requiredEntry = generator.requirementOf(existentialLayout, slot), let type = requiredEntry.type,
+        guard let existentialLayout = layout, let requiredEntry = generator.requirementOf(existentialLayout, slot, of: instance), let type = requiredEntry.type,
             type.parameters.count == argumentExpressions.count + 2, !(type.thrown is AddressType),
             type.parameters[0] is OpaqueType || ((type.parameters[0] as? AddressType)?.pointee is OpaqueType) else {
             return missing(at, "calling '\(slot)' through '\(sub(receiver.type).toDisplayString())'")

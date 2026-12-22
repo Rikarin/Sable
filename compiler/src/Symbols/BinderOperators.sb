@@ -12,7 +12,7 @@ import Sable.Collections
 import Sable.Generators
 import Sable.Syntax
 
-/// An infix operator found for two operands: the operator, and the type
+/// An operator found for its operands, one or two: the operator, and the type
 /// each operand is passed as (its parameter's, seen through the operand's
 /// type arguments) or none where it is passed as it is. 'owner' is what
 /// the type parameters of the generic type declaring it stand for: 'p + 2'
@@ -1278,13 +1278,11 @@ extension Binder {
                 return called
             }
 
-            if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) {
-                reportRivalOperators(node)
-                let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
-                return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
+            if let found = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) {
+                return bindUserUnary(node, found, operand)
             }
 
-            if reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Prefix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) }) {
+            if reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Prefix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix)?.method }) {
                 return BoundError(node, [operand])
             }
 
@@ -1423,13 +1421,11 @@ extension Binder {
             return called
         }
 
-        if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) {
-            reportRivalOperators(node)
-            let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
-            return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
+        if let found = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) {
+            return bindUserUnary(node, found, operand)
         }
 
-        if !operand.hasError && !reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Postfix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) }) {
+        if !operand.hasError && !reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Postfix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix)?.method }) {
             error(.ERR_NotOptional, node.span, "'\(operand.type.toDisplayString())' is not optional, so there is nothing to unwrap")
         }
 
@@ -2209,34 +2205,39 @@ extension Binder {
         return none
     }
 
-    /// The operand of a prefix or postfix operator of the program's own,
+    /// A prefix or postfix operator of the program's own on its operand,
     /// converted to the parameter it is passed to: a reference to it, where
-    /// the operator takes a reference. A protocol's requirement takes it as
-    /// it is: the type that meets it says what it takes.
-    fn userOperand(_ method: FunctionSymbol, _ operand: BoundExpression) -> BoundExpression {
-        if let owner = method.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
-            return operand
-        }
-
-        guard let named = operand.type as? NamedTypeSymbol else {
-            return operand
-        }
-
-        return convert(operand, TypeSubstitution.forType(named).apply(method.parameters[0].type), operand.syntax)
+    /// the operator takes one, or the class that declares the operator. A
+    /// protocol's takes it as it is.
+    fn bindUserUnary(_ syntax: SyntaxNode, _ found: UserOperator, _ operand: BoundExpression) -> BoundExpression {
+        reportRivalOperators(syntax)
+        let passed = found.leftParameter.map({ convert(operand, $0, operand.syntax) }) ?? operand
+        return BoundUnaryOperator(syntax, Binder.userResultType(found.method, passed.type, found.owner), .UserDefined, passed, method: found.method)
     }
 
-    /// Looks for a one-operand 'operator' member on the operand's type.
-    fn findUserUnaryOperator(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> FunctionSymbol? {
+    /// Looks for a one-operand 'operator' member on the operand's type, a
+    /// class's superclasses, an array's extensions and those of the protocols
+    /// it conforms to, as for an infix one (findUserOperator).
+    fn findUserUnaryOperator(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> UserOperator? {
         rivalOperators = none
         alikeOperators = none
+        let isCandidate: (Symbol) -> FunctionSymbol? = { member in
+            guard let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol,
+                !function.isGenericOperator, self.reaches(function) else {
+                return none
+            }
+
+            return function
+        }
+
         // '-x' on an x: T where T: SignedNumeric: the protocol's
         // requirement, met by whatever T turns out to be, as a binary
         // operator's is.
         if Binder.takesRequiredOperators(operand) {
             for proto in constraintProtocols(operand) {
                 for member in proto.members {
-                    if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol, !function.isGenericOperator, reaches(function) {
-                        return function
+                    if let function = isCandidate(member) {
+                        return UserOperator(function, none, none)
                     }
                 }
             }
@@ -2244,35 +2245,82 @@ extension Binder {
             return none
         }
 
-        guard let named = operand as? NamedTypeSymbol else {
-            return none
-        }
-
         // A generic type's operator, seen through the operand's type
         // arguments, and a constrained extension's only where its
         // requirements hold: '-v' on a SIMD<F32, 4>, from 'extension SIMD
         // where Scalar: SignedNumeric', and not on a SIMD<U8, 4>.
-        let members = TypeSubstitution.forType(named)
-        var choice = OperatorChoice()
-        for member in named.originalDefinition.members {
-            guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
-                continue
+        var declared = OperatorChoice()
+        for named in Binder.operatorOwners(operand) {
+            let members = TypeSubstitution.forType(named)
+            for member in named.originalDefinition.members {
+                guard let function = isCandidate(member) else {
+                    continue
+                }
+
+                if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(members, conversions.equivalence) != none {
+                    continue
+                }
+
+                let parameter = members.apply(function.parameters[0].type)
+                if let cost = passingCost(operand, parameter, isLiteral: false) {
+                    choose(UserOperator(function, parameter, none, members), cost, &declared)
+                }
             }
 
-            if function.fixity != fixity || function.name != symbol || function.parameters.count != 1 || function.isGenericOperator || !reaches(function) {
-                continue
-            }
-
-            if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(members, conversions.equivalence) != none {
-                continue
-            }
-
-            if let cost = passingCost(operand, members.apply(function.parameters[0].type), isLiteral: false) {
-                choose(UserOperator(function, none, none, members), cost, &choice)
+            if declared.best != none && declared.cost == 0 {
+                break
             }
         }
 
-        return chosen(choice)?.method
+        if let found = chosen(declared) {
+            return found
+        }
+
+        // One an array extension declares: '-xs'.
+        if let array = operand as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: { self.reaches($0) }), found.owner != none {
+            var choice = OperatorChoice()
+            for member in found.members {
+                guard let function = isCandidate(member) else {
+                    continue
+                }
+
+                let parameter = found.substitution.apply(function.parameters[0].type)
+                if let cost = passingCost(operand, parameter, isLiteral: false) {
+                    choose(UserOperator(function, parameter, none, found.substitution), cost, &choice)
+                }
+            }
+
+            return chosen(choice)
+        }
+
+        // One a protocol's extension gives every conformer.
+        guard let conformer = operand as? NamedTypeSymbol, conformer.typeKind != .Protocol else {
+            return none
+        }
+
+        var given = OperatorChoice()
+        for proto in protocolsConformedToBy(conformer) {
+            guard let own = proto.selfTypeParameter else {
+                continue
+            }
+
+            let selfType: TypeSymbol = conformer
+            for member in proto.members {
+                guard let function = isCandidate(member), !function.isAbstract, function.parameters[0].type === own else {
+                    continue
+                }
+
+                if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(by: conformer, through: proto, conversions.equivalence) != none {
+                    continue
+                }
+
+                if Conversions.satisfies(conformer, proto, conversions.equivalence) {
+                    choose(UserOperator(function, none, none, TypeSubstitution([own: selfType])), 0, &given)
+                }
+            }
+        }
+
+        return chosen(given)
     }
 
     /// Weighs an operator that fits the operands against the best before it,

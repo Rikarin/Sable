@@ -1047,6 +1047,31 @@ fn total(_ values: some Sequence<Int>) -> Int {
 }
 ```
 
+### A protocol conformed to twice
+
+A type may conform to several instances of a generic protocol, and a type
+parameter, an existential or a protocol may ask several of one value. A member
+of theirs is the one that fits the call, by its arguments and what the context
+wants, as an overload is (§5):
+
+```sable
+protocol Sink<T> {
+    fn put(_ value: T)
+    fn flush() -> Int
+}
+
+fn feed<S: Sink<Int> & Sink<String>>(_ s: S) {
+    s.put(1)
+    s.put("one")
+    _ = (s as any Sink<Int>).flush()       // 's.flush()' is ambiguous (S3008)
+}
+```
+
+One that fits every instance alike, as `flush` does, is ambiguous (S3008):
+the value converted to one of them, `s as any Sink<Int>`, says which. A static
+member or an initialiser that does is reached through a type parameter held to
+one of them, `T: Sink<Int>`.
+
 ### Protocol composition
 
 ```sable
@@ -1787,7 +1812,9 @@ all of them, of either operand's type, as a function's overloads are: an
 exact one wins over a generic one, and two that fit alike are ambiguous
 (S3008). A generic `==` gives `!=`, and a generic `<` the other three, where
 it gives a `Bool`, and a generic operator meets a protocol's requirement as a
-generic method does, one with as many type parameters. A `<` is written apart
+generic method does, one with as many type parameters. One that a superclass,
+or the extension of a protocol, declares is its subclasses' and conformers',
+prefix and postfix ones too. A `<` is written apart
 from its type parameters, `operator < <N>(…)`: `<<` is the shift. Of the
 operators an operand's type and those it inherits from have, the one whose
 operands convert least is called, by the rules of overloading (§5); of two
@@ -1932,6 +1959,7 @@ case (let a, let b)            // tuple
 case (0, _)                    // tuple with wildcard
 case .Circle(let r)            // union case with payload
 case .Rect(width: let w, _)    // union case, by label
+case Box<Int>.Full(let n)      // ... of a type named, a generic one too
 case Point { x: 0, y: let y }  // record pattern
 case let s as String           // type test with binding
 case is Drawable               // type test

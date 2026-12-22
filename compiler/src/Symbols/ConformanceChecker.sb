@@ -1993,7 +1993,7 @@ public struct ConformanceChecker {
         let expected = route.pinned.apply(arguments.apply(ConformanceChecker.substituteSelf(requirement.type, proto, route.giver)))
         var given = candidate.type
         if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
-            given = ConformanceChecker.defaultView(ext, route.giver).apply(ConformanceChecker.substituteSelf(given, ext.extendedType, route.giver))
+            given = ConformanceChecker.defaultView(ext, route.giver, proto, arguments).apply(ConformanceChecker.substituteSelf(given, ext.extendedType, route.giver))
         } else {
             given = ConformanceChecker.witnessView(candidate, route.giver).apply(given)
             if TypeBinder.dynamicSelf(candidate) != none {
@@ -2201,7 +2201,11 @@ public struct ConformanceChecker {
         let conformer = route.giver
         let pinned = route.pinned
         if candidate.functionKind != requirement.functionKind || candidate.isStatic != requirement.isStatic
-            || candidate.parameters.count != requirement.parameters.count || candidate.typeParameters.count != requirement.typeParameters.count {
+            || candidate.parameters.count != requirement.parameters.count {
+            return ""
+        }
+
+        guard let pairs = candidate.paired(with: requirement) else {
             return ""
         }
 
@@ -2209,8 +2213,8 @@ public struct ConformanceChecker {
         // the witness with its own. They stand for the same things, so the
         // requirement is read with the witness's names before comparing.
         var renamed: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        for i in 0..<requirement.typeParameters.count {
-            renamed[requirement.typeParameters[i]] = candidate.typeParameters[i]
+        for each in pairs {
+            renamed[each.theirs] = each.mine
         }
 
         let rename = TypeSubstitution(renamed)
@@ -2219,9 +2223,18 @@ public struct ConformanceChecker {
         // parameters, and a default from a protocol's extension writes Self
         // for the conformer too: 'static fn make(seed: Int) -> Self' meets
         // the requirement of that signature for whichever type conforms.
-        let view = ConformanceChecker.witnessView(candidate, conformer)
+        var view = ConformanceChecker.witnessView(candidate, conformer)
+        if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
+            view = ConformanceChecker.defaultView(ext, conformer, proto, arguments)
+        }
 
         for i in 0..<requirement.parameters.count {
+            // A 'some P' is a type parameter of the function's own, which
+            // the other's answers to: what each asks is compared below.
+            if requirement.parameters[i].type is OpaqueTypeSymbol || candidate.parameters[i].type is OpaqueTypeSymbol {
+                continue
+            }
+
             let expected = pinned.apply(ConformanceChecker.expectedType(requirement.parameters[i].type, rename, arguments, proto, conformer))
             let actual = pinned.apply(ConformanceChecker.actualType(candidate.parameters[i].type, candidate, view, conformer))
             if !expected.equals(actual) && !expected.isError && !actual.isError {
@@ -2281,7 +2294,7 @@ public struct ConformanceChecker {
             return "it is 'mutating', and the requirement is not"
         }
 
-        return candidate.typeParameters.isEmpty ? none : ConformanceChecker.asksMore(requirement, candidate, proto, arguments, route, view)
+        return pairs.isEmpty ? none : ConformanceChecker.asksMore(requirement, candidate, pairs, proto, arguments, route, view)
     }
 
     /// What a generic witness asks of its type parameters that the
@@ -2291,6 +2304,7 @@ public struct ConformanceChecker {
     static fn asksMore(
         _ requirement: FunctionSymbol,
         _ candidate: FunctionSymbol,
+        _ pairs: (mine: TypeParameterSymbol, theirs: TypeParameterSymbol)[],
         _ proto: NamedTypeSymbol,
         _ arguments: TypeSubstitution,
         _ route: ConformanceRoute,
@@ -2300,14 +2314,14 @@ public struct ConformanceChecker {
         var wanted: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
         var given: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
         var standIns: TypeParameterSymbol[] = []
-        for i in 0..<requirement.typeParameters.count {
-            let parameter = requirement.typeParameters[i]
-            let standIn = TypeParameterSymbol(candidate.typeParameters[i].name, requirement, none, i)
+        for i in 0..<pairs.count {
+            let parameter = pairs[i].theirs
+            let standIn = TypeParameterSymbol(pairs[i].mine.name, requirement, none, i)
             standIn.allowsNoncopyable = parameter.allowsNoncopyable
             standIn.valueType = parameter.valueType
             standIns.append(standIn)
             wanted[parameter] = standIn
-            given[candidate.typeParameters[i]] = standIn
+            given[pairs[i].mine] = standIn
         }
 
         let required = TypeSubstitution(wanted)
@@ -2320,11 +2334,22 @@ public struct ConformanceChecker {
             route.pinned.apply(asked.apply(ConformanceChecker.actualType(type, candidate, view, route.giver)))
         }
 
+        // 'some Sequence<Int>' asks a Sequence, and that its Element is Int.
+        var same = TypeEquivalence.requirementsOf(route.within)
         for i in 0..<standIns.count {
-            standIns[i].constraints = requirement.typeParameters[i].constraints.map(expected)
+            guard let opaque = pairs[i].theirs.opaqueParameter else {
+                standIns[i].constraints = pairs[i].theirs.constraints.map(expected)
+                continue
+            }
+
+            standIns[i].constraints = [expected(opaque.constraint)]
+            if let asking = opaque.constraint as? NamedTypeSymbol, asking.typeKind == .Protocol {
+                for (associated, said) in zip(asking.originalDefinition.associatedTypes, opaque.arguments) {
+                    same.append(SameTypeRequirement(AssociatedTypes.member(standIns[i], associated), expected(said)))
+                }
+            }
         }
 
-        var same = TypeEquivalence.requirementsOf(route.within)
         same.append(contentsOf: requirement.sameTypeRequirements.map({ SameTypeRequirement(expected($0.left), expected($0.right)) }))
         var conformances = TypeEquivalence.conformanceRequirementsOf(route.within)
         conformances.append(contentsOf: requirement.conformanceRequirements.map({ ConformanceRequirement(expected($0.subject), expected($0.constraint)) }))
@@ -2332,7 +2357,7 @@ public struct ConformanceChecker {
 
         let more = { (condition: String) in "it asks '\(condition)', and the requirement does not" }
         for i in 0..<standIns.count {
-            let parameter = candidate.typeParameters[i]
+            let parameter = pairs[i].mine
             let standIn = standIns[i]
             if (parameter.valueType == none) != (standIn.valueType == none) {
                 return ""
@@ -2344,6 +2369,13 @@ public struct ConformanceChecker {
 
             if standIn.allowsNoncopyable && !parameter.allowsNoncopyable {
                 return more("\(parameter.name): Copyable")
+            }
+
+            if let opaque = parameter.opaqueParameter {
+                let asking = OpaqueTypeSymbol(actual(opaque.constraint), arguments: opaque.arguments.map(actual))
+                if !Conversions.satisfies(known.canonical(standIn), asking.constraint, known) || !Conversions.meetsArguments(known.canonical(standIn), asking, known) {
+                    return more(opaque.toDisplayString())
+                }
             }
 
             for constraint in parameter.constraints where !Conversions.satisfies(known.canonical(standIn), actual(constraint), known) {
@@ -2378,7 +2410,7 @@ public struct ConformanceChecker {
     /// in Matches).
     static fn actualType(_ type: TypeSymbol, _ candidate: FunctionSymbol, _ view: TypeSubstitution, _ conformer: NamedTypeSymbol) -> TypeSymbol {
         if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
-            return ConformanceChecker.defaultView(ext, conformer).apply(ConformanceChecker.substituteSelf(type, ext.extendedType, conformer))
+            return view.apply(ConformanceChecker.substituteSelf(type, ext.extendedType, conformer))
         }
 
         if candidate.dynamicSelf != none {
@@ -2391,9 +2423,9 @@ public struct ConformanceChecker {
     /// What a generic protocol's parameters are in a default an extension of
     /// it gives a conformer: a 'fn h() -> T' of 'extension P' is an 'h() ->
     /// Int' to a 'struct N: P<Int>'. Of several instances it conforms by,
-    /// the first that the extension is for, as lowering takes
-    /// (SilGen.instanceGiving).
-    static fn defaultView(_ ext: ExtensionSymbol, _ conformer: NamedTypeSymbol) -> TypeSubstitution {
+    /// the one being met, 'proto' with 'arguments' (#1665); else the first
+    /// that the extension is for, as lowering takes (SilGen.instanceGiving).
+    static fn defaultView(_ ext: ExtensionSymbol, _ conformer: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ arguments: TypeSubstitution) -> TypeSubstitution {
         let owner = ext.extendedType.originalDefinition
         if owner.typeParameters.isEmpty {
             return .empty
@@ -2401,6 +2433,13 @@ public struct ConformanceChecker {
 
         let own = TypeBinder.ownConstruction(conformer)
         var first: NamedTypeSymbol? = none
+        if proto.originalDefinition === owner {
+            let met = owner.construct(owner.typeParameters.map { arguments.apply($0) })
+            if ext.unmet(by: conformer.extendedSelf, through: met, none) == none {
+                return .forType(met)
+            }
+        }
+
         for supertype in Conversions.supertypes(own) {
             guard let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === owner, instance.typeArguments.count == owner.typeParameters.count else {
                 continue

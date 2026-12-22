@@ -1104,11 +1104,12 @@ extension Parser {
     }
 
     /// An identifier starts a binding, a qualified union case or a record
-    /// pattern; the dots and the brace decide which.
+    /// pattern; the dots and the brace decide which. Its type is written as
+    /// any is, with its type arguments: 'Outer<String>.Way.Back' (#1665).
     fn parseNamedPattern() -> GreenNode {
-        let segments = countNameSegments()
-        if isRecordPatternBrace(segments * 2 - 1) {
-            return parseRecordPattern(parseTypeNameSegments(segments))
+        let (segments, tokens) = countNameSegments()
+        if isRecordPatternBrace(tokens) {
+            return parseRecordPattern(parseTypeNameSegments(segments, generic: true))
         }
 
         if segments == 1 {
@@ -1116,7 +1117,7 @@ extension Parser {
         }
 
         // The last segment is the case name; everything before it qualifies it.
-        let qualifier = parseTypeNameSegments(segments - 1)
+        let qualifier = parseTypeNameSegments(segments - 1, generic: true)
         let dot = eatToken(.DotToken)
         let name = eatMemberName()
         let arguments = at(.OpenParenToken) ? parsePatternArgumentList() : none
@@ -1164,23 +1165,36 @@ extension Parser {
         }
     }
 
-    /// The names in an 'ident ('.' ident)*' run; the last may be a reserved
-    /// keyword on its line ('Mode.default'), as a member's name may.
-    fn countNameSegments() -> Int {
+    /// The names in an 'ident ('.' ident)*' run, each with the type
+    /// arguments a '.' or a '{' follows, and the tokens they are; the last
+    /// may be a reserved keyword on its line ('Mode.default'), as a member's
+    /// name may.
+    fn countNameSegments() -> (names: Int, tokens: Int) {
         var count = 1
-        var offset = 1
+        var offset = pastTypeArguments(1)
         while peekKind(offset) == .DotToken {
             let name = peek(offset + 1)
             if !SyntaxFacts.canName(name.syntaxKind) {
                 let onLine = !GreenNode.hasNewLine(peek(offset).trailingTrivia) && !GreenNode.hasNewLine(name.leadingTrivia)
-                return name.isKeywordToken && onLine ? count + 1 : count
+                return name.isKeywordToken && onLine ? (names: count + 1, tokens: offset + 2) : (names: count, tokens: offset)
             }
 
             count += 1
-            offset += 2
+            offset = pastTypeArguments(offset + 2)
         }
 
-        return count
+        return (names: count, tokens: offset)
+    }
+
+    /// The offset past the type arguments a pattern's name has at 'offset':
+    /// a '<' whose '>' a '.' or a '{' follows. The offset itself for none.
+    fn pastTypeArguments(_ offset: Int) -> Int {
+        if peekKind(offset) != .LessToken {
+            return offset
+        }
+
+        let after = afterTypeArguments(offset)
+        return peekKind(after) == .DotToken || peekKind(after) == .OpenBraceToken ? after : offset
     }
 
     fn parseTypeNameSegments(_ count: Int, generic: Bool = false) -> GreenNode {

@@ -82,7 +82,7 @@ extension FunctionLowering {
         var at = place
         while true {
             if let index = at as? BoundIndexAccess {
-                if let indexer = index.subscriptFunction, asArrayIndexing(index) == none, generator.subscriptModify(subscriptWitness(indexer, index.receiver)) != none {
+                if let indexer = index.subscriptFunction, asArrayIndexing(index) == none, generator.subscriptModify(subscriptWitness(indexer, index)) != none {
                     after.append(contentsOf: outer)
                 }
 
@@ -365,7 +365,7 @@ extension FunctionLowering {
         }
 
         if let subscripted = place as? BoundIndexAccess, let indexer = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none,
-            generator.subscriptModify(subscriptWitness(indexer, subscripted.receiver)) != none {
+            generator.subscriptModify(subscriptWitness(indexer, subscripted)) != none {
             return true
         }
 
@@ -1142,13 +1142,33 @@ extension FunctionLowering {
             owner = reference.referencedType
         }
 
-        let call = BoundCall(unary.syntax, none, callee, [unary.operand], type: unary.type)
-        if let declaring = SilGen.ownerOf(callee), declaring.isGenericDefinition {
-            call.substitution = .forType(owner)
-        } else {
-            call.substitution = .empty
+        // A superclass's, met for a subclass's operand, takes it as that
+        // class; an array extension's takes a slice of its elements; and a
+        // protocol extension's Self is the operand's type, as with an infix
+        // one's (userBinaryCall).
+        var operand = unary.operand
+        var substitution = TypeSubstitution.empty
+        if let declaring = SilGen.ownerOf(callee) {
+            if declaring.typeKind == .Class || declaring.typeKind == .Actor, let subclass = owner as? NamedTypeSymbol, subclass.typeKind == .Class || subclass.typeKind == .Actor,
+                subclass.originalDefinition !== declaring.originalDefinition, let inherited = SilGen.instanceOf(subclass, declaring) {
+                owner = inherited
+                operand = asSuperclass(operand, TypeSubstitution.forType(inherited).apply(callee.parameters[0].type))
+            }
+
+            if declaring.extendedArray != none {
+                substitution = Compilation.matchArray(declaring, owner) ?? TypeSubstitution.empty
+                if let slice = substitution.apply(callee.parameters[0].type) as? ArrayTypeSymbol, slice.arrayKind == .Slice, let given = sub(operand.type) as? ArrayTypeSymbol, given.arrayKind != .Slice {
+                    operand = BoundConversion(operand.syntax, slice, operand, .Identity)
+                }
+            } else if declaring.isGenericDefinition {
+                substitution = .forType(owner)
+            } else if declaring.originalDefinition.typeKind == .Protocol, let selfParameter = declaring.originalDefinition.selfTypeParameter, !(owner is TypeParameterSymbol) {
+                substitution = TypeSubstitution([selfParameter: owner])
+            }
         }
 
+        let call = BoundCall(unary.syntax, none, callee, [operand], type: unary.type)
+        call.substitution = substitution
         return expression(call)
     }
 

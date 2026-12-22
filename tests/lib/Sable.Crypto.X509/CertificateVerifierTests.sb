@@ -305,6 +305,81 @@ fn aCriticalExtensionThatIsNotKnownIsRefused() {
     expect(problem(plain, [], root) == none)
 }
 
+/// The extension of one distribution point, as the builder writes it, but
+/// critical.
+fn criticalPoints(_ b: inout CertificateBuilder, _ by: Authority) {
+    let made = server("a.example.com", by: by) { (other: inout CertificateBuilder) in other.crlDistributionPoints = [CrlDistributionPoint(uri: "http://crl.example/1.crl")] }
+    let identifier = ObjectIdentifier([2, 5, 29, 31])
+    let plain = made.extensions.first(where: { $0.identifier == identifier })!
+    b.extensions.append(CertificateExtension(identifier, isCritical: true, value: plain.value))
+}
+
+// Critical distribution points ask that revocation be asked about: by a
+// list or a response given, or after.
+@test
+fn criticalDistributionPointsAskThatRevocationIsKnown() throws {
+    let root = authority("Root", by: none)
+    let leaf = server("a.example.com", by: root) { (b: inout CertificateBuilder) in criticalPoints(&b, root) }
+    let unknown = CertificateError.RevocationUnknown(reason: " has critical CRL distribution points, and no revocation list or OCSP response says whether it is revoked")
+    expect(problem(leaf, [], root) == unknown)
+
+    var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    fn found() -> CertificateError? {
+        do {
+            _ = try verifier.verify(leaf, host: "a.example.com")
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    // A list of every reason says that it holds, or that it does not.
+    var builder = CertificateRevocationListBuilder(number: 1)
+    verifier.revocationLists = [try builder.issued(by: root.certificate, signingKey: root.key)]
+    expect(found() == none)
+    builder.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://crl.example/1.crl")
+    verifier.revocationLists = [try builder.issued(by: root.certificate, signingKey: root.key)]
+    expect(found() == none)
+    var revoking = CertificateRevocationListBuilder(number: 2)
+    revoking.revoke(leaf)
+    verifier.revocationLists = [try revoking.issued(by: root.certificate, signingKey: root.key)]
+    expect(found() == CertificateError.Revoked(subject: ""))
+
+    // One of some reasons, of another point, or of another issuer, says
+    // nothing of the rest.
+    let other = authority("Other", by: none)
+    var partial = CertificateRevocationListBuilder(number: 3)
+    partial.issuingDistributionPoint = IssuingDistributionPoint(names: [], reasons: [.KeyCompromise])
+    var elsewhere = CertificateRevocationListBuilder(number: 4)
+    elsewhere.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://crl.example/2.crl")
+    verifier.revocationLists = [
+        try partial.issued(by: root.certificate, signingKey: root.key), try elsewhere.issued(by: root.certificate, signingKey: root.key),
+        try CertificateRevocationListBuilder(number: 5).issued(by: other.certificate, signingKey: other.key),
+    ]
+    expect(found() == unknown)
+
+    // A responder's answer.
+    let now = UtcDateTime.now()
+    verifier.revocationLists = []
+    let request = try OcspRequest(for: leaf, issuer: root.certificate)
+    let answers = request.certificates.map { OcspAnswer($0, .Good, thisUpdate: now, nextUpdate: now.adding(.hours(12))) }
+    verifier.ocspResponses = [try OcspResponse.issue(answers, by: root.certificate, signingKey: root.key, at: now, nonce: none)]
+    expect(found() == none)
+
+    // Who verifies asks after.
+    verifier.ocspResponses = []
+    verifier.revocationIsCheckedAfter = true
+    expect(found() == none)
+
+    // A trusted certificate's own points ask nothing.
+    let trusted = authority("Trusted", by: none) { (b: inout CertificateBuilder) in criticalPoints(&b, root) }
+    expect(problem(server("a.example.com", by: trusted), [], trusted) == none)
+    // An intermediate's do.
+    let between = authority("Between", by: root) { (b: inout CertificateBuilder) in criticalPoints(&b, root) }
+    let named = CertificateError.RevocationUnknown(reason: "CN=Between has critical CRL distribution points, and no revocation list or OCSP response says whether it is revoked")
+    expect(problem(server("a.example.com", by: between), [between.certificate], root) == named)
+}
+
 @test
 fn theProfilesAskForMore() {
     let root = authority("Root", by: none)

@@ -53,6 +53,41 @@ fn everyKindOfPartIsNamedInAnyCase() throws {
     }
 }
 
+// The subject of 'openssl req -x509 -subj
+// "/DC=net/DC=example/CN=Mail/emailAddress=a@example.net"': a domain's
+// labels and a mailbox are IA5String (RFC 5280 §4.1.2.4, §4.1.2.6), the
+// common name UTF8String.
+let opensslsName: String = "305b31133011060a0992268993f22c64011916036e657431173015060a0992268993f22c64011916076578616d706c65" +
+    "310d300b06035504030c044d61696c311c301a06092a864886f70d010901160d61406578616d706c652e6e6574"
+
+@test
+fn domainsAndMailboxesAreWrittenAsOpensslWritesThem() throws {
+    let parts = [NameAttribute(.domainComponent, "net"), NameAttribute(.domainComponent, "example"), NameAttribute(.commonName, "Mail"), NameAttribute(.emailAddress, "a@example.net")]
+    expect(Hex.encode(DistinguishedName(parts).der) == opensslsName)
+    expect(Hex.encode(try DistinguishedName.parse("emailAddress=a@example.net,CN=Mail,DC=example,DC=net").der) == opensslsName)
+}
+
+// What IA5String has no letter for: a domain is given as IDNA makes it.
+@test(arguments: ["DC=ex\u{E4}mple", "emailAddress=\u{E4}@example.net", "CN=a,DC=\\C3\\A4"])
+fn aDomainOrAMailboxOfOtherLettersIsRefused(_ text: String) {
+    let failure = expectThrows(CertificateError.self) { _ = try DistinguishedName.parse(text) }
+    if case .Malformed(let reason)? = failure {
+        expect(reason.hasPrefix("not a name: '"), "\(reason)")
+    } else {
+        expect(false, "\(failure:?)")
+    }
+}
+
+// A name that was read keeps the types it had: older ones have UTF8String.
+@test
+fn aNameReadKeepsItsTypes() throws {
+    let read = try DistinguishedName.parse("DC=#0c036e6574")
+    expect(read.parts[0][0].encoded == [0x0C, 3, 0x6E, 0x65, 0x74] && read.parts[0][0].text == "net")
+    // It is the same name all the same.
+    let made = DistinguishedName([NameAttribute(.domainComponent, "net")])
+    expect(read == made && read.der != made.der)
+}
+
 // As OpenSSL and .NET show names: spaces around what parts them.
 @test
 fn spacesAroundPartsArePassedOver() throws {
@@ -102,12 +137,15 @@ fn valuesOfNoKindAreRefused(_ text: String) {
     expectThrows { _ = try DistinguishedName.parse(text) }
 }
 
+/// The kinds of part whose string has not every letter.
+let ofFewLetters: ObjectIdentifier[] = [.countryName, .serialNumber, .domainComponent, .emailAddress]
+
 // Whatever a value is, what is written of it reads as it.
 @test
 fn whatIsWrittenIsRead() {
     let characters = Gen.element(of: Char[]("ab ,+\"\\<>;=#\u{0}\n\u{7F}\u{E9}\u{301}\u{1F600}"))
     let values = Gen.string(of: characters, count: 0...8)
-    forAll(values, values, Gen.element(of: letters.map { $0.0 }.filter { $0 != .countryName && $0 != .serialNumber }), cases: 500) { one, two, type in
+    forAll(values, values, Gen.element(of: letters.map { $0.0 }.filter { !ofFewLetters.contains($0) }), cases: 500) { one, two, type in
         let name = DistinguishedName([NameAttribute(type, one), NameAttribute(.commonName, two)])
         expect((try? DistinguishedName.parse("\(name)"))?.der == name.der, "\(name)")
     }

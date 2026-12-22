@@ -6078,7 +6078,11 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   purpose, where it says one, and the names it permits and excludes, of
   domains, addresses, mailboxes, URIs and directories; a name of another kind
   that is constrained is refused. Policies are not processed: any is taken,
-  and a critical `policyConstraints` is an extension that is not known.
+  and a critical `policyConstraints` is an extension that is not known. A
+  certificate whose CRL distribution points are critical is taken only where
+  a revocation list of every reason or an OCSP response says that it holds
+  (`RevocationUnknown` else), or where who verifies says that it asks after
+  (`revocationIsCheckedAfter`, which `RevocationChecker.verify` sets).
 - **Profiles.** `.Compatible`, the default, is that. `.Rfc5280` also asks for
   what RFC 5280 asks of who issues certificates, and `.WebPki` for the
   CA/Browser Forum's. The public suffix list is in none of them.

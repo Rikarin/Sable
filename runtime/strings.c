@@ -869,48 +869,9 @@ SableString *sable_string_from_f32(float value) {
     return make_ascii(text, format_f32(value, text));
 }
 
-// A finite float rounded to the nearest half (ties to even) and widened
-// back: what '(float)(_Float16)value' is, done by hand, since not every
-// target has _Float16 in C (WebAssembly has not).
-static float round_to_half(float value) {
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    uint32_t sign = bits & 0x80000000u;
-    float magnitude = fabsf(value);
-    float rounded;
-    if (magnitude >= 65520.0f) {
-        // Past the largest half and the halfway point beyond it.
-        rounded = INFINITY;
-    } else if (magnitude < 0x1p-14f) {
-        // A subnormal half: a multiple of 2^-24, which the scaling keeps exact.
-        rounded = rintf(magnitude * 0x1p24f) * 0x1p-24f;
-    } else {
-        // A normal one keeps ten of the float's 23 fraction bits.
-        uint32_t kept = ((bits & 0x7fffffffu) + 0x0fffu + ((bits >> 13) & 1u)) & ~0x1fffu;
-        memcpy(&rounded, &kept, sizeof rounded);
-    }
-
-    return sign != 0 ? -rounded : rounded;
-}
-
-// F16 the same way, against a half: 0.1, not 0.0999755859375. It comes as
-// the float it widens to exactly; the digits are the fewest that round back
-// to it as a half, and five always do.
+// F16 the same way, against a half: 0.1, not 0.0999755859375.
 static int format_f16(float value, char *text) {
-    int special = format_special(value, text);
-    if (special != 0) {
-        return special;
-    }
-
-    char scientific[FLOAT_TEXT];
-    for (int precision = 1; precision <= 5; precision++) {
-        snprintf(scientific, sizeof scientific, "%.*e", precision - 1, (double)value);
-        if (precision == 5 || round_to_half(strtof(scientific, NULL)) == value) {
-            break;
-        }
-    }
-
-    return layout_float(value < 0, decimal_of_scientific(scientific), text);
+    return format_narrow(value, 11, -14, text);
 }
 
 SableString *sable_string_from_f16(float value) {
@@ -1129,37 +1090,9 @@ void sable_print_bool(bool value) {
     fputs(value ? "true\n" : "false\n", stdout);
 }
 
-// BF16: a float's top sixteen bits, rounded to nearest, ties to even, as
-// LLVM narrows a float to a bfloat; a NaN stays one.
-static float round_to_bf16(float value) {
-    if (isnan(value)) {
-        return value;
-    }
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    bits = (bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u;
-    float rounded;
-    memcpy(&rounded, &bits, sizeof rounded);
-    return rounded;
-}
-
-// BF16 the way F16 is written: the fewest digits that round back to it as a
-// bfloat, which four always are. It comes as the float it widens to exactly.
+// BF16, a float's top sixteen bits, the way F16 is written.
 static int format_bf16(float value, char *text) {
-    int special = format_special(value, text);
-    if (special != 0) {
-        return special;
-    }
-
-    char scientific[FLOAT_TEXT];
-    for (int precision = 1; precision <= 4; precision++) {
-        snprintf(scientific, sizeof scientific, "%.*e", precision - 1, (double)value);
-        if (precision == 4 || round_to_bf16(strtof(scientific, NULL)) == value) {
-            break;
-        }
-    }
-
-    return layout_float(value < 0, decimal_of_scientific(scientific), text);
+    return format_narrow(value, 8, -126, text);
 }
 
 SableString *sable_string_from_bf16(float value) {

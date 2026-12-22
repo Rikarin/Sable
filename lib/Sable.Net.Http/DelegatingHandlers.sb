@@ -114,12 +114,23 @@ public final class RefreshingTokenSource: AccessTokenSource {
 
         var expires: Duration? = none
         if let lasts = given.expiresIn {
-            expires = now + (lasts > refreshBefore ? lasts - refreshBefore : .zero)
+            expires = now.saturatingAdd(lasts > refreshBefore ? lasts.saturatingSub(refreshBefore) : .zero)
         }
 
         let entry = CachedToken(value: given.value, expires: expires)
         cached.withLock { $0 = entry }
         return given.value
+    }
+
+    /// The seconds of an `expires_in`: some servers say of a token that does
+    /// not expire that it lasts for ever so many.
+    static fn lifetime(_ value: JsonDecoder) throws -> Duration {
+        if let seconds = try? value.decodeInt() {
+            return DeltaSeconds.clamped(seconds)
+        }
+
+        let seconds = try value.decodeFloat()
+        return DeltaSeconds.clamped(seconds >= F64(DeltaSeconds.most) ? DeltaSeconds.most : seconds > 0.0 ? Int(seconds) : 0)
     }
 
     static fn fetchClientCredentials(_ client: HttpClient, _ tokenUrl: String, _ clientId: String, _ clientSecret: String, _ scope: String?) async throws -> AccessToken {
@@ -140,7 +151,7 @@ public final class RefreshingTokenSource: AccessTokenSource {
 
         let root = try JsonDecoder.parse(try await response.body.text())
         let value = try root.field("access_token").decodeString()
-        let lasts = root.hasField("expires_in") ? Duration.seconds(try root.field("expires_in").decodeInt()) : none
+        let lasts = root.hasField("expires_in") ? try RefreshingTokenSource.lifetime(root.field("expires_in")) : none
         return AccessToken(value, expiresIn: lasts)
     }
 

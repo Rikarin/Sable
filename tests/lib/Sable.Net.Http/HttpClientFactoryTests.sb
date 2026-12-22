@@ -289,6 +289,44 @@ fn clientCredentialsAreExchangedForAToken() async throws {
     await expectThrows { try await badUrl.token(after: none) }
 }
 
+// #1490: what a Duration cannot hold is a long life, 2^31 seconds.
+@test(arguments: ["2147483648", "99999999999", "9223372036854775807", "99999999999999999999999999", "1e300"])
+fn aTokenOfAnyLifeIsKeptThatLong(_ life: String) async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, text: "{\"access_token\":\"a\",\"expires_in\":" + life + "}")
+    server.respond(.ok, text: "{\"access_token\":\"b\",\"expires_in\":" + life + "}")
+    let clock = TestClock()
+    let tokens = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s", clock: clock)
+    expect(try await tokens.token(after: none) == "a")
+    await clock.advance(by: .seconds(2147483617))
+    expect(try await tokens.token(after: none) == "a")
+    await clock.advance(by: .seconds(1))
+    expect(try await tokens.token(after: none) == "b")
+}
+
+@test(arguments: ["0", "-1", "-99999999999", "-99999999999999999999999999"])
+fn aTokenOfNoLifeIsFetchedAgain(_ life: String) async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, text: "{\"access_token\":\"a\",\"expires_in\":" + life + "}", always: true)
+    let tokens = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s", clock: TestClock())
+    for _ in 0..<2 {
+        expect(try await tokens.token(after: none) == "a")
+    }
+
+    expect(server.requests.count == 2)
+}
+
+@test
+fn aTokenThatLastsAsLongAsADurationHoldsIsKept() async throws {
+    let clock = TestClock()
+    let start = clock.now()
+    let tokens = RefreshingTokenSource(clock: clock) { AccessToken(clock.now() == start.adding(.hours(1)) ? "early" : "late", expiresIn: .max) }
+    await clock.advance(by: .hours(1))
+    expect(try await tokens.token(after: none) == "early")
+    await clock.advance(by: .hours(1))
+    expect(try await tokens.token(after: none) == "early")
+}
+
 @test
 fn basicCredentialsAreAddedUnlessTheRequestHasItsOwn() async throws {
     let fake = FakeHttpHandler()

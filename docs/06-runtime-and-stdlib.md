@@ -1685,7 +1685,12 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     model (null, Bool, integers, floats, strings, bytes,
                     sequences, maps, structs, union cases) that any format
                     can conform to; Describer, NamingPolicy, SerializeError
-                    and the text formats' Position. Each format is a module
+                    and the text formats' Position. A number a text writes
+                    with digits that is past the F64's or F32's range is
+                    refused by every text format, never read as infinity,
+                    which only a format's own word is (TOML's and CSV's
+                    `inf`, YAML's `.inf`, XML's `INF`; JSON has none); one
+                    too small is 0. Each format is a module
                     of its own, below. A type asks
                     `encoder as? CborEncoder` for what one format alone has.
                     Not yet: the zero-copy @inline_layout path

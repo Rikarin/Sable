@@ -160,13 +160,58 @@ fn written(_ value: Single, _ format: String) throws(SerializeError) -> String {
 }
 
 fn read(_ text: String, _ format: String) throws(SerializeError) -> Single {
+    return try read(Single.self, text, format)
+}
+
+fn read<T: Serializable>(_ type: T.Type, _ text: String, _ format: String) throws(SerializeError) -> T {
     return match format {
-        case "JSON" => try Json.decode(Single.self, from: text)
-        case "TOML" => try Toml.decode(Single.self, from: text)
-        case "YAML" => try Yaml.decode(Single.self, from: text)
-        case "XML"  => try Xml.decode(Single.self, from: text)
-        case _      => try Csv.decode(Single[].self, from: text)[0]
+        case "JSON" => try Json.decode(T.self, from: text)
+        case "TOML" => try Toml.decode(T.self, from: text)
+        case "YAML" => try Yaml.decode(T.self, from: text)
+        case "XML"  => try Xml.decode(T.self, from: text)
+        case _      => try Csv.decode(T[].self, from: text)[0]
     }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Wide {
+    var x: F64
+}
+
+// The F64 the format reads the number as.
+fn readWide(_ number: String, _ format: (String, String, String)) throws(SerializeError) -> F64 {
+    let (name, before, after) = format
+    return try read(Wide.self, name == "XML" ? "<r>\(before)\(number)\(after)</r>" : before + number + after, name).x
+}
+
+// One rule for them all: a number written with digits that does not fit is
+// refused, and one too small is 0 (#1627).
+@test(arguments: textFormats)
+fn aNumberPastAnF64IsOutOfRange(_ format: (String, String, String)) throws {
+    for number in ["1e400", "-1e400", "1.7976931348623159e308", "-1.7976931348623159e308", "1" + "0".repeated(309) + ".5"] {
+        guard let error = expectThrows(SerializeError.self, "\(format.0) \(number)", { _ = try readWide(number, format) }) else {
+            continue
+        }
+
+        expect("\(error)".contains("out of "), "\(format.0) \(number): \(error)")
+    }
+
+    expect(try readWide("1.7976931348623157e308", format) == F64.greatestFiniteMagnitude)
+    expect(try readWide("-1.7976931348623157e308", format) == -F64.greatestFiniteMagnitude)
+    expect(try readWide("1e-400", format).bits == 0)
+    expect(try readWide("-1e-400", format).bits == (-0.0).bits)
+}
+
+// What each has for infinity, which JSON has nothing for.
+@test
+fn anInfinityIsTheFormatsWordForIt() throws {
+    for (name, word) in [("TOML", "inf"), ("YAML", ".inf"), ("XML", "INF"), ("CSV", "inf")] {
+        let format = textFormats.first { $0.0 == name }!
+        expect(try readWide(word, format) == F64.infinity, name)
+        expect(try readWide("-" + word, format) == -F64.infinity, name)
+    }
+
+    expectThrows { _ = try readWide("inf", textFormats[0]) }
 }
 
 // The digits "\(x)" writes, not those of the F64 it widens to; and the F32

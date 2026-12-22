@@ -5591,7 +5591,8 @@ into a `Configuration`.
   a test does it with a `TestClock` and no sleep.
 - **Options.** `OptionsMonitor<T>` is bound from a section and checked —
   by a `Validator` (`validatedOptions`) or a closure — at once, and again
-  at each new version, before `reload` returns; a version that does not
+  at each new version, before `reload` returns, one that comes while it is
+  first checked too; a version that does not
   bind or pass is refused and the options kept. The configuration holds its
   monitors weakly. `ServiceCollection.configure` registers a monitor and
   its `Options<T>`, keyed by the options' name, the monitor as a singleton

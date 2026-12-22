@@ -1,5 +1,6 @@
 module OptionsMonitorTests
 
+import Sable.Concurrency
 import Sable.Configuration
 import Sable.Serialize
 import Sable.Testing
@@ -96,6 +97,78 @@ async fn aMonitorLetGoIsToldNoMore() {
     assertEqual(kept.value.port, 82)
     kept = try! await .bind(Server.self, from: configuration.section("Server"))
     assertEqual(kept.value.port, 82)
+}
+
+// Sets the port and reloads, as a change that comes while a check runs.
+fn change(_ memory: MemoryConfigurationProvider, _ configuration: Configuration, port: Int) async {
+    memory.set("Server:Port", "\(port)")
+    try! await configuration.reload()
+}
+
+@test
+async fn aChangeThatComesWhileItBindsIsTaken() {
+    let (memory, configuration) = await memoryConfiguration(["Server:Port": "1"])
+    let checks = Atomic(0)
+    let server = try! await OptionsMonitor.bind(Server.self, from: configuration.section("Server"), validate: { _server in
+        if checks.add(1) == 0 {
+            await change(memory, configuration, port: 2)
+        }
+    })
+    expect(server.value.port == 2 && server.version == 1 && server.refusal == none)
+    assertEqual(checks.load(), 2)
+    // Told once of the next.
+    await change(memory, configuration, port: 3)
+    expect(server.value.port == 3 && server.version == 2)
+    assertEqual(checks.load(), 3)
+}
+
+@test
+async fn aChangeThatComesWhileItBindsMayBeRefused() {
+    let (memory, configuration) = await memoryConfiguration(["Server:Port": "1"])
+    let checks = Atomic(0)
+    let server = try! await OptionsMonitor.bind(Server.self, from: configuration.section("Server"), validate: { _server in
+        if checks.add(1) == 0 {
+            memory.set("Server:Port", "two")
+            try await configuration.reload()
+        }
+    })
+    expect(server.value.port == 1 && server.version == 0)
+    assertEqual(server.refusal, "Server:Port: 'two' is not an integer")
+}
+
+@test
+async fn anOlderChangeWhoseCheckEndsLastIsNotTaken() {
+    let (memory, configuration) = await memoryConfiguration(["Server:Port": "1"])
+    let checks = Atomic(0)
+    // Each change comes within the check of the one before, so the checks
+    // end in the reverse order.
+    let server = try! await OptionsMonitor.bind(Server.self, from: configuration.section("Server"), validate: { _server in
+        let n = checks.add(1)
+        if n < 2 {
+            await change(memory, configuration, port: n + 2)
+        }
+    })
+    expect(server.value.port == 3 && server.version == 1)
+    assertEqual(checks.load(), 3)
+}
+
+@test
+async fn aMonitorBoundWhileOthersAreToldIsToldOfTheNext() {
+    let (memory, configuration) = await memoryConfiguration(["Server:Port": "1"])
+    let added = Mutex<OptionsMonitor<Server>[]>([])
+    // One let go, for the listeners to be gone through once they are told.
+    _ = try! await OptionsMonitor.bind(Server.self, from: configuration.section("Server"))
+    let first = try! await OptionsMonitor.bind(Server.self, from: configuration.section("Server"), validate: { server in
+        if server.port == 2 {
+            let second = try await OptionsMonitor.bind(Server.self, from: configuration.section("Server"))
+            added.withLock { $0.append(second) }
+        }
+    })
+    await change(memory, configuration, port: 2)
+    let second = added.withLock { $0[0] }
+    assertEqual(second.value.port, 2)
+    await change(memory, configuration, port: 3)
+    expect(first.value.port == 3 && second.value.port == 3)
 }
 
 @test

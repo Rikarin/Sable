@@ -2723,7 +2723,11 @@ as the member may: `each(n) { i in total += i; log.append(i) }`. It runs
 during the member's call if at all, so it changes the caller's value; for
 the call, `self` is shared with such closures as a captured `inout`
 parameter is, and written back to the caller however the call ends. A
-closure that may escape may read `self` but not change it (S3205). The
+closure that may escape may read either but not change it (S3205): after the
+call a change would reach no caller, and what the closure reads then is the
+value the call ended with. A local function is held to the same where it is
+used as a value that may escape, or from a closure that may, and is not
+where it is only called. The
 closure's accesses to `self` are made during the call, so a call that changes
 what the closure uses overlaps it (S3062): `inner.with { inner.x = 1 }` is
 refused, and `inner.with { count += 1 }`, another field, is not. An `@autoclosure` argument

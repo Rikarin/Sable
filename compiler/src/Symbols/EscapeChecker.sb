@@ -17,7 +17,10 @@ module Compiler.Symbols
 // closure may capture an 'out' or 'ref' parameter: its captures are kept in
 // an object. An 'inout' one is captured by copy-in, copy-out: the closures
 // share a box holding its value, written back to the caller's storage as
-// the call ends.
+// the call ends. One that may escape may read it but not change it: a change
+// after the call would be to the box alone, and lost (#1342). A local
+// function may change it, unless it is used as a value that may escape or
+// from a closure that may.
 //
 // The C#'s identity sets of nodes and symbols are lists searched with '==='.
 
@@ -29,6 +32,21 @@ import Sable.Syntax
 struct EscapeFrame {
     let owner: Symbol
     let escapes: Bool
+
+    /// A local function, which escapes only as it is used.
+    var isLocalFunction: Bool = false
+
+    /// A closure run as a task or a thread, whose captured 'inout'
+    /// parameters are seen to elsewhere (S3236, ScopeChecker).
+    var isTask: Bool = false
+}
+
+/// An 'inout' parameter changed in local functions, which is refused if one
+/// of them turns out to escape.
+struct ChangeInLocal {
+    let parameter: ParameterSymbol
+    let at: BoundNode
+    let within: Symbol[]
 }
 
 public struct EscapeChecker {
@@ -36,6 +54,7 @@ public struct EscapeChecker {
         let walker = EscapeWalker(diagnostics)
         walker.frames.append(EscapeFrame(owner: function, escapes: false))
         walker.visit(body)
+        walker.reportChangesInEscapingLocals()
     }
 
     /// A closure parameter that is not '@escaping': of a function, a closure
@@ -139,6 +158,20 @@ final class EscapeWalker {
 
     var reportedSelf: Symbol[] = []
 
+    /// Closures given to a '@Sendable' parameter.
+    var tasks: BoundClosure[] = []
+
+    /// Local functions that may be called once the call is over.
+    var escapingLocals: Symbol[] = []
+
+    /// A local function, and one whose body uses it.
+    var usedIn: (used: Symbol, user: Symbol)[] = []
+
+    /// The closures and local functions already told about a parameter.
+    var reportedChanges: (parameter: ParameterSymbol, within: Symbol)[] = []
+
+    var changesInLocals: ChangeInLocal[] = []
+
     init(_ diagnostics: Compiler.Syntax.DiagnosticBag) {
         self.diagnostics = diagnostics
     }
@@ -155,6 +188,11 @@ final class EscapeWalker {
 
     fn visit(_ node: BoundNode) {
         if let call = node as? BoundCall {
+            usesLocal(call.function, asValue: false)
+            if call.function.isMutating, let receiver = call.receiver {
+                parameterWritten(receiver, call)
+            }
+
             // A mutating method called on self, or on a part of it.
             if call.function.isMutating {
                 var changes = false
@@ -185,6 +223,11 @@ final class EscapeWalker {
                     passed(call.arguments[i])
                 }
 
+                if parameter.isSendable, let closure = EscapeChecker.unwrapped(call.arguments[i]) as? BoundClosure,
+                    ScopeChecker.isScopedSpawn(call.function) || !ScopeChecker.inUnsafe(closure.syntax) {
+                    tasks.append(closure)
+                }
+
                 i += 1
             }
         } else if let indirect = node as? BoundIndirectCall {
@@ -201,7 +244,10 @@ final class EscapeWalker {
                     }
                 }
             }
+        } else if let named = node as? BoundFunctionReference {
+            usesLocal(named.function, asValue: !allowed.contains(where: { $0 === named }))
         } else if let reference = node as? BoundUnaryOperator, reference.operatorKind == .AddressOf {
+            parameterWritten(reference.operand, reference)
             referred(reference)
         } else if let firstRead = node as? BoundFieldAccess, firstRead.field.isLazy, changesSelf(firstRead) {
             // A lazy property's first read stores it.
@@ -217,10 +263,10 @@ final class EscapeWalker {
                 passed(wrapped)
             }
 
-            nested(closure, closure.symbol, escapes)
+            nested(closure, EscapeFrame(owner: closure.symbol, escapes: escapes, isTask: tasks.contains(where: { $0 === closure })))
             return
         } else if let local = node as? BoundLocalFunction {
-            nested(local, local.symbol, true)
+            nested(local, EscapeFrame(owner: local.symbol, escapes: true, isLocalFunction: true))
             return
         } else if let access = node as? BoundParameterAccess, access.parameter.modifier != .InOut, EscapeChecker.isByAddress(access.parameter) {
             // An inout parameter may be captured: it is copied in to a box
@@ -239,14 +285,20 @@ final class EscapeWalker {
             selfRead()
         }
 
+        if let assignment = node as? BoundAssignment {
+            parameterWritten(assignment.target, assignment.target)
+        } else if let firstRead = node as? BoundFieldAccess, firstRead.field.isLazy {
+            parameterWritten(firstRead, firstRead)
+        }
+
         for child in node.children {
             visit(child)
         }
     }
 
-    fn nested(_ node: BoundNode, _ owner: Symbol, _ escapes: Bool) {
-        frames.append(EscapeFrame(owner: owner, escapes: escapes))
-        if let function = owner as? FunctionSymbol, !anyEscapesAfter(0) {
+    fn nested(_ node: BoundNode, _ frame: EscapeFrame) {
+        frames.append(frame)
+        if let function = frame.owner as? FunctionSymbol, !anyEscapesAfter(0) {
             function.isContainedClosure = true
         }
 
@@ -334,13 +386,23 @@ final class EscapeWalker {
             return false
         }
 
+        if let selfAccess = EscapeWalker.changedRoot(start) as? BoundSelfAccess, selfAccess.isMutable {
+            return !selfAccess.type.isReferenceType
+        }
+
+        return false
+    }
+
+    /// What a change to a place changes: the binding, or the self, that
+    /// holds the value it is in; none where that is an object's.
+    static fn changedRoot(_ start: BoundExpression) -> BoundExpression? {
         var place = start
         while true {
             if let conversion = place as? BoundConversion {
                 place = conversion.operand
             } else if let access = place as? BoundFieldAccess, let receiver = access.receiver, !access.field.isStatic {
                 if access.writesObject {
-                    return false
+                    return none
                 }
 
                 place = receiver
@@ -348,14 +410,100 @@ final class EscapeWalker {
                 place = element.receiver
             } else if let index = place as? BoundIndexAccess {
                 if index.writesObject {
-                    return false
+                    return none
                 }
 
                 place = index.receiver
-            } else if let selfAccess = place as? BoundSelfAccess, selfAccess.isMutable {
-                return !selfAccess.type.isReferenceType
             } else {
-                return false
+                return place
+            }
+        }
+    }
+
+    /// A write to a place in an 'inout' parameter, from a closure or a local
+    /// function inside the function that takes it: one that may run once the
+    /// call is over would change what no longer reaches the caller.
+    fn parameterWritten(_ place: BoundExpression, _ at: BoundNode) {
+        guard frames.count >= 2, let access = EscapeWalker.changedRoot(place) as? BoundParameterAccess, access.parameter.modifier == .InOut else {
+            return
+        }
+
+        let owner = ownerOf(access.parameter)
+        if owner < 0 {
+            return
+        }
+
+        var within: Symbol[] = []
+        for frame in frames[(owner + 1)...] {
+            if frame.isLocalFunction {
+                within.append(frame.owner)
+            } else if frame.escapes && !frame.isTask {
+                reportChange(access.parameter, at, frame.owner)
+                return
+            }
+        }
+
+        if !within.isEmpty {
+            changesInLocals.append(ChangeInLocal(parameter: access.parameter, at: at, within: within))
+        }
+    }
+
+    fn reportChange(_ parameter: ParameterSymbol, _ at: BoundNode, _ within: Symbol) {
+        if reportedChanges.contains(where: { $0.parameter === parameter && $0.within === within }) {
+            return
+        }
+
+        reportedChanges.append((parameter: parameter, within: within))
+        let what = within.name.isEmpty ? "a closure that may outlive the call" : "'\(within.name)' may outlive the call as it is used here, so it"
+        diagnostics.error(.ERR_Escapes, at.syntax.span, "\(what) cannot change '\(parameter.name)': an 'inout' parameter is the caller's value only for the length of the call; pass the closure straight to a parameter that is not '@escaping', or change a copy and assign it back")
+    }
+
+    /// A local function called, or named as a value: it escapes as a value
+    /// kept, and as what an escaping closure uses.
+    fn usesLocal(_ function: FunctionSymbol, asValue: Bool) {
+        guard function.containingSymbol is FunctionSymbol, !Binder.isClosureSymbol(function) else {
+            return
+        }
+
+        let owner = ownerOf(function)
+        if owner < 0 {
+            return
+        }
+
+        var escapes = asValue
+        for frame in frames[(owner + 1)...] {
+            if frame.isLocalFunction {
+                usedIn.append((used: function, user: frame.owner))
+            } else if frame.escapes && !frame.isTask {
+                escapes = true
+            }
+        }
+
+        if escapes && !escapingLocals.contains(where: { $0 === function }) {
+            escapingLocals.append(function)
+        }
+    }
+
+    /// What a local function that escapes uses escapes with it.
+    fn reportChangesInEscapingLocals() {
+        if changesInLocals.isEmpty {
+            return
+        }
+
+        var next = 0
+        while next < escapingLocals.count {
+            let user = escapingLocals[next]
+            next += 1
+            for use in usedIn where use.user === user && !escapingLocals.contains(where: { $0 === use.used }) {
+                escapingLocals.append(use.used)
+            }
+        }
+
+        for change in changesInLocals {
+            if let escaping = change.within.first(where: { inner in
+                escapingLocals.contains(where: { $0 === inner })
+            }) {
+                reportChange(change.parameter, change.at, escaping)
             }
         }
     }
@@ -390,6 +538,8 @@ final class EscapeWalker {
             place = unary.operand
             lent.append(unary)
         }
+
+        parameterWritten(place, argument)
 
         if changesSelf(place) {
             selfChanged(place)

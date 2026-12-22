@@ -322,6 +322,43 @@ fn eachOperationIsSampledAsJaegerSays() {
     expect(sample(sampler, "POST /", 7) == .RecordAndSample)
 }
 
+fn lowerBound(_ perSecond: String) -> String {
+    return "{\"operationSampling\":{\"defaultSamplingProbability\":0.0,\"defaultLowerBoundTracesPerSecond\":" + perSecond
+        + ",\"perOperationStrategies\":[{\"operation\":\"a\",\"probabilisticSampling\":{\"samplingRate\":0.0}}]}}"
+}
+
+// A busy operation uses up its own lower bound, not a rare one's (#1497),
+// whether the strategy names it or not; and a poll that tells the same
+// bound gives no operation a trace more.
+@test
+fn eachOperationHasItsOwnLowerBound() {
+    let time = TestTime()
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { time.now.load() })
+    expect(sampler.apply(lowerBound("1")))
+    expect(sample(sampler, "a", 1) == .RecordAndSample && sample(sampler, "a", 2) == .Drop)
+    expect(sample(sampler, "b", 3) == .RecordAndSample && sample(sampler, "b", 4) == .Drop)
+    expect(sampler.apply(lowerBound("1.0")))
+    expect(sample(sampler, "a", 5) == .Drop && sample(sampler, "c", 6) == .RecordAndSample)
+    time.now.add(1_000_000_000)
+    expect(sample(sampler, "a", 7) == .RecordAndSample && sample(sampler, "a", 8) == .Drop && sample(sampler, "b", 9) == .RecordAndSample)
+    expect(sampler.apply(lowerBound("2")))
+    expect(sample(sampler, "a", 10) == .RecordAndSample && sample(sampler, "a", 11) == .RecordAndSample && sample(sampler, "a", 12) == .Drop)
+    expect(sampler.apply(lowerBound("0")) && sample(sampler, "d", 13) == .Drop)
+}
+
+// The operations kept are 2000, and the others share one limiter.
+@test
+fn theOperationsWithABoundOfTheirOwnAreLimited() {
+    let sampler = JaegerRemoteSampler(serviceName: "orders", pipeline: FakeHttpHandler(), now: { 0 })
+    expect(sampler.apply(lowerBound("1")))
+    var sampled = 0
+    for i in 0..<2010 {
+        sampled += sample(sampler, "op \(i)", 1) == .RecordAndSample ? 1 : 0
+    }
+
+    expect(sampled == 2001)
+}
+
 @test
 fn aRateLimitIsSoManyTracesASecond() {
     let time = TestTime()

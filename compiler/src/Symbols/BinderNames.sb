@@ -37,6 +37,17 @@ extension Binder {
         return type.extendedSelf
     }
 
+    /// What 'Self' and 'self' are in the code being bound: in a member of a
+    /// class that is not 'final' whose result is Self, the class it is called
+    /// on, which may be a subclass.
+    fn ownSelf(_ type: NamedTypeSymbol) -> TypeSymbol {
+        if type.originalDefinition.dynamicSelf != none, let own = TypeBinder.dynamicSelf(containingSymbol), own === type.originalDefinition.dynamicSelf {
+            return own
+        }
+
+        return Binder.selfTypeOf(type)
+    }
+
     fn enclosingType() -> NamedTypeSymbol? {
         var symbol: Symbol? = containingSymbol
         while let here = symbol {
@@ -180,7 +191,7 @@ extension Binder {
         // 'Self' is the type, as it is in a signature.
         if syntax.selfKeyword.kind == SableKind.CapitalSelfKeyword.raw {
             if let enclosing = enclosingType() {
-                return BoundTypeExpression(node, Binder.selfTypeOf(enclosing))
+                return BoundTypeExpression(node, ownSelf(enclosing))
             }
 
             error(.ERR_SelfOutsideType, node.span, "'Self' is only available inside a type")
@@ -199,7 +210,7 @@ extension Binder {
                 return BoundError(node)
             }
 
-            return BoundSelfAccess(node, Binder.selfTypeOf(type), isMutable: selfIsMutable(type))
+            return BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
         }
 
         error(.ERR_SelfOutsideType, node.span, "'self' is only available inside a type")
@@ -308,7 +319,7 @@ extension Binder {
         // Members of the enclosing type, reached implicitly through self,
         // including the ones it inherits.
         unmetRequirement = none
-        if let enclosing = enclosingType(), let inherited = lookupMember(Binder.selfTypeOf(enclosing), name) {
+        if let enclosing = enclosingType(), let inherited = lookupMember(ownSelf(enclosing), name) {
             if !inherited.members.isEmpty && !inherited.members.contains(where: { isAccessible($0) }) {
                 reportInaccessible(inherited.members[0], syntax)
                 return BoundError(syntax)
@@ -683,7 +694,7 @@ extension Binder {
             checkIsolatedField(syntax, field)
 
             let access = BoundFieldAccess(syntax, receiver, field, type: substitution.apply(field.type))
-            access.substitution = receiver == none && field.isStatic ? substitution : .empty
+            access.substitution = receiver == none && field.isStatic ? substitution : Binder.selfOnly(substitution, field)
             access.isOfObject = receiver != none && isObject(receiver!.type)
             if field.isComputed && field.containingSymbol is ExtensionSymbol {
                 checkUnions(field, substitution, syntax)
@@ -747,6 +758,16 @@ extension Binder {
         return BoundError(syntax)
     }
 
+    /// What a property that gives its class's Self is read with: that, of
+    /// what is known through its receiver.
+    static fn selfOnly(_ substitution: TypeSubstitution, _ field: FieldSymbol) -> TypeSubstitution {
+        guard let own = TypeBinder.dynamicSelf(field), let given = substitution.lookup(own) else {
+            return .empty
+        }
+
+        return TypeSubstitution([own: given])
+    }
+
     /// The function whose body is being bound, if any.
     fn enclosingFunction() -> FunctionSymbol? {
         var symbol: Symbol? = containingSymbol
@@ -785,7 +806,9 @@ extension Binder {
         // one's array. A protocol's, reached from one refining it: the
         // refining one's Self.
         var selfType = Binder.selfTypeOf(containingType)
-        if containingType.extendedArray != none || containingType.typeKind == .Protocol, let enclosing = enclosingType() {
+        if let enclosing = enclosingType(), enclosing.dynamicSelf != none {
+            selfType = ownSelf(enclosing)
+        } else if containingType.extendedArray != none || containingType.typeKind == .Protocol, let enclosing = enclosingType() {
             selfType = Binder.selfTypeOf(enclosing)
         }
 
@@ -1096,6 +1119,11 @@ extension Binder {
                 }
 
                 if !available.isEmpty {
+                    // What gives its class's Self gives the type looked in.
+                    if let own = named.dynamicSelf, available.contains(where: { TypeBinder.dynamicSelf($0) != none }) {
+                        substitution = Binder.combine(TypeSubstitution([own: selfType]), substitution)
+                    }
+
                     var bases: TypeSymbol[] = []
                     for base in Binder.mostRefinedFirst(basesHere(named)) where withheld(named, base, selfType) == none {
                         bases.append(substitution.apply(base))

@@ -2206,10 +2206,89 @@ public final class TypeBinder {
                 return conforming
             }
 
+            if let own = TypeBinder.dynamicSelf(selfType, enclosing, context) {
+                return own
+            }
+
             return enclosing.extendedSelf
         }
 
         return ErrorTypeSymbol.instance
+    }
+
+    /// The member of a type that code is in, or a member itself.
+    static fn memberAround(_ context: Symbol) -> Symbol? {
+        var at: Symbol? = context
+        var member: Symbol? = none
+        while let symbol = at, !(symbol is NamedTypeSymbol), !(symbol is ExtensionSymbol) {
+            member = symbol
+            at = symbol.containingSymbol
+        }
+
+        return member
+    }
+
+    /// The 'dynamicSelf' of the class code is in, where 'Self' is that there:
+    /// in a member whose result says it.
+    static fn dynamicSelf(_ context: Symbol) -> TypeParameterSymbol? {
+        let member = TypeBinder.memberAround(context)
+        if let property = member as? FieldSymbol {
+            let owner = (property.containingSymbol as? ExtensionSymbol)?.extendedType ?? property.containingSymbol as? NamedTypeSymbol
+            guard property.isComputed, let own = owner?.dynamicSelf, TypeSubstitution.mentions(property.type, own) else {
+                return none
+            }
+
+            return own
+        }
+
+        return (member as? FunctionSymbol)?.dynamicSelf
+    }
+
+    /// 'Self' written in a class that is not 'final': its 'dynamicSelf' in
+    /// the result of a method, or of a property or subscript only read, and
+    /// in the body of a member with such a result. None anywhere else, as in
+    /// a parameter, where any object of the class may come: the class.
+    static fn dynamicSelf(_ written: SelfTypeSyntax, _ enclosing: NamedTypeSymbol, _ context: Symbol) -> TypeParameterSymbol? {
+        guard let own = enclosing.dynamicSelf, let member = TypeBinder.memberAround(context), let declaration = member.declarations.first else {
+            return none
+        }
+
+        // Itself, optional, or what an array or a tuple holds: what may be a
+        // subclass's where the class's is wanted.
+        var at = Compilation.syntaxParent(written.node)
+        while let around = at,
+            OptionalTypeSyntax.cast(around) != none || FixedSizeArrayTypeSyntax.cast(around) != none || SliceTypeSyntax.cast(around) != none
+            || ParenthesizedTypeSyntax.cast(around) != none || TupleTypeSyntax.cast(around) != none || TupleTypeElementSyntax.cast(around) != none {
+            at = Compilation.syntaxParent(around)
+        }
+
+        if let around = at, let holder = Compilation.syntaxParent(around) {
+            if ReturnClauseSyntax.cast(around) != none && holder == declaration {
+                guard let function = member as? FunctionSymbol else {
+                    return none
+                }
+
+                return function.functionKind == .Ordinary || function.functionKind == .Subscript && !function.hasSetter ? own : none
+            }
+
+            // A property's, 'var next: Self? { get }'.
+            if TypeAnnotationSyntax.cast(around) != none, let property = member as? FieldSymbol, let field = FieldDeclarationSyntax.cast(declaration),
+                field.declarator.typeAnnotation?.node == around {
+                return property.isComputed && !property.hasSetter && !property.isLazy && property.backingField == none ? own : none
+            }
+        }
+
+        // In the signature elsewhere, the class.
+        at = Compilation.syntaxParent(written.node)
+        while let around = at, around != declaration {
+            if BlockSyntax.cast(around) != none || AccessorSyntax.cast(around) != none || ExpressionSyntax.cast(around) != none {
+                return TypeBinder.dynamicSelf(member)
+            }
+
+            at = Compilation.syntaxParent(around)
+        }
+
+        return none
     }
 
     static fn enclosingType(_ context: Symbol) -> NamedTypeSymbol? {

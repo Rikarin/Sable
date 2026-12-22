@@ -257,6 +257,19 @@ extension FunctionLowering {
             return UnitValue.instance
         }
 
+        // 'Self(…)', or 'T(…)' of a T that is a class: the required
+        // initialiser of the class it stands for.
+        if callee.functionKind == .Initializer, let written = call.receiver as? BoundTypeExpression, let made = sub(written.referencedType) as? NamedTypeSymbol, made.typeKind == .Class,
+            let owner = SilGen.ownerOf(callee), owner.typeKind == .Class {
+            guard let own = SilGen.requiredInitializer(made, callee) else {
+                return missing(call, "making a '\(made.toDisplayString())' with '\(owner.name)''s initialiser")
+            }
+
+            let rebuilt = BoundCall(call.syntax, none, own, call.arguments, type: made)
+            rebuilt.substitution = .forType(made)
+            return expression(rebuilt)
+        }
+
         // 'super.init()' where the superclass has only the implicit
         // initialiser: its fields' initial values, stored into this object.
         let inheritedInit = generator.compilation.inheritedInitializers[callee] != none
@@ -1142,6 +1155,12 @@ extension FunctionLowering {
             return emit(BuiltinInst("opaque_borrow_as", to, [value]))
         }
 
+        // An object known only as its superclass is taken as its own class
+        // where the code around says it is one.
+        if to.isSubclassOf(from) {
+            return emit(UncheckedRefCastInst(value, to))
+        }
+
         var walk = from.superclass
         while let at = walk {
             if at != to && SilType.sameErasingOpaque(at, to, opaqueOnly: true) {
@@ -1245,6 +1264,12 @@ extension FunctionLowering {
             if let given = boundTo {
                 map[parameter] = given
             }
+        }
+
+        // A class's own member that gives its Self, reached through a
+        // protocol: the class the call is on.
+        if let own = callee.dynamicSelf, map[own] == none || call.substitution.lookup(own) == none, let on = receiverOf {
+            map[own] = (on as? MetatypeTypeSymbol)?.instanceType ?? on
         }
 
         // A generic requirement's witness has its own parameters, standing

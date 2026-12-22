@@ -734,12 +734,27 @@ public struct ConformanceChecker {
         return none
     }
 
+    /// What a base's member gives as Self, as the class of the member that
+    /// overrides it gives it: that class's Self, or the class, 'final'.
+    static fn asSelfOf(_ member: Symbol, _ seen: TypeSubstitution) -> TypeSubstitution {
+        guard let type = ConformanceChecker.classOf(member) else {
+            return seen
+        }
+
+        var own: TypeSymbol = TypeBinder.ownConstruction(type)
+        if let known = type.dynamicSelf {
+            own = known
+        }
+
+        return Binder.combine(seen, type.dynamicSelves(own))
+    }
+
     /// How an override's signature differs from what it replaces, beyond the
     /// parameter types that matched it: the base's callers read its result,
     /// handle what it throws and await it as the base declares, so each has
     /// to stay the same.
     static fn overrideMismatch(_ function: FunctionSymbol, _ overridden: FunctionSymbol, _ seen: TypeSubstitution) -> String? {
-        let returned = seen.apply(overridden.returnType)
+        let returned = ConformanceChecker.asSelfOf(function, seen).apply(overridden.returnType)
         if !function.returnType.equals(returned) && !function.returnType.isError && !returned.isError {
             return "which returns '\(returned.toDisplayString())', "
                 + "but returns '\(function.returnType.toDisplayString())'"
@@ -908,7 +923,7 @@ public struct ConformanceChecker {
             return
         }
 
-        let expected = found.seen.apply(overridden.type)
+        let expected = ConformanceChecker.asSelfOf(property, found.seen).apply(overridden.type)
         if !property.type.equals(expected) && !property.type.isError && !expected.isError {
             ConformanceChecker.report(
                 diagnostics,
@@ -1174,7 +1189,7 @@ public struct ConformanceChecker {
                 }
 
                 if fits, let inferred = map[associated], !inferred.isError {
-                    return inferred
+                    return conformer.dynamicSelves(TypeBinder.ownConstruction(conformer)).apply(inferred)
                 }
             }
         }
@@ -1723,6 +1738,10 @@ public struct ConformanceChecker {
                 diagnostics
             )
 
+            if !ConformanceChecker.givesSelf(type, proto, site, requirement, requirement.returnType, candidate, candidate.returnType, diagnostics, requiredHere) {
+                return
+            }
+
             // An async requirement waits: its witness hops into the actor.
             if !requirement.isAsync {
                 ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
@@ -1856,6 +1875,10 @@ public struct ConformanceChecker {
             return
         }
 
+        if !ConformanceChecker.givesSelf(type, proto, site, requirement, requirement.type, candidate, candidate.type, diagnostics, requiredHere) {
+            return
+        }
+
         if !candidate.isStatic && (candidate.isMutable || candidate.isComputed) {
             ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
         }
@@ -1889,6 +1912,9 @@ public struct ConformanceChecker {
             given = ConformanceChecker.defaultView(ext, route.giver).apply(ConformanceChecker.substituteSelf(given, ext.extendedType, route.giver))
         } else {
             given = ConformanceChecker.witnessView(candidate, route.giver).apply(given)
+            if TypeBinder.dynamicSelf(candidate) != none {
+                given = route.giver.dynamicSelves(TypeBinder.ownConstruction(route.giver)).apply(given)
+            }
         }
 
         if route.pinned.apply(given).equals(expected) || candidate.type.isError || expected.isError {
@@ -1896,6 +1922,109 @@ public struct ConformanceChecker {
         }
 
         return "is '\(candidate.type.toDisplayString())' but '\(proto.name)' requires '\(expected.toDisplayString())'"
+    }
+
+    /// Whether what a class's member gives is Self wherever the requirement
+    /// it meets says Self. A subclass conforms too, and its Self is the
+    /// subclass: given the class's own type instead, a caller would take an
+    /// object of the class for one of the subclass. Reported where it is not.
+    static fn givesSelf(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ site: ConformanceSite,
+        _ requirement: Symbol,
+        _ required: TypeSymbol,
+        _ candidate: Symbol,
+        _ given: TypeSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        _ requiredHere: () -> DiagnosticLocation?
+    ) -> Bool {
+        guard type.typeKind == .Class, let own = type.dynamicSelf, let conforming = proto.selfTypeParameter, TypeSubstitution.mentions(required, conforming),
+            ConformanceChecker.classOf(candidate) != none, (requirement as? FunctionSymbol)?.functionKind != .Initializer, !given.isError else {
+            return true
+        }
+
+        if ConformanceChecker.selfWhere(required, conforming, type.dynamicSelves(own).apply(given), own) {
+            return true
+        }
+
+        let isInherited = ConformanceChecker.classOf(candidate) !== type.originalDefinition
+        let at = isInherited ? site.at : candidate
+        let shown = required.toDisplayString()
+        let mayGive = ConformanceChecker.mayGiveSelf(candidate, required, conforming)
+        let fix = mayGive ? "return '\(shown)', or make" : "make"
+        var diagnostic = SableDiagnostic.error(
+            .ERR_RequirementSignatureMismatch,
+            at.location ?? TextSpan(start: 0, length: 0),
+            "'\(site.name).\(candidate.name)' gives '\(given.toDisplayString())', and '\(proto.name).\(requirement.name)' requires '\(shown)': '\(site.name)' is not 'final', "
+            + "and for a subclass that is the subclass; \(fix) '\(site.name)' 'final'"
+        )
+        if let location = requiredHere() {
+            diagnostic.related.append(location)
+        }
+
+        diagnostic = QuickFixes.givesSelf(diagnostic, mayGive && !isInherited ? candidate : none, shown, type)
+        let previous = diagnostics.anchoredAt(at.declarations.first)
+        diagnostics.add(diagnostic)
+        diagnostics.restore(previous)
+        return false
+    }
+
+    /// Whether a member's result, of the shape the requirement asks, is
+    /// Self wherever that is.
+    static fn selfWhere(_ required: TypeSymbol, _ conforming: TypeParameterSymbol, _ given: TypeSymbol, _ own: TypeParameterSymbol) -> Bool {
+        if required === conforming {
+            return given === own
+        }
+
+        if !TypeSubstitution.mentions(required, conforming) {
+            return true
+        }
+
+        if let asked = required as? OptionalTypeSymbol, let made = given as? OptionalTypeSymbol {
+            return ConformanceChecker.selfWhere(asked.underlyingType, conforming, made.underlyingType, own)
+        }
+
+        if let asked = required as? ArrayTypeSymbol, let made = given as? ArrayTypeSymbol {
+            return ConformanceChecker.selfWhere(asked.elementType, conforming, made.elementType, own)
+        }
+
+        if let asked = required as? TupleTypeSymbol, let made = given as? TupleTypeSymbol, asked.elementTypes.count == made.elementTypes.count {
+            return (0..<asked.elementTypes.count).allSatisfy { ConformanceChecker.selfWhere(asked.elementTypes[$0], conforming, made.elementTypes[$0], own) }
+        }
+
+        return false
+    }
+
+    /// Whether the member could be written with the requirement's result:
+    /// Self itself, optional, or in an array or a tuple, of a method or of
+    /// a property only read.
+    static fn mayGiveSelf(_ member: Symbol, _ result: TypeSymbol, _ conforming: TypeParameterSymbol) -> Bool {
+        if let function = member as? FunctionSymbol, function.functionKind != .Ordinary && (function.functionKind != .Subscript || function.hasSetter) {
+            return false
+        }
+
+        if let property = member as? FieldSymbol, !property.isComputed || property.hasSetter {
+            return false
+        }
+
+        fn covariant(_ type: TypeSymbol) -> Bool {
+            if type === conforming || !TypeSubstitution.mentions(type, conforming) {
+                return true
+            }
+
+            if let optional = type as? OptionalTypeSymbol {
+                return covariant(optional.underlyingType)
+            }
+
+            if let array = type as? ArrayTypeSymbol {
+                return covariant(array.elementType)
+            }
+
+            return (type as? TupleTypeSymbol)?.elementTypes.allSatisfy({ covariant($0) }) ?? false
+        }
+
+        return covariant(result)
     }
 
     /// An actor's isolated member — not static, not 'nonisolated', its state
@@ -1994,6 +2123,7 @@ public struct ConformanceChecker {
 
         // An initialiser makes its own type, which a generic one names as its
         // definition, 'List', where the requirement says Self, 'List<Element>'.
+        // A class's Self is held to more by 'givesSelf', which says so.
         if requirement.functionKind != .Initializer {
             let expectedReturn = pinned.apply(ConformanceChecker.expectedType(requirement.returnType, rename, arguments, proto, conformer))
             if !expectedReturn.equals(pinned.apply(ConformanceChecker.actualType(candidate.returnType, candidate, view, conformer)))
@@ -2050,6 +2180,10 @@ public struct ConformanceChecker {
     static fn actualType(_ type: TypeSymbol, _ candidate: FunctionSymbol, _ view: TypeSubstitution, _ conformer: NamedTypeSymbol) -> TypeSymbol {
         if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
             return ConformanceChecker.defaultView(ext, conformer).apply(ConformanceChecker.substituteSelf(type, ext.extendedType, conformer))
+        }
+
+        if candidate.dynamicSelf != none {
+            return conformer.dynamicSelves(TypeBinder.ownConstruction(conformer)).apply(view.apply(type))
         }
 
         return view.apply(type)

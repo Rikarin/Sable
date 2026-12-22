@@ -816,6 +816,18 @@ public open class Document: Serializable, Equatable {
   are errors (S3010).
 - In an expression, `Self` is the enclosing type: `Self(x: 3)` makes one,
   `Self.zero` reads a static member.
+- In a class that is not `final`, a method, a property only read or a
+  subscript only read that gives `Self` (or `Self?`, `Self[]`, a tuple of
+  them) gives an object of the class it is called on, a subclass's where that
+  is one: `B.make()` is a `B`, for `static fn make() -> Self` of its
+  superclass `A`. In such a member `Self` is that class: `self` is one,
+  `Self(…)` makes one with a `required` initialiser (S3045), and an `A` is
+  not (S3004). In a parameter, a stored property and the other members of the
+  class, `Self` is the class itself; in a `final` class it always is.
+- A protocol's requirement whose result is `Self` is met, in a class that is
+  not `final`, by a member that gives `Self`; one that gives the class is an
+  error (S3027), as a subclass conforms too and would be given an object that
+  is not its own.
 - `override` is mandatory when overriding, of a method, a property and a
   subscript alike (S3042), and a call through a base class runs the override.
   A class in another module overrides only what is `open` (S3044). A property

@@ -1,6 +1,7 @@
 module Sable.Diagnostics
 
 import Sable.Concurrency
+import Sable.Text
 
 /// Names and values that go with a request from service to service, beside
 /// its trace: a tenant, a user's id, a feature flag. Current for a piece of
@@ -25,6 +26,14 @@ public struct Baggage: Sendable {
     /// The names, in the order set, and their values.
     public let names: String[]
     public let values: String[]
+
+    /// The most members `extract` takes of a header, and the most bytes of
+    /// it they come from: a request's baggage is sent on with every request
+    /// made for it, so its sender may not make it any size. W3C Baggage
+    /// (§3.3.2) asks for 64 members and 8,192 bytes at least; these are what
+    /// OpenTelemetry's other SDKs take.
+    public static let maxMembers: Int = 180
+    public static let maxBytes: Int = 8192
 
     static let local: TaskLocal<Baggage> = TaskLocal(Baggage())
 
@@ -106,16 +115,18 @@ public struct Baggage: Sendable {
             return
         }
 
-        var header = ""
+        let header = TextBuilder()
         for i in 0..<names.count {
             if i > 0 {
-                header = header + ","
+                header.append(',')
             }
 
-            header = header + Baggage.encoded(names[i]) + "=" + Baggage.encoded(values[i])
+            header.append(Baggage.encoded(names[i]))
+            header.append('=')
+            header.append(Baggage.encoded(values[i]))
         }
 
-        put("baggage", header)
+        put("baggage", header.build())
     }
 
     /// The current baggage's header set, if it has any.
@@ -125,14 +136,34 @@ public struct Baggage: Sendable {
 
     /// The baggage the 'baggage' header carries, its properties (";…")
     /// passed over; empty where there is none. A member that is not a
-    /// name and a value is passed over.
+    /// name and a value is passed over, and of a name given twice the last
+    /// value is taken. The members past the first `maxMembers`, and from
+    /// the first that ends past `maxBytes` of the header, are dropped.
+    ///
+    /// ```sable
+    /// var header = "tenant=acme"
+    /// for i in 0..<200 {
+    ///     header = header + ",k\(i)=v"
+    /// }
+    ///
+    /// let taken = Baggage.extract { name in name == "baggage" ? header : none }
+    /// assert(taken.count == Baggage.maxMembers && taken["tenant"] == "acme" && taken["k199"] == none)
+    /// ```
     public static fn extract(_ header: (String) -> String?) -> Baggage {
-        var baggage = Baggage()
         guard let text = header("baggage") else {
-            return baggage
+            return Baggage()
         }
 
+        var names: String[] = []
+        var values: String[] = []
+        var end = -1
         for member in text.split(separator: ',') {
+            // A comma is before each member but the first.
+            end += 1 + member.utf8.count
+            if end > Baggage.maxBytes {
+                break
+            }
+
             let entry = member.split(separator: ';')
             if entry.isEmpty {
                 continue
@@ -144,12 +175,26 @@ public struct Baggage: Sendable {
             }
 
             let name = Baggage.decoded(pair.slice(from: 0, to: at).trimmed())
-            if !name.isEmpty {
-                baggage = baggage.setting(name, Baggage.decoded(pair.slice(from: at + 1, to: pair.count).trimmed()))
+            if name.isEmpty {
+                continue
+            }
+
+            // Of so few names, each is compared: no more than the limit.
+            let known = names.firstIndex(of: name)
+            if known == none && names.count >= Baggage.maxMembers {
+                continue
+            }
+
+            let value = Baggage.decoded(pair.slice(from: at + 1, to: pair.count).trimmed())
+            if let i = known {
+                values[i] = value
+            } else {
+                names.append(name)
+                values.append(value)
             }
         }
 
-        return baggage
+        return Baggage(names: names, values: values)
     }
 
     // The text with every byte but a letter, a digit and "!#$&'*+-.^_`|~"

@@ -1,0 +1,378 @@
+module HttpTimingsTests
+
+// Where a request's time went (HttpRequestTimer, HttpTimings), against
+// servers on loopback. The client's clock is a TestClock that the server
+// moves on before it answers, once it has what the client sent: so each
+// moment is a number known. Where the server of HttpSupport answers, it is
+// a clock that moves on by a millisecond each time it is read, which tells
+// the moments' order, and how often the clock was asked. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+fn ms(_ count: Int) -> Duration {
+    return .milliseconds(count)
+}
+
+fn timings(began: Int = 0, connected: Int? = none, secured: Int? = none, sent: Int? = none, answered: Int? = none) -> HttpTimings {
+    var all = HttpTimings()
+    all.began = ms(began)
+    all.connected = connected.map { ms($0) }
+    all.secured = secured.map { ms($0) }
+    all.requestSent = sent.map { ms($0) }
+    all.firstByte = answered.map { ms($0) }
+    return all
+}
+
+/// A handler on the clock.
+fn handlerOn<C: Clock>(_ clock: C, _ configure: (inout HttpConnectionOptions) -> () = { _ in }) -> HttpClientHandler {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    configure(&options)
+    return HttpClientHandler(options: options, clock: clock)
+}
+
+/// The request sent and its answer read: its moments, and what it said.
+fn timed(_ sender: any HttpHandler, _ request: HttpRequest) async throws -> (HttpTimings, HttpResponse) {
+    var outgoing = request
+    let timer = HttpRequestTimer()
+    outgoing.timer = timer
+    let response = try await sender.send(outgoing)
+    _ = try await response.body.bytes()
+    return (timer.timings, response)
+}
+
+fn get(_ url: String) -> HttpRequest {
+    return HttpRequest(.get, try! Url.parse(url))
+}
+
+/// What a server does with a request: moves the clock on by so much, and
+/// writes the text; none closes the connection.
+struct Step: Sendable {
+    let takes: Int
+    let reply: String?
+}
+
+let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+/// The connection's requests answered a step each, until none is left or
+/// the client closes.
+fn answer(_ stream: any AsyncReader & AsyncWriter, _ clock: TestClock<Instant>, _ steps: Step[]) async throws {
+    let reader = Http1Reader(stream)
+    for step in steps {
+        guard let head = try await reader.readRequestHead() else {
+            return
+        }
+
+        _ = try await reader.body(try Http1.requestFraming(head)).bytes()
+        await clock.advance(by: ms(step.takes))
+        guard let reply = step.reply else {
+            return
+        }
+
+        try await stream.write(reply.utf8Bytes())
+    }
+
+    _ = try? await reader.readRequestHead()
+}
+
+/// A connection that moves the clock on once the first bytes have come: a
+/// client's hello, which it sends once it is connected.
+final class SlowToGreet: AsyncReader, AsyncWriter {
+    let tcp: TcpStream
+    let clock: TestClock<Instant>
+    let takes: Int
+    var greeted = false
+
+    init(_ tcp: TcpStream, _ clock: TestClock<Instant>, _ takes: Int) {
+        self.tcp = tcp
+        self.clock = clock
+        self.takes = takes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let got = try await tcp.read(upTo: count)
+        await greet()
+        return got
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await tcp.read(into: &bytes)
+        await greet()
+        return got
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await tcp.write(bytes)
+    }
+
+    fn greet() async {
+        if !greeted {
+            greeted = true
+            await clock.advance(by: ms(takes))
+        }
+    }
+}
+
+/// A clock that moves on by a millisecond each time it is read.
+struct CountingClock: Clock {
+    let reads: Atomic<Int> = Atomic(0)
+
+    fn now() -> Instant {
+        return Instant.origin + ms(reads.add(1))
+    }
+
+    fn sleep(until deadline: Instant) async throws(CancellationError) { }
+}
+
+@test
+fn eachStepOfAFirstRequestIsTimedAndAKeptConnectionHasNone() async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    let listener = listen()
+    let serving = Task.spawn {
+        let tcp = try! await listener.accept()
+        let secured = try! await TlsStream.accept(SlowToGreet(tcp, clock, 10), options: pki.serverOptions())
+        try! await answer(secured, clock, [Step { takes: 50, reply: ok }, Step { takes: 7, reply: ok }])
+        tcp.close()
+    }
+
+    let connections = handlerOn(clock) { options in
+        options.tls = pki.clientOptions()
+        options.allowHttp2 = false
+    }
+
+    let (first, response) = try await timed(connections, get("https://localhost:\(listener.port)/"))
+    expect(response.status == .ok)
+    var expected = timings(connected: 0, secured: 10, sent: 10, answered: 60)
+    expected.nameResolved = .zero
+    expect(first == expected, "\(first)")
+    expect(!first.isConnectionReused)
+    let (second, _) = try await timed(connections, get("https://localhost:\(listener.port)/"))
+    expect(second == timings(sent: 0, answered: 7), "\(second)")
+    expect(second.isConnectionReused)
+    connections.closeConnections()
+    await serving.value
+}
+
+@test
+fn aNumericAddressOverCleartextHasNoNameAndNoTls() async throws {
+    let clock = TestClock()
+    let listener = listen()
+    let serving = Task.spawn { try! await answer(try! await listener.accept(), clock, [Step { takes: 3, reply: ok }]) }
+    let connections = handlerOn(clock)
+    let (found, _) = try await timed(connections, get("http://127.0.0.1:\(listener.port)/"))
+    expect(found == timings(connected: 0, sent: 0, answered: 3), "\(found)")
+    connections.closeConnections()
+    await serving.value
+}
+
+@test
+fn aRedirectsTimeIsBeforeTheLastExchange() async throws {
+    let clock = TestClock()
+    let listener = listen()
+    let moved = "HTTP/1.1 302 Found\r\nLocation: /there\r\nContent-Length: 0\r\n\r\n"
+    let serving = Task.spawn {
+        try! await answer(try! await listener.accept(), clock, [Step { takes: 20, reply: moved }, Step { takes: 30, reply: ok }])
+    }
+
+    let connections = handlerOn(clock)
+    let (found, response) = try await timed(connections, get("http://127.0.0.1:\(listener.port)/"))
+    expect(response.url?.path == "/there")
+    // It went on the connection the redirect came on.
+    expect(found == timings(began: 20, sent: 20, answered: 50), "\(found)")
+    expect(found.isConnectionReused)
+    connections.closeConnections()
+    await serving.value
+}
+
+@test
+fn aRequestSentAgainIsTimedFromItsLastConnection() async throws {
+    let clock = TestClock()
+    let listener = listen()
+    let serving = Task.spawn {
+        let kept = try! await listener.accept()
+        // The second request is read and the connection closed on it.
+        try! await answer(kept, clock, [Step { takes: 1, reply: ok }, Step { takes: 5, reply: none }])
+        kept.close()
+        try! await answer(try! await listener.accept(), clock, [Step { takes: 4, reply: ok }])
+    }
+
+    let connections = handlerOn(clock)
+    let url = "http://127.0.0.1:\(listener.port)/"
+    _ = try await timed(connections, get(url))
+    let (found, response) = try await timed(connections, get(url))
+    expect(response.status == .ok)
+    expect(found == timings(began: 5, connected: 5, sent: 5, answered: 9), "\(found)")
+    expect(!found.isConnectionReused)
+    connections.closeConnections()
+    await serving.value
+}
+
+@test
+fn aRetryHandlersAttemptBeginsAnew() async throws {
+    let clock = TestClock()
+    let listener = listen()
+    let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+    let serving = Task.spawn {
+        try! await answer(try! await listener.accept(), clock, [Step { takes: 20, reply: busy }, Step { takes: 6, reply: ok }])
+    }
+
+    let connections = handlerOn(clock)
+    let retrying = RetryHandler(connections, clock: clock, policy: { _, attempt, _ in attempt == 1 ? .RetryAfter(.zero) : .Stop })
+    let (found, response) = try await timed(retrying, get("http://127.0.0.1:\(listener.port)/"))
+    expect(response.status == .ok)
+    expect(found == timings(sent: 0, answered: 6), "\(found)")
+    connections.closeConnections()
+    await serving.value
+}
+
+@test
+fn anInterimResponseIsNotTheAnswer() async throws {
+    let clock = TestClock()
+    let listener = listen()
+    let serving = Task.spawn {
+        let tcp = try! await listener.accept()
+        let reader = Http1Reader(tcp)
+        let head = (try! await reader.readRequestHead())!
+        await clock.advance(by: ms(2))
+        try! await tcp.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
+        _ = try! await reader.body(try! Http1.requestFraming(head)).bytes()
+        await clock.advance(by: ms(40))
+        try! await tcp.write(ok.utf8Bytes())
+        _ = try? await reader.readRequestHead()
+    }
+
+    let connections = handlerOn(clock) { options in options.expect100ContinueTimeout = .hours(1) }
+    var request = HttpRequest(.post, try Url.parse("http://127.0.0.1:\(listener.port)/"), body: HttpBody(text: "body"))
+    request.headers["Expect"] = "100-continue"
+    let (found, _) = try await timed(connections, request)
+    expect(found == timings(connected: 0, sent: 2, answered: 42), "\(found)")
+    connections.closeConnections()
+    await serving.value
+}
+
+@test
+fn aRequestThatFailedSaysHowFarItGot() async throws {
+    let listener = listen()
+    let port = listener.port
+    listener.close()
+    let timer = HttpRequestTimer()
+    var request = get("http://localhost:\(port)/")
+    request.timer = timer
+    let connections = handlerOn(TestClock())
+    await expectThrows(HttpError.self) { _ = try await connections.send(request) }
+    let found = timer.timings
+    expect(found.began == .zero && found.nameResolved == .zero, "\(found)")
+    expect(found.connected == none && found.requestSent == none && found.firstByte == none && !found.isConnectionReused)
+}
+
+@test
+fn aProxysNameIsTheOneResolved() async throws {
+    let listener = listen()
+    let serving = Task.spawn { await serve(listener) { _ in Reply(text: "by proxy") } }
+    let connections = handlerOn(CountingClock()) { options in options.proxy = HttpProxy(try! Url.parse("http://localhost:\(listener.port)")) }
+    let (found, _) = try await timed(connections, get("http://sable.invalid/"))
+    expect(found.nameResolved! < found.connected! && found.connected! < found.requestSent! && found.secured == none, "\(found)")
+    connections.closeConnections()
+    _ = await serving.value
+}
+
+@test
+fn anHttp2ConnectionsFirstRequestIsTimedAndThoseThatShareItReuseIt() async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let serving = Task.spawn { await serve(listener, tls: pki.serverOptions(["h2"])) { _ in Reply(text: "ok") } }
+    let connections = handlerOn(CountingClock()) { options in options.tls = pki.clientOptions() }
+    let url = "https://localhost:\(listener.port)/"
+    let (first, response) = try await timed(connections, get(url))
+    expect(response.version == .Http2)
+    expect(first.began! < first.nameResolved! && first.nameResolved! < first.connected! && first.connected! < first.secured!, "\(first)")
+    expect(first.secured! < first.requestSent! && first.requestSent! < first.firstByte! && !first.isConnectionReused, "\(first)")
+    let whole = HttpRequest(.post, try Url.parse(url), body: HttpBody(text: "four"))
+    let (second, _) = try await timed(connections, whole)
+    expect(second.nameResolved == none && second.connected == none && second.secured == none && second.isConnectionReused)
+    expect(second.began! < second.requestSent! && second.requestSent! < second.firstByte!, "\(second)")
+
+    // Of a body of no length, sent beside the answer: once it has gone.
+    var streamed = HttpRequest(.post, try Url.parse(url), body: HttpBody(stream: HttpBody(text: "as it comes"), length: none))
+    let timer = HttpRequestTimer()
+    streamed.timer = timer
+    _ = try await (try await connections.send(streamed)).body.bytes()
+    await Task.settle()
+    expect(timer.timings.requestSent != none && timer.timings.firstByte != none)
+    connections.closeConnections()
+    _ = await serving.value
+}
+
+@test
+fn ofSeveralSentAtOnceTheLastAnsweredIsShown() async throws {
+    let clock = TestClock()
+    let listener = listen()
+    let other = listen()
+    let quick = Task.spawn { try! await answer(try! await other.accept(), clock, [Step { takes: 5, reply: ok }]) }
+    let connections = handlerOn(clock)
+    let timer = HttpRequestTimer()
+    let waiting = Task.spawn {
+        var slow = get("http://127.0.0.1:\(listener.port)/")
+        slow.timer = timer
+        return try! await (try! await connections.send(slow)).body.bytes()
+    }
+
+    let tcp = try await listener.accept()
+    let reader = Http1Reader(tcp)
+    _ = try await reader.readRequestHead()
+    expect(timer.timings == timings(connected: 0, sent: 0), "\(timer.timings)")
+    var hedge = get("http://127.0.0.1:\(other.port)/")
+    hedge.timer = timer
+    _ = try await (try await connections.send(hedge)).body.bytes()
+    expect(timer.timings == timings(connected: 0, sent: 0, answered: 5), "\(timer.timings)")
+    await clock.advance(by: ms(8))
+    try await tcp.write(ok.utf8Bytes())
+    _ = await waiting.value
+    expect(timer.timings == timings(connected: 0, sent: 0, answered: 13), "\(timer.timings)")
+    connections.closeConnections()
+    await quick.value
+}
+
+@test
+fn theClockIsReadForARequestTimedAlone() async throws {
+    var counts: Int[] = []
+    for asked in [false, true] {
+        let clock = CountingClock()
+        let listener = listen()
+        let serving = Task.spawn { await serve(listener) { _ in Reply(text: "ok") } }
+        let connections = handlerOn(clock)
+        for _ in 0..<2 {
+            var request = get("http://127.0.0.1:\(listener.port)/")
+            request.timer = asked ? HttpRequestTimer() : none
+            _ = try await (try await connections.send(request)).body.bytes()
+        }
+
+        counts.append(clock.reads.load())
+        connections.closeConnections()
+        _ = await serving.value
+    }
+
+    // The pool's own: as it was made, twice an idle connection looked for,
+    // one counted and twice one given back. Timed, a request reads it as it
+    // begins and for each moment: connected, sent and answered, then the
+    // last two.
+    expect(counts == [6, 6 + 5 + 4], "\(counts)")
+}
+
+@test
+fn aHandlerThatMakesNoConnectionsTimesNothing() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok)
+    let (found, _) = try await timed(fake, get("https://example.com/"))
+    expect(found == HttpTimings() && !found.isConnectionReused)
+}

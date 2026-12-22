@@ -439,20 +439,27 @@ final class Http2ClientConnection {
         if hasBody && request.body!.length == none {
             // A body of no length is sent as it comes, while the response
             // is read: the two ends talk at once (gRPC's streams).
-            sendAside(streamId, request.body!, [])
+            sendAside(streamId, request.body!, [], request.timing)
         }
 
         var answer: (Int, HttpHeaders, Bool)? = none
         do {
-            if hasBody && request.body!.length != none {
+            var isAside = hasBody && request.body!.length == none
+            if hasBody && !isAside {
                 // A server may answer before it has the body, and want its
                 // answer read before it takes more.
                 if let rest = try await sendBody(streamId, request.body!, unlessAnswered: true) {
-                    sendAside(streamId, request.body!, rest)
+                    isAside = true
+                    sendAside(streamId, request.body!, rest, request.timing)
                 }
             }
 
+            if !isAside {
+                request.timing?.sent()
+            }
+
             answer = try await head(streamId, events)
+            request.timing?.answered()
         } catch {
             // Given up at any point, cancelled or not, it keeps no stream.
             giveUp(streamId, events)
@@ -670,7 +677,7 @@ final class Http2ClientConnection {
     /// The body, from what was read of it and not sent, sent by a task of
     /// its own while the response is read. What fails of it resets the
     /// stream.
-    fn sendAside(_ streamId: Int, _ body: HttpBody, _ rest: U8[]) {
+    fn sendAside(_ streamId: Int, _ body: HttpBody, _ rest: U8[], _ timing: HttpTimingRun?) {
         let connection = self
         unsafe {
             let aside = body.sendAside(reset: {
@@ -679,6 +686,7 @@ final class Http2ClientConnection {
             _ = Task.detached {
                 do {
                     _ = try await connection.sendBody(streamId, body, from: rest)
+                    timing?.sent()
                 } catch {
                     body.letGo()
                     await connection.reset(streamId, .cancel)

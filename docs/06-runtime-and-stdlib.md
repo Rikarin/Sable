@@ -1652,7 +1652,10 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     (redacted fields), TracingHandler (traceparent),
                     HeaderPropagationHandler; FakeHttpHandler for tests
                     (below). HttpMethod HttpStatus HttpHeaders HttpBody
-                    HttpRequest HttpResponse HttpError; MultipartBody
+                    HttpRequest HttpResponse HttpError; HttpRequestTimer
+                    and HttpTimings (when a request's name was resolved,
+                    its connection made, TLS over, it sent and its
+                    answer begun; below); MultipartBody
                     (multipart/form-data and other subtypes, each part's
                     body read as it is sent; Sable.Web's MultipartReader
                     reads it); the codecs, for a
@@ -5181,6 +5184,34 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   own for each hedged attempt, and registering pipelines by key in a
   container (a named HTTP client has its own: `addResilience`,
   `addStandardResilience`).
+
+### Where a request's time went
+
+A request given an `HttpRequestTimer` (`HttpRequest.timer`) has its moments
+noted there by the `HttpClientHandler` that sends it, over HTTP/1.1, HTTP/2
+and HTTP/3: `HttpTimings`' name resolved, connected, TLS over, sent, and the
+answer's first byte, each counted from when the handler was given the
+request, on the handler's clock. It is told to a thing the request carries,
+not put on the response, so that a request that failed or was cancelled
+says how far it got.
+
+- **None is where there was no such step**: no name for a numeric address,
+  no TLS over cleartext, neither nor a connection on one kept from before
+  or opened by another request, which `isConnectionReused` says. QUIC's
+  handshake is TLS's, so over HTTP/3 `connected` and `secured` are one
+  moment. Through a proxy the name and the connection are the proxy's.
+- **The last exchange is the one shown.** After a redirect, or a request
+  sent again on another connection, `began` is the time all before took,
+  and the others are of the exchange the response answers. A handler in
+  front that sends again (`RetryHandler`) begins anew, its waits not
+  counted; of several sent at once with one timer (a hedge), the last
+  answered is shown.
+- **It costs who does not ask nothing**: no clock is read and nothing is
+  allocated. It is not made of what the library's telemetry records: the
+  "DNS lookup" and "socket connect" spans and
+  `http.client.request.duration` are of a lookup, a connection attempt and
+  a whole request each, only where something listens, and on the system's
+  monotonic clock, not the handler's.
 
 ### Typed fields, and what networking leaves out
 

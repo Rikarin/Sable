@@ -1427,6 +1427,68 @@ fn anOriginsAltSvcTakesARequestThatMayGoHigherToHttp3(_ offer: String) async thr
     tcp.close()
 }
 
+@test
+fn anHttp3RequestsStepsAreTimed() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let server = Task.spawn {
+        await serveHttp3(listener) { _ in Reply(.ok, text: "timed") }
+    }
+
+    let connections = http3Handler(pki)
+    var request = http3Request(.post, "https://localhost:\(listener.localAddress.port)/", body: HttpBody(text: "body"))
+    let timer = HttpRequestTimer()
+    request.timer = timer
+    _ = try await (try await connections.send(request)).body.bytes()
+
+    // QUIC connects by TLS's handshake: one moment.
+    let first = timer.timings
+    expect(first.connected == first.secured && !first.isConnectionReused, "\(first)")
+    expect(first.nameResolved! <= first.connected! && first.connected! <= first.requestSent! && first.requestSent! <= first.firstByte!, "\(first)")
+    var again = http3Request(.get, "https://localhost:\(listener.localAddress.port)/")
+    again.timer = timer
+    _ = try await (try await connections.send(again)).body.bytes()
+    let second = timer.timings
+    expect(second.nameResolved == none && second.connected == none && second.secured == none, "\(second)")
+    expect(second.requestSent! <= second.firstByte! && second.isConnectionReused, "\(second)")
+    connections.closeConnections()
+    expect(await server.value == 2)
+    listener.close()
+}
+
+@test
+fn anHttp3ConnectionThatCouldNotBeMadeLeavesNoMoments() async throws {
+    let pki = TestPki()
+    // It speaks another protocol, and refuses the handshake.
+    let quic = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: QuicListenerOptions(tls: pki.serverOptions(["other"])))
+    let tcp = listen()
+    let offer = "h3=\":\(quic.localAddress.port)\""
+    let server = Task.spawn {
+        await serve(tcp, tls: pki.serverOptions(["http/1.1"])) { _ in
+            var headers = HttpHeaders()
+            headers.add("Alt-Svc", offer)
+            return Reply(.ok, text: "over tcp", headers: headers)
+        }
+    }
+
+    let connections = http3Handler(pki)
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(tcp.port)/"))
+    request.versionPolicy = .OrHigher
+    _ = try await (try await connections.send(request)).body.bytes()
+    let timer = HttpRequestTimer()
+    request.timer = timer
+    let response = try await connections.send(request)
+    _ = try await response.body.bytes()
+    expect(response.version == .Http11)
+    let found = timer.timings
+    expect(found.nameResolved == none && found.connected == none && found.isConnectionReused, "\(found)")
+    expect(found.began! < found.requestSent!, "\(found)")
+    connections.closeConnections()
+    expect(await server.value == 2)
+    quic.close()
+    tcp.close()
+}
+
 // ---- What a server may get wrong ----------------------------------------------
 
 /// What a GET to a server of the script throws, its body read; none if

@@ -175,14 +175,22 @@ final class Http3ClientConnection {
     /// A connection to the host at the port over QUIC, "h3" agreed, its
     /// control stream opened with its settings, and the task that takes
     /// the server's streams started.
-    static fn connect(host: String, port: Int, options: HttpConnectionOptions) async throws(HttpError) -> Http3ClientConnection {
+    static fn connect(host: String, port: Int, options: HttpConnectionOptions, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection {
         var quicOptions = QuicClientOptions(tls: options.tls)
         quicOptions.tls.applicationProtocols = ["h3"]
         quicOptions.connection.maxInboundBidirectionalStreams = 0
         quicOptions.connection.defaultStreamErrorCode = Http3ErrorCode.requestCancelled.code
         var quic: QuicConnection? = none
         do {
-            quic = try await .connect(host: host, port: port, options: quicOptions)
+            if let timing = timing {
+                quic = try await .connect(
+                    host: host, port: port, options: quicOptions,
+                    resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) }
+                )
+                timing.connectedSecurely()
+            } else {
+                quic = try await .connect(host: host, port: port, options: quicOptions)
+            }
         } catch {
             throw .of(error)
         }
@@ -761,12 +769,13 @@ final class Http3ClientConnection {
                 }
 
                 if let left = rest {
-                    sending = sendAside(requestStream, body, left)
+                    sending = sendAside(requestStream, body, left, request.timing)
                 }
             }
 
             if sending == none {
                 requestStream.finishWriting()
+                request.timing?.sent()
             }
         } catch let error as HttpError {
             requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
@@ -852,6 +861,7 @@ final class Http3ClientConnection {
                 continue
             }
 
+            request.timing?.answered()
             let headers = try await decode(got.payload, requestStream)
 
             guard let (status, kept) = headers.responseParts() else {
@@ -1105,7 +1115,7 @@ final class Http3ClientConnection {
     /// The rest of the body, after the bytes of a frame of it not sent yet,
     /// sent by a task of its own while the response is read. What fails of
     /// it but the stream's writing ends the request.
-    fn sendAside(_ stream: QuicStream, _ body: HttpBody, _ rest: U8[]) -> HttpBodySending {
+    fn sendAside(_ stream: QuicStream, _ body: HttpBody, _ rest: U8[], _ timing: HttpTimingRun?) -> HttpBodySending {
         let connection = self
         unsafe {
             let aside = body.sendAside(reset: { connection.giveUp(stream) })
@@ -1114,6 +1124,7 @@ final class Http3ClientConnection {
                     try await stream.write(rest)
                     _ = try await connection.sendBody(stream, body)
                     stream.finishWriting()
+                    timing?.sent()
                 } catch {
                     body.letGo()
                     if error is HttpError {

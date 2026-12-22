@@ -67,6 +67,10 @@ public final class HttpClientHandler: HttpHandler {
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         var current = request
+        if let timer = request.timer {
+            current.timing = timer.begin(pool.now)
+        }
+
         var redirects = 0
         while true {
             try HttpClientHandler.validate(current.url)
@@ -124,6 +128,11 @@ public final class HttpClientHandler: HttpHandler {
             }
 
             response.url = current.url
+            if let timing = current.timing {
+                // Of several sent at once, the last answered is shown.
+                request.timer?.show(timing)
+            }
+
             if options.automaticDecompression {
                 response = HttpClientHandler.decompressed(response, to: current.method)
             }
@@ -337,6 +346,7 @@ public final class HttpClientHandler: HttpHandler {
     /// twice (`HttpRequest.isRepeatable`); and then whole, its body from
     /// its start.
     fn sendOnce(_ request: HttpRequest, attempt: Int = 1) async throws(HttpError) -> HttpResponse {
+        request.timing?.begin()
         let proxy = proxyFor(request.url)
         let key = HttpClientHandler.originKey(request.url, proxy, onlyGlobal: request.onlyGlobalAddresses)
         // HTTP/3 where the request asks for it: over QUIC, which no proxy
@@ -358,13 +368,15 @@ public final class HttpClientHandler: HttpHandler {
             }
 
             if let at = port {
-                if let connection = try await http3(request.url, key, port: at, mustUse: needsHttp3) {
+                if let connection = try await http3(request.url, key, port: at, mustUse: needsHttp3, timing: request.timing) {
                     if let response = try await sendHttp3(connection, request, last: attempt >= 3) {
                         return response
                     }
 
                     return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
                 }
+
+                request.timing?.reconnect()
             }
         }
 
@@ -499,7 +511,7 @@ public final class HttpClientHandler: HttpHandler {
 
     /// The origin's HTTP/3 connection, opened if there is none, one at a
     /// time; none where it cannot be made and the request may go over TCP.
-    fn http3(_ url: Url, _ key: String, port: Int, mustUse: Bool) async throws(HttpError) -> Http3ClientConnection? {
+    fn http3(_ url: Url, _ key: String, port: Int, mustUse: Bool, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection? {
         if let shared = pool.http3(key) {
             return shared
         }
@@ -512,7 +524,7 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         do {
-            let connection = try await Http3ClientConnection.connect(host: HttpClientHandler.bare(url.hostname), port: port, options: options)
+            let connection = try await Http3ClientConnection.connect(host: HttpClientHandler.bare(url.hostname), port: port, options: options, timing: timing)
             pool.adoptHttp3(key, connection)
             opening.leave()
             return connection
@@ -585,7 +597,7 @@ public final class HttpClientHandler: HttpHandler {
             protocols = exact ? ["h2"] : ["h2", "http/1.1"]
         }
 
-        let transport = try await connect(request.url, proxy, protocols, onlyGlobal: request.onlyGlobalAddresses)
+        let transport = try await connect(request.url, proxy, protocols, onlyGlobal: request.onlyGlobalAddresses, timing: request.timing)
         let secure = request.isSecure
         if secure && transport.applicationProtocol == "h2" || !secure && exact && options.allowHttp2 && proxy == none {
             let connection = try await Http2ClientConnection.start(transport, maxHeaderSize: options.maxResponseHeadersLength)
@@ -602,7 +614,7 @@ public final class HttpClientHandler: HttpHandler {
     /// A transport to the URL's host, through the proxy if one is given — a
     /// tunnel for https and wss, or where asked for — and under TLS,
     /// offering the protocols, for https and wss.
-    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false, onlyGlobal: Bool = false) async throws(HttpError) -> Transport {
+    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false, onlyGlobal: Bool = false, timing: HttpTimingRun? = none) async throws(HttpError) -> Transport {
         let secure = url.scheme == "https" || url.scheme == "wss"
         let host = HttpClientHandler.bare(url.hostname)
 
@@ -614,15 +626,15 @@ public final class HttpClientHandler: HttpHandler {
 
         do {
             if onlyGlobal {
-                tcp = try await connectGlobally(host, port)
+                tcp = try await connectGlobally(host, port, timing)
             } else if let through = proxy {
                 let proxyHost = HttpClientHandler.bare(through.url.hostname)
 
-                tcp = try await .connect(host: proxyHost, port: through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timeout: options.connectTimeout)
+                tcp = try await dial(proxyHost, through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timing)
             } else if let address = options.connectTo {
                 tcp = try await .connect(address, timeout: options.connectTimeout)
             } else {
-                tcp = try await .connect(host: host, port: port, timeout: options.connectTimeout)
+                tcp = try await dial(host, port, timing)
             }
         } catch {
             throw .of(error)
@@ -632,6 +644,7 @@ public final class HttpClientHandler: HttpHandler {
             throw .AddressRefused("\(url.hostname) has no address that is global")
         }
 
+        timing?.connected()
         if let through = proxy {
             if through.isSocks {
                 try await Socks.connect(stream, through, host: host, port: port)
@@ -645,6 +658,7 @@ public final class HttpClientHandler: HttpHandler {
             tls.applicationProtocols = protocols.toArray()
             do {
                 let secured = try await TlsStream.connect(stream, host: host, options: tls)
+                timing?.secured()
                 return Transport(stream, secured)
             } catch {
                 stream.close()
@@ -658,7 +672,7 @@ public final class HttpClientHandler: HttpHandler {
     /// A connection to the host at one of its addresses that are global; none
     /// where it has only others. Each is looked at as it is connected to, so
     /// that no second lookup can give another.
-    fn connectGlobally(_ host: String, _ port: Int) async throws(IoError) -> TcpStream? {
+    fn connectGlobally(_ host: String, _ port: Int, _ timing: HttpTimingRun?) async throws(IoError) -> TcpStream? {
         if let address = options.connectTo {
             return address.ip.isGlobal ? try await .connect(address, timeout: options.connectTimeout) : none
         }
@@ -669,7 +683,7 @@ public final class HttpClientHandler: HttpHandler {
                 host: host,
                 port: port,
                 timeout: options.connectTimeout,
-                resolve: { (name, family) throws(IoError) in try await Dns.resolve(name, family: family) },
+                resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) },
                 connect: { (address) throws(IoError) in
                     if !address.ip.isGlobal {
                         throw .Unreachable(address: "\(address)")
@@ -686,6 +700,33 @@ public final class HttpClientHandler: HttpHandler {
 
             throw error
         }
+    }
+
+    /// A connection to the host, and, where it is timed, when its name was
+    /// resolved noted.
+    fn dial(_ host: String, _ port: Int, _ timing: HttpTimingRun?) async throws(IoError) -> TcpStream {
+        guard let timing = timing else {
+            return try await .connect(host: host, port: port, timeout: options.connectTimeout)
+        }
+
+        return try await HappyEyeballs().connect(
+            host: host,
+            port: port,
+            timeout: options.connectTimeout,
+            resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) },
+            connect: { (address) throws(IoError) in try await TcpStream.connect(address) }
+        )
+    }
+
+    /// The name's addresses of the family, and, where it is timed, when they
+    /// were found noted.
+    static fn resolve(_ name: String, _ family: IpFamily, _ timing: HttpTimingRun?) async throws(IoError) -> IpAddress[] {
+        let found = try await Dns.resolve(name, family: family)
+        if !found.isEmpty {
+            timing?.resolved()
+        }
+
+        return found
     }
 
     /// The host as a connection is made to it: an IPv6 address without its
@@ -798,6 +839,7 @@ public final class HttpClientHandler: HttpHandler {
                 let transport = connection.transport
                 let wait = options.expect100ContinueTimeout
                 let isChunked = chunked
+                let timing = request.timing
                 continuing = gate
                 // The body and the connection's writing are the timer's
                 // alone once it claims the gate: this task then only reads,
@@ -810,7 +852,7 @@ public final class HttpClientHandler: HttpHandler {
                             return none
                         }
 
-                        return gate.claim() ? await ContinueGate.send(body, isChunked, transport) : none
+                        return gate.claim() ? await ContinueGate.send(body, isChunked, transport, timing) : none
                     }
                 }
             } else if let body = toSend {
@@ -832,6 +874,10 @@ public final class HttpClientHandler: HttpHandler {
             } else {
                 try await connection.transport.send(bytes)
             }
+
+            if continuing == none {
+                request.timing?.sent()
+            }
         } catch {
             if repeats {
                 if case .Io(_) = error {
@@ -847,6 +893,12 @@ public final class HttpClientHandler: HttpHandler {
         while head == none {
             var got: Http1ResponseHead? = none
             do {
+                if let timing = request.timing {
+                    if try await connection.reader.waitForByte() {
+                        timing.answered()
+                    }
+                }
+
                 got = try await connection.reader.readResponseHeadIfAny(limit: options.maxResponseHeadersLength)
             } catch {
                 connection.close()
@@ -874,7 +926,7 @@ public final class HttpClientHandler: HttpHandler {
                     if gate.claim() {
                         timer?.cancel()
                         if received.status.code == 100 {
-                            if let failed = await ContinueGate.send(toSend!, chunked, connection.transport) {
+                            if let failed = await ContinueGate.send(toSend!, chunked, connection.transport, request.timing) {
                                 connection.close()
                                 throw failed
                             }
@@ -944,9 +996,10 @@ final class ContinueGate {
     }
 
     /// The body written; the error that stopped it, if one did.
-    static fn send(_ body: HttpBody, _ chunked: Bool, _ transport: Transport) async -> HttpError? {
+    static fn send(_ body: HttpBody, _ chunked: Bool, _ transport: Transport, _ timing: HttpTimingRun?) async -> HttpError? {
         do {
             try await Http1.writeBody(body, chunked: chunked, to: transport)
+            timing?.sent()
             return none
         } catch {
             return error

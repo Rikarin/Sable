@@ -142,6 +142,11 @@ void sable_share(void *pointer) {
     (void)pointer;
 }
 
+// parallel.c's: the one thread is the first.
+int64_t sable_thread_index(void) {
+    return 0;
+}
+
 static void share_held(SableObject *object) {
     (void)object;
 }

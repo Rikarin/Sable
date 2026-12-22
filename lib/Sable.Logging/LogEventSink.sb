@@ -325,13 +325,24 @@ public final class LogDelivery: Sendable {
     }
 
     // The buffer's batches sent, oldest first, until one fails: whether
-    // all were.
+    // none did. A file that cannot be read is passed over, and stays; one
+    // that was read and holds no event is removed.
     static fn resend(
         _ buffer: DurableLogBuffer, _ sink: any LogEventSink, _ batching: LogBatching, _ counts: LogDeliveryCounts,
         _ sleep: any LogSleeper
     ) async -> Bool {
         for file in buffer.pending() {
-            guard let batch = buffer.read(file) else {
+            var batch: LogEvent[] = []
+            do {
+                batch = try buffer.read(file)
+            } catch {
+                // Held by another program, or too many files open: it is
+                // tried again the next time, those after it not waiting.
+                SelfLog.write("the buffer's \(file) cannot be read, and is kept: \(error.description())")
+                continue
+            }
+
+            if batch.isEmpty {
                 buffer.remove(file)
                 continue
             }
@@ -378,14 +389,16 @@ public final class LogDelivery: Sendable {
 /// A directory where a sink's batches are kept until it has them, so that
 /// none is lost while it is down, nor when the program ends before it is
 /// up again: a file a batch, of CLEF lines, numbered in order. The next
-/// pipeline given the directory sends what is left first.
+/// pipeline given the directory sends what is left first. A file that
+/// cannot be read for now stays, and is tried again with the next batch or
+/// at the next period.
 ///
 /// ```sable
 /// let files = InMemoryFileSystem()
 /// let buffer = DurableLogBuffer("buf", files: files)
 /// _ = buffer.store([LogEvent(level: .Info, template: "One {N}", properties: [LogProperty("N", .Int(1))])])
 /// let later = DurableLogBuffer("buf", files: files)
-/// let kept = later.read(later.pending()[0])!
+/// let kept = try! later.read(later.pending()[0])
 /// assert(kept[0].message == "One 1")
 /// ```
 @immutable
@@ -467,12 +480,10 @@ public final class DurableLogBuffer: Sendable {
     }
 
     /// The batch kept in the file: its lines that are CLEF (a line torn
-    /// when the program ended is left out); none if it cannot be read or
-    /// none is.
-    public fn read(_ file: String) -> LogEvent[]? {
-        guard let bytes = try? files.readBytes(file) else {
-            return none
-        }
+    /// when the program ended is left out), empty where none is. Throws
+    /// where the file cannot be read, which says nothing of what it holds.
+    public fn read(_ file: String) throws(IoError) -> LogEvent[] {
+        let bytes = try files.readBytes(file)
 
         var batch: LogEvent[] = []
         for line in String.fromUtf8Lossy(bytes).split(separator: '\n') {
@@ -488,7 +499,7 @@ public final class DurableLogBuffer: Sendable {
             batch.append(event)
         }
 
-        return batch.isEmpty ? none : batch
+        return batch
     }
 
     /// Takes the batch out, the sink having it.

@@ -308,6 +308,53 @@ public struct ConformanceChecker {
         return x.originalDefinition === y.originalDefinition
     }
 
+    /// Whether two functions implement one protocol explicitly, or neither
+    /// does any: 'fn Drawable.render()' is another method than 'render()'
+    /// and than 'Printable.render()', and none of them overrides or
+    /// declares another again (#1588).
+    static fn sameExplicit(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
+        if let x = a.explicitProtocol, let y = b.explicitProtocol {
+            return ConformanceChecker.sameProtocol(x, y)
+        }
+
+        return a.explicitProtocol == none && b.explicitProtocol == none
+    }
+
+    /// The method by which a type, or a class it derives from, implements
+    /// explicitly the protocol's method given, a requirement or a default
+    /// of one; none where it does not. The type's own name for the method
+    /// then means another, or nothing (SYNTAX.md §7, #1590).
+    static fn explicitImplementation(_ type: NamedTypeSymbol, _ wanted: FunctionSymbol) -> FunctionSymbol? {
+        let owner = (wanted.containingSymbol as? ExtensionSymbol)?.extendedType ?? wanted.containingSymbol as? NamedTypeSymbol
+        guard let proto = owner?.originalDefinition, proto.typeKind == .Protocol else {
+            return none
+        }
+
+        var at: NamedTypeSymbol? = type.originalDefinition
+        while let here = at {
+            for member in here.members(named: wanted.name) {
+                guard let function = member as? FunctionSymbol, let named = function.explicitProtocol, ConformanceChecker.sameProtocol(named, proto) else {
+                    continue
+                }
+
+                for conformed in ConformanceChecker.protocolsOf(here) where conformed.originalDefinition === proto {
+                    if ConformanceChecker.mismatch(wanted, function, proto, .forType(conformed), ConformanceRoute(giver: here, pinned: .empty, within: here)) == none {
+                        return function
+                    }
+                }
+            }
+
+            at = none
+            for base in here.baseTypes {
+                if let baseClass = base as? NamedTypeSymbol, baseClass.typeKind == .Class {
+                    at = baseClass.originalDefinition
+                }
+            }
+        }
+
+        return none
+    }
+
     /// 'fn Drawable.render()' (SYNTAX.md §7) names a protocol the type
     /// conforms to, and implements one of its requirements.
     static fn checkExplicitImplementations(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
@@ -527,9 +574,10 @@ public struct ConformanceChecker {
         return symbol.containingSymbol?.name ?? ""
     }
 
-    /// A method by its name; a subscript by its indices, 'subscript(row: Int)'.
+    /// A method by its name, an explicit implementation's with its protocol,
+    /// 'Drawable.render'; a subscript by its indices, 'subscript(row: Int)'.
     static fn memberName(_ function: FunctionSymbol) -> String {
-        return function.functionKind == .Subscript ? Binder.signature(function) : function.name
+        return function.functionKind == .Subscript ? Binder.signature(function) : function.writtenName
     }
 
     /// 'override' is required where a member replaces a base one, and
@@ -1038,7 +1086,7 @@ public struct ConformanceChecker {
             let seen = TypeSubstitution.forType(baseClass)
 
             for candidate in baseClass.members(named: function.name) {
-                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched else {
+                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function) else {
                     continue
                 }
 

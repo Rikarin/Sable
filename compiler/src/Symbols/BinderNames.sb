@@ -435,7 +435,8 @@ extension Binder {
         // A reserved keyword written as a name is said to be one already.
         let token = IdentifierNameSyntax.cast(syntax)?.identifier
         if !(token.map { SyntaxFacts.isReservedKeyword($0.kind as SableKind) } ?? false) {
-            error(.ERR_NameNotFound, syntax.span, "no symbol named '\(name)' is in scope")
+            let hint = enclosingType().map { explicitHint(Binder.selfTypeOf($0), name, value: "self") } ?? ""
+            error(.ERR_NameNotFound, syntax.span, "no symbol named '\(name)' is in scope\(hint)")
         }
 
         return BoundError(syntax)
@@ -934,12 +935,55 @@ extension Binder {
     }
 
     /// Whether a member counts in this file: any but one of an extension
-    /// the file does not see.
-    fn reaches(_ member: Symbol) -> Bool => seesAll || Visibility.reaches(member, scope)
+    /// the file does not see, and an explicit implementation, which is the
+    /// protocol's member and not one of the type's own name (SYNTAX.md §7).
+    fn reaches(_ member: Symbol) -> Bool => !Binder.isExplicit(member) && (seesAll || Visibility.reaches(member, scope))
 
     /// Of the members a type has of a name, those that count in this file.
     fn reached(_ members: Symbol[]) -> Symbol[] {
-        return seesAll ? members : Visibility.reached(members, scope)
+        let seen = seesAll ? members : Visibility.reached(members, scope)
+        return seen.contains(where: { Binder.isExplicit($0) }) ? seen.filter { !Binder.isExplicit($0) } : seen
+    }
+
+    static fn isExplicit(_ member: Symbol) -> Bool => (member as? FunctionSymbol)?.explicitProtocol != none
+
+    /// Whether what a lookup goes through implements a protocol's member
+    /// explicitly, so that it is not reached by its name alone.
+    fn explicitlyMet(_ member: Symbol) -> Bool {
+        guard !throughProtocols, !lookupThrough.isEmpty, let function = member as? FunctionSymbol else {
+            return false
+        }
+
+        return lookupThrough.contains(where: { ConformanceChecker.explicitImplementation($0, function) != none })
+    }
+
+    /// Said of a name not found in a type that has it as a protocol's only:
+    /// how it is reached from 'value', or, with none, that 'super' does not.
+    fn explicitHint(_ given: TypeSymbol, _ name: String, value: String? = "value") -> String {
+        var at = conversions.equivalence.canonical(given) as? NamedTypeSymbol
+        while let here = at {
+            for member in here.originalDefinition.members(named: name) {
+                guard let function = member as? FunctionSymbol, let proto = function.explicitProtocol else {
+                    continue
+                }
+
+                guard let from = value else {
+                    return "; '\(Binder.signature(function))' implements '\(proto.toDisplayString())' explicitly, and 'super' reaches only what has a name of its own: put what both do in a method they call"
+                }
+
+                let how = function.isStatic ? "a type parameter 'T: \(proto.toDisplayString())'" : "'(\(from) as any \(proto.toDisplayString())).\(name)(\(function.parameters.isEmpty ? "" : "…"))'"
+                return "; '\(Binder.signature(function))' implements '\(proto.toDisplayString())' explicitly, and is reached only through it: \(how)"
+            }
+
+            at = none
+            for base in here.baseTypes {
+                if let baseClass = base as? NamedTypeSymbol, baseClass.typeKind == .Class {
+                    at = baseClass
+                }
+            }
+        }
+
+        return ""
     }
 
     /// The base types a type has in this file: all but the protocols only
@@ -1055,6 +1099,15 @@ extension Binder {
         }
 
         if let named = type as? NamedTypeSymbol {
+            let throughBefore = lookupThrough
+            defer {
+                lookupThrough = throughBefore
+            }
+
+            if named.typeKind != .Protocol && lookupThrough.isEmpty {
+                lookupThrough = [named]
+            }
+
             var substitution = Binder.combine(outer, .forType(named))
 
             // A protocol's members speak of 'Self'; through a conformer, a
@@ -1095,7 +1148,7 @@ extension Binder {
                     continue
                 }
 
-                if reaches(member) {
+                if reaches(member) && !(named.typeKind == .Protocol && explicitlyMet(member)) {
                     members.append(member)
                 }
             }
@@ -1189,6 +1242,11 @@ extension Binder {
         if let array = type as? ArrayTypeSymbol {
             let found = compilation.lookupArrayMember(array, name, conversions.equivalence, seen: { self.reaches($0) })
 
+            let throughBefore = lookupThrough
+            defer {
+                lookupThrough = throughBefore
+            }
+
             // What the protocols it conforms to give it as well.
             var protocols: TypeSymbol[] = []
             for carrier in compilation.arrayExtensions {
@@ -1196,6 +1254,7 @@ extension Binder {
                     continue
                 }
 
+                lookupThrough.append(carrier)
                 for proto in carrier.baseTypes {
                     if let conformed = proto as? NamedTypeSymbol, Compilation.arrayConformance(array, conformed, conversions.equivalence) != none {
                         protocols.append(proto)

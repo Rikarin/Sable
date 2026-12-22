@@ -899,8 +899,24 @@ When two protocols collide, C#-style explicit implementation disambiguates:
 class Shape: Drawable, Printable {
     fn Drawable.render() -> Image { }
     fn Printable.render() -> Page { }
+    fn render() -> String { }
 }
 ```
+
+An explicit implementation is its protocol's member, not one of the type's
+own name:
+
+- It is reached through the protocol: an existential, `(shape as any
+  Drawable).render()`, or a type parameter `T: Drawable`. A `for` loop goes
+  through `Sequence`, and so reaches an explicit `Sequence.makeIterator()`.
+- `shape.render()`, and `render()` in the type itself, mean the type's own
+  `render()`, or another protocol's that it does not implement explicitly.
+  Where there is neither the name is not found (S2002), even where only one
+  protocol has it. A default the protocol gives the method is not reached
+  that way either.
+- Each is a method of its own to a subclass: `override fn Drawable.render()`
+  overrides `Drawable.render()`, and neither `Printable.render()` nor
+  `render()`. `super.render()` is the superclass's own `render()`.
 
 ---
 

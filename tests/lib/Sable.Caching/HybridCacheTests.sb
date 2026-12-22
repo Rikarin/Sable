@@ -200,3 +200,79 @@ async fn bytesThatAreNotAnEntryAreMadeAgain() {
     assertEqual(try! await cache.getOrCreate("k") { 4 }, 4)
     assertEqual(try! await cache.getOrCreate("j") { 5 }, 5)
 }
+
+// A length past the bytes', however large, is no entry's (#1447).
+@test(arguments: [
+    [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2],
+    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2],
+    [0, 0, 0, 0, 0, 0, 0, 3, 1, 2],
+    [0, 0, 0, 0, 0, 0, 0, 1, 0x80, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF7, 0x80],
+])
+async fn aLengthPastTheBytesIsNoEntry(bytes: U8[]) {
+    let shared = MemoryDistributedCache()
+    try! await shared.set("k", bytes, options: CacheEntryOptions())
+    let cache = HybridCache(distributed: shared)
+    assertEqual(try! await cache.getOrCreate("k") { 5 }, 5)
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k") { 6 }, 5)
+}
+
+// The key a tag's generation is kept under.
+fn tagKey(_ tag: String) -> String {
+    return "\u{1}tag:" + tag
+}
+
+// Bytes that say no generation make the entries of the tag misses, until
+// the tag is removed again.
+@test(arguments: [
+    [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+    [0x40, 0, 0, 0, 0, 0, 0, 0],
+    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+    [1, 2, 3],
+    [],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+])
+async fn bytesThatAreNoTagsGenerationAreAMiss(bytes: U8[]) {
+    let shared = MemoryDistributedCache()
+    try! await HybridCache(distributed: shared).set("k", 1, tags: ["t"])
+    try! await shared.set(tagKey("t"), bytes, options: CacheEntryOptions())
+    let cache = HybridCache(distributed: shared)
+    assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { 2 }, 2)
+    try! await cache.removeByTag("t")
+    try! await cache.removeByTag("t")
+    assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { 3 }, 3)
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 4 }, 3)
+}
+
+// The greatest generation there may be is counted on from.
+@test
+async fn aTagsGreatestGenerationIsRemovedAgain() {
+    let shared = MemoryDistributedCache()
+    try! await shared.set(tagKey("t"), [0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], options: CacheEntryOptions())
+    let cache = HybridCache(distributed: shared)
+    for i in 0..<3 {
+        assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { i }, i)
+        try! await cache.removeByTag("t")
+    }
+}
+
+// An entry's bytes cut short, or with any of them changed, are read as some
+// entry or none, and never end the program.
+@test
+async fn anEntrysBytesChangedAnywhereAreReadOrMadeAgain() {
+    let shared = MemoryDistributedCache()
+    try! await HybridCache(distributed: shared).set("k", "value", tags: ["t", "u"])
+    let bytes = (try! await shared.get("k"))!
+    for i in 0..<bytes.count {
+        var all = [bytes[0..<i].toArray()]
+        for value in [0, 0x7F, 0x80, 0xFF, bytes[i] ^ 1] {
+            var changed = bytes
+            changed[i] = value
+            all.append(changed)
+        }
+
+        for each in all {
+            try! await shared.set("k", each, options: CacheEntryOptions())
+            _ = try! await HybridCache(distributed: shared).getOrCreate("k") { "made" }
+        }
+    }
+}

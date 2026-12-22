@@ -156,8 +156,9 @@ public final class HybridCache {
         var newer = generation(tag) + 1
         if let distributed = distributed {
             if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
-                let theirs = HybridCache.number(shared, at: 0) + 1
-                newer = newer > theirs ? newer : theirs
+                if let theirs = HybridCache.sharedGeneration(shared) {
+                    newer = newer > theirs ? newer : theirs + 1
+                }
             }
 
             try await distributed.set(HybridCache.tagKey(tag), HybridCache.bytes(of: newer), options: CacheEntryOptions())
@@ -210,7 +211,11 @@ public final class HybridCache {
         if let distributed = distributed {
             for (i, tag) in tags.enumerated() {
                 if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
-                    noteGeneration(tag, HybridCache.number(shared, at: 0))
+                    guard let theirs = HybridCache.sharedGeneration(shared) else {
+                        return none
+                    }
+
+                    noteGeneration(tag, theirs)
                 }
 
                 if generation(tag) > generations[i] {
@@ -223,6 +228,10 @@ public final class HybridCache {
     }
 
     // ---- The distributed cache's bytes ----------------------------------
+
+    // Others write there too, so its bytes may be anything: every length is
+    // checked against what is there, and what is not an entry, or not a
+    // tag's generation, is as if there were none.
 
     // The entry as the distributed cache holds it: the tags' CBOR, their
     // generations', and the value's, each but the last after its length.
@@ -247,7 +256,7 @@ public final class HybridCache {
                 }
 
                 let length = number(bytes, at: at)
-                if length < 0 || at + 8 + length > bytes.count {
+                if length < 0 || length > bytes.count - at - 8 {
                     return none
                 }
 
@@ -257,7 +266,7 @@ public final class HybridCache {
 
             let tags = try Cbor.decode(String[].self, from: pieces[0])
             let generations = try Cbor.decode(Int[].self, from: pieces[1])
-            if tags.count != generations.count {
+            if tags.count != generations.count || generations.contains(where: { !isGeneration($0) }) {
                 return none
             }
 
@@ -280,11 +289,25 @@ public final class HybridCache {
         return all
     }
 
-    static fn number(_ bytes: U8[], at start: Int) -> Int {
-        if start + 8 > bytes.count {
-            return 0
+    // How often a tag has been removed, as the distributed cache has it;
+    // none for bytes that do not say.
+    static fn sharedGeneration(_ bytes: U8[]) -> Int? {
+        if bytes.count != 8 {
+            return none
         }
 
+        let generation = number(bytes, at: 0)
+        return isGeneration(generation) ? generation : none
+    }
+
+    // Whether a tag may have been removed so often. No cache counts so far
+    // as the limit, and past it there is room to count on.
+    static fn isGeneration(_ number: Int) -> Bool {
+        return number >= 0 && number < 1 << 62
+    }
+
+    // The number of the eight bytes there.
+    static fn number(_ bytes: U8[], at start: Int) -> Int {
         var value = 0
         for i in 0..<8 {
             value = (value << 8) | Int(bytes[start + i])

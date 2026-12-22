@@ -2259,12 +2259,16 @@ p?.x *= 10                 // p is Point { x: 10, y: 2 }
 ### Casts and tests
 
 ```sable
-x as I32              // checked numeric conversion; traps on overflow in debug
+x as I32              // checked numeric conversion; traps where the value does not fit
 x as? Widget          // dynamic downcast, yields Widget?
 x as! Widget          // dynamic downcast, traps on failure
 x is Drawable         // conformance/type test, narrows in the true branch
 x unchecked as I32    // explicit wrapping/truncating conversion
 ```
+
+A float converted to an integer goes toward zero, and fits where what is left
+does: of an `x` of 255.9 `x as U8` is `255`, of -0.5 it is `0`, and of -128.9
+`x as I8` is `-128`, while a U8 of 256.0, of -1.0 or of a NaN traps.
 
 An array literal passed where a parameter's elements are an existential has
 each of its own converted, as `let xs: (any Any)[] = [1, "a"]` does: `f([1, "a"])`

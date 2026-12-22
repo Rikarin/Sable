@@ -286,8 +286,10 @@ final class Http2ClientConnection {
         next?.send(true)
     }
 
-    /// The stream reset: the server is told, and the stream forgotten.
-    fn reset(_ streamId: Int, _ code: Http2ErrorCode) async {
+    /// The stream reset: the server is told, and the stream forgotten. For a
+    /// fault of the server's, by the task that queues, what its response
+    /// fails with, after a head that came before it.
+    fn reset(_ streamId: Int, _ code: Http2ErrorCode, _ error: HttpError? = none) async {
         let live = state.withLock { all in
             let found = all.streams[streamId]
             if found != none {
@@ -299,7 +301,7 @@ final class Http2ClientConnection {
         }
 
         if let stream = live {
-            await discard(stream.events)
+            await discard(stream.events, error)
             try? await write(Http2Frame.rstStream(streamId, code).encoded())
             if state.withLock({ $0.retired && $0.streams.isEmpty }) {
                 close()
@@ -598,30 +600,22 @@ final class Http2ClientConnection {
             unlockWrites()
         }
 
+        let block = encoder.encode(fields)
+        let most = state.withLock { $0.peer.maxFrameSize }
         var opening: U8[] = []
-        do {
-            let block = encoder.encode(fields)
-            let most = state.withLock { $0.peer.maxFrameSize }
-            var bytes: U8[] = []
-            var at = 0
-            var first = true
-            while first || at < block.count {
-                let end = block.count - at > most ? at + most : block.count
-                var flags = end == block.count ? Http2Frame.endHeaders : 0
-                if first && ending {
-                    flags |= Http2Frame.endStream
-                }
-
-                let frame = Http2Frame(first ? .headers : .continuation, flags: flags, streamId: streamId, payload: block[at..<end].toArray())
-                bytes.append(contentsOf: frame.encoded())
-                at = end
-                first = false
+        var at = 0
+        var first = true
+        while first || at < block.count {
+            let end = block.count - at > most ? at + most : block.count
+            var flags = end == block.count ? Http2Frame.endHeaders : 0
+            if first && ending {
+                flags |= Http2Frame.endStream
             }
 
-            opening = bytes
-        } catch {
-            unlockWrites()
-            throw error
+            let frame = Http2Frame(first ? .headers : .continuation, flags: flags, streamId: streamId, payload: block[at..<end].toArray())
+            opening.append(contentsOf: frame.encoded())
+            at = end
+            first = false
         }
 
         do {
@@ -934,9 +928,8 @@ final class Http2ClientConnection {
 
         if overrun {
             // Its body fails, rather than ending as if it were whole.
-            stream?.events.close(error: .Protocol(.flowControlError, "the server sent DATA past the stream's window"))
             await credit(none, streamUsed: 0, frame.payload.count)
-            await reset(frame.streamId, .flowControlError)
+            await reset(frame.streamId, .flowControlError, .Protocol(.flowControlError, "the server sent DATA past the stream's window"))
             return
         }
 
@@ -996,6 +989,11 @@ final class Http2ClientConnection {
                 fault = "a response's trailers are malformed"
             }
 
+            // Left as it is, for the reset to find, though the block ends it.
+            if fault != none {
+                return none
+            }
+
             found.hasHeaders = true
             if end {
                 all.streams[streamId] = none
@@ -1010,8 +1008,7 @@ final class Http2ClientConnection {
         }
 
         if let why = fault {
-            stream?.events.close(error: .Protocol(.protocolError, why))
-            await reset(streamId, .protocolError)
+            await reset(streamId, .protocolError, .Protocol(.protocolError, why))
             return
         }
 
@@ -1096,7 +1093,7 @@ final class Http2ClientConnection {
             throw .Protocol(.protocolError, "a WINDOW_UPDATE of 0")
         }
 
-        let overrun = try state.withLock { (all: inout Http2State) throws(HttpError) -> StreamState? in
+        let overrun = try state.withLock { (all: inout Http2State) throws(HttpError) in
             if frame.streamId == 0 {
                 all.sendWindow += increment
                 if all.sendWindow > 0x7FFFFFFF {
@@ -1105,19 +1102,18 @@ final class Http2ClientConnection {
             } else if var stream = all.streams[frame.streamId] {
                 stream.sendWindow += increment
                 if stream.sendWindow > 0x7FFFFFFF {
-                    return stream
+                    return true
                 }
 
                 all.streams[frame.streamId] = stream
             }
 
             all.wake()
-            return none
+            return false
         }
 
-        if let stream = overrun {
-            stream.events.close(error: .Protocol(.flowControlError, "a stream's window is past 2^31-1"))
-            await reset(frame.streamId, .flowControlError)
+        if overrun {
+            await reset(frame.streamId, .flowControlError, .Protocol(.flowControlError, "a stream's window is past 2^31-1"))
         }
     }
 }

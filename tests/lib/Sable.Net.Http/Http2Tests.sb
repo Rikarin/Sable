@@ -357,6 +357,65 @@ fn dataPastTheStreamsWindowResetsIt() async throws {
     await server.value
 }
 
+// A response's head that came before its stream was reset for a fault of the
+// server's is given, however late it is asked for: its body's read fails, and
+// not the request. The request's own body holds it until the reset is made.
+@test(arguments: ["DATA past the stream's window", "a stream's window is past 2^31-1", "header fields came after", "trailers are malformed"], timeout: .seconds(60))
+fn aHeadBeforeItsStreamIsResetIsGiven(_ fault: String) async throws {
+    let listener = listen()
+    let gate = Promise<Bool, Never>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let frames = Http2FrameReader(tcp)
+        do {
+            if try await frames.readPreface() {
+                try await tcp.write(Http2Settings().frame().encoded())
+                while let frame = try await frames.next() {
+                    if frame.type == .headers {
+                        let head = Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded()
+                        var bytes = head
+                        if fault.hasPrefix("DATA") {
+                            for _ in 0..<(4 << 20) / 16384 + 1 {
+                                bytes.append(contentsOf: Http2Frame(.data, streamId: 1, payload: U8[](repeating: 7, count: 16384)).encoded())
+                            }
+                        } else if fault.hasPrefix("trailers") {
+                            let flags = Http2Frame.endHeaders | Http2Frame.endStream
+                            bytes.append(contentsOf: Http2Frame(.headers, flags: flags, streamId: 1, payload: block([":status", "200"])).encoded())
+                        } else {
+                            bytes.append(contentsOf: fault.hasPrefix("header") ? head : Http2Frame.windowUpdate(1, 0x7FFFFFFF).encoded())
+                        }
+
+                        try await tcp.write(bytes)
+                    } else if frame.type == .rstStream {
+                        gate.succeed(true)
+                    }
+                }
+            }
+        } catch { }
+
+        gate.succeed(true)
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    let body = HttpBody(stream: GatedBody(gate), length: 2048)
+    let response = try await HttpClient(connections).send(priorKnowledge(.post, base(listener) + "/", body))
+    expect(response.status == .ok)
+    do {
+        _ = try await response.body.bytes()
+        expect(false, "a body that was cut off was whole")
+    } catch {
+        expect(error.description().contains(fault), error.description())
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
 /// Whether the request, its body read, fails with the code.
 fn fails(_ client: HttpClient, _ url: String, with expected: Http2ErrorCode) async -> Bool {
     do {

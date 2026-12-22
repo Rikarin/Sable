@@ -2057,7 +2057,8 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     (AuthenticatedCipher, SealedBox); AesKeyWrap;
                     Hazmat.AesCbc, AesCtr, AesCfb and AesEcb;
                     SymmetricKey, SecureRandom, constantTimeEquals,
-                    secureZero; Ed25519, ECDSA (P-256, P-384, P-521) and RSA
+                    secureZero; Ed25519, ECDSA (P-256, P-384, P-521,
+                    secp256k1, brainpool's r1 curves) and RSA
                     (PSS, PKCS #1 v1.5) signatures, RSA encryption (OAEP,
                     PKCS #1 v1.5), X25519 and ECDH, keys in PEM, DER (SPKI,
                     PKCS #8, encrypted PKCS #8, PKCS #1, SEC 1) and JWK;
@@ -2083,7 +2084,8 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
                     (the system's stores), CertificateBuilder,
-                    CertificateRequest, Pkcs12 (and PEM bundles),
+                    CertificateRequest, CertificateRevocationListBuilder,
+                    Pkcs12 (and PEM bundles),
                     CmsSignedData, CmsEnvelopedData, TimestampRequest and
                     TimestampToken (RFC 3161)
 Sable.Crypto.DataProtection
@@ -5805,17 +5807,20 @@ table is indexed by a secret anywhere.
   `SecretMemory` (`Wide`), so that they are zeroed, and 25519's field has five
   of 51 bits, the P curves' 4, 6 and 9 with a reduction of their own, and RSA
   and the group orders any number, by Montgomery's multiplication
-  (`MontgomeryModulus`).
+  (`MontgomeryModulus`); secp256k1's and brainpool's fields are of 4, 6 or 8
+  by the same multiplication kept in registers (`MontgomeryProduct`), with
+  nothing for their primes' forms, and take 1.2 to 1.9 times as long as NIST's.
 - **Nothing secret is a branch, an index or a divisor there.** A choice is
   made with a mask that has been through `Native.barrier`, a builtin
   (`value_barrier`) that is an empty assembly statement giving back its
   operand, as LLVM would otherwise know the mask for a bit and may branch on
-  it. A scalar's windows look at every entry of their table; the P curves'
-  sums are the complete ones of Renes, Costello and Batina and Edwards's
+  it. A scalar's windows look at every entry of their table; the short
+  curves' sums are the complete ones of Renes, Costello and Batina, which
+  they have for an a of -3, of 0 and of any other number, and Edwards's
   curve's are complete, so no point is a special case; inverses are Pornin's
   binary algorithm, of a fixed number of steps; RSA is by the Chinese
   remainder theorem on a number blinded by a random one, checked before it is
-  given out. `sharedSecret` refuses X25519 points of small order, and a P
+  given out. `sharedSecret` refuses X25519 points of small order, and a short
   curve's key is checked to be on its curve when it is made. What ends in
   `Public` — the sums that check signatures — takes a time that depends on
   its numbers, which are not secret. Making an RSA key tells which candidates
@@ -6003,7 +6008,7 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
 - **CMS** (`CmsSignedData`, `CmsEnvelopedData`, RFC 5652) signs with
   signed attributes, attached or detached, and verifies by issuer and
   serial or by key identifier; it encrypts AES-CBC content to RSA (OAEP or
-  PKCS #1 v1.5) and to NIST curves (ECDH, X9.63, AES key wrap), and
+  PKCS #1 v1.5) and to the short curves (ECDH, X9.63, AES key wrap), and
   decrypts what `openssl cms` writes, a wrong PKCS #1 padding giving a
   random key (RFC 3218).
 - **Timestamps** (RFC 3161): `TimestampRequest` is what is sent to an

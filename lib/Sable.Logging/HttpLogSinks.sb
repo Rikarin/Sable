@@ -12,14 +12,19 @@ import Sable.Text
 // with its handlers, or one of its own — and treats a status that is not a
 // success as a failure, which its pipeline tries again.
 
-// A batch posted: the failure, or none.
-fn posted(_ client: HttpClient, _ url: String, _ body: U8[], _ contentType: String, _ headers: HttpHeaders) async throws(LogSinkError) {
+// A batch posted, and the text of a success's reply: "" where it cannot be
+// read, or is longer than the limit in bytes.
+@discardable
+fn posted(
+    _ client: HttpClient, _ url: String, _ body: U8[], _ contentType: String, _ headers: HttpHeaders, limit: Int = 65536
+) async throws(LogSinkError) -> String {
     var failure: String? = none
+    var answer = ""
     do {
         let response = try await client.post(url, body: HttpBody(bytes: body, contentType: contentType), headers: headers)
-        let reply = (try? await response.body.text(limit: 65536)) ?? ""
+        answer = (try? await response.body.text(limit: limit)) ?? ""
         if !response.isSuccess {
-            failure = "\(response.status.code) \(reply)"
+            failure = "\(response.status.code) \(answer)"
         }
     } catch {
         failure = "\(error)"
@@ -28,6 +33,8 @@ fn posted(_ client: HttpClient, _ url: String, _ body: U8[], _ contentType: Stri
     if let reason = failure {
         throw LogSinkError("\(url): \(reason)")
     }
+
+    return answer
 }
 
 /// A sink that posts its batches to Seq as CLEF (`ClefFormatter`), to the
@@ -73,6 +80,13 @@ public final class SeqSink: LogEventSink {
 /// A sink that indexes its events in Elasticsearch or OpenSearch through
 /// the `_bulk` API, each a document of the Elastic Common Schema
 /// (`LogJsonNames.ecs`) created in the index or data stream named.
+///
+/// A bulk request that is answered 200 may still have had documents
+/// refused, each with a status of its own in the reply. As Elasticsearch
+/// says of them, one refused with 429 (its queue is full) or a 5xx is sent
+/// again, alone; any other (400, a value the index's mapping does not
+/// take) never would be taken, so it is dropped, said to `SelfLog` and
+/// counted as failed. The documents taken are not sent again.
 @immutable
 public final class ElasticsearchSink: LogEventSink {
     public let url: String
@@ -90,7 +104,91 @@ public final class ElasticsearchSink: LogEventSink {
     }
 
     public fn emit(_ batch: LogEvent[]) async throws(LogSinkError) {
-        try await posted(client, url + "/_bulk", ElasticsearchSink.body(batch, index: index).utf8.toArray(), "application/x-ndjson", headers)
+        // An item of the reply is some hundred bytes, or an error's reason.
+        let reply = try await posted(
+            client, url + "/_bulk", ElasticsearchSink.body(batch, index: index).utf8.toArray(), "application/x-ndjson", headers,
+            limit: 65536 + batch.count * 4096
+        )
+        if let error = ElasticsearchSink.refusals(reply, of: batch.count) {
+            throw LogSinkError("\(url)/_bulk: \(error.reason)", again: error.again ?? [], refused: error.refused)
+        }
+    }
+
+    /// What a bulk request's reply says was not taken of so many documents:
+    /// those to send again (429 and 5xx), and how many of the others are
+    /// refused; none where it says nothing was.
+    ///
+    /// ```sable
+    /// let reply = "{\"errors\":true,\"items\":[{\"create\":{\"status\":201}},{\"create\":{\"status\":429,\"error\":{\"type\":\"busy\",\"reason\":\"queue full\"}}}]}"
+    /// let error = ElasticsearchSink.refusals(reply, of: 2)!
+    /// assert(error.again == [1] && error.refused == 0 && error.reason == "429 busy: queue full")
+    /// assert(ElasticsearchSink.refusals("{\"errors\":false,\"items\":[]}", of: 2) == none)
+    /// ```
+    public static fn refusals(_ reply: String, of count: Int) -> LogSinkError? {
+        guard let json = try? Sable.Serialize.Json.parse(reply) else {
+            return none
+        }
+
+        guard let errors = Sable.Serialize.Json.field(json, "errors") else {
+            return none
+        }
+
+        if asBool(errors) != true {
+            return none
+        }
+
+        var again: Int[] = []
+        var refused = 0
+        var reasons: String[] = []
+        if let items = Sable.Serialize.Json.field(json, "items") {
+            for (i, item) in itemsOf(items).enumerated() {
+                // An item is an object of its action, "create".
+                let actions = membersOf(item)
+                if i >= count || actions.isEmpty {
+                    continue
+                }
+
+                let action = actions[0].value
+                let error = Sable.Serialize.Json.field(action, "error")
+                var status = error == none ? 200 : 400
+                if let given = Sable.Serialize.Json.field(action, "status") {
+                    status = asInteger(given, as: Int.self) ?? status
+                }
+
+                if status >= 200 && status < 300 {
+                    continue
+                }
+
+                if status == 429 || status >= 500 {
+                    again.append(i)
+                } else {
+                    refused += 1
+                }
+
+                let reason = ElasticsearchSink.reason(status, error)
+                if reasons.count < 3 && !reasons.contains(reason) {
+                    reasons.append(reason)
+                }
+            }
+        }
+
+        return again.isEmpty && refused == 0 ? none : LogSinkError(reasons.joined(separator: "; "), again: again, refused: refused)
+    }
+
+    // "400 document_parsing_exception: failed to parse field [n]".
+    static fn reason(_ status: Int, _ error: JsonValue?) -> String {
+        guard let given = error else {
+            return "\(status)"
+        }
+
+        // OpenSearch and old servers may give the error as a text.
+        if let text = asText(given) {
+            return "\(status) \(text)"
+        }
+
+        let type = Sable.Serialize.Json.field(given, "type").flatMap { asText($0) } ?? "error"
+        let reason = Sable.Serialize.Json.field(given, "reason").flatMap { asText($0) } ?? ""
+        return reason.isEmpty ? "\(status) \(type)" : "\(status) \(type): \(reason)"
     }
 
     /// The bulk request's body: an action and a document a line each.

@@ -15,6 +15,7 @@ import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Text
 import Sable.Time
+import Sable.Web.Server
 
 fn event(_ template: String, at seconds: Int, _ properties: LogProperty[] = [], level: Level = .Info) -> LogEvent {
     return LogEvent(level: level, template: template, properties: properties, timestamp: .fromUnix(seconds))
@@ -344,6 +345,147 @@ fn elasticsearchIsABulkOfEcsDocuments() async throws {
     expect(request.url.href == "http://es:9200/_bulk" && request.headers["Authorization"] == "ApiKey abc")
     expect(try await request.body!.text() == "{\"create\":{\"_index\":\"logs-app-default\"}}\n"
         + "{\"@timestamp\":\"2023-11-14T22:13:20Z\",\"log.level\":\"information\",\"message_template.text\":\"A {N}\",\"message\":\"A 1\",\"labels\":{\"N\":1}}\n")
+}
+
+// Elasticsearch's bulk API on loopback: the documents of each request, and
+// the replies a test gives, in order, then ones that take every document.
+@immutable
+final class BulkServer {
+    let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+    let bodies: Mutex<String[]>
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>, _ bodies: Mutex<String[]>) {
+        self.server = server
+        self.source = source
+        self.task = task
+        self.bodies = bodies
+    }
+
+    static fn start(_ replies: String[]) async -> BulkServer {
+        let bodies = Mutex<String[]>([])
+        let left = Mutex(replies)
+        var options = HttpServerOptions()
+        options.endpoints = [.loopback(port: 0)]
+        let server = HttpServer(options: options, app: ClosureHandler({ request in
+            let body = (try? await request.body.text(limit: 1 << 20)) ?? ""
+            bodies.withLock { $0.append(body) }
+            let reply = left.withLock { all in all.isEmpty ? "{\"took\":1,\"errors\":false,\"items\":[]}" : all.remove(at: 0) }
+            return HttpResponse(.ok, body: HttpBody(bytes: reply.utf8Bytes(), contentType: "application/json"))
+        }), clock: MonotonicClock())
+
+        try! await server.start(cancellation: .never)
+        let source = CancellationTokenSource()
+        let token = source.token
+        let task = Task.spawn { try! await server.run(cancellation: token) }
+        return BulkServer(server, source, task, bodies)
+    }
+
+    var url: String => "http://127.0.0.1:\(server.ports[0])"
+
+    // The messages of the documents of each request.
+    var messages: String[][] {
+        get {
+            var all: String[][] = []
+            for body in bodies.withLock({ $0 }) {
+                var each: String[] = []
+                for line in body.split("\n", omittingEmpty: true) {
+                    if let text = Sable.Serialize.Json.field(try! Sable.Serialize.Json.parse(line), "message") {
+                        each.append(asText(text)!)
+                    }
+                }
+
+                all.append(each)
+            }
+
+            return all
+        }
+    }
+
+    fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}
+
+fn bulkReply(_ statuses: Int[]) -> String {
+    var items: String[] = []
+    for status in statuses {
+        let error = status < 300 ? "" : ",\"error\":{\"type\":\"refused_\(status)\",\"reason\":\"no\"}"
+        items.append("{\"create\":{\"_index\":\"logs\",\"status\":\(status)\(error)}}")
+    }
+
+    return "{\"took\":1,\"errors\":true,\"items\":[" + items.joined(separator: ",") + "]}"
+}
+
+// A 200 whose items were refused (#1486): by Elasticsearch's guidance those
+// with 429 or a 5xx are sent again, alone; the others are said and failed.
+@test
+fn elasticsearchSendsAgainTheDocumentsItMay() async {
+    let served = await BulkServer.start([bulkReply([201, 400, 429, 201, 503]), bulkReply([429, 201])])
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let clock = TestClock()
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(ElasticsearchSink(served.url), batching: .size(5, every: .hours(1))).create()
+    // The ticker's sleep, and then the retry's beside it.
+    try! await clock.waitForSleepers()
+    for name in ["a", "b", "c", "d", "e"] {
+        log.write(event(name, at: day1))
+    }
+
+    let flushed = Task.spawn { await log.flush() }
+    for wait in [100, 200] {
+        try! await clock.waitForSleepers(2)
+        await clock.advance(by: .milliseconds(wait))
+    }
+
+    expect(await flushed.value)
+    SelfLog.disable()
+    expect(served.messages == [["a", "b", "c", "d", "e"], ["c", "e"], ["c"]], "\(served.messages)")
+    expect(log.deliveries[0].emitted == 4 && log.deliveries[0].failed == 1)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 2 && lines[0].contains("400 refused_400: no") && lines[0].contains("503 refused_503: no"), "\(lines)")
+    await log.close()
+    await served.stop()
+}
+
+// Where the tries end, a buffer keeps the documents left and no other; a
+// refused one does not hold up those after it.
+@test
+fn theBufferKeepsOnlyWhatElasticsearchMayTake() async {
+    let served = await BulkServer.start([bulkReply([400, 429, 201])])
+    let files = InMemoryFileSystem()
+    var batching = LogBatching.size(3, every: .hours(1))
+    batching.retries = 0
+    let log = LoggerConfiguration().sleeping(on: TestClock()).writeTo(ElasticsearchSink(served.url), batching: batching, durable: DurableLogBuffer("b", files: files)).create()
+    for name in ["a", "b", "c"] {
+        log.write(event(name, at: day1))
+    }
+
+    await log.flush()
+    let buffer = DurableLogBuffer("b", files: files)
+    expect(try! files.list("b").count == 1)
+    expect(try! buffer.read(buffer.pending()[0]).map { $0.message } == ["b"])
+    expect(log.deliveries[0].emitted == 1 && log.deliveries[0].failed == 1)
+    log.write(event("d", at: day1))
+    await log.flush()
+    await log.close()
+    expect(served.messages == [["a", "b", "c"], ["b"], ["d"]], "\(served.messages)")
+    expect(buffer.pending().isEmpty && log.deliveries[0].emitted == 3)
+    await served.stop()
+}
+
+@test
+fn aBulkReplyThatIsNotOneSaysNothingWasRefused() {
+    expect(ElasticsearchSink.refusals("", of: 1) == none && ElasticsearchSink.refusals("[]", of: 1) == none)
+    expect(ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{}, 1, {\"create\":{}}]}", of: 3) == none)
+    // More items than documents, and an error given as a text.
+    let error = ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{\"create\":{\"error\":\"old\"}},{\"create\":{\"status\":500}}]}", of: 1)!
+    expect(error.refused == 1 && error.again == [] && error.reason == "400 old", "\(error)")
 }
 
 @test

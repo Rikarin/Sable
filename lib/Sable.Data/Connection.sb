@@ -422,12 +422,13 @@ public final class Connection {
 
     // Rows let go of before their end closed, a transaction let go of while
     // open rolled back, a failure of either leaving the connection broken,
-    // and prepared statements closed meanwhile freed.
+    // and prepared statements closed meanwhile freed: all to their end,
+    // cancelled or not.
     fn settle() async {
         while !abandonedResults.isEmpty {
             let result = abandonedResults.removeLast()
             do {
-                try await result.close()
+                try await withTaskCancellationShield { try await result.close() }
             } catch {
                 broken = true
             }
@@ -437,7 +438,7 @@ public final class Connection {
             transactionAbandoned = false
             transactionSerial = 0
             do {
-                try await link.rollback()
+                try await withTaskCancellationShield { try await link.rollback() }
             } catch {
                 broken = true
             }
@@ -446,7 +447,7 @@ public final class Connection {
         while !closedStatements.isEmpty {
             let statement = closedStatements.removeLast()
             if !broken {
-                await statement.close()
+                await withTaskCancellationShield { await statement.close() }
             }
         }
     }
@@ -460,7 +461,7 @@ public final class Connection {
         }
 
         do {
-            try await link.rollback()
+            try await withTaskCancellationShield { try await link.rollback() }
         } catch {
             broken = true
         }
@@ -481,14 +482,15 @@ public final class Connection {
     }
 
     // What the operation gives; while it runs, cancelling the task asks the
-    // driver to stop it, and what it throws then is CancellationError. A
+    // driver to stop it, and what it throws then is CancellationError; one
+    // that must not be stopped runs shielded from the cancellation. A
     // DataError of kind .Connection leaves the connection broken, and so
     // does an error the driver did not make a DataError, which may have
     // come in the middle of anything.
     fn call<R>(cancellable: Bool, _ operation: async () throws -> R) async throws -> R {
         do {
             if !cancellable {
-                return try await operation()
+                return try await withTaskCancellationShield(operation)
             }
 
             let link = self.link

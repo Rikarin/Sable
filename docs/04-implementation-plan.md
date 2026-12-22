@@ -2257,7 +2257,9 @@ until it asks — `Task.isCancelled`, or `Task.checkCancellation()`, which
 throws `CancellationError`, as `Task.sleep`, a clock's `sleep` and `sleep` do
 when the sleep was cut short. Waiting for a task or a group's next child
 does not end early: the children are cancelled with the waiter, and finish
-as soon as they notice.
+as soon as they notice. In a `withTaskCancellationShield` the mark is kept
+apart (`cancel_held` in runtime/tasks.c), so that every wait asks the one flag
+it did, and only a cancellation looks for a shield.
 
 `async let x = value` spawns the value as a child task where it is
 declared: the binder binds the value as the body of an async closure,

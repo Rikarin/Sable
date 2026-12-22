@@ -93,6 +93,37 @@ fn aCancelledTransactionRollsBack() async throws {
 }
 
 @test
+fn aRollbackInACancelledTaskWaitsForTheDatabase() async throws {
+    let answers = Channel<Bool>(capacity: 1)
+    let driver = PlainDriver(answers: answers)
+    let inside = Promise<Bool, Never>()
+    let running = Task.spawn {
+        await outcome {
+            let connection = try await Connection.open(driver, ConnectionString())
+            let work = await outcome {
+                try await connection.transaction { _ in
+                    _ = inside.succeed(true)
+                    while true {
+                        try Task.checkCancellation()
+                        await Task.yield()
+                    }
+                }
+            }
+
+            // Not broken: the rollback was read to its end.
+            expect(work == "cancelled" && connection.isOpen)
+        }
+    }
+
+    _ = await inside.value()
+    running.cancel()
+    await Task.settle()
+    expect(!running.isFinished && driver.written == ["BEGIN", "ROLLBACK"])
+    _ = await answers.send(true)
+    expect(await running.value == "ok" && driver.written.last == "ROLLED BACK")
+}
+
+@test
 fn aWaitForAConnectionIsCancelled() async throws {
     let driver = TestDriver()
     let pool = DataSource(driver: driver, connectionString: ConnectionString(), options: PoolOptions(maximumCount: 1))

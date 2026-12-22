@@ -3072,6 +3072,14 @@ awaited as the scope ends.
   a sleep it is in ends at once and throws `CancellationError`, and
   `withTaskCancellationHandler(operation:onCancel:)` runs a handler as the
   task is cancelled.
+- `withTaskCancellationShield { … }` runs work that must be finished in a
+  cancelled task, as Swift's does (SE-0504): in it `Task.isCancelled` is
+  false and no wait is cut short, whether the cancellation came before or
+  comes meanwhile; after the outermost shield the task is cancelled again.
+  Children made in the shield are cancelled as it ends, those made before it
+  at once; a handler around it runs at once, one installed in it does not. A
+  task's handle (`isCancellationRequested`) says it was cancelled all the
+  same.
 - An actor runs one call at a time. A call into it from outside, or a
   read of its state, awaits its turn; a call it makes to itself, or to a
   `nonisolated` member, does not. Actors are reentrant where they wait: a

@@ -423,3 +423,57 @@ fn windowsOfAnySizeRoundTrip(_ log: Int) throws {
     var back = ByteBuffer()
     expect((try decoder.decompress(packed.bytes, into: &back)).status == .Finished && back.bytes == bytes, "2 to the \(log)")
 }
+
+/// Places are counted in 32 bits, 0 being none: what is compressed where the
+/// count would be 0 again, 4 GiB on, is not taken for a match of itself (an
+/// offset of 0) or of what is no place. The zeros before it are runs, which
+/// take no time to compress, but for a block now and then, so that the parser
+/// does not fall behind.
+@test(tags: ["slow"], timeout: .minutes(5))
+fn aPlaceIsNoMatchOfItself() async throws {
+    let log = 27
+    let zeros = U8[](repeating: 0, count: 1 << 17)
+    let noRun = join(zeros[..<15].toArray(), [1])
+    // The first place counted is the window's size and one.
+    var left = (1 << 32) - (1 << log) - 1
+    let encoder = ZstdEncoder(level: 19, windowLog: log)
+    var packed = ByteBuffer()
+    var blocks = 0
+    while left > 0 {
+        let count = left < zeros.count ? left : zeros.count
+        encoder.compress(zeros[..<count], into: &packed)
+        left -= count
+        blocks += 1
+        if blocks % 128 == 0 && left > 1 << 20 {
+            encoder.flush(into: &packed)
+            encoder.compress(noRun, into: &packed)
+            encoder.flush(into: &packed)
+            left -= noRun.count
+        }
+    }
+
+    encoder.flush(into: &packed)
+    let last = sample(2, 2000)
+    encoder.compress(last, into: &packed)
+    encoder.finish(into: &packed)
+    let frame = packed.takeBytes()
+    let decoder = ZstdDecoder()
+    var read = ByteBuffer()
+    var at = 0
+    var end: U8[] = []
+    while at < frame.count {
+        // Little at a time: a few bytes may be a whole block of zeros.
+        let next = at + 256 < frame.count ? at + 256 : frame.count
+        try decoder.decompress(frame[at..<next], into: &read)
+        at = next
+        let bytes = read.takeBytes()
+        end = join(end, bytes)
+        end = end[(end.count > 2000 ? end.count - 2000 : 0)...].toArray()
+    }
+
+    // The frame's checksum has been found right, too.
+    expect(end == last)
+    if await has("zstd") {
+        expect(await run("zstd", ["-tq"], input: frame) != none, "zstd reads it")
+    }
+}

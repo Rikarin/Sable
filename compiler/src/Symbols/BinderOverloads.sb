@@ -2039,7 +2039,7 @@ extension Binder {
         // A parameter a label passed over must have a default to take.
         for p in 0..<parameters.count {
             if !parameters[p].hasDefaultValue && !parameters[p].isVariadic && !slots.contains(p) {
-                return reject("'\(parameters[p].name)' has no default, and this passes nothing for it")
+                return reject("'\(parameters[p].name)' has no default, and this passes nothing for it\(Binder.whereClosureWent(parameters, slots, labels))")
             }
         }
 
@@ -2318,6 +2318,16 @@ extension Binder {
         return cost
     }
 
+    /// Said of a call that leaves a parameter without a value: which one its
+    /// trailing closure was passed for.
+    static fn whereClosureWent(_ parameters: ParameterSymbol[], _ slots: Int[], _ labels: String?[]) -> String {
+        guard let i = labels.firstIndex(where: { $0 == Binder.trailingClosureLabel }), i < slots.count, slots[i] < parameters.count else {
+            return ""
+        }
+
+        return "; the trailing closure is passed for '\(parameters[slots[i]].name)'"
+    }
+
     /// The parameter each argument is passed to, in order. Arguments fill
     /// the parameters left to right, but a labelled one may pass over
     /// parameters with defaults to reach the one its label names:
@@ -2337,11 +2347,15 @@ extension Binder {
                 // not take a closure is passed over, 'scale: Int = 2' in
                 // 'f(3) { … }' of 'f(_ x: Int, scale: Int = 2, by: (Int) -> Int)'.
                 // An '@autoclosure' one takes the value its closure gives,
-                // never a closure written as one.
+                // never a closure written as one. And one that could take it
+                // is passed over where a later one without a default would be
+                // left with nothing (SE-0286): 'act("a") { … }' of 'act(_ name:
+                // String, when: (() -> Bool)? = none, _ run: () -> Void)' is
+                // 'run' (#1428).
                 while next < parameters.count - 1
                     && !parameters[next].isVariadic
                     && (parameters[next].hasDefaultValue && parameters[next].isDeclared || Binder.memberwiseField(parameters[next]) != none)
-                    && (parameters[next].isAutoclosure || !Binder.resemblesFunction(parameters[next].type)) {
+                    && (parameters[next].isAutoclosure || !Binder.resemblesFunction(parameters[next].type) || Binder.laterNeedsClosure(parameters, next + 1, before: i + 1 < labels.count ? labels[i + 1] : none)) {
                     next += 1
                 }
             } else if let label = written {
@@ -2477,6 +2491,27 @@ extension Binder {
         }
 
         return unlabelled
+    }
+
+    /// Whether the first parameter from 'from' on that has no default takes
+    /// a closure, and comes before the one the next closure's label names:
+    /// what a trailing closure written without a label must be.
+    static fn laterNeedsClosure(_ parameters: ParameterSymbol[], _ from: Int, before label: String?) -> Bool {
+        var p = from
+        while p < parameters.count {
+            let parameter = parameters[p]
+            if let named = label, Binder.namesParameter(parameter, named) {
+                return false
+            }
+
+            if !parameter.isVariadic && !parameter.hasDefaultValue && Binder.memberwiseField(parameter) == none {
+                return !parameter.isAutoclosure && Binder.resemblesFunction(parameter.type)
+            }
+
+            p += 1
+        }
+
+        return false
     }
 
     static fn resemblesFunction(_ type: TypeSymbol) -> Bool {

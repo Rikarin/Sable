@@ -2569,7 +2569,12 @@ parameter the arguments in parentheses left, labelled or not, passing over
 one with a default whose type is no function (Swift's forward scan):
 `text.replacing(pattern) { match in … }` for `replacing(_ pattern:, with
 replacement:)`, and `scaled(3) { … }` for `scaled(_ x: Int, scale: Int = 2,
-by f: …)`. In the parentheses an argument still needs its parameter's label.
+by f: …)`. It passes over one with a default that does take a function, too,
+where the next parameter without a default takes one and would be left with
+nothing (SE-0286): `act("a") { … }` for `act(_ name: String, when: (() ->
+Bool)? = none, _ run: () -> Void)` is `run`. A parameter named by the label of
+a closure after it ends the search. In the parentheses an argument still needs
+its parameter's label.
 
 An argument whose type its parameter decides, a closure or an implicit member,
 fits only a parameter of its shape when overloads are chosen: `pick(.Fast)`

@@ -1,0 +1,665 @@
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+// Closures read while compiling (#1664, spec/SYNTAX.md §21.2): the value a
+// type's 'const init' makes of one is a constant, the program's own values
+// in their places.
+//=== a-query-is-text-and-values
+module Main
+
+protocol Entity {
+    static const fn column(_ field: String) -> String
+}
+
+struct Order: Entity {
+    var id: Int
+    var total: Int
+    var note: String?
+
+    static const fn column(_ field: String) -> String => field == "total" ? "total_cents" : field
+}
+
+struct Customer: Entity {
+    var id: Int
+    var name: String
+
+    static const fn column(_ field: String) -> String => "c_" + field
+}
+
+union Value {
+    Int(Int)
+    Text(String)
+    Ints(Int[])
+}
+
+struct Writer {
+    var text: String = ""
+    var values: Value[] = []
+
+    const init() { }
+
+    mutating const fn value(_ held: any Any, _ node: ExpressionNode) throws(ExpressionError) {
+        if let number = held as? Int {
+            values.append(.Int(number))
+        } else if let string = held as? String {
+            values.append(.Text(string))
+        } else if let numbers = held as? Int[] {
+            values.append(.Ints(numbers))
+        } else {
+            throw ExpressionError("a value of type '\(node.type)' has no SQL form", at: node)
+        }
+
+        text += "?"
+    }
+
+    mutating const fn write(_ node: ExpressionNode) throws(ExpressionError) {
+        match node.kind {
+            case .Member(let on, let name, let owner) => {
+                guard let entity = owner as? any Entity.Type else {
+                    throw ExpressionError("'\(name)' is no column", at: node)
+                }
+
+                text += entity.column(name)
+            }
+            case .Literal(let held), .Captured(let held) => try value(held, node)
+            case .Binary(let operation, let left, let right) => {
+                text += "("
+                try write(left)
+                text += match operation {
+                    case .Greater  => " > "
+                    case .Equal    => " = "
+                    case .And      => " AND "
+                    case .Coalesce => " ?? "
+                    default        => throw ExpressionError("this operator has no SQL form", at: node)
+                }
+
+                try write(right)
+                text += ")"
+            }
+            case .Call(let on, "contains(element:)", _, let given) => {
+                try write(given[0])
+                text += " IN "
+                try write(on!)
+            }
+            default => throw ExpressionError("this has no SQL form", at: node)
+        }
+    }
+}
+
+struct Where<T>: FromExpression {
+    alias Function = (T) -> Bool
+
+    let text: String
+    let values: Value[]
+
+    const init(_ expression: Expression<(T) -> Bool>) throws(ExpressionError) {
+        var writer = Writer()
+        try writer.write(expression.body)
+        self.text = writer.text
+        self.values = writer.values
+    }
+}
+
+struct Query<T> {
+    let text: String
+    let values: Value[]
+
+    const init(_ text: String, _ values: Value[]) {
+        self.text = text
+        self.values = values
+    }
+
+    const fn filter(_ condition: Where<T>) -> Query<T> => Query(text + " WHERE " + condition.text, both(values, condition.values))
+    const fn take(_ count: Int) -> Query<T> => Query(text + " LIMIT ?", both(values, [.Int(count)]))
+}
+
+class Database {
+    const var orders: Query<Order> => Query("SELECT * FROM orders", [])
+    const var customers: Query<Customer> => Query("SELECT * FROM customers", [])
+}
+
+const fn both(_ a: Value[], _ b: Value[]) -> Value[] {
+    var all = a
+    all.append(contentsOf: b)
+    return all
+}
+
+fn show<T>(_ query: Query<T>) {
+    var line = query.text
+    for value in query.values {
+        line += match value {
+            case .Int(let number)   => " | \(number)"
+            case .Text(let text)    => " | '\(text)'"
+            case .Ints(let numbers) => " | \(numbers)"
+        }
+    }
+
+    print(line)
+}
+
+fn fixed(_ db: Database) -> Query<Order> => db.orders.filter { $0.total > 5 }.take(20)
+
+fn limited(_ db: Database, _ limit: Int) -> Query<Order> => db.orders.filter { $0.total > limit }.take(20)
+
+fn stepped(_ db: Database, _ limit: Int) -> Query<Order> {
+    var query = db.orders
+    if limit > 3 {
+        query = query.filter { $0.total > limit }
+    }
+
+    return query.take(limit)
+}
+
+// Each instance has its own.
+fn ofIds<T: Entity>(_ query: Query<T>, _ id: Int, _ idOf: Where<T>) -> Query<T> => query.filter(idOf).take(id)
+
+class Log {
+    var calls: Int[] = []
+
+    fn next(_ value: Int) -> Int {
+        calls.append(value)
+        return value * 10
+    }
+}
+
+fn main() {
+    let db = Database()
+    let limit = blackBox(7)
+    let ids = blackBox([1, 2])
+    let who = blackBox("Ada")
+    show(fixed(db))
+    show(limited(db, limit))
+    show(stepped(db, limit))
+    show(stepped(db, 2))
+    show(db.customers.filter { $0.name == who })
+    show(db.orders.filter { ids.contains($0.id) && ($0.note ?? "none") == who })
+    show(ofIds(db.orders, 1) { $0.id == limit + 1 })
+    show(ofIds(db.customers, 2) { $0.id == limit + 1 })
+
+    // Each value of the program's is evaluated once, from left to right,
+    // also right of an '&&'.
+    let log = Log()
+    show(db.orders.filter { $0.id == log.next(1) && $0.total > log.next(2) }.take(log.next(3)))
+    print("\(log.calls)")
+}
+//=== a-chain-is-one-constant
+//@ source: a-query-is-text-and-values
+//@ run: dump ir {file} -O0 --function Main.fixed
+//@ agree:
+//@ view: grep call .*@sable|ret 
+//=== a-chain-is-one-constant-in-release
+//@ source: a-query-is-text-and-values
+//@ run: dump ir {file} -O2
+//@ agree:
+//@ view: grep -o SELECT.*LIMIT .
+//=== the-program-s-value-is-in-it
+//@ source: a-query-is-text-and-values
+//@ run: dump sil {file} -O0
+//@ agree:
+//@ view: sil Main.limited
+//=== no-translator-is-in-the-program
+//@ source: a-query-is-text-and-values
+//@ run: dump ir {file} -O2
+//@ agree:
+//@ view: grep -c Main.Writer|Sable.Core.Expression
+//=== a-closure-in-a-generic-function-is-each-instance-s
+module Main
+
+protocol Entity {
+    static const fn column(_ field: String) -> String
+}
+
+struct Order: Entity {
+    var id: Int
+    var total: Int
+    var note: String?
+
+    static const fn column(_ field: String) -> String => field == "total" ? "total_cents" : field
+}
+
+struct Customer: Entity {
+    var id: Int
+    var name: String
+
+    static const fn column(_ field: String) -> String => "c_" + field
+}
+
+union Value {
+    Int(Int)
+    Text(String)
+    Ints(Int[])
+}
+
+struct Writer {
+    var text: String = ""
+    var values: Value[] = []
+
+    const init() { }
+
+    mutating const fn value(_ held: any Any, _ node: ExpressionNode) throws(ExpressionError) {
+        if let number = held as? Int {
+            values.append(.Int(number))
+        } else if let string = held as? String {
+            values.append(.Text(string))
+        } else if let numbers = held as? Int[] {
+            values.append(.Ints(numbers))
+        } else {
+            throw ExpressionError("a value of type '\(node.type)' has no SQL form", at: node)
+        }
+
+        text += "?"
+    }
+
+    mutating const fn write(_ node: ExpressionNode) throws(ExpressionError) {
+        match node.kind {
+            case .Member(let on, let name, let owner) => {
+                guard let entity = owner as? any Entity.Type else {
+                    throw ExpressionError("'\(name)' is no column", at: node)
+                }
+
+                text += entity.column(name)
+            }
+            case .Literal(let held), .Captured(let held) => try value(held, node)
+            case .Binary(let operation, let left, let right) => {
+                text += "("
+                try write(left)
+                text += match operation {
+                    case .Greater  => " > "
+                    case .Equal    => " = "
+                    case .And      => " AND "
+                    case .Coalesce => " ?? "
+                    default        => throw ExpressionError("this operator has no SQL form", at: node)
+                }
+
+                try write(right)
+                text += ")"
+            }
+            case .Call(let on, "contains(element:)", _, let given) => {
+                try write(given[0])
+                text += " IN "
+                try write(on!)
+            }
+            default => throw ExpressionError("this has no SQL form", at: node)
+        }
+    }
+}
+
+struct Where<T>: FromExpression {
+    alias Function = (T) -> Bool
+
+    let text: String
+    let values: Value[]
+
+    const init(_ expression: Expression<(T) -> Bool>) throws(ExpressionError) {
+        var writer = Writer()
+        try writer.write(expression.body)
+        self.text = writer.text
+        self.values = writer.values
+    }
+}
+
+struct Query<T> {
+    let text: String
+    let values: Value[]
+
+    const init(_ text: String, _ values: Value[]) {
+        self.text = text
+        self.values = values
+    }
+
+    const fn filter(_ condition: Where<T>) -> Query<T> => Query(text + " WHERE " + condition.text, both(values, condition.values))
+    const fn take(_ count: Int) -> Query<T> => Query(text + " LIMIT ?", both(values, [.Int(count)]))
+}
+
+class Database {
+    const var orders: Query<Order> => Query("SELECT * FROM orders", [])
+    const var customers: Query<Customer> => Query("SELECT * FROM customers", [])
+}
+
+const fn both(_ a: Value[], _ b: Value[]) -> Value[] {
+    var all = a
+    all.append(contentsOf: b)
+    return all
+}
+
+fn show<T>(_ query: Query<T>) {
+    var line = query.text
+    for value in query.values {
+        line += match value {
+            case .Int(let number)   => " | \(number)"
+            case .Text(let text)    => " | '\(text)'"
+            case .Ints(let numbers) => " | \(numbers)"
+        }
+    }
+
+    print(line)
+}
+
+fn fixed(_ db: Database) -> Query<Order> => db.orders.filter { $0.total > 5 }.take(20)
+
+fn limited(_ db: Database, _ limit: Int) -> Query<Order> => db.orders.filter { $0.total > limit }.take(20)
+
+fn stepped(_ db: Database, _ limit: Int) -> Query<Order> {
+    var query = db.orders
+    if limit > 3 {
+        query = query.filter { $0.total > limit }
+    }
+
+    return query.take(limit)
+}
+
+// Each instance has its own.
+fn ofIds<T: Entity>(_ query: Query<T>, _ id: Int, _ idOf: Where<T>) -> Query<T> => query.filter(idOf).take(id)
+
+class Log {
+    var calls: Int[] = []
+
+    fn next(_ value: Int) -> Int {
+        calls.append(value)
+        return value * 10
+    }
+}
+
+protocol Numbered: Entity {
+    var id: Int { get }
+}
+
+extension Order: Numbered { }
+extension Customer: Numbered { }
+
+fn byId<T: Numbered>(_ query: Query<T>, _ id: Int) -> Query<T> => query.filter { $0.id == id }.take(1)
+
+fn main() {
+    let db = Database()
+    show(byId(db.orders, blackBox(3)))
+    show(byId(db.customers, 4))
+}
+//=== a-function-that-reads-a-closure-is-not-compiled-once
+//@ run: check
+//@ agree:
+//@ stderr: grep error|-->|\^
+module Main
+
+protocol Entity {
+    static const fn column(_ field: String) -> String
+}
+
+struct Order: Entity {
+    var id: Int
+    var total: Int
+    var note: String?
+
+    static const fn column(_ field: String) -> String => field == "total" ? "total_cents" : field
+}
+
+struct Customer: Entity {
+    var id: Int
+    var name: String
+
+    static const fn column(_ field: String) -> String => "c_" + field
+}
+
+union Value {
+    Int(Int)
+    Text(String)
+    Ints(Int[])
+}
+
+struct Writer {
+    var text: String = ""
+    var values: Value[] = []
+
+    const init() { }
+
+    mutating const fn value(_ held: any Any, _ node: ExpressionNode) throws(ExpressionError) {
+        if let number = held as? Int {
+            values.append(.Int(number))
+        } else if let string = held as? String {
+            values.append(.Text(string))
+        } else if let numbers = held as? Int[] {
+            values.append(.Ints(numbers))
+        } else {
+            throw ExpressionError("a value of type '\(node.type)' has no SQL form", at: node)
+        }
+
+        text += "?"
+    }
+
+    mutating const fn write(_ node: ExpressionNode) throws(ExpressionError) {
+        match node.kind {
+            case .Member(let on, let name, let owner) => {
+                guard let entity = owner as? any Entity.Type else {
+                    throw ExpressionError("'\(name)' is no column", at: node)
+                }
+
+                text += entity.column(name)
+            }
+            case .Literal(let held), .Captured(let held) => try value(held, node)
+            case .Binary(let operation, let left, let right) => {
+                text += "("
+                try write(left)
+                text += match operation {
+                    case .Greater  => " > "
+                    case .Equal    => " = "
+                    case .And      => " AND "
+                    case .Coalesce => " ?? "
+                    default        => throw ExpressionError("this operator has no SQL form", at: node)
+                }
+
+                try write(right)
+                text += ")"
+            }
+            case .Call(let on, "contains(element:)", _, let given) => {
+                try write(given[0])
+                text += " IN "
+                try write(on!)
+            }
+            default => throw ExpressionError("this has no SQL form", at: node)
+        }
+    }
+}
+
+struct Where<T>: FromExpression {
+    alias Function = (T) -> Bool
+
+    let text: String
+    let values: Value[]
+
+    const init(_ expression: Expression<(T) -> Bool>) throws(ExpressionError) {
+        var writer = Writer()
+        try writer.write(expression.body)
+        self.text = writer.text
+        self.values = writer.values
+    }
+}
+
+struct Query<T> {
+    let text: String
+    let values: Value[]
+
+    const init(_ text: String, _ values: Value[]) {
+        self.text = text
+        self.values = values
+    }
+
+    const fn filter(_ condition: Where<T>) -> Query<T> => Query(text + " WHERE " + condition.text, both(values, condition.values))
+    const fn take(_ count: Int) -> Query<T> => Query(text + " LIMIT ?", both(values, [.Int(count)]))
+}
+
+class Database {
+    const var orders: Query<Order> => Query("SELECT * FROM orders", [])
+    const var customers: Query<Customer> => Query("SELECT * FROM customers", [])
+}
+
+const fn both(_ a: Value[], _ b: Value[]) -> Value[] {
+    var all = a
+    all.append(contentsOf: b)
+    return all
+}
+
+fn show<T>(_ query: Query<T>) {
+    var line = query.text
+    for value in query.values {
+        line += match value {
+            case .Int(let number)   => " | \(number)"
+            case .Text(let text)    => " | '\(text)'"
+            case .Ints(let numbers) => " | \(numbers)"
+        }
+    }
+
+    print(line)
+}
+
+fn fixed(_ db: Database) -> Query<Order> => db.orders.filter { $0.total > 5 }.take(20)
+
+fn limited(_ db: Database, _ limit: Int) -> Query<Order> => db.orders.filter { $0.total > limit }.take(20)
+
+fn stepped(_ db: Database, _ limit: Int) -> Query<Order> {
+    var query = db.orders
+    if limit > 3 {
+        query = query.filter { $0.total > limit }
+    }
+
+    return query.take(limit)
+}
+
+// Each instance has its own.
+fn ofIds<T: Entity>(_ query: Query<T>, _ id: Int, _ idOf: Where<T>) -> Query<T> => query.filter(idOf).take(id)
+
+class Log {
+    var calls: Int[] = []
+
+    fn next(_ value: Int) -> Int {
+        calls.append(value)
+        return value * 10
+    }
+}
+
+fn once<T: Entity>(_ type: T.Type, _ limit: Int) -> String {
+    let made: Where<T> = { _ in limit > 3 }
+    return made.text
+}
+
+fn main() {
+    let types: (any Entity.Type)[] = [Order.self, Customer.self]
+    for type in types {
+        print(once(type, blackBox(4)))
+    }
+}
+//=== an-error-is-at-its-node
+//@ run: check
+//@ agree:
+//@ stderr: grep error|-->|\^
+module Main
+
+struct Order {
+    var total: Int
+    var name: String
+}
+
+struct Column<T, V>: FromExpression {
+    alias Function = (T) -> V
+    let name: String
+
+    const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        self.name = try nameOf(expression.body)
+    }
+}
+
+const fn nameOf(_ node: ExpressionNode) throws(ExpressionError) -> String => match node.kind {
+    case .Member(let on, let name, _) => name
+    case .Binary(_, let left, let right) => try nameOf(left) + nameOf(right)
+    default => throw ExpressionError("a field is wanted here", at: node)
+}
+
+fn show<V>(_ column: Column<Order, V>) { print(column.name) }
+
+fn main() {
+    show { $0.total + $0.total }
+    show { $0.total + $0.name.count.abs() }
+}
+//=== a-value-of-the-program-s-is-not-read
+//@ run: check
+//@ agree:
+//@ stderr: grep error|-->|\^
+module Main
+
+struct Sum: FromExpression {
+    alias Function = (Int) -> Int
+    let value: Int
+
+    const init(_ expression: Expression<(Int) -> Int>) throws(ExpressionError) {
+        if case .Binary(_, _, let right) = expression.body.kind, case .Captured(let held) = right.kind, let number = held as? Int {
+            self.value = number + 1
+        } else {
+            self.value = 0
+        }
+    }
+}
+
+struct Called: FromExpression {
+    alias Function = (Int) -> Int
+    let value: Int
+
+    const init(_ expression: Expression<(Int) -> Int>) throws(ExpressionError) {
+        self.value = expression.function(3)
+    }
+}
+
+fn sum(_ sum: Sum) { print("\(sum.value)") }
+
+fn called(_ called: Called) { print("\(called.value)") }
+
+fn main() {
+    let more = blackBox(3)
+    sum { $0 + 3 }
+    sum { $0 + more }
+    called { $0 + more }
+}
+//=== code-that-nests-deep-is-run
+// One that needs more of the stack than lowering lends is run on a thread of
+// its own, and the ones after it as before.
+module Main
+
+struct Depth: FromExpression {
+    alias Function = (Int) -> Int
+    let value: Int
+
+    const init(_ expression: Expression<(Int) -> Int>) throws(ExpressionError) {
+        if case .Binary(_, _, let right) = expression.body.kind, case .Literal(let held) = right.kind, let number = held as? Int {
+            self.value = down(number)
+        } else {
+            self.value = 0
+        }
+    }
+}
+
+const fn down(_ n: Int) -> Int => n == 0 ? 0 : 1 + down(n - 1)
+
+fn depth(_ depth: Depth) { print("\(depth.value)") }
+
+fn main() {
+    depth { $0 + 3 }
+    depth { $0 + 1900 }
+    depth { $0 + 4 }
+}
+//=== endless-code-is-an-error
+//@ run: check
+//@ agree:
+//@ stderr: grep error|-->|\^
+module Main
+
+struct Endless: FromExpression {
+    alias Function = (Int) -> Int
+    let value: Int
+
+    const init(_ expression: Expression<(Int) -> Int>) throws(ExpressionError) { self.value = down(1) }
+}
+
+const fn down(_ n: Int) -> Int => n == 0 ? 0 : 1 + down(n + 1)
+
+fn endless(_ endless: Endless) { print("\(endless.value)") }
+
+fn main() {
+    endless { $0 + 3 }
+}

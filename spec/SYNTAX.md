@@ -3309,6 +3309,59 @@ which comes inside the compiler), are S3690. An embedded file is part of the
 build: changing it builds the files that embed it again. A global's type may be
 left out when its value is an `#embed`, as for any literal.
 
+### 21.2 Closures read while compiling
+
+```sable
+struct Condition<T>: FromExpression {
+    alias Function = (T) -> Bool                  // the closure's type
+    let text: String
+    let values: Value[]
+
+    const init(_ expression: Expression<(T) -> Bool>) throws(ExpressionError) {
+        // Reads 'expression.body', a tree of nodes.
+        (text, values) = try sql(of: expression.body)
+    }
+}
+
+fn filter(_ condition: Condition<Order>) { run(condition.text, condition.values) }
+
+filter { $0.total > limit }                       // an ordinary closure
+```
+
+A type that conforms to `Sable.Core`'s `FromExpression` is made from a closure
+written where the type is wanted: as an argument, a variable's initial value,
+a result. The closure is bound as one of the type `Function` says, `$0`, its
+overloads and its inference included, and type parameters the type leaves open
+are inferred from it (V of a `Column<Order, V>` from `{ $0.total }`). Its body
+is then read as an `Expression`, a tree of `ExpressionNode`s, and the type's
+`const init` is run with it while the program is compiled. What that gives is
+written into the program as a constant is. A parameter may be an
+`Expression<(T) -> Bool>` itself.
+
+- **The body is one expression** (S3216): no statements, `try`, `await`,
+  `match`, assignment or cast.
+- **A value the closure captures** reaches the initialiser as a `Captured`
+  node. It may be kept, converted with `as` and passed on; reading it is S3214,
+  since only the program has it. Each is evaluated once for each time it is
+  written, from left to right, where the closure is: also to the right of a
+  `&&`, `||`, `??` or `? :`, which the program does not run. The largest part
+  that names no parameter is one value: `limit * 2` is captured whole. One
+  that the compiler can work out itself is a `Literal`.
+- **An error the initialiser throws** is an error of the program's (S3213), at
+  the node it names.
+- **A chain is computed whole** where each step is a `const fn` or `const var`
+  that does not read a captured value, and it starts from something the
+  compiler knows: `orders.filter { … }.orderBy { … }.take(20)` is then one
+  constant with the captured values put in. Otherwise the same functions run
+  as the program does, on closures that are constants already.
+- **Only a closure's own text says what it does**, so a function's name or a
+  variable that holds a closure is not taken. An overload that takes a function
+  beside one that takes a type made from one is ambiguous for a closure
+  (S3008); give them two names.
+- `expression.function` is the closure itself, to call when the program runs.
+- **In generic code** each instance has its own value, so an error that
+  depends on `T` is reported by a build, for the instances it has.
+
 ---
 
 ## 22. Attributes

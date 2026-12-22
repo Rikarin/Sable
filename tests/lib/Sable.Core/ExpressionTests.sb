@@ -1,0 +1,188 @@
+module ExpressionTests
+
+import Sable.Testing
+
+struct ExpressionCustomer {
+    var name: String
+}
+
+struct ExpressionLine {
+    var sku: String // sable:allow unused_internal
+    var count: Int
+}
+
+struct ExpressionOrder {
+    var id: Int
+    var total: Int
+    var note: String?
+    var customer: ExpressionCustomer?
+    var lines: ExpressionLine[]
+
+    var isLarge: Bool => total > 1_000
+}
+
+// Only its labels are read, in a tree.
+struct ExpressionPair {
+    let id: Int // sable:allow unused_internal
+    let total: Int // sable:allow unused_internal
+}
+
+/// What a tree says, as text: '(#0.total > 100)'.
+const fn textOf(_ node: ExpressionNode) -> String => match node.kind {
+    case .Parameter(let index)                         => "#\(index)"
+    case .Member(let on, let name, _)                  => "\(textOf(on)).\(name)"
+    case .Literal(let value)                           => literalOf(value)
+    case .None                                         => "none"
+    case .Captured(_)                                  => "captured"
+    case .Unary(let operation, let operand)            => "\(operation)(\(textOf(operand)))"
+    case .Binary(let operation, let left, let right)   => "(\(textOf(left)) \(operation) \(textOf(right)))"
+    case .Call(let on, let name, let owner, let given) => "\(on.map { textOf($0) } ?? owner).\(name)\(listOf(given))"
+    case .Conditional(let condition, let a, let b)     => "(\(textOf(condition)) ? \(textOf(a)) : \(textOf(b)))"
+    case .Made(let type, let labels, let given)        => "\(type)\(labels)\(listOf(given))"
+    case .List(let elements)                           => "list\(listOf(elements))"
+    case .Text(let pieces)                             => "text\(listOf(pieces))"
+    case .Element(let on, let index)                   => "\(textOf(on))[\(textOf(index))]"
+    case .Converted(let operand)                       => "\(node.type)(\(textOf(operand)))"
+    case .Closure(let parameters, let body)            => "\(parameters) => \(textOf(body))"
+    default                                            => "?"
+}
+
+const fn literalOf(_ value: any Any) -> String {
+    if let number = value as? Int {
+        return "\(number)"
+    }
+
+    if let text = value as? String {
+        return "'\(text)'"
+    }
+
+    return "literal"
+}
+
+const fn listOf(_ nodes: ExpressionNode[]) -> String {
+    var text = "("
+    for node in nodes {
+        if text != "(" {
+            text += ", "
+        }
+
+        text += textOf(node)
+    }
+
+    return text + ")"
+}
+
+/// The tree's text, made while compiling.
+struct Shown<F>: FromExpression {
+    alias Function = F
+    let text: String
+
+    const init(_ expression: Expression<F>) throws(ExpressionError) {
+        self.text = textOf(expression.body)
+    }
+}
+
+/// The captured values of a tree, in order.
+struct Kept<T, V>: FromExpression {
+    alias Function = (T) -> V
+    let values: (any Any)[]
+
+    const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        var found: (any Any)[] = []
+        Kept<T, V>.find(expression.body, &found)
+        self.values = found
+    }
+
+    static const fn find(_ node: ExpressionNode, _ found: inout (any Any)[]) {
+        match node.kind {
+            case .Captured(let value) => found.append(value)
+            case .Binary(_, let left, let right) => {
+                find(left, &found)
+                find(right, &found)
+            }
+            default => { }
+        }
+    }
+}
+
+fn shown(_ order: Shown<(ExpressionOrder) -> Bool>) -> String => order.text
+fn value<V>(_ order: Shown<(ExpressionOrder) -> V>) -> String => order.text
+fn kept<V>(_ order: Kept<ExpressionOrder, V>) -> (any Any)[] => order.values
+
+/// a comparison of a field is its operator, the field and the value.
+@test
+fn comparisons() {
+    let limit = blackBox(5)
+    expect(shown { $0.total > 100 } == "(#0.total Greater 100)")
+    expect(shown { $0.total <= limit } == "(#0.total LessOrEqual captured)")
+    expect(shown { $0.id == 1 && $0.id != 2 || !$0.isLarge } == "(((#0.id Equal 1) And (#0.id NotEqual 2)) Or Not(#0.isLarge))")
+}
+
+/// an optional is compared with none, given a value and read through.
+@test
+fn optionals() {
+    expect(shown { $0.note == none } == "(#0.note Equal none)")
+    expect(shown { $0.note == "a" } == "(#0.note Equal 'a')")
+    expect(shown { ($0.note ?? "") != "a" } == "((#0.note Coalesce '') NotEqual 'a')")
+    expect(shown { $0.customer?.name == "Ada" } == "(#0.customer.name Equal 'Ada')")
+    expect(shown { $0.note!.count == 1 } == "(Unwrap(#0.note).count Equal 1)")
+}
+
+/// a call says its name with its labels, and what it is on.
+@test
+fn calls() {
+    let ids = blackBox([1, 2])
+    expect(shown { ids.contains($0.id) } == "captured.contains(element:)(#0.id)")
+    expect(shown { $0.lines.contains { $0.count > 3 } } == "#0.lines.contains(where:)([1] => (#1.count Greater 3))")
+}
+
+/// what a closure gives may be made of several parts.
+@test
+fn made() {
+    expect(value { ($0.id, $0.total) }.hasSuffix("(#0.id, #0.total)"))
+    expect(value { ExpressionPair(id: $0.id, total: $0.total + 1) } == "ExpressionTests.ExpressionPair[\"id\", \"total\"](#0.id, (#0.total Add 1))")
+    expect(value { "\($0.id)-x" } == "text(#0.id, '-x')")
+    expect(value { [$0.id, 3] } == "list(#0.id, 3)")
+    expect(value { $0.isLarge ? 1 : -$0.id } == "(#0.isLarge ? 1 : Minus(#0.id))")
+    expect(value { $0.lines[0].count } == "#0.lines[0].count")
+    expect(value { F64($0.id) } == "F64(#0.id)")
+}
+
+/// the largest part that names no parameter is captured, evaluated once, from left to right.
+@test
+fn captured() {
+    var calls: Int[] = []
+    fn next(_ n: Int) -> Int {
+        calls.append(n)
+        return n * 10
+    }
+
+    let values = kept { $0.id == next(1) + 1 && $0.total == next(2) }
+    expect(values.count == 2)
+    expect(values[0] as? Int == 11)
+    expect(values[1] as? Int == 20)
+    expect(calls == [1, 2])
+}
+
+/// the closure is there to call.
+@test
+fn called() {
+    let limit = blackBox(10)
+    let large: Expression<(ExpressionOrder) -> Bool> = { $0.total > limit }
+    expect(large.function(ExpressionOrder(id: 1, total: 11, note: none, customer: none, lines: [])))
+    expect(!large.function(ExpressionOrder(id: 1, total: 10, note: none, customer: none, lines: [])))
+    expect(large.body.type == Bool.self)
+}
+
+/// a node and an error are made by hand.
+@test
+fn byHand() throws {
+    let node = ExpressionNode(.Literal(1), Int.self, place: 4)
+    let error = ExpressionError("no", at: node)
+    expect(node.place == 4)
+    expect(error.place == 4)
+    expect(error.description() == "no")
+    let made = Expression<(Int) -> Int>(body: node, function: { $0 })
+    let again = try Expression(made)
+    expect(again.function(3) == 3)
+}

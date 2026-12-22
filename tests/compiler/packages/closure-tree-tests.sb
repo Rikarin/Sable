@@ -1,0 +1,1209 @@
+//@ run: run -q
+//@ no-file
+//@ timeout: 600
+// Closures read while compiling (#1664) by a package outside the standard
+// library: 'queries' makes SQL of them, with the program's values beside it.
+//=== ten-queries
+//@ env: SABLE_CHECK_LEAKS=1
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("queries", "queries")],
+}
+//--- src/main.sb
+module App
+
+import Queries
+
+struct Summary {
+    let id: Int
+    let total: Int
+}
+
+class Database {
+    const var orders: Query<Order> => table()
+    const var customers: Query<Customer> => table()
+}
+
+fn show(_ name: String, _ made: Statement) {
+    print("\(name): \(made.description())")
+}
+
+fn queries(_ db: Database, _ limit: Int, _ ids: Int[], _ prefix: String, _ wanted: String?) {
+    show("filter", db.orders.filter { $0.total > limit && $0.status == .Paid }.statement())
+    show("none", db.orders.filter { $0.note == none }.statement())
+    show("coalesce", db.orders.filter { ($0.note ?? "") == prefix }.statement())
+    show("in", db.orders.filter { ids.contains($0.id) }.statement())
+    show("text", db.customers.filter { $0.name.hasPrefix(prefix) || $0.name.contains("smith") }.statement())
+    show("page", db.orders.orderBy({ $0.created }, descending: true).skip(40).take(20).statement())
+    show("tuple", db.orders.select { ($0.id, $0.total) }.statement())
+    show("struct", db.orders.select { Summary(id: $0.id, total: $0.total) }.statement())
+    show("update", db.orders.filter { $0.total > limit }.set({ $0.total }, to: 5).set({ $0.count }, by: { $0.count + 1 }).statement())
+    show("join", db.orders.join(db.customers) { $0.customerId == $1.id }.filter { $0.total > limit && $1.name == "Ada" }.select { ($0.id, $1.name) }.statement())
+    show("group", db.orders.group { $0.customerId }.filter { $0.count > 3 }.select { (customer: $0.key, total: $0.sum { $0.total }) }.statement())
+
+    var steps = db.orders.filter { $0.status == .Open }
+    if limit > 3 {
+        steps = steps.filter { $0.total > limit }
+    }
+
+    show("steps", steps.statement())
+}
+
+/// Text for each type, computed while compiling, by a function of another
+/// file.
+struct Label<T> {
+    static const TEXT: String = framed("\(T.self)")
+}
+
+fn main() {
+    let count = blackBox(1)
+    print(Label<Int>.TEXT)
+    queries(Database(), 100 + count, [1, 2, 3], "A" + "\(count)", "x")
+}
+//--- src/model.sb
+module App
+
+import Queries
+
+public enum Status { Open, Paid }
+
+extension Status: SqlValue {
+    public const fn stored() -> Value => .Text(self == .Paid ? "paid" : "open")
+}
+
+struct Customer: Entity {
+    var id: Int
+    var name: String
+
+    static const fn table() -> String => "customers"
+    static const fn column(_ field: String) -> String => field
+}
+
+struct Order: Entity {
+    var id: Int
+    var total: Int
+    var count: Int
+    var status: Status
+    var note: String?
+    var created: Int
+    var customerId: Int
+
+    static const fn table() -> String => "orders"
+    static const fn column(_ field: String) -> String => match field {
+        case "created"    => "created_at"
+        case "customerId" => "customer_id"
+        default           => field
+    }
+}
+
+const fn framed(_ text: String) -> String => mark() + text + mark()
+const fn mark() -> String => "|"
+//--- queries/package.sb
+import Sable.Build
+
+let manifest = Package { name: "queries", version: "0.1.0" }
+//--- queries/src/queries.sb
+module Queries
+
+// A query library as a package outside the standard library writes one: it
+// turns closures into PostgreSQL's SQL while the program is compiled.
+
+/// A type kept in a table.
+public protocol Entity {
+    static const fn table() -> String
+    static const fn column(_ field: String) -> String
+}
+
+/// A value a query is given, beside its text.
+public union Value {
+    None
+    Int(Int)
+    Text(String)
+    Ints(Int[])
+}
+
+/// What has a form a column holds.
+public protocol SqlValue {
+    const fn stored() -> Value
+}
+
+extension Int: SqlValue {
+    public const fn stored() -> Value => .Int(self)
+}
+
+extension String: SqlValue {
+    public const fn stored() -> Value => .Text(self)
+}
+
+/// Text with '$1', '$2' for its values.
+struct Piece {
+    let text: String
+    let values: Value[]
+
+    const init(_ text: String, _ values: Value[]) {
+        self.text = text
+        self.values = values
+    }
+
+    static const var empty: Piece => Piece("", [])
+
+    /// The two, the values of the second numbered on from the first's.
+    const fn joined(_ mark: String, _ other: Piece) -> Piece {
+        if text.isEmpty {
+            return other
+        }
+
+        var all = values
+        all.append(contentsOf: other.values)
+        return Piece(text + mark + shifted(other.text, by: values.count), all)
+    }
+}
+
+/// The text with its placeholders' numbers raised.
+const fn shifted(_ text: String, by count: Int) -> String {
+    if count == 0 {
+        return text
+    }
+
+    var made = ""
+    var number = 0
+    var isNumber = false
+    for c in text {
+        if isNumber, c >= '0' && c <= '9' {
+            number = number * 10 + (Int(c.codePoint) - 48)
+            continue
+        }
+
+        if isNumber {
+            made += "\(number + count)"
+            isNumber = false
+        }
+
+        made += "\(c)"
+        if c == '$' {
+            isNumber = true
+            number = 0
+        }
+    }
+
+    if isNumber {
+        made += "\(number + count)"
+    }
+
+    return made
+}
+
+struct Writer {
+    var text: String = ""
+    var values: Value[] = []
+
+    const init() { }
+
+    static const fn piece(_ node: ExpressionNode) throws(ExpressionError) -> Piece {
+        var writer = Writer()
+        try writer.write(node)
+        return Piece(writer.text, writer.values)
+    }
+
+    mutating const fn value(_ held: any Any, _ node: ExpressionNode) throws(ExpressionError) {
+        if let known = held as? any SqlValue {
+            values.append(known.stored())
+        } else if let numbers = held as? Int[] {
+            values.append(.Ints(numbers))
+        } else {
+            throw ExpressionError("a value of type '\(node.type)' has no SQL form", at: node)
+        }
+
+        text += "$\(values.count)"
+    }
+
+    static const fn isOptional(_ type: Type) -> Bool => "\(type)".hasSuffix("?")
+
+    static const fn isNone(_ node: ExpressionNode) -> Bool {
+        if case .None = node.kind {
+            return true
+        }
+
+        return false
+    }
+
+    mutating const fn call(_ name: String, _ parts: ExpressionNode[]) throws(ExpressionError) {
+        text += name + "("
+        var first = true
+        for part in parts {
+            if !first {
+                text += ", "
+            }
+
+            first = false
+            try write(part)
+        }
+
+        text += ")"
+    }
+
+    mutating const fn write(_ node: ExpressionNode) throws(ExpressionError) {
+        match node.kind {
+            case .Parameter(let index) => throw ExpressionError("a whole row has no SQL form; name one of its fields", at: node)
+            case .Member(let on, let name, let owner) => {
+                if case .Parameter(let index) = on.kind, "\(owner)".hasPrefix("Queries.Group<") {
+                    text += name == "key" ? "#key" : "count(*)"
+                    return
+                }
+
+                guard let entity = owner as? any Entity.Type else {
+                    throw ExpressionError("'\(name)' is a field of '\(owner)', which is no entity", at: node)
+                }
+
+                if case .Parameter(let index) = on.kind {
+                    text += "t\(index).\(entity.column(name))"
+                } else {
+                    throw ExpressionError("'\(name)' is a field of another table; join it", at: node)
+                }
+            }
+            case .Literal(let held), .Captured(let held) => try value(held, node)
+            case .None => text += "NULL"
+            case .Unary(let operation, let operand) => {
+                match operation {
+                    case .Not    => text += "NOT "
+                    case .Minus  => text += "-"
+                    case .Unwrap => { }
+                }
+
+                try write(operand)
+            }
+            case .Binary(let operation, let left, let right) => {
+                if operation == .Coalesce {
+                    try call("COALESCE", [left, right])
+                    return
+                }
+
+                text += "("
+                try write(left)
+                if Writer.isNone(right) {
+                    text += operation == .Equal ? " IS NULL" : " IS NOT NULL"
+                } else {
+                    let distinct = Writer.isOptional(left.type) || Writer.isOptional(right.type)
+                    text += if distinct && operation == .Equal {
+                        " IS NOT DISTINCT FROM "
+                    } else if distinct && operation == .NotEqual {
+                        " IS DISTINCT FROM "
+                    } else {
+                        " \(Writer.sign(operation)) "
+                    }
+
+                    try write(right)
+                }
+
+                text += ")"
+            }
+            case .Call(let on, let name, let owner, let arguments) => {
+                guard let receiver = on else {
+                    throw ExpressionError("'\(name)' has no SQL form", at: node)
+                }
+
+                if owner == "Sable.Core" && name == "contains(element:)" && receiver.type == Int[].self {
+                    try write(arguments[0])
+                    try call(" = ANY", [receiver])
+                } else if owner == "Sable.Core" && name == "hasPrefix(_:)" {
+                    try call("starts_with", [receiver, arguments[0]])
+                } else if owner == "Sable.Core" && name == "contains(_:)" && receiver.type == String.self {
+                    text += "("
+                    try call("strpos", [receiver, arguments[0]])
+                    text += " > 0)"
+                } else if owner == "Queries" && name == "sum(_:)", case .Closure(let numbers, let body) = arguments[0].kind {
+                    try call("sum", [body])
+                } else {
+                    throw ExpressionError("'\(name)' has no SQL form", at: node)
+                }
+            }
+            case .Conditional(let condition, let whenTrue, let whenFalse) => {
+                text += "CASE WHEN "
+                try write(condition)
+                text += " THEN "
+                try write(whenTrue)
+                text += " ELSE "
+                try write(whenFalse)
+                text += " END"
+            }
+            case .Made(_, _, let parts) => {
+                var first = true
+                for part in parts {
+                    if !first {
+                        text += ", "
+                    }
+
+                    first = false
+                    try write(part)
+                }
+            }
+            case .Text(let parts) => try call("concat", parts)
+            default => throw ExpressionError("this has no SQL form", at: node)
+        }
+    }
+}
+
+/// A condition of rows.
+public struct Condition<T>: FromExpression {
+    public alias Function = (T) -> Bool
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T) -> Bool>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+
+    public const var text: String => piece.text
+    public const var values: Value[] => piece.values
+}
+
+/// A condition of rows of two tables.
+public struct PairCondition<T, U>: FromExpression {
+    public alias Function = (T, U) -> Bool
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T, U) -> Bool>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+}
+
+/// A column, or what is computed of a row's.
+public struct Computed<T, V>: FromExpression {
+    public alias Function = (T) -> V
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+}
+
+public struct PairComputed<T, U, V>: FromExpression {
+    public alias Function = (T, U) -> V
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T, U) -> V>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+}
+
+/// A column by itself.
+public struct Column<T, V>: FromExpression {
+    public alias Function = (T) -> V
+
+    public let name: String
+
+    public const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        guard case .Member(let on, let name, let owner) = expression.body.kind, case .Parameter(_) = on.kind, let entity = owner as? any Entity.Type else {
+            throw ExpressionError("a column is wanted here, as in '{ $0.total }'", at: expression.body)
+        }
+
+        self.name = entity.column(name)
+    }
+}
+
+/// The rows of a group.
+public struct Group<K, T> {
+    public let key: K
+    public let items: T[]
+
+    public var count: Int => items.count
+
+    public fn sum(_ value: (T) -> Int) -> Int {
+        var total = 0
+        for item in items {
+            total += value(item)
+        }
+
+        return total
+    }
+}
+
+public struct Query<R> {
+    let columns: Piece
+    let from: Piece
+    let sets: Piece
+    let conditions: Piece
+    let key: String
+    let having: Piece
+    let order: String
+    let page: Piece
+
+    const init(_ columns: Piece, _ from: Piece, _ sets: Piece, _ conditions: Piece, _ key: String, _ having: Piece, _ order: String, _ page: Piece) {
+        self.columns = columns
+        self.from = from
+        self.sets = sets
+        self.conditions = conditions
+        self.key = key
+        self.having = having
+        self.order = order
+        self.page = page
+    }
+
+    public const fn orderBy<V>(_ column: Column<R, V>, descending: Bool = false) -> Query<R> =>
+        Query(columns, from, sets, conditions, key, having, "t0." + column.name + (descending ? " DESC" : ""), page)
+
+    public const fn skip(_ count: Int) -> Query<R> => Query(columns, from, sets, conditions, key, having, order, page.joined("", Piece(" OFFSET $1", [.Int(count)])))
+    public const fn take(_ count: Int) -> Query<R> => Query(columns, from, sets, conditions, key, having, order, page.joined("", Piece(" LIMIT $1", [.Int(count)])))
+
+    public const fn filter(_ condition: Condition<R>) -> Query<R> => key.isEmpty
+        ? Query(columns, from, sets, conditions.joined(" AND ", condition.piece), key, having, order, page)
+        : Query(columns, from, sets, conditions, key, having.joined(" AND ", Piece(condition.piece.text.replacing("#key", with: key), condition.piece.values)), order, page)
+
+    public const fn select<V>(_ value: Computed<R, V>) -> Query<V> =>
+        Query<V>(Piece(value.piece.text.replacing("#key", with: key), value.piece.values), from, sets, conditions, key, having, order, page)
+
+    public const fn group<K>(by value: Computed<R, K>) -> Query<Group<K, R>> => Query<Group<K, R>>(columns, from, sets, conditions, value.piece.text, having, order, page)
+
+    public const fn join<U>(_ other: Query<U>, on condition: PairCondition<R, U>) -> Joined<R, U> =>
+        Joined(from.joined("", Piece(" JOIN " + other.from.text.replacing(" t0", with: " t1") + " ON " + condition.piece.text, condition.piece.values)), conditions)
+
+    public const fn set<V: SqlValue>(_ column: Column<R, V>, to value: V) -> Query<R> =>
+        Query(columns, from, sets.joined(", ", Piece(column.name + " = $1", [value.stored()])), conditions, key, having, order, page)
+
+    public const fn set<V>(_ column: Column<R, V>, by value: Computed<R, V>) -> Query<R> =>
+        Query(columns, from, sets.joined(", ", Piece(column.name + " = " + value.piece.text, value.piece.values)), conditions, key, having, order, page)
+
+    /// The statement, whole.
+    public const fn statement() -> Statement {
+        var made = sets.text.isEmpty ? Piece("SELECT ", []).joined("", columns).joined(" FROM ", from) : Piece("UPDATE ", []).joined("", from).joined(" SET ", sets)
+        if !conditions.text.isEmpty {
+            made = made.joined(" WHERE ", conditions)
+        }
+
+        if !key.isEmpty {
+            made = made.joined("", Piece(" GROUP BY " + key, []))
+        }
+
+        if !having.text.isEmpty {
+            made = made.joined(" HAVING ", having)
+        }
+
+        if !order.isEmpty {
+            made = made.joined("", Piece(" ORDER BY " + order, []))
+        }
+
+        made = made.joined("", page)
+        return Statement(made.text, made.values)
+    }
+}
+
+public struct Joined<T, U> {
+    let from: Piece
+    let conditions: Piece
+
+    const init(_ from: Piece, _ conditions: Piece) {
+        self.from = from
+        self.conditions = conditions
+    }
+
+    public const fn filter(_ condition: PairCondition<T, U>) -> Joined<T, U> => Joined(from, conditions.joined(" AND ", condition.piece))
+    public const fn select<V>(_ value: PairComputed<T, U, V>) -> Query<V> => Query<V>(value.piece, from, .empty, conditions, "", .empty, "", .empty)
+}
+
+/// SQL to send, and its values.
+public struct Statement {
+    public let text: String
+    public let values: Value[]
+
+    const init(_ text: String, _ values: Value[]) {
+        self.text = text
+        self.values = values
+    }
+
+    public fn description() -> String {
+        var said = text
+        for value in values {
+            said += match value {
+                case .None            => " | none"
+                case .Int(let number) => " | \(number)"
+                case .Text(let text)  => " | '\(text)'"
+                case .Ints(let list)  => " | \(list)"
+            }
+        }
+
+        return said
+    }
+}
+
+/// Every row of a type's table.
+public const fn table<T: Entity>() -> Query<T> => Query<T>(Piece("*", []), Piece(T.table() + " t0", []), .empty, .empty, "", .empty, "", .empty)
+//--- queries/src/sign.sb
+module Queries
+
+/// The operators, in SQL.
+extension Writer {
+    static const fn sign(_ operation: BinaryOperation) -> String => match operation {
+        case .Equal          => "="
+        case .NotEqual       => "<>"
+        case .Less           => "<"
+        case .LessOrEqual    => "<="
+        case .Greater        => ">"
+        case .GreaterOrEqual => ">="
+        case .And            => "AND"
+        case .Or             => "OR"
+        case .Add            => "+"
+        case .Subtract       => "-"
+        case .Multiply       => "*"
+        case .Divide         => "/"
+        case .Remainder      => "%"
+        case .Coalesce       => "??"
+    }
+}
+//=== ten-queries-in-release
+//@ source: ten-queries
+//@ run: run -q --release
+//=== a-changed-const-fn-leaves-no-old-text
+//@ steps
+//@ env: SABLE_CHECK_FRONT=1
+// Neither function changed is named where the closures are: 'sign' by the
+// package's 'const init', 'mark' by what a constant's value calls.
+sable run -q
+write queries/src/sign.sb "module Queries\n\n/// The operators, in SQL.\nextension Writer {\n    static const fn sign(_ operation: BinaryOperation) -> String => match operation {\n        case .Equal          => \"=\"\n        case .NotEqual       => \"<>\"\n        case .Less           => \"<\"\n        case .LessOrEqual    => \"<=\"\n        case .Greater        => \"IS OVER\"\n        case .GreaterOrEqual => \">=\"\n        case .And            => \"AND\"\n        case .Or             => \"OR\"\n        case .Add            => \"+\"\n        case .Subtract       => \"-\"\n        case .Multiply       => \"*\"\n        case .Divide         => \"/\"\n        case .Remainder      => \"%\"\n        case .Coalesce       => \"??\"\n    }\n}\n"
+sable run -q
+write src/model.sb "module App\n\nimport Queries\n\npublic enum Status { Open, Paid }\n\nextension Status: SqlValue {\n    public const fn stored() -> Value => .Text(self == .Paid ? \"paid\" : \"open\")\n}\n\nstruct Customer: Entity {\n    var id: Int\n    var name: String\n\n    static const fn table() -> String => \"customers\"\n    static const fn column(_ field: String) -> String => field\n}\n\nstruct Order: Entity {\n    var id: Int\n    var total: Int\n    var count: Int\n    var status: Status\n    var note: String?\n    var created: Int\n    var customerId: Int\n\n    static const fn table() -> String => \"orders\"\n    static const fn column(_ field: String) -> String => match field {\n        case \"created\"    => \"made_at\"\n        case \"customerId\" => \"customer_id\"\n        default           => field\n    }\n}\n\nconst fn framed(_ text: String) -> String => mark() + text + mark()\nconst fn mark() -> String => \"#\"\n"
+sable run -q
+write queries/src/sign.sb "module Queries\n\n/// The operators, in SQL.\nextension Writer {\n    static const fn sign(_ operation: BinaryOperation) -> String => match operation {\n        case .Equal          => \"=\"\n        case .NotEqual       => \"<>\"\n        case .Less           => \"<\"\n        case .LessOrEqual    => \"<=\"\n        case .Greater        => \">\"\n        case .GreaterOrEqual => \">=\"\n        case .And            => \"AND\"\n        case .Or             => \"OR\"\n        case .Add            => \"+\"\n        case .Subtract       => \"-\"\n        case .Multiply       => \"*\"\n        case .Divide         => \"/\"\n        case .Remainder      => \"%\"\n        case .Coalesce       => \"??\"\n    }\n}\n"
+sable run -q
+sable run -q --release
+write queries/src/sign.sb "module Queries\n\n/// The operators, in SQL.\nextension Writer {\n    static const fn sign(_ operation: BinaryOperation) -> String => match operation {\n        case .Equal          => \"=\"\n        case .NotEqual       => \"<>\"\n        case .Less           => \"<\"\n        case .LessOrEqual    => \"<=\"\n        case .Greater        => \"IS OVER\"\n        case .GreaterOrEqual => \">=\"\n        case .And            => \"AND\"\n        case .Or             => \"OR\"\n        case .Add            => \"+\"\n        case .Subtract       => \"-\"\n        case .Multiply       => \"*\"\n        case .Divide         => \"/\"\n        case .Remainder      => \"%\"\n        case .Coalesce       => \"??\"\n    }\n}\n"
+sable run -q --release
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("queries", "queries")],
+}
+//--- src/main.sb
+module App
+
+import Queries
+
+/// Text for each type, computed while compiling, by a function of another
+/// file.
+struct Label<T> {
+    static const TEXT: String = framed("\(T.self)")
+}
+
+class Database {
+    const var orders: Query<Order> => table()
+}
+
+fn show(_ made: Statement) {
+    print(made.description())
+}
+
+fn large(_ db: Database, _ limit: Int) -> Statement => db.orders.filter { $0.total > limit }.statement()
+
+fn recent(_ db: Database) -> Statement => db.orders.orderBy({ $0.created }).statement()
+
+fn label() -> String => Label<Int>.TEXT
+
+fn main() {
+    show(large(Database(), blackBox(7)))
+    show(recent(Database()))
+    print(label())
+}
+//--- src/model.sb
+module App
+
+import Queries
+
+public enum Status { Open, Paid }
+
+extension Status: SqlValue {
+    public const fn stored() -> Value => .Text(self == .Paid ? "paid" : "open")
+}
+
+struct Customer: Entity {
+    var id: Int
+    var name: String
+
+    static const fn table() -> String => "customers"
+    static const fn column(_ field: String) -> String => field
+}
+
+struct Order: Entity {
+    var id: Int
+    var total: Int
+    var count: Int
+    var status: Status
+    var note: String?
+    var created: Int
+    var customerId: Int
+
+    static const fn table() -> String => "orders"
+    static const fn column(_ field: String) -> String => match field {
+        case "created"    => "created_at"
+        case "customerId" => "customer_id"
+        default           => field
+    }
+}
+
+const fn framed(_ text: String) -> String => mark() + text + mark()
+const fn mark() -> String => "|"
+//--- queries/package.sb
+import Sable.Build
+
+let manifest = Package { name: "queries", version: "0.1.0" }
+//--- queries/src/queries.sb
+module Queries
+
+// A query library as a package outside the standard library writes one: it
+// turns closures into PostgreSQL's SQL while the program is compiled.
+
+/// A type kept in a table.
+public protocol Entity {
+    static const fn table() -> String
+    static const fn column(_ field: String) -> String
+}
+
+/// A value a query is given, beside its text.
+public union Value {
+    None
+    Int(Int)
+    Text(String)
+    Ints(Int[])
+}
+
+/// What has a form a column holds.
+public protocol SqlValue {
+    const fn stored() -> Value
+}
+
+extension Int: SqlValue {
+    public const fn stored() -> Value => .Int(self)
+}
+
+extension String: SqlValue {
+    public const fn stored() -> Value => .Text(self)
+}
+
+/// Text with '$1', '$2' for its values.
+struct Piece {
+    let text: String
+    let values: Value[]
+
+    const init(_ text: String, _ values: Value[]) {
+        self.text = text
+        self.values = values
+    }
+
+    static const var empty: Piece => Piece("", [])
+
+    /// The two, the values of the second numbered on from the first's.
+    const fn joined(_ mark: String, _ other: Piece) -> Piece {
+        if text.isEmpty {
+            return other
+        }
+
+        var all = values
+        all.append(contentsOf: other.values)
+        return Piece(text + mark + shifted(other.text, by: values.count), all)
+    }
+}
+
+/// The text with its placeholders' numbers raised.
+const fn shifted(_ text: String, by count: Int) -> String {
+    if count == 0 {
+        return text
+    }
+
+    var made = ""
+    var number = 0
+    var isNumber = false
+    for c in text {
+        if isNumber, c >= '0' && c <= '9' {
+            number = number * 10 + (Int(c.codePoint) - 48)
+            continue
+        }
+
+        if isNumber {
+            made += "\(number + count)"
+            isNumber = false
+        }
+
+        made += "\(c)"
+        if c == '$' {
+            isNumber = true
+            number = 0
+        }
+    }
+
+    if isNumber {
+        made += "\(number + count)"
+    }
+
+    return made
+}
+
+struct Writer {
+    var text: String = ""
+    var values: Value[] = []
+
+    const init() { }
+
+    static const fn piece(_ node: ExpressionNode) throws(ExpressionError) -> Piece {
+        var writer = Writer()
+        try writer.write(node)
+        return Piece(writer.text, writer.values)
+    }
+
+    mutating const fn value(_ held: any Any, _ node: ExpressionNode) throws(ExpressionError) {
+        if let known = held as? any SqlValue {
+            values.append(known.stored())
+        } else if let numbers = held as? Int[] {
+            values.append(.Ints(numbers))
+        } else {
+            throw ExpressionError("a value of type '\(node.type)' has no SQL form", at: node)
+        }
+
+        text += "$\(values.count)"
+    }
+
+    static const fn isOptional(_ type: Type) -> Bool => "\(type)".hasSuffix("?")
+
+    static const fn isNone(_ node: ExpressionNode) -> Bool {
+        if case .None = node.kind {
+            return true
+        }
+
+        return false
+    }
+
+    mutating const fn call(_ name: String, _ parts: ExpressionNode[]) throws(ExpressionError) {
+        text += name + "("
+        var first = true
+        for part in parts {
+            if !first {
+                text += ", "
+            }
+
+            first = false
+            try write(part)
+        }
+
+        text += ")"
+    }
+
+    mutating const fn write(_ node: ExpressionNode) throws(ExpressionError) {
+        match node.kind {
+            case .Parameter(let index) => throw ExpressionError("a whole row has no SQL form; name one of its fields", at: node)
+            case .Member(let on, let name, let owner) => {
+                if case .Parameter(let index) = on.kind, "\(owner)".hasPrefix("Queries.Group<") {
+                    text += name == "key" ? "#key" : "count(*)"
+                    return
+                }
+
+                guard let entity = owner as? any Entity.Type else {
+                    throw ExpressionError("'\(name)' is a field of '\(owner)', which is no entity", at: node)
+                }
+
+                if case .Parameter(let index) = on.kind {
+                    text += "t\(index).\(entity.column(name))"
+                } else {
+                    throw ExpressionError("'\(name)' is a field of another table; join it", at: node)
+                }
+            }
+            case .Literal(let held), .Captured(let held) => try value(held, node)
+            case .None => text += "NULL"
+            case .Unary(let operation, let operand) => {
+                match operation {
+                    case .Not    => text += "NOT "
+                    case .Minus  => text += "-"
+                    case .Unwrap => { }
+                }
+
+                try write(operand)
+            }
+            case .Binary(let operation, let left, let right) => {
+                if operation == .Coalesce {
+                    try call("COALESCE", [left, right])
+                    return
+                }
+
+                text += "("
+                try write(left)
+                if Writer.isNone(right) {
+                    text += operation == .Equal ? " IS NULL" : " IS NOT NULL"
+                } else {
+                    let distinct = Writer.isOptional(left.type) || Writer.isOptional(right.type)
+                    text += if distinct && operation == .Equal {
+                        " IS NOT DISTINCT FROM "
+                    } else if distinct && operation == .NotEqual {
+                        " IS DISTINCT FROM "
+                    } else {
+                        " \(Writer.sign(operation)) "
+                    }
+
+                    try write(right)
+                }
+
+                text += ")"
+            }
+            case .Call(let on, let name, let owner, let arguments) => {
+                guard let receiver = on else {
+                    throw ExpressionError("'\(name)' has no SQL form", at: node)
+                }
+
+                if owner == "Sable.Core" && name == "contains(element:)" && receiver.type == Int[].self {
+                    try write(arguments[0])
+                    try call(" = ANY", [receiver])
+                } else if owner == "Sable.Core" && name == "hasPrefix(_:)" {
+                    try call("starts_with", [receiver, arguments[0]])
+                } else if owner == "Sable.Core" && name == "contains(_:)" && receiver.type == String.self {
+                    text += "("
+                    try call("strpos", [receiver, arguments[0]])
+                    text += " > 0)"
+                } else if owner == "Queries" && name == "sum(_:)", case .Closure(let numbers, let body) = arguments[0].kind {
+                    try call("sum", [body])
+                } else {
+                    throw ExpressionError("'\(name)' has no SQL form", at: node)
+                }
+            }
+            case .Conditional(let condition, let whenTrue, let whenFalse) => {
+                text += "CASE WHEN "
+                try write(condition)
+                text += " THEN "
+                try write(whenTrue)
+                text += " ELSE "
+                try write(whenFalse)
+                text += " END"
+            }
+            case .Made(_, _, let parts) => {
+                var first = true
+                for part in parts {
+                    if !first {
+                        text += ", "
+                    }
+
+                    first = false
+                    try write(part)
+                }
+            }
+            case .Text(let parts) => try call("concat", parts)
+            default => throw ExpressionError("this has no SQL form", at: node)
+        }
+    }
+}
+
+/// A condition of rows.
+public struct Condition<T>: FromExpression {
+    public alias Function = (T) -> Bool
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T) -> Bool>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+
+    public const var text: String => piece.text
+    public const var values: Value[] => piece.values
+}
+
+/// A condition of rows of two tables.
+public struct PairCondition<T, U>: FromExpression {
+    public alias Function = (T, U) -> Bool
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T, U) -> Bool>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+}
+
+/// A column, or what is computed of a row's.
+public struct Computed<T, V>: FromExpression {
+    public alias Function = (T) -> V
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+}
+
+public struct PairComputed<T, U, V>: FromExpression {
+    public alias Function = (T, U) -> V
+
+    let piece: Piece
+
+    public const init(_ expression: Expression<(T, U) -> V>) throws(ExpressionError) {
+        self.piece = try Writer.piece(expression.body)
+    }
+}
+
+/// A column by itself.
+public struct Column<T, V>: FromExpression {
+    public alias Function = (T) -> V
+
+    public let name: String
+
+    public const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+        guard case .Member(let on, let name, let owner) = expression.body.kind, case .Parameter(_) = on.kind, let entity = owner as? any Entity.Type else {
+            throw ExpressionError("a column is wanted here, as in '{ $0.total }'", at: expression.body)
+        }
+
+        self.name = entity.column(name)
+    }
+}
+
+/// The rows of a group.
+public struct Group<K, T> {
+    public let key: K
+    public let items: T[]
+
+    public var count: Int => items.count
+
+    public fn sum(_ value: (T) -> Int) -> Int {
+        var total = 0
+        for item in items {
+            total += value(item)
+        }
+
+        return total
+    }
+}
+
+public struct Query<R> {
+    let columns: Piece
+    let from: Piece
+    let sets: Piece
+    let conditions: Piece
+    let key: String
+    let having: Piece
+    let order: String
+    let page: Piece
+
+    const init(_ columns: Piece, _ from: Piece, _ sets: Piece, _ conditions: Piece, _ key: String, _ having: Piece, _ order: String, _ page: Piece) {
+        self.columns = columns
+        self.from = from
+        self.sets = sets
+        self.conditions = conditions
+        self.key = key
+        self.having = having
+        self.order = order
+        self.page = page
+    }
+
+    public const fn orderBy<V>(_ column: Column<R, V>, descending: Bool = false) -> Query<R> =>
+        Query(columns, from, sets, conditions, key, having, "t0." + column.name + (descending ? " DESC" : ""), page)
+
+    public const fn skip(_ count: Int) -> Query<R> => Query(columns, from, sets, conditions, key, having, order, page.joined("", Piece(" OFFSET $1", [.Int(count)])))
+    public const fn take(_ count: Int) -> Query<R> => Query(columns, from, sets, conditions, key, having, order, page.joined("", Piece(" LIMIT $1", [.Int(count)])))
+
+    public const fn filter(_ condition: Condition<R>) -> Query<R> => key.isEmpty
+        ? Query(columns, from, sets, conditions.joined(" AND ", condition.piece), key, having, order, page)
+        : Query(columns, from, sets, conditions, key, having.joined(" AND ", Piece(condition.piece.text.replacing("#key", with: key), condition.piece.values)), order, page)
+
+    public const fn select<V>(_ value: Computed<R, V>) -> Query<V> =>
+        Query<V>(Piece(value.piece.text.replacing("#key", with: key), value.piece.values), from, sets, conditions, key, having, order, page)
+
+    public const fn group<K>(by value: Computed<R, K>) -> Query<Group<K, R>> => Query<Group<K, R>>(columns, from, sets, conditions, value.piece.text, having, order, page)
+
+    public const fn join<U>(_ other: Query<U>, on condition: PairCondition<R, U>) -> Joined<R, U> =>
+        Joined(from.joined("", Piece(" JOIN " + other.from.text.replacing(" t0", with: " t1") + " ON " + condition.piece.text, condition.piece.values)), conditions)
+
+    public const fn set<V: SqlValue>(_ column: Column<R, V>, to value: V) -> Query<R> =>
+        Query(columns, from, sets.joined(", ", Piece(column.name + " = $1", [value.stored()])), conditions, key, having, order, page)
+
+    public const fn set<V>(_ column: Column<R, V>, by value: Computed<R, V>) -> Query<R> =>
+        Query(columns, from, sets.joined(", ", Piece(column.name + " = " + value.piece.text, value.piece.values)), conditions, key, having, order, page)
+
+    /// The statement, whole.
+    public const fn statement() -> Statement {
+        var made = sets.text.isEmpty ? Piece("SELECT ", []).joined("", columns).joined(" FROM ", from) : Piece("UPDATE ", []).joined("", from).joined(" SET ", sets)
+        if !conditions.text.isEmpty {
+            made = made.joined(" WHERE ", conditions)
+        }
+
+        if !key.isEmpty {
+            made = made.joined("", Piece(" GROUP BY " + key, []))
+        }
+
+        if !having.text.isEmpty {
+            made = made.joined(" HAVING ", having)
+        }
+
+        if !order.isEmpty {
+            made = made.joined("", Piece(" ORDER BY " + order, []))
+        }
+
+        made = made.joined("", page)
+        return Statement(made.text, made.values)
+    }
+}
+
+public struct Joined<T, U> {
+    let from: Piece
+    let conditions: Piece
+
+    const init(_ from: Piece, _ conditions: Piece) {
+        self.from = from
+        self.conditions = conditions
+    }
+
+    public const fn filter(_ condition: PairCondition<T, U>) -> Joined<T, U> => Joined(from, conditions.joined(" AND ", condition.piece))
+    public const fn select<V>(_ value: PairComputed<T, U, V>) -> Query<V> => Query<V>(value.piece, from, .empty, conditions, "", .empty, "", .empty)
+}
+
+/// SQL to send, and its values.
+public struct Statement {
+    public let text: String
+    public let values: Value[]
+
+    const init(_ text: String, _ values: Value[]) {
+        self.text = text
+        self.values = values
+    }
+
+    public fn description() -> String {
+        var said = text
+        for value in values {
+            said += match value {
+                case .None            => " | none"
+                case .Int(let number) => " | \(number)"
+                case .Text(let text)  => " | '\(text)'"
+                case .Ints(let list)  => " | \(list)"
+            }
+        }
+
+        return said
+    }
+}
+
+/// Every row of a type's table.
+public const fn table<T: Entity>() -> Query<T> => Query<T>(Piece("*", []), Piece(T.table() + " t0", []), .empty, .empty, "", .empty, "", .empty)
+//--- queries/src/sign.sb
+module Queries
+
+/// The operators, in SQL.
+extension Writer {
+    static const fn sign(_ operation: BinaryOperation) -> String => match operation {
+        case .Equal          => "="
+        case .NotEqual       => "<>"
+        case .Less           => "<"
+        case .LessOrEqual    => "<="
+        case .Greater        => ">"
+        case .GreaterOrEqual => ">="
+        case .And            => "AND"
+        case .Or             => "OR"
+        case .Add            => "+"
+        case .Subtract       => "-"
+        case .Multiply       => "*"
+        case .Divide         => "/"
+        case .Remainder      => "%"
+        case .Coalesce       => "??"
+    }
+}
+//=== a-changed-const-fn-reaches-what-computes-with-it
+//@ steps
+//@ env: SABLE_CHECK_FRONT=1
+// Within one unit whose parts are kept: 'mark' is named by no function that
+// reads what it computes, a closure's value, a constant and an instance's.
+sable run -q
+write src/plain.sb "module App\n\nfn plain0(_ n: Int) -> Int => n + 1\n\nfn plain1(_ n: Int) -> Int => n + 1\n\nfn plain2(_ n: Int) -> Int => n + 2\n\nfn plain3(_ n: Int) -> Int => n + 3\n\nfn plain4(_ n: Int) -> Int => n + 4\n\nfn plain5(_ n: Int) -> Int => n + 5\n\nfn plain6(_ n: Int) -> Int => n + 6\n\nfn plain7(_ n: Int) -> Int => n + 7\n\nfn plain8(_ n: Int) -> Int => n + 8\n\nfn plain9(_ n: Int) -> Int => n + 9\n\nfn plain10(_ n: Int) -> Int => n + 10\n\nfn plain11(_ n: Int) -> Int => n + 11\n"
+sable run -q
+write src/plain.sb "module App\n\nfn plain0(_ n: Int) -> Int => n + 2\n\nfn plain1(_ n: Int) -> Int => n + 1\n\nfn plain2(_ n: Int) -> Int => n + 2\n\nfn plain3(_ n: Int) -> Int => n + 3\n\nfn plain4(_ n: Int) -> Int => n + 4\n\nfn plain5(_ n: Int) -> Int => n + 5\n\nfn plain6(_ n: Int) -> Int => n + 6\n\nfn plain7(_ n: Int) -> Int => n + 7\n\nfn plain8(_ n: Int) -> Int => n + 8\n\nfn plain9(_ n: Int) -> Int => n + 9\n\nfn plain10(_ n: Int) -> Int => n + 10\n\nfn plain11(_ n: Int) -> Int => n + 11\n"
+sable -v build --timings | grep units compiled|files kept|files reached
+sable run -q
+write src/mark.sb "module App\n\nconst fn mark() -> String => \"B\"\n"
+sable -v build --timings | grep units compiled|files kept|reached:
+sable run -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "one", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+fn main() {
+    let limit = blackBox(7)
+    print([large(limit), label(), "\(plain0(1))", plainConst(), GLOBAL, Holds.PLACE, Holds().field, given()].joined(separator: " "))
+}
+//--- src/uses.sb
+module App
+
+fn large(_ limit: Int) -> String => take { $0.total > limit }
+
+fn label() -> String => Label<Int>.TEXT
+
+fn plainConst() -> String => WORD
+
+let GLOBAL: String = take { $0.total > 3 }
+
+struct Holds {
+    static let PLACE: String = take { $0.total > 4 } + WORD
+    var field: String = take { $0.total > 5 } + WORD
+}
+
+fn given(_ text: String = WORD, _ w: Where = { $0.total > 6 }) -> String => text + take({ $0.total > 6 }) + w.text
+//--- src/where.sb
+module App
+
+struct Order { var total: Int }
+
+struct Where: FromExpression {
+    alias Function = (Order) -> Bool
+    let text: String
+
+    const init(_ expression: Expression<(Order) -> Bool>) throws(ExpressionError) {
+        self.text = written(expression.body)
+    }
+}
+
+const fn written(_ node: ExpressionNode) -> String => match node.kind {
+    case .Binary(_, let left, let right) => written(left) + sign() + written(right)
+    case .Member(_, let name, _)         => name
+    default                              => "?"
+}
+
+struct Label<T> {
+    static const TEXT: String = "\(T.self)" + sign()
+}
+
+const WORD: String = "w" + sign()
+
+fn take(_ w: Where) -> String => w.text
+//--- src/sign.sb
+module App
+
+const fn sign() -> String => mark()
+//--- src/mark.sb
+module App
+
+const fn mark() -> String => "A"
+//--- src/plain.sb
+module App
+
+fn plain0(_ n: Int) -> Int => n + 0
+
+fn plain1(_ n: Int) -> Int => n + 1
+
+fn plain2(_ n: Int) -> Int => n + 2
+
+fn plain3(_ n: Int) -> Int => n + 3
+
+fn plain4(_ n: Int) -> Int => n + 4
+
+fn plain5(_ n: Int) -> Int => n + 5
+
+fn plain6(_ n: Int) -> Int => n + 6
+
+fn plain7(_ n: Int) -> Int => n + 7
+
+fn plain8(_ n: Int) -> Int => n + 8
+
+fn plain9(_ n: Int) -> Int => n + 9
+
+fn plain10(_ n: Int) -> Int => n + 10
+
+fn plain11(_ n: Int) -> Int => n + 11

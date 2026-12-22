@@ -1,0 +1,805 @@
+module Compiler.Symbols
+
+// A closure written where a type made from one is wanted, a conformer of
+// Sable.Core's 'FromExpression' (#1664, SYNTAX.md §21): bound as the closure
+// it is, and read as the 'Expression' the type's 'const init' is given. The
+// initialiser runs in the compiler as the code around is lowered
+// (SilGenExpressions.sb).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A value made from a closure while compiling: 'Condition<Order>' of
+/// '{ $0.total > limit }'.
+///
+/// What walks the bound tree sees the closure alone, an ordinary one: what
+/// is made of it holds parts of the closure's own body.
+public final class BoundFromExpression: BoundExpression {
+    public let closure: BoundClosure
+
+    /// The call that makes it: the type's 'const init', given an
+    /// 'Expression' of the closure's body and the closure.
+    public let made: BoundExpression
+
+    /// The parts of the closure's body that name no parameter and are known
+    /// only when the program runs, in the order they are written.
+    public let captured: BoundExpression[]
+
+    /// The closure as a value of the type's 'Function'.
+    public let function: BoundExpression
+
+    /// Where each node of the 'Expression' is written, by its 'place'.
+    public let places: SyntaxNode[]
+
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ closure: BoundClosure, _ made: BoundExpression, _ captured: BoundExpression[], _ function: BoundExpression, _ places: SyntaxNode[]) {
+        self.closure = closure
+        self.made = made
+        self.captured = captured
+        self.function = function
+        self.places = places
+        super.init(syntax, type)
+    }
+
+    public override var children: BoundNode[] => [closure]
+}
+
+/// A chain of calls on values made from closures, 'orders.filter { … }.take(20)':
+/// what lowering computes whole where it can (SilGenExpressions.sb).
+public struct ExpressionChain {
+    /// Whether the call is a step of one: of a 'const fn' that changes
+    /// nothing and throws nothing, on or given such a value.
+    public static fn isStep(_ call: BoundCall) -> Bool => isPlain(call) && ((call.receiver.map { ExpressionChain.holds($0) } ?? false) || call.arguments.contains(where: { ExpressionChain.holds($0) }))
+
+    static fn isPlain(_ call: BoundCall) -> Bool => call.function.isConst && !call.function.isMutating && call.function.thrownType == none
+
+    /// Whether a value made from a closure is what the operand is, or is
+    /// what a chain's step is given.
+    public static fn holds(_ operand: BoundExpression) -> Bool {
+        if operand is BoundFromExpression {
+            return true
+        }
+
+        if let conversion = operand as? BoundConversion {
+            return holds(conversion.operand)
+        }
+
+        return (operand as? BoundCall).map { ExpressionChain.isStep($0) } ?? false
+    }
+}
+
+extension Binder {
+    /// The function type a closure is bound to where the type is wanted: the
+    /// type itself, or, of one made from a closure, its 'Function'. None
+    /// where a closure is not wanted, and where which it is is not known.
+    static fn closureType(_ type: TypeSymbol?) -> FunctionTypeSymbol? {
+        let wanted = Binder.expand(type)
+        return wanted as? FunctionTypeSymbol ?? Binder.madeFrom(wanted)
+    }
+
+    /// The type of the closure that a type is made from, as its conformance
+    /// to 'FromExpression' says it; none for a type that is not.
+    static fn madeFrom(_ type: TypeSymbol?) -> FunctionTypeSymbol? => Binder.functionOf(type) as? FunctionTypeSymbol
+
+    /// Its 'Function' as the type says it: 'F' of an 'Expression<F>' whose F
+    /// is not known.
+    static fn functionOf(_ type: TypeSymbol?) -> TypeSymbol? {
+        guard let named = Binder.expand(type) as? NamedTypeSymbol, named.typeKind == .Struct || named.typeKind == .Union || named.typeKind == .Enum,
+            !named.originalDefinition.baseTypes.isEmpty else {
+            return none
+        }
+
+        for proto in Binder.refinedClosure(named.originalDefinition.baseTypes.compactMap { $0 as? NamedTypeSymbol }.filter { $0.typeKind == .Protocol }) {
+            if proto.name == "FromExpression", let unit = proto.containingSymbol as? ModuleSymbol, unit.name == CoreLibrary.moduleName {
+                for associated in proto.originalDefinition.associatedTypes {
+                    if associated.name == "Function" {
+                        return Binder.expand(AssociatedTypes.member(named, associated))
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// What to add to the error that a function is given where a type made
+    /// from a closure is wanted: nothing says what a function does, only the
+    /// closure's own text.
+    static fn writtenClosureHint(_ given: TypeSymbol, _ wanted: TypeSymbol) -> String? {
+        guard Binder.expand(given) is FunctionTypeSymbol, Binder.madeFrom(wanted) != none, let named = Binder.expand(wanted) as? NamedTypeSymbol else {
+            return none
+        }
+
+        return "; '\(named.name)' is made while compiling, from a closure written where it is wanted, '{ … }'"
+    }
+
+    /// A closure where a type made from one is wanted: 'closure', bound to
+    /// that type's 'Function', and what is made of it. Type parameters the
+    /// type leaves open, V of a 'Column<Order, V>', are what the closure
+    /// says they are.
+    fn makeFromExpression(_ closure: BoundExpression, _ expected: TypeSymbol) -> BoundExpression {
+        guard let written = closure as? BoundClosure, let actual = written.type as? FunctionTypeSymbol,
+            let wanted = Binder.expand(expected) as? NamedTypeSymbol else {
+            return closure
+        }
+
+        let syntax = written.syntax
+        let definition = wanted.originalDefinition
+        var type = wanted
+        if wanted.typeArguments.contains(where: { mentionsOpen($0) }), let pattern = Binder.functionOf(definition) {
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            _ = TypeSubstitution.unify(pattern, actual, definition.typeParameters, &map)
+            var arguments: TypeSymbol[] = []
+            for i in 0..<definition.typeParameters.count {
+                let given = wanted.typeArguments[i]
+                arguments.append(mentionsOpen(given) ? map[definition.typeParameters[i]] ?? given : given)
+            }
+
+            type = definition.construct(arguments)
+        }
+
+        if TypeSubstitution.containsError(actual) || TypeSubstitution.containsError(type) {
+            return BoundError(syntax, [written])
+        }
+
+        guard let function = Binder.madeFrom(type) else {
+            return BoundError(syntax, [written])
+        }
+
+        // It throws or waits only as the type's 'Function' lets it.
+        let given = convert(written, function, syntax)
+        if given.hasError {
+            return BoundError(syntax, [written])
+        }
+
+        var reader = ExpressionReader(self, written)
+        guard let body = reader.read() else {
+            return BoundError(syntax, [written])
+        }
+
+        guard let made = reader.make(type, function, body, given) else {
+            return BoundError(syntax, [written])
+        }
+
+        let result = BoundFromExpression(syntax, type, written, made, reader.captured, given, reader.places)
+        record(syntax, result)
+        return result
+    }
+}
+
+/// Reads a closure's body as the 'ExpressionNode's it is.
+struct ExpressionReader {
+    let binder: Binder
+    let closure: BoundClosure
+
+    /// The parameters of the closure and of those written in it, by number.
+    var parameters: ParameterSymbol[] = []
+    var captured: BoundExpression[] = []
+    var places: SyntaxNode[] = []
+
+    init(_ binder: Binder, _ closure: BoundClosure) {
+        self.binder = binder
+        self.closure = closure
+    }
+
+    var core: CoreTypes => binder.core
+
+    /// The body as a node; none, having said why, where it is not one.
+    mutating fn read() -> BoundExpression? {
+        if ExpressionReader.holdsError(closure.body) {
+            return none
+        }
+
+        if let capture = closure.captures.first {
+            return refuse(capture.syntax, "a capture list")
+        }
+
+        guard let value = body(of: closure) else {
+            return none
+        }
+
+        return node(value)
+    }
+
+    /// Says that a part of the closure cannot be read while compiling.
+    fn refuse(_ syntax: SyntaxNode, _ what: String) -> BoundExpression? {
+        binder.error(.ERR_NotAnExpression, syntax.span, "this closure is read while compiling, so it is one expression, which \(what) cannot be part of")
+        return none
+    }
+
+    /// The one expression a closure is, its parameters numbered.
+    mutating fn body(of closure: BoundClosure) -> BoundExpression? {
+        parameters.append(contentsOf: closure.symbol.parameters)
+        if closure.body.statements.count == 1 {
+            if let returned = closure.body.statements[0] as? BoundReturn, let value = returned.value {
+                return value
+            }
+
+            if let only = closure.body.statements[0] as? BoundExpressionStatement {
+                return only.expression
+            }
+        }
+
+        binder.error(.ERR_NotAnExpression, closure.syntax.span, "this closure is read while compiling, so its body is one expression, without other statements")
+        return none
+    }
+
+    /// Whether the expression names a parameter of the closures read.
+    fn names(_ node: BoundNode) -> Bool {
+        if let access = node as? BoundParameterAccess {
+            return parameters.contains(where: { $0 === access.parameter })
+        }
+
+        return node.children.contains(where: { names($0) })
+    }
+
+    // ---- What is made --------------------------------------------------
+
+    fn text(_ value: String) -> BoundExpression => BoundLiteral(closure.syntax, core.string, .Token(.Text(value)))
+
+    fn number(_ value: Int) -> BoundExpression => BoundLiteral(closure.syntax, core.int, .Int64(value))
+
+    /// The type as a value, 'Int.self'.
+    fn typeValue(_ type: TypeSymbol) -> BoundExpression => binder.convert(BoundMetatype(closure.syntax, type), core.type, closure.syntax)
+
+    fn array(_ elements: BoundExpression[], _ element: TypeSymbol) -> BoundExpression => BoundArray(closure.syntax, ArrayTypeSymbol(element, .Grow), elements)
+
+    fn kindOf(_ name: String, _ arguments: BoundExpression[]) -> BoundExpression => unionCase(core.expressionKind!, name, arguments)
+
+    fn unionCase(_ type: NamedTypeSymbol, _ name: String, _ arguments: BoundExpression[]) -> BoundExpression {
+        for member in type.members(named: name) {
+            if let found = member as? UnionCaseSymbol {
+                return BoundUnionCaseConstruction(closure.syntax, type, found, arguments)
+            }
+        }
+
+        fatalError("Sable.Core's '\(type.name)' has no case '\(name)'")
+    }
+
+    /// An initialiser declared in the type, by its number of parameters.
+    fn initializer(_ type: NamedTypeSymbol, _ count: Int) -> FunctionSymbol? {
+        for member in type.originalDefinition.members(named: "init") {
+            if let found = member as? FunctionSymbol, found.isConst, found.parameters.count == count {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// A node of that kind, of the type, written at the syntax.
+    mutating fn made(_ kind: BoundExpression, _ type: TypeSymbol, _ syntax: SyntaxNode) -> BoundExpression? {
+        guard let nodeType = core.expressionNode, let initial = initializer(nodeType, 3) else {
+            return none
+        }
+
+        let place = number(places.count)
+        places.append(syntax)
+        return BoundCall(closure.syntax, none, initial, [kind, typeValue(type), place], type: nodeType)
+    }
+
+    /// The value made of the closure: 'type(Expression(body:, function:))'.
+    fn make(_ type: NamedTypeSymbol, _ function: FunctionTypeSymbol, _ body: BoundExpression, _ given: BoundExpression) -> BoundExpression? {
+        guard let definition = core.expression, let initial = initializer(definition, 2) else {
+            return none
+        }
+
+        let expression = definition.construct([function])
+        let whole = BoundCall(closure.syntax, none, initial, [body, given], type: expression)
+        whole.substitution = .forType(expression)
+        if type.originalDefinition === definition {
+            return whole
+        }
+
+        for member in type.originalDefinition.members(named: "init") {
+            guard let found = member as? FunctionSymbol, found.isConst, found.parameters.count == 1, found.typeParameters.isEmpty,
+                let taken = found.parameters[0].type as? NamedTypeSymbol, taken.originalDefinition === definition else {
+                continue
+            }
+
+            let call = BoundCall(closure.syntax, none, found, [whole], type: type)
+            call.substitution = .forType(type)
+            return call
+        }
+
+        binder.error(.ERR_NotConstant, closure.syntax.span, "a closure is made into '\(type.name)' while compiling, by its 'init(_ expression:)', which is not a 'const init'")
+        return none
+    }
+
+    // ---- What is read --------------------------------------------------
+
+    /// A conversion to what a parameter or an operator takes, which the
+    /// closure does not write.
+    static fn isUnwritten(_ conversion: BoundConversion) -> Bool => match conversion.conversionKind {
+        case .OptionalWrap, .Identity, .Existential, .ArrayView, .Upcast => true
+        default                                                          => false
+    }
+
+    /// Each expression as a node; none where one is refused.
+    mutating fn nodes(_ given: BoundExpression[]) -> BoundExpression? {
+        var made: BoundExpression[] = []
+        for each in given {
+            guard let read = node(each) else {
+                return none
+            }
+
+            made.append(read)
+        }
+
+        return array(made, core.expressionNode!)
+    }
+
+    mutating fn node(_ given: BoundExpression) -> BoundExpression? {
+        var expression = given
+
+        // 'note == "a"' of a 'String?': the text, not the optional it is
+        // wrapped as; nor what a 'some P' or an array's view makes of it.
+        while let wrapped = expression as? BoundConversion, ExpressionReader.isUnwritten(wrapped) {
+            expression = wrapped.operand
+        }
+
+        let syntax = expression.syntax
+        if let literal = expression as? BoundLiteral, literal.value == none {
+            return made(kindOf("None", []), expression.type, syntax)
+        }
+
+        // One given to what is called on a row is read, whatever it names.
+        if let inner = expression as? BoundClosure {
+            return nested(inner)
+        }
+
+        if !names(expression) {
+            return known(expression)
+        }
+
+        if let access = expression as? BoundParameterAccess, let index = parameters.firstIndex(where: { $0 === access.parameter }) {
+            return made(kindOf("Parameter", [number(index)]), expression.type, syntax)
+        }
+
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver {
+            guard let on = node(receiver) else {
+                return none
+            }
+
+            return made(kindOf("Member", [on, text(access.field.name), typeValue(ownerOf(access.field, receiver.type))]), expression.type, syntax)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            guard let on = node(element.receiver) else {
+                return none
+            }
+
+            let whole = (element.receiver.type as? OptionalTypeSymbol)?.underlyingType ?? element.receiver.type
+            let named = (whole as? TupleTypeSymbol).flatMap { $0.elementNames[element.index] }
+            return made(kindOf("Member", [on, text(named ?? "\(element.index)"), typeValue(whole)]), expression.type, syntax)
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            return self.binary(binary)
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            return self.unary(unary)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return converted(conversion)
+        }
+
+        if let call = expression as? BoundCall {
+            return self.call(call)
+        }
+
+        if let conditional = expression as? BoundConditional {
+            guard let condition = node(conditional.condition), let whenTrue = node(conditional.whenTrue), let whenFalse = node(conditional.whenFalse) else {
+                return none
+            }
+
+            return made(kindOf("Conditional", [condition, whenTrue, whenFalse]), expression.type, syntax)
+        }
+
+        if let tuple = expression as? BoundTuple {
+            let names = (tuple.type as? TupleTypeSymbol)?.elementNames ?? []
+            guard let elements = nodes(tuple.elements) else {
+                return none
+            }
+
+            return made(kindOf("Made", [typeValue(tuple.type), array(names.map { text($0 ?? "_") }, core.string), elements]), expression.type, syntax)
+        }
+
+        if let list = expression as? BoundArray {
+            guard let elements = nodes(list.elements) else {
+                return none
+            }
+
+            return made(kindOf("List", [elements]), expression.type, syntax)
+        }
+
+        if let interpolated = expression as? BoundInterpolatedString {
+            return self.interpolated(interpolated)
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            guard index.indices.count == 1 else {
+                return refuse(syntax, "a subscript of several indices")
+            }
+
+            guard let on = node(index.receiver), let at = node(index.indices[0]) else {
+                return none
+            }
+
+            return made(kindOf("Element", [on, at]), expression.type, syntax)
+        }
+
+        if let nested = expression as? BoundFromExpression {
+            return self.nested(nested.closure)
+        }
+
+        return refuse(syntax, ExpressionReader.describe(expression))
+    }
+
+    /// A closure written in the body, its parameters after those before.
+    mutating fn nested(_ closure: BoundClosure) -> BoundExpression? {
+        if let capture = closure.captures.first {
+            return refuse(capture.syntax, "a capture list")
+        }
+
+        let first = parameters.count
+        guard let value = body(of: closure), let read = node(value) else {
+            return none
+        }
+
+        let numbers = (first..<first + closure.symbol.parameters.count).map { number($0) }
+        return made(kindOf("Closure", [array(numbers, core.int), read]), closure.type, closure.syntax)
+    }
+
+    /// A part that names no parameter: a value the compiler works out, or
+    /// one the program does.
+    mutating fn known(_ expression: BoundExpression) -> BoundExpression? {
+        let syntax = expression.syntax
+        if let refused = ExpressionReader.refused(expression) {
+            return refuse(refused.syntax, ExpressionReader.describe(refused))
+        }
+
+        // A function's name, where the function read takes one.
+        if expression.type is FunctionTypeSymbol {
+            return refuse(syntax, "a closure that is not written here")
+        }
+
+        if Copyability.isNoncopyable(expression.type) {
+            return refuse(syntax, "a value of the @noncopy type '\(expression.type.toDisplayString())'")
+        }
+
+        if expression.type.equals(core.void) {
+            return refuse(syntax, "what gives no value")
+        }
+
+        let isConstant = CompileTimeRules.isKnown(expression)
+        if !isConstant {
+            if expression.type is ExistentialTypeSymbol {
+                return refuse(syntax, "a value held as '\(expression.type.toDisplayString())', whose type is known only when the program runs,")
+            }
+
+            captured.append(expression)
+        }
+
+        let value = binder.convert(expression, ExistentialTypeSymbol(CompositionTypeSymbol([])), syntax)
+        return made(kindOf(isConstant ? "Literal" : "Captured", [value]), expression.type, syntax)
+    }
+
+    static fn holdsError(_ node: BoundNode) -> Bool => ((node as? BoundExpression)?.hasError ?? false) || node.children.contains(where: { ExpressionReader.holdsError($0) })
+
+    /// The first part that is not run where the closure is written, or is no
+    /// expression.
+    static fn refused(_ node: BoundNode) -> BoundNode? {
+        if node is BoundTry || node is BoundThrowExpression || node is BoundAssignment || node is BoundMatch || node is BoundIfExpression || node is BoundUnsafeExpression {
+            return node
+        }
+
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Await || unary.operatorKind == .Move || unary.operatorKind == .AddressOf {
+            return node
+        }
+
+        // What a closure in it does, it does when it is called.
+        if node is BoundClosure || node is BoundFromExpression {
+            return none
+        }
+
+        for child in node.children {
+            if let found = ExpressionReader.refused(child) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    static fn describe(_ node: BoundNode) -> String {
+        if node is BoundTry { return "a 'try'" }
+        if node is BoundThrowExpression { return "a 'throw'" }
+        if node is BoundAssignment || node is BoundDiscard { return "an assignment" }
+        if node is BoundMatch { return "a 'match'" }
+        if node is BoundIfExpression { return "an 'if'" }
+        if node is BoundUnsafeExpression { return "'unsafe'" }
+        if node is BoundTypeTest { return "a type test" }
+        if node is BoundConversion { return "a cast" }
+        if node is BoundRange { return "a range of its parameters" }
+        if node is BoundDictionary { return "a dictionary" }
+        if node is BoundIndirectCall { return "a call of a closure" }
+        if node is BoundFunctionReference { return "a function's name" }
+        if let unary = node as? BoundUnaryOperator {
+            match unary.operatorKind {
+                case .Await     => return "an 'await'"
+                case .Move      => return "a 'move'"
+                case .AddressOf => return "a reference"
+                default         => { }
+            }
+        }
+
+        return "this"
+    }
+
+    /// The type that declares the member: one that is not generic, as it is;
+    /// else the receiver's, or the class it inherits the member from.
+    static fn owner(_ field: Symbol) -> NamedTypeSymbol? {
+        var at = field.containingSymbol
+        if let ext = at as? ExtensionSymbol {
+            at = ext.extendedType
+        }
+
+        return at as? NamedTypeSymbol
+    }
+
+    fn ownerOf(_ field: FieldSymbol, _ receiver: TypeSymbol) -> TypeSymbol {
+        let whole = Binder.expand(receiver) ?? receiver
+        guard let owner = ExpressionReader.owner(field), var level = whole as? NamedTypeSymbol else {
+            return whole
+        }
+
+        while !(level.originalDefinition === owner.originalDefinition) {
+            guard let base = level.baseTypes.compactMap({ $0 as? NamedTypeSymbol }).first(where: { $0.typeKind == .Class }) else {
+                return whole
+            }
+
+            level = level.isConstructed ? TypeSubstitution.forType(level).apply(base) as? NamedTypeSymbol ?? base : base
+        }
+
+        return level
+    }
+
+    /// The module that declares a function.
+    static fn moduleOf(_ function: FunctionSymbol) -> String => Visibility.moduleOf(function)?.name ?? ""
+
+    /// A function's name with its labels, 'contains(_:)'.
+    static fn nameOf(_ function: FunctionSymbol) -> String {
+        var text = function.name + "("
+        for parameter in function.parameters {
+            text += parameter.passedLabel + ":"
+        }
+
+        return text + ")"
+    }
+
+    static fn operation(_ kind: BinaryOperatorKind) -> String? {
+        match kind {
+            case .Add                => return "Add"
+            case .Subtract           => return "Subtract"
+            case .Multiply           => return "Multiply"
+            case .Divide             => return "Divide"
+            case .Remainder          => return "Remainder"
+            case .Equal              => return "Equal"
+            case .NotEqual           => return "NotEqual"
+            case .LessThan           => return "Less"
+            case .LessThanOrEqual    => return "LessOrEqual"
+            case .GreaterThan        => return "Greater"
+            case .GreaterThanOrEqual => return "GreaterOrEqual"
+            case .LogicalAnd         => return "And"
+            case .LogicalOr          => return "Or"
+            case .Coalesce           => return "Coalesce"
+            default                  => return none
+        }
+    }
+
+    /// What an operator that a type declares is written as.
+    static fn operation(written name: String) -> String? {
+        match name {
+            case "+"  => return "Add"
+            case "-"  => return "Subtract"
+            case "*"  => return "Multiply"
+            case "/"  => return "Divide"
+            case "%"  => return "Remainder"
+            case "==" => return "Equal"
+            case "!=" => return "NotEqual"
+            case "<"  => return "Less"
+            case "<=" => return "LessOrEqual"
+            case ">"  => return "Greater"
+            case ">=" => return "GreaterOrEqual"
+            default   => return none
+        }
+    }
+
+    /// Whether an operator means what it means of the library's own types:
+    /// the library declares it, or the compiler wrote it.
+    fn isPlain(_ method: FunctionSymbol) -> Bool =>
+        method.isSynthesized || binder.compilation.getDerivation(method) != none || CoreLibrary.isStandardLibrary(ExpressionReader.moduleOf(method))
+
+    mutating fn binary(_ binary: BoundBinaryOperator) -> BoundExpression? {
+        var operation = ExpressionReader.operation(binary.operatorKind)
+        if let method = binary.method, operation == none {
+            operation = ExpressionReader.operation(written: BinaryExpressionSyntax.cast(binary.syntax)?.operatorToken.text ?? method.name)
+        }
+
+        if let method = binary.method, !isPlain(method) {
+            guard let arguments = nodes([binary.left, binary.right]) else {
+                return none
+            }
+
+            return made(kindOf("Call", [noNode(), text(ExpressionReader.nameOf(method)), text(ExpressionReader.moduleOf(method)), arguments]), binary.type, binary.syntax)
+        }
+
+        guard let name = operation else {
+            return refuse(binary.syntax, "this operator")
+        }
+
+        guard let left = node(binary.left), let right = node(binary.right) else {
+            return none
+        }
+
+        return made(kindOf("Binary", [unionCaseOrMember(core.binaryOperation!, name), left, right]), binary.type, binary.syntax)
+    }
+
+    /// 'none' of an 'ExpressionNode?'.
+    fn noNode() -> BoundExpression => BoundLiteral(closure.syntax, OptionalTypeSymbol(core.expressionNode!), none)
+
+    /// An enum's member, as a name written with a dot is bound.
+    fn unionCaseOrMember(_ type: NamedTypeSymbol, _ name: String) -> BoundExpression => BoundLiteral(closure.syntax, type, .Token(.Text(name)))
+
+    /// 'a < b' and what is made of it, by a type's own '<' or '==': the call
+    /// bound for it, as the operator written. None for another call.
+    fn comparison(_ call: BoundCall, _ syntax: SyntaxNode) -> (operation: String, left: BoundExpression, right: BoundExpression)? {
+        guard call.arguments.count == 2, call.receiver == none || call.receiver is BoundTypeExpression, isPlain(call.function), let written = BinaryExpressionSyntax.cast(syntax),
+            let operation = ExpressionReader.operation(written: written.operatorToken.text) else {
+            return none
+        }
+
+        let first = call.swapsOperands ? 1 : 0
+        return (operation: operation, left: call.arguments[first], right: call.arguments[1 - first])
+    }
+
+    mutating fn compared(_ comparison: (operation: String, left: BoundExpression, right: BoundExpression), _ whole: BoundExpression) -> BoundExpression? {
+        guard let left = node(comparison.left), let right = node(comparison.right) else {
+            return none
+        }
+
+        return made(kindOf("Binary", [unionCaseOrMember(core.binaryOperation!, comparison.operation), left, right]), whole.type, whole.syntax)
+    }
+
+    mutating fn unary(_ unary: BoundUnaryOperator) -> BoundExpression? {
+        // 'a >= b' by a generic '<': 'not a < b'.
+        if unary.operatorKind == .Not, let call = unary.operand as? BoundCall, let compared = comparison(call, unary.syntax) {
+            return self.compared(compared, unary)
+        }
+
+        if let method = unary.method, !isPlain(method) {
+            guard let arguments = nodes([unary.operand]) else {
+                return none
+            }
+
+            return made(kindOf("Call", [noNode(), text(ExpressionReader.nameOf(method)), text(ExpressionReader.moduleOf(method)), arguments]), unary.type, unary.syntax)
+        }
+
+        var operation = ""
+        if unary.operatorKind == .Not || unary.operatorKind == .UserDefined && unary.method?.name == "!" {
+            operation = "Not"
+        } else if unary.operatorKind == .Negate || unary.operatorKind == .UserDefined && unary.method?.name == "-" {
+            operation = "Minus"
+        } else if unary.operatorKind == .Plus {
+            return node(unary.operand)
+        } else {
+            return refuse(unary.syntax, unary.operatorKind == .Complement ? "'~'" : ExpressionReader.describe(unary))
+        }
+
+        guard let operand = node(unary.operand) else {
+            return none
+        }
+
+        return made(kindOf("Unary", [unionCaseOrMember(core.unaryOperation!, operation), operand]), unary.type, unary.syntax)
+    }
+
+    mutating fn converted(_ conversion: BoundConversion) -> BoundExpression? {
+        // What the context wants of a value, not what is written: a
+        // literal's type, a value as 'some P' or 'any P', a closure as one
+        // that may throw.
+        match conversion.conversionKind {
+            case .Existential, .LiteralTyping, .Upcast, .UnionInjection, .ArrayView => return node(conversion.operand)
+            default                                                                 => { }
+        }
+
+        if conversion.isForceUnwrap {
+            guard let operand = node(conversion.operand) else {
+                return none
+            }
+
+            return made(kindOf("Unary", [unionCaseOrMember(core.unaryOperation!, "Unwrap"), operand]), conversion.type, conversion.syntax)
+        }
+
+        guard conversion.conversionKind == .Explicit, core.isNumeric(conversion.type), core.isNumeric(conversion.operand.type) else {
+            return refuse(conversion.syntax, ExpressionReader.describe(conversion))
+        }
+
+        guard let operand = node(conversion.operand) else {
+            return none
+        }
+
+        return made(kindOf("Converted", [operand]), conversion.type, conversion.syntax)
+    }
+
+    mutating fn call(_ call: BoundCall) -> BoundExpression? {
+        let function = call.function
+
+        if let compared = comparison(call, call.syntax) {
+            return self.compared(compared, call)
+        }
+
+        if function.functionKind == .Initializer {
+            guard let arguments = nodes(call.arguments) else {
+                return none
+            }
+
+            let labels = function.parameters.map { text($0.passedLabel) }
+            return made(kindOf("Made", [typeValue(call.type), array(labels, core.string), arguments]), call.type, call.syntax)
+        }
+
+        var on = noNode()
+        if let receiver = call.receiver, !(receiver is BoundTypeExpression) {
+            guard let read = node(receiver) else {
+                return none
+            }
+
+            on = binder.convert(read, OptionalTypeSymbol(core.expressionNode!), closure.syntax)
+        }
+
+        guard let arguments = nodes(call.arguments) else {
+            return none
+        }
+
+        return made(kindOf("Call", [on, text(ExpressionReader.nameOf(function)), text(ExpressionReader.moduleOf(function)), arguments]), call.type, call.syntax)
+    }
+
+    mutating fn interpolated(_ interpolated: BoundInterpolatedString) -> BoundExpression? {
+        guard let written = InterpolatedStringExpressionSyntax.cast(interpolated.syntax) else {
+            return refuse(interpolated.syntax, "this string")
+        }
+
+        var pieces: BoundExpression[] = []
+        var hole = 0
+        for content in written.contents {
+            if let piece = InterpolatedTextSyntax.cast(content.node) {
+                guard let value = piece.textToken.green.value, case .Text(let said) = value, !said.isEmpty else {
+                    continue
+                }
+
+                let literal = BoundLiteral(content.node, core.string, .Token(.Text(said)))
+                guard let read = node(literal) else {
+                    return none
+                }
+
+                pieces.append(read)
+                continue
+            }
+
+            guard hole < interpolated.parts.count, let read = node(interpolated.parts[hole]) else {
+                return none
+            }
+
+            if let format = interpolated.formats[hole] {
+                return refuse(format.syntax, "a hole's format")
+            }
+
+            hole += 1
+            pieces.append(read)
+        }
+
+        return made(kindOf("Text", [array(pieces, core.expressionNode!)]), interpolated.type, interpolated.syntax)
+    }
+}

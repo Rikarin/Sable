@@ -1,0 +1,145 @@
+module Compiler.SIL
+
+// A value made from a closure while compiling (#1664, SYNTAX.md §21): the
+// type's 'const init' run in the interpreter as the function around the
+// closure is lowered, given the values only the program has as carried ones
+// (SilInterpreterCarried.sb), and what it made written out with the
+// program's own values in their places.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+
+extension GivenParts {
+    mutating fn add(_ read: BoundFromExpression) {
+        for part in read.captured {
+            parts.append(part)
+            isClosure.append(false)
+        }
+
+        parts.append(read.function)
+        isClosure.append(true)
+    }
+
+    /// The parts of an operand of a chain: of a call that is run too, its
+    /// own; of a value the compiler works out, none.
+    mutating fn add(_ operand: BoundExpression) {
+        if let read = operand as? BoundFromExpression {
+            add(read)
+        } else if let call = operand as? BoundCall, ExpressionChain.isStep(call) {
+            if let receiver = call.receiver {
+                add(receiver)
+            }
+
+            for argument in call.arguments {
+                add(argument)
+            }
+        } else if let read = operand as? BoundFieldAccess, read.field.isConst, let receiver = read.receiver {
+            add(receiver)
+        } else if let conversion = operand as? BoundConversion, ExpressionChain.holds(conversion.operand) {
+            add(conversion.operand)
+        } else if !(operand is BoundTypeExpression), !CompileTimeRules.isKnown(operand) {
+            parts.append(operand)
+            isClosure.append(false)
+        }
+    }
+}
+
+extension FunctionLowering {
+    /// A value made from a closure. In the program, its type's 'const init'
+    /// is run now, and the value it gave is written; one no literal says, an
+    /// 'Expression' itself or one that keeps an object, is made as the
+    /// program runs, by the same code.
+    fn fromExpression(_ read: BoundFromExpression) -> SilValue? {
+        if generator.evaluation != none {
+            return makeFromExpression(read)
+        }
+
+        if !genericMetadata.isEmpty && (mentionsOpaqueHere(read.closure) || SilGen.mentions(sub(read.type), metadataParameters())) {
+            generator.report(.ERR_NotAnExpression, read.syntax.span, "this closure is read while compiling, and the function around it is compiled once for all types, so what it is made into is not known then")
+            failed = true
+            return none
+        }
+
+        var given = GivenParts()
+        given.add(read)
+        guard let tree = generator.compilation.treeOf(read.syntax) else {
+            return missing(read, "a closure read while compiling")
+        }
+
+        match generator.compute(read, given.parts, substitution, tree) {
+            case .Value(let value) => {
+                if let written = write(value, read.type, given, read) {
+                    return written
+                }
+            }
+            case .Reads(let index) => {
+                let name = (sub(read.type) as? NamedTypeSymbol)?.name ?? ""
+                let what = !given.isClosure[index] ? "this value is" : "what the closure gives is"
+                let at = !given.isClosure[index] ? read.captured[index].syntax : read.syntax
+                generator.addAnchored(.error(.ERR_CapturedRead, at.span, "\(what) known only when the program runs, so the 'const init' of '\(name)', which runs while compiling, can keep it and cannot read it"), at)
+            }
+            case .Failed(let why) => {
+                guard let diagnostic = why else {
+                    failed = true
+                    return none
+                }
+
+                generator.addAnchored(diagnostic, read.syntax)
+            }
+        }
+
+        return makeFromExpression(read)
+    }
+
+    /// The call of the type's 'const init', an error it throws a trap: in
+    /// compile-time evaluation, one that says where in the closure.
+    fn makeFromExpression(_ read: BoundFromExpression) -> SilValue? {
+        guard let call = read.made as? BoundCall, let thrown = call.function.thrownType, let errorType = lowerType(call.substitution.apply(thrown)) else {
+            return expression(read.made)
+        }
+
+        let handlerBlock = function.addBlock()
+        let error = handlerBlock.addArgument(errorType)
+        handlers.append(LoweringHandler(block: handlerBlock, type: errorType, scopes: scopes.count, temporaries: temporaries.count))
+        let value = expression(read.made)
+        handlers.removeLast()
+
+        let after = current
+        current = handlerBlock
+        if let evaluation = generator.evaluation {
+            let first = emit(IntegerLiteralInst(.int, evaluation.compileErrors.count))
+            let tree = generator.compilation.treeOf(read.syntax) ?? generator.compilation.syntaxTrees[0]
+            for place in read.places {
+                evaluation.compileErrors.append((site: place, tree: tree, code: .ERR_ExpressionError))
+            }
+
+            _ = emit(BuiltinInst(SilGen.expressionErrorBuiltin, .unit, [error, first]))
+        } else {
+            _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "a closure read while compiling could not be made into its type"))
+        }
+
+        jump(UnreachableInst())
+        current = after
+        return value
+    }
+
+    /// A call of a 'const fn' on a value made from a closure, or on what
+    /// another such call gives, 'orders.filter { … }.take(20)': all of it
+    /// computed now, where what it does lets that be. None where it does
+    /// not, as where it reads a value only the program has: the call is
+    /// then made as the program runs, on what is computed of it.
+    fn chain(_ call: BoundCall) -> SilValue? {
+        if generator.evaluation != none || !genericMetadata.isEmpty || !ExpressionChain.isStep(call) {
+            return none
+        }
+
+        var given = GivenParts()
+        given.add(call)
+        guard let tree = generator.compilation.treeOf(call.syntax), case .Value(let value) = generator.compute(call, given.parts, substitution, tree) else {
+            return none
+        }
+
+        return write(value, call.type, given, call)
+    }
+}

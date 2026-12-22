@@ -321,7 +321,7 @@ extension Binder {
         // A closure that names more or fewer parameters than the function
         // has is for an overload that has as many.
         if let closure = ClosureExpressionSyntax.cast(node) {
-            guard let function = type as? FunctionTypeSymbol else {
+            guard let function = Binder.closureType(type) else {
                 return false
             }
 
@@ -332,7 +332,7 @@ extension Binder {
         // A closure whose one line is a value its result type cannot be,
         // '{ .A(1) }' for a '() -> P' where P has no 'A', is for another.
         if let brace = BraceClosureExpressionSyntax.cast(node) {
-            guard let function = type as? FunctionTypeSymbol else {
+            guard let function = Binder.closureType(type) else {
                 return false
             }
 
@@ -433,7 +433,7 @@ extension Binder {
     }
 
     static fn takenBy(_ function: FunctionSymbol, _ slot: Int) -> FunctionTypeSymbol? {
-        return slot < function.parameters.count ? function.parameters[slot].type as? FunctionTypeSymbol : none
+        return slot < function.parameters.count ? Binder.closureType(function.parameters[slot].type) : none
     }
 
     /// Whether a closure's header says 'async', or its body awaits.
@@ -559,7 +559,7 @@ extension Binder {
         let target = (wanted as? OptionalTypeSymbol)?.underlyingType ?? wanted
         let node = Binder.unparenthesised(argument).node
         if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none {
-            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol {
+            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol, Binder.madeFrom(named) == none {
                 return "a closure"
             }
 
@@ -575,7 +575,7 @@ extension Binder {
         }
 
         if KeyPathExpressionSyntax.cast(node) != none {
-            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol, named.name != "KeyPath" {
+            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol, named.name != "KeyPath", Binder.madeFrom(named) == none {
                 return "a key path"
             }
 
@@ -1183,6 +1183,15 @@ extension Binder {
             if fitting.count == 1 {
                 return Binder.apply(fitting[0].functionType, group.substitution ?? TypeSubstitution.empty)
             }
+        }
+
+        // '(order: Order) in …' for a 'Condition<T>' made from a closure: a
+        // 'Condition<Order>', as far as the closure says.
+        if let function = argument.type as? FunctionTypeSymbol, let named = parameter as? NamedTypeSymbol, let pattern = Binder.madeFrom(named) {
+            let definition = named.originalDefinition
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            _ = TypeSubstitution.unify(Binder.madeFrom(definition) ?? pattern, function, definition.typeParameters, &map)
+            return definition.isGenericDefinition ? definition.construct(definition.typeParameters.map { map[$0] ?? ErrorTypeSymbol.instance }) : definition
         }
 
         // 'keep(compare)' for 'keep<F>(_ f: F)': the one function named says what F is.
@@ -2355,7 +2364,7 @@ extension Binder {
             guard let kind = conversion, !inconsistent else {
                 return reject(
                     "argument \(i + 1) is '\(arguments[i].type.toDisplayString())', "
-                    + "and '\(parameter.name)' takes '\(wanted.toDisplayString())'\(Binder.whyNotBoxed(arguments[i].type, wanted))"
+                    + "and '\(parameter.name)' takes '\(wanted.toDisplayString())'\(Binder.writtenClosureHint(arguments[i].type, wanted) ?? Binder.whyNotBoxed(arguments[i].type, wanted))"
                 )
             }
 

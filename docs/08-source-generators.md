@@ -524,6 +524,18 @@ function body, or add syntax. That is the point. `comptime` and `const fn`
 (SYNTAX.md §21) cover computing values at compile time, `@derive` covers the
 built-in conformances, and generators cover the rest.
 
+One thing a generator cannot do is see a closure in a body, which a library
+that translates closures, a query into SQL, needs. That is no macro either: a
+type that conforms to `FromExpression` is made from an ordinary closure by its
+own `const init`, which the compiler runs with what the closure says
+(SYNTAX.md §21.2). The closure is bound first, by the rules every closure is,
+and keeps its meaning and its type; the initialiser gets that as a value, and
+gives back a value of its type. It adds no syntax, changes no code, and names
+nothing at the call site. Its errors are at the part of the closure they are
+about. A generator writes declarations from declarations; a `FromExpression`
+type makes one value from one closure, and the two work together: a generator
+writes `Order`'s table and columns, which the initialiser then asks for.
+
 ## 8.11 Next
 
 - **`sable generate`**, which writes `target/generated/` without building, is a

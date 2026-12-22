@@ -381,6 +381,65 @@ public struct LlvmCompile {
         return (machine: machine, problem: "")
     }
 
+    /// The most the blocks a function's values are live across may come to,
+    /// added up, for LLVM to optimise it ('costsTooMuch').
+    static let mostWork: Int = 6_000_000
+
+    /// Whether optimising the function would take LLVM far longer than it
+    /// could be worth: its time grows with the values live across each of
+    /// its blocks. A thousand lines that each make a node, give it a closure
+    /// and add it to another, as a generator writes a page's view, are
+    /// 14,000 blocks with 2,000 slots live from their line to the end: 80
+    /// seconds and more, where one unoptimised takes 5 (#1408). Such a
+    /// function is compiled as at '-O0', what it calls as ever. One as large
+    /// whose values are each used in a few blocks, a switch of many cases,
+    /// is not one.
+    static fn costsTooMuch(_ n: LlvmNative, _ function: LlvmRef) -> Bool {
+        let c = n.c
+        var places: Dictionary<Int, Int> = [:]
+        var block = c.getFirstBasicBlock(function)
+        while !block.isNull {
+            places[block.address] = places.count
+            block = c.getNextBasicBlock(block)
+        }
+
+        // Of so few blocks none takes long.
+        if places.count < 1000 {
+            return false
+        }
+
+        // Each value from the block that makes it to the last that uses it,
+        // in the order the function is written.
+        var across = 0
+        var here = 0
+        block = c.getFirstBasicBlock(function)
+        while !block.isNull {
+            var instruction = c.getFirstInstruction(block)
+            while !instruction.isNull {
+                // A slot is live from its first use, not from where all
+                // are made.
+                let isSlot = !c.isAAllocaInst(instruction).isNull
+                var first = isSlot ? .max : here
+                var last = here
+                var use = c.getFirstUse(instruction)
+                while !use.isNull {
+                    let place = places[c.getInstructionParent(c.getUser(use)).address] ?? here
+                    first = first.min(other: place)
+                    last = last.max(other: place)
+                    use = c.getNextUse(use)
+                }
+
+                across += first < last ? last - first : 0
+                instruction = c.getNextInstruction(instruction)
+            }
+
+            here += 1
+            block = c.getNextBasicBlock(block)
+        }
+
+        return across > LlvmCompile.mostWork
+    }
+
     /// A unit's module made ready for the options' build: each function it
     /// defines given the processor where the runtime may be inlined into it
     /// (one with features of its own keeps them, before the target's), the
@@ -448,12 +507,11 @@ public struct LlvmCompile {
                     c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("uwtable"), 2))
                 }
 
-                if level.contains("optsize") {
-                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("optsize"), 0))
-                }
-
-                if level.contains("minsize") {
-                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("minsize"), 0))
+                // Not optimised at all, or for the size asked.
+                let unoptimised = options.optimise && LlvmCompile.costsTooMuch(n, function) && c.getEnumAttributeAtIndex(function, everything, n.kind("alwaysinline")).isNull
+                let marks = unoptimised ? ["noinline", "optnone"] : ["optsize", "minsize"].filter { level.contains($0) }
+                for mark in marks {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind(mark), 0))
                 }
 
                 for name in adding {

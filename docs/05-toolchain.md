@@ -1242,6 +1242,20 @@ The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
 | `s` | as `2` without loop versioning, which copies a loop for its fast path, or speculative devirtualisation, which copies a call for each guess |
 | `z` | as `s` without the inliner, which copies a callee into every caller |
 
+**Very large functions** (#1408), such as those a generator writes, are kept
+from taking a time that grows with the square of their size, or worse:
+
+- The ways out of a function of 1,000 SIL instructions or more share what
+  they end alike (`ShareCleanups`, the first of the ARC passes). Each `try`
+  has an error path that ends every local live there: a function of 200
+  lines `let a = try f()` had 20,000 releases on them, and now has 200.
+- A function whose values are live across more than 6,000,000 of its blocks,
+  added up (`LlvmCompile.mostWork`), is compiled as at `-O0` whatever the
+  level: LLVM's time grows with that sum. A thousand lines that each make a
+  node and a closure and add one to the other took LLVM more than 80
+  seconds; they take 5. No function of the compiler or the standard library
+  is one.
+
 An optimised program compiled package by package (`lto = "thin"`, the
 default, or off) runs the opt-level's passes on each unit: the inliner
 copies in what the unit has the body of — its own functions, and the

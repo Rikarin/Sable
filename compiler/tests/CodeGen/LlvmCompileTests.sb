@@ -344,6 +344,81 @@ fn anAppleTripleIsWrittenAsClangWritesIt(_ normalised: String, _ written: String
     expect(NativeTarget.asClangWritesIt(normalised) == written, NativeTarget.asClangWritesIt(normalised))
 }
 
+/// 'fn <name>()': 'blocks' blocks, each going on to the next, and 'slots'
+/// slots, where it starts, each used there and in the last block, or in
+/// one alone where 'near'.
+fn wideFunction(_ n: LlvmNative, _ name: String, blocks: Int, slots: Int, near: Bool = false, always: Bool = false) {
+    let c = n.c
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, c.functionType(n.void, n.list([]), 0, 0)) }
+    if always {
+        c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.AlwaysInline))
+    }
+
+    let builder = c.createBuilderInContext(n.context)
+    let made = (0..<blocks).map({ _ in
+        "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    }).toArray()
+    for block in made {
+        c.appendExistingBasicBlock(function, block)
+    }
+
+    c.positionBuilderAtEnd(builder, made[0])
+    let held = (0..<slots).map({ _ in
+        "".withCString { c.buildAlloca(builder, n.i64, $0.pointer) }
+    }).toArray()
+    for i in 0..<blocks {
+        c.positionBuilderAtEnd(builder, made[i])
+        if near || i == 0 || i == blocks - 1 {
+            for k in 0..<slots where !near || k % blocks == i {
+                _ = c.buildStore(builder, c.constInt(n.i64, 0, 0), held[k])
+            }
+        }
+
+        if i + 1 < blocks {
+            _ = c.buildBr(builder, made[i + 1])
+        }
+    }
+
+    _ = c.buildRetVoid(builder)
+    c.disposeBuilder(builder)
+}
+
+/// A function whose optimising would take LLVM minutes, by its slots and
+/// the blocks each is used across, is compiled unoptimised in an optimised
+/// build; one long alone, one with as many slots and no blocks, or whose
+/// slots are each used in one, is optimised, and one LLVM must inline is
+/// left as it is (#1408).
+@test(arguments: [("2", true), ("s", true), ("z", true), ("0", false)])
+fn aFunctionLlvmWouldTakeMinutesOverIsNotOptimised(_ level: String, _ marked: Bool) throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.optLevel = level
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.targetOrHost, name: "program")
+    wideFunction(n, "both", blocks: 4000, slots: 4000)
+    wideFunction(n, "long", blocks: 4000, slots: 10)
+    wideFunction(n, "wide", blocks: 10, slots: 4000)
+    wideFunction(n, "near", blocks: 4000, slots: 4000, near: true)
+    wideFunction(n, "inlined", blocks: 4000, slots: 4000, always: true)
+    let path = Path.join("\(root.path)", "program.ll")
+    let printed = LlvmCompile.compile(EmittedIr(n), path, options, unit: "program", as: .Text)
+    require(printed.succeeded, printed.output)
+    let lines = try File.readLines(path)
+    var unoptimised: String[] = []
+    let groups = lines.filter { $0.hasPrefix("attributes #") && $0.contains(" optnone") }.map { String($0.split(" ")[1]) }
+    for line in lines where line.hasPrefix("define ") {
+        if groups.contains(where: { line.contains("\($0) ") }) {
+            unoptimised.append(String(String(line.split("@")[1]).split("(")[0]))
+        }
+    }
+
+    expect(unoptimised == (marked ? ["both"] : []), "\(unoptimised)")
+}
+
 /// A function of 64 KB of frame, which hands its frame to 'use' (so that
 /// the frame stays), its stack probed as "probe-stack" says.
 fn bigFrame(_ n: LlvmNative, _ name: String, probe: String) {

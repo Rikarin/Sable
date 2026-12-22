@@ -316,33 +316,53 @@ final class KeptUses {
         uses.redirect(from, to)
     }
 
-    /// Whether the block's instructions, and what each uses, are those known.
-    fn unchanged(_ b: Int, _ block: SilBlock) -> Bool {
-        let count = block.instructions.count
-        if known[b].count != count {
+    /// Whether the instruction is the one known there, using what it did.
+    static fn same(_ known: (instruction: SilInstruction, operands: SilValue[]), _ instruction: SilInstruction) -> Bool {
+        if known.instruction !== instruction || known.operands.count != instruction.operandList.count {
             return false
         }
 
-        for i in 0..<count {
-            let instruction = block.instructions[i]
-            if known[b][i].instruction !== instruction || known[b][i].operands.count != instruction.operandList.count {
+        for k in 0..<known.operands.count {
+            if known.operands[k] !== instruction.operandList[k] {
                 return false
-            }
-
-            for k in 0..<instruction.operandList.count {
-                if known[b][i].operands[k] !== instruction.operandList[k] {
-                    return false
-                }
             }
         }
 
         return true
     }
 
-    /// Finds the uses of the blocks changed since they were last known
-    /// again; the place of the first of those blocks, or how many blocks
-    /// there are where none has.
-    fn refresh() -> Int {
+    /// The instructions of the block that are not those known, between the
+    /// first and the last of them: from 'first', to 'was' of those known and
+    /// to 'now' of the block's own. None where all are.
+    fn window(_ b: Int, _ block: SilBlock) -> (first: Int, was: Int, now: Int)? {
+        var was = known[b].count
+        var now = block.instructions.count
+        let both = was.min(other: now)
+        var first = 0
+        while first < both && KeptUses.same(known[b][first], block.instructions[first]) {
+            first += 1
+        }
+
+        if first == was && first == now {
+            return none
+        }
+
+        while was > first && now > first && KeptUses.same(known[b][was - 1], block.instructions[now - 1]) {
+            was -= 1
+            now -= 1
+        }
+
+        return (first: first, was: was, now: now)
+    }
+
+    /// Finds the uses of what changed in the blocks touched since they were
+    /// last known again: only the instructions between the first and the
+    /// last changed in each are counted again, so that a change to a block
+    /// of thousands costs what it changed (#1408), but for telling where
+    /// that is. The place of the first of those blocks, or how many blocks
+    /// there are where none has changed, and in it that of the first
+    /// instruction changed.
+    fn refresh() -> (block: Int, instruction: Int) {
         var touchedAt: Int[] = []
         for block in touched {
             touchedAt.append(position[block]!)
@@ -350,33 +370,35 @@ final class KeptUses {
 
         touched = Set()
         touchedAt.sort()
-        var changed: Int[] = []
+        var changed: (block: Int, first: Int, was: Int, now: Int)[] = []
         for b in touchedAt {
-            work += known[b].count + 1
-            if !unchanged(b, function.blocks[b]) {
-                changed.append(b)
+            work += 1
+            if let (first, was, now) = window(b, function.blocks[b]) {
+                changed.append((block: b, first: first, was: was, now: now))
             }
         }
 
         if checked {
             for b in 0..<function.blocks.count {
-                if !unchanged(b, function.blocks[b]) && !changed.contains(b) {
+                if window(b, function.blocks[b]) != none && !changed.contains(where: { $0.block == b }) {
                     fatalError("forward-copies changed block \(b) of \(function.name) and did not say so")
                 }
             }
         }
 
         if changed.isEmpty {
-            return function.blocks.count
+            return (block: function.blocks.count, instruction: 0)
         }
 
-        // Each value's users in those blocks, as they were and as they are,
-        // in order.
+        // Each value's users among those, as they were and as they are, in
+        // order.
         var gone: Dictionary<SilInstruction, Int> = [:]
         var before: Dictionary<SilValue, SilInstruction[]> = [:]
         var values: SilValue[] = []
-        for b in changed {
-            for (instruction, operands) in known[b] {
+        for (b, first, was, _) in changed {
+            work += was - first
+            for i in first..<was {
+                let (instruction, operands) = known[b][i]
                 gone[instruction] = b
                 for operand in operands {
                     if before[operand] == none {
@@ -391,11 +413,13 @@ final class KeptUses {
         }
 
         var found: Dictionary<SilValue, SilInstruction[]> = [:]
-        for b in changed {
-            known[b] = KeptUses.listed(function.blocks[b])
-            work += known[b].count
-            for (instruction, operands) in known[b] {
-                for operand in operands {
+        for (b, first, was, now) in changed {
+            work += now - first
+            var listed: (instruction: SilInstruction, operands: SilValue[])[] = []
+            for i in first..<now {
+                let instruction = function.blocks[b].instructions[i]
+                listed.append((instruction: instruction, operands: instruction.operandList))
+                for operand in instruction.operandList {
                     if before[operand] == none && found[operand] == none {
                         values.append(operand)
                     }
@@ -405,11 +429,14 @@ final class KeptUses {
                     }
                 }
             }
+
+            known[b].replaceSubrange(first..<was, with: listed)
         }
 
         // A value used there as it was, by the same instructions in the
         // same blocks, keeps its uses; another's uses elsewhere stay, all in
         // the order of the blocks.
+        var above: Dictionary<Int, Set<SilInstruction>> = [:]
         for value in values {
             let users = found[value] ?? []
             if let was = before[value], was.count == users.count, (0..<was.count).allSatisfy({ i in was[i] === users[i] && gone[was[i]]! == position[users[i].block!]! }) {
@@ -426,7 +453,12 @@ final class KeptUses {
                 }
 
                 let at = position[user.block!]!
-                while next < users.count && position[users[next].block!]! < at {
+                while next < users.count {
+                    let place = position[users[next].block!]!
+                    if place > at || place == at && isAbove(user, at, changed, &above) {
+                        break
+                    }
+
                     merged.append(users[next])
                     next += 1
                 }
@@ -442,7 +474,25 @@ final class KeptUses {
             uses.uses[value] = merged.isEmpty ? none : merged
         }
 
-        return changed[0]
+        return (block: changed[0].block, instruction: changed[0].first)
+    }
+
+    /// Whether the instruction, one of the block's that did not change, is
+    /// before those that did. 'above' has the blocks' it was asked of.
+    fn isAbove(_ user: SilInstruction, _ b: Int, _ changed: (block: Int, first: Int, was: Int, now: Int)[], _ above: inout Dictionary<Int, Set<SilInstruction>>) -> Bool {
+        if above[b] == none {
+            var before = Set<SilInstruction>()
+            if let window = changed.first(where: { $0.block == b }) {
+                work += window.first
+                for i in 0..<window.first {
+                    before.insert(known[b][i].instruction)
+                }
+            }
+
+            above[b] = before
+        }
+
+        return above[b]!.contains(user)
     }
 }
 
@@ -1690,9 +1740,9 @@ public final class ForwardCopies: SilFunctionPass {
     }
 
     /// Each rewrite is made as soon as it is found, and may let another be
-    /// made in an earlier block: the blocks are gone over again from the
-    /// first it changed, and then from the function's first, until none is
-    /// found. Nothing here adds a block or changes an edge.
+    /// made before it: the instructions are gone over again from the first
+    /// it changed, and then from the function's first, until none is found.
+    /// Nothing here adds a block or changes an edge.
     public fn run(_ function: SilFunction) {
         _ = ForwardCopies.forward(function)
     }
@@ -1702,6 +1752,8 @@ public final class ForwardCopies: SilFunctionPass {
         let uses = KeptUses(function)
         let flow = Flow(function)
         var b = 0
+        // Where in the block to look on from.
+        var start = 0
         var changed = false
         while true {
             if b == function.blocks.count {
@@ -1714,13 +1766,21 @@ public final class ForwardCopies: SilFunctionPass {
                 continue
             }
 
-            if ForwardCopies.rewrite(function, function.blocks[b], uses, flow) {
-                // A rewrite changes its own block, and says which others it touched.
-                uses.touch(function.blocks[b])
-                changed = true
-                b = b.min(other: uses.refresh())
-            } else {
+            guard let at = ForwardCopies.rewrite(function, function.blocks[b], from: start, uses, flow) else {
                 b += 1
+                start = 0
+                continue
+            }
+
+            // A rewrite changes its own block, and says which others it touched.
+            uses.touch(function.blocks[b])
+            changed = true
+            let (block, instruction) = uses.refresh()
+            if block < b {
+                b = block
+                start = instruction
+            } else {
+                start = block == b ? instruction.min(other: at) : at
             }
         }
     }
@@ -1736,24 +1796,26 @@ public final class ForwardCopies: SilFunctionPass {
         }
     }
 
-    /// Makes the first rewrite found in the block; whether there was one.
-    static fn rewrite(_ function: SilFunction, _ block: SilBlock, _ uses: KeptUses, _ flow: Flow) -> Bool {
-        var i = 0
+    /// Makes the first rewrite found in the block from 'start' on; where, if
+    /// there was one.
+    static fn rewrite(_ function: SilFunction, _ block: SilBlock, from start: Int, _ uses: KeptUses, _ flow: Flow) -> Int? {
+        var i = start
         while i < block.instructions.count {
+            uses.work += 1
             let instruction = block.instructions[i]
             if let load = instruction as? LoadInst, load.kind == .Copy, load.address is AllocStackInst,
                 ForwardCopies.tryTake(block, i, load, uses) || ForwardCopies.tryMoveToConsumer(function, block, i, load, uses) {
-                return true
+                return i
             }
 
             if let load = instruction as? LoadInst, load.kind == .Take, load.address is AllocStackInst, ForwardCopies.tryStoredThenTaken(block, i, load, uses) {
-                return true
+                return i
             }
 
             if let read = instruction as? BuiltinInst, read.name == "array_get", !read.type.isTrivial {
                 if ForwardCopies.tryBorrowedElement(block, i, read, uses) || ForwardCopies.tryBorrowedElementAcrossSwitch(function, block, i, read, uses)
                     || ForwardCopies.tryElementOfHeldArray(function, block, i, read, uses) {
-                    return true
+                    return i
                 }
 
                 i += 1
@@ -1761,12 +1823,12 @@ public final class ForwardCopies: SilFunctionPass {
             }
 
             if let made = instruction as? StructInst, ForwardCopies.tryTakeApart(block, made, uses) || ForwardCopies.tryLendStruct(block, made, uses) {
-                return true
+                return i
             }
 
             if let unsafeRead = instruction as? StrongCopyUnownedValueInst, !unsafeRead.borrowed, let storage = unsafeRead.value.type as? UnownedStorageType, storage.isUnsafe,
                 ForwardCopies.tryBorrowedUnsafeRead(block, i, unsafeRead, uses) {
-                return true
+                return i
             }
 
             guard let copy = instruction as? CopyValueInst else {
@@ -1776,13 +1838,13 @@ public final class ForwardCopies: SilFunctionPass {
 
             if ForwardCopies.tryBorrowedCopy(block, i, copy, uses) || ForwardCopies.tryOutlivingCopy(block, i, copy, uses)
                 || ForwardCopies.tryOutlivingProjection(block, i, copy, uses) || ForwardCopies.tryHandOver(copy, uses, flow) {
-                return true
+                return i
             }
 
             i += 1
         }
 
-        return false
+        return none
     }
 
     /// An object read out of an 'unowned(unsafe)' reference only to be

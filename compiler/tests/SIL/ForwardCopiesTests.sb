@@ -85,3 +85,72 @@ fn theCopiesOfManyLinesAreForwardedInWorkThatGrowsWithThem() {
 
     expect(work[1] < 5 * work[0], "\(work)")
 }
+
+/// A function, 'f', of 'n' of the same lines with no branch between: one
+/// block, as a program's calls in a row are.
+fn row(_ n: Int) -> SilModule {
+    var text = """
+        sil_class Holder { text: $String }
+
+        sil @use : $(Holder, Int) -> Int {
+        bb0(%0 : $Holder, %1 : $Int):
+          return %1
+        }
+
+        sil @f : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = function_ref @use : $(Holder, Int) -> Int
+
+        """
+    var value = 2
+    for _ in 0..<n {
+        let v = value
+        text += """
+              %\(v) = string_literal "line"
+              %\(v + 1) = alloc_ref $Holder
+              %\(v + 2) = ref_element_addr %\(v + 1), #text
+              %\(v + 3) = copy_value %\(v)
+              store %\(v + 3) to [init] %\(v + 2)
+              destroy_value %\(v)
+              %\(v + 4) = apply %1(%\(v + 1), %0) : $Int
+              destroy_value %\(v + 1)
+
+            """
+        value += 5
+    }
+
+    return passInput(text + "  return %0\n}\n")
+}
+
+// Each rewrite had its whole block looked at again, from its start, and all
+// its uses found again: a function of a thousand calls in a row took
+// minutes (#1408).
+@test
+fn theCopiesOfOneLongBlockAreForwardedInWorkThatGrowsWithIt() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = row(n)
+        let function = require(silModule.find("f"))
+        let uses = ForwardCopies.forward(function)
+        work.append(uses.work)
+        expect(count(function, { $0 is CopyValueInst }) == 0, SilPrinter.print(silModule))
+        expect(count(function, { $0 is DestroyValueInst }) == n)
+        let counted = Uses(function)
+        var wrong = 0
+        for instruction in instructions(function) {
+            for value in instruction.operands {
+                let kept = uses.of(value)
+                let found = counted.of(value)
+                if kept.count != found.count || (0..<found.count).contains(where: { kept[$0] !== found[$0] }) {
+                    wrong += 1
+                }
+            }
+        }
+
+        expect(wrong == 0)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    // The one value all share, the callee, is merged again for none.
+    expect(work[1] < 5 * work[0], "\(work)")
+}

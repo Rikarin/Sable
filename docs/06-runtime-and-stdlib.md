@@ -4543,6 +4543,11 @@ the query layer, `sable-db`, which no driver is part of.
   any clock; a ping before lending where asked (`PoolOptions`, which reads
   ADO.NET's `Max Pool Size`, `Connection Idle Lifetime`, `Connection
   Lifetime` keys); `clear()` (`ClearPool`) and `drain()`.
+- **A connection string is redacted by what is harmless.**
+  `ConnectionString.redacted()` shows the values of the keys it knows to say
+  where, who and how, and hides every other, as a driver may name a secret
+  anything. A configuration's view, whose keys are the program's own, can
+  only hide by a list of what looks secret (`ConfigurationPath.isSecret`).
 - **A test driver is in the module.** `TestDriver` is scripted, in memory:
   rows and counts for SQL, failures (at once or after so many rows, of
   connecting, of a prepare), statements held until released or cancelled,

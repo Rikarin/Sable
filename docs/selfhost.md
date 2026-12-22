@@ -1983,8 +1983,8 @@ them (45%), emit 29 s and clang 139 s.
    loop, before the next unit started, and the workspace's units only after
    all of them were lowered, in lock-step batches of `-j` that waited for
    the slowest of each. *Done:* each unit's IR goes to clang as soon as it
-   is emitted, on a thread of its own, at most `-j` at once (`ClangPool`,
-   compiler/src/Driver/Build/ClangPool.sb), while the next unit is lowered;
+   is emitted, on a thread of its own, at most `-j` at once (`CodegenPool`,
+   compiler/src/Driver/Build/CodegenPool.sb), while the next unit is lowered;
    the build waits only for the clangs still running when the last unit is
    emitted, and each unit's IR is freed once its clang is done. What each
    gave is read in the order the units were handed over, and the link's

@@ -58,7 +58,9 @@ runs. Statements at the top level of any other file, or of a library, are
 refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 
 Every command also takes, before or after its name: `-q` (no status lines),
-`-v` (also the commands run, and why a build fell back to the whole program),
+`-v` (also what a build is doing, step by step, the commands run, and why a
+build fell back to the whole program: "What a build is doing" below; `-vv`,
+each file and each body too),
 `--color auto|always|never` (`auto` honours `NO_COLOR`), `--message-format
 human|json` (json: every line on standard output one JSON object — each
 diagnostic, status line and line of the command's own output — for editors
@@ -98,7 +100,10 @@ given another meaning is, and is said in the release's notes. The types:
 | `diagnostic` | any command | `severity` (`error`, `warning`, `info`, `note`), `code` (`S1234`, or null for one of the toolchain's own), `message`, `file`, `line`, `column`, and for the compiler's, `endLine`, `endColumn`, `related` (`[{file, line, column, endLine, endColumn, message}]`, the other places in its file it is about) and `fixes` (`[{title, edits: [{line, column, endLine, endColumn, text}]}]`, the changes that answer it, in its file); `rendered`, the text a person reads. Lines and columns from 1, columns in UTF-16 units, the end past the last character |
 | `message` | any command | `text`: a status line (`Compiling`, `Finished`) or a note |
 | `output` | any command | `text`: a line of a command's own output that has no shape of its own |
-| `progress` | `build`, `check`, `toolchain install` | `what` (`build`, `check`, `download <file>`), `done`, `total` (null where not known), and for `build`, `unit`, the one being compiled; units of a build, members checked, bytes downloaded |
+| `progress` | `build`, `run`, `test`, `bench`, `check`, `toolchain install` | `what` (`build`, `check`, `download <file>`), `done`, `total` (null where not known yet), of the whole: a build's steps, members checked, bytes downloaded; but for a download, what it is on: `unit` (or the package), `phase` (a step's name; both null between steps), and where the phase counts something, `phaseDone`, `phaseTotal` (null where not known) and `counts` (`files`, `bodies`, `functions`, `objects`) |
+| `step` | as `progress` | `step`, `id` (the same in each object of the one step), `state` (`start`, `running`, `end`, `stopped`; `on` with `-vv`), `package`, `unit` (or null), what it counts: `counts`, `done`, `total` (or null); for `codegen`, `threads` of `jobs`; `on`, `milliseconds`, `bytes` |
+| `cache` | as `progress` | `package`, `unit` (or null), `hit`, `key`, and for a miss `against` (the key of the entry it is compared with, or null), `changed` (`[{field, name, was, now}]`, each null where there is none) and `reason` (or null) |
+| `timings` | `build --timings`, `check --timings` | `phases` (`[{name, milliseconds, processorMilliseconds, peakBytes}]`), `counts` (`[{name, count}]`), `units` (`[{package, unit, milliseconds, steps}]`, `steps` an object of each step's milliseconds), `peakBytes` |
 | `artifact` | `build`, `run` | `kind` (`executable`, `library`), `package`, `name`, `path` (whole), `profile`: what a build made, for an editor to run or debug |
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
@@ -170,9 +175,80 @@ machine the workspace is built on, never whatever executable of that name a
 `PATH` happens to reach first. A command meant for every workspace is
 installed with `sable install`; one a workspace needs is one of its tools.
 
+**What a build is doing** (#1416, #1418). `sable build`, `run`, `test`,
+`bench` and `check` keep one record of what they do
+(compiler/src/Driver/Build/BuildSteps.sb): the steps begun and ended, what
+was looked for in a cache, and how many of the build's steps are done. The
+progress line, `-v`, `--timings` and JSON messages are what it is shown as.
+
+A step is one of `resolve` (packages and their versions), `generate`
+(source generators), `parse`, `bind` (declarations and signatures), `check`
+(bodies), `lint`, `sil` (lowering), `passes`, `emit` (LLVM IR), `codegen`
+(LLVM IR to objects, by the LLVM in the compiler, or for an optimised
+program compiled whole, its link too), `archive`, `runtime` and `link`, of
+a package or of one unit of it. With `-v` each says as it begins and as it
+ends, on standard error, with what it counts, for `codegen` on how many
+threads of those `-j` allows, and how long it took; a step still running
+says so every 30 seconds, with how far it is and what it is on:
+
+```
+       cache lib app-0.1.0 dev: miss (source src/scene.sb 258e545a → 05d0691a; against 3494ec9b)
+       check app: 884 bodies …
+       check app: 884 bodies, 1.20 s
+     codegen lib app-0.1.0: 12 objects on 10 of 10 threads …
+             … still going after 30 s: codegen lib app-0.1.0, 3 of 12 objects, on lib app-0.1.0 src/scene.sb
+     codegen lib app-0.1.0: 12 objects on 10 of 10 threads, 41.0 s
+        link bin app/app: 1604 objects, 206.0 MB, 0.90 s
+```
+
+Each unit, the program, a member checked, a library of the shared build
+cache and the runtime is looked for before it is made: a hit, or a miss
+with what of its key changed since the entry it is compared with was made.
+That is the last one of the same name in the workspace, or in the shared
+cache the entry of the same package that differs in the least. The fields
+are the key's: `source` of a file, `compiler`, `profile`, `target`, a
+`setting`, `dependency`, `conformances` (which types conform to what in the
+other units), `declarations` (those of other units it sees), an option of a
+library. Where the key is the same, the reason it was made again is said.
+`-vv` says each file as it is parsed and each function as it is checked and
+lowered. What the compiler runs besides (the system's clang, an archiver, a
+linker) is written with its command line (`Running`).
+
+With `--message-format json` the same are objects, whatever the verbosity
+(`-vv`'s only with it). A `progress` is written as each step begins, as each
+step of the whole is done, and every half second while one runs, where it
+says something new; `done`
+never passes `total`, which grows where a second program turns out to need
+more. A step's, from its start to its end, and a progress:
+
+```
+{"type":"step","step":"codegen","id":1,"state":"start","package":"app","unit":"lib app-0.1.0","counts":"objects","total":12,"threads":10,"jobs":10}
+{"type":"step","step":"codegen","id":1,"state":"running","package":"app","unit":"lib app-0.1.0","counts":"objects","done":3,"total":12,"threads":10,"jobs":10,"on":"lib app-0.1.0 src/scene.sb","milliseconds":30000}
+{"type":"step","step":"codegen","id":1,"state":"end","package":"app","unit":"lib app-0.1.0","counts":"objects","done":12,"total":12,"threads":10,"jobs":10,"milliseconds":41000}
+{"type":"progress","what":"build","done":0,"total":4,"unit":"app","phase":"check","phaseDone":312,"phaseTotal":884,"counts":"bodies"}
+```
+
+a look into a cache:
+
+```
+{"type":"cache","package":"app","unit":"lib app-0.1.0","hit":true,"key":"05d0691a"}
+{"type":"cache","package":"app","unit":"bin app/app","hit":false,"key":"05d0691a","against":"3494ec9b","changed":[{"field":"source","name":"src/main.sb","was":"258e545a","now":"582c18d3"}],"reason":null}
+```
+
+and `--timings`, whose table is one object (#1354):
+
+```
+{"type":"timings","phases":[{"name":"parse","milliseconds":41.2,"processorMilliseconds":156.3,"peakBytes":104857600}],"counts":[{"name":"units compiled","count":2}],"units":[{"package":"app","unit":"lib app-0.1.0","milliseconds":9.1,"steps":{"sil":3.0,"codegen":6.1}}],"peakBytes":209715200}
+```
+
+A unit's time is the sum of its steps', and of `codegen` that of its
+objects, each on its thread: more than what passed, where they ran at once.
+
 Where standard error is a terminal, `sable build` draws a progress line
-while units compile (`Building [====>   ] 14/31 Sable.Collections, clang
-4`: the program's checking and each unit a step) and `sable test` one while
+while it works (`Building [====>   ] 14/31 lib app-0.1.0, codegen 4`: the
+program's checking, each unit compiled, however many objects it is, and the
+link a step; `codegen 4`, how many objects are compiled at once beside what
+is named) and `sable test` one while
 tests run (`Testing [====>   ] 812/1203 806 passed, 2 failed`), with
 Sable.CommandLine's `ProgressBar` (#711). What is written meanwhile goes
 above it, a failed test's report as soon as it fails, and a test run's

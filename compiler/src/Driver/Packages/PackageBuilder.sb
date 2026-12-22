@@ -350,6 +350,28 @@ struct PackageBuilder {
         return .Full
     }
 
+    /// What a workspace is called: its package, or the directory of one of
+    /// several.
+    static fn nameOf(_ workspace: Workspace) -> String {
+        return workspace.members.count == 1 ? workspace.members[0].name : Path.fileName(workspace.root)
+    }
+
+    /// How many programs a build of the members makes: each binary asked
+    /// for, a native library, or a library only checked.
+    static fn programs(_ members: LocalPackage[], _ request: BuildRequest) -> Int {
+        var count = 0
+        for member in members {
+            let bins = member.bins.count(where: { request.bin == none || $0.name == request.bin })
+            let isNative = request.bin == none && !request.binariesOnly && member.manifest.libKind != none && member.libraryFile != none
+            count += bins + (isNative ? 1 : 0)
+            if bins == 0 && !isNative && request.bin == none {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
     /// 'sable build': every binary of the selected members (or the one
     /// 'request.bin' names), to 'target/<profile>/'; a member with only a
     /// library is type-checked. None means it failed.
@@ -357,9 +379,15 @@ struct PackageBuilder {
         let request = try PackageBuilder.withMinimumOs(workspace, given)
         let clock = Stopwatch(clock: MonotonicClock())
         let timings = request.timings ? BuildTimings() : none
-        let resolving = BuildTimings.start(timings)
+        let steps = BuildSteps.current
+        steps.start()
+        defer {
+            steps.finish()
+        }
+
+        let resolving = steps.begin(.Resolve, of: PackageBuilder.nameOf(workspace))
         let graph = try PackageBuilder.resolve(workspace, request)
-        BuildTimings.end(timings, "resolve", resolving)
+        resolving.end(timings, "resolve")
         let profile = try workspace.rootManifest.profileNamed(request.profile)
 
         // Another machine's build goes to target/<triple>/<profile>/, as
@@ -389,7 +417,10 @@ struct PackageBuilder {
         }
 
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
-        for member in try PackageBuilder.selected(workspace, request.packageNames) {
+        let selected = try PackageBuilder.selected(workspace, request.packageNames)
+        steps.expect(PackageBuilder.programs(selected, request))
+        for member in selected {
+            steps.of(member.name)
             var bins: BinTarget[] = []
             for bin in member.bins {
                 if request.bin == none || bin.name == request.bin {
@@ -445,11 +476,18 @@ struct PackageBuilder {
             if bins.isEmpty {
                 // Type-checked: the library's files, as a program with no
                 // entry point.
+                let plan = steps.program()
+                defer {
+                    plan.close()
+                }
+
                 let trees = try PackageBuilder.program(graph, member.name, none, generated, optimise: !profile.debugAssertions, target: request.target)
                 if trees.isEmpty {
                     continue
                 }
 
+                // Checked, and that is all.
+                plan.add(0)
                 let (diagnosed, warnings) = Pipeline.diagnose(trees)
                 PackageBuilder.report(warnings)
                 if !diagnosed.isEmpty {
@@ -503,6 +541,7 @@ struct PackageBuilder {
             throw PackageError("no binary called '\(wanted)'")
         }
 
+        steps.finish()
         let settings = (profile.optimise ? "optimised" : "unoptimised") + (profile.debug ? " + debuginfo" : "")
         GlobalOptions.status("    Finished `\(profile.name)` profile [\(settings)] target(s) in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s")
         if let measured = timings {

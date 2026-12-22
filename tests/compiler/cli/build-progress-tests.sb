@@ -1,0 +1,126 @@
+// What a build says it is doing (docs/05 §5.1, "What a build is doing"): with
+// '-v' a line as each step begins and ends and each cache is asked (#1416),
+// with '--message-format json' an object of each and how far the whole is
+// (#1418, #1415), and '--timings' as one (#1354). Units are compiled beside each other, so 'said.py' sorts the
+// lines; it leaves out the times, the keys and the steps of the standard
+// library and the runtime, which the user's cache may have.
+//=== verbose-says-each-step-and-why-a-unit-is-compiled
+//@ steps
+$ {python} -I said.py lines {sable} build -v
+$ {python} -I said.py lines {sable} build -v
+write util/src/lib.sb "module Util\n\npublic fn twice(_ n: Int) -> Int => n + n\n"
+$ {python} -I said.py lines {sable} build -v
+write util/src/lib.sb "module Util\n\npublic fn twice(_ n: Int) -> Int => 2 * n\n"
+$ {python} -I said.py bodies {sable} build -vv
+write util/src/lib.sb "module Util\n\npublic fn twice(_ n: Int) -> Int => n * 2\n"
+sable build -q
+//--- said.py
+import json, re, subprocess, sys
+
+mode, command = sys.argv[1], sys.argv[2:]
+sys.stdout.reconfigure(encoding="utf-8")
+run = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+
+def norm(line):
+    line = re.sub(r"\b[0-9a-f]{8}\b", "<key>", line.replace("\\", "/"))
+    line = re.sub(r"\d+(\.\d+)? s$", "<time>", line)
+    line = re.sub(r"[\d.]+ (kB|MB)", "<size>", line)
+    line = re.sub(r"\bapp\.exe\b", "app", line)
+    line = re.sub(r"\d+ (files|bodies|functions|objects|passes|parts)", r"<n> \1", line)
+    return re.sub(r"on \d+ of \d+ threads?", "on <threads>", line)
+
+def theirs(package, unit):
+    return not (package.startswith("sable-") or unit == "std")
+
+if mode == "lines":
+    # A step's two lines; a cache's one.
+    begun = re.compile(r"^ *(check|sil|codegen|link|cache) .*\b(app|util)\b")
+    print("\n".join(sorted({norm(l.strip()) for l in run.stderr.splitlines() if begun.match(l)})))
+elif mode == "bodies":
+    each = re.compile(r"^ *(parse|check|sil) .*: [A-Za-z/.]+$")
+    print("\n".join(sorted({norm(l.strip()) for l in run.stderr.splitlines() if each.match(l)})))
+else:
+    said = [json.loads(line) for line in run.stdout.splitlines()]
+    last, over, begun, order = None, 0, {}, []
+    for each in said:
+        kind = each.get("type")
+        if kind == "progress":
+            if each["total"] is not None:
+                over += each["done"] > each["total"]
+                last = each
+            if each.get("phaseTotal") is not None:
+                over += each["phaseDone"] > each["phaseTotal"]
+        elif kind == "step":
+            if each["state"] == "start":
+                begun[each["id"]] = each
+                order.append(each["step"])
+            elif each["state"] == "end":
+                begun.pop(each["id"])
+    if mode == "json":
+        print("first:", said[0]["type"], said[0].get("step"), said[0].get("state"))
+        print("done past a total:", over)
+        print("last progress, of all:", last["what"], last["done"] == last["total"])
+        print("steps not ended:", len(begun))
+        print("in order:", [s for i, s in enumerate(order) if s in ("bind", "check") and s not in order[:i]])
+    elif mode == "timings":
+        for each in said:
+            if each["type"] == "timings":
+                print(sorted(each), sorted(each["phases"][0]), sorted(each["counts"][0]) if each["counts"] else [])
+                for unit in each["units"]:
+                    if theirs(unit["package"], unit["unit"]):
+                        print(unit["package"], unit["unit"], unit["milliseconds"] > 0, sum(unit["steps"].values()) > 0)
+if run.returncode:
+    print("exit", run.returncode)
+//--- workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["app", "util"] }
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("util", "../util")],
+}
+//--- app/src/main.sb
+module Main
+
+import Util
+
+fn main() {
+    print(twice(4))
+}
+//--- app/tests/app.sb
+module AppTests
+
+import Sable.Testing
+import Util
+
+@test
+fn doubles() {
+    expect(twice(2) == 4)
+}
+//--- util/package.sb
+import Sable.Build
+
+let manifest = Package { name: "util", version: "0.1.0" }
+//--- util/src/lib.sb
+module Util
+
+public fn twice(_ n: Int) -> Int => n * 2
+//=== a-build-as-json-objects
+//@ steps
+//@ source: verbose-says-each-step-and-why-a-unit-is-compiled
+// Done never passes its total, and is it at the end; the bodies of a
+// program are said to be checked before they are.
+$ {python} -I said.py json {sable} --message-format json build
+$ {python} -I said.py json {sable} --message-format json check
+//=== a-library-alone-says-how-far-it-is
+//@ steps
+//@ source: verbose-says-each-step-and-why-a-unit-is-compiled
+$ {python} -I said.py json {sable} --message-format json build -p util
+//=== the-timings-are-one-object
+//@ steps
+//@ source: verbose-says-each-step-and-why-a-unit-is-compiled
+$ {python} -I said.py timings {sable} --message-format json build --timings

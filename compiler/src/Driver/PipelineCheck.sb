@@ -99,9 +99,9 @@ extension Pipeline {
         let standard = Library.forProgram(program, program[0].options)
         files.append(contentsOf: standard)
         BuildTimings.end(timings, "library source", started)
-        started = BuildTimings.start(timings)
-        SourceFile.parseAll(files)
-        BuildTimings.end(timings, "parse", started)
+        let parsing = BuildSteps.current.begin(.Parse, counts: "files", total: files.count)
+        SourceFile.parseAll(files, meter: parsing.meter)
+        parsing.end(timings, "parse")
         let aside = LintsAside.start(whole, files, program, configuration, timed: timings != none)
         started = BuildTimings.start(timings)
         let compilation = Compilation(files, program[0].options)
@@ -158,6 +158,11 @@ extension Pipeline {
             checked = CheckedProgram(program, library: standard, warnings: placed, functions: functions)
         }
 
+        let linted = BuildSteps.current.begin(.Lint, counts: "files", total: whole.linted.count)
+        defer {
+            linted.end()
+        }
+
         // Worked out beside: what is left is to wait for it.
         if let running = aside {
             started = BuildTimings.start(timings)
@@ -212,10 +217,11 @@ extension Pipeline {
     /// Pipeline.Errors.
     static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[], before: CheckedProgram? = none, timings: BuildTimings? = none)
         -> (errors: String[], kept: Set<SourceFile>, functions: CheckedFunctions?) {
-        var started = BuildTimings.start(timings)
+        let steps = BuildSteps.current
+        let binding = steps.begin(.Bind, counts: "files", total: compilation.syntaxTrees.count)
         compilation.typeBinder.forceAll()
-        BuildTimings.end(timings, "bind: signatures", started)
-        started = BuildTimings.start(timings)
+        binding.end(timings, "bind: signatures")
+        var started = BuildTimings.start(timings)
         let library = LibraryCheck.checkFor(compilation, program, closely: true)
         let standard = library?.skipped
         BuildTimings.end(timings, "library checked", started)
@@ -242,7 +248,7 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        let found = compilation.getAllDiagnosticsByFile(bodiesOf: Pipeline.bodiesOf(skipped))
+        let found = Pipeline.bodiesChecked(compilation, Pipeline.bodiesOf(skipped))
         if let owner = timings, let from = started {
             let now = PhaseStart.now()
             owner.add("bind: bodies", nanoseconds: now.wall.durationSince(from.wall).totalNanoseconds - nested.wall, processor: now.processor - from.processor - nested.processor)
@@ -274,8 +280,12 @@ extension Pipeline {
         // A module at a time, the SIL of one held at once (#997); the whole,
         // where that says anything or there is one module.
         let jobs = GlobalOptions.current.jobs ?? 0
+        let lowering = steps.begin(.Sil, counts: "functions")
+        compilation.meter = lowering.meter
         let (checked, lowered) = SilGen.checkByModule(compilation, onDemand: skipped, before: functions, jobs: jobs)
             ?? SilGen.check(compilation, onDemand: skipped, before: functions, jobs: jobs)
+        compilation.meter = none
+        lowering.end()
         functions?.files = Set()
         BuildTimings.end(timings, "sil checks", started)
         compilation.phaseSink = none
@@ -289,6 +299,21 @@ extension Pipeline {
         }
 
         return (errors: Pipeline.formatted(checked, program), kept: kept, functions: library == none ? none : lowered)
+    }
+
+    /// The diagnostics of the files 'picked' picks, and of every
+    /// declaration: the step that checks bodies, of how many.
+    static fn bodiesChecked(_ compilation: Compilation, _ picked: @escaping (SourceFile) -> Bool) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[] {
+        let steps = BuildSteps.current
+        let bodies = steps.isShown ? compilation.bodyCount(compilation.syntaxTrees.filter { picked($0) }) : 0
+        let checking = steps.begin(.Check, counts: "bodies", total: bodies)
+        compilation.meter = checking.meter
+        defer {
+            compilation.meter = none
+            checking.end()
+        }
+
+        return compilation.getAllDiagnosticsByFile(bodiesOf: picked)
     }
 
     /// What computing the constants and running the comptime blocks

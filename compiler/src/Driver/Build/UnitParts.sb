@@ -536,7 +536,7 @@ struct UnitParts {
     /// depends on. 'groups': an optimised unit's parts, where it is one's. 'prepared' is told of the module once it is lowered for
     /// the emitter (LlvmEmitter.prepareParts), before it is split.
     static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none, keepsSil: Bool = false, groups: UnitGroup[] = []) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
-        var started = BuildTimings.start(timings)
+        let started = BuildTimings.start(timings)
         // What a later build lowers the bodies it keeps of a part written
         // from (KeptParts), and the functions in an order that does not
         // hang on which were lowered.
@@ -558,9 +558,9 @@ struct UnitParts {
         let facts = ModuleFacts(silModule)
         let planned = UnitParts.plan(silModule, context, facts, described: debugDirectory != none, jobs: jobs, groups: groups)
         BuildTimings.end(timings, "parts: keys", started)
-        started = BuildTimings.start(timings)
+        let emitting = BuildSteps.current.begin(.Emit, counts: "parts", total: planned.count)
         defer {
-            BuildTimings.end(timings, "emit", started)
+            emitting.end(timings, "emit")
         }
 
         var parts: (part: UnitPart, ir: EmittedIr?)[] = []
@@ -570,6 +570,11 @@ struct UnitParts {
         }
 
         for part in planned {
+            emitting.meter?.begins(part.file.isEmpty ? "(shared)" : part.file)
+            defer {
+                emitting.meter?.ends()
+            }
+
             let only = EmitPart(part.file, Set(part.functions), copies: Set(part.copies))
             if checks {
                 let text = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: optimised, sources: sources, part: only, facts: facts).text
@@ -610,11 +615,12 @@ struct UnitParts {
         return (parts: parts, problem: none)
     }
 
-    /// Each part written ('emit') compiled to its object, on 'clangs',
+    /// Each part written ('emit') compiled to its object, on 'pool',
     /// and its marker written once it is, naming for the shared part the
     /// unit's describers' registration: every part's key and object, in
     /// order, those kept among them.
-    static fn compile(_ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext, describers: String?, _ native: NativeOptions, _ name: String, _ clangs: ClangPool) -> (keys: String[], paths: String[]) {
+    static fn compile(_ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext, describers: String?, _ native: NativeOptions, _ packageName: String, _ name: String, _ pool: CodegenPool) -> (keys: String[], paths: String[]) {
+        let objects = pool.unit(packageName, name, objects: parts.count(where: { $0.ir != none }))
         var keys: String[] = []
         var paths: String[] = []
         for (part, emitted) in parts {
@@ -630,7 +636,7 @@ struct UnitParts {
             lines.append(contentsOf: partModule.names)
             let said = lines.joined(separator: "\n")
             let partName = part.file.isEmpty ? name : "\(name) \(part.file)"
-            clangs.start(partName, library: false) {
+            pool.start(partName, objects, library: false) {
                 let made = LlvmCompile.compile(partModule, object, native, unit: partName)
                 if made.succeeded {
                     _ = try? File.write(marker, said + "\n")

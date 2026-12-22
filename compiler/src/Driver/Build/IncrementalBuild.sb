@@ -6,11 +6,12 @@ module Main
 // SourceFile is a parsed file), UnitPlan, PackageUnit, BuildSettings,
 // BuildOutcome and IncrementalBuild.
 //
-// The port builds on one thread but for clang: the files are read, hashed
-// and parsed one after another, and the units lowered so; each unit's
-// object is compiled by clang as soon as its IR is emitted, while the next
-// unit is lowered, as many at once as '-j' says (ClangPool), and the
-// runtime's after those, where the C# runs them all at once.
+// The port builds on one thread but for code generation: the units are
+// lowered one after another, and each one's IR is compiled to its objects
+// as soon as it is emitted, while the next unit is lowered, as many at once
+// as '-j' says (CodegenPool), and the runtime's C after those, where the C#
+// runs them all at once. What it is doing it says as it goes (BuildSteps),
+// for the progress line, '-v' and an editor.
 //
 // The library units keep their symbols ('.symbols', LibrarySymbols) and
 // their interfaces ('.sbi', LibraryInterface) beside their archives. A build
@@ -327,7 +328,7 @@ struct BuildOutcome {
 }
 
 /// How a caller says a build's warnings (BuildOutcome.warnings), handed to
-/// the build so that, while its progress bar is drawn (BuildProgress), it
+/// the build so that, while its progress bar is drawn (BuildSteps), it
 /// says them as soon as the front end has found them, above the bar, rather
 /// than once the bar is erased at the end (#711). Where no bar is drawn the
 /// build says nothing early, and 'rest' says the outcome's, as before.
@@ -415,14 +416,18 @@ final class ProgramSources {
     /// Files parsed several at once, as the C#'s Parallel.ForEach parses
     /// them: a ParsedFile is Sendable, and each SourceFile is made here.
     /// 'blanked': the files that are their units' interfaces.
-    fn parseAll(_ files: (file: PlannedFile, text: String)[], blanked: Bool[] = []) -> SourceFile[] {
-        var wanted: (text: String, options: ParseOptions)[] = []
+    /// 'meter' is told of each.
+    fn parseAll(_ files: (file: PlannedFile, text: String)[], blanked: Bool[] = [], meter: WorkMeter? = none) -> SourceFile[] {
+        var wanted: (name: String, text: String, options: ParseOptions)[] = []
         for each in files {
-            wanted.append((text: each.text, options: parseOptions(each.file)))
+            wanted.append((name: each.file.name, text: each.text, options: parseOptions(each.file)))
         }
 
         let made = wanted.parallel.withDegree(GlobalOptions.current.jobs ?? 0).map { each in
-            return ParsedFile.parse(each.text, each.options)
+            meter?.begins(each.name)
+            let file = ParsedFile.parse(each.text, each.options)
+            meter?.ends()
+            return file
         }
 
         var trees: SourceFile[] = []
@@ -433,7 +438,7 @@ final class ProgramSources {
         return trees
     }
 
-    fn parse(_ known: InterfaceFile?[]) {
+    fn parse(_ known: InterfaceFile?[], meter: WorkMeter? = none) {
         var all: (file: PlannedFile, text: String)[] = []
         var blanked: Bool[] = []
         for i in 0..<plans.count {
@@ -445,7 +450,7 @@ final class ProgramSources {
             }
         }
 
-        let made = parseAll(all, blanked: blanked)
+        let made = parseAll(all, blanked: blanked, meter: meter)
         var at = 0
         for i in 0..<plans.count {
             var unit: SourceFile[] = []
@@ -609,6 +614,13 @@ final class BuildUnit {
     /// For a unit of the program's own, beside its object: the warnings
     /// about its files, as a JSON array.
     var warningsPath: String => Path.withoutExtension(objectPath) + ".warnings"
+
+    /// The package it is of; what its key is made of, a field each; and why
+    /// it is compiled again, where its key says nothing of it
+    /// (CacheLookups.sb).
+    var packageName: String = ""
+    var fields: KeyFields = KeyFields()
+    var missed: String? = none
 
     /// What a program links: an ordinary unit's object, or a library's
     /// archive.
@@ -799,6 +811,17 @@ struct IncrementalBuild {
             }
         }
 
+        let steps = BuildSteps.current
+        let programName = units.first.map({ IncrementalBuild.packageOf($0) }) ?? ""
+        steps.of(programName)
+        IncrementalBuild.tellOfCache(settings.profile)
+        // A program of the build's: checked, its units compiled and linked,
+        // where it is not as it was.
+        let progress = steps.program()
+        defer {
+            progress.close()
+        }
+
         let cache = given_cache ?? BuildCache.standard
         var started = BuildTimings.start(timings)
         cache.removeAbandoned()
@@ -840,10 +863,29 @@ struct IncrementalBuild {
 
         let buildKey = IncrementalBuild.hash(settingsKey + "\n" + keyed.joined(separator: "\n"))
         let record = Path.join(Path.join(cacheDirectory, "builds"), IncrementalBuild.sanitise(Path.fileName(executable)) + ".txt")
+        let described = "program \(Path.fileName(executable)) \(settings.profile)"
+        let programPath = IncrementalBuild.fieldsPath(cacheDirectory, "program \(Path.fileName(executable))")
+        let programFields = {
+            var fields = IncrementalBuild.settingFields(settingsKey)
+            for i in 0..<units.count {
+                fields.add("unit", name: units[i].name, IncrementalBuild.unitContent(fileHashes[i]))
+            }
+
+            return fields
+        }
+
         if let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
+            if steps.isShown {
+                steps.looked(CacheLookup(packageName: programName, unit: "", described: described, hit: true, key: buildKey))
+            }
+
             var fresh = BuildOutcome(true, [], "fresh", 0, units.count + 1)
             fresh.warnings = kept
             return fresh
+        }
+
+        if steps.isShown {
+            steps.looked(IncrementalBuild.missed(programName, "", described, programPath, buildKey, programFields()))
         }
 
         // ---- Parse, for the target --------------------------------------------
@@ -870,8 +912,13 @@ struct IncrementalBuild {
             return options
         })
 
+        var fileCount = 0
+        for unit in units {
+            fileCount += unit.files.count
+        }
+
         var known: InterfaceFile?[] = []
-        started = BuildTimings.start(timings)
+        let parsing = steps.begin(.Parse, counts: "files", total: fileCount)
         for i in 0..<units.count {
             if settings.separate {
                 var names: String[] = []
@@ -893,27 +940,31 @@ struct IncrementalBuild {
             }
         }
 
-        sources.parse(known)
+        sources.parse(known, meter: parsing.meter)
         timings?.count("files parsed", by: sources.parsed)
         timings?.count("files parsed from interfaces", by: sources.fromInterfaces)
-        BuildTimings.end(timings, "parse", started)
+        parsing.end(timings, "parse")
 
         started = BuildTimings.start(timings)
         let library = Library.forProgram(sources.program, sources.trees[0][0].options)
         BuildTimings.end(timings, "library source", started)
 
         let outcome = settings.separate
-            ? IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
-            : IncrementalBuild.whole(sources.program, settings, executable, cache, timings)
+            ? IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
+            : IncrementalBuild.whole(sources.program, settings, executable, cache, timings, progress)
 
         if outcome.succeeded {
             started = BuildTimings.start(timings)
             IncrementalBuild.record(record, buildKey, executable, outcome.warnings)
+            IncrementalBuild.writeFields(programPath, buildKey, programFields())
             BuildTimings.end(timings, "record", started)
         }
 
         return outcome
     }
+
+    /// The package a unit is of: a single file's is what the unit is called.
+    static fn packageOf(_ unit: UnitPlan) -> String => unit.packageUnit?.name ?? unit.files.first?.packageName ?? unit.name
 
     /// Where a dependency's unit's interface file (InterfaceFile) is kept in
     /// the shared cache, an entry of its own keyed by its source and what it
@@ -1019,7 +1070,11 @@ struct IncrementalBuild {
     // The whole program
     // =========================================================================
 
-    static fn whole(_ program: SourceFile[], _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?) -> BuildOutcome {
+    static fn whole(_ program: SourceFile[], _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan) -> BuildOutcome {
+        // Checked and lowered, then compiled and linked, its last step.
+        progress.add(1)
+        let steps = BuildSteps.current
+        steps.of(program.first?.packageName ?? "program")
         let started = BuildTimings.start(timings)
         // The errors and the warnings go with the outcome, whose reporter
         // says the warnings first.
@@ -1029,12 +1084,17 @@ struct IncrementalBuild {
             return .failed(errors, warnings: warnings)
         }
 
+        progress.step()
         let target = settings.native.targetOrHost
-        let emitting = BuildTimings.start(timings)
+        let emitting = steps.begin(.Emit)
         let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: settings.debugDirectory, target: target, optimised: settings.optimise, sources: settings.debugDirectory != none ? Pipeline.embedded : none)
-        BuildTimings.end(timings, "emit", emitting)
+        emitting.end(timings, "emit")
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
-        let clang = BuildTimings.start(timings)
+        let compiling = steps.begin(.Codegen)
+        defer {
+            compiling.end()
+        }
+
         var native = NativeBuildResult(false, "")
         if let kind = settings.library {
             native = NativeBuild.buildLibrary(emitted, executable, kind, settings.native, cache: cache)
@@ -1042,7 +1102,7 @@ struct IncrementalBuild {
             native = NativeBuild.build(emitted, executable, settings.native, cache: cache)
         }
 
-        BuildTimings.end(timings, "clang", clang)
+        compiling.end(timings, "codegen and link")
         if !native.succeeded {
             return .failed([native.report], warnings: warnings)
         }
@@ -1058,7 +1118,7 @@ struct IncrementalBuild {
 
     static fn separately(
         _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
-        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?
+        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan
     ) -> BuildOutcome {
         var settings = given
         let objects = Path.join(cacheDirectory, "objects")
@@ -1085,6 +1145,7 @@ struct IncrementalBuild {
         var own: BuildUnit[] = []
         for i in 0..<plans.count {
             let unit = BuildUnit(plans[i].name, sources.trees[i], IncrementalBuild.unitContent(fileHashes[i]), library: plans[i].packageUnit != none)
+            unit.packageName = IncrementalBuild.packageOf(plans[i])
             if let owner = plans[i].packageUnit {
                 unit.libraryName = IncrementalBuild.sanitise(owner.name).replacing("-", with: "_")
             }
@@ -1098,6 +1159,7 @@ struct IncrementalBuild {
         }
 
         let standard = BuildUnit("std", library, IncrementalBuild.hash(libraryNames.joined(separator: "\n")), library: true)
+        standard.packageName = "sable-std"
         var units = own
         units.append(standard)
 
@@ -1450,6 +1512,23 @@ struct IncrementalBuild {
             own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
             own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
             own[k].sees = IncrementalBuild.hash("\(k == 0 ? extensions : conformances[k])\n\(seen)")
+            if !own[k].isLibrary {
+                own[k].fields = IncrementalBuild.settingFields(settingsKey)
+                for j in 0..<plans[k].files.count {
+                    own[k].fields.add("source", name: plans[k].files[j].name, fileHashes[k][j])
+                }
+
+                own[k].fields.add("library", standard.contentHash)
+                own[k].fields.add("conformances", k == 0 ? extensions : conformances[k])
+                own[k].fields.add("declarations", IncrementalBuild.hash(seen))
+                own[k].fields.add("imports", handedTo[k])
+                own[k].fields.add("fields", IncrementalBuild.capital(settings.fieldDescriptors))
+                for unit in own {
+                    if let entry = unit.entry {
+                        own[k].fields.add("dependency", name: unit.packageName, entry.hash)
+                    }
+                }
+            }
         }
 
         timings?.count("declarations keyed by name", by: used)
@@ -1473,6 +1552,9 @@ struct IncrementalBuild {
                 // Its warnings too, which a build that reuses it says again.
                 unit.cached = (File.exists(unit.objectPath) || unit.partObjects != none) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
                     && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
+                if !unit.cached && File.exists(unit.reliedPath + ".stale") {
+                    unit.missed = "a function it calls keeps or gives something else of what it is lent"
+                }
             }
         }
 
@@ -1495,6 +1577,7 @@ struct IncrementalBuild {
 
                 if fileHash[pair.0] != pair.1 {
                     entryUnit.cached = false
+                    entryUnit.missed = "\(IncrementalBuild.splitAtTab(pair.0, last: false)?.1 ?? pair.0) changed, by whose code the globals are ordered"
                     break
                 }
             }
@@ -1507,6 +1590,7 @@ struct IncrementalBuild {
         for unit in own {
             if !unit.isLibrary && unit !== entryUnit && unit.cached && unit.triesEach && (try? File.read(unit.triedPath)) != everyShape {
                 unit.cached = false
+                unit.missed = "it tries every type that conforms to a protocol, and those changed"
                 unit.lines = none
             }
         }
@@ -1522,6 +1606,7 @@ struct IncrementalBuild {
 
         if asksKnown && entryUnit.cached && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
             entryUnit.cached = false
+            entryUnit.missed = "other units ask something else of each other's types"
         }
 
         var stale: BuildUnit[] = []
@@ -1533,6 +1618,13 @@ struct IncrementalBuild {
 
         timings?.count("units reused", by: units.count - stale.count)
         timings?.count("units compiled", by: stale.count)
+        IncrementalBuild.sayLooked(own, standard, cacheDirectory, cache, settings.profile)
+        let steps = BuildSteps.current
+        steps.of(own[0].packageName)
+        if !stale.isEmpty {
+            // The program checked, and each unit compiled.
+            progress.add(1 + stale.count)
+        }
 
         // A unit compiled again is checked and lowered from its source; the
         // others are bound from their interfaces, which is all of them that
@@ -1562,18 +1654,14 @@ struct IncrementalBuild {
         let target = settings.native.targetOrHost
         var warnings = IncrementalBuild.unitWarnings(own, none)
         if !stale.isEmpty {
-            // The progress line, in a terminal: erased before the outcome is
-            // said.
-            let progress = BuildProgress.start(units: stale.count)
-            defer {
-                if progress != none {
-                    ProgressDisplay.end()
-                }
-            }
-
             var all = program
             all.append(contentsOf: library)
             started = BuildTimings.start(timings)
+            let binding = steps.begin(.Bind, counts: "files", total: all.count)
+            defer {
+                binding.end()
+            }
+
             let declare = BuildTimings.start(timings)
             let compilation = Compilation.create(all, program[0].options, libraries: symbols)
             if let owner = timings {
@@ -1586,6 +1674,7 @@ struct IncrementalBuild {
             let signatures = BuildTimings.start(timings)
             _ = compilation.getDiagnostics()
             BuildTimings.end(timings, "bind: signatures", signatures)
+            binding.end()
 
             // What a type's fingerprint holds besides its print (#1228); then,
             // of each unit compiled in parts before, what a change reached:
@@ -1637,6 +1726,13 @@ struct IncrementalBuild {
                 }
             }
 
+            let bodies = steps.isShown ? compilation.bodyCount(checking.map { $0 }) : 0
+            let bodiesChecked = steps.begin(.Check, counts: "bodies", total: bodies)
+            defer {
+                bodiesChecked.end()
+            }
+
+            compilation.meter = bodiesChecked.meter
             let errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
             // The program's own: the standard library's are not the
             // program's to act on. A unit of the workspace's is reused with
@@ -1704,17 +1800,19 @@ struct IncrementalBuild {
             }
 
             BuildTimings.end(timings, "bind", started)
+            bodiesChecked.end()
+            compilation.meter = none
             if !errors.isEmpty {
                 return .failed(errors, warnings: warnings)
             }
 
             // Said now, above the bar, while the units are lowered and
             // compiled; with no bar, by the caller once the build is done.
-            if progress != none && !warnings.isEmpty {
+            if ProgressDisplay.isShown && !warnings.isEmpty {
                 warned?.early(warnings)
             }
 
-            progress?.checked()
+            progress.step()
 
             let index = timings == none ? .index(compilation) : timings!.measure("index", { SilProgram.index(compilation) })
             // A library's files are named the same in every program, and
@@ -1787,8 +1885,8 @@ struct IncrementalBuild {
                 }
             }
 
-            // Each unit's clang starts as the unit is emitted, and runs
-            // while the next is lowered. A unit that clang could not compile
+            // Each unit's objects are begun as the unit is emitted, and made
+            // while the next is lowered. A unit that could not be compiled
             // is said after the loop, as the C# reads its compiling tasks'
             // results: a later unit that cannot be lowered on its own falls
             // back to the whole program first, and one that has errors says
@@ -1800,13 +1898,13 @@ struct IncrementalBuild {
             // more after the others of the program's own, before the unit
             // the program starts in, against what they said; they are
             // checked against what it said the first time (#996).
-            let clangs = ClangPool(timings, progress)
+            let pool = CodegenPool(timings, progress)
             var retried = Set<String>()
             var at = 0
             while at < ordered.count {
                 let unit = ordered[at]
                 at += 1
-                progress?.lowers(unit.name)
+                steps.of(unit.packageName, unit: unit.name)
                 // Which units were lowered, for '--timings' to say.
                 timings?.count("lowered: \(unit.name)")
                 let entry = unit === own[0]
@@ -1926,17 +2024,17 @@ struct IncrementalBuild {
                     // The units before it are compiled all the same, as the
                     // C# waits for theirs before it returns: none is left in
                     // the cache with its '.abi' and no object.
-                    _ = clangs.finish()
+                    _ = pool.finish()
                 }
 
                 if lowered.alone {
                     // A unit sees less than the whole program: what it reports,
                     // the whole program's compilation says authoritatively.
-                    return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings)
+                    return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings, progress)
                 }
 
                 if unforeseen {
-                    return IncrementalBuild.fallBack("unit '\(unit.name)' reads a type's fields the libraries were not built to carry", "", sources, settings, executable, cache, timings)
+                    return IncrementalBuild.fallBack("unit '\(unit.name)' reads a type's fields the libraries were not built to carry", "", sources, settings, executable, cache, timings, progress)
                 }
 
                 if !lowered.errors.isEmpty {
@@ -1946,7 +2044,7 @@ struct IncrementalBuild {
                 // Its IR is what was asked for: the libraries' objects are
                 // finished, for the cache, and nothing else is built.
                 if settings.printsIr && entry && !unit.isLibrary {
-                    if let failed = clangs.finish() {
+                    if let failed = pool.finish() {
                         return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
                     }
 
@@ -2001,7 +2099,8 @@ struct IncrementalBuild {
                     let abi = lowered.abi
                     let asks = lowered.asks
                     let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
-                    clangs.start(name, library: true, waitsForTasks: true) {
+                    let making = pool.unit(unit.packageName, name, objects: 1)
+                    pool.start(name, making, library: true, waitsForTasks: true) {
                         kept.write(abi, asks, roots, { temporary in LlvmCompile.compile(ir!, temporary, native, unit: name) }, target, files)
                     }
                 } else {
@@ -2014,6 +2113,7 @@ struct IncrementalBuild {
                     }
 
                     _ = try? File.remove(unit.reliedPath + ".stale")
+                    IncrementalBuild.writeFields(IncrementalBuild.fieldsPath(cacheDirectory, unit.name), unit.key, unit.fields)
                     if entry {
                         _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own, plans, standard))
                     } else if unit.triesEach {
@@ -2030,19 +2130,20 @@ struct IncrementalBuild {
                     if let context = partsContext, !lowered.parts.isEmpty {
                         // Each part written now compiled to its object, beside
                         // those kept; the unit's list of them after.
-                        let (keys, paths) = UnitParts.compile(lowered.parts, context, describers: lowered.unit?.describers, native, name, clangs)
+                        let (keys, paths) = UnitParts.compile(lowered.parts, context, describers: lowered.unit?.describers, native, unit.packageName, name, pool)
                         _ = try? File.remove(path)
                         _ = try? File.write(unit.partsPath, keys.map({ $0 + "\n" }).joined())
                         unit.partObjects = paths
                     } else {
                         _ = try? File.remove(unit.partsPath)
                         unit.partObjects = none
-                        clangs.start(name, library: false) { LlvmCompile.compile(ir!, path, native, unit: name) }
+                        let making = pool.unit(unit.packageName, name, objects: 1)
+                        pool.start(name, making, library: false) { LlvmCompile.compile(ir!, path, native, unit: name) }
                     }
                 }
             }
 
-            if let failed = clangs.finish() {
+            if let failed = pool.finish() {
                 return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
             }
 
@@ -2061,7 +2162,7 @@ struct IncrementalBuild {
             }
 
             if misled {
-                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
+                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
                 if !again.succeeded || again.kind != "incremental" {
                     return again
                 }
@@ -2076,7 +2177,7 @@ struct IncrementalBuild {
             // compiled too, the rest as they now are.
             if entryUnit.cached && !entryUnit.isLibrary && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
                 _ = try? File.remove(entryUnit.askedPath)
-                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
+                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
                 if !again.succeeded || again.kind != "incremental" {
                     return again
                 }
@@ -2088,9 +2189,10 @@ struct IncrementalBuild {
         }
 
         // The runtime, as an archive of its own.
-        started = BuildTimings.start(timings)
+        steps.of(own[0].packageName)
+        let finding = steps.begin(.Runtime, of: "sable-runtime")
         let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(settings.native)), cache, profile: settings.profile)
-        BuildTimings.end(timings, "clang (wait)", started)
+        finding.end(timings, "runtime")
         if !runtime.result.succeeded {
             let failed = NativeBuild.explained(runtime.result, settings.native)
             return .failed([failed.setup ? failed.output : "internal error: compiling the runtime failed:\n\(failed.output)"])
@@ -2101,11 +2203,11 @@ struct IncrementalBuild {
         let disagreement = IncrementalBuild.disagreement(units)
         BuildTimings.end(timings, "abi check", started)
         if let type = disagreement {
-            return IncrementalBuild.fallBack("the units disagree about \(type)", "", sources, settings, executable, cache, timings)
+            return IncrementalBuild.fallBack("the units disagree about \(type)", "", sources, settings, executable, cache, timings, progress)
         }
 
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
-        started = BuildTimings.start(timings)
+        let linking = steps.begin(.Link, unit: own[0].name, counts: "objects", total: IncrementalBuild.linkInputs(units, settings).count + 1)
         // The program's units' objects, then the libraries' archives, the
         // runtime's last: a linker takes from an archive only the members
         // what came before it needs; one that optimises across units takes
@@ -2133,7 +2235,7 @@ struct IncrementalBuild {
             }
 
             if !compiledGlue.succeeded {
-                BuildTimings.end(timings, "link", started)
+                linking.end(timings, "link")
                 return .failed(["the plugin did not link:\n\(compiledGlue.output)"])
             }
 
@@ -2145,7 +2247,7 @@ struct IncrementalBuild {
             }
 
             let made = NativeObjects.linkLibrary(parts, executable, .Dynamic, settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
-            BuildTimings.end(timings, "link", started)
+            linking.end(timings, "link")
             if !made.succeeded {
                 return .failed(["the plugin did not link:\n\(made.output)"])
             }
@@ -2159,7 +2261,7 @@ struct IncrementalBuild {
         if let hostManifest = settings.native.pluginHostManifest {
             let (made, object) = NativeBuild.pluginHostObject(settings.native, hostManifest, cache, objects)
             if !made.succeeded {
-                BuildTimings.end(timings, "link", started)
+                linking.end(timings, "link")
                 return .failed(["internal error: the table of the runtime's symbols did not compile:\n\(made.output)"])
             }
 
@@ -2170,7 +2272,7 @@ struct IncrementalBuild {
         let describers = IncrementalBuild.describersObject(units, settings, objects)
         if let (made, object) = describers {
             if !made.succeeded {
-                BuildTimings.end(timings, "link", started)
+                linking.end(timings, "link")
                 return .failed(["internal error: the units' describers did not compile:\n\(made.output)"])
             }
 
@@ -2202,9 +2304,9 @@ struct IncrementalBuild {
             link = NativeObjects.link(linked, executable, options: settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
         }
 
-        BuildTimings.end(timings, "link", started)
+        linking.end(timings, "link", bytes: steps.isShown ? (try? File.metadata(executable))?.size : none)
         if !link.succeeded {
-            return IncrementalBuild.fallBack("the units did not link (\(IncrementalBuild.firstError(link.output)))", link.output, sources, settings, executable, cache, timings)
+            return IncrementalBuild.fallBack("the units did not link (\(IncrementalBuild.firstError(link.output)))", link.output, sources, settings, executable, cache, timings, progress)
         }
 
         var parsed = 0
@@ -2300,7 +2402,7 @@ struct IncrementalBuild {
     /// The program compiled whole instead, saying why: in the log, with
     /// '-v' followed by all that the step that failed said, and so in the
     /// outcome of a build that has no whole program to compile.
-    static fn fallBack(_ reason: String, _ said: String, _ sources: ProgramSources, _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?) -> BuildOutcome {
+    static fn fallBack(_ reason: String, _ said: String, _ sources: ProgramSources, _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan) -> BuildOutcome {
         let detail = said.isEmpty ? reason : "\(reason):\n\(said.trimmedEnd())"
         // A plugin is made of units, or not at all; and so is the IR of
         // the unit asked for.
@@ -2317,7 +2419,7 @@ struct IncrementalBuild {
             Lines.writeError("\(said.trimmedEnd())\(Platform.newline)")
         }
 
-        return IncrementalBuild.whole(sources.whole(), settings, executable, cache, timings)
+        return IncrementalBuild.whole(sources.whole(), settings, executable, cache, timings, progress)
     }
 
     /// A line split at its first tab, or its last; none for one with none.
@@ -2899,7 +3001,15 @@ struct IncrementalBuild {
             owned.insert(tree)
         }
 
+        let steps = BuildSteps.current
         var started = BuildTimings.start(timings)
+        let lowersIt = steps.begin(.Sil, counts: "functions")
+        compilation.meter = lowersIt.meter
+        defer {
+            compilation.meter = none
+            lowersIt.end()
+        }
+
         let unit = whole?.unit ?? SilUnit({ tree in owned.contains(tree) })
         unit.compilesGenerics = library
         unit.sees = sees
@@ -2961,6 +3071,7 @@ struct IncrementalBuild {
         }
 
         BuildTimings.end(timings, whole == none ? "sil" : "sil: libraries' code copied", started)
+        lowersIt.end()
         let foreignCalls = parts == none ? [:] : KeptParts.callsOf(silModule)
 
         if !lowering.isEmpty {
@@ -2995,8 +3106,19 @@ struct IncrementalBuild {
         // every local in its slot).
         if settings.debugDirectory == none || settings.silLevel != "0" {
             started = BuildTimings.start(timings)
+            let passing = steps.begin(.Passes, counts: "passes")
+            defer {
+                passing.end()
+            }
+
+            let lap = BuildTimings.lap(timings, "pass: ")
+            let meter = passing.meter
             do {
-                try SilPassManager.run(silModule, SilPassManager.forLevel(settings.silLevel, none), finished: BuildTimings.lap(timings, "pass: "), jobs: jobs, verification: verification)
+                try SilPassManager.run(silModule, SilPassManager.forLevel(settings.silLevel, none), finished: lap == none && meter == none ? none : { name in
+                    lap?(name)
+                    meter?.begins(name)
+                    meter?.ends()
+                }, jobs: jobs, verification: verification)
             } catch {
                 return LoweredUnit(none, "", ["internal error: \(error)"])
             }
@@ -3036,9 +3158,9 @@ struct IncrementalBuild {
             LlvmEmitter.prepareParts(silModule)
             let groups = UnitParts.groups(silModule, size: UnitParts.optimisedSize, most: UnitParts.optimisedMost)
             if groups.isEmpty {
-                started = BuildTimings.start(timings)
+                let emitting = steps.begin(.Emit)
                 ir = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimised: true, sources: none)
-                BuildTimings.end(timings, "emit", started)
+                emitting.end(timings, "emit")
             } else {
                 let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target, optimised: true, sources: none, jobs: jobs, timings: timings, groups: groups)
                 if let wrong = problem {
@@ -3048,9 +3170,9 @@ struct IncrementalBuild {
                 inParts = emitted
             }
         } else {
-            started = BuildTimings.start(timings)
+            let emitting = steps.begin(.Emit)
             ir = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: settings.optimise, sources: embedded)
-            BuildTimings.end(timings, "emit", started)
+            emitting.end(timings, "emit")
         }
 
         // Every type's metadata with its fields, not only a class's (#1145).

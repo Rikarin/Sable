@@ -1,0 +1,637 @@
+module Main
+
+// The one record of what a build does (#711, #1415, #1416, #1418): the steps
+// it begins and ends, how far each has got, what it looked for in its caches
+// and why that was not there, and how much of it all is done. The progress
+// line in a terminal, the lines of '-v', the objects of '--message-format
+// json' and the units' times of '--timings' are what it is shown as
+// (BuildStepText.sb); what builds says only what it is doing. docs/05 §5.1,
+// "What a build is doing".
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Sable.Collections
+import Sable.CommandLine
+import Sable.Concurrency
+import Sable.IO
+import Sable.Time
+
+/// What a step does.
+enum StepKind {
+    /// The packages found, their versions settled, their build scripts run.
+    Resolve
+
+    /// Source generators run, what they need compiled.
+    Generate
+    Parse
+
+    /// Declarations and signatures bound.
+    Bind
+
+    /// Bodies bound and checked.
+    Check
+    Lint
+
+    /// A unit lowered to SIL.
+    Sil
+    Passes
+
+    /// SIL written as LLVM IR.
+    Emit
+
+    /// LLVM IR compiled to objects, by the LLVM in the compiler.
+    Codegen
+    Archive
+
+    /// The C runtime's archive found, or made.
+    Runtime
+    Link
+
+    var name: String {
+        get {
+            return match self {
+                case .Resolve  => "resolve"
+                case .Generate => "generate"
+                case .Parse    => "parse"
+                case .Bind     => "bind"
+                case .Check    => "check"
+                case .Lint     => "lint"
+                case .Sil      => "sil"
+                case .Passes   => "passes"
+                case .Emit     => "emit"
+                case .Codegen  => "codegen"
+                case .Archive  => "archive"
+                case .Runtime  => "runtime"
+                case .Link     => "link"
+            }
+        }
+    }
+}
+
+/// A step begun ('BuildSteps.begin'), until it is ended. Any thread may tell
+/// it how far it is.
+@immutable
+final class BuildStep {
+    let owner: BuildSteps
+    let id: Int
+    let kind: StepKind
+
+    /// What it is of: a package, and the unit of it where it is of one.
+    let packageName: String
+    let unit: String
+
+    /// What it counts: "files", "bodies", "functions", "objects"; "" for
+    /// nothing.
+    let counts: String
+
+    /// How many of those there are, where that is known; and how many
+    /// threads do them, of how many there might be, for objects.
+    let total: Int?
+    let threads: Int
+    let jobs: Int
+
+    /// How long the record had been kept when it was begun, and the clocks
+    /// then.
+    let began: Duration
+    let started: PhaseStart
+    let work: WorkMeter
+
+    /// The time its threads took, where they say; and how many half minutes
+    /// of it have been said.
+    let spent: Atomic<Int>
+    let reminded: Atomic<Int>
+    let ended: Atomic<Bool>
+
+    init(_ owner: BuildSteps, _ id: Int, _ kind: StepKind, _ packageName: String, _ unit: String, _ counts: String, _ total: Int?, _ threads: Int, _ jobs: Int, _ began: Duration, _ work: WorkMeter) {
+        self.owner = owner
+        self.id = id
+        self.kind = kind
+        self.packageName = packageName
+        self.unit = unit
+        self.counts = counts
+        self.total = total
+        self.threads = threads
+        self.jobs = jobs
+        self.began = began
+        self.work = work
+        started = .now()
+        spent = Atomic(0)
+        reminded = Atomic(0)
+        ended = Atomic(false)
+    }
+
+    /// What counts its work, for the compiler's own to tell: none where
+    /// nothing shows it, so that nothing is counted then.
+    var meter: WorkMeter? => owner.isShown ? work : none
+
+    /// It is over, once: 'bytes', the size of what it made, where that says
+    /// something.
+    fn end(bytes: Int? = none) {
+        if !ended.exchange(true) {
+            owner.ends(self, bytes: bytes)
+        }
+    }
+
+    /// Over, and its time a phase of the build's timings too.
+    fn end(_ timings: BuildTimings?, _ phase: String, bytes: Int? = none) {
+        timings?.add(phase, since: started)
+        end(bytes: bytes)
+    }
+}
+
+/// How much one program of a build is: its steps done, of those it has
+/// (checking it, each unit it compiles, linking it). No more is counted done
+/// than is planned, and all of it once it is closed. The threads that
+/// compile its units tell it of them.
+@immutable
+final class ProgramPlan {
+    let owner: BuildSteps
+    let left: Atomic<Int>
+
+    init(_ owner: BuildSteps) {
+        self.owner = owner
+        left = Atomic(1)
+    }
+
+    /// So many steps more, known now, before any of them is done.
+    fn add(_ steps: Int) {
+        owner.planned(steps)
+        left.add(steps)
+    }
+
+    /// One of them done.
+    fn step() {
+        while true {
+            let now = left.load()
+            if now <= 0 {
+                return
+            }
+
+            if left.compareExchange(expected: now, desired: now - 1).exchanged {
+                owner.did(1)
+                return
+            }
+        }
+    }
+
+    /// The program done with, however it went: what is left of it will not
+    /// be done.
+    fn close() {
+        owner.did(left.exchange(0))
+    }
+}
+
+/// A look for something a build before may have made.
+struct CacheLookup {
+    /// What it is of: a package ("sable-std"), the unit, and all of it as a
+    /// person reads it ("sable-std 0.24.0 library dev").
+    let packageName: String
+    let unit: String
+    let described: String
+    let hit: Bool
+
+    /// What it is kept under, and the entry a miss was compared with: none
+    /// where there is none like it.
+    let key: String
+    var against: String? = none
+
+    /// What differs between the two; and why it was not taken where the keys
+    /// say nothing of it.
+    var changed: KeyChange[] = []
+    var reason: String? = none
+}
+
+/// How long a unit took, step by step, in the order they were ended; of a
+/// package's whole program (its files parsed, its bodies checked) where
+/// 'unit' is "".
+struct UnitTimes {
+    let packageName: String
+    let unit: String
+    var steps: (step: String, nanoseconds: Int)[] = []
+
+    /// All of them: more than what passed, where steps ran at once.
+    var total: Int => steps.reduce(0) { $0 + $1.nanoseconds }
+
+    /// '{"package":"app","unit":"lib app-0.1.0","milliseconds":9.0,"steps":
+    /// {"sil":3.0,"codegen":6.0}}'.
+    var json: String {
+        get {
+            let line = JsonLine()
+            BuildStepText.whose(line, packageName, unit)
+            line.raw("milliseconds", BuildTimings.tenths(total))
+            let each = JsonLine()
+            for (step, nanoseconds) in steps {
+                each.raw(step, BuildTimings.tenths(nanoseconds))
+            }
+
+            line.raw("steps", each.build())
+            return line.build()
+        }
+    }
+}
+
+/// What is known of the build so far.
+struct StepsState {
+    var next: Int = 0
+    var running: BuildStep[] = []
+
+    /// What the progress is of: "build", or "check".
+    var what: String = "build"
+
+    /// What the steps begun now are of, where they do not say.
+    var packageName: String = "program"
+    var unit: String = ""
+
+    /// The programs not begun yet; the steps of those begun, and how many
+    /// are done. The total is not known until a program begun has a plan.
+    var expected: Int = 0
+    var planned: Int = 0
+    var done: Int = 0
+    var isPlanned: Bool = false
+    var bar: ProgressBar? = none
+    var times: UnitTimes[] = []
+
+    /// The last progress written as an object.
+    var told: String = ""
+
+    /// Whether a thread says how far it is every so often, and how long it
+    /// has had nothing to say.
+    var isTicking: Bool = false
+    var idle: Int = 0
+
+    var total: Int? => isPlanned ? planned + expected : none
+
+    /// The step that says what the build is doing: the last begun that is
+    /// not of what runs beside it.
+    var front: BuildStep? => running.last(where: { $0.kind != .Codegen && $0.kind != .Archive }) ?? running.last
+}
+
+/// The steps of this process's builds, and what they are shown as.
+@immutable
+final class BuildSteps {
+    static var current: BuildSteps => currentKept.getOrInit { .ofCommand() }
+
+    /// Made when first asked for, once the options are read: a global is
+    /// made before 'main'.
+    static let currentKept: OnceCell<BuildSteps> = OnceCell()
+
+    /// '-v': its lines written; and '-vv': each file and body too.
+    let writesLines: Bool
+    let writeLine: @Sendable (String) -> Void
+    let detail: Bool
+
+    /// '--message-format json': its objects.
+    let writesMessages: Bool
+    let writeMessage: @Sendable (String) -> Void
+
+    /// The bar, by what it is of ("build", "check"): none where one is not
+    /// drawn, or not now.
+    let draws: Bool
+    let startBar: @Sendable (String) -> ProgressBar?
+
+    /// How long the record has been kept.
+    let elapsed: @Sendable () -> Duration
+    let state: Mutex<StepsState>
+
+    /// Whether a thread of its own says how far the build is, or 'tick' is
+    /// called.
+    let ticks: Bool
+
+    /// Whether what is done is a build's or a check's to tell.
+    let isOpen: Atomic<Bool>
+
+    init<C: Clock>(
+        clock: C, lines: Bool = false, detail: Bool = false, messages: Bool = false, draws: Bool = false, ticks: Bool = false,
+        writeLine: @escaping @Sendable (String) -> Void = { _ in }, writeMessage: @escaping @Sendable (String) -> Void = { _ in }, startBar: @escaping @Sendable (String) -> ProgressBar? = { _ in none }
+    ) {
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+        writesLines = lines
+        self.writeLine = writeLine
+        self.detail = detail
+        writesMessages = messages
+        self.writeMessage = writeMessage
+        self.draws = draws
+        self.startBar = startBar
+        self.ticks = ticks
+        isOpen = Atomic(false)
+        state = Mutex(StepsState())
+    }
+
+    /// Those of this command, shown as its options say. Outside a terminal,
+    /// with neither '-v' nor JSON messages, nothing is.
+    static fn ofCommand() -> BuildSteps {
+        let options = GlobalOptions.current
+        let json = options.messageFormat == "json"
+        return BuildSteps(
+            clock: MonotonicClock(),
+            lines: options.verbosity == .Verbose && !json,
+            detail: options.verbosity == .Verbose && options.isDetailed,
+            messages: json,
+            draws: ProgressDisplay.draws,
+            ticks: true,
+            writeLine: { Lines.error($0) },
+            writeMessage: { Lines.out($0) },
+            startBar: { ProgressDisplay.start(total: none, label: $0 == "check" ? "Checking" : "Building") }
+        )
+    }
+
+    /// Whether anything is shown at all: between 'start' and 'finish', so
+    /// that a lint or a dump, which checks a program on its way, says
+    /// nothing of it.
+    var isShown: Bool => (writesLines || writesMessages || draws) && isOpen.load()
+
+    fn say(_ line: @autoclosure () -> String) {
+        if writesLines {
+            writeLine(line())
+        }
+    }
+
+    fn tell(_ message: @autoclosure () -> String) {
+        if writesMessages {
+            writeMessage(message())
+        }
+    }
+
+    // =========================================================================
+    // What a build says
+    // =========================================================================
+
+    /// A build begun, or a check: 'what', and the package or the file its
+    /// steps are of where they do not say.
+    fn start(_ what: String = "build", of packageName: String = "") {
+        state.withLock { held in
+            held.what = what
+            if !packageName.isEmpty {
+                held.packageName = packageName
+                held.unit = ""
+            }
+        }
+
+        isOpen.store(true)
+    }
+
+    /// What the steps begun from now on are of, where they do not say.
+    fn of(_ packageName: String, unit: String = "") {
+        state.withLock { held in
+            held.packageName = packageName
+            held.unit = unit
+        }
+    }
+
+    /// A step begun: 'of' the package and the unit, else what 'of(_:unit:)'
+    /// said last.
+    fn begin(_ kind: StepKind, of packageName: String? = none, unit: String? = none, counts: String = "", total: Int? = none, threads: Int = 1, jobs: Int = 0) -> BuildStep {
+        let now = elapsed()
+        return state.withLock { held in
+            held.next += 1
+            let whose = packageName ?? held.packageName
+            let part = unit ?? (packageName == none ? held.unit : "")
+            let step = BuildStep(self, held.next, kind, whose, part, counts, total, threads, jobs, now, meter(held.next, kind, whose, part))
+            held.running.append(step)
+            if isShown {
+                say(BuildStepText.begun(step))
+                tell(BuildStepText.message(step, "start"))
+                show(&held)
+                startTicking(&held)
+            }
+
+            return step
+        }
+    }
+
+    /// The count of a step's work, which tells of each thing it goes through
+    /// with '-vv'.
+    fn meter(_ id: Int, _ kind: StepKind, _ packageName: String, _ unit: String) -> WorkMeter {
+        if !detail {
+            return WorkMeter()
+        }
+
+        return WorkMeter { name in
+            self.say(BuildStepText.each(kind, packageName, unit, name))
+            self.tell(BuildStepText.eachMessage(id, kind, packageName, unit, name))
+        }
+    }
+
+    fn ends(_ step: BuildStep, bytes: Int?) {
+        let took = elapsed() - step.began
+        // What does not tell of each thing it goes through is through them
+        // all when it is over.
+        if let total = step.total, step.kind != .Check && step.kind != .Codegen && step.work.done < total {
+            step.work.ends(total - step.work.done)
+        }
+
+        state.withLock { held in
+            held.running.removeAll(where: { $0 === step })
+            StepsState.add(&held.times, step, step.spent.load() > 0 ? step.spent.load() : took.totalNanoseconds)
+
+            if isShown {
+                say(BuildStepText.ended(step, took, bytes: bytes))
+                tell(BuildStepText.message(step, "end", took: took, bytes: bytes))
+            }
+        }
+    }
+
+    /// So many programs to build, or members to check, which this command
+    /// knows of from the start: each a step until it says how many it has.
+    fn expect(_ programs: Int) {
+        state.withLock { held in
+            held.expected += programs
+            if held.what != "build" {
+                held.isPlanned = true
+                if isShown {
+                    show(&held)
+                }
+            }
+        }
+    }
+
+    /// One of those begun: one step, its last, until more are added.
+    fn program() -> ProgramPlan {
+        state.withLock { held in
+            if held.expected > 0 {
+                held.expected -= 1
+            }
+
+            held.planned += 1
+        }
+
+        return ProgramPlan(self)
+    }
+
+    fn planned(_ steps: Int) {
+        state.withLock { held in
+            held.planned += steps
+            held.isPlanned = true
+            if isShown {
+                // There is something to do: a build with nothing to compile
+                // draws no bar.
+                drawBar(&held)
+                show(&held)
+            }
+        }
+    }
+
+    fn did(_ steps: Int) {
+        state.withLock { held in
+            held.done += steps
+            held.isPlanned = true
+            if isShown && steps > 0 {
+                show(&held)
+            }
+        }
+    }
+
+    /// Something looked for in a cache.
+    fn looked(_ lookup: CacheLookup) {
+        if isShown {
+            say(BuildStepText.looked(lookup))
+            tell(BuildStepText.message(lookup))
+        }
+    }
+
+    /// The build over, however it went: a step still running is said to have
+    /// stopped, the bar is erased, and a build after this one counts its own.
+    fn finish() {
+        let now = elapsed()
+        state.withLock { held in
+            for step in held.running {
+                if !step.ended.exchange(true) && isShown {
+                    say(BuildStepText.stopped(step, now - step.began))
+                    tell(BuildStepText.message(step, "stopped", took: now - step.began))
+                }
+            }
+
+            held.running = []
+            held.expected = 0
+            held.planned = 0
+            held.done = 0
+            held.isPlanned = false
+            held.what = "build"
+            held.told = ""
+            if held.bar != none {
+                held.bar = none
+                ProgressDisplay.end()
+            }
+
+            isOpen.store(false)
+        }
+    }
+
+    /// How long each unit took.
+    var unitTimes: UnitTimes[] => state.withLock { $0.times }
+
+    /// What the steps begun now are of.
+    var packageName: String => state.withLock { $0.packageName }
+
+    /// A program compiled whole, to an object and linked, as one step: the
+    /// native build does both.
+    static fn wholeProgram(_ build: () -> NativeBuildResult) -> NativeBuildResult {
+        let step = BuildSteps.current.begin(.Codegen)
+        defer {
+            step.end()
+        }
+
+        return build()
+    }
+
+    // =========================================================================
+    // How far it is
+    // =========================================================================
+
+    /// Said again how far the build is, and what a step that has run half a
+    /// minute more is still on: twice a second. Whether there is anything to
+    /// go on for.
+    @discardable
+    fn tick() -> Bool {
+        let now = elapsed()
+        return state.withLock { held in
+            if held.running.isEmpty {
+                held.idle += 1
+                held.isTicking = held.idle < 10
+                return held.isTicking
+            }
+
+            held.idle = 0
+            // Something takes a while, though what there is to do is not
+            // known yet.
+            drawBar(&held)
+            show(&held)
+            for step in held.running {
+                let took = now - step.began
+                let reminders = took.totalSeconds / BuildSteps.reminder
+                if reminders > step.reminded.load() {
+                    step.reminded.store(reminders)
+                    say(BuildStepText.going(step, took))
+                    tell(BuildStepText.message(step, "running", took: took))
+                }
+            }
+
+            return true
+        }
+    }
+
+    /// After how many seconds, each time, a step says it is still going.
+    static let reminder: Int = 30
+
+    fn drawBar(_ held: inout StepsState) {
+        if draws && held.bar == none {
+            held.bar = startBar(held.what)
+        }
+    }
+
+    fn show(_ held: inout StepsState) {
+        if let bar = held.bar {
+            bar.setMessage(BuildStepText.barMessage(held))
+            bar.setTotal(held.total)
+            bar.setPosition(held.done)
+        }
+
+        // As it was: nothing new to say.
+        if writesMessages {
+            let progress = BuildStepText.progress(held)
+            if progress != held.told {
+                held.told = progress
+                writeMessage(progress)
+            }
+        }
+    }
+
+    fn startTicking(_ held: inout StepsState) {
+        held.idle = 0
+        if !ticks || held.isTicking {
+            return
+        }
+
+        held.isTicking = true
+        _ = Thread.spawn(name: "progress") {
+            repeat {
+                Thread.sleep(.milliseconds(500))
+            } while self.tick()
+        }
+    }
+}
+
+extension StepsState {
+    /// The step's time added to its unit's.
+    static fn add(_ times: inout UnitTimes[], _ step: BuildStep, _ nanoseconds: Int) {
+        var at = times.count - 1
+        while at >= 0 && (times[at].unit != step.unit || times[at].packageName != step.packageName) {
+            at -= 1
+        }
+
+        if at < 0 {
+            times.append(UnitTimes(packageName: step.packageName, unit: step.unit))
+            at = times.count - 1
+        }
+
+        for i in 0..<times[at].steps.count {
+            if times[at].steps[i].step == step.kind.name {
+                times[at].steps[i].nanoseconds += nanoseconds
+                return
+            }
+        }
+
+        times[at].steps.append((step: step.kind.name, nanoseconds: nanoseconds))
+    }
+}

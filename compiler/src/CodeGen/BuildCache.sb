@@ -19,6 +19,7 @@ module Compiler.CodeGen
 
 import Compiler.Symbols
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.IO
 import Sable.Text
@@ -219,6 +220,116 @@ public struct CacheKey {
     }
 }
 
+/// One thing two keys differ in: the field ("source", "compiler", "target",
+/// "dependency", an option by its name), what of it where a key has several
+/// (a file, a package), and what each says; none where one has nothing.
+public struct KeyChange {
+    public let field: String
+    public let name: String?
+    public let was: String?
+    public let now: String?
+
+    public init(_ field: String, name: String? = none, was: String?, now: String?) {
+        self.field = field
+        self.name = name
+        self.was = was
+        self.now = now
+    }
+}
+
+/// The fields of a key, each by its name and what of it, in order: what a
+/// miss is explained by.
+public struct KeyFields {
+    public var fields: (field: String, name: String?, value: String)[] = []
+
+    public init() { }
+
+    public mutating fn add(_ field: String, name: String? = none, _ value: String) {
+        fields.append((field: field, name: name, value: value))
+    }
+
+    /// Where these differ from an earlier key's: what is not the same, then
+    /// what is new, in this one's order, then what is gone.
+    public fn changes(from before: KeyFields) -> KeyChange[] {
+        var changes: KeyChange[] = []
+        for (field, name, value) in fields {
+            let old = before.value(field, name)
+            if old != value {
+                changes.append(KeyChange(field, name: name, was: old, now: value))
+            }
+        }
+
+        for (field, name, value) in before.fields {
+            if self.value(field, name) == none {
+                changes.append(KeyChange(field, name: name, was: value, now: none))
+            }
+        }
+
+        return changes
+    }
+
+    fn value(_ field: String, _ name: String?) -> String? {
+        return fields.first(where: { $0.field == field && $0.name == name })?.value
+    }
+
+    /// As a file keeps them: a line each, its parts parted by tabs.
+    public var text: String {
+        get {
+            var lines = ""
+            for (what, name, value) in fields {
+                lines += "\(what)\t\(name ?? "")\t\(value.replacing("\n", with: " "))\n"
+            }
+
+            return lines
+        }
+    }
+
+    /// Those a file keeps.
+    public static fn parse(_ text: String) -> KeyFields {
+        var read = KeyFields()
+        for line in text.lines() {
+            let parts = line.split("\t", maxSplits: 2, omittingEmpty: false)
+            if parts.count == 3 {
+                read.add("\(parts[0])", name: parts[1].isEmpty ? none : "\(parts[1])", "\(parts[2])")
+            }
+        }
+
+        return read
+    }
+}
+
+extension CacheKey {
+    /// The fields of a key as its text has them ('text', an entry's
+    /// 'entry.txt'), each dependency by the package 'named' says its hash
+    /// is.
+    public static fn fields(_ text: String, named: (String) -> String?) -> KeyFields {
+        var read = KeyFields()
+        var unnamed = 0
+        for line in text.lines() {
+            if line.hasPrefix("option ") {
+                let option = String(line.dropFirst(7))
+                if let (name, value) = option.splitOnce("=") {
+                    read.add("\(name)", "\(value)")
+                } else {
+                    read.add("option", name: option, "yes")
+                }
+            } else if line.hasPrefix("dependency ") {
+                let hash = String(line.dropFirst(11))
+                let known = named(hash)
+                if known == none {
+                    unnamed += 1
+                }
+
+                read.add("dependency", name: known ?? "\(unnamed)", hash)
+            } else if let (name, value) = line.splitOnce("="), name != "profile", name != "created" {
+                read.add("\(name)", "\(value)")
+            }
+        }
+
+        return read
+    }
+}
+
 /// The build cache (#182): what a build makes that does not depend on the
 /// program — the C runtime's archive, the standard library's archive and
 /// its records — kept under '$SABLE_HOME/cache/<key>/' for every build of
@@ -297,6 +408,64 @@ public final class BuildCache {
         return BuildCache.isEntry(directory, key) ? directory : none
     }
 
+    /// Told of each entry looked for by 'getOrCreate', before it is made
+    /// where it is not there: 'sable -v' and '--message-format json' say so.
+    static let lookedKept: Mutex<((BuildCache, CacheKey, Bool) -> Void)?> = Mutex(none)
+
+    public static var looked: ((BuildCache, CacheKey, Bool) -> Void)? {
+        get {
+            return lookedKept.withLock { $0 }
+        }
+        set {
+            lookedKept.withLock { $0 = newValue }
+        }
+    }
+
+    /// The entry most like the one 'key' names, which is not there: of the
+    /// same kind of the same package, the one that differs in the least, and
+    /// of those the last used; and what it differs in. None where there is
+    /// none. Reads what the entries say of themselves, so it is asked only
+    /// where a person or a tool is told.
+    public fn nearest(_ key: CacheKey) -> (directory: String, changes: KeyChange[])? {
+        var texts: (directory: String, text: String)[] = []
+        for place in [[root], prebuilt].flatMap({ $0 }) {
+            for name in (try? Directory.list(place)) ?? [] {
+                let directory = Path.join(place, name)
+                if name.utf8Count == 32, let text = try? File.read(Path.join(directory, BuildCache.entryFile)) {
+                    texts.append((directory: directory, text: text))
+                }
+            }
+        }
+
+        // What each hash a key names as a dependency is of.
+        var packages: Dictionary<String, String> = [:]
+        for (directory, text) in texts {
+            if let line = text.lines().first(where: { $0.hasPrefix("package=") }) {
+                packages[Path.fileName(directory)] = String(line.dropFirst(8))
+            }
+        }
+
+        let known = packages
+        let mine = CacheKey.fields(key.text, named: { known[$0] })
+        var best: (directory: String, changes: KeyChange[], used: UtcDateTime)? = none
+        for (directory, text) in texts {
+            if !text.contains("\nkind=\(key.kind)\npackage=\(key.packageName)\n") || Path.fileName(directory) == key.hash {
+                continue
+            }
+
+            let changes = mine.changes(from: CacheKey.fields(text, named: { known[$0] }))
+            let stamp = Path.join(directory, BuildCache.usedFile)
+            let used = (try? File.metadata(File.exists(stamp) ? stamp : Path.join(directory, BuildCache.entryFile)))?.modified ?? UtcDateTime.unixEpoch
+            if let other = best, changes.count > other.changes.count || changes.count == other.changes.count && used < other.used {
+                continue
+            }
+
+            best = (directory: directory, changes: changes, used: used)
+        }
+
+        return best.map { (directory: $0.directory, changes: $0.changes) }
+    }
+
     /// Whether 'directory' holds the entry 'key' names.
     static fn isEntry(_ directory: String, _ key: CacheKey) -> Bool {
         let file = Path.join(directory, BuildCache.entryFile)
@@ -317,6 +486,7 @@ public final class BuildCache {
         }
 
         let directory = directoryFor(key)
+        BuildCache.looked?(self, key, Directory.exists(directory))
         let result = AtomicDirectory.getOrCreate(directory, { temporary in
             let made = make(temporary)
             if made.succeeded {
@@ -620,7 +790,7 @@ public struct CacheEntry {
     }
 
     /// The start of a hash, which tells it from others; any other text whole.
-    static fn short(_ text: String) -> String {
+    public static fn short(_ text: String) -> String {
         return text.utf8Count == 64 && text.allSatisfy({ $0.isAsciiHexDigit }) ? text.slice(from: 0, to: 8) : text
     }
 }

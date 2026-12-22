@@ -97,9 +97,15 @@ extension PackageBuilder {
     static fn check(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> Int {
         let clock = Stopwatch(clock: MonotonicClock())
         let timings = request.timings ? BuildTimings() : none
-        let started = BuildTimings.start(timings)
+        let steps = BuildSteps.current
+        steps.start("check")
+        defer {
+            steps.finish()
+        }
+
+        let resolving = steps.begin(.Resolve, of: PackageBuilder.nameOf(workspace))
         let graph = try PackageBuilder.resolve(workspace, request)
-        BuildTimings.end(timings, "resolve", started)
+        resolving.end(timings, "resolve")
         var failed = false
         var reported: String[] = []
 
@@ -113,14 +119,14 @@ extension PackageBuilder {
             }
         }
 
-        // Where messages are JSON, an object as each member is checked
-        // (#1176): how many of them are done.
+        // Each member is one step of the progress.
         let selected = try PackageBuilder.selected(workspace, request.packageNames)
-        let progress = ProgressMessages("check", total: selected.count, bytes: false)
-        progress.done(0)
-        for (index, member) in selected.enumerated() {
+        steps.expect(selected.count)
+        for member in selected {
+            steps.of(member.name)
+            let plan = steps.program()
             defer {
-                progress.done(index + 1)
+                plan.close()
             }
 
             GlobalOptions.status("    Checking \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
@@ -143,6 +149,7 @@ extension PackageBuilder {
             failed = failed || !errors.isEmpty
         }
 
+        steps.finish()
         DiagnosticDocs.writeHint(reported)
         if failed {
             Lines.writeError("error: could not check the package: it has errors\(Platform.newline)")
@@ -197,6 +204,15 @@ extension PackageBuilder {
         let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName(member.name) + ".json")
         let hit = found.isEmpty ? ResultCache.read(cached, key) : none
         BuildTimings.end(timings, "result cache", started)
+        let fieldsPath = cached + ".key"
+        let fields = ResultCache.fields(all, "\(target?.triple ?? "host")", lints.fingerprint)
+        if BuildSteps.current.isShown {
+            let described = "\(member.name) check"
+            BuildSteps.current.looked(hit != none
+                ? CacheLookup(packageName: member.name, unit: "", described: described, hit: true, key: key)
+                : IncrementalBuild.missed(member.name, "", described, fieldsPath, key, fields))
+        }
+
         if let known = hit {
             return known
         }
@@ -272,6 +288,7 @@ extension PackageBuilder {
         if tests != none || PackageBuilder.testFiles(member).isEmpty {
             started = BuildTimings.start(timings)
             ResultCache.write(cached, key, found, warnings)
+            IncrementalBuild.writeFields(fieldsPath, key, fields)
             BuildTimings.end(timings, "result cache", started)
         }
 

@@ -274,6 +274,7 @@ struct BuildCommand {
         }
 
         let failure = BuildCommand.build(options, output)
+        BuildSteps.current.finish()
         if let measured = options.timings {
             measured.write()
         }
@@ -347,6 +348,13 @@ struct BuildCommand {
         }
 
         let timings = options.timings
+        let steps = BuildSteps.current
+        steps.start(of: Path.fileName(options.input))
+        steps.expect(1)
+        defer {
+            steps.finish()
+        }
+
         var started = BuildTimings.start(timings)
         let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
         let tree = SourceFile(Path.fileName(options.input), .parse(Library.source(options.input), parseOptions), directory: BuildCommand.directoryOf(options.input))
@@ -418,6 +426,9 @@ struct BuildCommand {
         let library = BuildCommand.libraryKindOf(options.emit)
         var trees = [tree]
         trees.append(contentsOf: shared)
+        // Checked and lowered, written as LLVM IR, compiled and linked.
+        let plan = steps.program()
+        plan.add(2)
         // Its warnings are said first (Report(result.Warnings)).
         started = BuildTimings.start(timings)
         let (sil, compiled, failed, _) = Pipeline.compileWarned(
@@ -450,10 +461,12 @@ struct BuildCommand {
             return 1
         }
 
-        started = BuildTimings.start(timings)
+        plan.step()
+        let emitting = steps.begin(.Emit)
         let described = options.debug || report
         let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: described ? BuildCommand.directoryOf(options.input) : none, target: target, optimised: options.optimise, sources: described ? Pipeline.embedded : none)
-        BuildTimings.end(timings, "emit", started)
+        emitting.end(timings, "emit")
+        plan.step()
         if options.emit == "llvm-ir" {
             // As LLVM prints it, with the target's data layout and triple;
             // written to '-o <file>' where given, for clang to be given it (#635).
@@ -511,7 +524,7 @@ struct BuildCommand {
             return 1
         }
 
-        started = BuildTimings.start(timings)
+        let compiling = steps.begin(.Codegen)
         var build: NativeBuildResult
         if let kind = library {
             build = NativeBuild.buildLibrary(emitted, executable, kind, options.native)
@@ -521,7 +534,8 @@ struct BuildCommand {
             build = NativeBuild.build(emitted, executable, native)
         }
 
-        BuildTimings.end(timings, "clang", started)
+        compiling.end(timings, "codegen and link")
+        plan.close()
 
         if !build.succeeded {
             BuildCommand.fail((build.setup ? "sable: " : "") + build.report.trimmedEnd())

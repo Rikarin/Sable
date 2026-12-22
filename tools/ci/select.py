@@ -92,7 +92,7 @@ PLATFORM_PATHS = (
     "runtime/", "tools/bootstrap/", "tools/llvm/release.txt", ".github/", "tools/lldb/", "tools/gdb/", "tools/android/",
     "compiler/src/CodeGen/Native", "compiler/src/CodeGen/StaticObjects.sb", "compiler/src/CodeGen/LlvmEmitterCAbi.sb",
     "compiler/src/CodeGen/DeviceRun.sb", "compiler/src/Driver/Toolchains.sb", "compiler/src/Driver/Sysroots.sb",
-    "compiler/src/Driver/MinimumOs.sb", "compiler/src/Driver/Build/ClangPool.sb",
+    "compiler/src/Driver/MinimumOs.sb", "compiler/src/Driver/Build/CodegenPool.sb",
 )
 PLATFORM_NAME = re.compile(r"(^|[/_+.-])(windows|win32|macos|darwin|posix|linux|apple|ios|android)([/_+.-]|$)", re.I)
 PLATFORM_CONDITION = re.compile(r"^\s*#(?:if|elseif)\b.*\bos\(", re.M)

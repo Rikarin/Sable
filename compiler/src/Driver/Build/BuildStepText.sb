@@ -1,0 +1,324 @@
+module Main
+
+// What the record of a build (BuildSteps.sb) is shown as: the lines of '-v',
+// the objects of '--message-format json' and the words of the progress line.
+// Each is worked out from the record alone, for the tests to read.
+// docs/05 §5.1, "What a build is doing", has each with an example.
+
+import Compiler.CodeGen
+import Sable.Text
+import Sable.Time
+
+struct BuildStepText {
+    // =========================================================================
+    // The lines of '-v'
+    // =========================================================================
+
+    /// '     codegen lib app-0.1.0: 12 objects on 10 of 10 threads …'
+    static fn begun(_ step: BuildStep) -> String {
+        let count = BuildStepText.counted(step, step.total)
+        return "\(BuildStepText.verb(step.kind.name))\(BuildStepText.subject(step))\(count.map { ": \($0)" } ?? "") …"
+    }
+
+    /// '     codegen lib app-0.1.0: 12 objects on 10 of 10 threads, 4.10 s'
+    static fn ended(_ step: BuildStep, _ took: Duration, bytes: Int? = none) -> String {
+        let done = step.work.done
+        var said: String[] = []
+        if let count = BuildStepText.counted(step, done > 0 ? done : step.total) {
+            said.append(count)
+        }
+
+        if let size = bytes {
+            said.append(BuildStepText.megabytes(size))
+        }
+
+        said.append(BuildStepText.seconds(took))
+        return "\(BuildStepText.verb(step.kind.name))\(BuildStepText.subject(step)): \(said.joined(separator: ", "))"
+    }
+
+    static fn stopped(_ step: BuildStep, _ took: Duration) -> String {
+        return "\(BuildStepText.verb(step.kind.name))\(BuildStepText.subject(step)): stopped after \(BuildStepText.seconds(took))"
+    }
+
+    /// '             … still going after 60 s: codegen lib app-0.1.0, 3 of 12
+    /// objects, on src/main.sb'
+    static fn going(_ step: BuildStep, _ took: Duration) -> String {
+        var line = "\(BuildStepText.verb(""))… still going after \(took.totalSeconds) s: \(step.kind.name) \(BuildStepText.subject(step))"
+        let done = step.work.done
+        if let total = step.total {
+            line += ", \(done) of \(total) \(step.counts)"
+        } else if done > 0 {
+            line += ", \(done) \(step.counts)"
+        }
+
+        let on = step.work.on
+        return on.isEmpty ? line : "\(line), on \(on)"
+    }
+
+    /// Each thing a step goes through, with '-vv'.
+    static fn each(_ kind: StepKind, _ packageName: String, _ unit: String, _ name: String) -> String {
+        return "\(BuildStepText.verb(kind.name))\(BuildStepText.subject(packageName, unit)): \(name)"
+    }
+
+    /// '       cache sable-std 0.24.0 library dev: miss (conformances 258e545a
+    /// → 05d0691a; against 3494ec9b)'
+    static fn looked(_ lookup: CacheLookup) -> String {
+        let head = "\(BuildStepText.verb("cache"))\(lookup.described): "
+        if lookup.hit {
+            return "\(head)hit"
+        }
+
+        var why = lookup.changed.map { BuildStepText.change($0) }
+        if let reason = lookup.reason {
+            why.append(reason)
+        }
+
+        guard let against = lookup.against else {
+            return "\(head)miss (\(why.isEmpty ? "none like it is kept" : why.joined(separator: ", ")))"
+        }
+
+        return "\(head)miss (\(why.isEmpty ? "" : "\(why.joined(separator: ", ")); ")against \(against.slice(from: 0, to: against.count < 8 ? against.count : 8)))"
+    }
+
+    /// 'conformances 258e545a → 05d0691a', 'dependency util: new'.
+    static fn change(_ change: KeyChange) -> String {
+        let what = change.name.map { "\(change.field) \($0)" } ?? change.field
+        guard let was = change.was else {
+            return "\(what): new"
+        }
+
+        guard let now = change.now else {
+            return "\(what): gone"
+        }
+
+        return "\(what) \(BuildStepText.shown(was)) → \(BuildStepText.shown(now))"
+    }
+
+    /// A field's value in a line: a hash by its start, and so a long text by
+    /// that of its hash.
+    static fn shown(_ value: String) -> String {
+        if value.isEmpty {
+            return "none"
+        }
+
+        if value.count >= 32 && value.allSatisfy({ $0.isAsciiHexDigit }) {
+            return value.slice(from: 0, to: 8)
+        }
+
+        return value.count > 40 ? CacheKey.checksum(value).slice(from: 0, to: 8) : value
+    }
+
+    /// The step's name as a status line's verb: right-aligned in twelve
+    /// columns, and a space.
+    static fn verb(_ name: String) -> String => name.paddedStart(toWidth: 12) + " "
+
+    static fn subject(_ step: BuildStep) -> String => BuildStepText.subject(step.packageName, step.unit)
+
+    /// What a step is of: the unit, whose name has its package's.
+    static fn subject(_ packageName: String, _ unit: String) -> String {
+        if unit == "std" {
+            return "\(packageName) library"
+        }
+
+        return unit.isEmpty ? packageName : unit
+    }
+
+    /// '12 objects on 10 of 10 threads': none for a step that counts nothing,
+    /// or does not know how many yet.
+    static fn counted(_ step: BuildStep, _ count: Int?) -> String? {
+        guard let many = count, !step.counts.isEmpty else {
+            return none
+        }
+
+        // 'object', 'body': one of them.
+        let one = step.counts == "bodies" ? "body" : String(step.counts.dropLast(1))
+        let threads = step.jobs > 0 ? " on \(step.threads) of \(step.jobs) thread\(step.jobs == 1 ? "" : "s")" : ""
+        return "\(many) \(many == 1 ? one : step.counts)\(threads)"
+    }
+
+    /// '0.04 s', '12.3 s'.
+    static fn seconds(_ time: Duration) -> String {
+        let hundredths = (time.totalMilliseconds + 5) / 10
+        if hundredths < 1000 {
+            return "\(hundredths / 100).\("\(hundredths % 100)".paddedStart(toWidth: 2, with: '0')) s"
+        }
+
+        let tenths = (time.totalMilliseconds + 50) / 100
+        return "\(tenths / 10).\(tenths % 10) s"
+    }
+
+    static fn megabytes(_ bytes: Int) -> String {
+        let tenths = (bytes * 10 + (1 << 19)) >> 20
+        return "\(tenths / 10).\(tenths % 10) MB"
+    }
+
+    // =========================================================================
+    // The progress line
+    // =========================================================================
+
+    /// What the bar says after its counts: what is being done, 'checking
+    /// 312/884', and how many threads compile objects beside it, 'lib
+    /// app-0.1.0, codegen 4'.
+    static fn barMessage(_ held: StepsState) -> String {
+        guard let front = held.front else {
+            return ""
+        }
+
+        var compiling = 0
+        for step in held.running {
+            if step.kind == .Codegen {
+                let left = step.total! - step.work.done
+                compiling += left < step.threads ? left : step.threads
+            }
+        }
+
+        var said = BuildStepText.subject(front)
+        match front.kind {
+            case .Check => {
+                said = "checking"
+                if let total = front.total {
+                    said += " \(front.work.done)/\(total)"
+                }
+            }
+            case .Bind                                               => said = "checking"
+            case .Resolve, .Generate, .Parse, .Lint, .Archive, .Link => said = "\(front.kind.name) \(said)"
+            default                                                  => { }
+        }
+
+        return compiling == 0 ? said : "\(said), codegen \(compiling)"
+    }
+
+    // =========================================================================
+    // The objects of '--message-format json'
+    // =========================================================================
+
+    /// '{"type":"step","step":"codegen","state":"start","package":"app",
+    /// "unit":"lib app-0.1.0","counts":"objects","total":12,"threads":10,
+    /// "jobs":10}'; 'running' and 'end' with what is done and the time.
+    static fn message(_ step: BuildStep, _ state: String, took: Duration? = none, bytes: Int? = none) -> String {
+        let json = JsonLine()
+        json.string("type", "step")
+        json.string("step", step.kind.name)
+        json.number("id", step.id)
+        json.string("state", state)
+        BuildStepText.whose(json, step.packageName, step.unit)
+        if !step.counts.isEmpty {
+            json.string("counts", step.counts)
+            if state != "start" {
+                json.number("done", step.work.done)
+            }
+
+            if let total = step.total {
+                json.number("total", total)
+            } else {
+                json.null("total")
+            }
+        }
+
+        if step.jobs > 0 {
+            json.number("threads", step.threads)
+            json.number("jobs", step.jobs)
+        }
+
+        if state == "running" && !step.work.on.isEmpty {
+            json.string("on", step.work.on)
+        }
+
+        if let time = took {
+            json.number("milliseconds", time.totalMilliseconds)
+        }
+
+        if let size = bytes {
+            json.number("bytes", size)
+        }
+
+        return json.build()
+    }
+
+    /// With '-vv', each thing a step goes through: state "on".
+    static fn eachMessage(_ id: Int, _ kind: StepKind, _ packageName: String, _ unit: String, _ name: String) -> String {
+        let json = JsonLine()
+        json.string("type", "step")
+        json.string("step", kind.name)
+        json.number("id", id)
+        json.string("state", "on")
+        BuildStepText.whose(json, packageName, unit)
+        json.string("on", name)
+        return json.build()
+    }
+
+    static fn whose(_ json: JsonLine, _ packageName: String, _ unit: String) {
+        json.string("package", packageName)
+        if unit.isEmpty {
+            json.null("unit")
+        } else {
+            json.string("unit", unit)
+        }
+    }
+
+    /// '{"type":"progress","what":"build","done":2,"total":5,"unit":"lib
+    /// app-0.1.0","phase":"check","phaseDone":312,"phaseTotal":884,
+    /// "counts":"bodies"}': 'done' of 'total' steps of the whole, and of
+    /// what it is doing now, how far that is.
+    static fn progress(_ held: StepsState) -> String {
+        let json = JsonLine()
+        json.string("type", "progress")
+        json.string("what", held.what)
+        json.number("done", held.done)
+        if let total = held.total {
+            json.number("total", total)
+        } else {
+            json.null("total")
+        }
+
+        guard let front = held.front else {
+            json.null("unit")
+            json.null("phase")
+            return json.build()
+        }
+
+        json.string("unit", front.unit.isEmpty ? front.packageName : front.unit)
+        json.string("phase", front.kind.name)
+        if !front.counts.isEmpty {
+            let done = front.work.done
+            json.number("phaseDone", done)
+            if let total = front.total {
+                json.number("phaseTotal", total < done ? done : total)
+            } else {
+                json.null("phaseTotal")
+            }
+
+            json.string("counts", front.counts)
+        }
+
+        return json.build()
+    }
+
+    /// '{"type":"cache","package":"sable-std","unit":"std","hit":false,
+    /// "key":...,"against":...,"changed":[{"field":"conformances","name":
+    /// null,"was":...,"now":...}],"reason":null}'.
+    static fn message(_ lookup: CacheLookup) -> String {
+        let json = JsonLine()
+        json.string("type", "cache")
+        BuildStepText.whose(json, lookup.packageName, lookup.unit)
+        json.boolean("hit", lookup.hit)
+        json.string("key", lookup.key)
+        if lookup.hit {
+            return json.build()
+        }
+
+        PackageOperations.optional(json, "against", lookup.against)
+        let changes = lookup.changed.map { change in
+            let object = JsonLine()
+            object.string("field", change.field)
+            PackageOperations.optional(object, "name", change.name)
+            PackageOperations.optional(object, "was", change.was)
+            PackageOperations.optional(object, "now", change.now)
+            return object.build()
+        }
+
+        json.raw("changed", "[\(changes.joined(separator: ","))]")
+        PackageOperations.optional(json, "reason", lookup.reason)
+        return json.build()
+    }
+}

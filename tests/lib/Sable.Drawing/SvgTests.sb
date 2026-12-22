@@ -994,6 +994,82 @@ fn aFontWithoutOS2ShiftsAFifthDownAndTwoFifthsUp() {
     }
 }
 
+// The font's OS/2 with a subscript 300 units down, a superscript 500 up and
+// a strikeout 700 up, in place of its own; and the two test fonts, so
+// marked, as the faces of one collection.
+@test
+fn aCollectionsFaceIsPlacedByItsOwnOS2() {
+    fn marked(_ name: String, _ sub: I16, _ superscript: I16, _ strikeout: I16) -> U8[] {
+        var bytes = try! File.readBytes(drawingData("fonts/\(name)"))
+        for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+            let at = 12 + 16 * k
+            if bytes.readU32(at: at, endian: .Big) == 0x4F532F32 {
+                let table = Int(bytes.readU32(at: at + 8, endian: .Big))
+                for (place, value) in [(16, sub), (24, superscript), (28, strikeout)] {
+                    bytes[table + place] = U8.truncating(value >> 8)
+                    bytes[table + place + 1] = U8.truncating(value)
+                }
+            }
+        }
+
+        return bytes
+    }
+
+    let names = ["SableTestSans.ttf", "SableTestCff.otf"]
+    let faces = [marked(names[0], 300, 500, 700), marked(names[1], 100, 250, 400)]
+    // The collection's header, then each font with its tables' places moved.
+    var bytes: U8[] = [0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 2]
+    var start = 20
+    for face in faces {
+        bytes.append(contentsOf: [U8(start >> 24), U8(start >> 16 & 0xFF), U8(start >> 8 & 0xFF), U8(start & 0xFF)])
+        start += (face.count + 3) & ~3
+    }
+
+    for face in faces {
+        let base = bytes.count
+        var moved = face
+        for k in 0..<Int(face.readU16(at: 4, endian: .Big)) {
+            let at = 12 + 16 * k + 8
+            let place = Int(face.readU32(at: at, endian: .Big)) + base
+            for i in 0..<4 {
+                moved[at + i] = U8(place >> (24 - 8 * i) & 0xFF)
+            }
+        }
+
+        bytes.append(contentsOf: moved)
+        while bytes.count % 4 != 0 {
+            bytes.append(0)
+        }
+    }
+
+    for index in 0..<2 {
+        let alone = try! Font(faces[index])
+        let inCollection = try! Font(bytes, index: index)
+        let units = F32(alone.metrics.unitsPerEm)
+        var ys: F32[][] = []
+        var strikes: Image<Rgba8>[] = []
+        for font in [alone, inCollection, try! Font.load(drawingData("fonts/\(names[index])"))] {
+            var options = SvgRenderOptions()
+            options.fonts = { _ in font }
+            let text = svg("<text y='50' font-size='20'>a<tspan baseline-shift='super'>a</tspan><tspan baseline-shift='sub'>a</tspan></text>")
+            ys.append(record(text, options: options).places.map { $0.1.y })
+            strikes.append(render("<text y='18' font-size='20' text-decoration='line-through'>a</text>", options: options))
+        }
+
+        ys.removeLast()
+        require(ys[0].count == 3 && ys[1].count == 3)
+        let up = F32(index == 0 ? 500 : 250) * 20 / units
+        let down = F32(index == 0 ? 300 : 100) * 20 / units
+        for y in ys {
+            expect((y[0] - 50).abs() < 0.02 && (y[1] - 50 + up).abs() < 0.02 && (y[2] - 50 - down).abs() < 0.02, "\(y)")
+        }
+
+        // The line where the face alone has it, which is not where the font
+        // as it was made does.
+        expect(strikes[0] == strikes[1] && strikes[0] != strikes[2])
+    }
+}
+
 @test
 fn anchorsPlaceEachChunk() {
     let runs = record(svg("<text y='10' text-anchor='middle'><tspan x='10'>ab</tspan><tspan x='30' y='20'>cd</tspan></text><text y='30' x='40' text-anchor='end'>ef<tspan font-size='30'>g</tspan><tspan font-weight='bold' letter-spacing='1'>h</tspan></text>", "width='60' height='40'"), options: withFont()).runs

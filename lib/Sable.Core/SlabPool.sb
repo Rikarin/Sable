@@ -29,7 +29,9 @@ public struct SlabPool<T>: Sequence {
     // room than the value.
     var slots: T[]
 
-    // Each slot's generation: odd while it holds a value, even while empty.
+    // Each slot's generation: odd while it holds a value, and while it is
+    // empty, even and negated, which no handle's is, so that a handle needs
+    // nothing but comparing.
     var generations: Int[]
 
     // The empty slots, the one emptied last at the end.
@@ -66,9 +68,10 @@ public struct SlabPool<T>: Sequence {
         count += 1
         if !vacant.isEmpty {
             let index = Int(vacant.removeLast())
-            generations[index] += 1
+            let generation = 1 - generations[index]
+            generations[index] = generation
             slots[index] = value
-            return SlabHandle(index: index, generation: generations[index])
+            return SlabHandle<T> { index: index, generation: generation }
         }
 
         if slots.count == 2147483647 {
@@ -77,11 +80,12 @@ public struct SlabPool<T>: Sequence {
 
         slots.append(value)
         generations.append(1)
-        return SlabHandle(index: slots.count - 1, generation: 1)
+        return SlabHandle<T> { index: slots.count - 1, generation: 1 }
     }
 
     /// Whether the handle names a value the pool holds: false for a stale
-    /// one, whose value was removed.
+    /// one, whose value was removed, and for one made of a generation in
+    /// which the slot is empty.
     public fn contains(_ handle: SlabHandle<T>) -> Bool {
         return handle.index >= 0 && handle.index < generations.count && generations[handle.index] == handle.generation
     }
@@ -113,7 +117,7 @@ public struct SlabPool<T>: Sequence {
         }
 
         let value = slots.take(at: handle.index)
-        generations[handle.index] += 1
+        generations[handle.index] = -handle.generation - 1
         vacant.append(handle.index unchecked as I32)
         count -= 1
         return value
@@ -126,7 +130,7 @@ public struct SlabPool<T>: Sequence {
         while index >= 0 {
             if (generations[index] & 1) == 1 {
                 _ = slots.take(at: index)
-                generations[index] += 1
+                generations[index] = -generations[index] - 1
             }
 
             vacant.append(index unchecked as I32)
@@ -161,7 +165,12 @@ public struct SlabPool<T>: Sequence {
             fatalError("a stale handle: slot \(handle.index) is not one of this pool's \(generations.count)")
         }
 
-        fatalError("a stale handle: the value of slot \(handle.index), generation \(handle.generation), was removed; the slot is in generation \(generations[handle.index])")
+        let generation = generations[handle.index].abs()
+        if generation == handle.generation {
+            fatalError("a stale handle: slot \(handle.index) is empty in generation \(handle.generation)")
+        }
+
+        fatalError("a stale handle: the value of slot \(handle.index), generation \(handle.generation), was removed; the slot is in generation \(generation)")
     }
 }
 
@@ -176,9 +185,11 @@ public struct SlabHandle<T>: Hashable, Debug {
 
     /// The handle of a slot and generation, as one was taken apart: a
     /// pool refuses it unless that generation of the slot holds a value.
+    /// A negative generation, which no slot has, is taken as 0, in which
+    /// every slot is empty.
     public init(index: Int, generation: Int) {
         self.index = index
-        self.generation = generation
+        self.generation = generation < 0 ? 0 : generation
     }
 
     public operator == (lhs: SlabHandle<T>, rhs: SlabHandle<T>) -> Bool {
@@ -209,7 +220,7 @@ public struct SlabPoolIterator<T>: Iterator {
             position += 1
             let generation = generations[index]
             if (generation & 1) == 1 {
-                return (SlabHandle(index: index, generation: generation), slots[index])
+                return (SlabHandle<T> { index: index, generation: generation }, slots[index])
             }
         }
 

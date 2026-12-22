@@ -1,0 +1,150 @@
+module Main
+
+// The members bound to one another by name (#1200, #1364): a protocol's
+// requirement with what meets it, and what a class overrides with its
+// overrides. References are given for all of them when asked, and a rename
+// is of all of them or of none.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+extension LanguageServer {
+    /// A member with every other that is bound to it by its name, however
+    /// indirectly, as an analysis knows them, the member first: of a
+    /// requirement, the member of each type that meets it and the defaults
+    /// extensions give it; of a class's member, what it overrides and what
+    /// overrides it. What the compiler made is left out.
+    static fn relatives(_ analysis: Analysis, _ symbol: Symbol) -> Symbol[] {
+        var family = [symbol]
+        guard symbol is FunctionSymbol || symbol is FieldSymbol, symbol.containingSymbol is NamedTypeSymbol || symbol.containingSymbol is ExtensionSymbol else {
+            return family
+        }
+
+        // Extensions and base types bind with the signatures.
+        analysis.compilation.typeBinder.forceAll()
+        var ties: (first: Symbol, second: Symbol)[] = []
+        // Each protocol's requirements of the name, looked up once.
+        var asked: Dictionary<NamedTypeSymbol, Symbol[]> = [:]
+        for type in LanguageServer.memberTypes(analysis) {
+            for member in type.members(named: symbol.name) where member.kind == symbol.kind {
+                if let other = ConformanceChecker.overridden(type, member) ?? LanguageServer.requirementOfDefault(type, member) {
+                    ties.append((first: member, second: other))
+                }
+            }
+
+            if type.typeKind == .Protocol || type.baseTypes.isEmpty {
+                continue
+            }
+
+            for supertype in Conversions.supertypes(type) {
+                guard let proto = (supertype as? NamedTypeSymbol)?.originalDefinition, proto.typeKind == .Protocol else {
+                    continue
+                }
+
+                let requirements = asked[proto] ?? proto.members(named: symbol.name).filter { $0.kind == symbol.kind && $0.containingSymbol is NamedTypeSymbol }
+                asked[proto] = requirements
+                for requirement in requirements {
+                    if let met = LanguageServer.memberMeeting(type, requirement) {
+                        ties.append((first: requirement, second: met))
+                    }
+                }
+            }
+        }
+
+        var next = 0
+        while next < family.count {
+            let member = family[next]
+            next += 1
+            for (first, second) in ties {
+                var other: Symbol? = none
+                if SemanticModel.sameSymbol(first, member) {
+                    other = second
+                } else if SemanticModel.sameSymbol(second, member) {
+                    other = first
+                }
+
+                if let found = other, !found.declarations.isEmpty, !family.contains(where: { SemanticModel.sameSymbol($0, found) }) {
+                    family.append(found)
+                }
+            }
+        }
+
+        return family
+    }
+
+    /// The types whose members the analysis's documents declare: those
+    /// declared there, and those an extension there is of.
+    static fn memberTypes(_ analysis: Analysis) -> NamedTypeSymbol[] {
+        var types = LanguageServer.declaredTypes(analysis)
+        var known = Set(types)
+        for each in analysis.compilation.extensions where analysis.documentOf(each.syntax.node) != none {
+            if let ext = analysis.compilation.getDeclaredSymbol(each.syntax.node) as? ExtensionSymbol, known.insert(ext.extendedType.originalDefinition) {
+                types.append(ext.extendedType.originalDefinition)
+            }
+        }
+
+        return types
+    }
+
+    /// The requirement a member of a protocol's extension is a default for.
+    static fn requirementOfDefault(_ type: NamedTypeSymbol, _ member: Symbol) -> Symbol? {
+        return type.typeKind == .Protocol && member.containingSymbol is ExtensionSymbol ? WitnessRule.requirementOf(member) : none
+    }
+
+    /// The member of a type that meets a requirement: its own, a base
+    /// class's or a default (ConformanceRoute.sb).
+    static fn memberMeeting(_ type: NamedTypeSymbol, _ requirement: Symbol) -> Symbol? {
+        if let function = requirement as? FunctionSymbol {
+            return SilGen.implementation(type, function)
+        }
+
+        guard let property = requirement as? FieldSymbol else {
+            return none
+        }
+
+        let rule = WitnessRule(type, property)
+        var at: NamedTypeSymbol? = type
+        while let owner = at {
+            for member in owner.members(named: property.name) {
+                if let field = member as? FieldSymbol, field.isStatic == property.isStatic, rule.allows(field) {
+                    return field
+                }
+            }
+
+            at = SilGen.superclassOf(owner)?.originalDefinition
+        }
+
+        return none
+    }
+
+    /// Whether calls label an argument with a symbol's name: a parameter
+    /// with no other label, and a stored property of a struct whose
+    /// initialiser is the one the compiler makes of its properties.
+    static fn labelsArguments(_ symbol: Symbol) -> Bool {
+        if let parameter = symbol as? ParameterSymbol {
+            return parameter.label == none && ((parameter.containingSymbol as? FunctionSymbol).map { $0.functionKind != .Accessor } ?? false)
+        }
+
+        guard let field = symbol as? FieldSymbol, !field.isStatic, let type = field.containingSymbol as? NamedTypeSymbol, type.typeKind == .Struct else {
+            return false
+        }
+
+        return type.originalDefinition.members(named: "init").contains(where: { LanguageServer.takesLabel($0, field) })
+    }
+
+    /// Whether a function is one whose arguments a symbol of
+    /// 'labelsArguments' labels, and has such an argument.
+    static fn takesLabel(_ function: Symbol, _ symbol: Symbol) -> Bool {
+        if symbol is ParameterSymbol {
+            return SemanticModel.sameSymbol(function, symbol.containingSymbol)
+        }
+
+        guard let made = function as? FunctionSymbol, made.functionKind == .Initializer, made.isSynthesized, SemanticModel.sameSymbol(made.containingSymbol, symbol.containingSymbol) else {
+            return false
+        }
+
+        return made.parameters.contains(where: { ($0.label ?? $0.name) == symbol.name })
+    }
+}

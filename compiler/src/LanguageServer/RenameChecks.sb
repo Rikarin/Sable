@@ -77,10 +77,10 @@ extension LanguageServer {
     /// program wrong, or none: each package the edits touch (and the one
     /// asked from) compiled again with them made, the documents that are
     /// edited or name 'newName' already are held to what they were — no
-    /// error they had not, each renamed use naming the renamed declaration,
+    /// error they had not, each renamed use naming a renamed declaration,
     /// each use of 'newName' naming what it named.
     fn renameCollision(
-        _ snapshot: LspSnapshot, _ keys: String[], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)?
+        _ snapshot: LspSnapshot, _ keys: String[], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)[]
     ) throws(LspError) -> String? {
         let grown = newName.utf8Count - symbol.name.utf8Count
         var documents = snapshot.documents
@@ -108,6 +108,12 @@ extension LanguageServer {
             }
 
             return "\(path)\n\(start)"
+        }
+
+        var targets = Set<String>()
+        for (uri, start) in declared {
+            let declaredPath = LspWorkspace.fullPath(LspWorkspace.pathOf(uri) ?? uri)
+            targets.insert("\(declaredPath)\n\(renamedFiles[declaredPath]?.toNew(start, grown) ?? start)")
         }
 
         for key in keys {
@@ -143,16 +149,14 @@ extension LanguageServer {
                 let model = after.model(document.file)
                 let renamedHere = edit?.spans.map { edit!.toNew($0.start, grown) } ?? []
 
-                // Each renamed use names the renamed declaration.
-                if let (uri, start) = declared {
-                    let declaredPath = LspWorkspace.fullPath(LspWorkspace.pathOf(uri) ?? uri)
-                    let target = "\(declaredPath)\n\(renamedFiles[declaredPath]?.toNew(start, grown) ?? start)"
+                // Each renamed use names a renamed declaration.
+                if !targets.isEmpty {
                     for at in renamedHere {
                         guard let now = model.getSymbolAt(at) else {
                             continue
                         }
 
-                        if placeOf(after, now, true) != target {
+                        if !targets.contains(placeOf(after, now, true) ?? "") {
                             return "the use at \(Path.fileName(document.file.path)):\(after.positionText(document.file, at)) would name \(LanguageServer.described(after, now))"
                         }
                     }
@@ -184,8 +188,12 @@ extension LanguageServer {
 
     /// What a new name clashes with: the declaration of that name in scope
     /// where the renamed one is, if there is one.
-    static fn clashOf(_ analysis: Analysis, _ declared: (uri: String, start: Int)?, _ newName: String) -> String {
-        if let (uri, start) = declared, let owner = analysis.snapshot.find(uri), analysis.contains(owner.file) {
+    static fn clashOf(_ analysis: Analysis, _ declared: (uri: String, start: Int)[], _ newName: String) -> String {
+        for (uri, start) in declared {
+            guard let owner = analysis.snapshot.find(uri), analysis.contains(owner.file) else {
+                continue
+            }
+
             for symbol in analysis.model(owner.file).lookupSymbols(start) {
                 if symbol.name == newName {
                     return "it would clash with \(LanguageServer.described(analysis, symbol))"
@@ -210,22 +218,27 @@ extension LanguageServer {
     // Documentation
     // -----------------------------------------------------------------------
 
-    /// The uses of a symbol in the examples of the doc comments of an
-    /// analysis's documents: each example compiled, as 'sable test --doc'
-    /// compiles it, with the package, and its names that name the symbol
-    /// found in the comment they were written in.
-    static fn exampleReferences(_ analysis: Analysis, _ symbol: Symbol) -> (document: LspDocument, span: TextSpan)[] {
+    /// The uses of symbols, all of one name, in the examples of the doc
+    /// comments of an analysis's documents: each example compiled, as
+    /// 'sable test --doc' compiles it, with the package, and its names that
+    /// name one of the symbols, or label an argument with it, found in the
+    /// comment they were written in.
+    static fn exampleReferences(_ analysis: Analysis, _ symbols: Symbol[]) -> (document: LspDocument, span: TextSpan)[] {
         var found: (document: LspDocument, span: TextSpan)[] = []
+        guard let name = symbols.first?.name else {
+            return found
+        }
+
         var examples: (document: LspDocument, tree: SourceFile)[] = []
         var counts: Dictionary<String, Int> = [:]
         for document in analysis.documents {
             let text = document.text
-            if !text.contains("```sable") || !text.contains(symbol.name) {
+            if !text.contains("```sable") || !text.contains(name) {
                 continue
             }
 
             for tree in DocExamples.extract(document.file, &counts) {
-                if tree.text.contains(symbol.name) {
+                if tree.text.contains(name) {
                     examples.append((document: document, tree: tree))
                 }
             }
@@ -250,19 +263,26 @@ extension LanguageServer {
             let model = compilation.getSemanticModel(tree)
             let lines = SourceLines(tree.text)
             let own = SourceLines(document.text)
-            for token in tree.root.descendantTokens() {
-                if token.text != symbol.name || !SemanticModel.sameSymbol(model.getSymbolAt(token.span.start), symbol) {
-                    continue
+            var uses: TextSpan[] = []
+            for token in tree.root.descendantTokens() where token.text == name {
+                if let named = model.getSymbolAt(token.span.start), symbols.contains(where: { SemanticModel.sameSymbol(named, $0) }) {
+                    uses.append(token.span)
                 }
+            }
 
+            for symbol in symbols where LanguageServer.labelsArguments(symbol) {
+                uses.append(contentsOf: LanguageServer.argumentLabels(tree.root, { member in model.getMemberModel(member) }, symbol))
+            }
+
+            for use in uses {
                 // The example's line is the comment's, without its '/// '.
-                let position = lines.linePosition(token.span.start)
+                let position = lines.linePosition(use.start)
                 let lineStart = own.position(position.line, 1)
                 let comment = own.lineText(position.line)
-                let column = token.span.start - lines.position(position.line, 1)
+                let column = use.start - lines.position(position.line, 1)
                 let start = lineStart + LanguageServer.docPrefixLength(comment) + column
-                let span = TextSpan(start: start, length: token.span.length)
-                if span.end <= document.text.utf8Count && span.of(document.text) == symbol.name {
+                let span = TextSpan(start: start, length: use.length)
+                if span.end <= document.text.utf8Count && span.of(document.text) == name {
                     found.append((document: document, span: span))
                 }
             }

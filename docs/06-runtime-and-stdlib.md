@@ -3703,6 +3703,14 @@ exactly in 128 bits and rounded once, half to even. Its text
 read with weeks and days of exactly 24 hours, and years and months, which
 have no fixed length, are refused.
 
+A timeout, lifetime or expiration that does not fit where it is counted
+from means *never*: a deadline is made with `saturatingAdding`
+(`saturatingAdd` of two durations), so `Duration.max` is the way to say it
+and any other that is past the clock's end is the same, and a number of
+seconds read from a setting that is more than a `Duration` holds is
+`Duration.max` (`PoolOptions`, `CacheEntryOptions`). It neither traps nor
+comes at once.
+
 ### Dates, times and time zones
 
 `Sable.Time` follows jiff's design. A moment is a `UtcDateTime` (seconds

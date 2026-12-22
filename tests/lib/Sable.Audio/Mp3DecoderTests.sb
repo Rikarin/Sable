@@ -41,8 +41,9 @@ struct Bits {
         }
     }
 
-    mutating fn append(_ other: Bits) {
-        for i in 0..<other.count {
+    // Another's bits, its first `limit` where it has more.
+    mutating fn append(_ other: Bits, limit: Int = Int.max) {
+        for i in 0..<other.count.min(other: limit) {
             write(Int(other.bytes[i / 8] >> U8(7 - i % 8)) & 1, 1)
         }
     }
@@ -241,7 +242,8 @@ fn frame(
     for g in granules {
         let data = mainData(g)
         side(&sideBits, g, length: data.count, mpeg1: mpeg1)
-        main.append(data)
+        // A length stated short is where the next granule starts.
+        main.append(data, limit: g.claimedLength >= 0 ? g.claimedLength : Int.max)
     }
 
     if protected {
@@ -671,6 +673,60 @@ fn damagedFramesAreRefused() {
     var zero = Granule()
     zero.switched = true
     expectThrows(AudioError.Corrupt("an MPEG audio granule switching to blocks of type 0")) { _ = try decodeAll([frame(granules: alike(zero))]) }
+}
+
+// Of one channel, or of the second of two, whose first is as it should be.
+@test(arguments: [(1, 1), (1, 2), (2, 1), (2, 2)])
+fn aGranuleShorterThanItsScaleFactorsIsRefused(_ version: Int, _ channels: Int) {
+    var short = Granule()
+    // slen of 4 and 3 bits in MPEG-1; of 1, 1, 0 and 0 in MPEG-2.
+    short.scalefacCompress = version == 1 ? 15 : 96
+    short.claimedLength = 1
+    var granules = alike(Granule(lines: line(30)), version: version, channels: channels)
+    granules[channels - 1] = short
+    expectThrows(AudioError.Corrupt("an MPEG audio granule shorter than its scale factors")) {
+        _ = try decodeAll([frame(version: version, bitrate: version == 1 ? 14 : 8, mode: channels == 1 ? 3 : 0, granules: granules)])
+    }
+}
+
+// Big values, or a quadruple, past the length the granule states: what ends
+// within it is decoded, the pair that does not and all after it are 0, and
+// the other channel is as it was.
+@test(arguments: [1, 2])
+fn linesPastAGranulesLengthAreZero(_ channels: Int) throws(AudioError) {
+    fn decoded(_ g: Granule) throws(AudioError) -> F32[] {
+        var granules = alike(Granule(lines: line(100)), channels: channels)
+        for gr in 0..<2 {
+            granules[gr * channels + channels - 1] = g
+        }
+
+        return try decodeAll(repeated(frame(mode: channels == 1 ? 3 : 0, granules: granules), 3))
+    }
+
+    // Pairs of (1, 1): three bits and two signs.
+    let ones = Int[](repeating: 1, count: 40)
+    let whole = Granule(lines: ones)
+    let half = Granule(lines: Int[](repeating: 1, count: 20))
+    var cut = whole
+    for length in [50, 51, 54] {
+        cut.claimedLength = length
+        expect(try decoded(cut) == (try decoded(half)))
+    }
+
+    // Not a line fits.
+    cut.claimedLength = 1
+    expect(try decoded(cut) == (try decoded(Granule())))
+
+    // Quadruples of four ones: eight bits.
+    var quadruples = whole
+    quadruples.big = 0
+    quadruples.claimedLength = 5 * 8
+    let five = try decoded(quadruples)
+    quadruples.claimedLength = 5 * 8 + 3
+    expect(try decoded(quadruples) == five)
+    expect(five == (try decoded(half)))
+    quadruples.claimedLength = 3
+    expect(try decoded(quadruples) == (try decoded(Granule())))
 }
 
 @test

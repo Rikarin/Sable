@@ -1,0 +1,154 @@
+module FuzzAudio
+
+// The decoders of Sable.Audio on any bytes: each must give samples or throw
+// an AudioError, never trap, and never make room for more than what the
+// bytes hold. Ogg's pages are given their own CRC before they are read, so
+// that a changed byte is not refused for that alone.
+
+import Sable.Testing
+import Sable.Audio
+
+@fuzz
+fn wav(_ data: U8[:]) {
+    guard let file = try? WavFile(parsing: data) else {
+        return
+    }
+
+    assert(file.floats().samples.count == file.frameCount * file.channels, "wav: other samples than its frames")
+    _ = try? file.samples()
+}
+
+@fuzz
+fn flac(_ data: U8[:]) {
+    guard let file = try? FlacFile(parsing: data) else {
+        return
+    }
+
+    _ = try? file.decode()
+}
+
+// The bytes as one frame after another, whatever refuses them, then as a file.
+@fuzz
+fn mp3(_ data: U8[:]) {
+    var decoder = Mp3Decoder()
+    var samples: F32[] = []
+    var at = 0
+    while let header = Mp3FrameHeader.read(data[at..<data.count]) {
+        let length = header.length == 0 ? data.count - at : header.length.min(other: data.count - at)
+        let before = samples.count
+        let frames = try? decoder.decode(data[at..<at + length], into: &samples)
+        assert(samples.count - before == (frames ?? 0) * header.channels, "mp3: other samples than its frames")
+        at += length
+    }
+
+    guard let file = try? Mp3File(parsing: data) else {
+        return
+    }
+
+    _ = try? file.decode()
+}
+
+// Packets, each after its length in two bytes, the highest first.
+fn packets(_ data: U8[:]) -> U8[:][] {
+    var all: U8[:][] = []
+    var at = 0
+    while at + 2 <= data.count {
+        let length = (Int(data[at]) << 8 | Int(data[at + 1])).min(other: data.count - at - 2)
+        all.append(data[at + 2..<at + 2 + length])
+        at += 2 + length
+    }
+
+    return all
+}
+
+// Three headers, then audio.
+@fuzz
+fn vorbis(_ data: U8[:]) {
+    let all = packets(data)
+    if all.count < 3 {
+        return
+    }
+
+    guard var decoder = try? VorbisDecoder(identification: all[0], comments: all[1], setup: all[2]) else {
+        return
+    }
+
+    for i in 3..<all.count {
+        var samples: F32[] = []
+        let frames = try? decoder.decode(all[i], into: &samples)
+        assert(samples.count == (frames ?? 0) * decoder.channels, "vorbis: other samples than its frames")
+    }
+}
+
+// The rate and channels in a byte, then audio.
+@fuzz
+fn opus(_ data: U8[:]) {
+    if data.isEmpty {
+        return
+    }
+
+    let rates = [8000, 12000, 16000, 24000, 48000]
+    let channels = Int(data[0] >> 7) + 1
+    var decoder = try! OpusDecoder(sampleRate: rates[Int(data[0] & 0x7F) % 5], channels: channels)
+    for packet in packets(data[1..<data.count]) {
+        var samples: F32[] = []
+        let frames = try? decoder.decode(packet, into: &samples)
+        assert(samples.count == (frames ?? 0) * channels, "opus: other samples than its frames")
+    }
+}
+
+// The bytes with the CRC of each page made its own, as far as pages follow
+// one another.
+fn checked(_ data: U8[:]) -> U8[] {
+    var bytes = data.toArray()
+    var at = 0
+    while at + 27 <= bytes.count {
+        let segments = Int(bytes[at + 26])
+        var length = 27 + segments
+        if at + length > bytes.count {
+            break
+        }
+
+        for i in 0..<segments {
+            length += Int(bytes[at + 27 + i])
+        }
+
+        if at + length > bytes.count {
+            break
+        }
+
+        var crc: U32 = 0
+        for i in 0..<length {
+            crc ^= i >= 22 && i < 26 ? 0 : U32(bytes[at + i]) << 24
+            for _ in 0..<8 {
+                crc = (crc & 0x8000_0000) != 0 ? (crc << 1) ^ 0x04C1_1DB7 : crc << 1
+            }
+        }
+
+        for i in 0..<4 {
+            bytes[at + 22 + i] = .truncating(crc >> U32(8 * i))
+        }
+
+        at += length
+    }
+
+    return bytes
+}
+
+@fuzz
+fn oggVorbis(_ data: U8[:]) {
+    guard let file = try? OggVorbisFile(parsing: checked(data)) else {
+        return
+    }
+
+    _ = try? file.decode()
+}
+
+@fuzz
+fn oggOpus(_ data: U8[:]) {
+    guard let file = try? OggOpusFile(parsing: checked(data)) else {
+        return
+    }
+
+    _ = try? file.decode()
+}

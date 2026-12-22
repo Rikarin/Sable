@@ -115,10 +115,10 @@ extension Binder {
         if let range = RangePatternSyntax.cast(node) {
             // Over an optional it matches the value held, as a literal does.
             if let optional = inputType as? OptionalTypeSymbol {
-                return BoundSomePattern(node, optional, bindRangePattern(range, optional.underlyingType))
+                return BoundSomePattern(node, optional, bindRangeOrMember(range, optional.underlyingType))
             }
 
-            return bindRangePattern(range, inputType)
+            return bindRangeOrMember(range, inputType)
         }
 
         if let tuple = TuplePatternSyntax.cast(node) {
@@ -224,6 +224,89 @@ extension Binder {
         return BoundRangePattern(range.node, inputType, lower, upper)
     }
 
+    /// The range against a union: its one member the bounds are of, as a
+    /// literal is matched (#1517).
+    fn bindRangeOrMember(_ range: RangePatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        guard let either = StructuralUnionTypeSymbol.of(inputType) else {
+            return bindRangePattern(range, inputType)
+        }
+
+        var bounds: (type: TypeSymbol, isLiteral: Bool)[] = []
+        for bound in [range.left, range.right] {
+            if let written = bound, let known = typeOfBound(written) {
+                bounds.append(known)
+            }
+        }
+
+        guard let member = memberMatched(either, inputType, bounds, range.node) else {
+            return BoundErrorPattern(range.node)
+        }
+
+        return BoundUnionMemberPattern(range.node, inputType, member, bindRangePattern(range, member))
+    }
+
+    /// What a range's bound is of; none where the value matched says, as of
+    /// '.zero', or where the bound is no value, which is reported as it is
+    /// bound.
+    fn typeOfBound(_ bound: PatternSyntax) -> (type: TypeSymbol, isLiteral: Bool)? {
+        let node = bound.node
+        if let parenthesized = ParenthesizedPatternSyntax.cast(node) {
+            return typeOfBound(parenthesized.pattern)
+        }
+
+        if let literal = LiteralPatternSyntax.cast(node) {
+            guard let type = literalType(literal) else {
+                return none
+            }
+
+            return (type: type, isLiteral: true)
+        }
+
+        diagnosticBag.suppress()
+        defer {
+            diagnosticBag.unsuppress()
+        }
+
+        var named: TypeSymbol? = none
+        if let binding = BindingPatternSyntax.cast(node), binding.letOrVarKeyword == none, !binding.identifier.isMissing {
+            named = bindNameAsValue(binding.identifier.text, node).type
+        } else if let member = UnionCasePatternSyntax.cast(node), let qualifier = member.qualifier,
+            let owner = sub(compilation.typeBinder.bindType(qualifier, containingSymbol, scope)) as? NamedTypeSymbol {
+            named = (reached(owner.members(named: member.identifier.text)).first as? FieldSymbol)?.type
+        }
+
+        guard let type = named, !type.isError else {
+            return none
+        }
+
+        return (type: type, isLiteral: false)
+    }
+
+    /// The one member of a union that what a pattern compares with may be;
+    /// none, reported, where none or several are.
+    fn memberMatched(_ either: StructuralUnionTypeSymbol, _ inputType: TypeSymbol, _ compared: (type: TypeSymbol, isLiteral: Bool)[], _ node: SyntaxNode) -> TypeSymbol? {
+        let members = either.cases.filter({ member in
+            compared.allSatisfy({ value in
+                value.type.equals(member) || value.isLiteral && !(member is ExistentialTypeSymbol) && conversions.hasImplicitConversion(value.type, member, sourceIsLiteral: true)
+            })
+        })
+
+        if members.count == 1 {
+            return members[0]
+        }
+
+        if members.isEmpty {
+            let kinds = compared.map({ "'\($0.type.toDisplayString())'" }).joined(separator: " and ")
+            error(.ERR_PatternTypeMismatch, node.span, "a pattern of \(kinds) cannot match '\(inputType.toDisplayString())'")
+            return none
+        }
+
+        let fits = members.map({ "'\(either.shown($0))'" }).joined(separator: " and ")
+        let text = node.text.trimmed()
+        error(.ERR_PatternTypeMismatch, node.span, "'\(text)' fits \(fits) of '\(inputType.toDisplayString())': test for the one it is to match, 'case let value as \(either.shown(members[0]))', and compare 'value' in a 'where'")
+        return none
+    }
+
     fn bindRangeBound(_ bound: PatternSyntax, _ inputType: TypeSymbol, _ kind: BinaryOperatorKind, _ symbol: String) -> BoundPattern {
         let made = bindRangeBoundCore(bound, inputType, kind, symbol)
         record(bound.node, made)
@@ -280,6 +363,15 @@ extension Binder {
     /// The value matched, held in a local of the pattern's own, '==' to
     /// 'value', or, for a range's bound, compared with it as 'kind' says.
     fn comparedPattern(_ node: SyntaxNode, _ inputType: TypeSymbol, _ value: BoundExpression, _ token: SyntaxToken, _ kind: BinaryOperatorKind = .Equal, _ symbol: String = "==") -> BoundPattern {
+        // Of a union, with a value of one of its members: that member.
+        if let optional = inputType as? OptionalTypeSymbol, StructuralUnionTypeSymbol.of(optional.underlyingType) != none, !(value.type is OptionalTypeSymbol), !Binder.isNone(value) {
+            return BoundSomePattern(node, optional, comparedPattern(node, optional.underlyingType, value, token, kind, symbol))
+        }
+
+        if let either = StructuralUnionTypeSymbol.of(inputType), !value.type.equals(inputType), let member = either.cases.first(where: { $0.equals(value.type) }) {
+            return BoundUnionMemberPattern(node, inputType, member, comparedPattern(node, member, value, token, kind, symbol))
+        }
+
         let subject = LocalSymbol("$case", containingSymbol, node, false)
         subject.typeResolver = { inputType }
         let held = BoundBindingPattern(node, inputType, subject)
@@ -312,6 +404,31 @@ extension Binder {
         return comparedPattern(pattern.node, inputType, value, pattern.identifier, kind, symbol)
     }
 
+    /// The type a literal pattern is of by itself; none for 'none', which
+    /// is of any optional.
+    fn literalType(_ pattern: LiteralPatternSyntax) -> TypeSymbol? {
+        let kind = pattern.token.kind
+        if kind == SableKind.IntegerLiteralToken.raw {
+            return core.int
+        }
+
+        if kind == SableKind.FloatLiteralToken.raw {
+            return core.f64
+        }
+
+        if kind == SableKind.CharLiteralToken.raw {
+            return core.char
+        }
+
+        if kind == SableKind.StringLiteralToken.raw || kind == SableKind.MultilineStringLiteralToken.raw || kind == SableKind.RawStringLiteralToken.raw {
+            return core.string
+        }
+
+        return kind == SableKind.TrueKeyword.raw || kind == SableKind.FalseKeyword.raw ? core.bool : none
+    }
+
+    /// 'case 5', 'case -1.5', 'case "a"', 'case none'. Against a union, the
+    /// member the literal fits, of which there must be one (#1517).
     fn bindLiteralPattern(_ pattern: LiteralPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
         let token = pattern.token
         let kind = token.kind
@@ -330,23 +447,17 @@ extension Binder {
             return BoundSomePattern(pattern.node, optional, bindLiteralPattern(pattern, optional.underlyingType))
         }
 
-        var literalType: TypeSymbol = ErrorTypeSymbol.instance
-        if kind == SableKind.IntegerLiteralToken.raw {
-            literalType = core.int
-        } else if kind == SableKind.FloatLiteralToken.raw {
-            literalType = core.f64
-        } else if kind == SableKind.CharLiteralToken.raw {
-            literalType = core.char
-        } else if kind == SableKind.StringLiteralToken.raw || kind == SableKind.MultilineStringLiteralToken.raw || kind == SableKind.RawStringLiteralToken.raw {
-            literalType = core.string
-        } else if kind == SableKind.TrueKeyword.raw || kind == SableKind.FalseKeyword.raw {
-            literalType = core.bool
-        } else if kind == SableKind.NoneKeyword.raw {
-            literalType = inputType
+        let written = literalType(pattern)
+        if let type = written, let either = StructuralUnionTypeSymbol.of(inputType) {
+            guard let member = memberMatched(either, inputType, [(type: type, isLiteral: true)], pattern.node) else {
+                return BoundErrorPattern(pattern.node)
+            }
+
+            return BoundUnionMemberPattern(pattern.node, inputType, member, bindLiteralPattern(pattern, member))
         }
 
-        if !inputType.isError && !literalType.isError && !conversions.hasImplicitConversion(literalType, inputType, sourceIsLiteral: true) {
-            error(.ERR_PatternTypeMismatch, pattern.node.span, "a '\(literalType.toDisplayString())' pattern cannot match '\(inputType.toDisplayString())'")
+        if let type = written, !inputType.isError && !conversions.hasImplicitConversion(type, inputType, sourceIsLiteral: true) {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "a '\(type.toDisplayString())' pattern cannot match '\(inputType.toDisplayString())'")
         }
 
         return BoundLiteralPattern(pattern.node, inputType, token.green.value.map { LiteralValue.Token($0) }, pattern.minusToken != none)
@@ -513,6 +624,22 @@ extension Binder {
 
         var fields: BoundRecordPatternField[] = []
         var incomplete = false
+
+        // 'case P { x: 1 }' of a 'P?' or a 'P | String': the P there is.
+        if pattern.type != none, !owner.isError, !owner.equals(inputType) {
+            if let optional = inputType as? OptionalTypeSymbol, !(owner is OptionalTypeSymbol) {
+                return BoundSomePattern(pattern.node, optional, bindRecordPattern(pattern, optional.underlyingType))
+            }
+
+            if let either = StructuralUnionTypeSymbol.of(inputType) {
+                guard let member = either.cases.first(where: { $0.equals(owner) }) else {
+                    error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(owner.toDisplayString())' is no member of '\(inputType.toDisplayString())'")
+                    return BoundErrorPattern(pattern.node)
+                }
+
+                return BoundUnionMemberPattern(pattern.node, inputType, member, bindRecordPattern(pattern, member))
+            }
+        }
 
         guard let named = owner as? NamedTypeSymbol else {
             if !owner.isError {

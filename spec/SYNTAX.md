@@ -1916,6 +1916,14 @@ case crc32Kind                 // a value in scope, compared with '=='
 case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
 
+A literal or a range against an `Int | String` is of one of the union's
+members, and matches that member: `case 5` tests for the `Int` and then its
+value, `case "a"..."f"` for the `String`. A name (`case limit`, `0..<limit`) is
+of the member of its type, and `P { x: 0 }` of the member `P`. A literal that
+fits several members (`5` of an `Int | F64`), or none, is an error (S6000): say
+which with a type test, `case let n as Int where n == 5`. A match on a
+`Bool | String` that has `true`, `false` and `is String` is exhaustive.
+
 ### Alternatives that bind
 
 The alternatives of one case, with `|` anywhere a pattern goes or with `,`

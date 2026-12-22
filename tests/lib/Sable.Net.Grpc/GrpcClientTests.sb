@@ -116,12 +116,44 @@ fn bytesAreCarriedAsBase64() {
 }
 
 @test
-fn aTimeoutIsSaidInWholeMilliseconds() {
+fn aTimeoutIsSaidInTheFinestUnitEightDigitsHold() {
     expect(GrpcCallOptions().timeoutField == none)
-    expect(GrpcCallOptions(timeout: .microseconds(10)).timeoutField == "1m")
-    expect(GrpcCallOptions(timeout: .nanoseconds(0)).timeoutField == "1m")
-    expect(GrpcCallOptions(timeout: .microseconds(1500)).timeoutField == "2m")
-    expect(GrpcCallOptions(timeout: .seconds(3)).timeoutField == "3000m")
+    expect(GrpcCallOptions(timeout: .microseconds(10)).timeoutField == "10000n")
+    expect(GrpcCallOptions(timeout: .nanoseconds(99_999_999)).timeoutField == "99999999n")
+    expect(GrpcCallOptions(timeout: .milliseconds(100)).timeoutField == "100000u")
+    expect(GrpcCallOptions(timeout: .seconds(100)).timeoutField == "100000m")
+    expect(GrpcCallOptions(timeout: .hours(48)).timeoutField == "172800S")
+    expect(GrpcCallOptions(timeout: .hours(30000)).timeoutField == "1800000M")
+    expect(GrpcCallOptions(timeout: .hours(2000000)).timeoutField == "2000000H")
+    // Rounded up, into the next unit where that is a ninth digit.
+    expect(GrpcCallOptions(timeout: .nanoseconds(100_000_001)).timeoutField == "100001u")
+    expect(GrpcCallOptions(timeout: .nanoseconds(99_999_999_000)).timeoutField == "99999999u")
+    expect(GrpcCallOptions(timeout: .nanoseconds(99_999_999_001)).timeoutField == "100000m")
+    expect(GrpcCallOptions(timeout: .nanoseconds(5_999_999_940_000_000_001)).timeoutField == "1666667H")
+    expect(GrpcCallOptions(timeout: .max).timeoutField == "2562048H")
+    // No time left is the shortest there is: the number is above 0.
+    expect(GrpcCallOptions(timeout: .zero).timeoutField == "1n")
+    expect(GrpcCallOptions(timeout: .min).timeoutField == "1n")
+}
+
+@test(arguments: [
+    1, 99_999_999, 100_000_001, 99_999_999_999, 100_000_000_001, 99_999_999_999_999, 100_000_000_000_001, 172_800_000_000_001, 99_999_999_999_999_999,
+    100_000_000_000_000_001, 5_999_999_999_999_999_999, 6_000_000_000_000_000_001, 9_223_372_036_854_775_807,
+])
+fn aTimeoutSaidIsReadBackNeverShorter(_ nanoseconds: Int) {
+    let field = GrpcCallOptions(timeout: .nanoseconds(nanoseconds)).timeoutField!
+    expect(field.count <= 9)
+    let back = GrpcCallOptions.parseTimeout(field)!.totalNanoseconds
+    // Rounded up to its unit, of which there are ten thousand at least.
+    expect(back >= nanoseconds && back - nanoseconds <= nanoseconds / 10000)
+}
+
+@test
+fn aTimeoutFieldPastADurationIsTheLongest() {
+    expect(GrpcCallOptions.parseTimeout("99999999H") == .max)
+    expect(GrpcCallOptions.parseTimeout("2562048H") == .max)
+    expect(GrpcCallOptions.parseTimeout("2562047H") == .hours(2562047))
+    expect(GrpcCallOptions.parseTimeout("99999999M") == .minutes(99999999))
 }
 
 @test(arguments: [("1H", 3600000000000), ("2M", 120000000000), ("3S", 3000000000), ("4m", 4000000), ("5u", 5000), ("6n", 6), ("99999999n", 99999999)])
@@ -339,7 +371,7 @@ fn aRequestIsSentAsGrpcSaysAndItsHeadRead() async throws {
 
     let sent = fake.requests[0]
     expect(sent.method == .post && sent.url.path == method)
-    expect(sent.headers["te"] == "trailers" && sent.headers["grpc-encoding"] == "gzip" && sent.headers["grpc-timeout"] == "30000m")
+    expect(sent.headers["te"] == "trailers" && sent.headers["grpc-encoding"] == "gzip" && sent.headers["grpc-timeout"] == "30000000u")
     expect(sent.headers["user-agent"] == "mine/1")
     var frames = GrpcFrameReader(HttpBody(bytes: try await sent.body!.bytes()), encoding: "gzip")
     expect(try GrpcHealthCheckRequest.parse((try await frames.next())!).service == "demo")
@@ -660,5 +692,6 @@ fn aMethodsTimeoutIsItsCallsDeadline() async throws {
     _ = try await Health.unary(retrying(fake, timeout: "\"timeout\": \"20s\", "), method, GrpcHealthCheckRequest())
     let field = fake.requests[0].headers["grpc-timeout"]!
     // What is left of the deadline when the attempt starts: at most 20s.
-    expect(field.hasSuffix("m") && field.count == 6)
+    let left = GrpcCallOptions.parseTimeout(field)!
+    expect(left > .zero && left <= .seconds(20))
 }

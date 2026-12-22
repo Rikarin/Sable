@@ -242,3 +242,60 @@ fn assetsTakeTheOptionsOfWhatIsServed() throws {
     expect(assets.asset("noext/README")!.fingerprintedPath.hasPrefix("noext/README."))
     expect((try? StaticAssets.scan(files, root: "nowhere")) == none)
 }
+
+@test
+fn aDirectorysRedirectStaysOnThisHost() async throws {
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(InMemoryFileSystem(["root/evil.example/index.html": "x", "root/a b/č/index.html": "y"]), root: "root"))
+    for target in ["//evil.example", "///evil.example", "/evil.example"] {
+        expect((await get(app, target)).headers["Location"] == "/evil.example/", target)
+    }
+
+    expect((await get(app, "//evil.example?x=1")).headers["Location"] == "/evil.example/?x=1")
+    expect((await get(app, "/a%20b/č")).headers["Location"] == "/a%20b/%C4%8D/")
+}
+
+@test
+fn aListingsLinksGoToItsFiles() async throws {
+    let names = ["100%25.txt", "a#b.txt", "javascript:alert(1).txt", "what?.txt", "a&b \"c\".txt", "č.txt", "a+b.txt"]
+    let files = InMemoryFileSystem()
+    try files.createDirectory("root/d", recursive: true)
+    for name in names {
+        try files.write("root/d/" + name, name)
+    }
+
+    try files.createDirectory("root/d/e#f")
+    var options = StaticFileOptions()
+    options.directoryBrowsing = true
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: "root", options: options))
+    let page = try await (await get(app, "/d/")).body.text()
+    expect(page.contains("<a href=\"javascript%3Aalert(1).txt\">javascript:alert(1).txt</a>") && page.contains("<a href=\"e%23f/\">e#f/</a>"), page)
+    var links: String[] = []
+    for part in page.split("href=\"") {
+        links.append(part.split('"')[0].toString())
+    }
+
+    expect(links.count == names.count + 2)
+    for link in links[1...] {
+        expect(!link.contains(":") && !link.contains("#") && !link.contains("?") && !link.contains("&"), link)
+        if !link.hasSuffix("/") && !link.contains("%3A") {
+            let found = await get(app, "/d/" + link)
+            let text = try await found.body.text()
+            expect(found.status == .ok && names.contains(text), link)
+        }
+    }
+}
+
+@test
+fn anAssetsUrlIsPercentEncoded() async throws {
+    let assets = try StaticAssets.scan(InMemoryFileSystem(["www/a b/c#1%.css": "a{}"]), root: "www")
+    let url = assets.url("a b/c#1%.css")!
+    expect(url.hasPrefix("/a%20b/c%231%25.") && url.hasSuffix(".css"), url)
+    let app = WebApplication()
+    app.use(assets)
+    expect((await get(app, url)).status == .ok)
+}
+
+// The disk's files, counting those opened and those read whole.
+@immutable

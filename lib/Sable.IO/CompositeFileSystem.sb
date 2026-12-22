@@ -4,7 +4,8 @@ import Sable.Concurrency
 
 /// File systems laid one over another: a path is read from the first
 /// that has it, a directory lists what each holds there, and everything
-/// written goes to the first. .NET's `CompositeFileProvider`, which reads
+/// written goes to the first, in which a directory that only another has is
+/// made when something is written into it. .NET's `CompositeFileProvider`, which reads
 /// a build's own files over those embedded in it, or a site's over a
 /// theme's.
 ///
@@ -33,6 +34,7 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     public fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try makeParent(path.filePath)
         try layers[0].writeBytes(path, bytes)
     }
 
@@ -40,14 +42,16 @@ public final class CompositeFileSystem: FileSystem {
     /// only another has is copied there first.
     public fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
         try lift(path)
+        try makeParent(path.filePath)
         try layers[0].appendBytes(path, bytes)
     }
 
-    public fn metadata(_ path: some PathLike) throws(IoError) -> FileMetadata {
-        return try (holder(path) ?? layers[0]).metadata(path)
+    public fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
+        return try (holder(path, followLinks: followLinks) ?? layers[0]).metadata(path, followLinks: followLinks)
     }
 
     public fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try makeParent(path.filePath)
         try layers[0].createDirectory(path, recursive: recursive)
     }
 
@@ -87,19 +91,29 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     /// Renames in the first layer: a file only another has is copied
-    /// there first.
+    /// there first. Unless 'overwrite', what any layer has at the new path
+    /// is an error.
     public fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        _ = try metadata(source, followLinks: false)
+        if !overwrite && source.filePath != target.filePath {
+            try checkFree(target)
+        }
+
         try lift(source)
+        try makeParent(target.filePath)
         try layers[0].rename(from: source, to: target, overwrite: overwrite)
     }
 
-    /// Copies into the first layer, from whichever has the file.
+    /// Copies into the first layer, from whichever has the file. Unless
+    /// 'overwrite', what any layer has at the new path is an error.
     public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
-        if !overwrite && (try? metadata(target)) != none {
-            throw .AlreadyExists(path: target.filePath.string ?? "")
+        if !overwrite {
+            try checkFree(target)
         }
 
-        try layers[0].writeBytes(target, try readBytes(source))
+        let bytes = try readBytes(source)
+        try makeParent(target.filePath)
+        try layers[0].writeBytes(target, bytes)
     }
 
     /// A token cancelled the first time something the filter matches
@@ -122,9 +136,9 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     // The first layer that has something at the path.
-    fn holder(_ path: some PathLike) -> (any FileSystem)? {
+    fn holder(_ path: some PathLike, followLinks: Bool = true) -> (any FileSystem)? {
         for layer in layers {
-            if (try? layer.metadata(path)) != none {
+            if (try? layer.metadata(path, followLinks: followLinks)) != none {
                 return layer
             }
         }
@@ -132,9 +146,30 @@ public final class CompositeFileSystem: FileSystem {
         return none
     }
 
+    // An error where any layer has something at the path.
+    fn checkFree(_ path: some PathLike) throws(IoError) {
+        if holder(path, followLinks: false) != none {
+            throw .AlreadyExists(path: path.filePath.string ?? "")
+        }
+    }
+
+    // The directory of the path made in the first layer, if it is one here
+    // that only another layer has.
+    fn makeParent(_ path: FilePath) throws(IoError) {
+        if layers.count == 1 {
+            return
+        }
+
+        if let parent = path.parent {
+            if !parent.isEmpty && (try? layers[0].metadata(parent, followLinks: false)) == none && directoryExists(parent) {
+                try layers[0].createDirectory(parent, recursive: true)
+            }
+        }
+    }
+
     // The file copied into the first layer, if only another has it.
     fn lift(_ path: some PathLike) throws(IoError) {
-        if layers.count == 1 || (try? layers[0].metadata(path)) != none {
+        if layers.count == 1 || (try? layers[0].metadata(path, followLinks: true)) != none {
             return
         }
 
@@ -142,8 +177,10 @@ public final class CompositeFileSystem: FileSystem {
             return
         }
 
-        if !(try holder.metadata(path)).isDirectory {
-            try layers[0].writeBytes(path, try holder.readBytes(path))
+        if !(try holder.metadata(path, followLinks: true)).isDirectory {
+            let bytes = try holder.readBytes(path)
+            try makeParent(path.filePath)
+            try layers[0].writeBytes(path, bytes)
         }
     }
 }

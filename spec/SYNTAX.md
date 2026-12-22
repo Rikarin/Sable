@@ -2159,7 +2159,13 @@ requirement that takes `Self` is unreachable in it): a type parameter two
 parameters name, since the two existentials may hold different types; one
 a parameter names inside another type (`T?`, `T[]`, `(T) -> Int`); one a result or an error names inside another type (`T?`, `T[]`,
 `throws(T)`), which cannot be erased; one a `where` clause ties to another
-type.
+type. There `T` is the existential itself, which is a call the compiler accepts
+only where the existential is a type that conforms to `T`'s protocols: they
+have no static member, no initialiser, no requirement that takes `Self` and
+none of an associated type (docs/03 §3.2, "An existential as a type argument").
+`total(shapes)` for `fn total<T: Shape>(_ all: T[])` with an instance-only
+`Shape` is one; `Set(values)` of an `(any Hashable)[]` is refused (S3007), as is
+`pair(e, f)` of two `any Equatable`s for one `T`.
 
 The registry knows the conformances of the types a program declares; a
 call that opens a Type makes their tables, and how to box them, for every

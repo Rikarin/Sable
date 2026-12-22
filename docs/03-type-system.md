@@ -211,6 +211,32 @@ a `T[]` field has no statically known size, so it cannot go in the inline
 buffer and cannot be boxed without copying to a fixed layout. This is a
 restriction the programmer sees as a diagnostic, and it is the price of Pillar 5.
 
+### An existential as a type argument
+
+Generic code given one existential for a type parameter opens it: `T` is the
+type of the value it holds (spec/SYNTAX.md, "Opening an existential"). Where it
+cannot, as for an `(any P)[]` given for a `T[]`, or two existentials for two
+parameters of one `T`, `T` is `any P` itself, and so is what is written for a
+type parameter, `Box<any P>`. That needs `any P` to be a type that conforms to
+`P`, and it is one only where `P`, and each protocol it refines, asks nothing
+of the conforming type itself. Then every requirement is a call through the
+value. It is not one where `P` has
+
+- a `static` member or an initialiser, as an existential is no type that has
+  one;
+- a requirement that takes `Self`, as two existentials may hold values of two
+  types;
+- an associated type a member is of, as each value has its own.
+
+So an `any Shape` with `fn area() -> Int` is a `Shape`, and `total(shapes)` for
+`fn total<T: Shape>(_ all: T[])` runs with `T` the existential. An `any
+Equatable`, `any Hashable` or `any Comparable` is not itself one: `Set(xs)` of an
+`(any Hashable)[]`, a `[any Hashable: V]`, and `same(e, f)` for `fn
+same<T: Equatable>(_ a: T, _ b: T)` are refused, with the requirement that is in
+the way (S3007, S3023). What to do instead is give the values one at a time
+(`for x in xs { show(x) }`), or a type of one's own that says when two are
+equal.
+
 ### Associated types and recursive constraints
 
 ```sable

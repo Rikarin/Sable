@@ -1351,6 +1351,51 @@ extension Binder {
         }
     }
 
+    /// Whether a call that binds a type parameter to an existential opens
+    /// it, running the callee with the value it holds, as far as the
+    /// callee's declaration says (SYNTAX.md "Opening an existential"): the
+    /// same rule as lowering's (SilGenOpening.opensExistential).
+    static fn opensExistential(_ callee: FunctionSymbol, _ parameter: TypeParameterSymbol, _ type: TypeSymbol) -> Bool {
+        guard let constraint = (type as? ExistentialTypeSymbol)?.constraint, !parameter.constraints.isEmpty else {
+            return false
+        }
+
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            guard let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol, !proto.isConstructed, proto.typeParameters.isEmpty else {
+                return false
+            }
+        }
+
+        if callee.thrownType.map({ Binder.mentions($0, parameter) }) ?? false
+            || !callee.returnType.equals(parameter) && Binder.mentions(callee.returnType, parameter)
+            || callee.sameTypeRequirements.contains(where: { Binder.mentions($0.left, parameter) || Binder.mentions($0.right, parameter) })
+            || callee.ownTypeParameters.contains(where: { $0.constraints.contains(where: { Binder.mentions($0, parameter) }) }) {
+            return false
+        }
+
+        var taking = 0
+        for each in callee.parameters {
+            if each.type.equals(parameter) {
+                if each.modifier != .None && each.modifier != .In && each.modifier != .InOut {
+                    return false
+                }
+
+                taking += 1
+            } else if Binder.mentions(each.type, parameter) {
+                return false
+            }
+        }
+
+        return taking == 1
+    }
+
+    /// Why a call cannot give an existential for a type parameter that it
+    /// does not open.
+    static fn notOpened(_ parameter: TypeParameterSymbol, _ given: TypeSymbol, _ constraint: TypeSymbol, _ why: String) -> String {
+        return "'\(parameter.name)' would be '\(given.toDisplayString())' itself, which is not '\(constraint.toDisplayString())', though what it holds is: \(why). "
+            + "Only a call that gives one existential for a '\(parameter.name)' alone opens it, to run with the value's own type: call it for each value"
+    }
+
     /// Whether a type meets every one of the constraints.
     fn satisfiesAll(_ type: TypeSymbol, _ constraints: TypeSymbol[]) -> Bool {
         for constraint in constraints {
@@ -2207,6 +2252,12 @@ extension Binder {
                         + "which is not '\(applied.toDisplayString())'\(Conversions.because(argument, applied, conversions.equivalence))"
                     )
                 }
+
+                // Not opened, it is the existential itself, which must then
+                // be such a type (SYNTAX.md "Opening an existential").
+                if let why = Conversions.whyNotItself(argument, applied), !Binder.opensExistential(candidate, typeParameter, argument) {
+                    return reject(Binder.notOpened(typeParameter, argument, applied, why))
+                }
             }
         }
 
@@ -2237,6 +2288,18 @@ extension Binder {
             }
 
             let applied = substitution.apply(requirement.constraint)
+            if Conversions.whyNotItself(subjectType, applied) != none && Conversions.satisfies(subjectType, applied, conversions.equivalence) {
+                if let asked = requirement.subject as? TypeParameterSymbol, candidate.typeParameters.contains(where: { $0 === asked }),
+                    Binder.opensExistential(candidate, asked, subjectType) {
+                    continue
+                }
+
+                return reject(
+                    "it requires '\(requirement.subject.toDisplayString()): \(applied.toDisplayString())', and '\(subjectType.toDisplayString())' is not"
+                    + Conversions.because(subjectType, applied, conversions.equivalence)
+                )
+            }
+
             if !Conversions.satisfies(subjectType, applied, conversions.equivalence) {
                 return reject(
                     "it requires '\(requirement.subject.toDisplayString()): \(applied.toDisplayString())', "

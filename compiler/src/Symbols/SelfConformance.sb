@@ -1,0 +1,118 @@
+module Compiler.Symbols
+
+// Whether an existential is a type that conforms to its protocols (docs/03
+// §3.2, "An existential as a type argument"): what a 'T: P' may be bound to
+// when it is bound to 'any P' itself, not to the type of the value one
+// holds, as for a 'T[]' given an '(any P)[]'.
+//
+// It is one where every requirement is a member of an instance that says
+// nothing of the instance's own type: each is then a call through the
+// value. A static member or an initialiser belongs to a type, and 'any P' is
+// none that has one; one that takes 'Self' is given another existential,
+// which may hold a value of another type; and an associated type is a
+// different one for each value.
+
+extension Conversions {
+    /// Why an existential is not a type that conforms to the constraint,
+    /// though what it holds does, or none where it is one, and for any
+    /// other type.
+    public static fn whyNotItself(_ source: TypeSymbol, _ constraint: TypeSymbol) -> String? {
+        guard source is ExistentialTypeSymbol || source is CompositionTypeSymbol, (source as? ExistentialTypeSymbol)?.metatypeOf == none else {
+            return none
+        }
+
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            guard let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+                continue
+            }
+
+            if let why = Conversions.asksOfItsType(proto.originalDefinition) {
+                return why
+            }
+        }
+
+        return none
+    }
+
+    /// True when a type is one that conforms to a constraint by itself, as
+    /// what a type parameter is bound to must be: any that meets it, but an
+    /// existential whose protocol asks something of a value's own type.
+    public static fn conforms(_ source: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence? = none) -> Bool {
+        return Conversions.satisfies(source, constraint, context) && Conversions.whyNotItself(source, constraint) == none
+    }
+
+    /// The first requirement of a protocol, or of one it refines, that is
+    /// about the conforming type rather than an instance of it, said as why
+    /// 'any P' does not meet it.
+    static fn asksOfItsType(_ proto: NamedTypeSymbol) -> String? {
+        var visited: NamedTypeSymbol[] = []
+        var pending = [proto]
+        var next = 0
+        while next < pending.count {
+            let at = pending[next]
+            next += 1
+            if visited.contains(where: { $0 === at }) {
+                continue
+            }
+
+            visited.append(at)
+            for member in at.members where member.containingSymbol is NamedTypeSymbol {
+                if let why = Conversions.asksOfItsType(member, at) {
+                    return why
+                }
+            }
+
+            for written in at.baseTypes {
+                if let refined = written as? NamedTypeSymbol, refined.typeKind == .Protocol {
+                    pending.append(refined.originalDefinition)
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn asksOfItsType(_ member: Symbol, _ proto: NamedTypeSymbol) -> String? {
+        let named = "'\(proto.name).\(member.name)'"
+        if let function = member as? FunctionSymbol {
+            if function.functionKind == .Initializer {
+                return "'\(proto.name)' requires an initialiser, and an existential is no type to make a value of"
+            }
+
+            if let own = proto.selfTypeParameter,
+                function.parameters.contains(where: { $0.type.equals(proto) || Binder.mentions($0.type, own) }) {
+                return "\(named) takes a 'Self', and two existentials may hold values of two types"
+            }
+
+            if function.isStatic {
+                return "\(named) is static, and an existential has none"
+            }
+
+            for associated in proto.associatedTypes {
+                if Binder.mentions(function.returnType, associated) || function.parameters.contains(where: { Binder.mentions($0.type, associated) })
+                    || (function.thrownType.map({ Binder.mentions($0, associated) }) ?? false) {
+                    return "\(named) is of '\(associated.name)', which each value's own type says"
+                }
+            }
+
+            return none
+        }
+
+        if let property = member as? FieldSymbol {
+            if property.isStatic {
+                return "\(named) is static, and an existential has none"
+            }
+
+            for associated in proto.associatedTypes where Binder.mentions(property.type, associated) {
+                return "\(named) is of '\(associated.name)', which each value's own type says"
+            }
+
+            // What is stored through one existential may be another type's.
+            if let own = proto.selfTypeParameter, property.isComputed ? property.hasSetter : property.isMutable, property.type.equals(proto) || Binder.mentions(property.type, own) {
+                return "\(named) is set to a 'Self', and two existentials may hold values of two types"
+            }
+        }
+
+        return none
+    }
+}

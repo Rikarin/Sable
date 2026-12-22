@@ -713,8 +713,13 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     }
 
     Buffer line = { 0 };
-    for (char **argument = spec->argv; *argument != NULL; argument++) {
-        add_argument(&line, *argument);
+    for (size_t i = 0; spec->argv[i] != NULL; i++) {
+        if (i > 0 && spec->raw != NULL && spec->raw[i - 1] == '1') {
+            buffer_add(&line, " ", 1);
+            buffer_add(&line, spec->argv[i], strlen(spec->argv[i]));
+        } else {
+            add_argument(&line, spec->argv[i]);
+        }
     }
 
     buffer_add(&line, "", 1);

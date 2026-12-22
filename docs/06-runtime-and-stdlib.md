@@ -1931,7 +1931,8 @@ Sable.Data          the database provider interface (ADO.NET's
                     SqlState and DataErrorKind, ConnectionString,
                     TransactionOptions; DataSource (pooled on AsyncPool,
                     PoolOptions); TestDriver, scripted, in memory (below)
-Sable.Process       Command (arguments, environment, directory, streams;
+Sable.Process       Command (arguments, rawArgument, environment,
+                    directory, streams;
                     detached, processGroup, noWindow, userId, groupId,
                     user(_:password:), priority, affinity, terminal; spawn,
                     output, status), Child (piped
@@ -3939,8 +3940,12 @@ place.
   async-signal-safe calls, its failure (no such directory, not a program)
   sent back through a pipe the exec closes; macOS uses `posix_spawn`, whose
   errors come back as they are; Windows `CreateProcessW`, its arguments
-  quoted as `CommandLineToArgvW` reads them. A batch file is refused: cmd
-  would read its arguments as commands, whatever the quoting.
+  quoted as `CommandLineToArgvW` reads them, and those of
+  `Command.rawArgument` as they are, which is for a program that reads its
+  line otherwise (`cmd.exe`, whose own rules the caller then quotes by);
+  elsewhere, where a program is given arguments and no line, a command with
+  one throws `Unsupported`. A batch file is refused: cmd would read its
+  arguments as commands, whatever the quoting.
 - **What a child has.** Its three streams and no other descriptor
   (`POSIX_SPAWN_CLOEXEC_DEFAULT`, `close_range`, a handle list), everything
   the runtime opens being closed on exec besides; no signal blocked, none

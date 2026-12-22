@@ -916,6 +916,7 @@ typedef struct ProcessError {
 // What to start, and how.
 typedef struct ProcessSpec {
     char **argv;           // the program, found on this program's PATH, and its arguments
+    const char *raw;       // Windows: for each argument after the program '1' where it goes on the command line as it is, '0' where it is quoted; NULL: all quoted
     char **environment;    // "NAME=value" each, all the child has; NULL: this program's
     const char *directory; // where it starts; NULL: where this program is
     int stdio[3];

@@ -10,9 +10,9 @@ import Sable.Text
 /// The program is found on this program's PATH, unless it is a path, and is
 /// run itself: no shell reads its arguments, so nothing in them — a space,
 /// a quote, '*', ';' — means anything. (Windows hands a program one line of
-/// text, which is quoted as the C runtime reads it back; a batch file, run
-/// by a shell whatever is asked, is refused.) It is given its three
-/// streams, and none of this program's other files.
+/// text, which is quoted as the C runtime reads it back; `rawArgument` is
+/// for one that reads it otherwise, as `cmd.exe` does; a batch file, run by
+/// a shell whatever is asked, is refused.) It is given its three streams, and none of this program's other files.
 ///
 /// ```sable
 /// let command = Command("cc").arguments(["-c", "main.c"]).environment("LANG", "C").workingDirectory("src")
@@ -26,6 +26,9 @@ public struct Command {
     // The arguments it is given, after its own name, and as the runtime's
     // calls take them: each its bytes, text or not.
     var given: OsString[]
+
+    // The places among them of those for Windows' command line as they are.
+    var raw: Int[]
 
     // What is set, and what removed, over this program's variables — or
     // over none, 'cleared'.
@@ -61,6 +64,7 @@ public struct Command {
     public init(_ program: String) {
         self.program = program
         given = []
+        raw = []
         variables = Dictionary()
         removed = []
         cleared = false
@@ -79,7 +83,8 @@ public struct Command {
     }
 
     /// The arguments it is given, after its own name, as text: what in one
-    /// is not made U+FFFD.
+    /// is not made U+FFFD. One of `rawArgument` is among them as it was
+    /// given, whatever the program makes of it.
     public var argumentList: String[] => given.map { "\($0)" }
 
     /// Given one argument more.
@@ -107,6 +112,45 @@ public struct Command {
             command.given.append(OsString(argument))
         }
 
+        return command
+    }
+
+    /// On Windows, given the text on its command line as it is, a space
+    /// before it, with nothing quoted or escaped: Rust's `raw_arg`. For a
+    /// program that does not read its line as the C runtime does, `cmd.exe`
+    /// first of all, to which a quote in an `argument` comes as `\"`. It goes
+    /// where it stands among the arguments, which are quoted as ever.
+    /// Elsewhere a program is given arguments and no line, and a command
+    /// with one throws Unsupported as it is started.
+    ///
+    /// What is quoted is then the caller's to say, by the program's own
+    /// rules. `cmd.exe` runs a line as typed at a prompt when it is given as
+    /// below: `/S` has it take off the first quote and the last, and leave
+    /// those between, so the line needs no more quoting than at the prompt (a
+    /// path with a space in quotes, `&`, `|`, `<`, `>` and `^` in quotes
+    /// or after a `^` where they are to be themselves; `%NAME%` is the
+    /// variable's value even in quotes), and `/D` keeps out what a registry
+    /// key would have every `cmd.exe` run first. A line ends at a line break.
+    ///
+    /// Never build such a line from text that is not to be trusted (a
+    /// file's name, a form's field, a request's): a quote, a `&` or a `%` in
+    /// it runs what its author chose, and for `cmd.exe` no quoting prevents
+    /// all of that. Give the program itself the text by `argument`, or
+    /// `cmd.exe` by a variable (`environment`) that a program it starts reads.
+    ///
+    /// ```sable
+    /// fn run(line: String) async throws -> Completed {
+    ///     return try await Command("cmd.exe").arguments(["/D", "/S", "/C"]).rawArgument("\"\(line)\"").output()
+    /// }
+    ///
+    /// #if os(windows)
+    /// assert(try! await run(line: "echo \"a b\"").output == "\"a b\"\r\n")
+    /// #endif
+    /// ```
+    public fn rawArgument(_ text: String) -> Command {
+        var command = self
+        command.raw.append(given.count)
+        command.given.append(OsString(text))
         return command
     }
 
@@ -463,6 +507,17 @@ public struct Command {
         return flags
     }
 
+    // Of each argument, '1' where it goes on the command line as it is and
+    // '0' where it is quoted, as sable_process_spawn reads it.
+    fn rawPlaces() -> String {
+        var places = ""
+        for i in 0..<given.count {
+            places += raw.contains(i) ? "1" : "0"
+        }
+
+        return places
+    }
+
     // The account's name refused where the system could not log on by it.
     fn checkAccount() throws(ProcessError) {
         if let name = account {
@@ -518,6 +573,12 @@ public struct Command {
             try ProcessError.check(argument)
         }
 
+        // Refused, rather than given to a program that would read the
+        // quotes in it as its own.
+        if !raw.isEmpty && Platform.os != "windows" {
+            throw .Unsupported
+        }
+
         try ProcessError.check(directory)
         try checkTerminal()
         var flags = 0
@@ -559,7 +620,12 @@ public struct Command {
             files.append("\(terminal)")
         }
 
-        let arguments = given.map { Command.system($0) }
+        var arguments = given.map { Command.system($0) }
+        if !raw.isEmpty {
+            flags = flags | 32768
+            arguments.insert(rawPlaces(), at: 0)
+        }
+
         var handle = 0
         if let name = account {
             // The password's bytes, with a NUL after them, read by the runtime

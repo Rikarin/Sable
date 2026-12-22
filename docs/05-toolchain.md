@@ -2849,6 +2849,11 @@ rather than 277, and `examples/09-todo-api.sb` 960 of its library's 1,605.
 not made again. What it compiles is the same, to the byte
 (`build-cache-tests.sb`, `cli-tests.sb`'s
 `a-build-is-the-same-whatever-the-cache-held`).
+A program that lowers and does not compile, one with no entry point or
+whose lowering reports an error, is made again too before that is said: what
+is reported, and the module `sable dump sil` writes with it, as lowered, its
+own functions and those of the library they reach, does not depend on
+whether the library was known to check (#1636).
 
 **A dependency's declarations from its interface** (#471). A registry, git
 or path dependency's entry has its symbols too, `<package>.symbols` beside its

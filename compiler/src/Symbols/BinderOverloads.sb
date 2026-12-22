@@ -574,6 +574,12 @@ extension Binder {
         return none
     }
 
+    /// '{ ... }' or 'x => ...', in parentheses or not.
+    static fn isWrittenClosure(_ argument: ExpressionSyntax) -> Bool {
+        let node = Binder.unparenthesised(argument).node
+        return ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none
+    }
+
     /// An existential of a protocol that requires something: no function
     /// type has the members.
     static fn asksForMembers(_ type: TypeSymbol) -> Bool {
@@ -582,7 +588,13 @@ extension Binder {
         }
 
         for part in CompositionTypeSymbol.partsOf(existential.constraint) {
-            if let named = part as? NamedTypeSymbol, named.members.contains(where: { $0.containingSymbol is NamedTypeSymbol }) {
+            guard let named = part as? NamedTypeSymbol else {
+                continue
+            }
+
+            var asking = AssociatedTypes.refinedProtocols(named)
+            asking.append(named)
+            if asking.contains(where: { $0.members.contains(where: { $0.containingSymbol is NamedTypeSymbol }) }) {
                 return true
             }
         }
@@ -1896,6 +1908,22 @@ extension Binder {
                 continue
             }
 
+            // 'name<T: Dog>(_ t: T)' before 'name<T: Animal>(_ t: T)', and
+            // before 'name<T>(_ t: T)'. One that comes before the best so far
+            // may still be as good as another that did not (#1360).
+            if let closer = Binder.closer(current, candidate, arguments, labels) {
+                if closer === candidate {
+                    best = candidate
+                    bestCost = cost
+                    bestViews = views
+                    bestConversions = converts
+                    tied = tied.filter { Binder.closer($0, candidate, arguments, labels) !== candidate }
+                    ambiguous = !tied.isEmpty
+                }
+
+                continue
+            }
+
             ambiguous = true
             tied.append(candidate)
         }
@@ -1974,10 +2002,17 @@ extension Binder {
             var quoted: String[] = []
             for contender in contenders {
                 let home = byModule ? Visibility.moduleOf(contender) : none
-                quoted.append("'\(Binder.signature(contender))'" + (home.map { " of '\($0.name)'" } ?? ""))
+                quoted.append("'\(Binder.genericSignature(contender))'" + (home.map { " of '\($0.name)'" } ?? ""))
             }
 
-            error(.ERR_AmbiguousOverload, syntax.span, "the call to '\(chosen.name)' is ambiguous between \(quoted.joined(separator: " and "))")
+            var diagnostic = SableDiagnostic.error(.ERR_AmbiguousOverload, syntax.span, "the call to '\(chosen.name)' is ambiguous between \(quoted.joined(separator: " and "))")
+            for contender in contenders {
+                if let there = contender.declaredHere("declared here") {
+                    diagnostic.related.append(there)
+                }
+            }
+
+            diagnosticBag.add(diagnostic)
         }
 
         return chosen
@@ -2149,6 +2184,13 @@ extension Binder {
             // that could have such a member, which a function's does not.
             if arguments[i] is BoundUnboundClosure, let unbound = ExpressionSyntax.cast(arguments[i].syntax), let mismatch = Binder.shapeMismatch(unbound, wanted) {
                 return reject("argument \(i + 1) is \(mismatch), and '\(parameter.name)' takes '\(wanted.toDisplayString())'")
+            }
+
+            // Whatever type a closure turns out to have is a function's,
+            // which has the members of no protocol (#1360).
+            if arguments[i] is BoundUnboundClosure, let opening = parameter.type as? TypeParameterSymbol, let unbound = ExpressionSyntax.cast(arguments[i].syntax),
+                Binder.isWrittenClosure(unbound), let unmet = opening.constraints.first(where: { Binder.asksForMembers(ExistentialTypeSymbol($0)) }) {
+                return reject("'\(opening.name)' would be the closure's type, which is not '\(unmet.toDisplayString())'")
             }
 
             // A function named as a value has the parameters it has: 'f' of

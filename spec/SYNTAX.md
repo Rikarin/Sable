@@ -665,10 +665,28 @@ implicit widening → protocol conformance → generic. A label left out of a ca
 is a worse match than no label: `find(x)` is `find(_ x: Int)` rather than
 `find(x: Int)`.
 
+An argument of the parameter's own type is an exact match, and any implicit
+conversion a worse one: `g(1)` is `g(_ x: Int)` rather than `g(_ x: Int?)`.
+Of two overloads whose arguments match alike, the one that asks more is
+called. That is the one whose parameters the other could take too, whatever
+they are given: `f(_ xs: T[])` before `f(_ x: T)`, and of two generic ones,
+the one whose requirements mean the other's, by a protocol that refines it, a
+further requirement or a type a `where` clause names. So `name<T: Dog>(_ t: T)`
+comes before `name<T: Animal>(_ t: T)`, and that before `name<T>(_ t: T)`.
+Where neither means the other, as with `T: Equatable` and `T: Animal`, a value
+that is both makes the call ambiguous (S3008).
+
+Of two that take the same arguments, one with no variadic parameter comes
+before one with, and then the one that leaves fewer parameters to their
+defaults: `p(1)` is `p(_ x: Int)` rather than `p(_ xs: Int...)`, and `m(1)` is
+`m(_ x: Int)` rather than `m(_ x: Int, _ y: Int = 0)`.
+
 Two overloads that differ only in whether a closure they take is async are
 told apart by the closure: one that awaits or says `async` is passed to the
 async one, `await measure { await work() }`, and any other to the one that is
-not.
+not. So are two that differ only in whether it may throw: a closure that says
+`throws`, or has a `try` or a `throw` that nothing in it catches, is passed to
+the one that takes a throwing closure, and `q({ 1 })` to the one that does not.
 
 The types a closure's header writes choose as an argument's type does: of
 `each(_ f: (Int) -> Int)` and `each(_ f: (String) -> Int)`,

@@ -110,6 +110,7 @@ extension QuicEngine {
         var packets = builtPackets
         builtPackets = []
         packets.removeAll(keepingCapacity: true)
+        validatesPath = false
         for index in 0..<3 {
             if let packet = buildPacket(index, room: room - (datagram.count - start), now, &datagram) {
                 packets.append(packet)
@@ -123,8 +124,10 @@ extension QuicEngine {
 
         // A datagram of an Initial packet is padded to 1200 bytes: the
         // client's always, the server's if it elicits an ACK (RFC 9000
-        // §14.1). The padding goes in the last packet, before its tag.
-        var pad = false
+        // §14.1). So is one that validates a path, for it to be known to
+        // carry as many (§8.2.1, §8.2.2), but for what a server may not send
+        // yet. The padding goes in the last packet, before its tag.
+        var pad = validatesPath
         for packet in packets {
             if packet.space == 0 && (isClient || packet.isAckEliciting) {
                 pad = true
@@ -137,6 +140,10 @@ extension QuicEngine {
             datagram.removeLast(16)
             datagram.append(repeating: 0, count: more + 16)
             packets[packets.count - 1].payloadCount += more
+        }
+
+        if validatesPath && pathChallenge != none {
+            pathChallengeShort = datagram.count - start < QuicEngine.datagramSize
         }
 
         var sentHandshake = false
@@ -325,7 +332,7 @@ extension QuicEngine {
         var eliciting = false
         if spaces[index].ackPending && !early && (ackDue || wantsToSend || isProbe) {
             let before = datagram.count
-            appendAck(index, &datagram, now)
+            appendAck(index, &datagram, room: left, now)
             frames.append(.Ack(spaces[index].largestReceived))
             left -= datagram.count - before
         }
@@ -348,8 +355,9 @@ extension QuicEngine {
         return PlainPacket(space: index, start: start, headerCount: headerCount, lengthAt: lengthAt, numberLength: numberLength, number: number, payloadCount: payloadCount, frames: frames, isAckEliciting: eliciting, isEarly: early)
     }
 
-    /// The space's ACK frame, of every packet received from its floor on.
-    mutating fn appendAck(_ index: Int, _ payload: inout U8[], _ now: Instant) {
+    /// The space's ACK frame, of the packets received from its floor on, the
+    /// last ones of as many as there is room for.
+    mutating fn appendAck(_ index: Int, _ payload: inout U8[], room: Int, _ now: Instant) {
         if spaces[index].received.isEmpty {
             spaces[index].ackPending = false
             return
@@ -357,7 +365,7 @@ extension QuicEngine {
 
         let delay = (now - spaces[index].largestReceivedAt).totalMicroseconds >> 3
         let counts = spaces[index].ecnReceived
-        QuicFrame.encodeAck(&payload, spaces[index].largestReceived, delay > 0 ? delay : 0, spaces[index].received, ecn: counts.total > 0 ? counts : none)
+        QuicFrame.encodeAck(&payload, spaces[index].largestReceived, delay > 0 ? delay : 0, spaces[index].received, ecn: counts.total > 0 ? counts : none, room: room)
         spaces[index].ackPending = false
         spaces[index].ackDeadline = none
         spaces[index].elicitingSinceAck = 0
@@ -411,12 +419,14 @@ extension QuicEngine {
         // send little to a new address must still send its challenge.
         while index == 2 && !pathResponses.isEmpty && limit - payload.count >= 9 {
             QuicFrame.PathResponse(pathResponses.remove(at: 0)).encode(into: &payload)
+            validatesPath = true
             eliciting = true
         }
 
         if index == 2 && pathChallengePending, let challenge = pathChallenge, limit - payload.count >= 9 {
             QuicFrame.PathChallenge(challenge).encode(into: &payload)
             pathChallengePending = false
+            validatesPath = true
             eliciting = true
         }
 
@@ -486,6 +496,10 @@ extension QuicEngine {
                 if each.sequence == sequence {
                     QuicFrame.NewConnectionId(sequence: sequence, retirePriorTo: 0, each.id, token: each.token).encode(into: &payload)
                     frames.append(.NewConnectionId(sequence))
+                    if sequence > sentLocalSequence {
+                        sentLocalSequence = sequence
+                    }
+
                     eliciting = true
                 }
             }

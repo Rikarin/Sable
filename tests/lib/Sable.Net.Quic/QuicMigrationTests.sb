@@ -6,6 +6,7 @@ module QuicMigrationTests
 
 import QuicRogue
 import QuicSupport
+import Sable.Concurrency
 import Sable.Net
 import Sable.Net.Quic
 import Sable.Testing
@@ -73,6 +74,35 @@ fn aNewPathOfTheClientsThatDoesNotAnswerFails() {
     expect(pair.client.isPathValidated == false)
 }
 
+/// Opens once a client has what `migrate` needs, by its trace: that the
+/// handshake is confirmed, and an id to spare.
+@immutable
+final class CanMove: QuicQlogSink {
+    let missing: Mutex<String[]> = Mutex(["\"handshake_done\"", "\"new_connection_id\""])
+    let ready: Oneshot<Bool> = Oneshot()
+
+    fn write(_ record: String, connection id: String) {
+        if !record.contains("packet_received") {
+            return
+        }
+
+        // Written under the connection's lock, before it takes the frames
+        // in: a call that finds the gate open finds them taken.
+        let isAll = missing.withLock { names in
+            if names.isEmpty {
+                return false
+            }
+
+            names.removeAll { record.contains($0) }
+            return names.isEmpty
+        }
+
+        if isAll {
+            ready.send(true)
+        }
+    }
+}
+
 @test
 fn aClientMovesToANewSocketAndGoesOn() async throws {
     let identity = QuicTestIdentity()
@@ -90,12 +120,16 @@ fn aClientMovesToANewSocketAndGoesOn() async throws {
         return connection.remoteAddress
     }
 
-    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    let canMove = CanMove()
+    var options = identity.clientOptions()
+    options.connection.qlog = canMove
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options)
     let first = try await connection.openStream(bidirectional: true)
     try await first.write([1])
     first.finishWriting()
     expect(try await first.readAll() == [1])
 
+    _ = await canMove.ready.receive()
     let before = connection.localAddress
     expect(try await connection.migrate())
     expect(connection.localAddress.port != before.port)
@@ -207,4 +241,105 @@ fn aServerClosedAtAnAddressThatDoesNotAnswerSendsItNoMoreThanThreeTimes() throws
     expect(peer.drain() <= 3 * datagram.count)
     peer.turn(5)
     expect(peer.server.isClosed)
+}
+
+/// How long the packets were that an engine received with a PATH_CHALLENGE
+/// and with a PATH_RESPONSE, by its trace.
+@immutable
+final class PathPackets: QuicQlogSink {
+    let challenges: Mutex<Int[]> = Mutex([])
+    let responses: Mutex<Int[]> = Mutex([])
+
+    fn write(_ record: String, connection id: String) {
+        if !record.contains("packet_received") {
+            return
+        }
+
+        let length = try! Int.parse(record.split("\"raw\":{\"length\":")[1].split("}")[0])
+        if record.contains("\"path_challenge\"") {
+            challenges.withLock { $0.append(length) }
+        }
+
+        if record.contains("\"path_response\"") {
+            responses.withLock { $0.append(length) }
+        }
+    }
+}
+
+/// A pair whose ends' path validations are recorded.
+fn recorded(_ client: PathPackets, _ server: PathPackets) -> QuicPair {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    var serverOptions = identity.serverOptions()
+    clientOptions.connection.qlog = client
+    serverOptions.connection.qlog = server
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    pair.advance(.seconds(10))
+    return pair
+}
+
+@test
+fn aPathIsValidatedWithDatagramsOf1200Bytes() {
+    // RFC 9000 §8.2.1 and §8.2.2: for the path to be known to carry them.
+    let client = PathPackets()
+    let server = PathPackets()
+    var pair = recorded(client, server)
+    expect(pair.client.migrate(now: pair.now))
+    pair.clientFrom = SocketAddress(IpAddress(127, 0, 0, 2), port: 50001)
+    expect(pair.run { pair in pair.client.isPathValidated == true && pair.server.isPathValidated == true })
+    for lengths in [client.challenges, client.responses, server.challenges, server.responses] {
+        let all = lengths.withLock { $0 }
+        expect(!all.isEmpty && all.allSatisfy { $0 >= 1200 }, "\(all)")
+    }
+}
+
+@test
+fn aPathValidatedWithLessIsValidatedAgainWith1200Bytes() throws {
+    // RFC 9000 §8.2.1: a server whose client's address changed under it, as
+    // a NAT does, may send three times a small packet, and asks again once
+    // the address is validated.
+    let client = PathPackets()
+    let server = PathPackets()
+    var pair = recorded(client, server)
+    pair.clientFrom = SocketAddress(.v4Loopback, port: 50001)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [1])
+    expect(pair.run { pair in pair.server.isPathValidated == true })
+    let challenges = client.challenges.withLock { $0 }
+    expect(challenges.count == 2 && challenges[0] < 200 && challenges[1] >= 1200, "\(challenges)")
+    expect(pair.server.remoteAddress == pair.clientFrom)
+}
+
+@test
+fn aPathThatDoesNotCarry1200BytesIsNotValidated() throws {
+    // The address answers, and the server goes back to the one before.
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(10))
+    pair.clientFrom = SocketAddress(.v4Loopback, port: 50001)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [1])
+    let small = require(pair.client.poll(now: pair.now))
+    pair.server.receive(small, from: pair.clientFrom, now: pair.now)
+    expect(pair.server.isPathValidated == none)
+    pair.pathMtu = 1199
+    pair.advance(.seconds(4))
+    expect(pair.server.isPathValidated == false && pair.server.remoteAddress == clientAddress)
+}
+
+@test
+fn aNewPathSlowerThanTheOldHasTheTimeToAnswer() {
+    // RFC 9000 §8.2.4: three probe timeouts of a path not known yet, not
+    // of the one before, whose round trip is a millisecond here.
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(10))
+    expect(pair.client.migrate(now: pair.now))
+    let challenge = require(pair.client.poll(now: pair.now))
+    pair.now = pair.now + Duration.milliseconds(2500)
+    pair.client.handleTimeout(now: pair.now)
+    expect(pair.client.isPathValidated == none)
+    pair.clientFrom = SocketAddress(IpAddress(127, 0, 0, 2), port: 50001)
+    pair.server.receive(challenge, from: pair.clientFrom, now: pair.now)
+    pair.exchange()
+    expect(pair.client.isPathValidated == true && pair.server.isPathValidated == true)
+    expect(pair.server.remoteAddress == pair.clientFrom)
 }

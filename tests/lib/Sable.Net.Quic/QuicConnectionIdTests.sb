@@ -121,3 +121,126 @@ fn aRetirementLostIsSentAgain() {
     expect(retired.count.withLock { $0 } > 1)
     expect(peer.server.error == none)
 }
+
+/// How long the engine is described: what it keeps, all of it.
+fn kept(_ engine: QuicEngine) -> Int {
+    return "\(engine:?)".utf8Count
+}
+
+@test
+fn aPeerThatRetiresIdsItWasNotSentIsClosed() {
+    // RFC 9000 §19.16: a number greater than any sent is a
+    // PROTOCOL_VIOLATION. One that acknowledges nothing, and so is sent no
+    // more ids once the window is full, comes to such a one.
+    var peer = tracing(Retired())
+    var retired = 0
+    while peer.server.error == none && retired < 100_000 {
+        peer.send(varints([0x19], [retired]))
+        peer.drain()
+        retired += 1
+    }
+
+    expect(peer.server.error?.code == QuicTransportError.protocolViolation.code, "\(peer.server.error:?) after \(retired)")
+}
+
+/// The server's next datagram: the id of the client's it goes to.
+fn destination(_ peer: inout RogueClient) -> U8[] {
+    let datagram = require(peer.server.poll(now: peer.now))
+    return datagram[1..<9].toArray()
+}
+
+/// The id `newId` gives with the sequence number.
+fn idOf(_ sequence: Int) -> U8[] {
+    return [U8(sequence >> 8 & 0xFF), U8(sequence & 0xFF), 1, 2, 3, 4, 5, 6]
+}
+
+@test
+fn anIdRetiredByMovingIsNotUsedWhenItComesAgain() {
+    // RFC 9000 §5.1.2: once retired, an id is not used again, and §19.15:
+    // the same frame may come more than once.
+    var peer = tracing(Retired())
+    var port = 50001
+    for sequence in 1...3 {
+        peer.send(newId(sequence, retirePriorTo: 0))
+        // From another port: the server goes on with the new id.
+        peer.send([0x01, 0, 0, 0], from: SocketAddress(.v4Loopback, port: port))
+        port += 1
+        let to = destination(&peer)
+        expect(to == idOf(sequence), "\(to)")
+        // Counted by hand, as it was not drained.
+        peer.passed()
+        peer.drain()
+        peer.acknowledge()
+    }
+
+    for sequence in 1...3 {
+        peer.send(newId(sequence, retirePriorTo: 0))
+    }
+
+    // Three ids to spare are what it may still give, and all are taken.
+    for sequence in 4...6 {
+        peer.send(newId(sequence, retirePriorTo: 0))
+    }
+
+    expect(peer.server.error == none, "\(peer.server.error:?)")
+    peer.drain()
+    peer.send([0x01, 0, 0, 0], from: SocketAddress(.v4Loopback, port: port))
+    expect(destination(&peer) == idOf(4))
+}
+
+@test
+fn anIdThatComesLateIsUsedAll() {
+    // 3 comes before 2: both are ids not used yet.
+    var peer = tracing(Retired())
+    for sequence in [1, 3] {
+        peer.send(newId(sequence, retirePriorTo: 0))
+    }
+
+    for (index, sequence) in [1, 3, 2].enumerated() {
+        if sequence == 2 {
+            peer.send(newId(2, retirePriorTo: 0))
+        }
+
+        peer.send([0x01, 0, 0, 0], from: SocketAddress(.v4Loopback, port: 50001 + index))
+        expect(destination(&peer) == idOf(sequence))
+        peer.passed()
+        peer.drain()
+        peer.acknowledge()
+    }
+}
+
+@test
+fn aPeerThatLeavesGapsInItsPacketNumbersIsNotKeptAllOfThem() {
+    // RFC 9000 §13.2.3: the receiver limits the ranges it keeps.
+    var peer = tracing(Retired())
+    var sizes: Int[] = []
+    for count in [200, 5000] {
+        for _ in 0..<count {
+            peer.skip()
+            peer.send([0x01, 0, 0, 0])
+            peer.drain()
+        }
+
+        sizes.append(kept(peer.server))
+    }
+
+    expect(peer.server.error == none)
+    expect(sizes[1] < sizes[0] + 1000, "\(sizes)")
+}
+
+@test
+fn anAckOfManyRangesFitsWhatAnAddressNotValidatedMayBeSent() {
+    // RFC 9000 §8 with §13.2.3: the ACK names the ranges there is room for.
+    var peer = tracing(Retired())
+    for _ in 0..<100 {
+        peer.skip(100)
+        peer.send([0x01, 0, 0, 0])
+    }
+
+    let moved = SocketAddress(IpAddress(127, 0, 0, 2), port: 50001)
+    let datagram = peer.packet([0x01, 0, 0, 0])
+    peer.server.receive(datagram, from: moved, now: peer.now)
+    expect(peer.server.remoteAddress == moved)
+    let sent = peer.drain()
+    expect(sent > 0 && sent <= 3 * datagram.count, "\(sent) for \(datagram.count)")
+}

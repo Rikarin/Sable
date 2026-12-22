@@ -16,7 +16,7 @@ extension QuicEngine {
     /// The size the search tries next, if it goes on.
     var nextMtuProbe: Int? {
         get {
-            if mtuSearchDone || mtuProbe != none || !handshakeConfirmed || phase != .Established {
+            if mtuSearchDone || mtuProbe != none || !handshakeConfirmed || phase != .Established || pathChallenge != none {
                 return none
             }
 
@@ -37,6 +37,32 @@ extension QuicEngine {
 
         mtuHigh = high
         mtuSearchDone = high - maxDatagramSize < 16
+    }
+
+    /// Another path, of which nothing is known (RFC 8899 §5.2, RFC 9000
+    /// §14.3): datagrams go back to 1200 bytes, and the search begins again
+    /// once the path is validated. A probe still in flight was of the path
+    /// before, and says nothing now.
+    mutating fn restartMtuSearch() {
+        let head = spaces[2].sentHead
+        for i in head..<spaces[2].sent.count {
+            if QuicEngine.isMtuProbe(spaces[2].sent[i]) {
+                spaces[2].sent[i].frames = SentFrames(.MtuProbe(0))
+            }
+        }
+
+        maxDatagramSize = QuicEngine.datagramSize
+        mtuProbe = none
+        mtuLosses = 0
+        startMtuSearch()
+        dropLargeDatagrams()
+    }
+
+    /// The DATAGRAMs waiting to go that no longer fit one, dropped as if
+    /// lost: they would hold up those after them.
+    mutating fn dropLargeDatagrams() {
+        let most = maxDatagramPayload ?? 0
+        datagramsOut.removeAll { $0.count > most }
     }
 
     /// A probe's datagram appended, if one is due and the congestion window
@@ -69,6 +95,10 @@ extension QuicEngine {
     /// A probe acknowledged: datagrams may be as large, and a larger size
     /// is tried.
     mutating fn mtuProbeAcknowledged(_ size: Int) {
+        if size == 0 {
+            return
+        }
+
         mtuProbe = none
         mtuLosses = 0
         if size > maxDatagramSize {
@@ -82,6 +112,10 @@ extension QuicEngine {
 
     /// A probe lost: three of a size, and the size is too large.
     mutating fn mtuProbeLost(_ size: Int) {
+        if size == 0 {
+            return
+        }
+
         mtuProbe = none
         mtuLosses += 1
         if mtuLosses >= 3 {
@@ -110,6 +144,7 @@ extension QuicEngine {
         mtuProbe = none
         mtuLosses = 0
         mtuSearchDone = mtuHigh - maxDatagramSize < 16
+        dropLargeDatagrams()
     }
 
     /// Whether a packet sent was a probe of the path's MTU.

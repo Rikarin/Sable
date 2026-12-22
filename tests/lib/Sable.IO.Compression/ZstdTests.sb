@@ -427,29 +427,19 @@ fn windowsOfAnySizeRoundTrip(_ log: Int) throws {
 /// Places are counted in 32 bits, 0 being none: what is compressed where the
 /// count would be 0 again, 4 GiB on, is not taken for a match of itself (an
 /// offset of 0) or of what is no place. The zeros before it are runs, which
-/// take no time to compress, but for a block now and then, so that the parser
-/// does not fall behind.
+/// take no time to compress.
 @test(tags: ["slow"], timeout: .minutes(5))
 fn aPlaceIsNoMatchOfItself() async throws {
     let log = 27
     let zeros = U8[](repeating: 0, count: 1 << 17)
-    let noRun = join(zeros[..<15].toArray(), [1])
     // The first place counted is the window's size and one.
     var left = (1 << 32) - (1 << log) - 1
     let encoder = ZstdEncoder(level: 19, windowLog: log)
     var packed = ByteBuffer()
-    var blocks = 0
     while left > 0 {
         let count = left < zeros.count ? left : zeros.count
         encoder.compress(zeros[..<count], into: &packed)
         left -= count
-        blocks += 1
-        if blocks % 128 == 0 && left > 1 << 20 {
-            encoder.flush(into: &packed)
-            encoder.compress(noRun, into: &packed)
-            encoder.flush(into: &packed)
-            left -= noRun.count
-        }
     }
 
     encoder.flush(into: &packed)
@@ -475,5 +465,94 @@ fn aPlaceIsNoMatchOfItself() async throws {
     expect(end == last)
     if await has("zstd") {
         expect(await run("zstd", ["-tq"], input: frame) != none, "zstd reads it")
+    }
+}
+
+/// What a frame of an unsaid length decompresses to, by a decoder that keeps no
+/// more than the window it was made with.
+fn unpacked(_ packed: U8[], dictionary: ZstdDictionary? = none) throws -> U8[] {
+    let decoder = ZstdDecoder(limits: DecompressionLimits(), dictionary: dictionary)
+    var back = ByteBuffer()
+    let step = try decoder.decompress(packed, into: &back)
+    expect(step.status == .Finished && step.consumed == packed.count)
+    return back.takeBytes()
+}
+
+/// Blocks that are a run, or a few bytes flushed, are not parsed, and a parse
+/// may leave its places out of the tables; the window slides all the same. What
+/// comes next is looked for in the window alone (#1626).
+@test(arguments: [1, 3, 5, 6, 9, 14, 17, 19], tags: ["slow"], timeout: .minutes(3))
+fn whatFollowsALongRunRoundTrips(_ level: Int) throws {
+    for windowLog in [10, 12, 17, none] as Int?[] {
+        let window = 1 << (windowLog ?? 23)
+        let last = sample(0, 2000, seed: U64(level))
+        var bytes = U8[](repeating: 0, count: 5 * window + 1000)
+        bytes.append(contentsOf: last)
+        bytes.append(contentsOf: sample(4, 3000))
+        expect(try Zstd.decompress(Zstd.compress(bytes, level: level, windowLog: windowLog)) == bytes, "whole, a window of \(windowLog)")
+
+        // The run by itself, so that what is after it begins a block.
+        let encoder = ZstdEncoder(level: level, windowLog: windowLog)
+        var packed = ByteBuffer()
+        encoder.compress(bytes[..<(5 * window + 1000)], into: &packed)
+        encoder.flush(into: &packed)
+        encoder.compress(bytes[(5 * window + 1000)...], into: &packed)
+        encoder.finish(into: &packed)
+        expect(try unpacked(packed.bytes) == bytes, "in pieces, a window of \(windowLog)")
+    }
+}
+
+/// Runs, repeated phrases (matches of the last offset, which not every level
+/// puts in its tables), blocks of too few bytes to be looked into, ordinary
+/// ones and what does not get smaller, in any order, through small windows.
+@test(tags: ["slow"], timeout: .minutes(5))
+fn anyOrderOfBlocksRoundTrips() throws {
+    let known = sample(4, 6000, seed: 3)
+    let dictionary = try ZstdDictionary(known)
+    for seed in 1...400 {
+        var walk = Walk(U64(seed))
+        let level = 1 + walk.next(19)
+        let windowLog = 10 + walk.next(9)
+        let window = 1 << windowLog
+        let given = walk.next(4) == 0 ? dictionary : none
+        let encoder = ZstdEncoder(level: level, dictionary: given, windowLog: windowLog)
+        var packed = ByteBuffer()
+        var bytes: U8[] = []
+        var steps = 3 + walk.next(12)
+        while steps > 0 {
+            steps -= 1
+            var piece: U8[] = []
+            match walk.next(5) {
+                case 0 => { piece = U8[](repeating: U8(walk.next(256)), count: 1 + walk.next(3 * window)) }
+                case 1 => {
+                    let phrase = sample(0, 2 + walk.next(40), seed: U64(walk.next(1000)))
+                    let count = 1 + walk.next(3 * window)
+                    while piece.count < count {
+                        piece.append(contentsOf: phrase)
+                    }
+                }
+                case 2 => {
+                    // Flushed one by one, past a small window's end.
+                    var left = window <= 4096 ? 700 + walk.next(1000) : 5
+                    while left > 0 {
+                        let few = sample(0, 1 + walk.next(7), seed: U64(left))
+                        encoder.compress(few, into: &packed)
+                        encoder.flush(into: &packed)
+                        bytes.append(contentsOf: few)
+                        left -= 1
+                    }
+                }
+                case _ => { piece = sample(walk.next(8), 1 + walk.next(20_000), seed: U64(walk.next(1000))) }
+            }
+
+            encoder.compress(piece, into: &packed)
+            bytes.append(contentsOf: piece)
+            if walk.next(2) == 0 {
+                encoder.flush(into: &packed)
+            }
+        }
+
+        encoder.finish(into: &packed)
+        require(try unpacked(packed.bytes, dictionary: given) == bytes, "seed \(seed), level \(level), a window of 2 to the \(windowLog)")
     }
 }

@@ -1508,13 +1508,16 @@ public struct LlvmCompile {
     }
 
     /// One link at a time, in the directory it is to run in: lld reads
-    /// relative paths from the process's, and a PDB names it.
-    static let linking: Mutex<Int> = Mutex(0)
+    /// relative paths from the process's, and a PDB names it. Holds what
+    /// lld said where a fatal error stopped it: its state is then not one
+    /// it can link again with.
+    static let linking: Mutex<String?> = Mutex(none)
 
     /// Links with lld in this process, in 'directory', as clang's driver
     /// would with 'arguments' (lldArguments): a Windows program or DLL, a
     /// Linux or macOS program, shared library or relocatable object. None
-    /// where it does not, which is clang's to link.
+    /// where it does not, which is clang's to link, as every link is once
+    /// lld met a fatal error in this process.
     public static fn link(_ arguments: String[], in directory: String, _ target: NativeTarget) -> (Int, String)? {
         guard let lld = LlvmCompile.lldArguments(arguments, target) else {
             return none
@@ -1527,9 +1530,15 @@ public struct LlvmCompile {
 
     /// lld run in this process with 'arguments', its flavour the first's,
     /// in 'directory': its status and what it said.
-    static fn lld(_ api: LlvmApi, _ arguments: String[], in directory: String) -> (Int, String) {
+    /// None where a fatal error stopped lld before and there is a C
+    /// compiler, whose own lld says what is wrong with this link.
+    static fn lld(_ api: LlvmApi, _ arguments: String[], in directory: String) -> (Int, String)? {
         let lld = arguments
-        return linking.withLock({ (_: inout Int) in
+        return linking.withLock({ (stopped: inout String?) in
+            if let said = stopped {
+                return NativeObjects.compilerAvailable ? none : (1, said)
+            }
+
             let before = Process.currentDirectory()
             if !Process.changeDirectory(directory) {
                 return (-1, "could not link in '\(directory)'")
@@ -1539,8 +1548,9 @@ public struct LlvmCompile {
                 _ = Process.changeDirectory(before)
             }
 
-            return unsafe {
+            let (exitCode, output, canRunAgain) = unsafe {
                 let again = RawPtr<CInt>.allocate(count: 1)
+                again.store(1, at: 0)
                 let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
                 said.store(.null, at: 0)
                 let status = lld.withCStrings { api.sableLink($0, CInt(lld.count), again, said) }
@@ -1550,11 +1560,27 @@ public struct LlvmCompile {
                     api.disposeMessage(message)
                 }
 
+                let goesOn = again.load(at: 0) != 0
                 again.deallocate()
                 said.deallocate()
-                return (Int(status), text)
+                (Int(status), text, goesOn)
             }
+
+            if canRunAgain {
+                return (exitCode, output)
+            }
+
+            let whole = LlvmCompile.afterFatal(output)
+            stopped = whole
+            return (exitCode == 0 ? 1 : exitCode, whole)
         })
+    }
+
+    /// What is said of a link a fatal error of lld's stopped: what lld
+    /// said, and that the link failed (#1646).
+    static fn afterFatal(_ said: String) -> String {
+        let text = said.trimmed()
+        return (text.isEmpty ? "" : text + "\n") + "error: linking failed: lld stopped at a fatal error\n"
     }
 
     /// Archives 'names', files of 'directory', as 'output' in this process,

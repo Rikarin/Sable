@@ -5444,7 +5444,13 @@ LLVM writes them in reverse (`constructorsReversed`): its first machine
 cannot be told `UseInitArray`, so a library's start ran before the
 describers it reads were registered. Both go with the next library.
 A trampoline's `targetFuncName` (no C API) is still missing: the
-debugger test of it fails until the shim gives it.
+debugger test of it fails until the shim gives it. A fatal error of lld's
+(a damaged archive, a COFF link with no entry point) ends the compiler with
+exit code 1 and no message (#1646): `SableLlvmLink` runs lld without LLVM's
+`CrashRecoveryContext`, by which lld returns from one. The checkout's shim
+enables it for the link, so the next library gives back what lld said; the
+compiler then says the link failed, and leaves any later link of the process
+to clang, as lld cannot run again after one.
 
 **The tests' IR.** The tests that read IR were written again for LLVM's
 printer (names quoted only where needed, attribute groups, `captures`,

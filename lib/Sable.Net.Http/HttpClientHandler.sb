@@ -87,7 +87,7 @@ public final class HttpClientHandler: HttpHandler {
             var response = try await sendOnce(outgoing)
             if response.version != .Http3 && options.allowHttp3 && outgoing.isSecure {
                 if let field = response.headers["Alt-Svc"] {
-                    let key = HttpClientHandler.originKey(outgoing.url, proxyFor(outgoing.url))
+                    let key = HttpClientHandler.originKey(outgoing.url, proxyFor(outgoing.url), onlyGlobal: outgoing.onlyGlobalAddresses)
                     if field.trimmed().toString() == "clear" {
                         pool.noteHttp3(key, port: none)
                     } else if let port = HttpClientHandler.http3Alternative(field) {
@@ -296,11 +296,17 @@ public final class HttpClientHandler: HttpHandler {
         return result
     }
 
-    /// The origin's key in the pool, with the proxy it goes through.
-    static fn originKey(_ url: Url, _ proxy: HttpProxy?) -> String {
+    /// The origin's key in the pool, with the proxy it goes through, and
+    /// apart where only a global address will do: a connection made without
+    /// that asked may be to another.
+    static fn originKey(_ url: Url, _ proxy: HttpProxy?, onlyGlobal: Bool = false) -> String {
         var key = "\(url.scheme)://\(url.hostname):\(url.effectivePort ?? 0)"
         if let through = proxy {
             key += " via " + through.url.href
+        }
+
+        if onlyGlobal {
+            key += " global"
         }
 
         return key
@@ -332,13 +338,13 @@ public final class HttpClientHandler: HttpHandler {
     /// its start.
     fn sendOnce(_ request: HttpRequest, attempt: Int = 1) async throws(HttpError) -> HttpResponse {
         let proxy = proxyFor(request.url)
-        let key = HttpClientHandler.originKey(request.url, proxy)
+        let key = HttpClientHandler.originKey(request.url, proxy, onlyGlobal: request.onlyGlobalAddresses)
         // HTTP/3 where the request asks for it: over QUIC, which no proxy
         // carries, and under TLS, so for https alone.
         // HTTP/3 also where the origin's Alt-Svc offered it and the request
         // may go higher than it asks.
         let needsHttp3 = request.version >= .Http3 && request.versionPolicy != .OrLower
-        let mayBeHttp3 = options.allowHttp3 && request.isSecure && proxy == none
+        let mayBeHttp3 = options.allowHttp3 && request.isSecure && proxy == none && !request.onlyGlobalAddresses
         if needsHttp3 && !mayBeHttp3 {
             throw .VersionUnavailable(.Http3)
         }
@@ -579,7 +585,7 @@ public final class HttpClientHandler: HttpHandler {
             protocols = exact ? ["h2"] : ["h2", "http/1.1"]
         }
 
-        let transport = try await connect(request.url, proxy, protocols)
+        let transport = try await connect(request.url, proxy, protocols, onlyGlobal: request.onlyGlobalAddresses)
         let secure = request.isSecure
         if secure && transport.applicationProtocol == "h2" || !secure && exact && options.allowHttp2 && proxy == none {
             let connection = try await Http2ClientConnection.start(transport, maxHeaderSize: options.maxResponseHeadersLength)
@@ -596,14 +602,20 @@ public final class HttpClientHandler: HttpHandler {
     /// A transport to the URL's host, through the proxy if one is given — a
     /// tunnel for https and wss, or where asked for — and under TLS,
     /// offering the protocols, for https and wss.
-    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false) async throws(HttpError) -> Transport {
+    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false, onlyGlobal: Bool = false) async throws(HttpError) -> Transport {
         let secure = url.scheme == "https" || url.scheme == "wss"
         let host = HttpClientHandler.bare(url.hostname)
 
         let port = url.effectivePort ?? (secure ? 443 : 80)
         var tcp: TcpStream? = none
+        if onlyGlobal && proxy != none {
+            throw .AddressRefused("\(url.hostname) is reached through a proxy, which asks for its address itself")
+        }
+
         do {
-            if let through = proxy {
+            if onlyGlobal {
+                tcp = try await connectGlobally(host, port)
+            } else if let through = proxy {
                 let proxyHost = HttpClientHandler.bare(through.url.hostname)
 
                 tcp = try await .connect(host: proxyHost, port: through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timeout: options.connectTimeout)
@@ -616,7 +628,10 @@ public final class HttpClientHandler: HttpHandler {
             throw .of(error)
         }
 
-        let stream = tcp!
+        guard let stream = tcp else {
+            throw .AddressRefused("\(url.hostname) has no address that is global")
+        }
+
         if let through = proxy {
             if through.isSocks {
                 try await Socks.connect(stream, through, host: host, port: port)
@@ -638,6 +653,39 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         return Transport(stream, none)
+    }
+
+    /// A connection to the host at one of its addresses that are global; none
+    /// where it has only others. Each is looked at as it is connected to, so
+    /// that no second lookup can give another.
+    fn connectGlobally(_ host: String, _ port: Int) async throws(IoError) -> TcpStream? {
+        if let address = options.connectTo {
+            return address.ip.isGlobal ? try await .connect(address, timeout: options.connectTimeout) : none
+        }
+
+        let isTried = Mutex(false)
+        do {
+            return try await HappyEyeballs().connect(
+                host: host,
+                port: port,
+                timeout: options.connectTimeout,
+                resolve: { (name, family) throws(IoError) in try await Dns.resolve(name, family: family) },
+                connect: { (address) throws(IoError) in
+                    if !address.ip.isGlobal {
+                        throw .Unreachable(address: "\(address)")
+                    }
+
+                    isTried.withLock { $0 = true }
+                    return try await .connect(address)
+                }
+            )
+        } catch {
+            if case .Unreachable(_) = error, !isTried.withLock({ $0 }) {
+                return none
+            }
+
+            throw error
+        }
     }
 
     /// The host as a connection is made to it: an IPv6 address without its

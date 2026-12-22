@@ -1,6 +1,7 @@
 module Sable.Crypto.X509
 
 import Sable.Crypto
+import Sable.Math
 import Sable.Serialize.Asn1
 import Sable.Time
 
@@ -25,6 +26,12 @@ public struct CertificateRevocationList: Sendable {
 
     /// The certificates.
     public let revoked: RevokedCertificate[]
+
+    /// The list's number, if it has one: greater than that of those before.
+    public let number: BigInt?
+
+    /// Which of its issuer's certificates it is of, if not of all.
+    public let issuingDistributionPoint: IssuingDistributionPoint?
 
     /// The list's extensions.
     public let extensions: CertificateExtension[]
@@ -111,6 +118,23 @@ public struct CertificateRevocationList: Sendable {
         }
 
         try body.finish()
+        var number: BigInt? = none
+        var point: IssuingDistributionPoint? = none
+        for each in extensions {
+            var value = AsnReader(each.value, rules: .Der)
+            if each.identifier == KnownExtensions.crlNumber {
+                number = try value.readBigInt()
+            } else if each.identifier == KnownExtensions.issuingDistributionPoint {
+                point = try IssuingDistributionPoint(reading: &value)
+            } else {
+                continue
+            }
+
+            try value.finish()
+        }
+
+        self.number = number
+        issuingDistributionPoint = point
         nextUpdate = next
         self.revoked = revoked
         self.bySerial = bySerial
@@ -126,6 +150,7 @@ public struct CertificateRevocationList: Sendable {
         let serial = try entry.readIntegerBytes()
         let date = try CertificateContents.readTime(&entry)
         var reason: RevocationReason? = none
+        var invalidity: UtcDateTime? = none
         if !entry.isAtEnd {
             for each in try CertificateExtension.readAll(&entry) {
                 if each.identifier == KnownExtensions.reasonCode {
@@ -136,15 +161,22 @@ public struct CertificateRevocationList: Sendable {
                     if reason == none {
                         throw .OutOfRange(at: entry.position, reason: "a revocation for the reason \(number)")
                     }
-                } else if each.isCritical && each.identifier != KnownExtensions.invalidityDate {
+                } else if each.identifier == KnownExtensions.invalidityDate {
+                    var value = AsnReader(each.value, rules: .Der)
+                    invalidity = try value.readGeneralizedTime().instant
+                    try value.finish()
+                } else if each.isCritical {
                     throw .Malformed(at: entry.position, reason: "a critical extension that is not known: \(each.identifier)")
                 }
             }
         }
 
         try entry.finish()
-        return RevokedCertificate(serialNumber: serial, date: date, reason: reason)
+        return RevokedCertificate(serialNumber: serial, date: date, reason: reason, invalidityDate: invalidity)
     }
+
+    /// The list in PEM.
+    public var pem: String => PemBlock(label: "X509 CRL", bytes: der).text
 
     /// Whether the key signed it.
     public fn isSigned(by key: PublicKey) -> Bool {
@@ -159,6 +191,20 @@ public struct CertificateRevocationList: Sendable {
         }
 
         return revoked[index]
+    }
+
+    /// Whether the list, of the certificate's issuer, is of the certificate
+    /// and not of others alone.
+    ///
+    /// ```sable
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    /// var builder = CertificateRevocationListBuilder(number: 1)
+    /// builder.issuingDistributionPoint = IssuingDistributionPoint(names: [], scope: .UserCertificates)
+    /// assert(!(try! builder.issued(by: root, signingKey: key)).covers(root))
+    /// ```
+    public fn covers(_ certificate: Certificate) -> Bool {
+        return issuer == certificate.issuer && (issuingDistributionPoint?.covers(certificate) ?? true)
     }
 
     /// That the list holds, and says nothing of the certificate.
@@ -177,7 +223,7 @@ public struct CertificateRevocationList: Sendable {
         for each in extensions {
             if each.identifier == KnownExtensions.crlNumber {
                 isNumbered = !each.isCritical
-            } else if each.isCritical {
+            } else if each.isCritical && each.identifier != KnownExtensions.issuingDistributionPoint {
                 throw .Invalid(reason: "the revocation list of \(issuer) has a critical extension that is not known: \(each.identifier)")
             }
         }

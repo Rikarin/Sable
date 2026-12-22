@@ -1089,7 +1089,10 @@ if p.contains(.Write) { }
 A case's value is the integer it writes — a literal, an earlier case, or
 those combined with `| & ^ + - * << >> ~` — or else the one after the
 previous case's, starting from 0; in a `@flags` enum, the next bit up,
-starting from 1. The type is the integer the base list names, or `Int`.
+starting from 1. The type is the integer the base list names, or `Int`, and a
+value that does not fit it, written or not, is an error (S3200): it is worked
+out without a limit and never wraps, so `C` in `enum E: U8 { A = 254, B, C }`
+is refused, and so is `A << 9`. `~` turns over the type's own bits.
 Outside `@flags` no two cases share a value (S3142).
 
 - `Status.Closed as U8` is the integer a case is; `9 as Status` is the case

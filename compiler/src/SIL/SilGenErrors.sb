@@ -190,7 +190,7 @@ extension SilGen {
     /// error's own object too, which an existential an 'any Error' was cast
     /// to holds in place of a box (#948).
     fn takesErrors(_ cast: SilFunction, _ target: TypeSymbol) {
-        guard target is NamedTypeSymbol, let wanted = lower(target), let optional = cast.type.result as? EnumType, !SilType.mentionsOpaque(wanted), Conversions.satisfies(target, core.error) else {
+        guard target is NamedTypeSymbol, let wanted = lower(target), !SilType.mentionsOpaque(wanted), Conversions.satisfies(target, core.error) else {
             return
         }
 
@@ -199,8 +199,14 @@ extension SilGen {
         var block = cast.blocks[0]
         let isOne = errorIs(cast, &block, box, wanted)
         let yes = cast.addBlock()
-        let error = yes.append(UpcastInst(box, .object))
         _ = block.append(CondBranchInst(isOne, yes, [], rest, []))
+        guard let optional = cast.type.result as? EnumType else {
+            // A test of it (existentialCast, testing).
+            _ = yes.append(ReturnInst(yes.append(IntegerLiteralInst(.bool, 1))))
+            return
+        }
+
+        let error = yes.append(UpcastInst(box, .object))
         _ = yes.append(ReturnInst(yes.append(EnumInst(optional, optional.caseIndex("Some"), errorValue(yes, error, wanted)))))
     }
 
@@ -225,8 +231,9 @@ extension SilGen {
     /// is asked as one is ('existentialCast'), and the existential shares it.
     /// What was thrown as an existential whose value need not be an Error
     /// ('throw named') is in a box of its own, asked first.
-    public fn errorExistentialCast(_ target: TypeSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
-        guard let cast = existentialCast(target, at), let optional = cast.type.result as? EnumType, let existential = target as? ExistentialTypeSymbol else {
+    /// 'testing', whether it is one, as existentialCast's.
+    public fn errorExistentialCast(_ target: TypeSymbol, _ at: SyntaxNode, testing: Bool = false) -> (name: String, type: FunctionType)? {
+        guard let cast = existentialCast(target, at, testing: testing), let existential = target as? ExistentialTypeSymbol else {
             return none
         }
 
@@ -247,8 +254,13 @@ extension SilGen {
         let own = function.addBlock()
         let other = function.addBlock()
         _ = entry.append(CondBranchInst(entry.append(BuiltinInst("class_is:\(errorBox(layout).name)", .bool, [box])), own, [], other, []))
-        _ = own.append(ReturnInst(own.append(EnumInst(optional, optional.caseIndex("Some"), errorValue(own, own.append(UpcastInst(box, .object)), layout)))))
-        _ = other.append(ReturnInst(other.append(ApplyInst(other.append(FunctionRefInst(cast.name, cast.type)), optional, [box]))))
+        if let optional = cast.type.result as? EnumType {
+            _ = own.append(ReturnInst(own.append(EnumInst(optional, optional.caseIndex("Some"), errorValue(own, own.append(UpcastInst(box, .object)), layout)))))
+        } else {
+            _ = own.append(ReturnInst(own.append(IntegerLiteralInst(.bool, 1))))
+        }
+
+        _ = other.append(ReturnInst(other.append(ApplyInst(other.append(FunctionRefInst(cast.name, cast.type)), cast.type.result, [box]))))
         return (name: name, type: cast.type)
     }
 
@@ -276,7 +288,9 @@ extension SilGen {
     /// cast. The cast to 'any Error' shares it already, and one to an
     /// optional asks the cast to what that holds.
     fn looksInErrors(_ cast: SilFunction, _ target: TypeSymbol, _ at: SyntaxNode) {
-        guard let optional = cast.type.result as? EnumType, let value = lower(target), !target.equals(core.anyError), !(target is OptionalTypeSymbol),
+        // None for a test, whose answer is a Bool (existentialCast, testing).
+        let optional = cast.type.result as? EnumType
+        guard let value = lower(target), !target.equals(core.anyError), !(target is OptionalTypeSymbol),
             !target.equals(core.never), !isUnion(value), value != .unit, !SilType.mentionsOpaque(value) else {
             return
         }
@@ -290,7 +304,7 @@ extension SilGen {
                 return
             }
 
-            guard let opened = errorExistentialCast(target, at) else {
+            guard let opened = errorExistentialCast(target, at, testing: optional == none) else {
                 return
             }
 
@@ -305,24 +319,32 @@ extension SilGen {
         let holder = existentialBox(anyErrorType())
         let held = cast.addBlock()
         _ = entry.append(CondBranchInst(entry.append(BuiltinInst("class_is:\(holder.name)", .bool, [box])), held, [], rest, []))
-        let error = held.append(LoadInst(held.append(RefElementAddrInst(held.append(UncheckedRefCastInst(box, holder)), 0))))
+        let place = held.append(RefElementAddrInst(held.append(UncheckedRefCastInst(box, holder)), 0))
+        let error = held.append(LoadBorrowInst(place))
         if let opened = through {
             let given = errorAsBox(held, error)
-            let result = held.append(ApplyInst(held.append(FunctionRefInst(opened.name, opened.type)), optional, [given]))
-            _ = held.append(DestroyValueInst(error))
+            let result = held.append(ApplyInst(held.append(FunctionRefInst(opened.name, opened.type)), opened.type.result, [given]))
+            _ = held.append(EndBorrowInst(error))
             _ = held.append(ReturnInst(result))
             return
         }
 
         let metadata = held.append(BuiltinInst("box_metadata", .metadata, [error]))
+        let isOne = held.append(BuiltinInst("metadata_is_subtype", .bool, [metadata, held.append(MetadataInst(metadataType(target, value)))]))
+        guard let given = optional else {
+            _ = held.append(EndBorrowInst(error))
+            _ = held.append(ReturnInst(isOne))
+            return
+        }
+
         let yes = cast.addBlock()
         let no = cast.addBlock()
-        _ = held.append(CondBranchInst(held.append(BuiltinInst("metadata_is_subtype", .bool, [metadata, held.append(MetadataInst(metadataType(target, value)))])), yes, [], no, []))
+        _ = held.append(CondBranchInst(isOne, yes, [], no, []))
         let copy = yes.append(BuiltinInst("opaque_copy_as", value, [yes.append(BuiltinInst("box_project", SilGen.heldValue, [error, metadata]))]))
-        _ = yes.append(DestroyValueInst(error))
-        _ = yes.append(ReturnInst(yes.append(EnumInst(optional, optional.caseIndex("Some"), copy))))
-        _ = no.append(DestroyValueInst(error))
-        _ = no.append(ReturnInst(no.append(EnumInst(optional, optional.caseIndex("None"), none))))
+        _ = yes.append(EndBorrowInst(error))
+        _ = yes.append(ReturnInst(yes.append(EnumInst(given, given.caseIndex("Some"), copy))))
+        _ = no.append(EndBorrowInst(error))
+        _ = no.append(ReturnInst(no.append(EnumInst(given, given.caseIndex("None"), none))))
     }
 
     /// The requirements of Error, and of the protocols it refines, that 'any

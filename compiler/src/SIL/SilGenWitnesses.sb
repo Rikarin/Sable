@@ -877,14 +877,18 @@ extension SilGen {
     /// is asked next, 'none' none ('looksInOptionals', #1386). Made once per
     /// type, the same in every unit of a program, since every unit sees every
     /// declaration.
-    public fn existentialCast(_ target: TypeSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+    ///
+    /// With 'testing', the function that asks only whether it is one, for
+    /// 'is' and a pattern that binds nothing: a Bool, what the box holds
+    /// looked at where it is, neither copied nor shared (#1004).
+    public fn existentialCast(_ target: TypeSymbol, _ at: SyntaxNode, testing: Bool = false) -> (name: String, type: FunctionType)? {
         guard let wanted = lower(target), let optional = lower(OptionalTypeSymbol(target)) as? EnumType else {
             return none
         }
 
         let root = existentialBoxRoot()
-        let name = "$cast$to$\(SilGen.sanitise(wanted.description))"
-        let type = FunctionType([root], optional)
+        let name = "$cast$\(testing ? "is" : "to")$\(SilGen.sanitise(wanted.description))"
+        let type = FunctionType([root], testing ? .bool : optional)
         if silModule.find(name) != none {
             return (name: name, type: type)
         }
@@ -893,19 +897,24 @@ extension SilGen {
         let entry = cast.addBlock()
         let box = entry.addArgument(root)
         if ClassBound.isAnyObjectProtocol(target) {
-            heldObjectCast(cast, entry, box, optional)
+            heldObjectCast(cast, entry, box, testing ? none : optional)
             _ = silModule.add(cast)
             return (name: name, type: type)
         }
 
         if target.equals(core.anyError) || wanted == anyErrorType() {
-            heldErrorCast(entry, box, optional, at)
+            if testing {
+                heldErrorTest(cast, entry, box, at)
+            } else {
+                heldErrorCast(entry, box, optional, at)
+            }
+
             madeBoxCast(cast, target, at)
             return (name: name, type: type)
         }
 
         let joined = cast.addBlock()
-        _ = joined.append(ReturnInst(joined.addArgument(optional)))
+        _ = joined.append(ReturnInst(joined.addArgument(type.result)))
         let someIndex = optional.caseIndex("Some")
         let noneIndex = optional.caseIndex("None")
 
@@ -918,7 +927,16 @@ extension SilGen {
                 guard let payload = enumType.cases[i].payload, let member = unionType.cases.first(where: { c in
                     self.lower(c).map({ $0 == payload }) ?? false
                 }),
-                    let heldCast = existentialCast(member, at), let heldOptional = heldCast.type.result as? EnumType else {
+                    let heldCast = existentialCast(member, at, testing: testing) else {
+                    continue
+                }
+
+                if testing {
+                    block = asked(cast, block, box, heldCast, joined)
+                    continue
+                }
+
+                guard let heldOptional = heldCast.type.result as? EnumType else {
                     continue
                 }
 
@@ -939,13 +957,13 @@ extension SilGen {
                 block = other
             }
 
-            _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, noneIndex, none))]))
+            _ = block.append(BranchInst(joined, [SilGen.answer(block, optional, testing, noneIndex, none)]))
             return (name: name, type: type)
         }
 
         let layout = target is ExistentialTypeSymbol ? wanted as? StructType : none
         if let known = layout, let tabled = tabledProtocols(known) {
-            registryCast(cast, entry, box, joined, optional, known, tabled, at)
+            registryCast(cast, entry, box, joined, optional, known, tabled, at, testing: testing)
             madeBoxCast(cast, target, at)
             return (name: name, type: type)
         }
@@ -955,6 +973,12 @@ extension SilGen {
         if layout == none && wanted is ClassType, let openClass = target as? NamedTypeSymbol, openClass.typeKind == .Class && isInherited(openClass.originalDefinition) {
             let held = entry.append(BuiltinInst("box_metadata", .metadata, [box]))
             let derives = entry.append(BuiltinInst("metadata_is_subtype", .bool, [held, entry.append(MetadataInst(wanted))]))
+            if testing {
+                _ = entry.append(BranchInst(joined, [derives]))
+                madeBoxCast(cast, target, at)
+                return (name: name, type: type)
+            }
+
             let one = cast.addBlock()
             let other = cast.addBlock()
             _ = entry.append(CondBranchInst(derives, one, [], other, []))
@@ -1053,6 +1077,22 @@ extension SilGen {
                 _ = block.append(CondBranchInst(isA, yes, [], no, []))
                 block = no
 
+                if testing {
+                    // An object held as a class it derives from is asked, as it is, whether it is one of the candidate's class.
+                    if heldAs != value {
+                        let held = yes.append(LoadBorrowInst(yes.append(RefElementAddrInst(yes.append(UncheckedRefCastInst(box, holder)), 0))))
+                        let isOne = yes.append(BuiltinInst("class_is:\((value as! ClassType).name)", .bool, [held]))
+                        _ = yes.append(EndBorrowInst(held))
+                        let matched = cast.addBlock()
+                        _ = yes.append(CondBranchInst(isOne, matched, [], no, []))
+                        _ = matched.append(BranchInst(joined, [matched.append(IntegerLiteralInst(.bool, 1))]))
+                    } else {
+                        _ = yes.append(BranchInst(joined, [yes.append(IntegerLiteralInst(.bool, 1))]))
+                    }
+
+                    continue
+                }
+
                 var current = yes
                 var produced: SilValue
                 if heldAs == value && layout != none {
@@ -1099,7 +1139,9 @@ extension SilGen {
 
         // To an optional, 'x as! Int?': a box holding no Int? but an Int
         // gives that Int, as some (#509). The optional itself is asked first.
-        if let optionalTarget = target as? OptionalTypeSymbol, wanted is EnumType, let heldCast = existentialCast(optionalTarget.underlyingType, at),
+        if testing, let optionalTarget = target as? OptionalTypeSymbol, wanted is EnumType, let heldTest = existentialCast(optionalTarget.underlyingType, at, testing: true) {
+            block = asked(cast, block, box, heldTest, joined)
+        } else if let optionalTarget = target as? OptionalTypeSymbol, wanted is EnumType, let heldCast = existentialCast(optionalTarget.underlyingType, at),
             let heldOptional = heldCast.type.result as? EnumType, heldOptional == wanted {
             let held = block.append(ApplyInst(block.append(FunctionRefInst(heldCast.name, heldCast.type)), heldOptional, [box]))
             let one = cast.addBlock()
@@ -1118,9 +1160,26 @@ extension SilGen {
             block = other
         }
 
-        _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, noneIndex, none))]))
+        _ = block.append(BranchInst(joined, [SilGen.answer(block, optional, testing, noneIndex, none)]))
         madeBoxCast(cast, target, at)
         return (name: name, type: type)
+    }
+
+    /// What a cast function answers: a case of the optional, or, 'testing',
+    /// whether that is its some.
+    static fn answer(_ block: SilBlock, _ optional: EnumType, _ testing: Bool, _ caseIndex: Int, _ payload: SilValue?) -> SilValue {
+        return testing ? block.append(IntegerLiteralInst(.bool, caseIndex == optional.caseIndex("Some") ? 1 : 0)) : block.append(EnumInst(optional, caseIndex, payload))
+    }
+
+    /// The box asked by another type's test ('existentialCast', testing):
+    /// true where it says so; the block left for where it does not.
+    fn asked(_ cast: SilFunction, _ block: SilBlock, _ box: SilValue, _ test: (name: String, type: FunctionType), _ joined: SilBlock) -> SilBlock {
+        let isOne = block.append(ApplyInst(block.append(FunctionRefInst(test.name, test.type)), .bool, [box]))
+        let one = cast.addBlock()
+        let other = cast.addBlock()
+        _ = block.append(CondBranchInst(isOne, one, [], other, []))
+        _ = one.append(BranchInst(joined, [one.append(IntegerLiteralInst(.bool, 1))]))
+        return other
     }
 
     /// A cast function made, which looks in an 'any Error' the box holds
@@ -1146,8 +1205,9 @@ extension SilGen {
     }
 
     /// 'x as? AnyObject' of an existential's box: the object it holds, or
-    /// the object an optional it holds does, where that is one.
-    fn heldObjectCast(_ cast: SilFunction, _ entry: SilBlock, _ box: SilValue, _ optional: EnumType) {
+    /// the object an optional it holds does, where that is one; whether there
+    /// is one, for a test, which has no optional (existentialCast, testing).
+    fn heldObjectCast(_ cast: SilFunction, _ entry: SilBlock, _ box: SilValue, _ optional: EnumType?) {
         let metadata = entry.append(BuiltinInst("box_dynamic_type", .metadata, [box]))
         let kind = entry.append(BuiltinInst("metadata_kind", .int, [metadata]))
         let isClass = entry.append(BuiltinInst("cmp_eq_Int", .bool, [kind, entry.append(IntegerLiteralInst(.int, MetadataKind.Class.value))]))
@@ -1155,8 +1215,13 @@ extension SilGen {
         let yes = cast.addBlock()
         let no = cast.addBlock()
         _ = entry.append(CondBranchInst(entry.append(BuiltinInst("or_Bool", .bool, [isClass, isObject])), yes, [], no, []))
-        let object = yes.append(BuiltinInst("opaque_copy_as", .object, [yes.append(BuiltinInst("box_held", SilGen.heldValue, [box]))]))
-        _ = yes.append(ReturnInst(yes.append(EnumInst(optional, optional.caseIndex("Some"), object))))
+        if let given = optional {
+            let object = yes.append(BuiltinInst("opaque_copy_as", .object, [yes.append(BuiltinInst("box_held", SilGen.heldValue, [box]))]))
+            _ = yes.append(ReturnInst(yes.append(EnumInst(given, given.caseIndex("Some"), object))))
+        } else {
+            _ = yes.append(ReturnInst(yes.append(IntegerLiteralInst(.bool, 1))))
+        }
+
         asksUnwrapped(cast, no, box, optional)
     }
 
@@ -1180,29 +1245,32 @@ extension SilGen {
     /// Any' made of an 'Int?' (#1386). The optional itself is asked first,
     /// so 'x as? Int?' gives it as it is.
     fn looksInOptionals(_ cast: SilFunction) {
-        guard let optional = cast.type.result as? EnumType else {
-            return
-        }
-
+        // None for a test, whose answer is a Bool (existentialCast, testing).
+        let optional = cast.type.result as? EnumType
         let box = cast.blocks[0].arguments[0]
         var returning: (block: SilBlock, value: SilValue)[] = []
         for block in cast.blocks {
             // One that gives some, or none for good, asks nothing more.
-            if let last = block.instructions.last as? ReturnInst, let value = last.value, !(value is EnumInst) {
+            if let last = block.instructions.last as? ReturnInst, let value = last.value, !(value is EnumInst || value is IntegerLiteralInst) {
                 returning.append((block: block, value: value))
             }
         }
 
-        let someIndex = optional.caseIndex("Some")
         for each in returning {
             let one = cast.addBlock()
             let other = cast.addBlock()
-            _ = FunctionLowering.payload(one, optional.cases[someIndex].payload)
             each.block.instructions.removeLast()
-            _ = each.block.append(SwitchEnumInst(each.value, [(caseIndex: someIndex, target: one)], other))
-            _ = one.append(ReturnInst(each.value))
-            if !optional.isTrivial {
-                _ = other.append(DestroyValueInst(each.value))
+            if let given = optional {
+                let someIndex = given.caseIndex("Some")
+                _ = FunctionLowering.payload(one, given.cases[someIndex].payload)
+                _ = each.block.append(SwitchEnumInst(each.value, [(caseIndex: someIndex, target: one)], other))
+                _ = one.append(ReturnInst(each.value))
+                if !given.isTrivial {
+                    _ = other.append(DestroyValueInst(each.value))
+                }
+            } else {
+                _ = each.block.append(CondBranchInst(each.value, one, [], other, []))
+                _ = one.append(ReturnInst(one.append(IntegerLiteralInst(.bool, 1))))
             }
 
             asksUnwrapped(cast, other, box, optional)
@@ -1211,18 +1279,22 @@ extension SilGen {
 
     /// The end of a cast function that has found nothing in the box itself:
     /// itself asked of the box of what an optional the box holds does, or
-    /// none.
-    fn asksUnwrapped(_ cast: SilFunction, _ block: SilBlock, _ box: SilValue, _ optional: EnumType) {
+    /// none: false, of a test, which has no optional.
+    fn asksUnwrapped(_ cast: SilFunction, _ block: SilBlock, _ box: SilValue, _ optional: EnumType?) {
         let boxes = optionalBoxRoot()
         let unwrapped = block.append(BuiltinInst("box_unwrapped", boxes, [box]))
         let present = cast.addBlock()
         let absent = cast.addBlock()
         let held = FunctionLowering.payload(present, existentialBoxRoot())
         _ = block.append(SwitchEnumInst(unwrapped, [(caseIndex: boxes.caseIndex("Some"), target: present)], absent))
-        let found = present.append(ApplyInst(present.append(FunctionRefInst(cast.name, cast.type)), optional, [held]))
+        let found = present.append(ApplyInst(present.append(FunctionRefInst(cast.name, cast.type)), cast.type.result, [held]))
         _ = present.append(DestroyValueInst(unwrapped))
         _ = present.append(ReturnInst(found))
         _ = absent.append(DestroyValueInst(unwrapped))
-        _ = absent.append(ReturnInst(absent.append(EnumInst(optional, optional.caseIndex("None"), none))))
+        if let given = optional {
+            _ = absent.append(ReturnInst(absent.append(EnumInst(given, given.caseIndex("None"), none))))
+        } else {
+            _ = absent.append(ReturnInst(absent.append(IntegerLiteralInst(.bool, 0))))
+        }
     }
 }

@@ -4554,7 +4554,10 @@ the query layer, `sable-db`, which no driver is part of.
   `ConnectionString.redacted()` shows the values of the keys it knows to say
   where, who and how, and hides every other, as a driver may name a secret
   anything. A configuration's view, whose keys are the program's own, can
-  only hide by a list of what looks secret (`ConfigurationPath.isSecret`).
+  only go by a list of what looks secret (`ConfigurationPath.isSecret`, of
+  the key and of the sections it is in) for them; of their values it hides
+  each that may be a connection string or URL with a secret in it, by the
+  rule here (`ConnectionString.mayHoldSecret`).
 - **A test driver is in the module.** `TestDriver` is scripted, in memory:
   rows and counts for SQL, failures (at once or after so many rows, of
   connecting, of a prepare), statements held until released or cancelled,
@@ -5632,8 +5635,10 @@ into a `Configuration`.
   that is waited for: the provider's build — a host's — fails on options
   that do not bind or pass, as .NET's `ValidateOnStart` has it.
 - **Seeing it.** `debugView` lists every key with its value and the
-  provider it came from; a key that looks secret, or a provider's that are
-  all secrets, shows "[redacted]".
+  provider it came from; a key that looks secret or is in a section that
+  does, a value that may hold a secret whatever its key (a connection string
+  with a password, a URL with a user), or a provider's that are all secrets,
+  shows "[redacted]".
 
 ### Cryptography
 

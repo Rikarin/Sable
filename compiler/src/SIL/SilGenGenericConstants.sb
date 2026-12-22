@@ -1,0 +1,228 @@
+module Compiler.SIL
+
+// Constants that depend on a type parameter (#1668): a 'static const' of a
+// generic type, a 'const' in a generic function. Each instance has its own
+// value, computed where the instance reads it.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+extension SilGen {
+    /// The type parameters a constant's value may name: those of the types
+    /// and functions it is declared in.
+    static fn parametersAround(_ field: FieldSymbol) -> TypeParameterSymbol[] {
+        var found: TypeParameterSymbol[] = []
+        var at = field.containingSymbol
+        while let here = at {
+            if let function = here as? FunctionSymbol {
+                found.append(contentsOf: function.typeParameters)
+            } else if let type = here as? NamedTypeSymbol {
+                found.append(contentsOf: type.typeParameters)
+                if let own = type.selfTypeParameter {
+                    found.append(own)
+                }
+            } else if let ext = here as? ExtensionSymbol {
+                let type = ext.extendedType
+                found.append(contentsOf: type.typeParameters)
+                if let own = type.selfTypeParameter {
+                    found.append(own)
+                }
+            }
+
+            at = here.containingSymbol
+        }
+
+        return found
+    }
+
+    /// Whether the constant's value may differ from one instance of what it
+    /// is declared in to another.
+    fn dependsOnType(_ field: FieldSymbol) -> Bool {
+        if !field.isConstant {
+            return false
+        }
+
+        if let known = dependentConstants[field] {
+            return known
+        }
+
+        let parameters = SilGen.parametersAround(field)
+        if parameters.isEmpty {
+            return false
+        }
+
+        // One defined in terms of itself does not, for that.
+        dependentConstants[field] = false
+        let initial = fieldInitializer(field)
+        var depends = SilGen.mentions(field.type, parameters) || (initial.map { self.mentions($0, parameters) } ?? false)
+
+        // A generic type's own has no storage to be read from, whatever its
+        // value names: a literal is written where it is read, and any other
+        // is computed for the instance.
+        if !(field.containingSymbol is FunctionSymbol), let value = initial, !(value is BoundLiteral) {
+            depends = true
+        }
+
+        dependentConstants[field] = depends
+        return depends
+    }
+
+    /// Whether what the code does depends on one of the parameters.
+    fn mentions(_ node: BoundNode, _ parameters: TypeParameterSymbol[]) -> Bool {
+        if let expression = node as? BoundExpression, SilGen.mentions(expression.type, parameters) {
+            return true
+        }
+
+        if let call = node as? BoundCall {
+            for parameter in call.substitution.parameters {
+                if let given = call.substitution.lookup(parameter), SilGen.mentions(given, parameters) {
+                    return true
+                }
+            }
+        }
+
+        if let access = node as? BoundFieldAccess {
+            if dependsOnType(access.field) {
+                return true
+            }
+
+            for parameter in access.substitution.parameters {
+                if let given = access.substitution.lookup(parameter), SilGen.mentions(given, parameters) {
+                    return true
+                }
+            }
+        }
+
+        return node.children.contains(where: { self.mentions($0, parameters) })
+    }
+}
+
+extension FunctionLowering {
+    /// A constant that depends on a type parameter, read here: what it is in
+    /// the instance read.
+    fn instanceConstant(_ access: BoundFieldAccess) -> SilValue? {
+        let field = access.field
+        guard let initial = generator.fieldInitializer(field), let tree = generator.compilation.treeOf(initial.syntax) else {
+            return missing(access, "a constant that depends on a type parameter")
+        }
+
+        let instance = instanceOf(access)
+        if generator.computingConstants.contains(field) {
+            generator.addAnchored(.error(.ERR_ConstantEvaluationFailed, initial.syntax.span, "the constant '\(field.name)' is defined in terms of itself"), initial.syntax)
+            failed = true
+            return none
+        }
+
+        // Where the instance is not known until the program runs, in code
+        // compiled once for all types, it is made as it runs.
+        let type = SilGen.substitute(instance, initial.type)
+        if generator.evaluation == none && !isOpenHere(access) {
+            match generator.computeConstant(field, initial, instance, tree) {
+                case .Value(let value) => {
+                    if let written = write(value, type, GivenParts(), access) {
+                        return written
+                    }
+                }
+                case .Reads(_) => { }
+                case .Failed(let why) => {
+                    if let diagnostic = why {
+                        generator.addAnchored(diagnostic, initial.syntax)
+                    }
+
+                    failed = true
+                    return none
+                }
+            }
+        }
+
+        generator.computingConstants.insert(field)
+        let outer = substitution
+        substitution = instance
+        let made = expression(initial)
+        substitution = outer
+        generator.computingConstants.remove(field)
+        return made
+    }
+}
+
+extension FunctionLowering {
+    /// Whether the constant read depends on a type that the function around,
+    /// compiled once for all types, learns as the program runs.
+    fn isOpenHere(_ access: BoundFieldAccess) -> Bool {
+        if genericMetadata.isEmpty {
+            return false
+        }
+
+        let own = genericParameterList()
+        if let receiver = access.receiver, SilGen.mentions(receiver.type, own) {
+            return true
+        }
+
+        return SilGen.parametersAround(access.field).contains(where: { parameter in
+            SilGen.mentions(access.substitution.lookup(parameter) ?? parameter, own)
+        })
+    }
+
+    /// What the parameters a constant may name stand for, where it is read:
+    /// 'Holder<Int>.NAME' says the type's arguments, and a name on its own is
+    /// of the instance around.
+    fn instanceOf(_ access: BoundFieldAccess) -> TypeSubstitution {
+        var on: TypeSymbol? = none
+        if let receiver = access.receiver {
+            let type = sub(receiver.type)
+            on = (type as? MetatypeTypeSymbol)?.instanceType ?? type
+        }
+
+        let ofReceiver = on.map { TypeSubstitution.forType($0) }
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in SilGen.parametersAround(access.field) {
+            if let given = access.substitution.lookup(parameter) {
+                map[parameter] = sub(given)
+            } else if let given = ofReceiver?.lookup(parameter) {
+                map[parameter] = given
+            } else if let type = on, SilGen.isSelfOfProtocol(parameter, access.field) {
+                map[parameter] = type
+            } else if let given = substitution.lookup(parameter) {
+                map[parameter] = given
+            }
+        }
+
+        return TypeSubstitution(map)
+    }
+}
+
+extension SilGen {
+    /// Whether the parameter is the 'Self' of the protocol whose extension
+    /// declares the constant.
+    static fn isSelfOfProtocol(_ parameter: TypeParameterSymbol, _ field: FieldSymbol) -> Bool {
+        guard let type = (field.containingSymbol as? ExtensionSymbol)?.extendedType ?? (field.containingSymbol as? NamedTypeSymbol), let own = type.selfTypeParameter else {
+            return false
+        }
+
+        return own === parameter
+    }
+
+    /// The constant's value in the instance: computed once.
+    fn computeConstant(_ field: FieldSymbol, _ initial: BoundExpression, _ instance: TypeSubstitution, _ tree: SourceFile) -> ComputingEnd {
+        let computing = computer()
+        for kept in computing.constants[field] ?? [] {
+            if kept.instance.sameAs(instance) {
+                return kept.end
+            }
+        }
+
+        let end = compute(initial, [], instance, tree, "the constant '\(field.name)'")
+
+        // What is wrong is said once.
+        var known = end
+        if case .Failed(_) = end {
+            known = .Failed(none)
+        }
+
+        computing.constants[field, default: []].append((instance: instance, end: known))
+        return end
+    }
+}

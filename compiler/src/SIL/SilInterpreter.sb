@@ -151,6 +151,14 @@ public final class SilInterpreter {
     /// under 5 KB of it (100,000 nested fit), a debug build's more.
     static let stackReserve: Int = 64 * 1024 * 1024
 
+    /// What 'runBriefly' takes of its caller's stack before it asks for a
+    /// thread's.
+    static let briefStack: Int = 1024 * 1024
+
+    /// How much of the stack calls may take, and whether one wanted more.
+    var stackAllowed: Int = SilInterpreter.stackSize - SilInterpreter.stackReserve
+    var ranOutOfStack: Bool = false
+
     var literals: Dictionary<StringLiteralInst, HeapString> = [:]
 
     /// The types made as the program runs, of type arguments known only
@@ -471,6 +479,14 @@ public final class SilInterpreter {
     /// for a 'comptime' block: it may ask the system for nothing, whose
     /// answer would differ from one build to the next (SYNTAX.md §21).
     var isCompileTime: Bool = false
+
+    /// Whether what runs is given values that only the program has
+    /// (CarriedValue): what each instruction does with one is then checked.
+    var carries: Bool = false
+
+    /// Whether 'computed' is to be what the function run gives.
+    var keepsResult: Bool = false
+    var computed: ComputedValue = .Nothing
 
     /// What a trap for that starts with, before what was asked for.
     static let askedSystem: String = "asked the system for "
@@ -1473,8 +1489,13 @@ final class Element: StorageReference {
     }
 
     override fn peek() throws(SilTrap) -> AnyValue {
-        if let whole = try parent.peek() as? AnyValue[] {
+        let held = try parent.peek()
+        if let whole = held as? AnyValue[] {
             return whole[index]
+        }
+
+        if let carried = held as? CarriedValue {
+            return carried.part(index)
         }
 
         return none
@@ -1482,8 +1503,14 @@ final class Element: StorageReference {
 
     override fn set(_ value: AnyValue) throws(SilTrap) {
         var copy = AnyValue[](repeating: none, count: count)
-        if let whole = try parent.peek() as? AnyValue[] {
+        let held = try parent.peek()
+        if let whole = held as? AnyValue[] {
             copy = whole
+        } else if let carried = held as? CarriedValue {
+            // The rest of it as it is.
+            for i in 0..<count {
+                copy[i] = carried.part(i)
+            }
         }
 
         copy[index] = value
@@ -1816,6 +1843,14 @@ extension SilInterpreter {
             return .Nothing
         }
 
+        if let carried = value as? CarriedValue {
+            return .Carried(carried.index, carried.path)
+        }
+
+        if let type = value as? MetadataModel {
+            return .TypeOf(type.described.type)
+        }
+
         if let number = value as? Int {
             return .Signed(number)
         }
@@ -1842,6 +1877,11 @@ extension SilInterpreter {
 
         if let text = value as? HeapString {
             return .Text(text.value)
+        }
+
+        // An existential: its box, the type of what that holds, its tables.
+        if let parts = value as? AnyValue[], parts.count >= 2, let box = parts[0] as? HeapObject, let type = parts[1] as? MetadataModel, !box.fields.isEmpty {
+            return .Boxed(type.described.type, SilInterpreter.plain(box.fields[0]))
         }
 
         if let parts = value as? AnyValue[] {
@@ -1937,6 +1977,37 @@ extension SilInterpreter {
         return result
     }
 
+    /// 'run' for code that does little, run many times: on the caller's
+    /// thread, as one made for each run costs far more than the run does.
+    /// Code that nests deeper than that lets it is run again from its start
+    /// by 'run', so it must be code that changes nothing: a 'const fn's.
+    public fn runBriefly(_ function: String) throws(SilTrap) -> AnyValue {
+        guard let target = silModule.find(function) else {
+            fatalError("no function @\(function)")
+        }
+
+        let start = stackStart
+        let allowed = stackAllowed
+        stackStart = SilInterpreter.stackAddress()
+        stackAllowed = SilInterpreter.briefStack
+        ranOutOfStack = false
+        defer {
+            stackStart = start
+            stackAllowed = allowed
+        }
+
+        do {
+            return try runHere(target, [])
+        } catch {
+            if !ranOutOfStack {
+                throw error
+            }
+        }
+
+        stackAllowed = allowed
+        return try run(function)
+    }
+
     fn runHere(_ target: SilFunction, _ arguments: AnyValue[]) throws(SilTrap) -> AnyValue {
         steps = 0
         var passed: AnyValue[] = []
@@ -1959,6 +2030,10 @@ extension SilInterpreter {
         } catch {
             runTrapHook(error)
             throw error
+        }
+
+        if keepsResult {
+            computed = SilInterpreter.plain(result)
         }
 
         var plain = result
@@ -2025,7 +2100,8 @@ extension SilInterpreter {
         // distance is taken either way all the same.
         let distance = stackStart == 0 ? 0 : stackStart - SilInterpreter.stackAddress()
         let used = distance < 0 ? -distance : distance
-        if depth > depthLimit || used > SilInterpreter.stackSize - SilInterpreter.stackReserve {
+        if depth > depthLimit || used > stackAllowed {
+            ranOutOfStack = depth <= depthLimit
             throw SilTrap("stack overflow: calls nested too deeply", located: false)
         }
 
@@ -2102,6 +2178,10 @@ extension SilInterpreter {
                 steps += 1
                 if steps > stepLimit {
                     throw SilTrap("step limit reached", located: false)
+                }
+
+                if carries {
+                    try checkCarried(instruction, frame)
                 }
 
                 // Asked every so many steps, not every one: a REPL's Ctrl-C.
@@ -2443,11 +2523,11 @@ extension SilInterpreter {
 
             frame.values[instruction] = parts
         } else if let extract = instruction as? StructExtractInst {
-            frame.values[extract] = (frame.get(extract.value)! as! AnyValue[])[extract.fieldIndex]
+            frame.values[extract] = SilInterpreter.part(frame.get(extract.value), extract.fieldIndex)
         } else if let take = instruction as? StructTakeInst {
-            frame.values[take] = (frame.get(take.value)! as! AnyValue[])[take.fieldIndex]
+            frame.values[take] = SilInterpreter.part(frame.get(take.value), take.fieldIndex)
         } else if let extract = instruction as? TupleExtractInst {
-            frame.values[extract] = (frame.get(extract.value)! as! AnyValue[])[extract.element]
+            frame.values[extract] = SilInterpreter.part(frame.get(extract.value), extract.element)
         } else if let element = instruction as? StructElementAddrInst {
             let structType = (element.address.type as! AddressType).pointee as! StructType
             frame.values[element] = Element(SilInterpreter.reference(frame.get(element.address)), element.fieldIndex, structType.fields.count)
@@ -2648,6 +2728,18 @@ extension SilInterpreter {
         let name = builtin.name
         if isCompileTime, let asked = SilInterpreter.asks(name) {
             throw SilTrap(SilInterpreter.askedSystem + asked)
+        }
+
+        // Lowering compile-time evaluation makes of a closure's parts
+        // (SilGenComputing.sb): a value of the program's, and an
+        // 'ExpressionError', its place counted from the closure's first.
+        if name == SilGen.carriedBuiltin {
+            return CarriedValue(SilInterpreter.integer(operands[0]), [])
+        }
+
+        if name == SilGen.expressionErrorBuiltin {
+            let error = operands[0]! as! AnyValue[]
+            throw SilTrap("\(SilGen.compileErrorPrefix) #\(SilInterpreter.integer(operands[1]) + SilInterpreter.integer(error[1])): \((try text(error[0])).value)")
         }
 
         match name {

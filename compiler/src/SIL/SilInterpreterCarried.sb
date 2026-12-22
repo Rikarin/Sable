@@ -1,0 +1,125 @@
+module Compiler.SIL
+
+// Values only the program has, in code run while compiling (#1664): each
+// stands for one, which that code may keep and pass on, and which nothing
+// here can read. What reads one is a trap that names it.
+
+import Sable.Collections
+import Sable.Text
+
+/// A value of the program's, by its number among those the code is given, or
+/// a part of it.
+final class CarriedValue {
+    let index: Int
+
+    /// The fields that lead to the part, from the value on.
+    let path: Int[]
+
+    init(_ index: Int, _ path: Int[]) {
+        self.index = index
+        self.path = path
+    }
+
+    /// The field of a struct, or the element of a tuple.
+    fn part(_ field: Int) -> CarriedValue {
+        var longer = path
+        longer.append(field)
+        return CarriedValue(index, longer)
+    }
+}
+
+extension SilInterpreter {
+    /// What a trap for a carried value read starts with, before its number.
+    static var readsCarried: String => "reads value #"
+
+    /// A struct's field or a tuple's element, of a carried one too.
+    static fn part(_ whole: AnyValue, _ field: Int) -> AnyValue {
+        if let carried = whole as? CarriedValue {
+            return carried.part(field)
+        }
+
+        return (whole! as! AnyValue[])[field]
+    }
+
+    /// The builtins, but for 'opaque_' and 'value_witness_' ones, that move
+    /// the value of an element without looking at it.
+    static fn movesElement(_ builtin: String) -> Bool => match builtin {
+        case "array_literal", "array_literal_stack", "array_append", "array_init_once", "array_set", "array_set_unique" => true
+        default                                                                                                         => false
+    }
+
+    /// Traps where the instruction does with a carried value what only one
+    /// that is known can have done to it.
+    fn checkCarried(_ instruction: SilInstruction, _ frame: InterpretedFrame) throws(SilTrap) {
+        if let builtin = instruction as? BuiltinInst {
+            try checkCarried(builtin, frame)
+            return
+        }
+
+        for operand in instruction.operands {
+            guard let carried = frame.get(operand) as? CarriedValue else {
+                continue
+            }
+
+            if !SilInterpreter.keeps(instruction, operand) {
+                throw SilTrap("\(SilInterpreter.readsCarried)\(carried.index)")
+            }
+        }
+
+        // The payload of a union that is carried: which case it is, is not known.
+        if let payload = instruction as? EnumPayloadAddrInst, let whole = frame.get(payload.address) as? StorageReference, let carried = try whole.peek() as? CarriedValue {
+            throw SilTrap("\(SilInterpreter.readsCarried)\(carried.index)")
+        }
+    }
+
+    /// Whether an instruction moves the operand, or makes a value of it,
+    /// whatever it is.
+    static fn keeps(_ instruction: SilInstruction, _ operand: SilValue) -> Bool {
+        if let conditional = instruction as? CondBranchInst {
+            return !(conditional.condition === operand)
+        }
+
+        // A closure of the program's is not called.
+        if let apply = instruction as? ApplyInst {
+            return !(apply.callee === operand)
+        }
+
+        if let apply = instruction as? TryApplyInst {
+            return !(apply.callee === operand)
+        }
+
+        if instruction is StructExtractInst || instruction is StructTakeInst {
+            // An existential's box, type and tables are not known apart.
+            guard let whole = operand.type as? StructType else {
+                return false
+            }
+
+            return !whole.fields.contains(where: { $0.type == .metadata || $0.type == .witnessTable })
+        }
+
+        return instruction is StoreInst || instruction is CopyValueInst || instruction is DestroyValueInst || instruction is EndBorrowInst || instruction is StructInst
+            || instruction is TupleInst || instruction is EnumInst || instruction is TupleExtractInst || instruction is UpcastInst || instruction is OwnedUpcastInst
+            || instruction is UncheckedRefCastInst || instruction is BranchInst || instruction is ReturnInst
+            || instruction is ThrowInst
+    }
+
+    fn checkCarried(_ builtin: BuiltinInst, _ frame: InterpretedFrame) throws(SilTrap) {
+        let name = builtin.name
+        if name.hasPrefix("access_") {
+            return
+        }
+
+        let opaque = name.hasPrefix("opaque_") || name.hasPrefix("value_witness_")
+        for i in 0..<builtin.operands.count {
+            let value = frame.get(builtin.operands[i])
+            if let carried = value as? CarriedValue {
+                let moved = opaque || SilInterpreter.movesElement(name) && (i == builtin.operands.count - 1 || name.hasPrefix("array_literal"))
+                if !moved {
+                    throw SilTrap("\(SilInterpreter.readsCarried)\(carried.index)")
+                }
+            } else if !opaque, let place = value as? StorageReference, let carried = try place.peek() as? CarriedValue {
+                throw SilTrap("\(SilInterpreter.readsCarried)\(carried.index)")
+            }
+        }
+    }
+}

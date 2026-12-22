@@ -1410,6 +1410,101 @@ extension FunctionEmitter {
         return none
     }
 
+    /// Whether the constant is an enum's value, or holds one: LLVM's type of
+    /// an enum has an area for the payloads, which no constant of it can say
+    /// one in.
+    static fn holdsEnum(_ value: SilValue) -> Bool {
+        if value is EnumInst {
+            return true
+        }
+
+        return (value is StructInst || value is TupleInst) && (value as! SilInstruction).operands.contains(where: { FunctionEmitter.holdsEnum($0) })
+    }
+
+    /// A constant as the bytes it takes in memory: a structure of its parts
+    /// where they are, zeros between them, and as long as the type.
+    fn constantInMemory(_ value: SilValue) -> LlvmValue? {
+        if let array = value as? BuiltinInst {
+            return array.operands.isEmpty ? builder.null() : constantArray(array)
+        }
+
+        guard FunctionEmitter.holdsEnum(value) || value is StructInst || value is TupleInst else {
+            return constant(value)
+        }
+
+        let size = LlvmEmitter.size(value.type)
+        if let made = value as? EnumInst {
+            let enumType = made.enumType
+            if LlvmEmitter.held(enumType) {
+                return none
+            }
+
+            if LlvmEmitter.isNullable(enumType) {
+                return made.payload.map { self.constantInMemory($0) } ?? builder.null()
+            }
+
+            if let niche = LlvmEmitter.niche(enumType) ?? LlvmEmitter.tagNiche(enumType) {
+                if let payload = made.payload {
+                    guard let held = constantInMemory(payload) else {
+                        return none
+                    }
+
+                    return laidOut([(value: held, offset: 0, size: LlvmEmitter.size(payload.type))], size)
+                }
+
+                return laidOut([(value: builder.integer(LlvmEmitter.llvmNicheType(niche), niche.valueOf(enumType, made.caseIndex)), offset: 0, size: niche.bytes)], size)
+            }
+
+            var parts = [(value: builder.integer(LlvmEmitter.llvmTagType(enumType), made.caseIndex), offset: 0, size: LlvmEmitter.tagBytes(enumType))]
+            if let payload = made.payload, LlvmEmitter.area(enumType).count > 0 && payload.type != .unit {
+                guard let held = constantInMemory(payload) else {
+                    return none
+                }
+
+                parts.append((value: held, offset: LlvmEmitter.areaOffset(enumType), size: LlvmEmitter.size(payload.type)))
+            }
+
+            return laidOut(parts, size)
+        }
+
+        let layout = value.type is StructType ? TypeLayout.of(value.type as! StructType) : TypeLayout.of(value.type as! TupleType)
+        let operands = (value as! SilInstruction).operands
+        if layout.offsets.count != operands.count {
+            return none
+        }
+
+        var parts: (value: LlvmValue, offset: Int, size: Int)[] = []
+        for i in 0..<operands.count {
+            guard let part = constantInMemory(operands[i]) else {
+                return none
+            }
+
+            parts.append((value: part, offset: layout.offsets[i], size: LlvmEmitter.size(operands[i].type)))
+        }
+
+        return laidOut(parts, size)
+    }
+
+    /// A structure of the parts, each at its offset, 'size' bytes long.
+    fn laidOut(_ parts: (value: LlvmValue, offset: Int, size: Int)[], _ size: Int) -> LlvmValue {
+        var fields: LlvmValue[] = []
+        var end = 0
+        for part in parts {
+            if part.offset > end {
+                fields.append(builder.zero(.array(part.offset - end, .i8)))
+            }
+
+            fields.append(part.value)
+            end = part.offset + part.size
+        }
+
+        if size > end {
+            fields.append(builder.zero(.array(size - end, .i8)))
+        }
+
+        return builder.structure(fields)
+    }
+
     /// A value as a part of an aggregate: a unit one is nothing.
     fn part(_ value: SilValue) -> LlvmValue => self.value(value, LlvmEmitter.llvmPartType(value.type))
 

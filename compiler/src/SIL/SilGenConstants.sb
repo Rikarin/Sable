@@ -48,6 +48,16 @@ public union ComputedValue {
     /// An enum's case and its payload, Nothing for none (SilInterpreter.EnumValue).
     Case(Int, ComputedValue)
 
+    /// A value only the program has, by its number, or the part of it that
+    /// the fields named lead to (CarriedValue).
+    Carried(Int, Int[])
+
+    /// A value as 'any P': its type, and it.
+    Boxed(SilType, ComputedValue)
+
+    /// A type, as a value.
+    TypeOf(SilType)
+
     /// One no literal can say: an object, a closure (SilInterpreter.Opaque).
     Opaque
 }
@@ -66,6 +76,10 @@ final class ConstantTable {
     var values: Dictionary<FieldSymbol, ComputedValue> = [:]
 
     var diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile)[] = []
+
+    /// What runs code while the program is lowered, while a lowering that
+    /// asked for it is (SilGenComputing.sb).
+    weak var computing: Computing? = none
 
     init() { }
 }
@@ -167,9 +181,13 @@ final class Evaluation {
     /// each is when code that calls its slot is.
     var waiting: Dictionary<String, String[]> = [:]
     var byName: Dictionary<String, FunctionSymbol> = [:]
-    var compileErrors: (site: SyntaxNode, tree: SourceFile)[] = []
+    var compileErrors: (site: SyntaxNode, tree: SourceFile, code: ErrorCode)[] = []
 
     var interpreter: SilInterpreter? = none
+
+    /// The types lowered as values, by what each is lowered to: what writes
+    /// a value of one out (SilGenComputing.sb).
+    var described: Dictionary<SilType, TypeSymbol> = [:]
 
     /// Set when code being lowered reads a constant that could not be
     /// computed: that has been reported, and what reads it is not run, to
@@ -384,7 +402,7 @@ extension SilGen {
         interpreter.isCompileTime = true
         evaluation.interpreter = interpreter
 
-        for constant in constants {
+        for constant in constants where !dependsOnType(constant.field) {
             ensureEvaluated(constant.field)
         }
 
@@ -431,15 +449,23 @@ extension SilGen {
         return lowered
     }
 
-    fn lowerNow(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ model: SemanticModel) -> Bool {
+    fn lowerNow(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ model: SemanticModel) -> Bool =>
+        lowerNow(name, symbol, body, model.tree, .unit, .empty, [])
+
+    /// Lowers a function that runs 'body' and gives a value of the type, in
+    /// the instance 'substitution' says. 'given' are the parts of the body
+    /// only the program has the values of.
+    fn lowerNow(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ tree: SourceFile, _ result: SilType, _ substitution: TypeSubstitution, _ given: BoundExpression[]) -> Bool {
         let before = diagnosticBag.count
-        lastLowered = model.tree
-        let function = SilFunction(name, FunctionType([], .unit))
-        function.sourceFile = model.tree.path
+        lastLowered = tree
+        let function = SilFunction(name, FunctionType([], result))
+        function.sourceFile = tree.path
         let evaluation = self.evaluation!
         let outer = evaluation.inInitialiser
         evaluation.inInitialiser = true
-        FunctionLowering(self, symbol, function, textOf(model.tree), .empty).lower(body)
+        let lowering = FunctionLowering(self, symbol, function, textOf(tree), substitution)
+        lowering.given = given
+        lowering.lower(body)
         evaluation.inInitialiser = outer
 
         function.removeUnreachableBlocks()
@@ -588,32 +614,43 @@ extension SilGen {
         }
     }
 
+    /// The error a trap of 'compileError("...")', or of an 'ExpressionError',
+    /// asks for, and where; none for another trap.
+    fn compileErrorSaid(_ message: String) -> (code: ErrorCode, site: SyntaxNode, tree: SourceFile, message: String)? {
+        let marker = SilGen.compileErrorPrefix + " #"
+        guard message.hasPrefix(marker), let evaluation = self.evaluation else {
+            return none
+        }
+
+        let rest = message.slice(from: marker.count, to: message.count)
+        var colon = -1
+        var position = 0
+        for c in rest {
+            if c == ':' {
+                colon = position
+                break
+            }
+
+            position += 1
+        }
+
+        guard colon >= 0, let index = rest.slice(from: 0, to: colon).toInt(), index >= 0 && index < evaluation.compileErrors.count else {
+            return none
+        }
+
+        let at = evaluation.compileErrors[index]
+        return (code: at.code, site: at.site, tree: at.tree, message: rest.slice(from: colon + 1, to: rest.count).trimmed())
+    }
+
     /// What Run does when the interpreter traps
     /// (src/Sable.SIL/SilGen.Constants.cs:326-347): says why, and is false.
     /// A 'compileError("...")' is reported at its call.
     fn reportTrap(_ message: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
         let evaluation = self.evaluation!
         let table = evaluation.table
-        let marker = SilGen.compileErrorPrefix + " #"
-        if message.hasPrefix(marker) {
-            let rest = message.slice(from: marker.count, to: message.count)
-            var colon = -1
-            var position = 0
-            for c in rest {
-                if c == ':' {
-                    colon = position
-                    break
-                }
-
-                position += 1
-            }
-
-            if colon >= 0, let index = rest.slice(from: 0, to: colon).toInt(), index < evaluation.compileErrors.count {
-                let site = evaluation.compileErrors[index]
-                let said = rest.slice(from: colon + 1, to: rest.count)
-                table.diagnostics.append((diagnostic: .error(.ERR_CompileError, site.site.span, said.trimmed()), tree: site.tree))
-                return false
-            }
+        if let said = compileErrorSaid(message) {
+            table.diagnostics.append((diagnostic: .error(said.code, said.site.span, said.message), tree: said.tree))
+            return false
         }
 
         // What a constant function of the library asked, that the rules the
@@ -771,7 +808,7 @@ extension SilGen {
     /// none, when it is read from its global. In compile-time evaluation,
     /// it is computed first, and read from its global.
     public fn constantRead(_ field: FieldSymbol) -> ConstantReading? {
-        if !field.isConstant {
+        if !field.isConstant || dependsOnType(field) {
             return none
         }
 
@@ -905,7 +942,7 @@ extension SilGen {
                 output.compact(index)
                 return SilGen.encode(payload, output)
             }
-            case .Opaque => return false
+            case .Opaque, .Carried(_, _), .Boxed(_, _), .TypeOf(_) => return false
         }
 
         return true
@@ -1071,9 +1108,14 @@ extension SilGen {
                     return false
                 }
 
+                // One whose deinit runs as it goes is made where it is read.
+                if let held = payloadType as? StructType, held.deinitFunction != none {
+                    return false
+                }
+
                 return SilGen.isLiteral(payload, payloadType)
             }
-            case .Opaque => return false
+            case .Opaque, .Carried(_, _), .Boxed(_, _), .TypeOf(_) => return false
         }
     }
 }
@@ -1148,7 +1190,7 @@ extension FunctionLowering {
                     return emit(EnumInst(enumType, index, payloadValue))
                 }
             }
-            case .Opaque => { }
+            case .Opaque, .Carried(_, _), .Boxed(_, _), .TypeOf(_) => { }
         }
 
         fatalError("a constant of type \(type.description) is not a literal")
@@ -1167,7 +1209,7 @@ extension FunctionLowering {
         var reason: String
         if let evaluation = generator.evaluation {
             reason = "\(SilGen.compileErrorPrefix) #\(evaluation.compileErrors.count): \(message)"
-            evaluation.compileErrors.append((site: call.syntax, tree: generator.modelOf(call.syntax)?.tree ?? generator.compilation.syntaxTrees[0]))
+            evaluation.compileErrors.append((site: call.syntax, tree: generator.modelOf(call.syntax)?.tree ?? generator.compilation.syntaxTrees[0], code: .ERR_CompileError))
         } else {
             reason = "\(SilGen.compileErrorPrefix): \(message)"
         }

@@ -3269,6 +3269,13 @@ compiling, and leaves no code; one in a body cannot see the function's
 parameters or locals. `Platform.os`, `Platform.arch` and
 `Platform.pointerWidth` are the target's, as constants.
 
+A constant may depend on a type parameter: a `static const` of a generic type
+(`static const NAME: String = "\(T.self)"`, read as `Holder<Int>.NAME`), or a
+`const` in a generic function. Each instance then has a value of its own,
+computed for the instances the program has, and an error in computing one is
+reported for those. In code compiled once for all types
+([docs/06](../docs/06-runtime-and-stdlib.md) §6.2) its value is made where it is read, as the program runs.
+
 `DEBUG` is defined in an unoptimised build (and by `sable check`), `RELEASE` in
 an optimised one; never both. A package's profile may choose with
 `debug-assertions` (docs/05 §5.2.11), whatever its `opt-level`.

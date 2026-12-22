@@ -4593,7 +4593,9 @@ the query layer, `sable-db`, which no driver is part of.
   that state in every provider, and its rules (one open reader, a
   transaction passed to each command) are each provider's to enforce; here
   they are enforced once. Savepoints and batches have defaults in
-  standard SQL that a driver may replace; two-phase commit has none.
+  standard SQL that a driver may replace; two-phase commit has none. A
+  batch's `DataError` has the place of the statement that failed
+  (`statementIndex`), which a driver's own batch sets as the default does.
 - **Values are a union,** `DataValue`: NULL, Bool, Int, Float, Decimal,
   Text, Bytes, Uuid, Date, Time, DateTime (no zone), Timestamp (a
   `UtcDateTime`) and Interval, the library's own types for SQL's. A
@@ -4714,6 +4716,7 @@ drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
 | Session reset before reuse | `DISCARD ALL` | (none) | `COM_RESET_CONNECTION` | a flag on the next request | `reset()` |
 | Pooling | its pool | its pool | its pool | its pool | `DataSource` (one for all) |
 | Errors | `PostgresException.SqlState` | `SqliteException.SqliteErrorCode` (mapped) | `MySqlException.SqlState` | `SqlException.Number` (mapped) | `DataError.sqlState`, `kind` |
+| The statement of a batch that failed | `BatchCommand` | (none) | (the counts) | `BatchCommand` | `DataError.statementIndex` |
 
 Not here, by design: a SQL dialect, a query builder or migrations (the
 query layer's, `sable-db` in

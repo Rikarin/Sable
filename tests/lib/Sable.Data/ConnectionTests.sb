@@ -212,6 +212,65 @@ fn aBatchRunsEachStatementInTurn() async throws {
     expect(driver.log == ["connect", "UPDATE parts SET name = $1 WHERE id = $2", "SELECT id, name FROM parts", "DELETE FROM parts"])
 }
 
+// Which statement of a batch failed is the error's to say (#1684): the
+// first, one within, the last.
+@test(arguments: [0, 1, 2])
+fn theErrorOfABatchHasThePlaceOfItsStatement(place: Int) async throws {
+    let driver = parts()
+    let sql = ["DELETE FROM a", "SELECT id, name FROM parts", "DELETE FROM b"]
+    let refused = DataError(sqlState: .foreignKeyViolation, message: "still named")
+    driver.fail(sql[place], refused)
+    let connection = try await connect(driver)
+    var error = await expectThrows(DataError.self) { try await connection.executeBatch(sql.map { Statement($0) }) }
+    expect(error?.statementIndex == place)
+    expect(driver.log.count == place + 2)
+
+    // The rest of it is as the database said it.
+    error?.statementIndex = none
+    expect(error == refused)
+    expect(!connection.isBroken)
+
+    // The same statement run by itself is of no batch.
+    let alone = await expectThrows(DataError.self) { try await connection.execute(sql[place]) }
+    expect(alone == refused && alone?.statementIndex == none)
+}
+
+// It comes through a pool and a transaction, by the default and from a
+// driver with a batch of its own, whose end's error has none.
+@test
+fn thePlaceInABatchComesThroughAPoolAndATransaction() async throws {
+    let drivers: (any DataDriver)[] = [PlainDriver(), PipelineDriver()]
+    for driver in drivers {
+        let source = DataSource(driver, ConnectionString())
+        let error = await expectThrows(DataError.self) {
+            try await source.withConnection { connection in
+                try await connection.transaction { _ in
+                    try await connection.executeBatch([Statement("ONE"), Statement("FAIL"), Statement("TWO")])
+                }
+            }
+        }
+
+        expect(error?.statementIndex == 1, "\(driver.name)")
+        let alone = await expectThrows(DataError.self) {
+            try await source.withConnection { connection in try await connection.execute("FAIL") }
+        }
+        expect(alone != none && alone?.statementIndex == none, "\(driver.name)")
+        source.close()
+    }
+
+    let connection = try await Connection.open(PipelineDriver(), ConnectionString())
+    let end = await expectThrows(DataError.self) { try await connection.executeBatch([Statement("ONE"), Statement("DEFER")]) }
+    expect(end?.kind == .Constraint && end?.statementIndex == none)
+}
+
+// A statement may fail only as its rows are skipped.
+@test
+fn aStatementOfABatchThatFailsAtItsRowsEndHasItsPlace() async throws {
+    let connection = try await Connection.open(PlainDriver(), ConnectionString())
+    let error = await expectThrows(DataError.self) { try await connection.executeBatch([Statement("ONE"), Statement("FAIL AT END")]) }
+    expect(error?.kind == .Data && error?.statementIndex == 1)
+}
+
 @test
 fn aDriverOfStandardSqlGetsSavepointsAndBatchesFromTheDefaults() async throws {
     let driver = PlainDriver()

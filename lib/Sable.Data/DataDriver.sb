@@ -65,7 +65,10 @@ public protocol DriverConnection {
     fn prepare(_ sql: String) async throws -> any DriverStatement
 
     /// Runs the statements in order, rows they give left unread: how many
-    /// rows each changed. ADO.NET's `DbBatch`, JDBC's `executeBatch`.
+    /// rows each changed. ADO.NET's `DbBatch`, JDBC's `executeBatch`. The
+    /// `DataError` of a statement that fails has its place in the batch, from
+    /// 0, as its `statementIndex`, which a driver that replaces the default
+    /// sets; one of the batch's end, as a deferred constraint's, has none.
     fn executeBatch(_ statements: Statement[]) async throws -> Int[]
 
     /// Begins a transaction, as the options say. If it throws, `rollback()`
@@ -140,13 +143,23 @@ public protocol DriverConnection {
 }
 
 extension DriverConnection {
-    /// Each statement run in turn, its rows read to the end.
+    /// Each statement run in turn, its rows read to the end; the
+    /// `DataError` of one has its place as its `statementIndex`.
     public async fn executeBatch(_ statements: Statement[]) throws -> Int[] {
         var counts: Int[] = []
-        for statement in statements {
-            let result = try await execute(statement)
-            try await result.close()
-            counts.append(result.rowsAffected)
+        for i in 0..<statements.count {
+            do {
+                let result = try await execute(statements[i])
+                try await result.close()
+                counts.append(result.rowsAffected)
+            } catch {
+                guard var failure = error as? DataError else {
+                    throw error
+                }
+
+                failure.statementIndex = i
+                throw failure
+            }
         }
 
         return counts

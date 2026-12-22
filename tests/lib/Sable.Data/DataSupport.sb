@@ -53,7 +53,7 @@ final class PlainConnection: DriverConnection {
         }
 
         driver.sql.withLock { $0.append(statement.sql) }
-        return PlainResult()
+        return PlainResult(fails: statement.sql == "FAIL AT END")
     }
 
     async fn prepare(_ sql: String) throws -> any DriverStatement {
@@ -86,8 +86,72 @@ final class PlainConnection: DriverConnection {
     async fn close() { }
 }
 
-final class PlainResult: DriverResult {
+/// A driver that runs a batch of its own, as one sent in one round trip:
+/// the statement "FAIL" of it fails, and "DEFER" makes its end fail.
+@immutable
+public final class PipelineDriver: DataDriver {
+    public init() { }
+
+    public var name: String => "pipeline"
+
+    public async fn connect(_ settings: ConnectionString) throws -> any DriverConnection {
+        return PipelineConnection()
+    }
+}
+
+@immutable
+final class PipelineConnection: DriverConnection {
+    let plain: PlainConnection = PlainConnection(PlainDriver())
+
     init() { }
+
+    var serverVersion: String => "pipeline 1"
+
+    async fn execute(_ statement: Statement) throws -> any DriverResult {
+        return try await plain.execute(statement)
+    }
+
+    async fn executeBatch(_ statements: Statement[]) throws -> Int[] {
+        for i in 0..<statements.count {
+            if statements[i].sql == "FAIL" {
+                var error = DataError(sqlState: .uniqueViolation, message: "duplicate key")
+                error.statementIndex = i
+                throw error
+            }
+        }
+
+        if statements.contains(where: { $0.sql == "DEFER" }) {
+            throw DataError(sqlState: .foreignKeyViolation, message: "a deferred constraint")
+        }
+
+        return statements.map { _ in 1 }
+    }
+
+    async fn prepare(_ sql: String) throws -> any DriverStatement {
+        return try await plain.prepare(sql)
+    }
+
+    async fn begin(_ options: TransactionOptions) throws { }
+
+    async fn commit() throws { }
+
+    async fn rollback() throws { }
+
+    fn cancel() { }
+
+    async fn ping() -> Bool {
+        return true
+    }
+
+    async fn close() { }
+}
+
+final class PlainResult: DriverResult {
+    let fails: Bool
+
+    init(fails: Bool) {
+        self.fails = fails
+    }
 
     var columns: Column[] => []
 
@@ -97,7 +161,11 @@ final class PlainResult: DriverResult {
         return none
     }
 
-    async fn close() throws { }
+    async fn close() throws {
+        if fails {
+            throw DataError(sqlState: SqlState("22012"), message: "division by zero")
+        }
+    }
 }
 
 /// A driver of a database with sessions, as far as a pool's tests need one:

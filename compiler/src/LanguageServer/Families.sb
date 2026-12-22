@@ -1,9 +1,10 @@
 module Main
 
 // The members bound to one another by name (#1200, #1364): a protocol's
-// requirement with what meets it, and what a class overrides with its
-// overrides. References are given for all of them when asked, and a rename
-// is of all of them or of none.
+// requirement with what meets it, what a class overrides with its
+// overrides, and an associated type with the aliases and nested types that
+// say what it is (#1547). References are given for all of them when asked,
+// and a rename is of all of them or of none.
 
 import Compiler.SIL
 import Compiler.Symbols
@@ -15,15 +16,55 @@ extension LanguageServer {
     /// indirectly, as an analysis knows them, the member first: of a
     /// requirement, the member of each type that meets it and the defaults
     /// extensions give it; of a class's member, what it overrides and what
-    /// overrides it. What the compiler made is left out.
+    /// overrides it; of an associated type, what says in each type which it
+    /// is, and a refining protocol's own of the name. What the compiler made
+    /// is left out.
     static fn relatives(_ analysis: Analysis, _ symbol: Symbol) -> Symbol[] {
-        var family = [symbol]
-        guard symbol is FunctionSymbol || symbol is FieldSymbol, symbol.containingSymbol is NamedTypeSymbol || symbol.containingSymbol is ExtensionSymbol else {
-            return family
+        guard symbol.containingSymbol is NamedTypeSymbol || symbol.containingSymbol is ExtensionSymbol else {
+            return [symbol]
         }
 
         // Extensions and base types bind with the signatures.
-        analysis.compilation.typeBinder.forceAll()
+        if symbol is FunctionSymbol || symbol is FieldSymbol {
+            analysis.compilation.typeBinder.forceAll()
+            return LanguageServer.tied(symbol, LanguageServer.memberTies(analysis, symbol))
+        }
+
+        if LanguageServer.isAssociatedType(symbol) || symbol is AliasSymbol || symbol is NamedTypeSymbol {
+            analysis.compilation.typeBinder.forceAll()
+            return LanguageServer.tied(symbol, LanguageServer.associatedTies(analysis, symbol.name))
+        }
+
+        return [symbol]
+    }
+
+    /// A symbol, then every other that ties bind to it, however indirectly.
+    static fn tied(_ symbol: Symbol, _ ties: (first: Symbol, second: Symbol)[]) -> Symbol[] {
+        var family = [symbol]
+        var next = 0
+        while next < family.count {
+            let member = family[next]
+            next += 1
+            for (first, second) in ties {
+                var other: Symbol? = none
+                if SemanticModel.sameSymbol(first, member) {
+                    other = second
+                } else if SemanticModel.sameSymbol(second, member) {
+                    other = first
+                }
+
+                if let found = other, !found.declarations.isEmpty, !family.contains(where: { SemanticModel.sameSymbol($0, found) }) {
+                    family.append(found)
+                }
+            }
+        }
+
+        return family
+    }
+
+    /// Each two functions or properties of a symbol's name of which one
+    /// meets, overrides or is a default for the other.
+    static fn memberTies(_ analysis: Analysis, _ symbol: Symbol) -> (first: Symbol, second: Symbol)[] {
         var ties: (first: Symbol, second: Symbol)[] = []
         // Each protocol's requirements of the name, looked up once.
         var asked: Dictionary<NamedTypeSymbol, Symbol[]> = [:]
@@ -53,25 +94,59 @@ extension LanguageServer {
             }
         }
 
-        var next = 0
-        while next < family.count {
-            let member = family[next]
-            next += 1
-            for (first, second) in ties {
-                var other: Symbol? = none
-                if SemanticModel.sameSymbol(first, member) {
-                    other = second
-                } else if SemanticModel.sameSymbol(second, member) {
-                    other = first
-                }
+        return ties
+    }
 
-                if let found = other, !found.declarations.isEmpty, !family.contains(where: { SemanticModel.sameSymbol($0, found) }) {
-                    family.append(found)
+    static fn isAssociatedType(_ symbol: Symbol) -> Bool {
+        guard symbol is TypeParameterSymbol, let owner = symbol.containingSymbol as? NamedTypeSymbol else {
+            return false
+        }
+
+        return owner.typeKind == .Protocol
+    }
+
+    /// Each associated type of a name with what says which type it is in a
+    /// type that conforms, an alias or a nested type of its own or a base
+    /// class's (ConformanceChecker.workOutAssociated), and with the one a
+    /// refining protocol declares again.
+    static fn associatedTies(_ analysis: Analysis, _ name: String) -> (first: Symbol, second: Symbol)[] {
+        var ties: (first: Symbol, second: Symbol)[] = []
+        for type in LanguageServer.memberTypes(analysis) where !type.baseTypes.isEmpty {
+            var asked: TypeParameterSymbol[] = []
+            for supertype in Conversions.supertypes(type) {
+                if let proto = (supertype as? NamedTypeSymbol)?.originalDefinition, proto.typeKind == .Protocol, proto !== type {
+                    asked.append(contentsOf: proto.associatedTypes.filter { $0.name == name })
+                }
+            }
+
+            if asked.isEmpty {
+                continue
+            }
+
+            let said = type.typeKind == .Protocol ? type.associatedTypes.first(where: { $0.name == name }) : LanguageServer.typeNamed(type, name)
+            if let given = said {
+                for associated in asked {
+                    ties.append((first: associated, second: given))
                 }
             }
         }
 
-        return family
+        return ties
+    }
+
+    /// The alias or nested type of a name a type has, its own or a base
+    /// class's.
+    static fn typeNamed(_ type: NamedTypeSymbol, _ name: String) -> Symbol? {
+        var at: NamedTypeSymbol? = type
+        while let owner = at {
+            for member in owner.members(named: name) where member is AliasSymbol || member is NamedTypeSymbol {
+                return member
+            }
+
+            at = SilGen.superclassOf(owner)?.originalDefinition
+        }
+
+        return none
     }
 
     /// The types whose members the analysis's documents declare: those

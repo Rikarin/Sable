@@ -1,0 +1,165 @@
+module Compiler.Symbols
+
+// What type a leading dot written as an operator's operand is looked up in:
+// the one an operator that takes the other operand has there, 'Duration' for
+// the '.seconds(2)' of 'instant + .seconds(2)', which is the other operand's
+// own type only where an operator takes two of it (#1427).
+
+import Compiler.Syntax
+import Sable.Syntax
+
+extension Binder {
+    /// The leading dot an operand's type rests on: '.seconds(2)' itself, in
+    /// parentheses, in a branch of a conditional, or on the left of an
+    /// operator that gives its left operand's type, '.seconds(2) * 3'. None
+    /// for an operand that has a type of its own.
+    static fn leadingDot(_ operand: ExpressionSyntax) -> ExpressionSyntax? {
+        let syntax = Binder.unparenthesised(operand)
+        let node = syntax.node
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
+            return syntax
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return Binder.leadingDot(conditional.whenTrue) ?? Binder.leadingDot(conditional.whenFalse)
+        }
+
+        if let binary = BinaryExpressionSyntax.cast(node), Binder.passesContextToLeft(binary.operatorToken.kind) {
+            return Binder.leadingDot(binary.left)
+        }
+
+        return none
+    }
+
+    /// The type an operand of the operator 'symbol' that starts with a dot is
+    /// bound expecting, beside the other operand of the type 'beside'. The
+    /// error type where that has been reported as having no answer.
+    fn operandType(_ operand: ExpressionSyntax, _ kind: BinaryOperatorKind, _ symbol: String, beside given: TypeSymbol, isRight: Bool, isLiteral: Bool = false) -> TypeSymbol {
+        guard let dot = Binder.leadingDot(operand), !given.isError else {
+            return given
+        }
+
+        // 'color == .Red', the common one, asks nothing more.
+        if Binder.isEquality(kind), let named = Binder.expand(given) as? NamedTypeSymbol, named.typeKind == .Enum || named.typeKind == .Union, !isMisshapen(dot, named) {
+            return given
+        }
+
+        var known = given
+        if let reference = known as? ReferenceTypeSymbol, reference.relativeWidth == none {
+            known = reference.referencedType
+        }
+
+        if let unwrapped = known as? OptionalTypeSymbol, unwrapped.isImplicitlyUnwrapped, !Binder.isEquality(kind) {
+            known = unwrapped.underlyingType
+        }
+
+        known = conversions.equivalence.canonical(known)
+        var taken: TypeSymbol[] = []
+        var hasGeneric = false
+        collectOperandTypes(symbol, known, isRight: isRight, isLiteral: isLiteral, &taken, &hasGeneric)
+        if kind == .NotEqual {
+            collectOperandTypes("==", known, isRight: isRight, isLiteral: isLiteral, &taken, &hasGeneric)
+        } else if Binder.isDerivedFromLess(kind) {
+            // '>' and '<=' pass their operands to '<' the other way round.
+            let swapped = kind == .GreaterThan || kind == .LessThanOrEqual
+            collectOperandTypes("<", known, isRight: isRight != swapped, isLiteral: isLiteral, &taken, &hasGeneric)
+        }
+
+        // Two of a type with a builtin operator, or compared by its structure.
+        if !taken.contains(where: { $0.equals(known) }) && (Binder.isEquality(kind) || resultTypeOf(kind, known, known) != none) {
+            taken.append(known)
+        }
+
+        let fitting = taken.filter { !isMisshapen(dot, $0) }
+        if taken.isEmpty || fitting.isEmpty && hasGeneric || fitting.contains(where: { $0.equals(known) }) {
+            return given
+        }
+
+        if fitting.count == 1 {
+            return fitting[0]
+        }
+
+        if fitting.isEmpty {
+            if taken.count == 1 {
+                return taken[0]
+            }
+
+            let name = Binder.dottedName(dot)
+            let types = taken.map { "'\($0.toDisplayString())'" }.joined(separator: " or ")
+            error(.ERR_NameNotFound, dot.node.span, "no type '\(symbol)' takes here beside '\(known.toDisplayString())' has a member named '\(name)': it takes \(types)")
+            return ErrorTypeSymbol.instance
+        }
+
+        // Several have a member of the name: the one the operand is a value of.
+        let meant = fitting.filter { type in
+            let before = diagnosticBag.suppressedErrors
+            let tried = speculate(operand, type)
+            return diagnosticBag.suppressedErrors == before && !tried.hasError && conversions.hasImplicitConversion(tried.type, type, sourceIsLiteral: Binder.isLiteral(tried))
+        }
+
+        if meant.count > 1 {
+            let types = meant.map { "'\($0.toDisplayString())'" }.joined(separator: " and ")
+            error(.ERR_AmbiguousOverload, dot.node.span, "'.\(Binder.dottedName(dot))' is ambiguous between a member of \(types), as '\(symbol)' takes either beside '\(known.toDisplayString())'; name the type")
+            return ErrorTypeSymbol.instance
+        }
+
+        return meant.first ?? fitting[0]
+    }
+
+    /// Whether an operand is a leading dot that the type its context wants
+    /// has no such member for: the '.two' of 'let v: Vec = .two * vec'.
+    fn lacksLeadingDot(_ operand: ExpressionSyntax, _ wanted: TypeSymbol) -> Bool {
+        guard let dot = Binder.leadingDot(operand) else {
+            return false
+        }
+
+        return isMisshapen(dot, wanted)
+    }
+
+    /// The name after a leading dot, called or not.
+    static fn dottedName(_ dot: ExpressionSyntax) -> String {
+        if let invocation = InvocationExpressionSyntax.cast(dot.node) {
+            return Binder.calleeName(invocation.expression) ?? ""
+        }
+
+        return Binder.calleeName(dot) ?? ""
+    }
+
+    /// The types the infix operators 'symbol' that take 'known' as one
+    /// operand take as the other, each once. A generic one says nothing of
+    /// its other operand's type and is only noted.
+    fn collectOperandTypes(_ symbol: String, _ known: TypeSymbol, isRight: Bool, isLiteral: Bool, _ taken: inout TypeSymbol[], _ hasGeneric: inout Bool) {
+        let other = isRight ? 1 : 0
+        let candidates = operatorCandidates(symbol, [known], .Infix, reversed: false, taking: 2)
+        let owners = TypeSubstitution(candidates.owners)
+        for function in candidates.functions {
+            if function.isGenericOperator {
+                hasGeneric = true
+                continue
+            }
+
+            var sides: TypeSymbol[] = []
+            for parameter in function.parameters {
+                // Inside a protocol, 'Self' may be written as the protocol itself.
+                let isSelf = parameter.type.typeKind == .Protocol && Binder.declaringTypeOf(function) === parameter.type
+                sides.append(isSelf ? known : conversions.equivalence.canonical(owners.apply(parameter.type)))
+            }
+
+            if conversions.hasImplicitConversion(known, sides[1 - other], sourceIsLiteral: isLiteral) {
+                Binder.addOnce(&taken, sides[other])
+            }
+        }
+
+        if isRight {
+            for requirement in existentialOperators(symbol, known) where Binder.opensAsReceiver(requirement) {
+                Binder.addOnce(&taken, requirement.parameters[1].type)
+            }
+        }
+    }
+
+    static fn addOnce(_ types: inout TypeSymbol[], _ type: TypeSymbol) {
+        if !types.contains(where: { $0.equals(type) }) {
+            types.append(type)
+        }
+    }
+}

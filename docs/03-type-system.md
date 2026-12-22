@@ -652,7 +652,9 @@ context: the right operand of `+`, `*`, `==` and the other operators whose
 operands share a type is bound expecting the left's type, and a left operand
 that only its context can type — `.zero`, `Complex.i`, `Complex.polar(…)`,
 `two()` — is bound after the right and takes its type
-(`Complex.i + z`, `two() * x`). Evaluation is still left to right.
+(`Complex.i + z`, `two() * x`). An operand that starts with a dot is of the
+type an operator that takes the other operand has there, which may be another:
+`instant + .seconds(2)` is a `Duration`'s. Evaluation is still left to right.
 
 **Public signatures are always fully explicit.** This is a hard rule: it makes
 module interfaces stable, makes error messages local, and makes parallel

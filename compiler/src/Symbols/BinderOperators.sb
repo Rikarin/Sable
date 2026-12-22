@@ -58,7 +58,16 @@ extension Binder {
         // is the place's own type, not the chain's optional one.
         let chainRoot = Binder.chainRoot(target, core.optional)
         let stored = Binder.storedType(target, core.optional)
-        let value = bindExpression(syntax.right, expectedType: stored)
+        var wanted = stored
+        if let operation = Binder.compoundOperatorKind(syntax.operatorToken.kind), operation != .Coalesce {
+            // 'at += .seconds(1)': of the type the operator takes (#1427).
+            wanted = operandType(syntax.right, operation, String(syntax.operatorToken.text.dropLast(1)), beside: stored, isRight: true)
+            if wanted.isError && !stored.isError {
+                return BoundError(node, [target])
+            }
+        }
+
+        let value = bindExpression(syntax.right, expectedType: wanted)
 
         if !checkStore(target, syntax.left, none) {
             return BoundError(node, [target, value])
@@ -1273,10 +1282,16 @@ extension Binder {
         // 'Complex.i + z', 'two() * x', '.zero == v': a left operand whose
         // type only its context can say takes it from the right, which is
         // bound first; the operands are still evaluated left to right.
-        if operandExpected == none && Binder.sharesOperandType(operatorKind) && takesTypeFromContext(syntax.left) && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
+        let isTold = operandExpected.map { !lacksLeadingDot(syntax.left, $0) } ?? false
+        if !isTold && Binder.sharesOperandType(operatorKind) && takesTypeFromContext(syntax.left) && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
             if let early = Binder.binaryKindOf(operatorKind) {
                 let first = bindExpression(syntax.right)
-                let then = bindExpression(syntax.left, expectedType: first.type.isError ? none : first.type)
+                let wanted = operandType(syntax.left, early, syntax.operatorToken.text, beside: first.type, isRight: false, isLiteral: Binder.isLiteral(first))
+                if wanted.isError && !first.type.isError {
+                    return BoundError(node, [first])
+                }
+
+                let then = bindExpression(syntax.left, expectedType: wanted.isError ? none : wanted)
                 return bindBinaryOperator(node, early, then, first, syntax.operatorToken, expectedType: expectedType)
             }
         }
@@ -1298,6 +1313,17 @@ extension Binder {
             } else {
                 expected = (left.type as? OptionalTypeSymbol)?.underlyingType
             }
+        }
+
+        // '.seconds(2)' on the right of 'instant +' is of the type the
+        // operator takes there, which need not be the left's (#1427).
+        if Binder.sharesOperandType(operatorKind) || Binder.passesContextToLeft(operatorKind), let operation = Binder.binaryKindOf(operatorKind) {
+            let wanted = operandType(syntax.right, operation, syntax.operatorToken.text, beside: left.type, isRight: true, isLiteral: Binder.isLiteral(left))
+            if wanted.isError && !left.type.isError {
+                return BoundError(node, [left])
+            }
+
+            expected = wanted
         }
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and

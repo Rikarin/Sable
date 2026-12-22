@@ -2321,6 +2321,13 @@ name, a built-in one's too: `grid[.All]` is the subscript of a union with an
 alike, the one whose extension says what a type parameter is (`where T == F32`)
 is chosen over one that says what it conforms to (`where T: Numeric`).
 
+Written as an operator's operand, a leading dot names a member of the type the
+operator takes there beside the other operand: `deadline + .seconds(2)` and
+`deadline += .seconds(2)` add a Duration to an Instant, and `color == .Red`
+compares two of one type. Where the operator takes several types there, it is
+the one with such a member; where none has it, the error names them (S2002),
+and where more than one has it, the type has to be written (S3008).
+
 Where an optional is wanted, a leading dot names a member of the type it
 wraps, as where that type is wanted: `let m: Mode? = .All`. Optional's own
 cases, `.Some(x)` and `.None`, are meant only when the wrapped type has no

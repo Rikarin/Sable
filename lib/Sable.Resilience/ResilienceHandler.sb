@@ -11,6 +11,13 @@ import Sable.Time
 /// sent once, around the pipeline. A response let go — one retried — has
 /// its body closed.
 ///
+/// A request that may not be sent twice (`HttpRequest.isRepeatable`: a POST
+/// or a PATCH without an `Idempotency-Key`) goes through the pipeline once:
+/// its limits, its timeouts and its circuit breaker hold, and its retries
+/// and hedges are passed over, whatever the response's status and its
+/// `Retry-After`. `repeats` says otherwise, for a server that takes some
+/// such requests twice.
+///
 /// What the pipeline throws is an `HttpError` as it is; a TimeoutError is
 /// `HttpError.Timeout`, a cancellation `Cancelled`, and any other — the
 /// circuit open, the rate limiter's refusal — `Rejected`.
@@ -33,9 +40,14 @@ public final class ResilienceHandler: HttpHandler {
     /// What each request is sent through.
     public let pipeline: ResiliencePipeline<HttpResponse>
 
-    public init(_ inner: any HttpHandler, pipeline: ResiliencePipeline<HttpResponse>) {
+    let repeats: (HttpRequest) -> Bool
+
+    /// Sending through the pipeline to the handler; `repeats` says which
+    /// requests its retries and hedges may send again.
+    public init(_ inner: any HttpHandler, pipeline: ResiliencePipeline<HttpResponse>, repeats: @escaping @Sendable (HttpRequest) -> Bool = { $0.isRepeatable }) {
         self.inner = inner
         self.pipeline = pipeline
+        self.repeats = repeats
     }
 
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
@@ -53,7 +65,7 @@ public final class ResilienceHandler: HttpHandler {
         var failure: (any Error)? = none
         unsafe {
             do {
-                response = try await pipeline.execute {
+                response = try await pipeline.execute(repeats: repeats(request)) {
                     var attempt = request
                     if let body = request.body {
                         attempt.body = body.replayed()
@@ -140,7 +152,8 @@ extension ResiliencePipeline where T == HttpResponse {
     /// Microsoft's standard resilience handler (`AddStandardResilienceHandler`),
     /// on the clock: at most 1000 requests at once, 30 seconds for all
     /// attempts, 3 retries of transient outcomes with exponential backoff
-    /// from 2 seconds and jitter (or as long as `Retry-After` says), a
+    /// from 2 seconds and jitter (or as long as `Retry-After` says) of a
+    /// request that may be sent twice (`ResilienceHandler`), a
     /// circuit breaker that opens for 5 seconds once a tenth of at least
     /// 100 requests in 30 seconds failed, and 10 seconds for each attempt.
     /// Responses let go have their bodies closed.
@@ -165,7 +178,8 @@ extension HttpClientOptions {
     /// A step that sends each request of the named client through the
     /// pipeline (`ResilienceHandler`): .NET's `AddResilienceHandler`. The
     /// pipeline is made once, so its circuit breaker and its limiter last
-    /// across the client's handlers made again.
+    /// across the client's handlers made again. `repeats` says which
+    /// requests may be sent again (`ResilienceHandler`).
     ///
     /// ```sable
     /// let fake = FakeHttpHandler()
@@ -178,8 +192,8 @@ extension HttpClientOptions {
     /// }
     /// assert(try! await factory.client("api").getText("https://example.com/") == "at last")
     /// ```
-    public mutating fn addResilience(_ pipeline: ResiliencePipeline<HttpResponse>) {
-        addHandler { inner in ResilienceHandler(inner, pipeline: pipeline) }
+    public mutating fn addResilience(_ pipeline: ResiliencePipeline<HttpResponse>, repeats: @escaping @Sendable (HttpRequest) -> Bool = { $0.isRepeatable }) {
+        addHandler { inner in ResilienceHandler(inner, pipeline: pipeline, repeats: repeats) }
     }
 
     /// The standard resilience step (`standardHttp`) on the clock: .NET's

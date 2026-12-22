@@ -183,6 +183,37 @@ fn anIdempotentRequestIsSentAgainWhole(_ method: String, _ size: Int) async thro
     expect(log.requests.map { $0.body.count } == [0, size, size])
 }
 
+// #1639: nor by a RetryHandler of the standard policy: a server that reads
+// it whole and closes, or that asks for it later, has it once.
+@test(arguments: [("POST", false, 1), ("POST", true, 1), ("PATCH", true, 1), ("PUT", true, 4)])
+fn aRetryHandlerSendsAgainOnlyWhatMayBeSentTwice(_ method: String, _ answers: Bool, _ times: Int) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 5, log: log) { _ in
+            var reply = answers ? Reply.raw("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n") : .raw("")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let clock = TestClock()
+    let connections = directHandler()
+    let client = HttpClient(RetryHandler(connections, clock: clock), timeout: none)
+    let url = try Url.parse(base(listener) + "/pay")
+    let sending = Task.spawn { (try? await client.send(HttpRequest(HttpMethod(method), url, body: HttpBody(text: "data"))))?.status }
+    for i in 0..<(times - 1) {
+        try await clock.waitForSleepers(1)
+        await clock.advance(by: .seconds(1 << i))
+    }
+
+    expect(await sending.value == (answers ? HttpStatus.serviceUnavailable : none))
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.body.count } == Int[](repeating: 4, count: times))
+}
+
 // ---- Responses under way when their handler is let go of (#1524) -------------------
 
 /// How the handler of a response still being read is let go of.

@@ -93,13 +93,33 @@ fn aRequestIsRetriedAsThePolicySays() async throws {
 }
 
 @test
-fn theStandardPolicyStopsWhereItShould() {
-    expect(RetryHandler.standard(1, .Ok(.ok)) == .Stop)
-    expect(RetryHandler.standard(1, .Ok(.serviceUnavailable)) == .RetryAfter(Duration.seconds(1)))
-    expect(RetryHandler.standard(3, .Ok(.badGateway)) == .RetryAfter(Duration.seconds(4)))
-    expect(RetryHandler.standard(4, .Ok(.badGateway)) == .Stop)
-    expect(RetryHandler.standard(1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
-    expect(RetryHandler.standard(1, .Err(.Decode("x"))) == .Stop)
+fn theStandardPolicyStopsWhereItShould() throws {
+    let get = HttpRequest(.get, try Url.parse("https://example.com/"))
+    expect(RetryHandler.standard(get, 1, .Ok(.ok)) == .Stop)
+    expect(RetryHandler.standard(get, 1, .Ok(.serviceUnavailable)) == .RetryAfter(Duration.seconds(1)))
+    expect(RetryHandler.standard(get, 3, .Ok(.badGateway)) == .RetryAfter(Duration.seconds(4)))
+    expect(RetryHandler.standard(get, 4, .Ok(.badGateway)) == .Stop)
+    expect(RetryHandler.standard(get, 1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
+    expect(RetryHandler.standard(get, 1, .Err(.Decode("x"))) == .Stop)
+}
+
+// RFC 9110 §9.2.2: what may have been done is not asked for again.
+@test(arguments: [
+    ("GET", false, true), ("HEAD", false, true), ("PUT", false, true), ("DELETE", false, true), ("OPTIONS", false, true), ("POST", false, false),
+    ("PATCH", false, false), ("POST", true, true), ("PATCH", true, true),
+])
+fn theStandardPolicySendsAgainOnlyWhatMayBeSentTwice(_ method: String, _ hasKey: Bool, _ again: Bool) throws {
+    var request = HttpRequest(HttpMethod(method), try Url.parse("https://example.com/orders"))
+    if hasKey {
+        request.headers.add("idempotency-key", "\"k1\"")
+    }
+
+    expect(request.isRepeatable == again)
+    for status in [HttpStatus.serviceUnavailable, .tooManyRequests, .badGateway] {
+        expect((RetryHandler.standard(request, 1, .Ok(status)) != .Stop) == again)
+    }
+
+    expect((RetryHandler.standard(request, 1, .Err(.Io(.TimedOut))) != .Stop) == again)
 }
 
 @test
@@ -107,7 +127,7 @@ fn aBodyOfAStreamIsNotRetried() async throws {
     let fake = FakeHttpHandler()
     fake.respond(.serviceUnavailable)
     fake.respond(.ok)
-    let client = HttpClient(RetryHandler(fake, policy: { _, _ in .RetryAfter(.zero) }))
+    let client = HttpClient(RetryHandler(fake, policy: { _, _, _ in .RetryAfter(.zero) }))
     let pipe = Pipe()
     try await pipe.writer.write([1])
     await pipe.writer.complete()
@@ -120,7 +140,7 @@ fn aBodyOfAStreamIsNotRetried() async throws {
 fn aRetriedErrorThatStaysIsThrown() async {
     let fake = FakeHttpHandler()
     fake.fail(with: .Io(.TimedOut), always: true)
-    let client = HttpClient(RetryHandler(fake, policy: { attempt, _ in attempt < 2 ? .RetryAfter(.zero) : .Stop }))
+    let client = HttpClient(RetryHandler(fake, policy: { _, attempt, _ in attempt < 2 ? .RetryAfter(.zero) : .Stop }))
     await expectThrows(saying: "it took too long") { _ = try await client.get("https://example.com/") }
     expect(fake.requests.count == 2)
 }

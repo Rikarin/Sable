@@ -5036,7 +5036,12 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
   errors and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
-  HTTP date after the response's `Date`). `RetryHandler`
+  HTTP date after the response's `Date`). Only a request that may be sent
+  twice is sent again (`HttpRequest.isRepeatable`: a method RFC 9110 §9.2.2
+  has idempotent, or an `Idempotency-Key`), here, by `RetryHandler`'s
+  standard policy and by `HttpClient` itself on a connection that died: a
+  POST goes through the pipeline once, a 429 or a 503 with `Retry-After`
+  its answer as any other, unless `repeats` says otherwise. `RetryHandler`
   (Sable.Net.Http) stays for the core library's own use, which cannot
   import an extension.
 - **What is not here**: strategies of the program's own, an action of its

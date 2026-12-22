@@ -1,0 +1,123 @@
+module QuicConnectionIdTests
+
+// The connection ids a peer gives and has retired (RFC 9000 §5.1.2): each
+// is answered with one RETIRE_CONNECTION_ID, and a peer that has more
+// retired than it acknowledges is one the connection is closed for.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicRogue
+import QuicSupport
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// How many RETIRE_CONNECTION_ID frames an engine sent, by its trace.
+@immutable
+final class Retired: QuicQlogSink {
+    let count: Mutex<Int> = Mutex(0)
+
+    fn write(_ record: String, connection id: String) {
+        if record.contains("packet_sent") {
+            let frames = record.split("\"retire_connection_id\"").count - 1
+            count.withLock { $0 += frames }
+        }
+    }
+}
+
+/// NEW_CONNECTION_ID (RFC 9000 §19.15) of the sequence number, all before
+/// the other to be retired.
+fn newId(_ sequence: Int, retirePriorTo prior: Int) -> U8[] {
+    var bytes = varints([0x18], [sequence, prior])
+    bytes.append(8)
+    bytes.append(contentsOf: [U8(sequence >> 8 & 0xFF), U8(sequence & 0xFF), 1, 2, 3, 4, 5, 6])
+    bytes.append(contentsOf: pattern(16))
+    return bytes
+}
+
+fn tracing(_ retired: Retired) -> RogueClient {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.qlog = retired
+    var peer = RogueClient(identity, serverOptions: options)
+    peer.drain()
+    peer.acknowledge()
+    return peer
+}
+
+@test(arguments: [true, false])
+fn aPeerThatHasIdsRetiredAndAcknowledgesNothingIsClosed(raising: Bool) {
+    // RFC 9000 §5.1.2: each new id retires the one before it, or comes
+    // with a number below those retired already; the limit is
+    // CONNECTION_ID_LIMIT_ERROR's to say.
+    let retired = Retired()
+    var peer = tracing(retired)
+    if !raising {
+        peer.send(newId(100_000, retirePriorTo: 100_000))
+    }
+
+    var given = 0
+    while peer.server.error == none && given < 1000 {
+        given += 1
+        peer.send(newId(given, retirePriorTo: raising ? given : 0))
+        if given % 2 == 0 {
+            peer.drain()
+        }
+    }
+
+    // Twice the limit of ids at least are let be.
+    expect(given > 8 && given < 100, "closed after \(given)")
+    expect(peer.server.error?.code == QuicTransportError.connectionIdLimitError.code)
+    expect(retired.count.withLock { $0 } < 100)
+}
+
+@test
+fn anIdThatWaitsToBeRetiredIsNotRetiredAgain() {
+    // RFC 9000 §19.15: a RETIRE_CONNECTION_ID for one below those retired,
+    // unless it has gone already.
+    let retired = Retired()
+    var peer = tracing(retired)
+    peer.send(newId(7, retirePriorTo: 7))
+    for _ in 0..<200 {
+        peer.send(newId(3, retirePriorTo: 0))
+    }
+
+    peer.drain()
+    for _ in 0..<200 {
+        peer.send(newId(3, retirePriorTo: 0))
+    }
+
+    peer.drain()
+    expect(peer.server.error == none, "\(peer.server.error:?)")
+    // That of number 0, the handshake's, and that of 3.
+    expect(retired.count.withLock { $0 } == 2)
+}
+
+@test
+fn aPeerThatAcknowledgesMayHaveAnyNumberOfIdsRetired() {
+    let retired = Retired()
+    var peer = tracing(retired)
+    for sequence in 1...300 {
+        peer.send(newId(sequence, retirePriorTo: sequence))
+        peer.drain()
+        peer.acknowledge()
+    }
+
+    expect(peer.server.error == none, "\(peer.server.error:?)")
+    expect(retired.count.withLock { $0 } == 300)
+}
+
+@test
+fn aRetirementLostIsSentAgain() {
+    let retired = Retired()
+    var peer = tracing(retired)
+    peer.send(newId(1, retirePriorTo: 1))
+    peer.drain()
+    expect(retired.count.withLock { $0 } == 1)
+    // Its probe timeout.
+    peer.turn(3)
+    expect(retired.count.withLock { $0 } > 1)
+    expect(peer.server.error == none)
+}

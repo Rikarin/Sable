@@ -833,7 +833,7 @@ extension QuicEngine {
             return
         }
 
-        retirePending.append(peerIdInUse)
+        retirePeerId(peerIdInUse)
         peerIds = kept
         peerIdInUse = 1
         previousAddress = remoteAddress
@@ -884,9 +884,27 @@ extension QuicEngine {
         }
     }
 
+    /// An id of the peer's is used no more: RETIRE_CONNECTION_ID says so,
+    /// unless one waits to be sent or acknowledged already.
+    mutating fn retirePeerId(_ sequence: Int) {
+        if !retiring.contains(sequence) {
+            retiring.append(sequence)
+            retirePending.append(sequence)
+        }
+    }
+
+    /// A peer that has ids retired faster than it acknowledges it, which
+    /// would be kept without end, closes the connection (RFC 9000 §5.1.2).
+    fn checkRetiring() throws(QuicError) {
+        if retiring.count > QuicEngine.maxRetiring {
+            throw .Transport(.connectionIdLimitError, reason: "too many connection ids retired and not acknowledged", byPeer: false)
+        }
+    }
+
     mutating fn receiveNewConnectionId(_ sequence: Int, _ retirePriorTo: Int, _ id: U8[], _ token: U8[]) throws(QuicError) {
         if sequence < peerRetiredBelow {
-            retirePending.append(sequence)
+            retirePeerId(sequence)
+            try checkRetiring()
             return
         }
 
@@ -902,13 +920,14 @@ extension QuicEngine {
             var kept: PeerConnectionId[] = []
             for each in peerIds {
                 if each.sequence < retirePriorTo {
-                    retirePending.append(each.sequence)
+                    retirePeerId(each.sequence)
                 } else {
                     kept.append(each)
                 }
             }
 
             peerIds = kept
+            try checkRetiring()
         }
 
         if peerIds.count > 4 {
@@ -1012,7 +1031,7 @@ extension QuicEngine {
     mutating fn useNewPeerId() -> Bool {
         for each in peerIds {
             if each.sequence > peerIdInUse {
-                retirePending.append(peerIdInUse)
+                retirePeerId(peerIdInUse)
                 var kept: PeerConnectionId[] = []
                 for other in peerIds {
                     if other.sequence != peerIdInUse {

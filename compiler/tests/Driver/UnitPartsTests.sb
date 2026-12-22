@@ -8,6 +8,7 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Compiler.CodeGen
 import Compiler.SIL
 import Sable.Collections
 import Sable.IO
@@ -75,6 +76,46 @@ fn theUnitsFunctionsAreGoneThroughOnceForAllItsParts() throws {
         expect(problem == none, problem ?? "")
         expect(parts.filter({ $0.ir != none }).count == 3, "\(parts.count)")
         expect(context.found == 1, "\(context.found)")
+    })
+}
+
+/// A unit with a function in each of two files, and its entry point in none.
+fn threeParts() throws -> SilModule {
+    let silModule = try SilParser.parse(unitSil(a: "x: $Int", b: "y: $Int", unused: "z: $Int"))
+    for function in silModule.functions {
+        function.sourceFile = function.name == "useA" ? "a.sb" : function.name == "useB" ? "b.sb" : none
+    }
+
+    return silModule
+}
+
+/// Writing a unit in parts goes through all of its functions no more often
+/// than writing it whole, and writes no function twice, whatever is kept:
+/// nothing, every part but one, or all of them, for which it does neither.
+@test
+fn aUnitInPartsIsNoMoreWorkThanItIsWhole() throws {
+    try withTemporaryDirectory({ root in
+        let whole = try threeParts()
+        let facts = EmitFacts()
+        _ = LlvmEmitter.emitUnit(whole, debugDirectory: none, target: .host, optimised: false, sources: none, facts: facts)
+        expect(facts.found > 0)
+
+        let context = UnitPartsContext("salt", [:], root)
+        // What is kept before each: nothing, all but the last part, all.
+        for writes in [3, 1, 0] {
+            let silModule = try threeParts()
+            let (parts, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: .host, optimised: false, sources: none, jobs: 1, timings: none, prepared: HarnessParts.asUnit)
+            expect(problem == none, problem ?? "")
+            let written = parts.filter { $0.ir != none }
+            expect(written.count == writes, "\(written.count) of \(writes)")
+            let functions = written.flatMap { $0.part.functions }
+            expect(Set(functions).count == functions.count && functions.count <= whole.functions.count, "\(functions)")
+            expect(context.found <= (writes == 0 ? 0 : facts.found), "\(context.found) of \(facts.found), \(writes) written")
+            for (part, _) in writes == 3 ? parts.dropLast(1) : parts {
+                try File.write(context.objectPath(part.key), "")
+                try File.write(context.markerPath(part.key), "\n")
+            }
+        }
     })
 }
 

@@ -557,6 +557,9 @@ fn aServiceConfigIsRead() throws {
     "{\"methodConfig\": [{\"retryPolicy\": {\"maxAttempts\": 2, \"initialBackoff\": \"0s\", \"maxBackoff\": \"1s\", \"backoffMultiplier\": 2, \"retryableStatusCodes\": [\"UNAVAILABLE\"]}}]}",
     "{\"methodConfig\": [{\"retryPolicy\": {\"maxAttempts\": 2, \"initialBackoff\": \"1s\", \"maxBackoff\": \"1s\", \"backoffMultiplier\": 2, \"retryableStatusCodes\": []}}]}",
     "{\"methodConfig\": [{\"retryPolicy\": {\"maxAttempts\": 2, \"initialBackoff\": \"1s\", \"maxBackoff\": \"1s\", \"backoffMultiplier\": 2, \"retryableStatusCodes\": [\"NOPE\"]}}]}",
+    "{\"methodConfig\": [{\"timeout\": \"-1s\"}]}",
+    "{\"retryThrottling\": {\"maxTokens\": 0.5, \"tokenRatio\": 1}}", "{\"retryThrottling\": {\"maxTokens\": 1e30, \"tokenRatio\": 1}}",
+    "{\"retryThrottling\": {\"maxTokens\": 1e400, \"tokenRatio\": 1}}",
 ])
 fn aServiceConfigNotAsGrpcSaysIsRefused(_ json: String) {
     var code: GrpcStatusCode? = none
@@ -567,6 +570,50 @@ fn aServiceConfigNotAsGrpcSaysIsRefused(_ json: String) {
     }
 
     expect(code == .invalidArgument)
+}
+
+/// The config of a method retried so.
+fn retryConfig(attempts: String = "3", initial: String = "0.1s", most: String = "1s", multiplier: String = "2", codes: String = "14") -> String {
+    return "{\"methodConfig\": [{\"name\": [{}], \"retryPolicy\": {\"maxAttempts\": \(attempts), \"initialBackoff\": \"\(initial)\", "
+        + "\"maxBackoff\": \"\(most)\", \"backoffMultiplier\": \(multiplier), \"retryableStatusCodes\": [\(codes)]}}]}"
+}
+
+@test(arguments: ["1e30", "-1e30", "1e400", "9223372036854775808", "17", "-1", "14.5"])
+fn aNumberThatIsNoStatusCodeIsRefused(_ code: String) {
+    let thrown = expectThrows(GrpcStatus.self) { _ = try GrpcServiceConfig.parse(retryConfig(codes: code)) }
+    expect(thrown?.code == .invalidArgument)
+}
+
+@test(arguments: ["9", "1e30", "18446744073709551616"])
+fn moreThanFiveAttemptsAreFive(_ attempts: String) throws {
+    expect(try GrpcServiceConfig.parse(retryConfig(attempts: attempts)).method("/a.B/C")!.retryPolicy!.maxAttempts == 5)
+}
+
+@test
+fn aTimeoutPastADurationIsTheLongest() throws {
+    // The longest a google.protobuf.Duration holds.
+    let long = "315576000000s"
+    let config = try GrpcServiceConfig.parse("{\"methodConfig\": [{\"name\": [{}], \"timeout\": \"\(long)\"}]}")
+    expect(config.method("/a.B/C")!.timeout == .max)
+    let policy = try GrpcServiceConfig.parse(retryConfig(initial: "9000000000s", most: long, multiplier: "1e300")).method("/a.B/C")!.retryPolicy!
+    expect(policy.maxBackoff == .max && policy.initialBackoff == .seconds(9000000000))
+    expect(policy.backoff(after: 1) == policy.initialBackoff)
+    expect(policy.backoff(after: 2) == .max && policy.backoff(after: 5) == .max)
+    let longest = try GrpcServiceConfig.parse(retryConfig(initial: long, most: long)).method("/a.B/C")!.retryPolicy!
+    expect(longest.backoff(after: 1) == .max)
+}
+
+@test
+fn aLongBackoffPastTheDeadlineIsNotWaitedFor() async {
+    // Drawn up to the longest there is, the wait is past the deadline but
+    // for a chance of one in five hundred million.
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: grpcFields(14))
+    var options = GrpcChannelOptions()
+    options.serviceConfig = try! .parse(retryConfig(initial: "315576000000s", most: "315576000000s"))
+    options.serviceConfig!.methodConfigs[0].timeout = .seconds(20)
+    expect(await unaryFailure(fake, options)!.code == .unavailable)
+    expect(fake.requests.count == 1)
 }
 
 @test

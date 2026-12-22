@@ -83,7 +83,7 @@ public struct GrpcServiceConfig: Sendable {
         if let throttling = field(value, "retryThrottling") {
             let tokens = asNumber(field(throttling, "maxTokens") ?? JsonValue.Null) ?? 0.0
             let ratio = asNumber(field(throttling, "tokenRatio") ?? JsonValue.Null) ?? 0.0
-            if tokens <= 0.0 || tokens > 1000.0 || ratio <= 0.0 {
+            if tokens < 1.0 || tokens > 1000.0 || ratio <= 0.0 {
                 throw GrpcStatus(.invalidArgument, "retryThrottling's maxTokens is from 1 to 1000 and its tokenRatio above 0")
             }
 
@@ -151,7 +151,12 @@ public struct GrpcMethodConfig: Sendable {
         }
 
         if let timeout = field(entry, "timeout") {
-            config.timeout = try GrpcServiceConfig.duration(timeout, "timeout")
+            let given = try GrpcServiceConfig.duration(timeout, "timeout")
+            if given < .zero {
+                throw GrpcStatus(.invalidArgument, "a method config's timeout is not below 0")
+            }
+
+            config.timeout = given
         }
 
         if let policy = field(entry, "retryPolicy") {
@@ -163,7 +168,9 @@ public struct GrpcMethodConfig: Sendable {
 }
 
 extension GrpcServiceConfig {
-    /// A duration as JSON gives one: seconds and a fraction, then "s".
+    /// A duration as JSON gives one: seconds and a fraction, then "s"; the
+    /// longest `Duration` for one past it, as a `google.protobuf.Duration`
+    /// may be of 10,000 years.
     static fn duration(_ value: JsonValue, _ what: String) throws(GrpcStatus) -> Duration {
         guard let text = asText(value) else {
             throw GrpcStatus(.invalidArgument, "the \(what) is a string of seconds: \"0.5s\"")
@@ -173,7 +180,7 @@ extension GrpcServiceConfig {
             throw GrpcStatus(.invalidArgument, "'\(text)' is not a duration: \"0.5s\"")
         }
 
-        return .nanoseconds(parsed.seconds * 1_000_000_000 + Int(parsed.nanos))
+        return .nanoseconds(parsed.seconds.saturatingMul(1_000_000_000).saturatingAdd(Int(parsed.nanos)))
     }
 }
 
@@ -218,7 +225,8 @@ public struct GrpcRetryPolicy: Sendable {
             grown += 1
         }
 
-        return .nanoseconds(Int(nanos < most ? nanos : most))
+        // 'most' may be the nearest F64 to it, past an Int.
+        return nanos < most ? .nanoseconds(Int(nanos)) : maxBackoff
     }
 
     /// Whether a call that ended with the code is tried again.
@@ -241,8 +249,8 @@ public struct GrpcRetryPolicy: Sendable {
 
         var codes: GrpcStatusCode[] = []
         for code in itemsOf(field(value, "retryableStatusCodes") ?? JsonValue.Null) {
-            if let number = asNumber(code) {
-                codes.append(GrpcStatusCode(rawValue: Int(number)))
+            if let number = asInteger(code, as: Int.self), number >= 0 && number <= 16 {
+                codes.append(GrpcStatusCode(rawValue: number))
             } else if let name = asText(code), let named = GrpcStatusCode.named(name) {
                 codes.append(named)
             } else {
@@ -255,7 +263,7 @@ public struct GrpcRetryPolicy: Sendable {
         }
 
         return GrpcRetryPolicy(
-            maxAttempts: Int(attempts) < 5 ? Int(attempts) : 5, initialBackoff: initial, maxBackoff: most, backoffMultiplier: multiplier,
+            maxAttempts: attempts < 5.0 ? Int(attempts) : 5, initialBackoff: initial, maxBackoff: most, backoffMultiplier: multiplier,
             retryableStatusCodes: codes,
         )
     }

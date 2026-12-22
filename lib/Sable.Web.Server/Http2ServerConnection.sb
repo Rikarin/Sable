@@ -893,7 +893,7 @@ final class Http2ServerConnection: ServerConnection {
         fields.add(":status", "\(response.status.code)")
         for field in headers {
             let name = field.name.asciiLowercased()
-            if Http2ServerConnection.isConnectionField(name) || (name == "content-length" && body.length != none) {
+            if Http2ServerConnection.isConnectionField(name) || name == "content-length" {
                 continue
             }
 
@@ -902,10 +902,9 @@ final class Http2ServerConnection: ServerConnection {
 
         let code = response.status.code
         let noBody = head || code == 204 || code == 304
-        if let length = body.length {
-            if code != 204 && (code != 304 || length > 0) {
-                fields.add("content-length", "\(length)")
-            }
+        let promised = HttpServer.promisedLength(response)
+        if let length = promised {
+            fields.add("content-length", "\(length)")
         }
 
         if !headers.contains("Content-Type") && !noBody {
@@ -914,7 +913,7 @@ final class Http2ServerConnection: ServerConnection {
             }
         }
 
-        if noBody || body.length == 0 {
+        if noBody || promised == 0 {
             body.close()
             let trailers = body.trailers
             let withTrailers = !trailers.isEmpty && !noBody
@@ -931,44 +930,46 @@ final class Http2ServerConnection: ServerConnection {
         // A body of a length is sent whole, END_STREAM on its last chunk;
         // one of none is streamed — events, a tunnel's bytes — each chunk
         // sent as it is read, and END_STREAM after the last on its own.
-        if body.length == none {
+        guard let length = promised else {
             try await stream(id, body)
             return
         }
 
-        var held: U8[] = []
-        while true {
+        // As many bytes as were promised and no more; a body that ends
+        // before them resets the stream, as END_STREAM would say it was
+        // whole (RFC 9113 §8.1.1).
+        var left = length
+        while left > 0 {
             var step: U8[] = []
             do {
-                step = try await body.read(upTo: 16384)
+                step = try await body.read(upTo: left < 16384 ? left : 16384)
+                left -= step.count
+                if left == 0 {
+                    try await HttpServer.finish(body)
+                }
             } catch {
                 try await reset(id, .internalError)
                 return
             }
 
             if step.isEmpty {
-                let trailers = body.trailers
-                if !(try await sendData(id, held, end: trailers.isEmpty)) {
-                    return
-                }
-
-                if !trailers.isEmpty {
-                    try await sendTrailers(id, trailers)
-                }
-
-                markResponded(id)
+                try await reset(id, .internalError)
+                body.close()
                 return
             }
 
-            if !held.isEmpty {
-                if !(try await sendData(id, held, end: false)) {
-                    body.close()
-                    return
-                }
+            let trailers = body.trailers
+            if !(try await sendData(id, step, end: left == 0 && trailers.isEmpty)) {
+                body.close()
+                return
             }
 
-            held = step
+            if left == 0 && !trailers.isEmpty {
+                try await sendTrailers(id, trailers)
+            }
         }
+
+        markResponded(id)
     }
 
     /// A body of no length sent a chunk at a time as it is read, and the

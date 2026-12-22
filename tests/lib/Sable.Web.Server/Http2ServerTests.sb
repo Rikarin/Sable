@@ -558,3 +558,34 @@ fn aStreamLetGoGivesItsUnreadDataBack(_ how: String) async {
     raw.close()
     await running.stop()
 }
+
+// RFC 9113 §8.1.1: END_STREAM after fewer bytes than its content-length
+// says would call the body whole.
+@test(arguments: [(100, 5, false), (100_000, 5, false), (100_000, 70_000, false), (100, 5, true), (100_000, 70_000, true)])
+fn aBodyShorterThanItsLengthResetsItsStream(_ length: Int, _ count: Int, _ byField: Bool) async {
+    let running = await start { request in request.path == "/" ? await promising(length, having: count, byField: byField) : text("next") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(.windowUpdate(0, 1 << 20))
+    await raw.send(raw.get(1))
+    await raw.send(.windowUpdate(1, 1 << 20))
+    expect(await raw.response(1) == none)
+    await raw.send(raw.get(3, "/next"))
+    expect((await raw.response(3))?.1 == "next")
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: [(5, 100, false), (70_000, 100_000, false), (5, 100_000, false), (5, 100, true), (70_000, 100_000, true)])
+fn nothingPastABodysLengthIsSent(_ length: Int, _ count: Int, _ byField: Bool) async {
+    let running = await start { request in request.path == "/" ? await promising(length, having: count, byField: byField) : text("next") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(.windowUpdate(0, 1 << 20))
+    await raw.send(raw.get(1))
+    await raw.send(.windowUpdate(1, 1 << 20))
+    let (fields, body) = (await raw.response(1))!
+    expect(fields["content-length"] == "\(length)" && body.utf8Count == length)
+    await raw.send(raw.get(3, "/next"))
+    expect((await raw.response(3))?.1 == "next")
+    raw.close()
+    await running.stop()
+}

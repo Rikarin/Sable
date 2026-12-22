@@ -669,7 +669,7 @@ final class Http3ServerConnection: ServerConnection {
         fields.add(":status", "\(response.status.code)")
         for field in headers {
             let name = field.name.asciiLowercased()
-            if Http2ServerConnection.isConnectionField(name) || (name == "content-length" && body.length != none) {
+            if Http2ServerConnection.isConnectionField(name) || name == "content-length" {
                 continue
             }
 
@@ -678,10 +678,9 @@ final class Http3ServerConnection: ServerConnection {
 
         let code = response.status.code
         let noBody = head || code == 204 || code == 304
-        if let length = body.length {
-            if code != 204 && (code != 304 || length > 0) {
-                fields.add("content-length", "\(length)")
-            }
+        let promised = HttpServer.promisedLength(response)
+        if let length = promised {
+            fields.add("content-length", "\(length)")
         }
 
         if !headers.contains("Content-Type") && !noBody {
@@ -701,18 +700,31 @@ final class Http3ServerConnection: ServerConnection {
                 bytes = []
             }
 
-            while true {
-                let step = try await body.read(upTo: 65536)
+            // As many bytes as were promised and no more; a body that ends
+            // before them throws, which resets the stream (RFC 9114
+            // §4.1.2).
+            var left = promised ?? Int.max
+            while left > 0 {
+                let step = try await body.read(upTo: left < 65536 ? left : 65536)
                 if step.isEmpty {
+                    if promised != none {
+                        throw .UnexpectedEof
+                    }
+
                     break
                 }
 
+                left -= step.count
                 Http3Frame.appendHead(&bytes, Http3Frame.data, step.count)
                 bytes.append(contentsOf: step)
                 if bytes.count >= 65536 || tunnel {
                     try await stream.write(bytes)
                     bytes = []
                 }
+            }
+
+            if promised != none {
+                try await HttpServer.finish(body)
             }
 
             let trailers = body.trailers

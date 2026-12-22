@@ -326,8 +326,8 @@ final class Http1ServerConnection: ServerConnection {
     fn write(_ response: HttpResponse, _ request: Http1RequestHead, keep: Bool) async throws(IoError) -> Bool {
         // The head is written straight from the handler's fields and the
         // server's, with no copy of them made: Transfer-Encoding and
-        // Connection are the server's to say, and Content-Length is the
-        // body's where it knows it, in the place of the handler's.
+        // Connection are the server's to say, and so is Content-Length, in
+        // the place of the handler's.
         let headers = response.headers
         let status = response.status
         let body = response.body
@@ -335,16 +335,9 @@ final class Http1ServerConnection: ServerConnection {
         let noBody = request.method == .head || code < 200 || code == 204 || code == 304
         var close = !keep || headers.hasToken("close", in: "Connection")
         var chunked = false
-        var length: Int? = none
-        let dropLength = code < 200 || code == 204
-        if dropLength {
-            // A 1xx or 204 has no length to say.
-        } else if let count = body.length {
-            if code != 304 || count > 0 {
-                length = count
-            }
-        } else if headers.contains("Content-Length") || noBody {
-            // The handler's own length, or none to send.
+        let length = HttpServer.promisedLength(response)
+        if length != none || noBody {
+            // Its own length, or none to send.
         } else if request.version == .Http11 {
             chunked = true
         } else {
@@ -356,7 +349,7 @@ final class Http1ServerConnection: ServerConnection {
             size += field.name.utf8Count + field.value.utf8Count + 4
         }
 
-        if let count = body.length {
+        if let count = length {
             if count <= 65536 && !noBody {
                 size += count
             }
@@ -373,15 +366,14 @@ final class Http1ServerConnection: ServerConnection {
             }
 
             if HttpHeaders.sameName(name, "Content-Length") {
-                if dropLength || lengthWritten {
-                    continue
+                if let count = length {
+                    if !lengthWritten {
+                        Http1ServerConnection.appendLength(name, count, &bytes)
+                        lengthWritten = true
+                    }
                 }
 
-                if let count = length {
-                    Http1ServerConnection.appendLength(name, count, &bytes)
-                    lengthWritten = true
-                    continue
-                }
+                continue
             }
 
             Http1.appendField(name, field.value, to: &bytes)
@@ -446,34 +438,74 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        if let length = body.length {
-            if length <= 65536 {
-                do {
-                    bytes.append(contentsOf: try await body.bytes())
-                } catch {
-                    throw error.asIoError
+        guard let count = length else {
+            try await transport.write(bytes)
+            if chunked {
+                try await writeChunks(body)
+                return !close
+            }
+
+            while true {
+                let step = try await body.read(upTo: 65536)
+                if step.isEmpty {
+                    return !close
                 }
 
-                try await transport.write(bytes)
-                return !close
+                try await transport.write(step)
             }
         }
 
-        try await transport.write(bytes)
-        if chunked {
-            try await writeChunks(body)
+        // As many bytes as were promised and no more; a body that ends
+        // before them throws, which closes the connection, the only way
+        // left to tell the client (RFC 9112 §8).
+        if count <= 65536 && body.isReplayable {
+            // Bytes at hand, fewer than promised where some were read.
+            let start = bytes.count
+            do {
+                bytes.append(contentsOf: try await body.bytes())
+            } catch {
+                throw error.asIoError
+            }
+
+            try await transport.write(bytes)
+            if bytes.count < start + count {
+                throw .UnexpectedEof
+            }
+
             return !close
         }
 
-        while true {
-            let step = try await body.read(upTo: 65536)
-            if step.isEmpty {
-                break
+        if count <= 65536 {
+            let start = bytes.count
+            bytes.append(repeating: 0, count: count)
+            var filled = start
+            while filled < start + count {
+                let got = try await body.read(into: &bytes[filled..<start + count])
+                if got == 0 {
+                    bytes.removeLast(start + count - filled)
+                    try await transport.write(bytes)
+                    throw .UnexpectedEof
+                }
+
+                filled += got
             }
 
-            try await transport.write(step)
+            try await transport.write(bytes)
+        } else {
+            try await transport.write(bytes)
+            var left = count
+            while left > 0 {
+                let step = try await body.read(upTo: left < 65536 ? left : 65536)
+                if step.isEmpty {
+                    throw .UnexpectedEof
+                }
+
+                try await transport.write(step)
+                left -= step.count
+            }
         }
 
+        try await HttpServer.finish(body)
         return !close
     }
 

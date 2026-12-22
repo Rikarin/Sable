@@ -142,7 +142,9 @@ public final class CircuitBreakerControl: Sendable {
         isolated.store(true)
     }
 
-    /// Closes its breakers, isolated or open, their counts begun again.
+    /// Closes its breakers, isolated or open, their counts begun again. A
+    /// call that began before, the one a half-open breaker lets try too, is
+    /// not counted once it ends.
     public fn close() {
         isolated.store(false)
         let all = breakers.withLock { $0 }
@@ -183,7 +185,7 @@ final class BreakerCircuit: Sendable {
     }
 
     fn reset() {
-        state.withLock { $0 = BreakerState() }
+        state.withLock { $0 = $0.next(.Closed) }
     }
 }
 
@@ -203,10 +205,23 @@ struct BreakerState {
     var openUntil: Duration = .zero
     var probing: Bool = false
 
+    // Which state it is, counted from 0: a call's outcome counts only in the
+    // one the call began in.
+    var number: Int = 0
+
     // A tenth of the sampling duration each, the oldest first.
     var windows: HealthWindow[] = []
 
     init() { }
+
+    // The state after this one, with nothing counted.
+    fn next(_ circuit: CircuitState, until: Duration = .zero) -> BreakerState {
+        var after = BreakerState()
+        after.circuit = circuit
+        after.openUntil = until
+        after.number = number + 1
+        return after
+    }
 
     mutating fn record(_ failed: Bool, at now: Duration, sampling: Duration) {
         var kept: HealthWindow[] = []
@@ -266,28 +281,28 @@ final class CircuitBreakerStrategy<T> {
 
         let now = circuit.clock.elapsed()
         // Whether this call is the half-open circuit's try; the time left
-        // where the call is refused.
-        let (probe, refused) = circuit.state.withLock { (s: inout BreakerState) -> (Bool, Duration?) in
+        // where the call is refused; and the state the call began in.
+        let (probe, refused, number) = circuit.state.withLock { (s: inout BreakerState) -> (Bool, Duration?, Int) in
             match s.circuit {
                 case .Closed => {
-                    return (false, none)
+                    return (false, none, s.number)
                 }
                 case .Open => {
                     if now < s.openUntil {
-                        return (false, s.openUntil - now)
+                        return (false, s.openUntil - now, s.number)
                     }
 
-                    s.circuit = .HalfOpen
+                    s = s.next(.HalfOpen)
                     s.probing = true
-                    return (true, none)
+                    return (true, none, s.number)
                 }
                 default => {
                     if s.probing {
-                        return (false, .zero)
+                        return (false, .zero, s.number)
                     }
 
                     s.probing = true
-                    return (true, none)
+                    return (true, none, s.number)
                 }
             }
         }
@@ -305,33 +320,32 @@ final class CircuitBreakerStrategy<T> {
         let cancelled = outcome.error is CancellationError
         let after = circuit.clock.elapsed()
         let event = circuit.state.withLock { (s: inout BreakerState) -> String? in
+            // Closed by hand since the call began, or opened: its outcome
+            // says nothing of the circuit as it is now.
+            if s.number != number {
+                return none
+            }
+
             if probe {
-                s.probing = false
                 if cancelled {
                     // No answer: the next call tries.
-                    s.circuit = .Open
+                    s.probing = false
                     return none
                 }
 
                 if failed {
-                    s.circuit = .Open
-                    s.openUntil = after + options.breakDuration
+                    s = s.next(.Open, until: after.saturatingAdd(options.breakDuration))
                     return "OnCircuitOpened"
                 }
 
-                s = BreakerState()
+                s = s.next(.Closed)
                 return "OnCircuitClosed"
-            }
-
-            if s.circuit != .Closed {
-                return none
             }
 
             s.record(failed, at: after, sampling: options.samplingDuration)
             let (calls, failures) = s.health
             if failed && calls >= options.minimumThroughput && F64(failures) >= options.failureRatio * F64(calls) {
-                s.circuit = .Open
-                s.openUntil = after + options.breakDuration
+                s = s.next(.Open, until: after.saturatingAdd(options.breakDuration))
                 return "OnCircuitOpened"
             }
 

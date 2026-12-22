@@ -1993,6 +1993,7 @@ extension Binder {
         }
 
         var compared: TypeSymbol
+        var comparedRight: TypeSymbol? = none
         if left.type.equals(core.void) && right.type.equals(core.void) {
             compared = core.void
         } else if left.type is TupleTypeSymbol && right.type is TupleTypeSymbol {
@@ -2012,6 +2013,19 @@ extension Binder {
             }
 
             compared = leftArray.elementType
+        } else if let (leftPayload, rightPayload) = optionalArrays(left.type, right.type) {
+            // 'Int[]?' and 'Int[:]', whose arrays compare where neither is
+            // the other's type: each an optional of its own.
+            if !(left.type is OptionalTypeSymbol) {
+                left = convert(left, Binder.optional(leftPayload), left.syntax)
+            }
+
+            if !(right.type is OptionalTypeSymbol) {
+                right = convert(right, Binder.optional(rightPayload), right.syntax)
+            }
+
+            compared = leftPayload
+            comparedRight = rightPayload
         } else {
             // What the deeper optional holds: an 'Int?' compared with an
             // 'Int??' is the 'Int??''s 'Int?'.
@@ -2040,18 +2054,28 @@ extension Binder {
                 return none
             }
 
+            // 'array == optional' compares two optionals: the array is made
+            // one here, as what is lowered goes by the operands' types, and
+            // so is a 'T', which may be an array where it is made (#1670).
+            // A move-only value is not moved into one: lowering wraps it.
+            if !Copyability.isNoncopyable(payload) {
+                left = convert(left, rightIsOuter ? right.type : left.type, left.syntax)
+                right = convert(right, left.type, right.syntax)
+            }
+
             compared = payload
         }
 
-        if right.hasError {
+        if left.hasError || right.hasError {
             return BoundError(syntax, [left, right])
         }
 
         let partType = compared
+        let rightType = comparedRight ?? compared
         let leftPart = LocalSymbol("$left", containingSymbol, none, false)
         leftPart.typeResolver = { partType }
         let rightPart = LocalSymbol("$right", containingSymbol, none, false)
-        rightPart.typeResolver = { partType }
+        rightPart.typeResolver = { rightType }
         let leftAccess = BoundLocalAccess(syntax, leftPart)
         let rightAccess = BoundLocalAccess(syntax, rightPart)
 
@@ -2081,6 +2105,22 @@ extension Binder {
         let result = BoundBinaryOperator(syntax, core.bool, kind, left, right)
         result.structural = StructuralComparison(leftPart, rightPart, equal)
         return result
+    }
+
+    /// What two operands hold, one an optional or both, that are arrays of
+    /// one element but not one type: an array and a slice, or an inline
+    /// array. None for any others.
+    fn optionalArrays(_ left: TypeSymbol, _ right: TypeSymbol) -> (TypeSymbol, TypeSymbol)? {
+        guard left is OptionalTypeSymbol || right is OptionalTypeSymbol else {
+            return none
+        }
+
+        guard let leftArray = ((left as? OptionalTypeSymbol)?.underlyingType ?? left) as? ArrayTypeSymbol, let rightArray = ((right as? OptionalTypeSymbol)?.underlyingType ?? right) as? ArrayTypeSymbol,
+            !leftArray.equals(rightArray), leftArray.elementType.equals(rightArray.elementType) else {
+            return none
+        }
+
+        return (leftArray, rightArray)
     }
 
     /// How many optionals deep a type is: 0 for an 'Int', 2 for an 'Int??'.

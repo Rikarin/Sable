@@ -89,7 +89,7 @@ extension FunctionLowering {
 
         // '(a, b) == (c, d)': the tuples given to the comparison bound over
         // them, which compares element by element; '() == ()' has none.
-        if let byElement = binary.structural, sub(binary.left.type) is TupleTypeSymbol || sub(binary.left.type).equals(core.void) {
+        if let byElement = binary.structural, sub(binary.left.type) is TupleTypeSymbol && sub(binary.right.type) is TupleTypeSymbol || sub(binary.left.type).equals(core.void) {
             guard let leftTuple = expression(binary.left) else {
                 return none
             }
@@ -110,7 +110,7 @@ extension FunctionLowering {
         // Two arrays of elements equal when their bits are: Sable.Core's '=='
         // of slices (Array+Comparison.sb), which compares more than a few
         // of them as bytes, a vector at a time (#919).
-        if binary.structural != none, let arrays = sub(binary.left.type) as? ArrayTypeSymbol, let element = lowerType(arrays.elementType), SilBuiltins.comparesByBits(element),
+        if binary.structural != none, let arrays = sub(binary.left.type) as? ArrayTypeSymbol, sub(binary.right.type) is ArrayTypeSymbol, let element = lowerType(arrays.elementType), SilBuiltins.comparesByBits(element),
             let equal = sliceEquality(arrays.elementType) {
             let slices = BoundBinaryOperator(binary.syntax, core.bool, .Equal, asSlice(binary.left, arrays.elementType), asSlice(binary.right, arrays.elementType), method: equal)
             guard let same = userBinary(slices, equal) else {
@@ -121,7 +121,7 @@ extension FunctionLowering {
         }
 
         // '[1, 2] == [1, 2]': as many elements, each equal to the other's.
-        if let byIndex = binary.structural, sub(binary.left.type) is ArrayTypeSymbol {
+        if let byIndex = binary.structural, sub(binary.left.type) is ArrayTypeSymbol && sub(binary.right.type) is ArrayTypeSymbol {
             guard let leftArray = borrow(binary.left) else {
                 return none
             }
@@ -193,8 +193,9 @@ extension FunctionLowering {
         }
 
         // Optionals compare equal when both are none, or both hold equal values.
-        if comparesEquality, let leftOptional = FunctionLowering.optionalOf(left.type), right.type == left.type {
-            let equal = optionalEquals(leftOptional.optional, leftOptional.payload, left, right, binary, byPayload: binary.structural)
+        // Of an array and a slice of one element, two types of optional.
+        if comparesEquality, let leftOptional = FunctionLowering.optionalOf(left.type), let rightOptional = FunctionLowering.optionalOf(right.type), right.type == left.type || binary.structural != none {
+            let equal = optionalEquals(leftOptional.optional, leftOptional.payload, left, right, binary, byPayload: binary.structural, rightPayload: rightOptional.payload)
             end(right)
             end(left)
             guard let compared = equal else {
@@ -714,7 +715,9 @@ extension FunctionLowering {
     /// is none, by the one the binder bound over stand-ins for them
     /// ('byPayload'): a type's own '==', or a tuple's element by element. A
     /// 'switch' has none bound, and compares as it does what is no optional.
-    fn optionalEquals(_ optional: EnumType, _ payloadType: SilType, _ left: SilValue, _ right: SilValue, _ at: BoundNode, byPayload: StructuralComparison? = none) -> SilValue? {
+    /// 'rightPayload' where the right one holds another type than the left.
+    fn optionalEquals(_ optional: EnumType, _ payloadType: SilType, _ left: SilValue, _ right: SilValue, _ at: BoundNode, byPayload: StructuralComparison? = none, rightPayload: SilType? = none) -> SilValue? {
+        let rightType = rightPayload ?? payloadType
         let compare = "cmp_eq_\(payloadType)"
         let someCase = optional.caseIndex("Some")
         let leftSome = function.addBlock()
@@ -727,11 +730,11 @@ extension FunctionLowering {
         // Left holds a value: equal only if right holds an equal one.
         current = leftSome
         let bothSome = function.addBlock()
-        let rightValue = FunctionLowering.payload(bothSome, payloadType)
+        let rightValue = FunctionLowering.payload(bothSome, rightType)
         let differ = function.addBlock()
         jump(SwitchEnumInst(right, [(caseIndex: someCase, target: bothSome)], differ))
         current = bothSome
-        if SilBuiltins.find(compare) != none {
+        if rightType == payloadType && SilBuiltins.find(compare) != none {
             branch(after, [emit(BuiltinInst(compare, .bool, [leftValue, rightValue]))])
         } else if let comparison = byPayload {
             bindPayload(comparison.left, leftValue, at)
@@ -755,7 +758,7 @@ extension FunctionLowering {
         // Left is none: equal only if right is too.
         current = leftNone
         let rightSome = function.addBlock()
-        _ = FunctionLowering.payload(rightSome, payloadType)
+        _ = FunctionLowering.payload(rightSome, rightType)
         let bothNone = function.addBlock()
         jump(SwitchEnumInst(right, [(caseIndex: someCase, target: rightSome)], bothNone))
         current = rightSome

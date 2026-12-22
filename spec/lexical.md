@@ -4,7 +4,8 @@
 
 Source files are UTF-8, no BOM. The compiler rejects a BOM rather than skipping
 it. Line terminators: `LF`, `CRLF`, or `CR` — all normalised to `LF` by the
-lexer, with the original preserved in trivia so the formatter round-trips.
+lexer, in the value of a multi-line or raw string too, with the original
+preserved in trivia and in the token's text so the formatter round-trips.
 
 ## 2. Trivia
 

@@ -5231,6 +5231,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   are no body of a size, so neither the body's limit nor its rate applies.
   A body of no known length is sent a DATA frame as each read comes, and
   END_STREAM after it; one of a length, its last chunk with END_STREAM.
+- **Paths.** A request's `path` has no dot segments, over any version:
+  "." and ".." are removed as RFC 3986 §5.2.4 says, written plainly or as
+  "%2E", before the request is routed, as ASP.NET Core's servers do; a
+  request is not refused for them, and `target` keeps what was sent. A
+  route's value, a catch-all's too, so has none; an encoded separator stays
+  encoded in it ("..%2Fx").
 - **Time.** All the server knows of time is the clock it is given (a test's
   `TestClock`). A heartbeat each second of it closes connections past their
   deadline — a keep-alive's wait, a head's coming, a TLS handshake — or

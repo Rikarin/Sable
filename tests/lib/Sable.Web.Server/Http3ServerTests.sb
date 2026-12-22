@@ -682,3 +682,38 @@ fn aBodyIsHeldToItsLengthOverHttp3(_ length: Int, _ count: Int) async throws {
     connections.closeConnections()
     await running.stop()
 }
+
+@test(arguments: ["/files/../x", "/files/%2E%2E/x", "/files/a/../../x"])
+fn dotSegmentsAreRemovedOverEveryVersion(_ target: String) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki)) { request in text("\(request.version) \(request.path) \(request.target)") }
+    // Sent as they are, by hand: the client's own URLs have none.
+    var fields = HttpHeaders()
+    for (name, value) in [(":method", "GET"), (":scheme", "https"), (":authority", "localhost"), (":path", target)] {
+        fields.add(name, value)
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    var encoder = QpackEncoder()
+    try await stream.write(Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
+    stream.finishWriting()
+    let frames = Http3FrameReader(stream)
+    _ = try await frames.next()
+    let data = try await frames.next()
+    expect(String.fromUtf8Lossy(data!.payload) == "HTTP/3 /x \(target)")
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+    let cleartext = await start { request in text("\(request.version) \(request.path) \(request.target)") }
+    let raw = await RawClient.connect(cleartext.port)
+    await raw.send("GET \(target) HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())?.1 == "HTTP/1.1 /x \(target)")
+    raw.close()
+    let raw2 = await RawHttp2.connect(cleartext.port)
+    await raw2.send(raw2.get(1, target))
+    expect((await raw2.response(1))?.1 == "HTTP/2 /x \(target)")
+    raw2.close()
+    await cleartext.stop()
+}

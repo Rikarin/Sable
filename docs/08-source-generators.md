@@ -138,7 +138,8 @@ what it declares is local, and a local declaration is given to no generator
 itself in an example is the exception: it is lifted out of the example's
 test to the top level of the example's module, on the lines it was written
 on, and given to the declaration generators as a test file's would be. A
-package generator, run over the package's own files, is not given it.
+package generator, run over the package's own files, is not given it, and
+is not run again for the examples.
 
 If two generators visible to one package share a name, that is an error
 (S3230). It is also an error for a generator to take the name of a built-in

@@ -54,7 +54,9 @@ fn qpackInteger(_ bytes: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) 
 
 /// A string whose length has a prefix of so many bits, the Huffman bit
 /// just above them: none, the index where it was, if the bytes end first.
-fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:]) throws(HttpError) -> String? {
+/// One of more bytes than 'most' is refused by its length, before they come:
+/// a byte Huffman-coded takes 30 bits at the most.
+fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:], most: Int = Int.max) throws(HttpError) -> String? {
     var end = at
     if end >= bytes.count {
         return none
@@ -63,6 +65,10 @@ fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:]) thr
     let huffman = (Int(bytes[end]) & (1 << bits)) != 0
     guard let length = try qpackInteger(bytes, &end, bits) else {
         return none
+    }
+
+    if (huffman ? (length * 8 - 7) / 30 : length) > most {
+        throw qpackError("a string of \(length) bytes where \(most) is the most")
     }
 
     if length > bytes.count - end {
@@ -480,11 +486,14 @@ public struct QpackDecoder: Sendable {
             while at < partial.count {
                 let b = partial[at]
                 var next = at
+                // What an entry's name and value may come to: a string that
+                // says it is longer is not waited for (RFC 9204 §3.2.2).
+                let room = table.capacity - 32
                 var name = ""
                 var value = ""
                 if (b & 0x80) != 0 {
                     // Insert with a name reference.
-                    guard let index = try qpackInteger(partial, &next, 6), let got = try qpackString(partial, &next, 7, tree) else {
+                    guard let index = try qpackInteger(partial, &next, 6), let got = try qpackString(partial, &next, 7, tree, most: room) else {
                         break
                     }
 
@@ -506,7 +515,8 @@ public struct QpackDecoder: Sendable {
                     value = got
                 } else if (b & 0x40) != 0 {
                     // Insert with a literal name.
-                    guard let named = try qpackString(partial, &next, 5, tree), let got = try qpackString(partial, &next, 7, tree) else {
+                    guard let named = try qpackString(partial, &next, 5, tree, most: room),
+                        let got = try qpackString(partial, &next, 7, tree, most: room - named.utf8Count) else {
                         break
                     }
 

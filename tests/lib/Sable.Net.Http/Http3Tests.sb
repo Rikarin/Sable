@@ -238,6 +238,53 @@ fn brokenEncoderInstructionsThrow(_ text: String, _ what: String) {
     }
 }
 
+// RFC 9204 §3.2.2: no entry is larger than the table, so a string that says
+// it is longer is refused as its length comes (§4.1.2), and none of it kept;
+// QPACK_ENCODER_STREAM_ERROR (§6). The table is of 220 bytes, 188 of them an
+// entry's name and value.
+@test(arguments: [
+    ("5f9effffffffff1f", "a name of 2^40 bytes, or so"),
+    ("7f9effffffffff1f", "one Huffman-coded"),
+    ("5f9e01", "a name of 189 bytes"),
+    ("4161 7f3d", "a value of 188 bytes, after a name of one"),
+    ("c0 7f3e", "a value of 189 bytes, its name the static table's"),
+    ("c0 ffffffffffff1f", "a Huffman-coded value of 2^40 bytes, or so"),
+])
+fn aStringLongerThanTheTableIsRefusedByItsLength(_ text: String, _ what: String) throws {
+    var decoder = QpackDecoder(maxTableCapacity: 220)
+    try decoder.receive(instructions: hex("3fbd01"))
+    var thrown: Http3ErrorCode? = none
+    do {
+        try decoder.receive(instructions: hex(text))
+    } catch {
+        thrown = code(error)
+    }
+
+    expect(thrown == .qpackEncoderStreamError, what)
+}
+
+@test
+fn anEntryAsLargeAsTheTableIsTakenHoweverItIsCoded() throws {
+    // 188 bytes as they are, and 188 line feeds, whose code of 30 bits each
+    // makes them 705 bytes, more than the table: a byte at a time.
+    let feeds = U8[](repeating: 10, count: 188)
+    let coded = Hpack.huffmanEncode(feeds)
+    expect(coded.count == 705)
+    var huffman = hex("c0 ffc204")
+    huffman.append(contentsOf: coded)
+    var plain = hex("c0 7f3d")
+    plain.append(contentsOf: feeds)
+    for instruction in [plain, huffman] {
+        var decoder = QpackDecoder(maxTableCapacity: 230)
+        try decoder.receive(instructions: hex("3fc701"))
+        for byte in instruction {
+            try decoder.receive(instructions: [byte])
+        }
+
+        expect(decoder.insertCount == 1)
+    }
+}
+
 @test(arguments: ["84", "01", "00", "ff"])
 fn brokenDecoderInstructionsThrow(_ text: String) {
     var encoder = QpackEncoder()

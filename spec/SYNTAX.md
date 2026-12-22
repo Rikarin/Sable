@@ -869,6 +869,11 @@ public open class Document: Serializable, Equatable {
   are errors (S3010).
 - In an expression, `Self` is the enclosing type: `Self(x: 3)` makes one,
   `Self.zero` reads a static member.
+- A method named alone, `f()`, is the type's own. A type may have an instance
+  and a static method of one name and parameters: in an instance member, and
+  in the closures and local functions in it, `f()` is `self.f()`, and the
+  static one is `Self.f()`; in a static member, where there is no `self`, it
+  is the static one.
 - In a class that is not `final`, a method, a property only read or a
   subscript only read that gives `Self` (or `Self?`, `Self[]`, a tuple of
   them) gives an object of the class it is called on, a subclass's where that

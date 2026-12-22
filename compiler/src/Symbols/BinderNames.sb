@@ -91,6 +91,40 @@ extension Binder {
         }
     }
 
+    /// Whether 'self' is there, implicitly or not: in an instance member of
+    /// a type, and in the closures and local functions inside one.
+    var inInstanceMember: Bool {
+        get {
+            guard let function = containingSymbol as? FunctionSymbol else {
+                return false
+            }
+
+            let outermost = Binder.outermostFunction(function)
+            return !outermost.isStatic && outermost.functionKind != .Operator && !(outermost.containingSymbol is ModuleSymbol)
+        }
+    }
+
+    /// Of the functions a bare name finds in the type it is written in,
+    /// those it can mean (#1585): in a static member the static ones, there
+    /// being no 'self'; in an instance member 'f()' is 'self.f()', and a
+    /// static one an instance one is declared like needs its type's name.
+    fn withoutHiddenByKind(_ functions: FunctionSymbol[]) -> FunctionSymbol[] {
+        let statics = functions.filter { $0.isStatic }
+        if statics.isEmpty || statics.count == functions.count {
+            return functions
+        }
+
+        if !inInstanceMember {
+            return statics
+        }
+
+        return functions.filter { each in
+            !each.isStatic || !functions.contains(where: { other in
+                !other.isStatic && other.typeParameters.count == each.typeParameters.count && ConformanceChecker.sameLabels(other, each) && ConformanceChecker.alikeParameters(other, each)
+            })
+        }
+    }
+
     /// Whether a value of the type is an object: of a class, or of a type
     /// parameter that is one by its own constraints or by what the 'where'
     /// clauses around add to them (#1063).
@@ -632,6 +666,11 @@ extension Binder {
             }
         }
 
+        let everyKind = functions
+        if receiver == none && containingType != none && functions.count > 1 {
+            functions = withoutHiddenByKind(functions)
+        }
+
         if !functions.isEmpty {
             // 'helper()' in a closure that captured 'self' weakly or unowned
             // is through the closure's own 'self'.
@@ -655,6 +694,10 @@ extension Binder {
             let group = BoundFunctionGroup(syntax, receiver, functions)
             group.substitution = substitution
             group.memberOf = receiver == none ? containingType : none
+            if functions.count < everyKind.count && !inInstanceMember {
+                group.needSelf = everyKind.filter { !$0.isStatic }
+            }
+
             return group
         }
 

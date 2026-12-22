@@ -1072,7 +1072,9 @@ is placed at the nearest expression it writes: the field that holds it, else
    result is cached by content in
    `$SABLE_HOME/manifests/<hash>.toml` (default `~/.sable`), keyed by the
    manifest's text, `Sable.Build`'s, and the toolchain build: evaluated once,
-   then read.
+   then read. `Sable.Build` imports no module, so that a manifest compiles
+   nothing else: how TOML's strings and keys are written it has from
+   `Sable.Core` (`TomlText`), as `Sable.Serialize.Toml` does.
 2. The resolution cache hashes every manifest file of every local package, so
    a changed `package.sb` or `workspace.sb` re-resolves.
 3. **Published packages carry their `package.sb`.** `sable publish` puts it in

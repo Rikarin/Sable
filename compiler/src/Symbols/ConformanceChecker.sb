@@ -1320,7 +1320,8 @@ public struct ConformanceChecker {
         }
 
         for associated in proto.associatedTypes {
-            if ConformanceChecker.resolveAssociated(type, associated) != none {
+            if let bound = ConformanceChecker.resolveAssociated(type, associated) {
+                ConformanceChecker.checkBounds(type, proto, arguments, site, associated, bound, diagnostics)
                 continue
             }
 
@@ -1382,6 +1383,50 @@ public struct ConformanceChecker {
 
         if let ext = blamed, diagnostics.count > before {
             ext.refusedFor = site.name
+        }
+    }
+
+    /// What a conformer makes an associated type, said or inferred, is held
+    /// to what the protocol constrains it to: 'associatedtype T: Equatable'
+    /// is no class that is not Equatable (#1346).
+    static fn checkBounds(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ arguments: TypeSubstitution,
+        _ site: ConformanceSite,
+        _ associated: TypeParameterSymbol,
+        _ bound: TypeSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag
+    ) {
+        if bound.isError || associated.constraints.isEmpty {
+            return
+        }
+
+        let given = site.route.pinned.apply(bound)
+        let equivalence = TypeEquivalence.forSymbol(site.route.within)
+        for written in associated.constraints {
+            let read = AssociatedTypes.throughBase(proto, type.extendedSelf, written).apply(arguments.apply(written))
+            for constraint in CompositionTypeSymbol.partsOf(site.route.pinned.apply(read)) {
+                if constraint.isError || Conversions.conforms(given, constraint, equivalence) {
+                    continue
+                }
+
+                // What throws one of several errors, 'A | B', is an error as each of them is.
+                if constraint.equals(site.program.core.error), let thrown = StructuralUnionTypeSymbol.of(given),
+                    thrown.cases.allSatisfy({ Conversions.satisfies($0, constraint, equivalence) }) {
+                    continue
+                }
+
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_DoesNotConform,
+                    site.at,
+                    "'\(site.name)' does not conform to '\(proto.name)', which requires "
+                    + "'\(associated.name): \(written.toDisplayString())': here '\(associated.name)' is '\(given.toDisplayString())', which does not conform to "
+                    + "'\(constraint.toDisplayString())'\(Conversions.because(given, constraint, equivalence))",
+                    associated.declaredHere("'\(proto.name)' requires it here")
+                )
+            }
         }
     }
 

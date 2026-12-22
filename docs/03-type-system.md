@@ -142,6 +142,11 @@ differs is an overload beside it: with `extension P { fn f() -> Int { return 1
 beside a default too. Where there is no default either, the conformance is an error that
 says what differs (S3027), or what the member asks (S3023).
 
+An associated type, inferred or given by an `alias`, has to meet what the
+protocol, and any it refines, says of it: `associatedtype T: Equatable` and
+`associatedtype T: Sequence where T.Element == Int` are checked where the
+conformance is declared (S3023).
+
 ### Representation
 
 A **witness table** is a static, read-only record:

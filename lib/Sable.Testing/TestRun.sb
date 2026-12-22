@@ -109,8 +109,14 @@ async fn runOne(_ test: TestCase, before next: TestCase? = none) -> TestOutcome 
     return TestState.failed.load() > 0 ? .Failed : outcome
 }
 
+// How long the tasks that tests started may go on once the last has ended,
+// in nanoseconds: the process waits for them, as any program does for its
+// own, and one that never ends would keep it for good.
+let tasksGrace = 30_000_000_000
+
 /// The tests named on standard input, one after another, each said as it
-/// begins and ends.
+/// begins and ends. Where one failed the process ends after the last without
+/// a wait for the tasks it left, which nothing stops.
 async fn runNamed(_ tests: TestCase[]) -> Int {
     leaksExitStatus(1)
     var chosen: TestCase[] = []
@@ -136,6 +142,7 @@ async fn runNamed(_ tests: TestCase[]) -> Int {
         }
     }
 
+    var failed = false
     for (i, test) in chosen.enumerated() {
         let mark = "\(begunMark)\(test.name)\n"
         Runtime.write(mark)
@@ -146,7 +153,10 @@ async fn runNamed(_ tests: TestCase[]) -> Int {
         let took = Runtime.monotonicNanoseconds() - begun
         match outcome {
             case .Passed => Runtime.writeError("\(endedMark)passed \(took)\n")
-            case .Failed => Runtime.writeError("\(endedMark)failed \(took)\n")
+            case .Failed => {
+                failed = true
+                Runtime.writeError("\(endedMark)failed \(took)\n")
+            }
             case .Skipped(let reason) => {
                 // Skipped, it ran nothing that could leak.
                 leaksExitStatus(1)
@@ -155,7 +165,20 @@ async fn runNamed(_ tests: TestCase[]) -> Int {
         }
     }
 
+    // Under the leak check its end says what leaked, too.
+    if failed && !checksLeaks() {
+        Runtime.exit(0)
+    }
+
+    limitTasks()
     return 0
+}
+
+/// The process ended with where its tasks are, if they go on for too long
+/// once the last test is over. Called by the program's own task, which the
+/// limit is then of.
+fn limitTasks() {
+    Runtime.watchdog(tasksGrace, grace: 0, "the test ended, but a task that it, or one before it, started had not \(tasksGrace / 1_000_000_000) s later\n")
 }
 
 /// The tests a process was started for: '--run-test' and the name, or
@@ -251,6 +274,7 @@ async fn runAlone(_ name: String, _ tests: TestCase[], _ options: TestOptions) -
                 }
             }
 
+            limitTasks()
             return 0
         }
     }

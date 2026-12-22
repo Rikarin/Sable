@@ -449,6 +449,24 @@ extension Binder {
         }
 
         let written = literalType(pattern)
+        let shown = pattern.node.text.trimmed()
+
+        // One with a hole has a value only as the program runs.
+        if let type = written, type.equals(core.string), Parser.hasInterpolation(token.green) {
+            error(.ERR_PatternTypeMismatch, pattern.node.span, "a string in a case is a literal, with nothing interpolated: compare the value instead, 'case let text where text == \(shown)'")
+            return BoundErrorPattern(pattern.node)
+        }
+
+        if let type = written, inputType is ExistentialTypeSymbol {
+            let named = type.toDisplayString()
+            error(
+                .ERR_PatternTypeMismatch,
+                pattern.node.span,
+                "a '\(named)' pattern cannot match '\(inputType.toDisplayString())', which may hold a value of another type: test for the type first, 'case let value as \(named) where value == \(shown)'"
+            )
+            return BoundErrorPattern(pattern.node)
+        }
+
         if let type = written, let either = StructuralUnionTypeSymbol.of(inputType) {
             guard let member = memberMatched(either, inputType, [(type: type, isLiteral: true)], pattern.node) else {
                 return BoundErrorPattern(pattern.node)
@@ -461,7 +479,29 @@ extension Binder {
             error(.ERR_PatternTypeMismatch, pattern.node.span, "\("'\(type.toDisplayString())'".withArticle()) pattern cannot match '\(inputType.toDisplayString())'")
         }
 
-        return BoundLiteralPattern(pattern.node, inputType, token.green.value.map { LiteralValue.Token($0) }, pattern.minusToken != none)
+        let value = token.green.value.map { LiteralValue.Token($0) }
+        let isNegative = pattern.minusToken != none
+        if core.isNumeric(inputType) && !patternFits(pattern.node, inputType, value, isNegative) {
+            return BoundErrorPattern(pattern.node)
+        }
+
+        return BoundLiteralPattern(pattern.node, inputType, value, isNegative)
+    }
+
+    /// Whether the type matched can hold the number a literal pattern
+    /// writes; reported where it cannot, as an expression's literal is
+    /// (checkLiteralFits).
+    fn patternFits(_ node: SyntaxNode, _ type: TypeSymbol, _ value: LiteralValue?, _ isNegative: Bool) -> Bool {
+        guard isNegative else {
+            return checkLiteralFits(BoundLiteral(node, type, value), type)
+        }
+
+        guard let negated = Binder.negatedValue(value) else {
+            error(.ERR_IntegerDoesNotFit, node.span, "'\(node.text.trimmed())' does not fit in any integer type")
+            return false
+        }
+
+        return checkLiteralFits(BoundLiteral(node, type, negated), type)
     }
 
     fn bindTuplePattern(_ pattern: TuplePatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {

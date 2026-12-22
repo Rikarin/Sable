@@ -2002,7 +2002,9 @@ A range's bounds are literals or such names: `case lo...9`, `case Int.min..<0`,
 lower bound and `<=` (`<` for `..<`) to the upper, so the value's type needs
 those operators with the bound's; the upper bound is read only for a value the
 lower one lets through. Over an optional it matches the value held, as a
-literal does. Anything else is no bound (S6000). Exhaustiveness counts what a
+literal does. Anything else is no bound (S6000). A number, alone or as a bound,
+must fit the type of the value matched (S3200), and a string has no hole
+(S6000). Exhaustiveness counts what a
 range of literals covers; one with a named bound covers nothing it can count,
 so a `match` on them needs a `default` or a `case let`.
 
@@ -2434,6 +2436,10 @@ x unchecked as I32    // explicit wrapping/truncating conversion
 A float converted to an integer goes toward zero, and fits where what is left
 does: of an `x` of 255.9 `x as U8` is `255`, of -0.5 it is `0`, and of -128.9
 `x as I8` is `-128`, while a U8 of 256.0, of -1.0 or of a NaN traps.
+
+A number literal converted is one of the type it is converted to, `I8(127)` as
+`127 as I8`, and is checked as the program is compiled: `I8(200)` and
+`F32(1e39)` do not fit (S3200).
 
 An array literal passed where a parameter's elements are an existential has
 each of its own converted, as `let xs: (any Any)[] = [1, "a"]` does: `f([1, "a"])`

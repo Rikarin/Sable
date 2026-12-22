@@ -187,7 +187,7 @@ extension Parser {
             }
             // A declaration used as a statement: a nested function or type.
             case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword, .AliasKeyword, .TypealiasKeyword, .ConstKeyword => {
-                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([])))
+                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
             // Attributes on a local ('@marked var x = 0', which the binder
             // refuses: a local takes none), or on a nested declaration.
@@ -211,7 +211,7 @@ extension Parser {
                     return parseModifiedLocalDeclaration(attributes, declared)
                 }
 
-                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(attributes))
+                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(attributes, isFree: true))
             }
             default => { }
         }
@@ -230,7 +230,7 @@ extension Parser {
         // 'unsafe fn' in a body: a local function the caller must vouch for.
         if kind == .UnsafeKeyword {
             if isUnsafeFunctionModifier() {
-                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([])))
+                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
 
             let unsafeKeyword = eatToken()
@@ -358,7 +358,7 @@ extension Parser {
             return parseLocalDeclaration(attributes, asyncKeyword, none)
         }
 
-        return DeclarationStatementSyntax.make(declaration: parseDeclaration(attributes, .list(modifiers)))
+        return DeclarationStatementSyntax.make(declaration: parseDeclaration(attributes, .list(modifiers), isFree: true))
     }
 
     /// Why a modifier does not apply to a local declaration, or none where it
@@ -620,7 +620,7 @@ extension Parser {
     /// statement, it is not an error at each of its tokens.
     fn parseTopLevelMember(_ leading: GreenNode) -> GreenNode {
         if leading.slotCount > 0 || !atTopLevelStatement() {
-            return parseMemberDeclaration(leading)
+            return parseMemberDeclaration(leading, isFree: true)
         }
 
         let reported = diagnostics.count
@@ -1060,20 +1060,21 @@ extension Parser {
         return .list(items)
     }
 
-    fn parseMemberDeclaration(_ leadingAttributes: GreenNode) -> GreenNode {
+    /// 'isFree': at a file's top level or in a body, and no type's member.
+    fn parseMemberDeclaration(_ leadingAttributes: GreenNode, isFree: Bool = false) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        return parseDeclaration(attributes, parseModifiers())
+        return parseDeclaration(attributes, parseModifiers(), isFree: isFree)
     }
 
     /// A declaration whose attributes and modifiers are read.
-    fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+    fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, isFree: Bool = false) -> GreenNode {
         // The terse field form inside a type body: 'x: F32', 'lazy: Bool'.
         if SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken {
             return parseFieldDeclaration(attributes, modifiers, none)
         }
 
         match currentKind {
-            case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers)
+            case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers, isFree: isFree)
             case .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword => return parseTypeDeclaration(attributes, modifiers)
             case .UnionKeyword                                                  => return parseUnionDeclaration(attributes, modifiers)
             case .EnumKeyword                                                   => return parseEnumDeclaration(attributes, modifiers)
@@ -1168,7 +1169,7 @@ extension Parser {
         return FieldDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, letOrVarKeyword: keyword, declarator: declarator, accessors: accessors, separatorToken: separator)
     }
 
-    fn parseFunctionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+    fn parseFunctionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, isFree: Bool = false) -> GreenNode {
         let fnKeyword = eatToken(.FnKeyword)
         var explicitProtocol: GreenNode? = none
         var dot: GreenNode? = none
@@ -1177,7 +1178,11 @@ extension Parser {
             dot = eatToken(.DotToken)
         }
 
-        let identifier = eatMemberName()
+        // A method is called after a '.', where a keyword is a name; a free
+        // function by its name alone, where it is the keyword; but 'move(x)'
+        // is a call to a function of that name (#511).
+        let isKeyword = isFree && SyntaxFacts.isReservedKeyword(currentKind) && currentKind != .MoveKeyword && (peekKind(1) == .OpenParenToken || peekKind(1) == .LessToken)
+        let identifier = isKeyword ? eatKeywordAsName() : eatMemberName()
         let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
         let parameters = parseParameterList()
         let asyncKeyword = atNextsAsync() ? none : tryEatToken(.AsyncKeyword)

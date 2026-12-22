@@ -115,7 +115,12 @@ variable's. They are reserved so that code written in either spelling is
 told so, and pointed at `T&` (S1013).
 
 A reserved keyword is a name only in backticks (`` `class` ``, §3), after `.`
-(a member's), and as a function's own name or a parameter's external label.
+(a member's), and as a method's own name or a parameter's external label. A
+free function, at the top level or in a body, is called by its name alone,
+where a keyword is the keyword, so its name takes the backticks:
+`` fn `none`() ``, called `` `none`() ``, or `Words.none()` through its
+module. `move` needs none, as `move(x)` calls a function of that name where
+there is one.
 Written where another name is wanted, or in an expression before what can only
 follow a name (`return class + 1`, `f(default)`, `"\(match)"`), it is refused
 with a message that says it is a keyword (S1017).

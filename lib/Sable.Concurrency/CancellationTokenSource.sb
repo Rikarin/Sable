@@ -52,7 +52,9 @@ public final class CancellationTokenSource {
         }
 
         for entry in toRun {
-            entry.run()
+            if let run = entry.run {
+                run()
+            }
         }
     }
 
@@ -105,41 +107,60 @@ public final class CancellationTokenSource {
     }
 
     fn unregister(_ id: Int) -> Bool {
-        return handlers.withLock { (list: inout CancellationHandlers) in
-            var i = 0
-            while i < list.entries.count {
-                if list.entries[i].id == id {
-                    var kept: CancellationHandler[] = []
-                    var j = 0
-                    while j < list.entries.count {
-                        if j != i {
-                            kept.append(list.entries[j])
-                        }
-
-                        j += 1
-                    }
-
-                    list.entries = kept
-                    return true
-                }
-
-                i += 1
-            }
-
-            return false
-        }
+        // The handler, and what it holds, let go of outside the lock.
+        let taken = handlers.withLock { (list: inout CancellationHandlers) in list.take(id) }
+        return taken != none
     }
 }
 
 // The handlers waiting for a cancellation, under the source's lock; closed
-// once it has cancelled, when a handler registered runs at once.
+// once it has cancelled, when a handler registered runs at once. They are
+// in the order of their ids. One undone leaves its place empty, until half
+// of the places are, so that undoing one of many (a cache's entries, each
+// with a handler) costs a search and no copy of the rest.
 struct CancellationHandlers {
     var entries: CancellationHandler[] = []
+    var empty: Int = 0
     var next: Int = 0
     var closed: Bool = false
+
+    // The handler of the id taken out, if it is there.
+    mutating fn take(_ id: Int) -> (() -> Void)? {
+        var low = 0
+        var high = entries.count
+        while low < high {
+            let middle = (low + high) / 2
+            if entries[middle].id < id {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low == entries.count || entries[low].id != id {
+            return none
+        }
+
+        guard let run = entries[low].run else {
+            return none
+        }
+
+        if low == entries.count - 1 {
+            entries.removeLast()
+        } else {
+            entries[low].run = none
+            empty += 1
+            if empty * 2 > entries.count {
+                entries = entries.filter { $0.run != none }.toArray()
+                empty = 0
+            }
+        }
+
+        return run
+    }
 }
 
 struct CancellationHandler {
     let id: Int
-    let run: () -> Void
+    var run: (() -> Void)?
 }

@@ -76,8 +76,13 @@ struct QuicCongestion: Sendable {
     var windowAtEpoch: Int = 0
     var renoWindow: Int = 0
 
-    /// When nothing was in flight any more, till something is again: time
-    /// that does not count towards the epoch.
+    /// When the window last held back data there was to send: the packets
+    /// sent by then are those of a window in full use, whose
+    /// acknowledgements grow it.
+    var fullAt: Instant? = none
+
+    /// Since when the window has not been in full use, till it is again:
+    /// time that does not count towards the epoch.
     var idleSince: Instant? = none
 
     init(_ algorithm: QuicCongestionControl, datagramSize: Int) {
@@ -103,15 +108,16 @@ struct QuicCongestion: Sendable {
         return false
     }
 
-    mutating fn sent(_ size: Int, now: Instant) {
+    mutating fn sent(_ size: Int) {
         bytesInFlight += size
-        resumeEpoch(now)
     }
 
-    /// CUBIC's epoch goes on after a time without data to send, which is
-    /// left out of it (RFC 9438 §5.8): else the window would grow at once by
-    /// all it might have in that time.
-    mutating fn resumeEpoch(_ now: Instant) {
+    /// There is data to send and no room in the window for it. CUBIC's
+    /// epoch goes on, the time the window was not in full use left out of it
+    /// (RFC 9438 §5.8): else the window would grow at once by all it might
+    /// have in that time.
+    mutating fn full(_ now: Instant) {
+        fullAt = now
         if let since = idleSince, let start = epochStart {
             epochStart = start + (now - (start < since ? since : start))
         }
@@ -126,14 +132,17 @@ struct QuicCongestion: Sendable {
     }
 
     /// A packet in flight acknowledged: the window grows, unless the
-    /// packet was sent before the recovery began.
+    /// packet was sent before the recovery began, or since the window was
+    /// last full: a window not used says nothing of what the path carries
+    /// (RFC 9002 §7.8).
     mutating fn acknowledged(_ size: Int, sent: Instant, now: Instant, rtt: QuicRtt) {
         removed(size)
-        if bytesInFlight == 0 {
-            idleSince = now
+        let isUsed = fullAt != none && !(fullAt! < sent)
+        if idleSince == none && (!isUsed || bytesInFlight == 0) {
+            idleSince = isUsed ? now : sent
         }
 
-        if inRecovery(sent) {
+        if !isUsed || inRecovery(sent) {
             return
         }
 

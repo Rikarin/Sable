@@ -83,3 +83,62 @@ fn cubicsWindowDoesNotGrowForTheTimeNothingWasSent() throws {
 
     expect(windows[1] < windows[0] * 11 / 10 && windows[1] > windows[0] * 9 / 10, "\(windows)")
 }
+
+@test(arguments: [QuicCongestionControl.NewReno, .Cubic], [true, false])
+fn aWindowThatIsNotUsedStaysAsItIs(control: QuicCongestionControl, afterALoss: Bool) throws {
+    // RFC 9002 §7.8, before a loss, in slow start, and after one, in
+    // congestion avoidance: an hour of messages of 2,000 bytes a second,
+    // seven megabytes in all.
+    var pair = try pairAfterALoss(control)
+    if !afterALoss {
+        pair = QuicPair(QuicTestIdentity())
+        pair.advance(.seconds(5))
+    }
+
+    let window = pair.client.congestionWindow
+    let id = try require(pair.client.openStream(bidirectional: false))
+    for _ in 0..<3600 {
+        try pair.client.write(id, pattern(2000))
+        pair.advance(.seconds(1))
+        expect(try pair.server.read(id, upTo: 10_000).count == 2000)
+    }
+
+    expect(pair.client.congestionWindow == window, "\(window) to \(pair.client.congestionWindow)")
+    // Used in full, it grows.
+    expect(pair.server.acceptStream() == id)
+    try transfer(&pair, 1_000_000)
+    expect(pair.client.congestionWindow > window)
+}
+
+@test
+fn aWindowUsedInFullDoublesEachRoundTripBeforeALoss() throws {
+    // RFC 9002 §7.3.1: slow start, in which every byte acknowledged grows
+    // the window by one.
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(1))
+    let window = pair.client.congestionWindow
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(1_000_000))
+    var sent = 0
+    for round in 0..<4 {
+        // All the window lets go, and its acknowledgement.
+        var datagrams: U8[][] = []
+        while let datagram = pair.client.poll(now: pair.now) {
+            datagrams.append(datagram)
+            sent += datagram.count
+        }
+
+        pair.now = pair.now + Duration.milliseconds(50)
+        for datagram in datagrams {
+            pair.server.receive(datagram, from: clientAddress, now: pair.now)
+        }
+
+        while let datagram = pair.server.poll(now: pair.now) {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+
+        expect(pair.client.congestionWindow > (window << (round + 1)) * 8 / 10, "round \(round): \(pair.client.congestionWindow)")
+    }
+
+    expect(pair.client.congestionWindow <= window + sent)
+}

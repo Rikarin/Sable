@@ -1,0 +1,167 @@
+module Compiler.Symbols
+
+// Declared variance (docs/03 §3.4): where a protocol's parameter is 'out',
+// an 'any Producer<Dog>', and any type that conforms to Producer<Dog>, is an
+// 'any Producer<Animal>'; where it is 'in', an 'any Consumer<Animal>' is an
+// 'any Consumer<Dog>'.
+//
+// Where the arguments differ only in classes, each requirement takes and
+// gives the same reference either way, and the value's own witnesses are
+// what is called. Where one is held in another way, as a Dog and the 'any
+// Pet' it is put in, each requirement's arguments and result are converted
+// on the way, as a function's are (docs/03 §3.8).
+
+import Sable.Collections
+
+extension Conversions {
+    /// True when a type conforms to a protocol its existential may be used
+    /// variantly for, to each of several. An existential does by what it is
+    /// of.
+    ///
+    /// Only an existential is variant: a generic parameter constrained to
+    /// 'Producer<Animal>' is invariant, as every generic type is.
+    fn conformsVariantly(_ source: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence?) -> Bool {
+        var varies = false
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            if Conversions.satisfies(source, part, context) {
+                continue
+            }
+
+            guard let wanted = part as? NamedTypeSymbol, variantInstance(source, wanted, context) != none else {
+                return false
+            }
+
+            varies = true
+        }
+
+        return varies
+    }
+
+    /// The instance of the protocol by which a type is an existential of
+    /// another instance: Producer<Dog>, by which it is an 'any
+    /// Producer<Animal>'. None where it conforms to that one itself, or by
+    /// none.
+    public fn variantInstance(_ source: TypeSymbol, _ wanted: NamedTypeSymbol, _ context: TypeEquivalence? = none) -> NamedTypeSymbol? {
+        guard wanted.typeKind == .Protocol, wanted.isConstructed, wanted.originalDefinition.typeParameters.contains(where: { $0.variance != .None }) else {
+            return none
+        }
+
+        let held = (source as? ExistentialTypeSymbol).map({ CompositionTypeSymbol.partsOf($0.constraint) }) ?? [source]
+        var found: NamedTypeSymbol? = none
+        var isItself = false
+        let fits = { (supertype: TypeSymbol) in
+            guard let candidate = supertype as? NamedTypeSymbol, candidate.isConstructed, candidate.originalDefinition === wanted.originalDefinition else {
+                return false
+            }
+
+            if candidate.equals(wanted) {
+                isItself = true
+                return true
+            }
+
+            if found == none && self.varies(candidate, wanted) && (self.keepsHolding(candidate, wanted) || self.converts(candidate, wanted, source)) {
+                found = candidate
+            }
+
+            return false
+        }
+
+        for each in held {
+            var heldBack: String? = none
+            if fits(each) || Conversions.reaches(each, context, of: source, &heldBack, fits) {
+                break
+            }
+        }
+
+        return isItself ? none : found
+    }
+
+    /// Whether each argument is the other's, or converts to it the way its
+    /// parameter varies.
+    fn varies(_ candidate: NamedTypeSymbol, _ wanted: NamedTypeSymbol) -> Bool {
+        let parameters = wanted.originalDefinition.typeParameters
+        for i in 0..<parameters.count {
+            let had = candidate.typeArguments[i]
+            let asked = wanted.typeArguments[i]
+            if had.equals(asked) {
+                continue
+            }
+
+            if parameters[i].variance == .None || !(parameters[i].variance == .Out ? convertsArgument(had, asked) : convertsArgument(asked, had)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a value of one is one of the other as a class is of its base,
+    /// or as what conforms is of an existential.
+    fn convertsArgument(_ from: TypeSymbol, _ to: TypeSymbol) -> Bool {
+        if Copyability.isNoncopyable(from) || Copyability.isNoncopyable(to) {
+            return false
+        }
+
+        return Conversions.isDerivedFrom(from, to) || to is ExistentialTypeSymbol && classify(from, to, false) == .Existential
+    }
+
+    /// Whether what the arguments of two instances are of is held alike:
+    /// they differ only in classes, whose objects are the same reference.
+    public fn keepsHolding(_ had: NamedTypeSymbol, _ asked: NamedTypeSymbol) -> Bool {
+        for i in 0..<had.typeArguments.count {
+            let from = had.typeArguments[i]
+            let to = asked.typeArguments[i]
+            if !from.equals(to) && !(ClassBound.isClass(from, equivalence) && ClassBound.isClass(to, equivalence)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether every requirement of the protocol can be called as the wanted
+    /// instance's by converting what goes in and out: not one that gives the
+    /// parameter's inside a tuple, which is no other tuple.
+    fn converts(_ had: NamedTypeSymbol, _ asked: NamedTypeSymbol, _ source: TypeSymbol) -> Bool {
+        // The value converted is the conformer, called through itself.
+        if Conversions.whyNotItself(ExistentialTypeSymbol(had), had) != none {
+            return false
+        }
+
+        let definition = had.originalDefinition
+        let from = TypeSubstitution.forType(had)
+        let to = TypeSubstitution.forType(asked)
+        for member in definition.members where member.containingSymbol is NamedTypeSymbol {
+            if let property = member as? FieldSymbol {
+                if !subsumes(from.apply(property.type), to.apply(property.type)) || property.hasSetter && !subsumes(to.apply(property.type), from.apply(property.type)) {
+                    return false
+                }
+            } else if let function = member as? FunctionSymbol {
+                if !subsumes(from.apply(function.returnType), to.apply(function.returnType)) {
+                    return false
+                }
+
+                if let thrown = function.thrownType, !from.apply(thrown).equals(to.apply(thrown)) {
+                    return false
+                }
+
+                for parameter in function.parameters {
+                    let given = to.apply(parameter.type)
+                    let taken = from.apply(parameter.type)
+                    if !given.equals(taken) && (parameter.modifier != .None && parameter.modifier != .In || !subsumes(given, taken)) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        for written in definition.baseTypes {
+            if let one = from.apply(written) as? NamedTypeSymbol, let other = to.apply(written) as? NamedTypeSymbol, one.typeKind == .Protocol, !one.equals(other),
+                !converts(one, other, source) {
+                return false
+            }
+        }
+
+        return true
+    }
+}

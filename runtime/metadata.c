@@ -202,10 +202,25 @@ const SableTypeMetadata *sable_box_value_metadata(const void *box) {
     return box_other_type(box, box_type, held);
 }
 
-// A box, or the object of the 'any Error' it holds, which is a box itself:
+// The box of the value itself: that of the existential a box holds, where it
+// holds one, 'any Producer<Dog>' given for an 'any Producer<any Pet>', whose
+// witnesses convert what the other's give (#1399).
+void *sable_box_innermost(const void *box) {
+    for (;;) {
+        const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+        if (box_type->argument_count != 1 || type_argument(box_type, 0)->kind != SABLE_KIND_EXISTENTIAL) {
+            return (void *)box;
+        }
+
+        box = *(void *const *)((const char *)box + type_fields(box_type)[0].offset);
+    }
+}
+
+// That, or the object of the 'any Error' it holds, which is a box itself:
 // its class has the error's type as its argument and the error as its field
 // (#948).
 static void *box_opened(const void *box) {
+    box = sable_box_innermost(box);
     const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
     if (box_type->argument_count == 1 && is_any_error(type_argument(box_type, 0))) {
         return *(void *const *)((const char *)box + type_fields(box_type)[0].offset);

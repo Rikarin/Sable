@@ -1371,12 +1371,19 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
 - An argument given for a reference says what the place is of: `first(xs)`, for
   `fn first<T>(_ items: T[]&) -> T` and an `Int[]`, makes `T` an `Int`. An
   overload that takes the value is chosen over it.
-- Variance: generic types are invariant. Protocol existentials are covariant in
-  their associated types only when declared `out`:
+- Variance: generic types are invariant. A protocol's existentials are
+  covariant in a parameter declared `out` and contravariant in one declared
+  `in`, from a type that conforms and from another existential alike, where one
+  argument is a subclass of the other or conforms to the existential it is
+  (docs/03 §3.4):
 
 ```sable
 protocol Producer<out T> { fn next() -> T? }
+protocol Consumer<in T> { fn accept(_ x: T) }
+let dogs: any Producer<Dog> = DogProducer()
 let p: any Producer<Animal> = DogProducer()     // legal: T is 'out'
+let q: any Producer<Animal> = dogs              // and so is this
+let c: any Consumer<Dog> = anyAnimalConsumer    // an 'any Consumer<Animal>'
 ```
 
 ### Conditional conformance
@@ -1998,7 +2005,10 @@ value is S3098. A value is tested against a type known at run time with
 same type, a subclass of a class (by its chain of superclasses), and a type
 that conforms to each protocol of an existential (`(any Named & Sized).self`;
 every type is an `any Any`), found in the conformance registry. An
-existential of an instance of a generic protocol is only its own subtype.
+existential of an instance of a generic protocol is only its own subtype here:
+the conversion by declared variance (§8) is one the compiler makes where it
+knows both types, and `isSubtype` does not follow it, so
+`(any Producer<Dog>).self.isSubtype(of: (any Producer<Animal>).self)` is false.
 
 ```sable
 let wanted: Type = (any Named).self

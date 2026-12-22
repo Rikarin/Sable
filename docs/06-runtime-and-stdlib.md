@@ -470,7 +470,15 @@ the same box, shared, with that metadata and the tables. `animal as? any
 Named` boxes the object as its static class and asks the same. An instance
 of a generic protocol, `any Producer<Animal>`, which a conformer to
 `Producer<Dog>` may fill by variance, is cast by trying each conforming
-type of the program in turn, with its own table. `any Error` put in `any
+type of the program in turn, with its own table. Where the two instances hold
+their argument alike, two classes, the table is the conformer's own; where one
+converts, `Cat` to `any Pet`, the table is one more of the conformer's, named
+for the instance asked for, whose entries convert each argument and the result
+around a call of its own member. An existential that converts so is boxed itself,
+as the conformer, and what is asked of the value (a cast, a test, `type(of:)`,
+an existential of another protocol) goes to the innermost box
+(`sable_box_innermost`), asked only of an existential whose instance may hold
+one. `any Error` put in `any
 Debug` holds the tables of `any Error`'s own conformances, whose entries
 call the slots of the error object's vtable.
 

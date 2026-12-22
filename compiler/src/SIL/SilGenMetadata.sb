@@ -60,7 +60,7 @@ extension SilGen {
             return existing
         }
 
-        let conformance = SilGen.conformanceTo(concrete, protocolType) ?? protocolType.originalDefinition
+        let conformance = conformanceTo(concrete, protocolType) ?? protocolType.originalDefinition
         let table = SilWitnessTable(conformer, name)
         associatedTypes(table, concrete, conformance, at)
         let through = TypeSubstitution.forType(conformance)
@@ -130,7 +130,7 @@ extension SilGen {
     /// given itself, where it conforms to several, or the one whose
     /// existential that one is by variance. None for a protocol that is not
     /// generic.
-    public static fn conformanceTo(_ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol) -> NamedTypeSymbol? {
+    public fn conformanceTo(_ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol) -> NamedTypeSymbol? {
         if protocolType.originalDefinition.typeParameters.isEmpty {
             return none
         }
@@ -144,6 +144,12 @@ extension SilGen {
             return satisfying
         }
 
+        // The table of one held otherwise is made as the wanted one's
+        // ('variantOf').
+        if let variant = Conversions(core).variantInstance(concrete, protocolType) {
+            return Conversions(core).keepsHolding(variant, protocolType) ? variant : protocolType
+        }
+
         return all.first
     }
 
@@ -152,21 +158,69 @@ extension SilGen {
     /// a generic one, which: 'M.Handles$of$Int'.
     public fn tableName(_ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol) -> String {
         let name = SilGen.qualifiedName(protocolType)
-        if !protocolType.originalDefinition.typeParameters.isEmpty && SilGen.supertypesOf(concrete, protocolType).count > 1,
-            let instance = SilGen.conformanceTo(concrete, protocolType) {
-            var arguments: String[] = []
-            for argument in instance.typeArguments {
-                if let loweredArgument = lower(argument) {
-                    arguments.append(SilGen.sanitise(loweredArgument.description))
-                } else {
-                    arguments.append("Never")
-                }
-            }
+        if variantOf(concrete, protocolType) != none {
+            return "\(name)$as$\(loweredArguments(protocolType))"
+        }
 
-            return "\(name)$of$\(arguments.joined(separator: "$"))"
+        if !protocolType.originalDefinition.typeParameters.isEmpty && SilGen.supertypesOf(concrete, protocolType).count > 1,
+            let instance = conformanceTo(concrete, protocolType) {
+            return "\(name)$of$\(loweredArguments(instance))"
         }
 
         return name
+    }
+
+    /// The instance of a generic protocol a type conforms by where the one
+    /// its existential is of holds what goes in and out in another way: the
+    /// Producer<Dog> of an 'any Producer<any Pet>'. Its table is one of its
+    /// own, whose witnesses convert. None for any other.
+    fn variantOf(_ concrete: TypeSymbol, _ protocolType: NamedTypeSymbol) -> NamedTypeSymbol? {
+        let conversions = Conversions(core)
+        guard protocolType.isConstructed, let own = conversions.variantInstance(concrete, protocolType), !conversions.keepsHolding(own, protocolType) else {
+            return none
+        }
+
+        return own
+    }
+
+    /// Whether an existential of the layout may hold another, whose witnesses
+    /// convert (variantOf): one of an instance whose argument is an
+    /// existential, where the parameter is 'out', or anything where it is
+    /// 'in'.
+    fn mayBeConverted(_ layout: StructType) -> Bool {
+        guard isExistentialLayout(layout) else {
+            return false
+        }
+
+        return layoutProtocolsOf(layout).contains(where: { each in
+            each.isConstructed && each.originalDefinition.typeParameters.enumerated().contains(where: { parameter in
+                parameter.1.variance == .In || parameter.1.variance == .Out && each.typeArguments[parameter.0] is ExistentialTypeSymbol
+            })
+        })
+    }
+
+    fn loweredArguments(_ instance: NamedTypeSymbol) -> String {
+        var arguments: String[] = []
+        for argument in instance.typeArguments {
+            if let loweredArgument = lower(argument) {
+                arguments.append(SilGen.sanitise(loweredArgument.description))
+            } else {
+                arguments.append("Never")
+            }
+        }
+
+        return arguments.joined(separator: "$")
+    }
+
+    /// A value as the type another instance of the protocol has it as: a
+    /// 'Dog?' as an '(any Pet)?'.
+    fn variantValue(_ value: BoundExpression, _ wanted: TypeSymbol) -> BoundExpression {
+        if value.type.equals(wanted) {
+            return value
+        }
+
+        let kind = Conversions(core).classify(value.type, wanted, false) ?? .Identity
+        return BoundConversion(value.syntax, wanted, value, kind)
     }
 
     /// Does this once the table being made has its entries.
@@ -807,7 +861,7 @@ extension FunctionLowering {
         } else if SilType.isObjectReference(lowered) {
             metadata = emit(BuiltinInst("object_metadata", .metadata, [value]))
         } else {
-            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [emit(StructExtractInst(value, 0))]))
+            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [boxHolding(value)]))
         }
 
         end(value)

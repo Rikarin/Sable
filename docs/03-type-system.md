@@ -587,6 +587,29 @@ protocol Producer<out T> { fn next() -> T? }    // covariant: T only in output
 protocol Consumer<in T>  { fn accept(_ x: T) }  // contravariant: T only in input
 ```
 
+A type that conforms to `Producer<Dog>` is then an `any Producer<Animal>`, and
+so is an `any Producer<Dog>` already held, wherever a value is converted: in an
+assignment, an argument, a `return`, an optional or an element of an array
+literal. An `any Consumer<Animal>` is an `any Consumer<Dog>`. The arguments
+may differ as `Dog` and its base class do, or as a type and an existential it
+conforms to (`any Producer<Cat>` is an `any Producer<any Pet>`), the way the
+parameter varies.
+
+Where they differ only in classes the same reference is passed either way, so
+the value keeps its box, its metadata and its witnesses. Where one is held in
+another way, as a struct and the existential that boxes it, the value gets
+witnesses that convert each argument and the result and call its own; one held
+as an existential is boxed as it is, and a cast, a test or `type(of:)` asks
+about the value behind it: an `any Producer<any Pet>` made of an `any
+Producer<Cat>` that holds a `Cats` is a `Cats`. That is not possible for a protocol with a
+requirement that takes or gives the parameter inside a type that does not
+convert, such as `(T, Int)`, nor for one with static members, an
+initialiser, or `Self` in a parameter, and there the conversion is refused.
+
+A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
+by a type that conforms to `Producer<Dog>`. Nor does `Type.isSubtype(of:)`
+follow variance, which asks which conformances the program declares.
+
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
 not appear in an input position. Use-site variance is not supported — it
 complicates inference for a case that is rare in practice.
@@ -755,6 +778,8 @@ The subtyping relation is deliberately small:
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
   S            <: Base         when S: Base  (a type parameter bounded by a class, and S? <: Base?)
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
+  any P<A>     <: any P<B>     when P<out T> and A <: B, or P<in T> and B <: A
+                                          (declared variance: §3.4)
   T?           <: (any P)?     when T: P  (mapped: none stays none, a value is boxed;
                                            a T?? boxes the T? it holds, and a T?
                                            where an 'any P' is wanted is boxed whole)

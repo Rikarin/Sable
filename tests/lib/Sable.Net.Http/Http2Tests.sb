@@ -1360,3 +1360,91 @@ fn theSmallestTableSizeSinceTheLastBlockIsSaidFirst(_ sizes: Int[], _ said: U8[]
 fn number(_ bytes: U8[:], _ at: Int) -> Int {
     return Int(bytes[at]) << 24 | Int(bytes[at + 1]) << 16 | Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
 }
+
+/// The server's side of a request answered before its body was read: the
+/// response whole and then the stream reset with NO_ERROR, or the
+/// connection closed; or a response longer than the client's window, whose
+/// end waits for the client to read.
+fn answersEarly(_ tcp: TcpStream, _ how: String) async throws {
+    let reader = Http2FrameReader(tcp)
+    _ = try await reader.readPreface()
+    try await tcp.write(Http2Settings().frame().encoded())
+    while let frame = try await reader.next() {
+        if frame.type == .data && frame.streamId == 1 {
+            break
+        }
+    }
+
+    let part = Http2Frame(.data, streamId: 1, payload: U8[](repeating: 7, count: 16384))
+    if how == "large" {
+        var bytes = Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded()
+        for _ in 0..<256 {
+            bytes.append(contentsOf: part.encoded())
+        }
+
+        try await tcp.write(bytes)
+        while let frame = try await reader.next() {
+            if frame.type == .windowUpdate && frame.streamId == 1 {
+                break
+            }
+        }
+
+        try await tcp.write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: part.payload).encoded())
+    } else {
+        try await tcp.write(answer(1))
+    }
+
+    if how == "closed" {
+        tcp.finishWriting()
+    } else {
+        try await tcp.write(Http2Frame.rstStream(1, .noError).encoded())
+    }
+
+    while try await reader.next() != none { }
+}
+
+// RFC 9113 §8.1: a server may answer before it has the request's body, and
+// its response is a whole one.
+@test(arguments: ["reset", "large", "closed"], timeout: .seconds(60))
+fn aResponseBeforeTheRequestsBodyWasReadIsTakenOverHttp2(_ how: String) async throws {
+    let listener = listen()
+    let gate = Promise<Bool, Never>()
+    let server = Task.spawn {
+        guard let first = try? await listener.accept() else {
+            return
+        }
+
+        let early = Task.spawn {
+            try? await answersEarly(first, how)
+            first.close()
+        }
+
+        // The client opens another once it knows that the first is closed.
+        if let second = try? await listener.accept() {
+            gate.succeed(true)
+            listener.close()
+            second.close()
+        }
+
+        await early.value
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let gated = GatedBody(gate)
+    // Its end is never sent, however the server's windows are.
+    let body = how == "closed" ? HttpBody(stream: gated, length: 1 << 40) : HttpBody(bytes: U8[](repeating: 1, count: 1 << 20))
+    unsafe {
+        let sending = Task.spawn { (try? await client.send(priorKnowledge(.post, base(listener) + "/", body: body)).body.bytes().count) ?? -1 }
+        if how == "closed" {
+            _ = await gated.began.value()
+            _ = try? await client.send(priorKnowledge(.get, base(listener) + "/"))
+        }
+
+        expect(await sending.value == (how == "large" ? 257 * 16384 : 2))
+    }
+
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}

@@ -418,24 +418,17 @@ final class Http2ClientConnection {
         if hasBody && request.body!.length == none {
             // A body of no length is sent as it comes, while the response
             // is read: the two ends talk at once (gRPC's streams).
-            let body = request.body!
-            let connection = self
-            unsafe {
-                _ = Task.detached {
-                    do {
-                        try await connection.sendBody(streamId, body)
-                    } catch {
-                        body.close()
-                        await connection.reset(streamId, .cancel)
-                    }
-                }
-            }
+            sendAside(streamId, request.body!, [])
         }
 
         var answer: (Int, HttpHeaders, Bool)? = none
         do {
             if hasBody && request.body!.length != none {
-                try await sendBody(streamId, request.body!)
+                // A server may answer before it has the body, and want its
+                // answer read before it takes more.
+                if let rest = try await sendBody(streamId, request.body!, unlessAnswered: true) {
+                    sendAside(streamId, request.body!, rest)
+                }
             }
 
             answer = try await head(streamId, events)
@@ -659,53 +652,95 @@ final class Http2ClientConnection {
         }
     }
 
-    /// The body sent as DATA frames, as the windows let it go, the last
-    /// with END_STREAM.
-    fn sendBody(_ streamId: Int, _ body: HttpBody) async throws(HttpError) {
+    /// The body, from what was read of it and not sent, sent by a task of
+    /// its own while the response is read. What fails of it resets the
+    /// stream.
+    fn sendAside(_ streamId: Int, _ body: HttpBody, _ rest: U8[]) {
+        let connection = self
+        unsafe {
+            _ = Task.detached {
+                do {
+                    _ = try await connection.sendBody(streamId, body, from: rest)
+                } catch {
+                    body.close()
+                    await connection.reset(streamId, .cancel)
+                }
+            }
+        }
+    }
+
+    /// The body, after what was read of it already, sent as DATA frames, as
+    /// the windows let it go, the last with END_STREAM. Where the server
+    /// has ended the stream, or the connection, the rest is not read: what
+    /// came before that may be a whole response (RFC 9113 §8.1), and the
+    /// stream's events say so or why not. Where asked, what was read and not
+    /// sent is given back once the response has begun and a window is shut.
+    fn sendBody(_ streamId: Int, _ body: HttpBody, from read: U8[] = [], unlessAnswered: Bool = false) async throws(HttpError) -> U8[]? {
+        var chunk = read
         while true {
-            var chunk: U8[] = []
-            do {
-                chunk = try await body.read(upTo: 65536)
-            } catch {
-                throw .of(error)
+            if chunk.isEmpty {
+                do {
+                    chunk = try await body.read(upTo: 65536)
+                } catch {
+                    throw .of(error)
+                }
             }
 
             if chunk.isEmpty {
-                try await write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: streamId).encoded())
-                return
+                _ = try await sendData(Http2Frame(.data, flags: Http2Frame.endStream, streamId: streamId).encoded())
+                return none
             }
 
             var at = 0
             while at < chunk.count {
-                let granted = try await reserve(streamId, chunk.count - at)
-                if granted == 0 {
-                    // The server ended the stream: what it says is its response,
-                    // and the rest of the body is not read.
-                    body.close()
-                    return
+                let granted = try await reserve(streamId, chunk.count - at, unlessAnswered: unlessAnswered)
+                if granted < 0 {
+                    return chunk[at..<chunk.count].toArray()
                 }
 
                 var frame: U8[] = []
-                frame.reserveCapacity(9 + granted)
-                Http2Frame.appendHead(&frame, .data, 0, streamId, granted)
-                frame.append(contentsOf: chunk[at..<at + granted])
-                try await write(frame)
+                if granted > 0 {
+                    frame.reserveCapacity(9 + granted)
+                    Http2Frame.appendHead(&frame, .data, 0, streamId, granted)
+                    frame.append(contentsOf: chunk[at..<at + granted])
+                }
+
+                if granted == 0 || !(try await sendData(frame)) {
+                    body.close()
+                    return none
+                }
+
                 at += granted
             }
+
+            chunk = []
+        }
+    }
+
+    /// The frame of a body's written: false where the connection takes no
+    /// more, which the task that reads it finds too, after what the server
+    /// sent before it closed.
+    fn sendData(_ frame: U8[:]) async throws(HttpError) -> Bool {
+        do {
+            try await write(frame)
+            return true
+        } catch {
+            if case .Io(_) = error {
+                return false
+            }
+
+            throw error
         }
     }
 
     /// Up to so many bytes of window taken from the stream's and the
     /// connection's, waiting while either is shut; none if the stream is
-    /// gone.
-    fn reserve(_ streamId: Int, _ wanted: Int) async throws(HttpError) -> Int {
+    /// gone, or the connection. -1 where asked not to wait once the
+    /// stream's response has begun.
+    fn reserve(_ streamId: Int, _ wanted: Int, unlessAnswered: Bool = false) async throws(HttpError) -> Int {
         while true {
             let waiter = Oneshot<Bool>()
-            let granted = try state.withLock { (all: inout Http2State) throws(HttpError) in
-                if let failure = all.failure {
-                    throw failure
-                }
-
+            let granted = state.withLock { (all: inout Http2State) -> Int? in
                 guard var stream = all.streams[streamId] else {
                     return 0
                 }
@@ -714,8 +749,12 @@ final class Http2ClientConnection {
                 most = most < all.sendWindow ? most : all.sendWindow
                 most = most < stream.sendWindow ? most : stream.sendWindow
                 if most <= 0 {
+                    if unlessAnswered && stream.hasHeaders {
+                        return -1
+                    }
+
                     all.waiters.append(waiter)
-                    return -1
+                    return none
                 }
 
                 all.sendWindow -= most
@@ -724,8 +763,8 @@ final class Http2ClientConnection {
                 return most
             }
 
-            if granted >= 0 {
-                return granted
+            if let count = granted {
+                return count
             }
 
             try await wait(for: waiter)
@@ -937,6 +976,8 @@ final class Http2ClientConnection {
                 all.wake()
             } else {
                 all.streams[streamId] = found
+                // A body that waits for a window leaves it to a task aside.
+                all.wake()
             }
 
             return found
@@ -1223,9 +1264,9 @@ final class Http2Tunnel: AsyncReader, AsyncWriter {
                 throw error.asIoError
             }
 
-            // The server ended the stream.
+            // The server ended the stream, or the connection ended.
             if granted == 0 {
-                throw .Disconnected
+                throw connection.state.withLock({ $0.failure })?.asIoError ?? .Disconnected
             }
 
             at += granted

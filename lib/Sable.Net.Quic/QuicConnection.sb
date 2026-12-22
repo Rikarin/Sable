@@ -840,19 +840,45 @@ public final class QuicConnection {
     /// returns or throws.
     fn write(_ id: Int, _ bytes: U8[:], written: inout Int) async throws(QuicError) {
         while written < bytes.count {
-            written = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in
-                let room = engine.writableByteCount(id)
-                if room == 0 {
-                    // A stream the peer stopped says so even when full.
-                    try engine.write(id, [])
-                    return none
+            written = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in try QuicConnection.writePart(&engine, id, bytes, written) }
+        }
+    }
+
+    /// As many of the bytes as go without a wait while the stream has
+    /// something to read, all of them if it has not: how many.
+    fn writeUnlessReadable(_ id: Int, _ bytes: U8[:]) async throws(QuicError) -> Int {
+        var written = 0
+        while written < bytes.count {
+            let (end, readable) = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in
+                if let end = try QuicConnection.writePart(&engine, id, bytes, written) {
+                    return (end, false)
                 }
 
-                let end = bytes.count - written > room ? written + room : bytes.count
-                try engine.write(id, bytes[written..<end])
-                return end
+                return engine.isReadable(id) ? (written, true) : none
+            }
+
+            written = end
+            if readable {
+                break
             }
         }
+
+        return written
+    }
+
+    /// The bytes from the place on written as far as the stream's buffer has
+    /// room: where that is, or none if there is no room.
+    static fn writePart(_ engine: inout QuicEngine, _ id: Int, _ bytes: U8[:], _ written: Int) throws(QuicError) -> Int? {
+        let room = engine.writableByteCount(id)
+        if room == 0 {
+            // A stream the peer stopped says so even when full.
+            try engine.write(id, [])
+            return none
+        }
+
+        let end = bytes.count - written > room ? written + room : bytes.count
+        try engine.write(id, bytes[written..<end])
+        return end
     }
 
     fn change(_ body: (inout QuicEngine) throws(QuicError) -> Void) throws(QuicError) {

@@ -2141,3 +2141,64 @@ fn aResponseThatStopsTheRequestsBodyIsTakenOverHttp3() async throws {
     await server.value
     listener.close()
 }
+
+/// The next request's stream of the connection, and those of the client's
+/// own that came before it, to be kept: one let go of is stopped.
+fn nextRequest(_ connection: QuicConnection) async -> (QuicStream, QuicStream[])? {
+    var others: QuicStream[] = []
+    while let stream = try? await connection.acceptStream() {
+        if stream.isBidirectional {
+            return (stream, others)
+        }
+
+        others.append(stream)
+    }
+
+    return none
+}
+
+// RFC 9114 §4.1: a server may answer without the rest of the request's
+// body, and say so with H3_NO_ERROR or not at all; its response is a whole
+// one, also where it closes the connection after it, and one longer than
+// the client's window is read before the body is sent.
+@test(arguments: ["stopped", "stopped for a fault", "closed", "large", "unsized"], timeout: .seconds(60))
+fn aResponseBeforeTheRequestsBodyWasReadIsTakenOverHttp3(_ how: String) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let gate = Promise<Bool, Never>()
+    let answer = U8[](repeating: 7, count: how == "large" ? 8 << 20 : 100)
+    let server = Task.spawn {
+        guard let connection = try? await listener.accept(), let (stream, others) = await nextRequest(connection) else {
+            return
+        }
+
+        // Something of the body has come: the client is sending it.
+        _ = try? await stream.read(upTo: 1)
+        try? await stream.write(frames([Http3Frame(Http3Frame.headers, payload: statusSection("200")), Http3Frame(Http3Frame.data, payload: answer)]))
+        stream.finishWriting()
+        if how == "closed" {
+            try? await stream.flush()
+            await connection.close(errorCode: Http3ErrorCode.noError.code)
+            return
+        }
+
+        if how == "large" {
+            try? await stream.flush()
+        }
+
+        stream.abortRead(errorCode: (how == "stopped for a fault" ? .internalError : Http3ErrorCode.noError).code)
+        while (try? await connection.acceptStream()) != none { }
+        _ = others.count
+    }
+
+    let connections = http3Handler(pki)
+    // More than the window the server never opens again; one of no length
+    // has no more to send until the response has come.
+    let body = how == "unsized" ? HttpBody(stream: GatedBody(gate)) : HttpBody(bytes: U8[](repeating: 1, count: 8 << 20))
+    let response = try await HttpClient(connections).send(http3Request(.post, "https://localhost:\(listener.localAddress.port)/", body: body))
+    expect(try await response.body.bytes() == answer)
+    gate.succeed(true)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

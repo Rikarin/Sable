@@ -261,10 +261,27 @@ public struct Http1 {
         return true
     }
 
-    /// Whether the byte is white space at a value's ends: SP, HTAB, and
-    /// the other ASCII controls of white space.
+    /// Whether the byte is one of the white space around a value: a space
+    /// or a tab, and nothing else (RFC 9110 §5.6.3).
     static fn isSpace(_ b: U8) -> Bool {
-        return b == 0x20 || (b >= 0x09 && b <= 0x0D)
+        return b == 0x20 || b == 0x09
+    }
+
+    /// Whether the bytes from 'from' to 'to' have a control character other
+    /// than a tab, which no value may have (RFC 9110 §5.5): one parser takes
+    /// it for a line's end or for white space, and another does not.
+    static fn hasControl<B: Http1Bytes>(_ bytes: B, _ from: Int, _ to: Int) -> Bool {
+        var i = from
+        while i < to {
+            let b = bytes[i]
+            if b < 0x20 && b != 0x09 || b == 0x7F {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
     }
 
     /// The header fields of the lines from 'from' to the empty line that
@@ -318,6 +335,10 @@ public struct Http1 {
             }
 
             if field == none {
+                if Http1.hasControl(bytes, valueStart, valueEnd) {
+                    throw fail("the value of '\(bytes.text(at, colon))' has a control character")
+                }
+
                 allSame = false
                 field = HttpField(bytes.text(at, colon), bytes.text(valueStart, valueEnd))
             }
@@ -560,7 +581,7 @@ public struct Http1 {
 
         if let coding = headers.combined(for: "Transfer-Encoding") {
             let codings = coding.split(',')
-            if HttpHeaders.sameName(codings[codings.count - 1].trimmed().toString(), "chunked") {
+            if HttpHeaders.sameName(codings[codings.count - 1].trimmed(where: HttpHeaders.isBlank).toString(), "chunked") {
                 return .Chunked
             }
 
@@ -579,8 +600,9 @@ public struct Http1 {
         var length = -1
         for text in lengths {
             for part in text.split(',') {
-                let digits = part.trimmed().toString()
-                guard let value = try? Int.parse(digits), value >= 0, !digits.hasPrefix("+") else {
+                // Digits alone: no sign, and no white space but blanks.
+                let digits = part.trimmed(where: HttpHeaders.isBlank).toString()
+                guard !digits.hasPrefix("+"), !digits.hasPrefix("-"), let value = try? Int.parse(digits) else {
                     throw fail("'\(text)' is not a Content-Length")
                 }
 

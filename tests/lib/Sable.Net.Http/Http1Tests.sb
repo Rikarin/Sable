@@ -429,3 +429,49 @@ fn asManyBytesAsThereAreAreReadOfAnyMany() async throws {
     expect(try await body.read(upTo: 1) == [1])
     expect(try await body.read(upTo: Int.max) == [2, 3])
 }
+
+// RFC 9110 §5.5: a value has no control character but a tab; §5.6.3: the
+// white space around it is spaces and tabs.
+@test
+fn aValueWithAControlCharacterIsRefused() {
+    for code in 0..<0x20 where code != 0x09 && code != 0x0A {
+        for (before, after) in [("a", "b"), ("", "b"), ("a", "")] {
+            // A CR before the line's end is part of it.
+            if code == 0x0D && after == "" {
+                continue
+            }
+
+            let field = "X: \(before)\(String.fromUtf8Lossy([U8(code)]))\(after)\r\n\r\n"
+            expect((try? Http1.parseRequestHead("GET / HTTP/1.1\r\nHost: a\r\n\(field)".utf8Bytes())) == none, "\(code) in a request")
+            expect((try? Http1.parseResponseHead("HTTP/1.1 200 OK\r\n\(field)".utf8Bytes())) == none, "\(code) in a response")
+        }
+    }
+
+    expect((try? Http1.parseRequestHead("GET / HTTP/1.1\r\nX: a\u{7F}\r\n\r\n".utf8Bytes())) == none)
+    expect((try? Http1.parseRequestHead("GET / HTTP/1.1\r\nX: a\r\r\n\r\n".utf8Bytes())) == none)
+    let head = try! Http1.parseRequestHead("GET / HTTP/1.1\r\nX: \t a\tb é\t \r\n\r\n".utf8Bytes())
+    expect(head.headers["X"] == "a\tb é")
+}
+
+// What is white space to Unicode is none to HTTP: a coding of another name.
+@test(arguments: ["\u{A0}chunked", "chunked\u{85}", "gzip,\u{2003}chunked"])
+fn aCodingHasNoOtherWhiteSpaceAroundIt(_ coding: String) {
+    let head = Http1RequestHead(.post, "/", headers: HttpHeaders([HttpField("Transfer-Encoding", coding)]))
+    expect((try? Http1.requestFraming(head)) == none)
+    expect(!head.headers.hasToken("chunked", in: "Transfer-Encoding"))
+}
+
+@test(arguments: ["-0", "+1", "1\u{A0}", "", "1,", "0x1"])
+fn aContentLengthIsDigitsAlone(_ length: String) {
+    let head = Http1RequestHead(.post, "/", headers: HttpHeaders([HttpField("Content-Length", length)]))
+    expect((try? Http1.requestFraming(head)) == none)
+}
+
+@test
+fn aTrailerWithAControlCharacterBreaksItsBodyOff() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write("1\r\na\r\n0\r\nX: a\rb\r\n\r\n".utf8Bytes())
+    await pipe.writer.complete()
+    let body = Http1Reader(pipe.reader).body(.Chunked)
+    await expectThrows { _ = try await body.bytes() }
+}

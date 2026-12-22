@@ -175,7 +175,10 @@ fn makeIterator() -> some Iterator<Int>
 The concrete type is fixed at the definition site and hidden from the caller.
 The caller monomorphises against the real type, so this costs nothing — it is an
 abstraction barrier, not an indirection. Two calls to the same function return
-the same concrete type; the compiler knows it, the programmer does not.
+the same concrete type; the compiler knows it, the programmer does not. The
+function's `return`s say which it is, so one that gives only what the function
+itself returns, straight, through other functions or as part of another value,
+and one with no value to return, has none and is an error (S3166).
 
 As a parameter's type, `some P` is the other way round: the caller picks the
 type, and the parameter is an anonymous type parameter. Each `some` parameter

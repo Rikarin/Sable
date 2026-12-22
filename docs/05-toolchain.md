@@ -2557,12 +2557,15 @@ lowered whole, in a dev build too, and is all that the check lets differ.
 debug information, no coverage, no `--emit llvm-ir`, and for this machine
 (a harness for another is built once, to run there), still checks and
 lowers the program with its harness whole (`TestHarness.compile`), and runs
-its SIL passes; then writes it as the one unit of a program compiled
-separately (`HarnessParts.sb`): every function and global is the unit's,
-and what its code does not reach is left out as a program compiled whole
-leaves it (`SilUnitInfo.reached`). Its parts are a dev build's — one a file,
-the standard library's files the harness has among them, and a shared one,
-keyed in the same way, with each file's text — kept in
+its SIL passes. The program is checked once, with the harness, which only
+names its tests; it is checked alone as well only where that finds an error,
+so that the error is the program's own, or where the program has something of
+the harness's name (#1257). Then the harness is written as the one unit of a
+program compiled separately (`HarnessParts.sb`): every function and global is
+the unit's, and what its code does not reach is left out as a program
+compiled whole leaves it (`SilUnitInfo.reached`). Its parts are a dev build's
+— one a file, the standard library's files the harness has among them, and a
+shared one, keyed in the same way, with each file's text — kept in
 `target/test-parts/objects` (beside the program's `target`, or the
 directory's under `tests/lib/<Module>`), and linked with the object that
 registers their describers and the runtime. The key's salt is the
@@ -2574,21 +2577,25 @@ packages share one cache (from nothing, in parts costs two to three times
 the whole, #1421). The tests run as before: the program is the same,
 in other objects. `unit-parts-tests.sb`'s
 `a-test-run-again-compiles-only-the-parts-a-change-reached` counts the
-parts. On `tests/lib/Sable.Text` (1,361 tests, 385 parts; the same machine;
-before is the 0.23.0 release, three runs each):
+parts. A part's key has whole the body of a function that calls inlined for a
+processor of its own (`@vectorised`) copy into it, and of nothing else the
+part names: the shared part, which names every test, was compiled again for
+each before (#1257). On `tests/lib/Sable.Text` (1,362 tests, 386 parts;
+Windows, a loaded machine, the least of three runs; before is 0.24.0 with the
+harness in parts of #1421, which took 5.4 s of the 0.23.0 release's 7.9 s
+with nothing changed):
 
 | | before | after |
 |---|---|---|
-| nothing changed | 7.9 s | 5.4 s (native 0.67 s, the link) |
-| a body of a test changed | 7.9 s | 5.8 s (3 parts) |
-| a body of `Sable.Text/Base64.sb` changed (`SABLE_LIBRARY_SOURCE`) | 13.2 s | 11.1 s (2 parts) |
-| the first build in parts, once | — | 20.6 s (every part) |
+| nothing changed | 12.1 s, 0 parts | 9.0 s, 0 parts |
+| a body of a test changed | 13.5 s, 2 parts | 8.9 s, 1 part |
+| a body of `Sable.Text/Base64.sb` changed (`SABLE_LIBRARY_SOURCE`) | 22.1 s, 2 parts | 16.5 s, 1 part |
+| the first build in parts, once | 18.8 s, every part | 13.0 s, every part |
 
-Most of what is left is the front end: the program checked twice (1.0 s,
-once to find the tests, once with the harness), lowered (1.25 s) and its
-passes run (1.0 s), and the tests' own 0.9 s. A change to the standard
-library's source checks and lowers it whole once more first (LibraryCheck,
-4.7 s), as before.
+What is left is the front end, once: the program checked and lowered with
+its harness and its passes run, and the tests' own 2.7 s. A change to the
+standard library's source checks and lowers it whole once more first
+(LibraryCheck), as before.
 
 Measured on compiler/ (macOS, M1 Max, a loaded machine, `-j 2`, each
 interleaved with the build before this change, `sable` built from the same

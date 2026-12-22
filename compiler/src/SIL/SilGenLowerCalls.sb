@@ -1350,7 +1350,7 @@ extension FunctionLowering {
     /// — 'Provides<Int>' and 'Provides<String>' — the member that takes
     /// what the call gives; none for any other.
     fn implementationByArguments(_ concrete: NamedTypeSymbol, _ call: BoundCall) -> FunctionSymbol? {
-        guard !call.arguments.isEmpty, let protocolType = SilGen.ownerOf(call.function)?.originalDefinition, protocolType.typeKind == .Protocol,
+        guard let protocolType = SilGen.ownerOf(call.function)?.originalDefinition, protocolType.typeKind == .Protocol,
             !protocolType.typeParameters.isEmpty, !SilGen.isExtensionOnly(call.function) else {
             return none
         }
@@ -1371,33 +1371,56 @@ extension FunctionLowering {
             return none
         }
 
-        let own = TypeSubstitution.forType(concrete)
+        // The type, and the classes it inherits from, whose members implement
+        // the protocol for it too.
+        var levels = [concrete]
+        while let base = SilGen.superclassHeld(levels[levels.count - 1]) {
+            levels.append(base)
+        }
+
         var sight = ConformanceSight(concrete, protocolType)
         let rule = WitnessRule(concrete, call.function)
+
+        // 'fn G<Int>.get()' is for the conformance it names, which the call
+        // says: its protocol's type parameters are the call's.
+        var asked: TypeSymbol[] = []
+        for parameter in protocolType.typeParameters {
+            asked.append(sub(call.substitution.apply(parameter)))
+        }
+
+        for level in levels {
+            let own = TypeSubstitution.forType(level)
+            for member in level.originalDefinition.members {
+                guard let f = member as? FunctionSymbol, let named = f.explicitProtocol as? NamedTypeSymbol, named.originalDefinition === protocolType, f.name == call.function.name,
+                    f.isStatic == call.function.isStatic, f.parameters.count == call.function.parameters.count, SilGen.sameLabels(f, call.function), sight.counts(f), rule.allows(f),
+                    (0..<asked.count).allSatisfy({ own.apply(named.typeArguments[$0]).equals(asked[$0]) }), !SilGen.implementsOverload(f, call.function, protocolType) else {
+                    continue
+                }
+
+                return f
+            }
+        }
+
+        if call.arguments.isEmpty {
+            return none
+        }
+
         var given: TypeSymbol[] = []
         for argument in call.arguments {
             given.append(sub(argument.type))
         }
 
-        for member in concrete.originalDefinition.members {
-            guard let f = member as? FunctionSymbol, f.name == call.function.name, f.isStatic == call.function.isStatic, f.typeParameters.isEmpty,
-                SilGen.sameLabels(f, call.function), sight.counts(f), rule.allows(f) else {
-                continue
-            }
-
-            var all = true
-            var k = 0
-            while k < f.parameters.count && k < given.count {
-                if !own.apply(f.parameters[k].type).equals(given[k]) {
-                    all = false
-                    break
+        for level in levels {
+            let own = TypeSubstitution.forType(level)
+            for member in level.originalDefinition.members {
+                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == call.function.name, f.isStatic == call.function.isStatic, f.typeParameters.isEmpty,
+                    f.parameters.count == given.count, SilGen.sameLabels(f, call.function), sight.counts(f), rule.allows(f) else {
+                    continue
                 }
 
-                k += 1
-            }
-
-            if all {
-                return f
+                if (0..<given.count).allSatisfy({ own.apply(f.parameters[$0].type).equals(given[$0]) }) {
+                    return f
+                }
             }
         }
 

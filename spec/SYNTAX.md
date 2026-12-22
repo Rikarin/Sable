@@ -944,6 +944,16 @@ own name:
 - Each is a method of its own to a subclass: `override fn Drawable.render()`
   overrides `Drawable.render()`, and neither `Printable.render()` nor
   `render()`. `super.render()` is the superclass's own `render()`.
+- A generic protocol is named with the arguments of the conformance it is
+  for, so that a type that conforms to it twice implements each; without
+  them it is an error (S3002).
+
+```sable
+class Log: Sink<Int>, Sink<String> {
+    fn Sink<Int>.put(_ value: Int) { }
+    fn Sink<String>.put(_ value: String) { }
+}
+```
 
 ---
 

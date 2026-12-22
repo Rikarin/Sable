@@ -308,13 +308,37 @@ public struct ConformanceChecker {
         return x.originalDefinition === y.originalDefinition
     }
 
+    /// Whether an explicit implementation is for the conformance of the
+    /// arguments given: 'fn G<Int>.put()' for 'G<Int>', not for 'G<String>'.
+    static fn isFor(_ named: TypeSymbol, _ candidate: FunctionSymbol, _ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ arguments: TypeSubstitution) -> Bool {
+        guard let written = named as? NamedTypeSymbol, written.isConstructed else {
+            return true
+        }
+
+        // A superclass's, as the type sees it.
+        var seen = TypeSubstitution.empty
+        if let owner = ConformanceChecker.classOf(candidate), owner !== type.originalDefinition {
+            for supertype in Conversions.supertypes(type) {
+                if let base = supertype as? NamedTypeSymbol, base.originalDefinition === owner {
+                    seen = .forType(base)
+                }
+            }
+        }
+
+        let parameters = proto.originalDefinition.typeParameters
+        return (0..<parameters.count).allSatisfy({ $0 >= written.typeArguments.count || seen.apply(written.typeArguments[$0]).equals(arguments.apply(parameters[$0])) })
+    }
+
     /// Whether two functions implement one protocol explicitly, or neither
     /// does any: 'fn Drawable.render()' is another method than 'render()'
     /// and than 'Printable.render()', and none of them overrides or
     /// declares another again (#1588).
-    static fn sameExplicit(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
+    ///
+    /// 'fn G<Int>.put()' and 'fn G<String>.put()' are two as well (#1653);
+    /// 'seen' is what the type parameters of 'a's class are where 'b' is.
+    static fn sameExplicit(_ a: FunctionSymbol, _ b: FunctionSymbol, seen: TypeSubstitution = .empty) -> Bool {
         if let x = a.explicitProtocol, let y = b.explicitProtocol {
-            return ConformanceChecker.sameProtocol(x, y)
+            return seen.apply(x).equals(y)
         }
 
         return a.explicitProtocol == none && b.explicitProtocol == none
@@ -337,7 +361,7 @@ public struct ConformanceChecker {
                     continue
                 }
 
-                for conformed in ConformanceChecker.protocolsOf(here) where conformed.originalDefinition === proto {
+                for conformed in ConformanceChecker.protocolsOf(here) where conformed.equals(named) {
                     if ConformanceChecker.mismatch(wanted, function, proto, .forType(conformed), ConformanceRoute(giver: here, pinned: .empty, within: here)) == none {
                         return function
                     }
@@ -376,7 +400,7 @@ public struct ConformanceChecker {
 
             var found: NamedTypeSymbol? = none
             for candidate in ConformanceChecker.protocolsOf(type) {
-                if ConformanceChecker.sameProtocol(candidate, proto) {
+                if candidate.equals(proto) {
                     found = candidate
                     break
                 }
@@ -387,8 +411,8 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_DoesNotConform,
                     function,
-                    "'\(proto.name).\(function.name)' implements a requirement of '\(proto.name)', "
-                    + "but '\(ConformanceChecker.written(type))' does not conform to '\(proto.name)'"
+                    "'\(proto.toDisplayString()).\(function.name)' implements a requirement of '\(proto.toDisplayString())', "
+                    + "but '\(ConformanceChecker.written(type))' does not conform to '\(proto.toDisplayString())'"
                 )
                 continue
             }
@@ -409,7 +433,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_RequirementSignatureMismatch,
                     function,
-                    "'\(proto.name).\(function.name)' matches no requirement of '\(proto.name)'"
+                    "'\(proto.toDisplayString()).\(function.name)' matches no requirement of '\(proto.toDisplayString())'"
                 )
             }
         }
@@ -1086,7 +1110,7 @@ public struct ConformanceChecker {
             let seen = TypeSubstitution.forType(baseClass)
 
             for candidate in baseClass.members(named: function.name) {
-                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function) else {
+                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen) else {
                     continue
                 }
 
@@ -1677,8 +1701,15 @@ public struct ConformanceChecker {
                 continue
             }
 
-            if let named = candidate.explicitProtocol, !ConformanceChecker.sameProtocol(named, proto) {
-                continue
+            if let named = candidate.explicitProtocol {
+                // One whose protocol was written wrong is reported there.
+                if named.isError {
+                    return
+                }
+
+                if !ConformanceChecker.sameProtocol(named, proto) || !ConformanceChecker.isFor(named, candidate, type, proto, arguments) {
+                    continue
+                }
             }
 
             candidates.append(candidate)

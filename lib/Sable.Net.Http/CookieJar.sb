@@ -127,7 +127,8 @@ public final class CookieJar {
     /// of a public suffix or of a part of an IP address (RFC 6265 §5.3,
     /// §5.1.3) — where either is the host itself, the cookie is the host's
     /// alone — nor a Secure one set over cleartext; an expired one removes the one it
-    /// names. One with a CR, LF or NUL is not kept.
+    /// names. One with a CR, LF or NUL is not kept, and none is kept for
+    /// longer than 400 days (RFC 6265bis §5.5).
     public fn store(_ setCookie: String, from url: Url) {
         // What no `Cookie` field could send back.
         if !HttpHeaders.isFieldValue(setCookie) {
@@ -154,6 +155,8 @@ public final class CookieJar {
         let isAddress = CookieJar.isAddress(url)
         var cookie = Cookie(name: name, value: value, domain: host, path: CookieJar.defaultPath(url))
         let now = time()
+        // What a Max-Age says, which goes before an Expires wherever it is.
+        var aged: UtcDateTime? = none
         var i = 1
         while i < parts.count {
             let attribute = parts[i]
@@ -194,15 +197,16 @@ public final class CookieJar {
                     }
                 }
                 case "max-age" => {
-                    if let seconds = try? Int.parse(argument) {
-                        cookie.expires = seconds <= 0 ? .fromUnix(0) : now.adding(.seconds(seconds))
+                    // Digits, a '-' perhaps before them (RFC 6265 §5.2.2).
+                    let negative = argument.hasPrefix("-")
+                    if let age = DeltaSeconds.parse(negative ? argument.dropFirst(1).toString() : argument) {
+                        aged = negative ? now : now.adding(age < CookieJar.longestAge ? age : CookieJar.longestAge)
                     }
                 }
                 case "expires" => {
-                    if cookie.expires == none {
-                        if let date = try? OffsetDateTime.parseRfc2822(argument.replacing("-", with: " ")) {
-                            cookie.expires = date.instant
-                        }
+                    if let date = try? OffsetDateTime.parseRfc2822(argument.replacing("-", with: " ")) {
+                        let last = now.adding(CookieJar.longestAge)
+                        cookie.expires = date.instant < last ? date.instant : last
                     }
                 }
                 case "secure" => {
@@ -215,6 +219,7 @@ public final class CookieJar {
             }
         }
 
+        cookie.expires = aged ?? cookie.expires
         if cookie.secure && url.scheme != "https" && url.scheme != "wss" {
             return
         }
@@ -238,6 +243,10 @@ public final class CookieJar {
 
         add(cookie)
     }
+
+    /// The longest a cookie is kept for, whatever its server asks: what
+    /// RFC 6265bis §5.5 has a client do.
+    static var longestAge: Duration => .days(400)
 
     /// Whether the URL's host is an IP address, which no domain is above.
     static fn isAddress(_ url: Url) -> Bool {

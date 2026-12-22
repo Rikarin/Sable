@@ -1106,6 +1106,50 @@ fn aResponseThatNeedsAnEntryNotYetComeWaitsForIt() async throws {
     listener.close()
 }
 
+// Requests of many tasks at once, each with fields of its own for the
+// table: the server has the entries in the order this end has them, after
+// the table's capacity, or a section would refer to another request's.
+@test
+fn whatRequestsAtOncePutInTheTableComesInOrder() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var script = Http3Script()
+    script.dynamic = true
+    let scripted = script
+    let server = Task.spawn {
+        await serveHttp3(listener, scripted) { request in Reply(.ok, text: request.fields["x-which"] ?? "none") }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    var tasks: Task<Int>[] = []
+    for sender in 0..<16 {
+        tasks.append(Task.spawn {
+            var right = 0
+            for i in 0..<12 {
+                var request = http3Request(.get, url)
+                // Each sent twice, the second by the entry where it has come.
+                let which = "\(sender) sends \(i / 2)"
+                request.headers.add("X-Which", which)
+                if let response = try? await client.send(request), let text = try? await response.body.text(), text == which {
+                    right += 1
+                }
+            }
+
+            return right
+        })
+    }
+
+    for task in tasks {
+        expect(await task.value == 12)
+    }
+
+    connections.closeConnections()
+    expect(await server.value == 192)
+    listener.close()
+}
+
 /// WebSocket options of HTTP/3 that trust the PKI.
 fn http3WebSocket(_ pki: TestPki) -> WebSocketOptions {
     var options = WebSocketOptions()

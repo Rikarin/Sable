@@ -300,9 +300,12 @@ final class Http3ClientConnection {
     }
 
     /// The instructions sent on one of this end's streams, after those before
-    /// them. No request waits for the server to read them, and one that does
-    /// not has the connection ended (H3_EXCESSIVE_LOAD, RFC 9114 §8.1). A
-    /// write that fails is the connection's end, which the reads find.
+    /// them. It is called with QPACK's lock held, under which they were
+    /// taken: written after, an entry could come before another task's, or
+    /// before the table's capacity. No request waits for the server to read
+    /// them, and one that does not has the connection ended
+    /// (H3_EXCESSIVE_LOAD, RFC 9114 §8.1). A write that fails is the
+    /// connection's end, which the reads find.
     fn instruct(_ stream: QuicStream, _ bytes: U8[]) {
         if bytes.isEmpty || ((try? stream.write(bytes, unlessPast: http3MostUnread)) ?? true) {
             return
@@ -575,20 +578,18 @@ final class Http3ClientConnection {
             }
 
             var failure: HttpError? = none
-            let reply = qpack.withLock { all in
+            qpack.withLock { all in
                 do {
                     if encoder {
                         try all.decoder.receive(instructions: bytes)
                         all.wake(all: false)
-                        return all.decoder.takeInstructions()
+                        instruct(decoderStream, all.decoder.takeInstructions())
+                    } else {
+                        try all.encoder.receive(instructions: bytes)
                     }
-
-                    try all.encoder.receive(instructions: bytes)
                 } catch {
                     failure = error
                 }
-
-                return U8[]()
             }
 
             if let error = failure {
@@ -598,8 +599,6 @@ final class Http3ClientConnection {
 
                 return
             }
-
-            instruct(decoderStream, reply)
         }
     }
 
@@ -641,12 +640,10 @@ final class Http3ClientConnection {
                         all.wakeSettingsWaiters()
                     }
 
-                    let instructions = qpack.withLock { all in
+                    qpack.withLock { all in
                         all.encoder.useDynamicTable(capacity: http3TableCapacity, maximum: settings.qpackMaxTableCapacity)
-                        return all.encoder.takeInstructions()
+                        instruct(encoderStream, all.encoder.takeInstructions())
                     }
-
-                    instruct(encoderStream, instructions)
                 } catch {
                     if case .Http3(let code, let why) = error {
                         await fail(code, why)
@@ -746,12 +743,12 @@ final class Http3ClientConnection {
         let fields = Http2ClientConnection.requestFields(request)
         var head: U8[] = []
         let id = requestStream.id
-        let (section, instructions) = qpack.withLock { all in
+        let section = qpack.withLock { all in
             let section = all.encoder.encode(fields, stream: id)
-            return (section, all.encoder.takeInstructions())
+            instruct(encoderStream, all.encoder.takeInstructions())
+            return section
         }
 
-        instruct(encoderStream, instructions)
         Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
         head.append(contentsOf: section)
         var sending: HttpBodySending? = none
@@ -924,7 +921,7 @@ final class Http3ClientConnection {
         while true {
             let waiter = Oneshot<Bool>()
             var failure: HttpError? = none
-            let (decoded, instructions) = qpack.withLock { (all: inout Http3Qpack) -> (HttpHeaders?, U8[]) in
+            let decoded = qpack.withLock { (all: inout Http3Qpack) -> HttpHeaders? in
                 do {
                     let needed = try all.decoder.requiredInsertCount(section)
                     if needed > all.decoder.insertCount {
@@ -933,14 +930,15 @@ final class Http3ClientConnection {
                         }
 
                         all.blocked.append((needed, waiter))
-                        return (none, [])
+                        return none
                     }
 
                     let fields = try all.decoder.decode(section, stream: id)
-                    return (fields, all.decoder.takeInstructions())
+                    instruct(decoderStream, all.decoder.takeInstructions())
+                    return fields
                 } catch {
                     failure = error
-                    return (none, [])
+                    return none
                 }
             }
 
@@ -953,7 +951,6 @@ final class Http3ClientConnection {
             }
 
             if let fields = decoded {
-                instruct(decoderStream, instructions)
                 return fields
             }
 
@@ -984,12 +981,10 @@ final class Http3ClientConnection {
     fn abandon(_ stream: QuicStream, _ code: Http3ErrorCode = .requestCancelled) {
         stream.abortRead(errorCode: code.code)
         let id = stream.id
-        let instructions = qpack.withLock { all in
+        qpack.withLock { all in
             all.decoder.cancel(stream: id)
-            return all.decoder.takeInstructions()
+            instruct(decoderStream, all.decoder.takeInstructions())
         }
-
-        instruct(decoderStream, instructions)
     }
 
     /// A tunnel of the protocol to the URL's resource (RFC 9220's extended
@@ -1056,12 +1051,12 @@ final class Http3ClientConnection {
         }
 
         let id = tunnelStream.id
-        let (section, instructions) = qpack.withLock { all in
+        let section = qpack.withLock { all in
             let section = all.encoder.encode(fields, stream: id)
-            return (section, all.encoder.takeInstructions())
+            instruct(encoderStream, all.encoder.takeInstructions())
+            return section
         }
 
-        instruct(encoderStream, instructions)
         var head: U8[] = []
         Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
         head.append(contentsOf: section)

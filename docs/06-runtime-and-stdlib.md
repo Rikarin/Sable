@@ -2051,7 +2051,7 @@ Sable.Web.Grpc      gRPC services on Sable.Web (below): GrpcService (the
                     served by reflection
 Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Insecure.Md5 and Sha1, and the cipher Insecure.Rc4;
-                    SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
+                    SHAKE; Hmac, KMAC; Hkdf, CounterKdf (SP 800-108), Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
                     AesCcm, ChaCha20Poly1305, XChaCha20Poly1305
                     (AuthenticatedCipher, SealedBox); EncryptingWriter and

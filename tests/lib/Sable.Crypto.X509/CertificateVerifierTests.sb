@@ -9,6 +9,7 @@ import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Serialize.Asn1
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 
 let crlEmpty: String = """
@@ -340,4 +341,54 @@ fn weakAndUnknownKeysAreRefused() {
     modulus[127] = 0xFD
     let short = try! CertificateBuilder(subject: DistinguishedName([]), host: "a.example.com").issued(to: RsaPublicKey(modulus: modulus, exponent: 3).anyKey, by: root.certificate, signingKey: root.key)
     expect(problem(short, [], root) == CertificateError.Unsupported(reason: "the RSA key of  is of 1024 bits, not 2048 or more"))
+}
+
+// A version 1 certificate of an Ed25519 key, which has no extensions, so no
+// subject key identifier.
+fn versionOne(_ name: String, _ key: Ed25519PrivateKey) throws -> Certificate {
+    let algorithm = AsnWriter(rules: .Der)
+    try algorithm.beginSequence()
+    try algorithm.writeObjectIdentifier("1.3.101.112")
+    try algorithm.endSequence()
+    let identifier = try algorithm.bytes()
+    var time: U8[] = [0x17, 13]
+    time.append(contentsOf: "260101000000Z".utf8Bytes())
+    var later: U8[] = [0x17, 13]
+    later.append(contentsOf: "360101000000Z".utf8Bytes())
+    let body = AsnWriter(rules: .Der)
+    try body.beginSequence()
+    try body.writeUnsignedInteger([1])
+    try body.writeEncoded(identifier)
+    try body.writeEncoded(DistinguishedName(commonName: name).der)
+    try body.beginSequence()
+    try body.writeEncoded(time)
+    try body.writeEncoded(later)
+    try body.endSequence()
+    try body.writeEncoded(DistinguishedName(commonName: name).der)
+    try body.writeEncoded(key.anyKey.publicKey.spki)
+    try body.endSequence()
+    let signed = try body.bytes()
+    let whole = AsnWriter(rules: .Der)
+    try whole.beginSequence()
+    try whole.writeEncoded(signed)
+    try whole.writeEncoded(identifier)
+    try whole.writeBitString(AsnBitString(bytes: key.sign(signed)))
+    try whole.endSequence()
+    return try .parse(der: try whole.bytes())
+}
+
+// An issuer with no subject key identifier is named by its key, as the
+// library names one (RFC 7093), not by the new certificate's own (#1271).
+@test
+fn anIssuerWithoutAnIdentifierIsNamedByItsKey() throws {
+    let key = Ed25519PrivateKey.generate()
+    let issuer = try versionOne("Old", key)
+    require(issuer.subjectKeyIdentifier == none)
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: Ed25519PrivateKey.generate().anyKey.publicKey, by: issuer, signingKey: key.anyKey)
+    let expected = Sha256.hash(key.publicKey.bytes).bytes[..<20].toArray()
+    expect(leaf.authorityKeyIdentifier?.keyIdentifier == expected)
+    expect(leaf.authorityKeyIdentifier?.keyIdentifier != leaf.subjectKeyIdentifier)
+    expect(leaf.isSigned(by: key.anyKey.publicKey))
+    let own = try CertificateBuilder(subject: DistinguishedName(commonName: "Own")).selfSigned(with: key.anyKey)
+    expect(own.authorityKeyIdentifier?.keyIdentifier == own.subjectKeyIdentifier)
 }

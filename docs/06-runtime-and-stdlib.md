@@ -3714,7 +3714,10 @@ comes at once.
 ### Dates, times and time zones
 
 `Sable.Time` follows jiff's design. A moment is a `UtcDateTime` (seconds
-and nanoseconds since 1970 in UTC; jiff's Timestamp). The civil types,
+and nanoseconds since 1970 in UTC; jiff's Timestamp), and a `Date` is of one
+of the years those reach, -292277022657 to 292277026596: fields or a text
+of another year make none, and arithmetic past either end stops the
+program. The civil types,
 `Date`, `TimeOfDay` and `LocalDateTime`, are what a calendar and a wall
 clock show, with no zone; `OffsetDateTime` is a moment at a fixed offset,
 what RFC 3339 and RFC 2822 write; `ZonedDateTime` is a moment in a

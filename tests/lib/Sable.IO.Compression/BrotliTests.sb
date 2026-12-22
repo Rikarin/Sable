@@ -272,3 +272,51 @@ fn theStreamsToo() throws {
     var reader = BrotliReader(MemoryStream(writer.inner.bytes))
     expect((try reader.readToEnd()) == bytes)
 }
+
+/// Places are counted in 32 bits, 0 being none: what is compressed where the
+/// count would be 0 again, 4 GiB on, is not taken for a match of itself or of
+/// what is no place (#1638).
+@test(tags: ["slow"], timeout: .minutes(5))
+fn aPlacePast4GiBRoundTrips() throws {
+    let log = 24
+    let zeros = U8[](repeating: 0, count: 1 << 19)
+    // The first place counted is what the window reaches and one; what comes
+    // last begins a meta-block a little before the count is 0 again.
+    var left = (1 << 32) - ((1 << log) - 16) - 1 - 1000
+    let encoder = BrotliEncoder(quality: 11, windowLog: log)
+    var packed = ByteBuffer()
+    while left > 0 {
+        let count = left < zeros.count ? left : zeros.count
+        encoder.compress(zeros[..<count], into: &packed)
+        left -= count
+    }
+
+    encoder.flush(into: &packed)
+    let last = sample(2, 3000)
+    encoder.compress(last, into: &packed)
+    encoder.flush(into: &packed)
+    // And again, found where it was.
+    let before = packed.bytes.count
+    encoder.compress(last, into: &packed)
+    encoder.finish(into: &packed)
+    expect(packed.bytes.count - before < 100, "\(packed.bytes.count - before) bytes for what was just there")
+    let stream = packed.takeBytes()
+    let decoder = BrotliDecoder()
+    var read = ByteBuffer()
+    var at = 0
+    var total = 0
+    var end: U8[] = []
+    while at < stream.count {
+        // Little at a time: a few bytes may be a whole meta-block of zeros.
+        let next = at + 16 < stream.count ? at + 16 : stream.count
+        try decoder.decompress(stream[at..<next], into: &read)
+        at = next
+        let bytes = read.takeBytes()
+        total += bytes.count
+        end = join(end, bytes)
+        end = end[(end.count > 6000 ? end.count - 6000 : 0)...].toArray()
+    }
+
+    expect(total == (1 << 32) - (1 << log) + 16 - 1 - 1000 + 6000)
+    expect(end == join(last, last))
+}

@@ -50,7 +50,13 @@ public final class CompositeFileSystem: FileSystem {
         return try (holder(path, followLinks: followLinks) ?? layers[0]).metadata(path, followLinks: followLinks)
     }
 
+    /// Makes the directory in the first layer; unless 'recursive', what any
+    /// layer has at the path is an error.
     public fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        if !recursive {
+            try checkFree(path)
+        }
+
         try makeParent(path.filePath)
         try layers[0].createDirectory(path, recursive: recursive)
     }
@@ -91,15 +97,22 @@ public final class CompositeFileSystem: FileSystem {
     }
 
     /// Renames in the first layer: a file only another has is copied
-    /// there first. Unless 'overwrite', what any layer has at the new path
-    /// is an error.
+    /// there first, and so is all that the others alone have in a directory,
+    /// where a link to a directory is an error. What the others have at the
+    /// old path is there still. Unless 'overwrite', what any layer has at the
+    /// new path is an error.
     public fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
         _ = try metadata(source, followLinks: false)
         if !overwrite && source.filePath != target.filePath {
             try checkFree(target)
         }
 
-        try lift(source)
+        if layers.count > 1 && (try metadata(source, followLinks: false)).isDirectory {
+            try liftDirectory(source.filePath)
+        } else {
+            try lift(source)
+        }
+
         try makeParent(target.filePath)
         try layers[0].rename(from: source, to: target, overwrite: overwrite)
     }
@@ -163,6 +176,27 @@ public final class CompositeFileSystem: FileSystem {
         if let parent = path.parent {
             if !parent.isEmpty && (try? layers[0].metadata(parent, followLinks: false)) == none && directoryExists(parent) {
                 try layers[0].createDirectory(parent, recursive: true)
+            }
+        }
+    }
+
+    // The directory made in the first layer if it is not there, and all that
+    // only the others have in it copied there.
+    fn liftDirectory(_ path: FilePath) throws(IoError) {
+        if (try? layers[0].metadata(path, followLinks: false)) == none {
+            try layers[0].createDirectory(path, recursive: true)
+        }
+
+        for name in try list(path) {
+            let inside = path.appending(name)
+            if (try metadata(inside, followLinks: false)).isDirectory {
+                try liftDirectory(inside)
+            } else if (try? layers[0].metadata(inside, followLinks: false)) == none {
+                if directoryExists(inside) {
+                    throw .Unsupported(what: "renaming the link to a directory '\(inside)' of another layer")
+                }
+
+                try lift(inside)
             }
         }
     }

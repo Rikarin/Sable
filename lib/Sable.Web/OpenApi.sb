@@ -205,24 +205,71 @@ public union OpenApiSecurityScheme: Sendable {
     }
 }
 
-/// What an operation needs met to be called: the security scheme of the
-/// name, and the scopes of it.
+/// What a request may meet to be let in: every one of its security
+/// schemes, each named, with the scopes needed of it. A list of them, as
+/// `OpenApiOperation.security` is, is of alternatives: one of them met is
+/// enough. One of no scheme is met by any request.
+///
+/// ```sable
+/// var both = OpenApiSecurityRequirement("oauth", scopes: ["read"])
+/// both.add("key")
+/// both.add("oauth", scopes: ["read", "write"])
+/// assert(render(both.json()) == #"{"oauth":["read","write"],"key":[]}"#)
+/// assert(render(OpenApiSecurityRequirement().json()) == "{}")
+/// ```
 public struct OpenApiSecurityRequirement: Sendable {
-    public var scheme: String
-    public var scopes: String[] = []
+    /// The schemes' names, and the scopes needed of each.
+    public private(set) var schemes: (String, String[])[] = []
+
+    /// One of no scheme yet, which any request meets.
+    public init() { }
 
     public init(_ scheme: String, scopes: String[:] = []) {
-        self.scheme = scheme
-        self.scopes = scopes.toArray()
+        schemes = [(scheme, scopes.toArray())]
     }
 
-    fn json() -> JsonValue {
-        var scopes: JsonValue[] = []
-        for scope in self.scopes {
-            scopes.append(text(scope))
+    /// The scheme needed too; of one that is already, the scopes too.
+    public mutating fn add(_ scheme: String, scopes: String[:] = []) {
+        for i in 0..<schemes.count {
+            if schemes[i].0 == scheme {
+                for scope in scopes {
+                    if !schemes[i].1.contains(scope) {
+                        schemes[i].1.append(scope)
+                    }
+                }
+
+                return
+            }
         }
 
-        return object([member(scheme, array(scopes))])
+        schemes.append((scheme, scopes.toArray()))
+    }
+
+    /// The scheme needed in each of the alternatives; in one of its own,
+    /// where there is none.
+    static fn add(_ scheme: String, scopes: String[:], toEach requirements: inout OpenApiSecurityRequirement[]) {
+        if requirements.isEmpty {
+            requirements.append(OpenApiSecurityRequirement())
+        }
+
+        for i in 0..<requirements.count {
+            requirements[i].add(scheme, scopes: scopes)
+        }
+    }
+
+    /// The security requirement object.
+    public fn json() -> JsonValue {
+        var members: Member[] = []
+        for (scheme, needed) in schemes {
+            var scopes: JsonValue[] = []
+            for scope in needed {
+                scopes.append(text(scope))
+            }
+
+            members.append(member(scheme, array(scopes)))
+        }
+
+        return object(members)
     }
 
     static fn json(_ requirements: OpenApiSecurityRequirement[]) -> JsonValue {
@@ -272,8 +319,10 @@ public struct OpenApiOperation {
     public var requestBody: OpenApiRequestBody? = none
     public var responses: OpenApiResponse[] = []
 
-    /// What a request must meet, any one of them; none, what the
-    /// document's options say.
+    /// What a request must meet, any one of them, with the schemes the
+    /// options require of every operation; none, what the document's
+    /// options say. One requirement alone, of no scheme, is an operation
+    /// that needs nothing, whatever the options require.
     public var security: OpenApiSecurityRequirement[] = []
 
     /// More of the operation object, under their keys: "x-" extensions,
@@ -295,6 +344,19 @@ public struct OpenApiOperation {
     /// definitions of the document's components.
     public fn schema<T: Serializable>(of type: T.Type) -> JsonValue {
         return schemas.schema(of: type)
+    }
+
+    /// The security scheme of the name needed, of the scopes, with all that
+    /// is needed already: in each of the alternatives of `security`.
+    ///
+    /// ```sable
+    /// var operation = OpenApiOperation(.get, path: "/orders")
+    /// operation.requireSecurity("key")
+    /// operation.requireSecurity("oauth", scopes: ["read"])
+    /// assert(render(operation.json()) == #"{"security":[{"key":[],"oauth":["read"]}]}"#)
+    /// ```
+    public mutating fn requireSecurity(_ scheme: String, scopes: String[:] = []) {
+        OpenApiSecurityRequirement.add(scheme, scopes: scopes, toEach: &security)
     }
 
     /// The parameter added, in place of one of its name and location.
@@ -489,9 +551,12 @@ public struct OpenApiOptions: Sendable {
     /// The URLs it is served at; none, the document's own origin.
     public var servers: String[] = []
 
-    /// What every operation needs met, unless it says otherwise.
+    /// What an operation that does not say its own needs met, any one of
+    /// them, with the schemes added as required.
     public var security: OpenApiSecurityRequirement[] = []
 
+    /// The names of the schemes every operation needs met.
+    var required: String[] = []
     var schemes: (String, OpenApiSecurityScheme)[] = []
     var operationSteps: OpenApiStep[] = []
     var documentSteps: OpenApiDocumentStep[] = []
@@ -502,12 +567,41 @@ public struct OpenApiOptions: Sendable {
     }
 
     /// The security scheme under the name, which operations name; with
-    /// `isRequired`, one every operation needs met.
+    /// `isRequired`, one every operation needs met, with the others added
+    /// so and with what it needs of its own.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.get("/orders") { () in "orders" }
+    /// app.post("/orders") { () in "made" }.withSecurity("oauth", scopes: ["write"])
+    /// app.get("/health") { () in "well" }.withOpenApi { operation in operation.security = [OpenApiSecurityRequirement()] }
+    /// var options = OpenApiOptions()
+    /// options.addSecurityScheme("key", .ApiKey(name: "X-Key", location: .Header), isRequired: true)
+    /// options.addSecurityScheme("tls", .MutualTls, isRequired: true)
+    /// options.addSecurityScheme("oauth", .Http(scheme: "bearer", bearerFormat: none))
+    /// let document = try! app.openApiDocument(options)
+    /// assert(render(field(document, "security")!) == #"[{"key":[],"tls":[]}]"#)
+    /// let orders = field(field(document, "paths")!, "/orders")!
+    /// assert(field(field(orders, "get")!, "security") == none)
+    /// assert(render(field(field(orders, "post")!, "security")!) == #"[{"oauth":["write"],"key":[],"tls":[]}]"#)
+    /// let health = field(field(field(document, "paths")!, "/health")!, "get")!
+    /// assert(render(field(health, "security")!) == "[{}]")
+    /// ```
     public mutating fn addSecurityScheme(_ name: String, _ scheme: OpenApiSecurityScheme, isRequired: Bool = false) {
         schemes.append((name, scheme))
         if isRequired {
-            security.append(OpenApiSecurityRequirement(name))
+            required.append(name)
         }
+    }
+
+    /// The alternatives with every scheme required in each.
+    fn withRequired(_ requirements: OpenApiSecurityRequirement[]) -> OpenApiSecurityRequirement[] {
+        var all = requirements
+        for name in required {
+            OpenApiSecurityRequirement.add(name, scopes: [], toEach: &all)
+        }
+
+        return all
     }
 
     /// The closure run over each operation once its endpoint has said what
@@ -590,6 +684,13 @@ public struct OpenApi {
                     operation.produces(status: 200)
                 }
 
+                // An operation's own security is in place of the document's,
+                // which has what is required of every one.
+                let needsNothing = operation.security.count == 1 && operation.security[0].schemes.isEmpty
+                if !operation.security.isEmpty && !needsNothing {
+                    operation.security = options.withRequired(operation.security)
+                }
+
                 let written = operation.json()
                 OpenApi.add(member(key, written), at: path, &paths)
                 OpenApi.addSchemas(of: written, membersOf(operation.schemas.definitions), to: &schemas)
@@ -631,8 +732,9 @@ public struct OpenApi {
             members.append(member("components", object(components)))
         }
 
-        if !options.security.isEmpty {
-            members.append(member("security", OpenApiSecurityRequirement.json(options.security)))
+        let security = options.withRequired(options.security)
+        if !security.isEmpty {
+            members.append(member("security", OpenApiSecurityRequirement.json(security)))
         }
 
         var document = object(members)

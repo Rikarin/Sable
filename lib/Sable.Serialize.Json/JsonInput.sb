@@ -19,8 +19,12 @@ final class JsonInput {
     var root: Int = 0
 
     // For each depth, the object whose member was found last there, and
-    // where that member's value starts.
+    // where that member's value starts. While the document is checked, of
+    // the open objects a mark for each key so far, after where the marks of
+    // the object around it start (`noteKeys`); and where the innermost's
+    // start.
     var hints: Int[] = []
+    var marksStart: Int = 0
 
     // Which keys a decoder has read, by where each starts, when unknown
     // members are refused; empty otherwise.
@@ -29,6 +33,10 @@ final class JsonInput {
     // The keys marked read, in order, while they are kept: a checkpoint is a
     // place in it, and rolling back unmarks what follows.
     var journal: Int[] = []
+
+    // Whether an object may have a key twice, and the last of them is to be
+    // looked for: `noteKeys` found two alike, or one with an escape.
+    var repeats: Bool = false
 
     // Where a string with escapes is unescaped before it is made.
     var scratch: U8[] = []
@@ -46,6 +54,72 @@ final class JsonInput {
         hints.removeAll(keepingCapacity: true)
         consumed = []
         journal.removeAll(keepingCapacity: true)
+        repeats = false
+        marksStart = 0
+    }
+
+    // ---- Keys an object has twice ----------------------------------------------
+
+    // The token of a document being checked, looked at: whether any object
+    // has a key twice, which few have, is so known before a member is looked
+    // for, and a search for one need not go on to the object's end. The marks
+    // of two keys may be alike where they are not: the search is then only
+    // longer.
+    @inline(always)
+    fn noteKeys(_ token: JsonToken, _ reader: JsonReader) {
+        if repeats {
+            return
+        }
+
+        if token == .Key {
+            if reader.isEscaped {
+                repeats = true
+                return
+            }
+
+            var mark = 0x4BF29CE484222325
+            var i = reader.valueStart
+            while i < reader.valueEnd {
+                mark = (mark ^ Int(bytes[i])) &* 0x100000001B3
+                i += 1
+            }
+
+            // Of a few keys each is compared with those before it; of many,
+            // all are sorted once the object ends.
+            if hints.count - marksStart <= 32 {
+                for j in marksStart..<hints.count {
+                    if hints[j] == mark {
+                        repeats = true
+                        return
+                    }
+                }
+            }
+
+            hints.append(mark)
+        } else if token == .BeginObject {
+            hints.append(marksStart)
+            marksStart = hints.count
+        } else if token == .EndObject {
+            if hints.count - marksStart > 32 {
+                var sorted = hints[marksStart...].toArray()
+                sorted.sortUnstable()
+                for j in 1..<sorted.count {
+                    if sorted[j] == sorted[j - 1] {
+                        repeats = true
+                        return
+                    }
+                }
+            }
+
+            let outer = hints[marksStart - 1]
+            hints.removeLast(hints.count - marksStart + 1)
+            marksStart = outer
+        }
+    }
+
+    // The document is checked: what the marks took is the hints' now.
+    fn endKeys() {
+        hints.removeAll(keepingCapacity: true)
     }
 
     // ---- Stepping over ---------------------------------------------------------
@@ -154,8 +228,12 @@ final class JsonInput {
     // The value of the member of the object at 'object' whose key is the
     // text, or -1. The search starts after the member found last in the
     // object, as one at that depth, and goes round; the key is read and
-    // compared where it lies.
+    // compared where it lies. Of members of one key it is the last.
     fn find(_ text: String, in object: Int, depth: Int) -> Int {
+        if repeats {
+            return findLast(text, in: object)
+        }
+
         let start = firstItem(object)
         var from = start
         let slot = depth * 2
@@ -197,6 +275,24 @@ final class JsonInput {
 
             item = itemAfter(valueEnd(value))
         }
+    }
+
+    // The value of the last member of the key, or -1: each is looked at, and
+    // each of the key counts as read.
+    fn findLast(_ text: String, in object: Int) -> Int {
+        var found = -1
+        var item = firstItem(object)
+        while !isClose(item) {
+            let value = memberValue(item)
+            if string(item) == text {
+                markRead(item)
+                found = value
+            }
+
+            item = itemAfter(valueEnd(value))
+        }
+
+        return found
     }
 
     // ---- Strings --------------------------------------------------------------

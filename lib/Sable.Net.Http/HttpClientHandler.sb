@@ -310,6 +310,10 @@ public final class HttpClientHandler: HttpHandler {
     /// The response to the request: over the origin's HTTP/2
     /// connection, an idle HTTP/1.1 one, or a new one; sent again, up to
     /// three attempts, where a connection refused it unanswered.
+    ///
+    /// Sent again unasked is only what may be (RFC 9110 §9.2.2): a request
+    /// none of which can have been processed, or one whose method is
+    /// idempotent; and then whole, its body from its start.
     fn sendOnce(_ request: HttpRequest, attempt: Int = 1) async throws(HttpError) -> HttpResponse {
         let proxy = proxyFor(request.url)
         let key = HttpClientHandler.originKey(request.url, proxy)
@@ -337,7 +341,7 @@ public final class HttpClientHandler: HttpHandler {
                         return response
                     }
 
-                    return try await sendOnce(request, attempt: attempt + 1)
+                    return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
                 }
             }
         }
@@ -353,7 +357,7 @@ public final class HttpClientHandler: HttpHandler {
                     return response
                 }
 
-                return try await sendOnce(request, attempt: attempt + 1)
+                return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
             }
         }
 
@@ -363,16 +367,15 @@ public final class HttpClientHandler: HttpHandler {
         if !(request.version >= .Http2 && request.versionPolicy != .OrLower) {
             while !reserved {
                 while let idle = pool.takeIdle(key) {
-                    if let response = try await sendHttp1(idle, request, key, proxy, reused: true) {
+                    // The server may close it just as the request goes,
+                    // which it may then have acted on, or not.
+                    let repeats = request.method.isIdempotent && HttpClientHandler.isReplayable(request)
+                    if let response = try await sendHttp1(idle, request, key, proxy, repeats: repeats) {
                         return response
                     }
 
                     idle.close()
-                    if let body = request.body {
-                        if !body.isReplayable {
-                            throw .Io(.UnexpectedEof)
-                        }
-                    }
+                    return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt)
                 }
 
                 if let waiter = pool.reserve(key) {
@@ -400,7 +403,7 @@ public final class HttpClientHandler: HttpHandler {
                     return response
                 }
 
-                return try await sendOnce(request, attempt: attempt + 1)
+                return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
             }
         }
 
@@ -427,7 +430,7 @@ public final class HttpClientHandler: HttpHandler {
                 return response
             }
 
-            return try await sendOnce(request, attempt: attempt + 1)
+            return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
         }
 
         lock?.unlock()
@@ -440,11 +443,27 @@ public final class HttpClientHandler: HttpHandler {
             throw .VersionUnavailable(.Http2)
         }
 
-        guard let response = try await sendHttp1(opened.http1!, request, key, proxy, reused: false) else {
+        guard let response = try await sendHttp1(opened.http1!, request, key, proxy, repeats: false) else {
             throw .InvalidResponse("the connection was closed before a response came")
         }
 
         return response
+    }
+
+    /// Whether the request can be sent again: it has no body, or one that
+    /// can be read again from its start.
+    static fn isReplayable(_ request: HttpRequest) -> Bool {
+        return request.body == none || request.body!.isReplayable
+    }
+
+    /// The request to send again, its body read from its start.
+    static fn replayed(_ request: HttpRequest) -> HttpRequest {
+        var again = request
+        if let body = request.body {
+            again.body = body.replayed()
+        }
+
+        return again
     }
 
     /// The origin's HTTP/3 connection, opened if there is none, one at a
@@ -485,8 +504,7 @@ public final class HttpClientHandler: HttpHandler {
         do {
             return try await connection.send(request)
         } catch {
-            let replayable = request.body == none || request.body!.isReplayable
-            if !last && replayable {
+            if !last && HttpClientHandler.isReplayable(request) {
                 if case .Http3(let code, _) = error {
                     if code == .requestRejected {
                         return none
@@ -507,8 +525,7 @@ public final class HttpClientHandler: HttpHandler {
         do {
             return try await shared.send(request)
         } catch {
-            let replayable = request.body == none || request.body!.isReplayable
-            if !last && replayable {
+            if !last && HttpClientHandler.isReplayable(request) {
                 if case .Protocol(let code, _) = error {
                     if code == .refusedStream {
                         return none
@@ -634,13 +651,13 @@ public final class HttpClientHandler: HttpHandler {
         }
     }
 
-    /// The response to the request over the HTTP/1.1 connection; none if
-    /// the connection, one used before, turned out to have been closed
-    /// before any of the response came, so that the request may be sent
-    /// again on another.
+    /// The response to the request over the HTTP/1.1 connection. Where the
+    /// connection turns out to have been closed before any of the response
+    /// came, none if the request may be sent again on another ('repeats'):
+    /// else the error, since the server may have acted on it.
     // 0.18.0, which builds compiler/, cannot infer this yet: undo after the next pin (#1161).
     // sable:allow redundant_types
-    fn sendHttp1(_ connection: Http1ClientConnection, _ request: HttpRequest, _ key: String, _ proxy: HttpProxy?, reused: Bool) async throws(HttpError) -> HttpResponse? {
+    fn sendHttp1(_ connection: Http1ClientConnection, _ request: HttpRequest, _ key: String, _ proxy: HttpProxy?, repeats: Bool) async throws(HttpError) -> HttpResponse? {
         var headers = request.headers
         if !headers.contains("Host") {
             var fields: HttpField[] = [HttpField("Host", request.authority)]
@@ -743,7 +760,7 @@ public final class HttpClientHandler: HttpHandler {
                 try await connection.transport.send(bytes)
             }
         } catch {
-            if reused {
+            if repeats {
                 if case .Io(_) = error {
                     return none
                 }
@@ -760,7 +777,7 @@ public final class HttpClientHandler: HttpHandler {
                 got = try await connection.reader.readResponseHeadIfAny(limit: options.maxResponseHeadersLength)
             } catch {
                 connection.close()
-                if reused {
+                if repeats {
                     if case .Io(_) = error {
                         return none
                     }
@@ -771,7 +788,7 @@ public final class HttpClientHandler: HttpHandler {
 
             guard let received = got else {
                 connection.close()
-                if reused {
+                if repeats {
                     return none
                 }
 
@@ -815,7 +832,9 @@ public final class HttpClientHandler: HttpHandler {
         let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101 && !bodyUnsent
         let pool = self.pool
         let body = connection.reader.body(framing, contentType: response.headers["Content-Type"], onEnd: { finished in
-            if finished && keep {
+            // Bytes past the response's end answer no request of this end's,
+            // and would be given to the next as its response.
+            if finished && keep && connection.reader.bufferedCount == 0 {
                 pool.giveBack(key, connection)
             } else {
                 connection.close()

@@ -52,6 +52,21 @@ final class Transport: AsyncReader, AsyncWriter {
         }
     }
 
+    /// Whether it is open and nothing has come on it that was not read,
+    /// told without waiting. Of TLS, a record waiting counts whatever is in
+    /// it: a new connection costs less than reading it here would.
+    var isQuiet: Bool {
+        get {
+            if let secure = tls {
+                if !secure.isQuiet {
+                    return false
+                }
+            }
+
+            return tcp.isQuiet()
+        }
+    }
+
     fn close() {
         tcp.close()
     }
@@ -78,6 +93,11 @@ final class Http1ClientConnection {
         self.transport = transport
         reader = Http1Reader(transport)
     }
+
+    /// Whether the next request may go on it: the server has not closed it,
+    /// and sent nothing past its last response, which would be taken for
+    /// the answer to a request it had not seen.
+    var isSound: Bool => reader.bufferedCount == 0 && transport.isQuiet
 
     /// The connection closed, and its place in the pool given up.
     fn close() {
@@ -155,32 +175,30 @@ final class ConnectionPool {
     }
 
     /// An idle HTTP/1.1 connection to the origin, the most recently used;
-    /// those idle too long, or past their lifetime, are closed.
+    /// those idle too long, past their lifetime, or on which the server
+    /// closed or sent something meanwhile, are closed.
     fn takeIdle(_ key: String) -> Http1ClientConnection? {
         let at = now()
-        return origins.withLock { all in
-            guard var entry = all[key] else {
+        while true {
+            let last = origins.withLock { (all: inout Dictionary<String, OriginConnections>) -> Http1ClientConnection? in
+                guard var entry = all[key], !entry.idle.isEmpty else {
+                    return none
+                }
+
+                let taken = entry.idle.removeLast()
+                all[key] = entry
+                return taken
+            }
+
+            guard let candidate = last else {
                 return none
             }
 
-            var found: Http1ClientConnection? = none
-            while !entry.idle.isEmpty {
-                let candidate = entry.idle.removeLast()
-                if at - candidate.idleSince >= idleTimeout || hasOutlived(candidate.openedAt, at) {
-                    // Its place given up here, so that closing it does not
-                    // take the lock.
-                    candidate.pool = none
-                    entry.http1Count -= 1
-                    candidate.close()
-                    continue
-                }
-
-                found = candidate
-                break
+            if at - candidate.idleSince < idleTimeout && !hasOutlived(candidate.openedAt, at) && candidate.isSound {
+                return candidate
             }
 
-            all[key] = entry
-            return found
+            candidate.close()
         }
     }
 

@@ -1,0 +1,182 @@
+module HttpClientReuseTests
+
+// What HttpClientHandler (Sable.Net.Http) does with a connection it kept
+// where the server said more than it was asked, or closed it: tested with
+// '@test' against servers on loopback, run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+
+fn base(_ listener: TcpListener) -> String {
+    return "http://127.0.0.1:\(listener.port)"
+}
+
+/// A response nobody asked for.
+let poison = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npoisoned"
+
+// #1519: what comes past a response is not the next request's.
+@test(arguments: [
+    ("GET", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" + poison, "ok"),
+    ("GET", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok and more", "ok"),
+    ("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" + poison, "ok"),
+    ("GET", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" + poison, ""),
+    ("GET", "HTTP/1.1 204 No Content\r\n\r\n" + poison, ""),
+    ("GET", "HTTP/1.1 304 Not Modified\r\n\r\n" + poison, ""),
+    ("HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 52\r\n\r\n" + poison, ""),
+])
+fn bytesPastAResponseAreNotTheNextRequests(_ method: String, _ reply: String, _ body: String) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in
+            request.head.target == "/first" ? .raw(reply) : Reply(.ok, text: request.head.target)
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let first = try await client.send(HttpRequest(HttpMethod(method), try Url.parse(base(listener) + "/first")))
+    expect(try await first.body.text() == body)
+    expect(connections.idleConnectionCount == 0)
+    expect(try await client.getText(base(listener) + "/second") == "/second")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.connection } == [0, 1])
+}
+
+/// What a server does to a connection while the client keeps it idle.
+@derive(Equatable, Debug)
+union Meddling: Sendable {
+    /// A response sent that nobody asked for.
+    Answers
+
+    /// The connection closed.
+    Closes
+}
+
+/// A server that answers a request, meddles with the connection once it is
+/// told the client has the response, and then says so by a byte on a
+/// connection the test made before: that byte is sent after, so what was
+/// done has come to the client by then. It then answers the requests of
+/// one more connection. How many requests came there.
+fn meddling(_ listener: TcpListener, _ what: Meddling, tls: TlsServerOptions?, log: Log, answered: Oneshot<Bool>) async -> Int {
+    guard let witness = try? await listener.accept() else {
+        return 0
+    }
+
+    guard let tcp = try? await listener.accept() else {
+        return 0
+    }
+
+    do {
+        var input: any AsyncReader = tcp
+        var output: any AsyncWriter = tcp
+        if let options = tls {
+            let secured = try await TlsStream.accept(tcp, options: options)
+            input = secured
+            output = secured
+        }
+
+        _ = try await Http1Reader(input).readRequestHead()
+        try await output.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".utf8Bytes())
+        _ = await answered.receive()
+        if what == .Answers {
+            try await output.write(poison.utf8Bytes())
+        } else {
+            tcp.close()
+        }
+
+        try await witness.write([1])
+    } catch { }
+
+    let served = await serve(listener, log: log, tls: tls) { request in Reply(.ok, text: "\(request.head.method) \(request.body.count)") }
+    tcp.close()
+    witness.close()
+    return served
+}
+
+// #1519 and #1521: a connection meddled with while idle is not used, so a
+// request that may not be sent twice goes once, on a new one.
+@test(arguments: [(Meddling.Answers, false), (Meddling.Answers, true), (Meddling.Closes, false), (Meddling.Closes, true)])
+fn aConnectionMeddledWithWhileIdleIsNotUsed(_ what: Meddling, _ secure: Bool) async throws {
+    let pki = TestPki()
+    let listener = listen()
+    let log = Log()
+    let answered = Oneshot<Bool>()
+    let options = secure ? pki.serverOptions(["http/1.1"]) : none
+    let server = Task.spawn { await meddling(listener, what, tls: options, log: log, answered: answered) }
+    let witness = try await TcpStream.connect(SocketAddress(.v4Loopback, port: listener.port))
+    let connections = directHandler { $0.tls = pki.clientOptions() }
+    let client = HttpClient(connections)
+    let url = "\(secure ? "https" : "http")://localhost:\(listener.port)/"
+    expect(try await client.getText(url) == "ok")
+    expect(connections.idleConnectionCount == 1)
+    answered.send(true)
+    expect(try await witness.read(upTo: 1) == [1])
+    let paid = try await client.post(url, body: HttpBody(text: "data"))
+    expect(try await paid.body.text() == "POST 4")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 1)
+    witness.close()
+}
+
+/// A server whose first connection answers a request, reads the next whole
+/// and closes without an answer; the connections after answer all.
+fn dyingOnTheSecond(_ listener: TcpListener, _ log: Log) async -> Int {
+    return await serve(listener, connections: 2, log: log) { request in
+        if request.connection == 0 && request.head.target != "/first" {
+            var reply = Reply.raw("")
+            reply.close = true
+            return reply
+        }
+
+        return Reply(.ok, text: "\(request.head.method) \(request.body.count)")
+    }
+}
+
+// #1521: RFC 9110 §9.2.2.
+@test(arguments: ["POST", "PATCH"])
+fn aRequestThatMayHaveBeenProcessedIsNotSentAgain(_ method: String) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn { await dyingOnTheSecond(listener, log) }
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    expect(try await client.getText(base(listener) + "/first") == "GET 0")
+    let request = HttpRequest(HttpMethod(method), try Url.parse(base(listener) + "/pay"), body: HttpBody(text: "data"))
+    await expectThrows(saying: "the response is not valid HTTP: the connection was closed before a response came") { _ = try await client.send(request) }
+    expect(connections.idleConnectionCount == 0)
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 2)
+    expect(log.requests.map { $0.head.target } == ["/first", "/pay"])
+}
+
+// Whole, whichever way its body went the first time: with the head, or
+// after it.
+@test(arguments: [("GET", 0), ("PUT", 4), ("PUT", 300_000), ("DELETE", 0)])
+fn anIdempotentRequestIsSentAgainWhole(_ method: String, _ size: Int) async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn { await dyingOnTheSecond(listener, log) }
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    expect(try await client.getText(base(listener) + "/first") == "GET 0")
+    let body = size == 0 ? none : HttpBody(bytes: U8[](repeating: 7, count: size))
+    let response = try await client.send(HttpRequest(HttpMethod(method), try Url.parse(base(listener) + "/again"), body: body))
+    expect(try await response.body.text() == "\(method) \(size)")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 3)
+    expect(log.requests.map { $0.connection } == [0, 0, 1])
+    expect(log.requests.map { $0.body.count } == [0, size, size])
+}

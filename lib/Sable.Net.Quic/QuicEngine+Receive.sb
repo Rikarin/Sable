@@ -21,7 +21,11 @@ extension QuicEngine {
 
         receivingEcn = ecn
         receivingViaPreferred = viaPreferredAddress
-        bytesReceived += datagram.count
+        receivingCount = datagram.count
+        if address == remoteAddress {
+            bytesReceived += datagram.count
+        }
+
         var at = 0
         var openedAny = false
         while at < datagram.count {
@@ -43,6 +47,12 @@ extension QuicEngine {
             }
 
             at = header.end
+        }
+
+        if !isClient && !addressValidated {
+            // More may be sent now: the timer an engine at its limit does
+            // not set is set (RFC 9002 §A.6).
+            setLossTimer(now)
         }
 
         if !openedAny && datagram.count >= 21 {
@@ -290,7 +300,9 @@ extension QuicEngine {
 
         lastActivity = now
         elicitingSentSinceReceive = false
-        if space == 2 && !isClient && !probing && number == spaces[2].largestReceived {
+        // Not before the handshake is confirmed (RFC 9000 §9): what comes in
+        // 0-RTT packets from elsewhere moves nothing.
+        if space == 2 && !isClient && handshakeConfirmed && !probing && number == spaces[2].largestReceived {
             if address != remoteAddress {
                 migrate(to: address, now)
             }
@@ -575,6 +587,7 @@ extension QuicEngine {
                     previousAddress = none
                     addressValidated = true
                     pathValidated = true
+                    setLossTimer(now)
                 }
             }
             case .ConnectionClose(let code, _, let reason, let application) => {
@@ -956,7 +969,7 @@ extension QuicEngine {
         }
 
         let sameHost = address.ip == remoteAddress.ip
-        remoteAddress = address
+        sendTo(address, received: receivingCount)
         challengePath(now)
         // Datagrams to the new address go with a connection id not used on
         // the old (RFC 9000 §9.5), if the client gave one.
@@ -965,6 +978,24 @@ extension QuicEngine {
             congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
             rtt = QuicRtt()
         }
+    }
+
+    /// A server's datagrams go to the address from now on: held to three
+    /// times the bytes that came from it, till it answers the challenge,
+    /// unless it was validated before (RFC 9000 §9.3.1).
+    mutating fn sendTo(_ address: SocketAddress, received count: Int) {
+        if addressValidated && !validatedAddresses.contains(remoteAddress) {
+            if validatedAddresses.count >= 4 {
+                validatedAddresses.remove(at: 0)
+            }
+
+            validatedAddresses.append(remoteAddress)
+        }
+
+        remoteAddress = address
+        addressValidated = validatedAddresses.contains(address)
+        bytesReceived = count
+        bytesSent = 0
     }
 
     /// The path a PATH_CHALLENGE is owed on, and answered on within three
@@ -1029,11 +1060,13 @@ extension QuicEngine {
     public var isPathValidated: Bool? => pathValidated
 
     /// The new path did not answer: datagrams go back to the old one.
-    mutating fn pathFailed() {
+    mutating fn pathFailed(_ now: Instant) {
         if let address = previousAddress {
-            remoteAddress = address
             if isClient {
+                remoteAddress = address
                 usesPreferredAddress = false
+            } else {
+                sendTo(address, received: 0)
             }
         }
 
@@ -1042,5 +1075,6 @@ extension QuicEngine {
         pathChallengePending = false
         pathDeadline = none
         pathValidated = false
+        setLossTimer(now)
     }
 }

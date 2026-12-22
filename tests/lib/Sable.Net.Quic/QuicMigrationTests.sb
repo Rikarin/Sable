@@ -4,6 +4,7 @@ module QuicMigrationTests
 // takes a connection id of the server's not used before, challenges the
 // new path, and the server follows.
 
+import QuicRogue
 import QuicSupport
 import Sable.Net
 import Sable.Net.Quic
@@ -105,4 +106,105 @@ fn aClientMovesToANewSocketAndGoesOn() async throws {
     expect((await server.value).port == connection.localAddress.port)
     await connection.close(errorCode: 0)
     listener.close()
+}
+
+// ---- A client that says it moved, and does not answer ----------------------------------
+
+/// A client by hand of a server with a megabyte to send it, which it has
+/// room for, all it was sent so far acknowledged.
+fn downloading() throws -> RogueClient {
+    var given = QuicTransportParameters()
+    given.initialMaxData = 10_000_000
+    given.initialMaxStreamDataUni = 10_000_000
+    given.initialMaxStreamsUni = 3
+    var peer = RogueClient(QuicTestIdentity(), parameters: given)
+    let id = try require(peer.server.openStream(bidirectional: false))
+    // The window opened by a few round trips.
+    for _ in 0..<5 {
+        try peer.server.write(id, pattern(200_000))
+        peer.drain()
+        peer.now = peer.now + Duration.milliseconds(10)
+        peer.acknowledge()
+    }
+
+    return peer
+}
+
+@test(arguments: [SocketAddress(.v4Loopback, port: 50001), SocketAddress(IpAddress(127, 0, 0, 2), port: 50000)])
+fn aServerSendsAnAddressThatDoesNotAnswerThreeTimesWhatCameFromIt(moved: SocketAddress) throws {
+    // RFC 9000 §8 and §9.3.1: the new address may be anyone's.
+    var peer = try downloading()
+    var received = 0
+    var sent = 0
+    for round in 0..<3 {
+        let datagram = peer.packet([0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        received += datagram.count
+        peer.server.receive(datagram, from: moved, now: peer.now)
+        require(peer.server.remoteAddress == moved && peer.server.isPathValidated == none)
+        sent += peer.drain()
+        expect(sent > 0 && sent <= 3 * received, "\(round): \(sent) sent for \(received)")
+    }
+
+    // Its timers let it send no more, till the path is given up.
+    while peer.server.remoteAddress == moved {
+        peer.now = require(peer.server.nextTimeout)
+        peer.server.handleTimeout(now: peer.now)
+        if peer.server.remoteAddress == moved {
+            sent += peer.drain()
+        }
+    }
+
+    expect(sent <= 3 * received, "\(sent) sent for \(received)")
+    // The address it was at before is validated: what is left goes there.
+    expect(peer.server.remoteAddress == clientAddress && peer.server.isPathValidated == false)
+    peer.turn()
+    peer.acknowledge()
+    expect(peer.drain() > 3 * received)
+}
+
+@test
+fn aClientBackAtAnAddressValidatedBeforeIsNotLimitedAgain() throws {
+    // RFC 9000 §9.3: validation of an address seen recently may be skipped.
+    var peer = try downloading()
+    peer.send([0x01, 0, 0, 0], from: SocketAddress(.v4Loopback, port: 50001))
+    let limited = peer.drain()
+    expect(limited < 200)
+    peer.send([0x01, 0, 0, 0])
+    expect(peer.server.remoteAddress == clientAddress)
+    expect(peer.drain() > 2400)
+}
+
+@test
+fn aServerWhoseClientsNewAddressAnswersSendsItAllItHas() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.milliseconds(100))
+    let id = try require(pair.server.openStream(bidirectional: false))
+    pair.clientFrom = SocketAddress(IpAddress(127, 0, 0, 2), port: 50001)
+    expect(pair.client.migrate(now: pair.now))
+    try pair.server.write(id, pattern(300_000))
+    try pair.server.finish(id)
+    var got: U8[] = []
+    expect(pair.run { pair in
+        while let chunk = try? pair.client.read(id, upTo: 65536), !chunk.isEmpty {
+            got.append(contentsOf: chunk)
+        }
+
+        return pair.client.isFinished(id) && got.count == 300_000
+    })
+
+    expect(got == pattern(300_000) && pair.server.remoteAddress == pair.clientFrom)
+    expect(pair.server.isPathValidated == true)
+}
+
+@test
+fn aServerClosedAtAnAddressThatDoesNotAnswerSendsItNoMoreThanThreeTimes() throws {
+    // RFC 9000 §10.2.1: the limit holds for CONNECTION_CLOSE too.
+    var peer = try downloading()
+    let moved = SocketAddress(.v4Loopback, port: 50001)
+    let datagram = peer.packet([0x01, 0, 0, 0])
+    peer.server.receive(datagram, from: moved, now: peer.now)
+    peer.server.close(errorCode: 7, reason: "x".repeated(1000), now: peer.now)
+    expect(peer.drain() <= 3 * datagram.count)
+    peer.turn(5)
+    expect(peer.server.isClosed)
 }

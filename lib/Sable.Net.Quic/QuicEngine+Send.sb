@@ -80,24 +80,23 @@ extension QuicEngine {
             closePending = false
             closesSent += 1
             packetsWhileClosing = 0
+            if datagramRoom < 128 {
+                // As if lost: a client's address not validated, that is owed
+                // no more (RFC 9000 §10.2.1).
+                return none
+            }
+
             closeDatagram(&datagram)
             return datagram.count - start
         }
 
-        if mtuProbeDatagram(now, &datagram) {
+        if (isClient || addressValidated) && mtuProbeDatagram(now, &datagram) {
             return datagram.count - start
         }
 
-        var room = maxDatagramSize
-        if !isClient && !addressValidated {
-            let left = 3 * bytesReceived - bytesSent
-            if left < room {
-                room = left
-            }
-
-            if room < 48 {
-                return none
-            }
+        let room = datagramRoom
+        if room < 48 {
+            return none
         }
 
         // Room for the datagram, doubled when it grows: datagrams appended
@@ -159,6 +158,20 @@ extension QuicEngine {
 
         setLossTimer(now)
         return datagram.count - start
+    }
+
+    /// How long the next datagram may be: as the path carries, and, for a
+    /// server whose client's address is not validated, as three times what
+    /// came from it leaves.
+    var datagramRoom: Int {
+        get {
+            if isClient || addressValidated {
+                return maxDatagramSize
+            }
+
+            let left = 3 * bytesReceived - bytesSent
+            return left < maxDatagramSize ? left : maxDatagramSize
+        }
     }
 
     /// The packet, put together in the datagram, protected where it is:
@@ -388,7 +401,20 @@ extension QuicEngine {
     mutating fn fill(_ index: Int, _ payload: inout U8[], _ frames: inout SentFrames, left room: Int, _ now: Instant) -> Bool {
         let limit = payload.count + room
         var eliciting = false
-        // CRYPTO first: the handshake comes before all else.
+        // What validates a path goes before all else: a server that may
+        // send little to a new address must still send its challenge.
+        while index == 2 && !pathResponses.isEmpty && limit - payload.count >= 9 {
+            QuicFrame.PathResponse(pathResponses.remove(at: 0)).encode(into: &payload)
+            eliciting = true
+        }
+
+        if index == 2 && pathChallengePending, let challenge = pathChallenge, limit - payload.count >= 9 {
+            QuicFrame.PathChallenge(challenge).encode(into: &payload)
+            pathChallengePending = false
+            eliciting = true
+        }
+
+        // Then CRYPTO: the handshake comes before the streams.
         while limit - payload.count > 16 {
             let most = limit - payload.count - 1 - 8 - 4
             guard let (offset, count, _) = spaces[index].cryptoOut.take(most: most, limit: .max) else {
@@ -418,17 +444,6 @@ extension QuicEngine {
             QuicFrame.NewToken(QuicEngine.addressToken(for: remoteAddress, key: key, at: now)).encode(into: &payload)
             frames.append(.NewToken)
             newTokenPending = false
-            eliciting = true
-        }
-
-        while !pathResponses.isEmpty && limit - payload.count >= 9 {
-            QuicFrame.PathResponse(pathResponses.remove(at: 0)).encode(into: &payload)
-            eliciting = true
-        }
-
-        if pathChallengePending, let challenge = pathChallenge, limit - payload.count >= 9 {
-            QuicFrame.PathChallenge(challenge).encode(into: &payload)
-            pathChallengePending = false
             eliciting = true
         }
 

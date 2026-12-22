@@ -846,6 +846,68 @@ fn aRequestPastTheServersConnectionsWaitsForOne() async throws {
     expect(log.requests.map { $0.connection } == [0, 0, 0, 1])
 }
 
+// #1523: the wait for a connection is the request's time too.
+@test(timeout: .seconds(60))
+fn aRequestThatWaitsForAConnectionKeepsToItsTimeout() async throws {
+    let listener = listen()
+    let log = Log()
+    let arrived = Oneshot<Bool>()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in
+            var reply = Reply(.ok, text: request.head.target)
+            if request.head.target == "/slow" {
+                arrived.send(true)
+                reply.hang = true
+            }
+
+            return reply
+        }
+    }
+
+    let connections = directHandler { $0.maxConnectionsPerServer = 1 }
+    let url = base(listener)
+    let slow = Task.spawn { await thrown { _ = try await HttpClient(connections, timeout: none).get(url + "/slow") } }
+    _ = await arrived.receive()
+    let clock = TestClock()
+    let hasty = HttpClient(connections, timeout: .seconds(1), clock: clock)
+    let waiting = Task.spawn { await thrown { _ = try await hasty.get(url + "/waits") } }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    expect(await waiting.value == "no response within 1s")
+    // Cancelled from outside, it ends too.
+    let patient = Task.spawn { await thrown { _ = try await HttpClient(connections, timeout: none).get(url + "/patient") } }
+    patient.cancel()
+    expect(await patient.value == "the request was cancelled")
+    // The connection that comes free is there for the next.
+    slow.cancel()
+    expect(await slow.value == "the request was cancelled")
+    expect(try await hasty.getText(url + "/next") == "/next")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.head.target } == ["/slow", "/next"])
+}
+
+// The same where another request is making the connection both would share:
+// here one whose TLS handshake the server never answers.
+@test(timeout: .seconds(60))
+fn aRequestThatWaitsForAnothersConnectionKeepsToItsTimeout() async throws {
+    let listener = listen()
+    let connections = directHandler()
+    let url = "https://127.0.0.1:\(listener.port)/"
+    let first = Task.spawn { await thrown { _ = try await HttpClient(connections, timeout: none).get(url) } }
+    let held = try await listener.accept()
+    let clock = TestClock()
+    let hasty = HttpClient(connections, timeout: .seconds(1), clock: clock)
+    let second = Task.spawn { await thrown { _ = try await hasty.get(url) } }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    expect(await second.value == "no response within 1s")
+    held.close()
+    expect(await first.value != "")
+    listener.close()
+}
+
 @test
 fn aConnectionThatCouldNotBeMadeGivesItsRoomBack() async throws {
     let listener = listen()

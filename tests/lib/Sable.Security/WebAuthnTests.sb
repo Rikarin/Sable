@@ -190,16 +190,47 @@ fn aPackedAttestationsCertificateIsAnAuthenticators() {
     }
 
     assertEqual(check(made(vendor("Batch"), true)), "the attestation certificate is an authority's")
-    // Its Basic Constraints (2.5.29.19) made an extension of no meaning.
-    var bare = good
+    assertEqual(check(withoutBasicConstraints(good)), "the attestation certificate does not say it is no authority's")
+}
+
+// The certificate, its Basic Constraints (2.5.29.19) made an extension of no
+// meaning.
+fn withoutBasicConstraints(_ certificate: U8[]) -> U8[] {
+    var bare = certificate
     for i in 0..<bare.count - 5 {
         if bare[i..<i + 5] == [0x06, 0x03, 0x55, 0x1D, 0x13] {
             bare[i + 4] = 0x7F
         }
     }
 
-    expect(bare != good)
-    assertEqual(check(bare), "the attestation certificate does not say it is no authority's")
+    expect(bare != certificate)
+    return bare
+}
+
+// WebAuthn Level 3 §8.2.1: the extension id-fido-gen-ce-aaguid "MUST NOT be
+// marked as critical".
+@test
+fn aPackedAttestationsAaguidIsNotCritical() {
+    let data = attestedData(p256Key(.generate()))
+    let attesting = EcdsaPrivateKey<P256>.generate()
+    let check = { (isCritical: Bool) in
+        var builder = CertificateBuilder(subject: vendor("Batch"))
+        builder.basicConstraints = BasicConstraints(isAuthority: false)
+        builder.extensions = [aaguidOf(0xAA, isCritical: isCritical)]
+        let der = try! builder.selfSigned(with: attesting.anyKey).der
+        return attest("packed", data, [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: der)])])
+    }
+
+    assertEqual(check(false), "accepted")
+    assertEqual(check(true), "the attestation certificate's AAGUID is marked critical")
+}
+
+// The FIDO extension of an AAGUID of 16 of the byte: attestedData's is of
+// 0xAA.
+fn aaguidOf(_ byte: U8, isCritical: Bool = false) -> CertificateExtension {
+    var value: U8[] = [0x04, 0x10]
+    value.append(contentsOf: U8[](repeating: byte, count: 16))
+    return CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: isCritical, value: value)
 }
 
 @test
@@ -590,15 +621,16 @@ fn aTpmAttestationKeysCertificateIsAnAiks() {
     assertEqual(check(aikCertificate(key, purposes: [])), "the tpm attestation certificate is not of an attestation key")
     assertEqual(check(aikCertificate(key, purposes: [.serverAuth])), "the tpm attestation certificate is not of an attestation key")
     assertEqual(check(aikCertificate(key, isAuthority: true)), "the tpm attestation certificate is an authority's")
-    // The FIDO extension of the AAGUID, of the authenticator's (attestedData's
-    // 16 bytes of 0xAA) or another's.
-    var aaguid: U8[] = [0x04, 0x10]
-    aaguid.append(contentsOf: U8[](repeating: 0xAA, count: 16))
-    let named = CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: false, value: aaguid)
-    assertEqual(check(aikCertificate(key, extensions: [named])), "accepted")
-    aaguid[17] = 0xAB
-    let other = CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: false, value: aaguid)
-    assertEqual(check(aikCertificate(key, extensions: [other])), "the attestation certificate is of another authenticator")
+    // §8.3.1: "The Basic Constraints extension MUST have the CA component set
+    // to false", so it has one.
+    if case .Bytes(let der) = aikCertificate(key) {
+        assertEqual(check(.Bytes(value: withoutBasicConstraints(der))), "the tpm attestation certificate does not say it is no authority's")
+    }
+
+    // The AAGUID it says, the authenticator's or another's, and not critical.
+    assertEqual(check(aikCertificate(key, extensions: [aaguidOf(0xAA)])), "accepted")
+    assertEqual(check(aikCertificate(key, extensions: [aaguidOf(0xAB)])), "the attestation certificate is of another authenticator")
+    assertEqual(check(aikCertificate(key, extensions: [aaguidOf(0xAA, isCritical: true)])), "the attestation certificate's AAGUID is marked critical")
 }
 
 @test

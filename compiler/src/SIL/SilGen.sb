@@ -208,6 +208,10 @@ public final class SilGen {
 
     var externalTypes: Dictionary<String, FunctionType?> = [:]
 
+    /// The functions by their names ('names'): another unit's is declared
+    /// the first time it is named (external).
+    var symbolsByName: Dictionary<String, FunctionSymbol> = [:]
+
     /// The deinit another unit defines of each type not laid out here yet,
     /// by its type: given the type when something here lowers it, so that a
     /// unit lays out only the types it uses, and reads no file of the
@@ -444,6 +448,10 @@ public final class SilGen {
     /// Those of them that name no builtin of SilBuiltins' tables but a
     /// function the runtime defines: each a call to 'sable_<name>' (#751).
     var runtimeBuiltins: Set<Symbol> = Set()
+
+    /// The '@builtin's of other units looked at where they were used
+    /// (knowBuiltin).
+    var builtinsAsked: Set<Symbol> = Set()
 
     /// The '@builtin' members of inline arrays, which only an inline layout
     /// lowers.
@@ -1185,6 +1193,8 @@ public final class SilGen {
         generator.silModule.unit = SilUnitInfo()
         generator.silModule.isLibrary = library
         generator.silModule.denyReflection = denyReflection
+        generator.silModule.opensErrors = unit.keptOpensErrors
+        generator.silModule.holdsErrors = unit.keptHoldsErrors
         generator.lowerAll()
         return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
     }
@@ -1223,6 +1233,10 @@ public final class SilGen {
 
         return !binds(tree)
     }
+
+    /// Whether a file's functions are declared alone: another's than this
+    /// lowering checks, or one whose every body is kept (SilUnit.keeps).
+    fn declares(_ tree: SourceFile) -> Bool => isUnchecked(tree) || unit?.keeps?(tree) == true
 
     /// The model to bind 'syntax' with. A file this lowering does not check
     /// — another unit's, or a library's lowered on demand — has only the
@@ -1416,18 +1430,27 @@ public final class SilGen {
     /// The functions of a library's file whose declarations came from its
     /// interface: those its outline has (SilProgram), in the same order,
     /// without reading the file.
-    fn addFromInterface(_ tree: SourceFile, _ model: SemanticModel, _ functions: inout FunctionSource[]) {
+    fn addFromInterface(
+        _ tree: SourceFile, _ model: SemanticModel, _ functions: inout FunctionSource[], _ classes: inout NamedTypeSymbol[],
+        _ globals: inout (field: FieldSymbol, model: SemanticModel)[]
+    ) {
         let declared = compilation.interfaceDeclarations(tree)
         for symbol in declared {
             if let function = symbol as? FunctionSymbol, function.functionKind == .Ordinary || function.functionKind == .Initializer
                 || function.functionKind == .Deinitializer || function.functionKind == .Operator, SilGen.isLowerable(function) {
                 functions.append(FunctionSource(function, none, model))
+            } else if let type = symbol as? NamedTypeSymbol, type.typeKind == .Class {
+                classes.append(type)
             }
         }
 
         for symbol in declared {
             guard let field = symbol as? FieldSymbol else {
                 continue
+            }
+
+            if SilGen.isGlobal(field) {
+                globals.append((field: field, model: model))
             }
 
             for (accessor, isRequirement) in compilation.interfaceAccessors(field) {
@@ -1493,7 +1516,8 @@ public final class SilGen {
         // Compile-time evaluation's generator looks at the gathered
         // declarations alone of the standard library's files it does not
         // check.
-        var owned = ownsOrWhole(tree)
+        // One whose every body is kept has none in a body declared.
+        var owned = ownsOrWhole(tree) && unit?.keeps?(tree) != true
         if evaluation != none {
             owned = !(isUnchecked(tree) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)))
         }
@@ -1551,16 +1575,31 @@ public final class SilGen {
         }
 
         var functions: FunctionSource[] = []
+        var classes: NamedTypeSymbol[] = []
+        var globals: (field: FieldSymbol, model: SemanticModel)[] = []
 
         for tree in compilation.syntaxTrees {
             let model = compilation.getSemanticModel(tree)
             if takesInterface(tree) {
-                addFromInterface(tree, model, &functions)
+                addFromInterface(tree, model, &functions, &classes, &globals)
                 continue
             }
 
             let declared = declarations(tree)
             for declaration in declared {
+                if ClassDeclarationSyntax.cast(declaration) != none, let type = compilation.getDeclaredSymbol(declaration) as? NamedTypeSymbol {
+                    classes.append(type)
+                    continue
+                }
+
+                if FieldDeclarationSyntax.cast(declaration) != none || ConstDeclarationSyntax.cast(declaration) != none {
+                    if let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol, SilGen.isGlobal(field) {
+                        globals.append((field: field, model: model))
+                    }
+
+                    continue
+                }
+
                 if FunctionDeclarationSyntax.cast(declaration) == none && InitDeclarationSyntax.cast(declaration) == none
                     && DeinitDeclarationSyntax.cast(declaration) == none && OperatorDeclarationSyntax.cast(declaration) == none {
                     continue
@@ -1617,9 +1656,9 @@ public final class SilGen {
                     continue
                 }
 
-                // A file lowering does not check names its accessors from
-                // their declarations alone.
-                guard let function = isUnchecked(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node), let field = function.containingSymbol as? FieldSymbol, SilGen.isLowerable(function) else {
+                // A file lowering does not check, or whose every body is
+                // kept, names its accessors from their declarations alone.
+                guard let function = declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node), let field = function.containingSymbol as? FieldSymbol, SilGen.isLowerable(function) else {
                     continue
                 }
 
@@ -1666,7 +1705,7 @@ public final class SilGen {
                         continue
                     }
 
-                    guard let function = isUnchecked(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
+                    guard let function = declares(tree) ? model.getAccessorDeclaration(accessor) : model.getAccessorSymbol(accessor.node) else {
                         continue
                     }
 
@@ -1699,28 +1738,31 @@ public final class SilGen {
             sharing.modify(container, default: [:]) { $0[source.symbol.name, default: 0] += 1 }
         }
 
+        names.reserveCapacity(functions.count)
+        var named: Dictionary<String, FunctionSymbol> = [:]
+        named.reserveCapacity(functions.count)
+        var clashes: Dictionary<String, FunctionSymbol[]> = [:]
+        var owner = OwnerName()
         for source in functions {
             let symbol = source.symbol
+            if names.contains(symbol) {
+                continue
+            }
+
             let overloaded = (sharing[symbol.containingSymbol?.serial ?? 0]?[symbol.name] ?? 0) > 1
-            names[symbol] = SilGen.mangle(symbol, overloaded)
+            let name = SilGen.mangle(symbol, overloaded, &owner)
+            names[symbol] = name
+            let first = named.orInsert(name, symbol)
+            if first !== symbol {
+                clashes.modify(name, default: [first]) { $0.append(symbol) }
+            }
         }
 
         // Overloads with the same parameter types differ in their labels,
         // 'g(a:)' and 'g(b:)': only those get the labels in their names too.
         // A pair that still shares a name is one the binder has reported.
-        var loweredSymbols: FunctionSymbol[] = []
-        var distinct = Set<FunctionSymbol>()
-        for source in functions {
-            if distinct.insert(source.symbol) {
-                loweredSymbols.append(source.symbol)
-            }
-        }
-
-        for clash in groupByName(loweredSymbols) {
-            if clash.count <= 1 {
-                continue
-            }
-
+        for (shared, clash) in clashes {
+            named.remove(shared)
             for symbol in clash {
                 var labels: String[] = []
                 for parameter in symbol.parameters {
@@ -1729,46 +1771,34 @@ public final class SilGen {
 
                 names[symbol] = names[symbol]! + "$by$" + labels.joined(separator: "$")
             }
-        }
 
-        for clash in groupByName(loweredSymbols) {
-            if clash.count <= 1 {
-                continue
+            for same in groupByName(clash) {
+                for i in 1..<same.count {
+                    names[same[i]] = names[same[i]]! + "$\(i)"
+                }
             }
 
-            for i in 1..<clash.count {
-                names[clash[i]] = names[clash[i]]! + "$\(i)"
+            for symbol in clash {
+                named[names[symbol]!] = symbol
             }
         }
+
+        symbolsByName = named
 
         // Which classes something inherits from: their methods dispatch
         // (and, compiled separately, those anything may: isInherited).
-        for tree in compilation.syntaxTrees {
-            var classes: NamedTypeSymbol[] = []
-            if takesInterface(tree) {
-                for declared in compilation.interfaceDeclarations(tree) {
-                    if let type = declared as? NamedTypeSymbol, type.typeKind == .Class {
-                        classes.append(type)
-                    }
-                }
-            } else {
-                for node in declarations(tree) {
-                    if ClassDeclarationSyntax.cast(node) != none, let type = compilation.getDeclaredSymbol(node) as? NamedTypeSymbol {
-                        classes.append(type)
-                    }
-                }
+        for type in classes {
+            guard let superclass = SilGen.superclassOf(type) else {
+                continue
             }
 
-            for type in classes {
-                guard let superclass = SilGen.superclassOf(type) else {
-                    continue
+            var ancestor: NamedTypeSymbol? = superclass
+            while let at = ancestor {
+                if !inherited.insert(at.originalDefinition) {
+                    break
                 }
 
-                var ancestor: NamedTypeSymbol? = superclass
-                while let at = ancestor {
-                    inherited.insert(at.originalDefinition)
-                    ancestor = SilGen.superclassOf(at)
-                }
+                ancestor = SilGen.superclassOf(at)
             }
         }
 
@@ -1791,21 +1821,29 @@ public final class SilGen {
             }
 
             if entry == none {
+                var called: FunctionSymbol? = none
+                var seen: SemanticModel? = none
+                var marks = true
                 for source in functions {
-                    if source.symbol.functionKind == .Ordinary, let main = source.symbol.attribute("main"), !main.fromExtension {
-                        entry = source.symbol
-                        break
+                    let symbol = source.symbol
+                    // Its text says whether a file has an '@main', without
+                    // reading each function's attributes.
+                    if seen !== source.model {
+                        seen = source.model
+                        marks = compilation.isFromInterface(source.model.tree) || source.model.tree.text.contains("@main") || source.model.tree.text.contains("@ ")
                     }
-                }
-            }
 
-            if entry == none {
-                for source in functions {
-                    if source.symbol.name == "main" && source.symbol.containingSymbol is ModuleSymbol {
-                        entry = source.symbol
+                    if marks && symbol.functionKind == .Ordinary, let main = symbol.attribute("main"), !main.fromExtension {
+                        entry = symbol
                         break
                     }
+
+                    if called == none && symbol.name == "main" && symbol.containingSymbol is ModuleSymbol {
+                        called = symbol
+                    }
                 }
+
+                entry = entry ?? called
             }
         }
 
@@ -1824,7 +1862,7 @@ public final class SilGen {
             entryPackage = declared.model.tree.packageName
         }
 
-        declareGlobals(all: all)
+        declareGlobals(globals, all: all)
         entrySymbol = entry
 
         // Compile-time evaluation lowers what it runs, as it needs it.
@@ -1834,12 +1872,24 @@ public final class SilGen {
 
         // What is not generic is lowered as it is; what is, once for each
         // set of type arguments something calls it with.
+        var looked: SemanticModel? = none
+        var owns = true
+        var keepsFile = false
+        var ofLibrary = true
         for source in functions {
             // A Sable.Core '@builtin' naming no builtin has the body each
             // use is lowered to.
             let symbol = source.symbol
             let model = source.model
-            if SilGen.isGeneric(symbol) || SilGen.isCompilerWritten(symbol) {
+            // A file's functions come together.
+            if looked !== model {
+                looked = model
+                owns = ownsOrWhole(model.tree)
+                keepsFile = unit?.keeps?(model.tree) ?? false
+                ofLibrary = CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(model.tree))
+            }
+
+            if SilGen.isGeneric(symbol) || ofLibrary && SilGen.isCompilerWritten(symbol) {
                 continue
             }
 
@@ -1864,12 +1914,22 @@ public final class SilGen {
                 continue
             }
 
-            // Another unit's: declared, or one it copies (isCopied) lowered
-            // here where reached. A library's declared from its interface
-            // gives its SIL instead, which needs no file read
+            // Another unit's: declared once it is named (external) but for
+            // a deinit, which its type is given, or one it copies (isCopied)
+            // lowered here where reached. A library's declared from its
+            // interface gives its SIL instead, which needs no file read
             // (LibraryInterface.linkCopies).
-            if let owner = unit, !owner.owns(model.tree) {
-                declareExternal(source, name)
+            if !owns {
+                // The SIL a library keeps may call its other functions; one
+                // written is asked where it is named (declareExternal).
+                if ofLibrary && SilGen.isNotInlined(symbol) {
+                    silModule.unit?.notInlined.insert(name)
+                }
+
+                if symbol.functionKind == .Deinitializer {
+                    declareExternal(source, name)
+                }
+
                 if SilGen.isCopied(symbol) && !dispatchesFrom(symbol) && !compilation.isFromInterface(model.tree),
                     let type = signatureOf(symbol, source.syntaxOr(compilation.syntaxTrees[0].root), .empty) {
                     deferred[name] = (source: source, type: type)
@@ -1907,7 +1967,7 @@ public final class SilGen {
 
             // A file of a part kept (SilUnit.keeps), or a body kept
             // (SilUnit.keepsBody): declared, not lowered.
-            let keeps = (unit?.keeps?(model.tree) ?? false) || (unit?.keepsBody?(syntax) ?? false)
+            let keeps = keepsFile || (unit?.keepsBody?(syntax) ?? false)
             let before = silModule.functions.count
             requester = name
             // One always inlined is lowered all the same: a part written
@@ -1948,6 +2008,7 @@ public final class SilGen {
 
         // The globals set up on first use, by the unit whose files declare them.
         lowerFirstUseInitialisers()
+        askAgain()
         lowerReached()
 
         // Separately, the globals are set up by the unit the program starts
@@ -1976,6 +2037,11 @@ public final class SilGen {
             lowerReached()
             templateTables()
             lowerReached()
+        }
+
+        // Before the classes' tables: a signature may lay a class out.
+        for name in unit?.elsewhere ?? [] {
+            _ = external(name)
         }
 
         buildVTables()
@@ -2104,6 +2170,15 @@ public final class SilGen {
             return known
         }
 
+        if externalSignatures[name] == none {
+            let half = SilGen.initializerName("")
+            let declared = name.hasSuffix(half) ? String(name.dropLast(half.count)) : name
+            if let symbol = symbolsByName[declared], let source = declarationsBySymbol[symbol], !ownsOrWhole(source.model.tree),
+                !SilGen.isGeneric(symbol) && !SilGen.isCompilerWritten(symbol) && symbol.foreignName == none && symbol.functionKind != .Deinitializer {
+                declareExternal(source, declared)
+            }
+        }
+
         // Not declared yet, perhaps: main may ask for a library function
         // before the library's declarations are gone through.
         guard let signature = externalSignatures[name] else {
@@ -2114,6 +2189,11 @@ public final class SilGen {
         externalTypes[name] = type
         return type
     }
+
+    /// Whether a function is never put in what calls it
+    /// (SilUnitInfo.notInlined).
+    static fn isNotInlined(_ symbol: FunctionSymbol) -> Bool =>
+        !symbol.attributes.isEmpty && (symbol.attribute("vectorised") != none || SilGen.inlineOf(symbol) == .Never)
 
     /// A function another unit lowers, declared here as that unit will
     /// define it — with the side effects lowering it would have had on the
@@ -2138,7 +2218,7 @@ public final class SilGen {
         // As the first loop would: no signature, nothing lowered.
         let at = source.syntaxOr(compilation.syntaxTrees[0].root)
         externalSignatures[name] = [unowned self] { self.signatureOf(symbol, at, .empty) }
-        if symbol.attribute("vectorised") != none || SilGen.inlineOf(symbol) == .Never {
+        if SilGen.isNotInlined(symbol) {
             silModule.unit?.notInlined.insert(name)
         }
 
@@ -2215,6 +2295,10 @@ public final class SilGen {
                     referenced.append(function)
                 }
             }
+        }
+
+        for name in unit?.elsewhere ?? [] where seen.insert(name) {
+            referenced.append(name)
         }
 
         for name in referenced {

@@ -90,6 +90,13 @@ final class UnitPartsContext {
     fn seen(_ unit: String) -> Bool => File.exists(seenPath(unit))
 }
 
+/// A part of an optimised unit (UnitParts.groups): the first of the files
+/// whose functions it has, and those.
+struct UnitGroup {
+    let file: String
+    let functions: SilFunction[]
+}
+
 struct UnitParts {
     /// The format of the keys: bump when what a part is keyed by changes.
     static var version: String => "sable-unit-parts-2"
@@ -104,9 +111,15 @@ struct UnitParts {
     /// '@vectorised' function, whose builds call one another's by names
     /// their module alone has (LlvmEmitterVectorised.sb). 'described': the
     /// parts have debug information, with which no object is made without
-    /// its header, so none depends on what its callees read of one.
-    static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, _ facts: ModuleFacts, described: Bool, jobs: Int) -> UnitPart[] {
-        let (byFile, files) = UnitParts.byFile(silModule)
+    /// its header, so none depends on what its callees read of one, and
+    /// each is keyed by its file's text. 'groups': the parts of an optimised
+    /// unit instead ('groups').
+    static fn plan(_ silModule: SilModule, _ context: UnitPartsContext, _ facts: ModuleFacts, described: Bool, jobs: Int, groups: UnitGroup[] = []) -> UnitPart[] {
+        var (byFile, files) = groups.isEmpty ? UnitParts.byFile(silModule) : (Dictionary<String, SilFunction[]>(), String[]())
+        for group in groups {
+            byFile[group.file] = group.functions
+            files.append(group.file)
+        }
 
         // Each function's print, several at once: the module is only read.
         let functions = silModule.functions
@@ -139,7 +152,7 @@ struct UnitParts {
                 text.append("entry file \(found.sourceFile ?? "")\n")
             }
 
-            if !file.isEmpty, let hash = context.fileHashes[file] {
+            if groups.isEmpty && !file.isEmpty, let hash = context.fileHashes[file] {
                 text.append("file \(hash)\n")
             }
 
@@ -173,15 +186,14 @@ struct UnitParts {
 
             // The types its code names, and those they name; and for the
             // shared part, which writes what the module's own text says,
-            // and every class's description for the debugger
-            // (DebugInfo.begin), those that text names and the classes.
+            // those that text names.
             var named = Set<String>()
             UnitParts.names(text.build(), &named)
             if file.isEmpty {
                 UnitParts.names(types.rest, &named)
             }
 
-            text.append(types.named(named, classes: file.isEmpty))
+            text.append(types.named(named))
             let keyed = text.build()
             var part = UnitPart(file: file, functions: names, key: CacheKey.checksum(keyed))
             if UnitParts.checking {
@@ -298,11 +310,11 @@ struct UnitParts {
     /// instructions and at most 'most' of them, so that LLVM optimises and
     /// generates them side by side, ThinLTO inlining across them at the
     /// link as across units. None, for a unit too small to split. The same
-    /// on every build of the same input; not cached, as the SIL passes
-    /// inline across the unit's files.
-    static fn groups(_ silModule: SilModule, size: Int, most: Int) -> EmitPart[] {
+    /// on every build of the same input. Each is keyed as a dev build's part
+    /// is ('plan'), by its SIL once the passes have run: of a rebuild, those
+    /// the change and what it is inlined into reach are written again.
+    static fn groups(_ silModule: SilModule, size: Int, most: Int) -> UnitGroup[] {
         let (byFile, files) = UnitParts.byFile(silModule)
-        let facts = ModuleFacts(silModule)
         var weights: Int[] = []
         var total = 0
         for file in files {
@@ -323,13 +335,17 @@ struct UnitParts {
             return []
         }
 
-        var parts: EmitPart[] = []
+        var parts: UnitGroup[] = []
         var members: SilFunction[] = []
+        // The shared one's file is the first group's, which has the program's
+        // start, though it may have no function of its own.
         var first = ""
+        var starts = false
         var done = 0
         for i in 0..<files.count {
-            if members.isEmpty {
+            if starts {
                 first = files[i]
+                starts = false
             }
 
             members.append(contentsOf: byFile[files[i]] ?? [])
@@ -337,13 +353,9 @@ struct UnitParts {
             // The cut after the file that reaches the next share of the
             // whole; the last part takes what is left.
             if i == files.count - 1 || (parts.count < count - 1 && done * count >= total * (parts.count + 1)) {
-                var names = Set<String>()
-                for function in members {
-                    names.insert(function.name)
-                }
-
-                parts.append(EmitPart(first, names, copies: Set(UnitParts.copies(silModule, members, names, facts))))
+                parts.append(UnitGroup(file: first, functions: members))
                 members = []
+                starts = true
             }
         }
 
@@ -520,9 +532,9 @@ struct UnitParts {
     /// marker says. Under SABLE_CHECK_PARTS every part is written, kept or
     /// not, and its IR compared with what it was when its object was
     /// compiled ('check'): the problem, where a key missed what the code
-    /// depends on. 'prepared' is told of the module once it is lowered for
+    /// depends on. 'groups': an optimised unit's parts, where it is one's. 'prepared' is told of the module once it is lowered for
     /// the emitter (LlvmEmitter.prepareParts), before it is split.
-    static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none, keepsSil: Bool = false) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
+    static fn emit(_ silModule: SilModule, _ context: UnitPartsContext, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, jobs: Int, timings: BuildTimings?, prepared: ((SilModule) -> ())? = none, keepsSil: Bool = false, groups: UnitGroup[] = []) -> (parts: (part: UnitPart, ir: EmittedIr?)[], problem: String?) {
         var started = BuildTimings.start(timings)
         // What a later build lowers the bodies it keeps of a part written
         // from (KeptParts), and the functions in an order that does not
@@ -532,14 +544,18 @@ struct UnitParts {
             texts = KeptParts.silTexts(silModule)
         }
 
-        LlvmEmitter.prepareParts(silModule)
+        // An optimised unit's is prepared, for its groups to be found.
+        if groups.isEmpty {
+            LlvmEmitter.prepareParts(silModule)
+        }
+
         prepared?(silModule)
         if keepsSil {
             KeptParts.inOrder(silModule)
         }
 
         let facts = ModuleFacts(silModule)
-        let planned = UnitParts.plan(silModule, context, facts, described: debugDirectory != none, jobs: jobs)
+        let planned = UnitParts.plan(silModule, context, facts, described: debugDirectory != none, jobs: jobs, groups: groups)
         BuildTimings.end(timings, "parts: keys", started)
         started = BuildTimings.start(timings)
         defer {
@@ -696,6 +712,11 @@ struct UnitParts {
             _ = try? File.remove(marker)
         })
 
+        // An optimised unit's SIL (KeptParts.keepRaw), a file a part.
+        IncrementalBuild.removeOldest(context.directory, KeptParts.raw, 4096 > 4 * context.fileHashes.count ? 4096 : 4 * context.fileHashes.count, { raw in
+            _ = try? File.remove(raw)
+        })
+
         // The declarations parts' SIL is read with (KeptParts.writeSil): a
         // part whose are gone is lowered again.
         IncrementalBuild.removeOldest(context.directory, ".head", 256, { head in
@@ -715,14 +736,12 @@ struct ModuleTypes {
     let lines: String[]
     let index: Dictionary<String, Int>
     let names: Set<String>[]
-    let classes: Int[]
 
     init(_ silModule: SilModule) {
         let text = TextBuilder()
         var lines: String[] = []
         var index: Dictionary<String, Int> = [:]
         var names: Set<String>[] = []
-        var classes: Int[] = []
         for line in SilPrinter.print(silModule, keepBlockOrder: false, include: { _ in false }).split(separator: '\n') {
             if line.hasPrefix("sil_struct ") || line.hasPrefix("sil_enum ") || line.hasPrefix("sil_class ") {
                 let words = line.split(separator: ' ')
@@ -730,10 +749,6 @@ struct ModuleTypes {
                 var named = Set<String>()
                 UnitParts.names(line, &named)
                 names.append(named)
-                if line.hasPrefix("sil_class ") {
-                    classes.append(lines.count)
-                }
-
                 lines.append(line)
             } else {
                 text.append(line)
@@ -745,21 +760,13 @@ struct ModuleTypes {
         self.lines = lines
         self.index = index
         self.names = names
-        self.classes = classes
     }
 
-    /// The lines of the types named (and of every class, 'classes'), and
-    /// of those they name, in the module's order.
-    fn named(_ named: Set<String>, classes: Bool) -> String {
+    /// The lines of the types named, and of those they name, in an order that does not hang on which types
+    /// the module has besides.
+    fn named(_ named: Set<String>) -> String {
         var kept = Set<Int>()
         var work: Int[] = []
-        if classes {
-            for i in self.classes {
-                kept.insert(i)
-                work.append(i)
-            }
-        }
-
         for name in named {
             if let i = index[name], !kept.contains(i) {
                 kept.insert(i)
@@ -776,9 +783,15 @@ struct ModuleTypes {
             }
         }
 
-        let text = TextBuilder()
+        var printed: String[] = []
         for i in 0..<lines.count where kept.contains(i) {
-            text.append(lines[i])
+            printed.append(lines[i])
+        }
+
+        printed.sort()
+        let text = TextBuilder()
+        for line in printed {
+            text.append(line)
             text.append("\n")
         }
 

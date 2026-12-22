@@ -218,6 +218,10 @@ struct BuildSettings {
     /// or printed IR.
     var splitsOptimised: Bool => optimise && native.lto == .Thin && library == none && !plugin && hotManifest == none && !hotPatch && !printsIr
 
+    /// Whether a unit compiled again keeps the bodies no change reached
+    /// (KeptParts): in parts with debug information, or optimised without.
+    var keepsBodies: Bool => inParts ? debugDirectory != none : splitsOptimised && debugDirectory == none
+
     /// The settings that change a library's compiled code, each
     /// 'name=value': what its build cache entry is keyed by besides its
     /// source, target and compiler.
@@ -661,11 +665,31 @@ struct LoweredUnit {
     /// parts kept (KeptParts).
     var keptParts: Bool = false
 
+    /// Of an optimised unit of which bodies were kept, those that what
+    /// lowering said reached all the same: found before its SIL passes run.
+    var reachedKept: ReachedBody[]? = none
+
+    /// Of an optimised unit, what is kept of its SIL as lowering made it: a
+    /// source file's functions and the hash of their text, and KeptUnit's
+    /// 'head', 'owned', 'copied', 'notInlined' and 'elsewhere'.
+    var raw: (file: String, key: String, functions: String[])[] = []
+    var head: String = ""
+    var owned: String[] = []
+    var copied: String[] = []
+    var notInlined: String[] = []
+    var elsewhere: String[] = []
+
+    /// KeptUnit.flags.
+    var flags: String[] = []
+
     /// Where each function that asked for instances is (KeptUnit.askedAt).
     var askedAt: Dictionary<String, (file: String, line: Int)> = [:]
 
     /// Of each part, the other units' functions it calls (KeptUnit.calls).
     var calls: Dictionary<String, String[]> = [:]
+
+    /// Of each part, the types laid out that it names (KeptUnit.laidOut).
+    var laidOut: Dictionary<String, String[]> = [:]
 
     /// The functions each part has its own copy of (KeptUnit.within).
     var within: String[] = []
@@ -677,6 +701,31 @@ struct LoweredUnit {
     /// The words its instances' code names, and its shared part's
     /// (KeptParts.mentionsOf).
     var mentions: Dictionary<String, String[]> = [:]
+
+    /// Its instances of generic functions (KeptUnit.instances).
+    var instances: Dictionary<String, KeptInstance> = [:]
+
+    /// Takes what the next build keeps of the unit from what was said of
+    /// its module before the SIL passes ran.
+    mutating fn take(_ said: LoweredUnit) {
+        keptParts = said.keptParts
+        reachedKept = said.reachedKept
+        raw = said.raw
+        head = said.head
+        owned = said.owned
+        copied = said.copied
+        notInlined = said.notInlined
+        elsewhere = said.elsewhere
+        flags = said.flags
+        askedAt = said.askedAt
+        calls = said.calls
+        laidOut = said.laidOut
+        instances = said.instances
+        shared = said.shared
+        within = said.within
+        registered = said.registered
+        mentions = said.mentions
+    }
 
     /// What the unit asks of types it does not see (SilUnitInfo.asks).
     var asks: String[] {
@@ -1542,7 +1591,7 @@ struct IncrementalBuild {
             // of each unit compiled in parts before, what a change reached:
             // the rest neither bound, checked nor lowered (KeptParts).
             fronts.namesNow().related = DeclarationFingerprints.related(program)
-            if let context = partsContext, settings.inParts, settings.debugDirectory != none {
+            if let context = partsContext, settings.keepsBodies {
                 let reaching = BuildTimings.start(timings)
                 for k in 0..<own.count {
                     let unit = own[k]
@@ -1552,7 +1601,7 @@ struct IncrementalBuild {
                         continue
                     }
 
-                    let (plan, why) = IncrementalBuild.keptPlan(unit, entry: k == 0, plans[k].files.map { $0.name }, fileHashes[k], objects, frontsDirectory, fronts, context)
+                    let (plan, why) = IncrementalBuild.keptPlan(unit, entry: k == 0, plans[k].files.map { $0.name }, fileHashes[k], objects, frontsDirectory, fronts, context, joins: settings.splitsOptimised)
                     if let made = plan {
                         keeping[unit.name] = made
                     } else if timings != none && GlobalOptions.current.verbosity == .Verbose {
@@ -1771,6 +1820,10 @@ struct IncrementalBuild {
                     }
                 }
 
+                let settles = { (plan: KeptPlan, info: SilUnitInfo) in
+                    fronts.add(unit.name, compilation, unit.trees, roots: info.roots, relied: info.relied, timings, keeping: plan)
+                }
+
                 var lowered = IncrementalBuild.lower(
                     compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
@@ -1778,8 +1831,8 @@ struct IncrementalBuild {
                     leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
                     parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
-                    split: settings.splitsOptimised && !unit.isLibrary && partsContext?.seen(unit.name) == true ? unit.key : none,
-                    kept: keeping[unit.name]
+                    split: settings.splitsOptimised && !unit.isLibrary && partsContext?.seen(unit.name) == true ? partsContext : none,
+                    kept: keeping[unit.name], settles: settles
                 )
                 // Of a unit of which parts were kept, the front record says
                 // whether a body kept is reached by what lowering said now
@@ -1788,7 +1841,7 @@ struct IncrementalBuild {
                 var recorded = false
                 var tries = 0
                 while lowered.keptParts, let plan = keeping[unit.name] {
-                    let reachedKept = fronts.add(unit.name, compilation, unit.trees, roots: lowered.unit?.roots, relied: lowered.unit?.relied, timings, keeping: plan)
+                    let reachedKept = lowered.reachedKept ?? settles(plan, lowered.unit!)
                     if reachedKept.isEmpty {
                         recorded = true
                         plan.count(timings)
@@ -1822,8 +1875,8 @@ struct IncrementalBuild {
                         leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
                         hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised,
                         parts: !settings.inParts || unit.isLibrary || partsContext?.seen(unit.name) != true ? none : partsContext,
-                        split: settings.splitsOptimised && !unit.isLibrary && partsContext?.seen(unit.name) == true ? unit.key : none,
-                        kept: tries > 2 ? none : plan
+                        split: settings.splitsOptimised && !unit.isLibrary && partsContext?.seen(unit.name) == true ? partsContext : none,
+                        kept: tries > 2 ? none : plan, settles: settles
                     )
                 }
 
@@ -1838,14 +1891,14 @@ struct IncrementalBuild {
                         }
                     }
 
-                    var byFile = warnedOf(unit, bound)
+                    var boundWarnings = warnedOf(unit, bound)
                     for tree in unit.trees {
                         if !bound.contains(tree) {
-                            byFile[tree.path] = plan.record.warnings[tree.path]
+                            boundWarnings[tree.path] = plan.record.warnings[tree.path]
                         }
                     }
 
-                    fileWarnings[unit.name] = byFile
+                    fileWarnings[unit.name] = boundWarnings
                 }
 
                 // A unit that reads a type's fields where the program's files
@@ -1956,6 +2009,10 @@ struct IncrementalBuild {
                     _ = try? File.write(unit.asksPath, lowered.asks.map({ $0 + "\n" }).joined())
                     _ = try? File.write(unit.rootsPath, roots)
                     _ = try? File.write(unit.reliedPath, IncrementalBuild.rootLines(lowered.unit?.relied))
+                    if !lowered.raw.isEmpty || settings.inParts && settings.keepsBodies && !lowered.parts.isEmpty {
+                        IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, types.concrete.union(types.generic).union(types.abstracted), fronts)
+                    }
+
                     _ = try? File.remove(unit.reliedPath + ".stale")
                     if entry {
                         _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own, plans, standard))
@@ -1977,9 +2034,6 @@ struct IncrementalBuild {
                         _ = try? File.remove(path)
                         _ = try? File.write(unit.partsPath, keys.map({ $0 + "\n" }).joined())
                         unit.partObjects = paths
-                        if settings.inParts && settings.debugDirectory != none {
-                            IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, name), unit, fileHash, lowered.keptParts ? keeping[name] : none, fileWarnings[name] ?? [:], warningStarts[name] ?? [:], lowered, types.concrete.union(types.generic).union(types.abstracted), fronts)
-                        }
                     } else {
                         _ = try? File.remove(unit.partsPath)
                         unit.partObjects = none
@@ -2787,7 +2841,8 @@ struct IncrementalBuild {
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[] = [], named: NamedInstances[] = [],
         written: ProgramSources? = none,
         leads: Bool = false, libraries: LibraryInterface[] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false,
-        promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: String? = none, kept: KeptPlan? = none
+        promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: UnitPartsContext? = none, kept: KeptPlan? = none,
+        settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none
     ) -> LoweredUnit {
         // Only the files a change reached (KeptParts): as before where what
         // that lowers is not what the parts kept lack.
@@ -2805,24 +2860,60 @@ struct IncrementalBuild {
             plan.release(compilation, trees)
         }
 
+        // Of an optimised unit, the bodies reached lowered and the rest's
+        // SIL as the last build's lowering made it: the whole unit, for its
+        // passes.
+        var whole: (silModule: SilModule, unit: SilUnit, said: LoweredUnit)? = none
+        if let plan = kept, let context = split {
+            let (made, why) = IncrementalBuild.join(compilation, index, trees, settings, timings, sees: sees, asked: asked, named: named, written: written, promised: promised, context, plan)
+            if let joined = made {
+                if !joined.said.errors.isEmpty {
+                    return joined.said
+                }
+
+                if let settled = settles {
+                    var early = joined.said
+                    early.unit = joined.silModule.unit
+                    let reached = settled(plan, joined.silModule.unit!)
+                    early.reachedKept = reached
+                    if !reached.isEmpty {
+                        return early
+                    }
+
+                    whole = (silModule: joined.silModule, unit: joined.unit, said: early)
+                } else {
+                    whole = joined
+                }
+            } else {
+                timings?.count("units whose parts were not kept")
+                if timings != none && GlobalOptions.current.verbosity == .Verbose {
+                    timings?.count("parts not kept: \(why)")
+                }
+
+                plan.release(compilation, trees)
+            }
+        }
+
         var owned = Set<SourceFile>()
         for tree in trees {
             owned.insert(tree)
         }
 
         var started = BuildTimings.start(timings)
-        let unit = SilUnit({ tree in owned.contains(tree) })
+        let unit = whole?.unit ?? SilUnit({ tree in owned.contains(tree) })
         unit.compilesGenerics = library
         unit.sees = sees
         unit.asked = asked
         unit.named = named
         unit.promised = promised
+        unit.saysOrigins = parts != none || split != none
 
         if let sources = written {
             unit.source = { tree in sources.writtenOf(tree) }
         }
 
-        let (silModule, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
+        let nothing: (diagnostic: SableDiagnostic, tree: SourceFile?)[] = []
+        let (silModule, lowering) = whole.map({ (silModule: $0.silModule, diagnostics: nothing) }) ?? SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
         let readsFields = silModule.readsFields
         if settings.fieldDescriptors {
             silModule.fieldDescriptors = true
@@ -2831,6 +2922,14 @@ struct IncrementalBuild {
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
+        // What the next build keeps of an optimised unit's bodies.
+        var said = whole?.said ?? LoweredUnit(none, "", [])
+        if let context = split, settings.keepsBodies, whole == none, lowering.isEmpty, silModule.profileSites == none {
+            KeptParts.inAnyOrder(silModule)
+            KeptParts.keepRaw(silModule, none, context.directory, &said)
+            IncrementalBuild.record(silModule, none, &said)
+        }
+
         // A library's interface keeps the SIL other units may copy.
         let sil = library && lowering.isEmpty ? LibraryInterface.inlinableSil(silModule, silModule.unit!) : none
         let copies = library && lowering.isEmpty ? LibraryInterface.copiesSil(silModule, silModule.unit!) : ""
@@ -2851,13 +2950,18 @@ struct IncrementalBuild {
             }
         }
 
+        if split != none {
+            KeptParts.inAnyOrder(silModule)
+        }
+
         silModule.checkExclusivity = settings.exclusivity
         silModule.checkArc = settings.arcChecks
         if !settings.overflowChecks {
             WrappingArithmetic.apply(silModule)
         }
 
-        BuildTimings.end(timings, "sil", started)
+        BuildTimings.end(timings, whole == none ? "sil" : "sil: libraries' code copied", started)
+        let foreignCalls = parts == none ? [:] : KeptParts.callsOf(silModule)
 
         if !lowering.isEmpty {
             var errors: String[] = []
@@ -2928,26 +3032,23 @@ struct IncrementalBuild {
             }
 
             shared = KeptParts.sharedPrints(silModule)
-        } else if let key = split, silModule.unit != none, silModule.profileSites == none, debugDirectory == none {
+        } else if let context = split, silModule.unit != none, silModule.profileSites == none, debugDirectory == none {
             // Optimised, in parts LLVM optimises side by side (UnitParts.groups),
             // or whole where the unit is too small to split.
-            started = BuildTimings.start(timings)
             LlvmEmitter.prepareParts(silModule)
             let groups = UnitParts.groups(silModule, size: UnitParts.optimisedSize, most: UnitParts.optimisedMost)
-            let facts = ModuleFacts(silModule)
-            for i in 0..<groups.count {
-                let group = groups[i]
-                let emitted = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimised: true, sources: none, part: group, facts: facts)
-                inParts.append((part: UnitPart(file: group.file, functions: [], key: "\(key)-\(i)"), ir: emitted))
-            }
-
             if groups.isEmpty {
+                started = BuildTimings.start(timings)
                 ir = LlvmEmitter.emitUnit(silModule, debugDirectory: none, target: target, optimised: true, sources: none)
+                BuildTimings.end(timings, "emit", started)
             } else {
-                timings?.count("parts emitted", by: groups.count)
-            }
+                let (emitted, problem) = UnitParts.emit(silModule, context, debugDirectory: none, target: target, optimised: true, sources: none, jobs: jobs, timings: timings, groups: groups)
+                if let wrong = problem {
+                    return LoweredUnit(none, "", ["internal error: \(wrong)"])
+                }
 
-            BuildTimings.end(timings, "emit", started)
+                inParts = emitted
+            }
         } else {
             started = BuildTimings.start(timings)
             ir = LlvmEmitter.emitUnit(silModule, debugDirectory: debugDirectory, target: target, optimised: settings.optimise, sources: embedded)
@@ -2976,13 +3077,15 @@ struct IncrementalBuild {
         }
 
         var lowered = LoweredUnit(ir, abi.joined(separator: "\n"), [])
-        lowered.askedAt = KeptParts.askedAt(silModule, none)
-        lowered.calls = KeptParts.callsOf(silModule)
+        if split != none {
+            lowered.take(said)
+        } else if parts != none {
+            IncrementalBuild.record(silModule, none, &lowered)
+            lowered.calls = foreignCalls
+            lowered.shared = shared
+        }
+
         lowered.parts = inParts
-        lowered.shared = shared
-        lowered.within = KeptParts.withinParts(silModule, none)
-        lowered.registered = LlvmEmitter.registered(silModule)
-        lowered.mentions = inParts.isEmpty ? [:] : KeptParts.mentionsOf(silModule, none)
         lowered.wholeKeys = wholeKeys
         lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder
@@ -2990,6 +3093,27 @@ struct IncrementalBuild {
         lowered.copies = copies
         lowered.unit = silModule.unit
         return lowered
+    }
+
+    /// What the next build keeps the bodies of a unit by (KeptUnit), of its
+    /// module lowered: whole, or of 'plan', with what is kept in place.
+    static fn record(_ silModule: SilModule, _ plan: KeptPlan?, _ lowered: inout LoweredUnit) {
+        lowered.askedAt = KeptParts.askedAt(silModule, plan?.record)
+        lowered.calls = KeptParts.callsOf(silModule)
+        lowered.laidOut = KeptParts.laidOutOf(silModule, plan)
+        lowered.instances = KeptParts.instancesOf(silModule, plan)
+        lowered.shared = KeptParts.sharedPrints(silModule)
+        lowered.within = KeptParts.withinParts(silModule, plan)
+        lowered.registered = LlvmEmitter.registered(silModule)
+        lowered.mentions = KeptParts.mentionsOf(silModule, plan)
+        lowered.flags = []
+        if silModule.opensErrors {
+            lowered.flags.append("opens")
+        }
+
+        if silModule.holdsErrors {
+            lowered.flags.append("holds")
+        }
     }
 
     /// Whether the program may read a type's fields from its metadata

@@ -1721,3 +1721,1040 @@ struct Place {
 }
 
 fn place(_ i: Int) -> Place => Place { at: i }
+//=== a-generics-body-changed-lowers-its-instances-and-not-what-asks-for-them
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// A generic function's body changed: its instances are lowered again,
+// asked for as what asks for them had them, and what asks through another
+// generic function, 'pair', which names none of it, stays kept with its part
+// (#1406). Then with a line above, and an instance more.
+sable build --timings | grep units compiled|^note
+$ {python} -I -c "import glob; [open(f, 'a', encoding='utf-8', newline='').write(chr(10)) for f in sorted(glob.glob('words/src/*.sb'))]"
+sable build --timings | grep units compiled|^note
+copy edits/inner.sb words/src/inner.sb
+sable -v build --timings | grep bodies checked|bodies kept|reached:|reached file:|not kept|^note|^error
+$ target/dev/app
+copy edits/inner-again.sb words/src/inner.sb
+sable -v build --timings | grep bodies checked|bodies kept|reached:|reached file:|not kept|^note|^error
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- src/main.sb
+module App
+
+import Words
+
+fn main() {
+    print("\(pair()) \(single()) \(length()) \(plain())")
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- words/src/inner.sb
+module Words
+
+fn inner<T>(_ value: T) -> String {
+    return "\(value)\(value)"
+}
+//--- words/src/outer.sb
+module Words
+
+fn outer<T>(_ value: T) -> String {
+    return inner(value) + inner([value])
+}
+//--- words/src/uses.sb
+module Words
+
+public fn pair() -> String {
+    let made = [1, 2].map({ outer($0) })
+    return made[0] + made[1]
+}
+
+public fn single() -> String {
+    return outer("one")
+}
+
+public fn length() -> Int {
+    return 3
+}
+//--- words/src/plain.sb
+module Words
+
+public fn plain() -> Int {
+    return 7
+}
+
+public fn more() -> Int {
+    return 8
+}
+//--- edits/inner.sb
+module Words
+
+fn inner<T>(_ value: T) -> String {
+    return "\(value)-\(value)"
+}
+//--- edits/inner-again.sb
+module Words
+
+// A line more.
+
+fn inner<T>(_ value: T) -> String {
+    let all = [value, value]
+    return "\(all.count) \(all)"
+}
+//=== what-a-body-no-longer-calls-is-not-relied-on
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// What a unit takes of another's functions is what its bodies call now, the
+// kept ones and those lowered (#1406): a body that calls 'twice' no more
+// leaves nothing of it in the unit's '.relied', which the check has equal to
+// the whole unit's.
+sable build --timings | grep units compiled|^note
+$ {python} -I -c "import glob; [open(f, 'a', encoding='utf-8', newline='').write(chr(10)) for f in ['src/main.sb', 'src/more.sb']]"
+sable build --timings | grep units compiled|^note
+$ {python} -I relied.py
+copy edits/main.sb src/main.sb
+sable -v build --timings | grep units compiled|bodies kept|not kept|^note|^error
+$ {python} -I relied.py
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Words
+
+fn first() -> Int {
+    return twice { 21 }
+}
+
+fn other() -> Int {
+    return 2
+}
+
+fn main() {
+    print("\(first()) \(other()) \(more())")
+}
+//--- src/more.sb
+module App
+
+fn more() -> Int {
+    return 1
+}
+//--- words/src/words.sb
+module Words
+
+unsafe var stashed: (() -> Int)[] = []
+
+public fn twice(_ f: @escaping () -> Int) -> Int {
+    unsafe { stashed.append(f) }
+    return f() + f()
+}
+//--- edits/main.sb
+module App
+
+import Words
+
+fn first() -> Int {
+    return 43
+}
+
+fn other() -> Int {
+    return 2
+}
+
+fn main() {
+    print("\(first()) \(other()) \(more())")
+}
+//--- relied.py
+import glob, os
+
+newest = max(glob.glob("target/dev/cache/objects/*.relied"), key=os.path.getmtime)
+print("twice" in open(newest, encoding="utf-8").read())
+//=== a-release-rebuild-lowers-only-the-body-changed
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_OPTIMISED_PART_SIZE=1 SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// An optimised unit compiled again keeps the bodies no change reached too,
+// their SIL as lowering made it, before the passes (#1406): the body changed
+// is checked and lowered, the rest read back, the passes run on the unit
+// whole, and of its parts those the change and what it is inlined into reach
+// are written and compiled. SABLE_CHECK_FRONT compares the module with the
+// unit lowered whole.
+sable build --release --timings | grep units compiled|^note
+$ target/release/app
+$ {python} -I -c "import glob; [open(f, 'a', encoding='utf-8', newline='').write(chr(10)) for f in sorted(glob.glob('words/src/*.sb'))]"
+sable build --release --timings | grep units compiled|bodies|^note
+copy edits/plain.sb words/src/plain.sb
+sable -v build --release --timings | grep units compiled|bodies|parts emitted|parts reused|reached:|reached file:|not kept|kept none|^note|^error
+$ target/release/app
+copy edits/shapes.sb words/src/shapes.sb
+sable -v build --release --timings | grep units compiled|bodies|reached:|reached file:|not kept|kept none|^note|^error
+$ target/release/app
+copy edits/box.sb words/src/box.sb
+sable -v build --release --timings | grep units compiled|bodies|reached:|reached file:|not kept|kept none|^note|^error
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Words
+
+fn main() {
+    print("\(pair()) \(single()) \(length()) \(plain()) \(shapes()) \(names()) \(caught())")
+}
+//--- words/src/box.sb
+module Words
+
+public struct Box<T> {
+    public let value: T
+
+    public init(_ value: T) {
+        self.value = value
+    }
+
+    public fn twice() -> String {
+        return "\(value)\(value)"
+    }
+
+    public fn once() -> String {
+        return "\(value)"
+    }
+}
+//--- words/src/plain.sb
+module Words
+
+public fn length() -> Int {
+    return 3
+}
+
+public fn plain() -> Int {
+    return 7
+}
+//--- words/src/shapes.sb
+module Words
+
+public protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    let side: Int
+
+    fn area() -> Int => side * side
+}
+
+open class Named {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    fn shown() -> String => name
+}
+
+final class Loud: Named {
+    override fn shown() -> String => name + "!"
+}
+
+public fn shapes() -> Int {
+    let all: (any Shape)[] = [Square { side: 2 }, Square { side: 3 }]
+    return all.map({ $0.area() }).reduce(0, { $0 + $1 })
+}
+
+public fn names() -> String {
+    let all: Named[] = [Named("a"), Loud("b")]
+    var text = ""
+    for one in all {
+        text += one.shown()
+    }
+
+    return text
+}
+
+public fn failing(_ n: Int) throws -> Int {
+    if n > 1 {
+        throw Failed { n: n }
+    }
+
+    return n
+}
+
+struct Failed: Error {
+    let n: Int
+}
+
+public fn caught() -> String {
+    do {
+        return "\(try failing(3))"
+    } catch {
+        return "caught \(error)"
+    }
+}
+//--- words/src/uses.sb
+module Words
+
+public fn pair() -> String {
+    let made = [1, 2].map({ Box($0).twice() })
+    return made[0] + made[1]
+}
+
+public fn single() -> String {
+    return Box("one").once()
+}
+
+fn unused() -> Int {
+    return 7
+}
+//--- edits/plain.sb
+module Words
+
+public fn length() -> Int {
+    return 30
+}
+
+public fn plain() -> Int {
+    return 7
+}
+//--- edits/shapes.sb
+module Words
+
+public protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    let side: Int
+
+    fn area() -> Int => side * side
+}
+
+open class Named {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    fn shown() -> String => name
+}
+
+final class Loud: Named {
+    override fn shown() -> String => name + "!"
+}
+
+public fn shapes() -> Int {
+    let all: (any Shape)[] = [Square { side: 2 }, Square { side: 4 }]
+    return all.map({ $0.area() }).reduce(0, { $0 + $1 })
+}
+
+public fn names() -> String {
+    let all: Named[] = [Named("a"), Loud("b")]
+    var text = ""
+    for one in all {
+        text += one.shown()
+    }
+
+    return text
+}
+
+public fn failing(_ n: Int) throws -> Int {
+    if n > 1 {
+        throw Failed { n: n }
+    }
+
+    return n
+}
+
+struct Failed: Error {
+    let n: Int
+}
+
+public fn caught() -> String {
+    do {
+        return "\(try failing(3))"
+    } catch {
+        return "caught \(error)"
+    }
+}
+//--- edits/box.sb
+module Words
+
+public struct Box<T> {
+    public let value: T
+
+    public init(_ value: T) {
+        self.value = value
+    }
+
+    public fn twice() -> String {
+        return "\(value)-\(value)"
+    }
+
+    public fn once() -> String {
+        return "\(value)"
+    }
+}
+//=== a-release-build-from-bodies-kept-is-the-program-a-clean-build-makes
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_OPTIMISED_PART_SIZE=1 SABLE_CHECK_PARTS=1
+//@ timeout: 900
+// The parts of an optimised unit built with bodies kept (#1406) are those of
+// the same unit lowered whole: with what kept its bodies gone, the unit
+// compiled again reuses every one. A part kept has the IR it was compiled
+// from (SABLE_CHECK_PARTS).
+sable build --release --timings | grep units compiled|^note
+$ {python} -I -c "import glob; [open(f, 'a', encoding='utf-8', newline='').write(chr(10)) for f in sorted(glob.glob('words/src/*.sb'))]"
+sable build --release --timings | grep units compiled|^note
+copy edits/shapes.sb words/src/shapes.sb
+sable -v build --release --timings | grep units compiled|bodies kept|not kept|kept none|^note|^error
+$ {python} -I -c "import glob, os; [os.remove(f) for f in glob.glob('target/release/cache/fronts/*') + glob.glob('target/release/cache/objects/*.parts') + glob.glob('target/release/app') + glob.glob('target/release/app.exe')]"
+sable -v build --release --timings | grep units compiled|bodies kept|parts emitted|parts reused|^note|^error
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Words
+
+fn main() {
+    print("\(pair()) \(single()) \(length()) \(plain()) \(shapes()) \(names()) \(caught())")
+}
+//--- words/src/box.sb
+module Words
+
+public struct Box<T> {
+    public let value: T
+
+    public init(_ value: T) {
+        self.value = value
+    }
+
+    public fn twice() -> String {
+        return "\(value)\(value)"
+    }
+
+    public fn once() -> String {
+        return "\(value)"
+    }
+}
+//--- words/src/plain.sb
+module Words
+
+public fn length() -> Int {
+    return 3
+}
+
+public fn plain() -> Int {
+    return 7
+}
+//--- words/src/shapes.sb
+module Words
+
+public protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    let side: Int
+
+    fn area() -> Int => side * side
+}
+
+open class Named {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    fn shown() -> String => name
+}
+
+final class Loud: Named {
+    override fn shown() -> String => name + "!"
+}
+
+public fn shapes() -> Int {
+    let all: (any Shape)[] = [Square { side: 2 }, Square { side: 3 }]
+    return all.map({ $0.area() }).reduce(0, { $0 + $1 })
+}
+
+public fn names() -> String {
+    let all: Named[] = [Named("a"), Loud("b")]
+    var text = ""
+    for one in all {
+        text += one.shown()
+    }
+
+    return text
+}
+
+public fn failing(_ n: Int) throws -> Int {
+    if n > 1 {
+        throw Failed { n: n }
+    }
+
+    return n
+}
+
+struct Failed: Error {
+    let n: Int
+}
+
+public fn caught() -> String {
+    do {
+        return "\(try failing(3))"
+    } catch {
+        return "caught \(error)"
+    }
+}
+//--- words/src/uses.sb
+module Words
+
+public fn pair() -> String {
+    let made = [1, 2].map({ Box($0).twice() })
+    return made[0] + made[1]
+}
+
+public fn single() -> String {
+    return Box("one").once()
+}
+
+fn unused() -> Int {
+    return 7
+}
+//--- edits/shapes.sb
+module Words
+
+public protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    let side: Int
+
+    fn area() -> Int => side * side
+}
+
+open class Named {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    fn shown() -> String => name
+}
+
+final class Loud: Named {
+    override fn shown() -> String => name + "!"
+}
+
+public fn shapes() -> Int {
+    let all: (any Shape)[] = [Square { side: 2 }, Square { side: 4 }]
+    return all.map({ $0.area() }).reduce(0, { $0 + $1 })
+}
+
+public fn names() -> String {
+    let all: Named[] = [Named("a"), Loud("b")]
+    var text = ""
+    for one in all {
+        text += one.shown()
+    }
+
+    return text
+}
+
+public fn failing(_ n: Int) throws -> Int {
+    if n > 1 {
+        throw Failed { n: n }
+    }
+
+    return n
+}
+
+struct Failed: Error {
+    let n: Int
+}
+
+public fn caught() -> String {
+    do {
+        return "\(try failing(3))"
+    } catch {
+        return "caught \(error)"
+    }
+}
+//=== a-release-rebuild-has-what-the-body-changed-asks-for-now
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_OPTIMISED_PART_SIZE=1 SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// Of an optimised unit, a body lowered now may ask for an instance of a
+// generic function of a file kept, or name the last use of a global gone
+// from the shared part; and a body kept uses a class of another unit, whose
+// methods no code lowered now names (#1406). None has the unit lowered whole.
+sable build --release --timings | grep units compiled|^note
+$ {python} -I -c "import glob; [open(f, 'a', encoding='utf-8', newline='').write(chr(10)) for f in sorted(glob.glob('words/src/*.sb') + glob.glob('src/*.sb'))]"
+sable build --release --timings | grep units compiled|^note
+$ target/release/app
+copy edits/uses.sb words/src/uses.sb
+sable -v build --release --timings | grep units compiled|bodies kept|not kept|kept none|^note|^error
+$ target/release/app
+copy edits/table.sb words/src/table.sb
+sable -v build --release --timings | grep units compiled|bodies kept|not kept|kept none|^note|^error
+$ target/release/app
+copy edits/main.sb src/main.sb
+sable -v build --release --timings | grep units compiled|bodies kept|not kept|kept none|^note|^error
+$ target/release/app
+copy edits/uses-again.sb words/src/uses.sb
+sable -v build --release --timings | grep units compiled|bodies kept|not kept|kept none|^note|^error
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+import Words
+
+fn main() {
+    print("\(uses()) \(total(1)) \(shown())")
+}
+//--- src/shown.sb
+module App
+
+import Words
+
+fn shown() -> String {
+    let all: Named[] = [Named("a"), Loud("b")]
+    var text = ""
+    for one in all {
+        text += one.shown()
+    }
+
+    return text
+}
+//--- words/src/box.sb
+module Words
+
+struct Box<T> {
+    let value: T
+
+    init(_ value: T) {
+        self.value = value
+    }
+
+    fn twice() -> String {
+        return "\(value)\(value)"
+    }
+}
+//--- words/src/named.sb
+module Words
+
+public class Named {
+    let name: String
+
+    public init(_ name: String) {
+        self.name = name
+    }
+
+    public fn shown() -> String => name
+}
+
+public final class Loud: Named {
+    public init(_ name: String) {
+        super.init(name)
+    }
+
+    public override fn shown() -> String => name + "!"
+}
+//--- words/src/table.sb
+module Words
+
+let table: Int[] = [1, 2, 3]
+
+public fn total(_ by: Int) -> Int {
+    var sum = by
+    for one in table {
+        sum += one
+    }
+
+    return sum
+}
+//--- words/src/uses.sb
+module Words
+
+public fn uses() -> String {
+    return Box(1).twice()
+}
+//--- edits/uses.sb
+module Words
+
+public fn uses() -> String {
+    return Box(1).twice() + Box("one").twice()
+}
+//--- edits/uses-again.sb
+module Words
+
+public fn uses() -> String {
+    return Box("one").twice()
+}
+//--- edits/table.sb
+module Words
+
+public fn total(_ by: Int) -> Int {
+    return by + 60
+}
+//--- edits/main.sb
+module App
+
+import Words
+
+fn main() {
+    print("\(uses()) \(total(2)) \(shown())")
+}
+//=== a-default-given-in-another-file-is-kept-with-the-body-that-takes-it
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// A closure that is a parameter's default, which another file writes, is
+// lowered with each body that takes it, at the line of the call: where a line
+// above the body moves it, or another body of its file changes, it is kept
+// with it (#1406).
+sable build --timings | grep units compiled|^note
+$ {python} -I -c "open('src/main.sb', 'a', encoding='utf-8', newline='').write(chr(10))"
+sable build --timings | grep units compiled|^note
+copy edits/main.sb src/main.sb
+sable -v build --timings | grep bodies checked|bodies kept|not kept|^note|^error
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/count.sb
+module App
+
+// Where the default is written:
+// far below any body
+// of the file
+// that takes it,
+// and not
+// in it
+// at all.
+//
+//
+//
+//
+//
+//
+//
+//
+//
+//
+fn counted(
+    _ all: Int[],
+    _ keep: (Int) -> Bool = { _ in true }
+) -> Int {
+    return all.filter(keep).count
+}
+//--- src/main.sb
+module App
+
+fn taking() -> Int {
+    return counted([1, 2, 3])
+}
+
+fn other() -> Int {
+    return 1
+}
+
+fn main() {
+    print("\(taking()) \(other())")
+}
+//--- edits/main.sb
+module App
+
+fn other() -> Int {
+    return 2
+}
+
+fn taking() -> Int {
+    return counted([1, 2, 3])
+}
+
+fn main() {
+    print("\(taking()) \(other())")
+}
+//=== an-instances-closure-two-units-make-is-neithers-alone
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// A library and the program each make the same instance of a generic
+// function, whose closure the linker keeps one of: a build that puts the
+// instance kept back for a body lowered again does not take the closure for
+// the unit's alone, which the two units would both define (#1406).
+sable build --release --timings | grep units compiled|^note
+$ {python} -I -c "[open(f, 'a', encoding='utf-8', newline='').write(chr(10)) for f in ['src/main.sb', 'words/src/made.sb', 'words/src/words.sb']]"
+sable build --release --timings | grep units compiled|^note
+copy edits/words.sb words/src/words.sb
+copy edits/main.sb src/main.sb
+sable -v build --release --timings | grep units compiled|bodies checked|bodies kept|kept none|not kept|^note|^error
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- words/src/made.sb
+module Words
+
+@inline(never)
+public fn doubled<T>(_ change: @escaping (T) -> T) -> (T) -> T {
+    return { one in change(change(one)) }
+}
+
+@inline(never)
+public fn all<T>(_ value: T, _ change: (T) -> T) -> T[] {
+    return [change(value), value]
+}
+//--- words/src/words.sb
+module Words
+
+@inline(never)
+public fn first(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one + 1 }))[0]
+}
+
+@inline(never)
+public fn second(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 5 }))[0]
+}
+
+@inline(never)
+public fn third(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 7 }))[0]
+}
+
+@inline(never)
+public fn fourth(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 9 }))[0]
+}
+//--- src/main.sb
+module App
+
+import Words
+
+@inline(never)
+fn own(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one + 2 }))[0]
+}
+
+@inline(never)
+fn other(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 3 }))[0]
+}
+
+@inline(never)
+fn another(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 11 }))[0]
+}
+
+@inline(never)
+fn last(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 13 }))[0]
+}
+
+fn main() {
+    print("\(first(1)) \(second(1)) \(third(1)) \(fourth(1))")
+    print("\(own(1)) \(other(1)) \(another(1)) \(last(1))")
+}
+//--- edits/words.sb
+module Words
+
+@inline(never)
+public fn first(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one + 10 }))[0]
+}
+
+@inline(never)
+public fn second(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 5 }))[0]
+}
+
+@inline(never)
+public fn third(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 7 }))[0]
+}
+
+@inline(never)
+public fn fourth(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 9 }))[0]
+}
+//--- edits/main.sb
+module App
+
+import Words
+
+@inline(never)
+fn own(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one + 20 }))[0]
+}
+
+@inline(never)
+fn other(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 3 }))[0]
+}
+
+@inline(never)
+fn another(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 11 }))[0]
+}
+
+@inline(never)
+fn last(_ n: Int) -> Int {
+    return all(n, doubled({ (one: Int) -> Int in one * 13 }))[0]
+}
+
+fn main() {
+    print("\(first(1)) \(second(1)) \(third(1)) \(fourth(1))")
+    print("\(own(1)) \(other(1)) \(another(1)) \(last(1))")
+}
+//=== what-an-extension-gives-a-library-type-other-units-call
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_FRONT=1
+//@ timeout: 900
+// A program that extends the standard library's types takes the library from
+// its symbols as any other does, and each of its units knows the members the
+// others' extensions give those types (#1406).
+sable build --timings | grep units compiled|^note|^error
+$ target/dev/app
+copy edits/main.sb src/main.sb
+sable build --timings | grep units compiled|^note|^error
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- words/src/words.sb
+module Words
+
+public protocol Named {
+    fn named() -> String
+}
+
+extension String {
+    public var shouted: String => self + "!"
+    public fn times(_ n: Int) -> String => (0..<n).map({ _ in self }).joined(separator: "")
+    public static fn blank() -> String => "_"
+}
+
+extension Int: Named {
+    public fn named() -> String => "int \(self)"
+}
+
+extension Int[] {
+    public var total: Int => reduce(0, { $0 + $1 })
+}
+
+extension Int? {
+    public var orZero: Int => self ?? 0
+}
+
+extension Collection where Element == Int {
+    public fn highest() -> Int {
+        var most = 0
+        for one in self {
+            most = one > most ? one : most
+        }
+
+        return most
+    }
+}
+//--- src/main.sb
+module App
+
+import Words
+
+fn told(_ named: any Named) -> String => named.named()
+
+fn main() {
+    let given: Int? = none
+    print("\("a".shouted) \("b".times(2)) \(String.blank()) \(told(3)) \([1, 2].total) \(given.orZero) \([4, 5].highest())")
+}
+//--- edits/main.sb
+module App
+
+import Words
+
+fn told(_ named: any Named) -> String => named.named()
+
+fn main() {
+    let given: Int? = 7
+    print("\("c".shouted) \("d".times(3)) \(String.blank()) \(told(4)) \([1, 3].total) \(given.orZero) \([4, 6].highest())")
+}

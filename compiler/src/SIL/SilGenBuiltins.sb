@@ -25,9 +25,16 @@ import Sable.Collections
 import Sable.Syntax
 
 extension SilGen {
-    /// Checks every '@builtin' declaration against the builtin it names.
+    /// Checks every '@builtin' declaration against the builtin it names: a
+    /// unit's, those of its own files alone, as another unit's lowering
+    /// checks its own; what a use of one of those needs is found where it is
+    /// used (knowBuiltin). Only the standard library declares any.
     fn checkBuiltins() {
         for tree in compilation.syntaxTrees {
+            if knowsBuiltinsLater && (!ownsOrWhole(tree) || !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree))) {
+                continue
+            }
+
             if takesInterface(tree) {
                 for declared in compilation.interfaceDeclarations(tree) {
                     checkFromInterface(declared)
@@ -76,6 +83,23 @@ extension SilGen {
                 }
             }
         }
+    }
+
+    /// Whether the '@builtin's of other units' files are looked at only
+    /// where they are used.
+    var knowsBuiltinsLater: Bool => unit != none && evaluation == none
+
+    /// What a use of a '@builtin' of another unit's needs known of it
+    /// (soundBuiltins, builtinFamilies), found the first time it is used.
+    /// What is wrong with it is its own unit's to report.
+    fn knowBuiltin(_ symbol: Symbol) {
+        if !knowsBuiltinsLater || soundBuiltins.contains(symbol) || !builtinsAsked.insert(symbol) {
+            return
+        }
+
+        let before = diagnosticBag.items.count
+        checkFromInterface(symbol)
+        diagnosticBag.items.removeLast(diagnosticBag.items.count - before)
     }
 
     /// The same check, of a declaration of a library taken from its
@@ -461,6 +485,7 @@ extension FunctionLowering {
     /// this use, or none — reported — when there is none: the type is not
     /// one of those the family was checked for.
     fn familyBuiltin(_ member: Symbol, _ family: String, _ selfType: TypeSymbol?, _ at: BoundNode) -> String? {
+        generator.knowBuiltin(member)
         if let given = selfType, let loweredType = generator.lower(sub(given)), let verified = generator.builtinFamilies[member], verified.contains(loweredType) {
             return SilGen.familyMember(family, loweredType)
         }
@@ -515,6 +540,7 @@ extension FunctionLowering {
     /// A call to a '@builtin' function: the builtin, on the borrowed
     /// receiver and arguments.
     fn builtinCall(_ call: BoundCall, _ callee: FunctionSymbol) -> SilValue? {
+        generator.knowBuiltin(callee)
         if generator.inlineArrayBuiltins.contains(callee) {
             return missing(call, "the member '\(callee.name)' of '\(call.receiver?.type.toDisplayString() ?? "")' outside an inline layout")
         }
@@ -576,6 +602,7 @@ extension FunctionLowering {
             receiver = BoundSelfAccess(access.syntax, selfType)
         }
 
+        generator.knowBuiltin(property)
         var name = property.builtin!
         if Compilation.isBuiltinFamily(name) {
             guard let member = familyBuiltin(property, name, receiver.type, access) else {

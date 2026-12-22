@@ -1,6 +1,6 @@
 module Main
 
-// A unit of a dev build compiled again in parts, checked and lowered only
+// A unit compiled again in parts, checked and lowered only
 // where a change reached it (#1228, docs/05 §5.4, "Parts kept"): a body
 // no change reached is neither bound, checked nor lowered; its SIL is the
 // last build's, read from what its part saved (SilPrinter.printExact),
@@ -15,14 +15,19 @@ module Main
 // fingerprint changed (NameFingerprints, which takes in a type's layout
 // and #996's summaries); where what the unit sees of other units changed,
 // the shared part and the parts of their functions it has are too. A part
-// is reached when a body of it is; when it asks for an instance of a
-// generic function a part reached holds; or when it copies in a function
-// always inlined of a part reached. What its lowering then finds that the
+// is reached when a body of it is, or when it copies in a function always
+// inlined of a part reached; an instance of a generic function reached is
+// lowered again for what asks for it, kept (SilUnit.wanted). What its lowering then finds that the
 // parts kept do not have — a function a kept part lacks, a shared function
 // not as it was, a vectorised function, a kept instance no longer asked
 // for — lowers the unit whole, in parts, as before; a body kept that the
 // front record finds reached after lowering (#996) is lowered too, and the
 // unit lowered again.
+//
+// An optimised unit's SIL passes need every body, so what is kept of it is
+// the SIL of all of them as lowering made it (KeptParts.raw), read back for
+// each not reached: the module is then the whole unit's (KeptParts.join),
+// its passes run, and its parts keyed by what those made (UnitParts.groups).
 //
 // This is the one place the representation is: 'KeptUnit' (the '.kept'
 // file), 'KeptPlan' and 'KeptParts'.
@@ -35,6 +40,7 @@ import Sable.Collections
 import Sable.IO
 import Sable.Syntax
 import Sable.Text
+import Sable.Time
 
 /// A body of a unit's file as the last build lowered it (BodyPrint's key):
 /// the hash of its text as written, the line and column it starts at and
@@ -48,10 +54,19 @@ struct KeptBody {
     var warned: Bool = false
 }
 
+/// An instance of a generic function a unit has: where the code it is
+/// lowered from is, its file and line, and what it is an instance of
+/// (SilUnitInfo.origins), empty for a generic function in a body.
+struct KeptInstance {
+    let file: String
+    let line: Int
+    let origin: String
+}
+
 /// What a unit compiled in parts left for the next build to keep of it,
 /// 'cache/fronts/<unit>.kept', under the unit's name.
 final class KeptUnit {
-    static let header = "sable-kept 6"
+    static let header = "sable-kept 8"
 
     /// What the unit was compiled with: its key but for its own files and
     /// the declarations of other units it sees; and the hash of those.
@@ -88,6 +103,9 @@ final class KeptUnit {
     var requests: Dictionary<String, String[]> = [:]
     var askedAt: Dictionary<String, (file: String, line: Int)> = [:]
 
+    /// The instances its parts have.
+    var instances: Dictionary<String, KeptInstance> = [:]
+
     /// The hash of the print of each function of the shared part.
     var shared: Dictionary<String, String> = [:]
 
@@ -110,6 +128,29 @@ final class KeptUnit {
     /// and what each of them was as that code was written (KeptParts.mentionsOf).
     var mentions: Dictionary<String, String[]> = [:]
     var types: Dictionary<String, String> = [:]
+
+    /// Of each part, the types with a layout the units agree on (the names
+    /// of SilUnitInfo.abi) that its functions name; under "*" those none does.
+    var laidOut: Dictionary<String, String[]> = [:]
+
+    /// Whether the unit's code casts an 'any Error' to an existential, or
+    /// holds one in one ("opens", "holds"): what is lowered for such code
+    /// hangs on it (SilUnit.keptOpensErrors).
+    var flags: String[] = []
+
+    /// Of an optimised unit, whose SIL is kept as lowering made it (its
+    /// parts' keys are of that): the declarations it is read with, and of
+    /// its functions, those it alone defines and those it has a copy of,
+    /// and the others' that no inliner takes in (SilUnitInfo.owned,
+    /// copied, notInlined).
+    var head: String = ""
+    var owned: String[] = []
+    var copied: String[] = []
+    var notInlined: String[] = []
+
+    /// The functions of other units that its types' and protocols' tables
+    /// name (SilUnit.elsewhere).
+    var elsewhere: String[] = []
 
     /// Lines, each a word and fields parted by tabs; a file's warnings as a
     /// JSON array.
@@ -136,6 +177,11 @@ final class KeptUnit {
             written.append("ask\t\(asker.isEmpty ? "*" : asker)\t\(requests[asker]!.joined(separator: " "))\t\(at?.file ?? "")\t\(at?.line ?? 0)\n")
         }
 
+        for name in KeptUnit.sorted(instances) {
+            let made = instances[name]!
+            written.append("instance\t\(name)\t\(made.file)\t\(made.line)\t\(made.origin)\n")
+        }
+
         for name in KeptUnit.sorted(shared) {
             written.append("shared\t\(name)\t\(shared[name]!)\n")
         }
@@ -154,6 +200,16 @@ final class KeptUnit {
 
         if !within.isEmpty {
             written.append("within\t\(within.joined(separator: " "))\n")
+        }
+
+        for (word, names) in [("flags", flags), ("owned", owned), ("copied", copied), ("not-inlined", notInlined), ("elsewhere", elsewhere), ("head", head.isEmpty ? [] : [head])] {
+            if !names.isEmpty {
+                written.append("\(word)\t\(names.joined(separator: " "))\n")
+            }
+        }
+
+        for file in KeptUnit.sorted(laidOut) {
+            written.append("lays\t\(file)\t\(laidOut[file]!.joined(separator: " "))\n")
         }
 
         for file in KeptUnit.sorted(calls) {
@@ -224,6 +280,8 @@ final class KeptUnit {
                 if !fields[3].isEmpty, let line = try? Int.parse(fields[4]) {
                     kept.askedAt[asker] = (file: fields[3], line: line)
                 }
+            } else if word == "instance" && fields.count == 5, let line = try? Int.parse(fields[3]) {
+                kept.instances[fields[1]] = KeptInstance(file: fields[2], line: line, origin: fields[4])
             } else if word == "shared" && fields.count == 3 {
                 kept.shared[fields[1]] = fields[2]
             } else if word == "registers" && fields.count == 2 {
@@ -234,6 +292,20 @@ final class KeptUnit {
                 kept.types[fields[1]] = fields[2]
             } else if word == "within" && fields.count == 2 {
                 kept.within = KeptUnit.words(fields[1])
+            } else if word == "flags" && fields.count == 2 {
+                kept.flags = KeptUnit.words(fields[1])
+            } else if word == "owned" && fields.count == 2 {
+                kept.owned = KeptUnit.words(fields[1])
+            } else if word == "copied" && fields.count == 2 {
+                kept.copied = KeptUnit.words(fields[1])
+            } else if word == "not-inlined" && fields.count == 2 {
+                kept.notInlined = KeptUnit.words(fields[1])
+            } else if word == "elsewhere" && fields.count == 2 {
+                kept.elsewhere = KeptUnit.words(fields[1])
+            } else if word == "head" && fields.count == 2 {
+                kept.head = fields[1]
+            } else if word == "lays" && fields.count == 3 {
+                kept.laidOut[fields[1]] = KeptUnit.words(fields[2])
             } else if word == "calls" && fields.count == 3 {
                 kept.calls[fields[1]] = KeptUnit.words(fields[2])
             } else {
@@ -281,12 +353,25 @@ final class KeptPlan {
     /// again, their SIL kept is not theirs.
     var stale = Set<String>()
 
+    /// The instances to lower that something kept asks for, whose generic
+    /// is reached or which are stale (SilUnit.wanted): what asks for them
+    /// stays kept.
+    var wanted: (asker: String, name: String, origin: String)[] = []
+
     /// The functions whose SIL the last build's gave, and the declarations
     /// they took the place of.
     var spliced = Set<String>()
 
     /// Whether the unit is lowered whole after all: nothing of it is kept.
     var released = false
+
+    /// Whether the unit is optimised: its SIL passes need every body, so
+    /// those kept of the parts not reached are spliced in too, and the
+    /// module is the whole unit's (KeptParts.join).
+    var joins = false
+
+    /// The declarations the last build's SIL was read with, once spliced.
+    var last: SilModule? = none
 
     /// The trees of the files reached, walked for their bodies.
     var walked = Set<String>()
@@ -296,6 +381,60 @@ final class KeptPlan {
     }
 
     fn keeps(_ file: String) -> Bool => !reached.contains(file)
+
+    /// Whether the code at a line of a part written, as the last build had
+    /// it, is in a body kept.
+    fn keptAt(_ file: String, _ line: Int) -> Bool {
+        for body in record.bodies[file] ?? [] {
+            if body.line <= line && line <= body.end && keptKeys.contains(body.key) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether an instance of a part written is lowered again: its generic
+    /// is reached, or another unit's, or a type it names is declared
+    /// otherwise now.
+    fn lowersAgain(_ instance: String) -> Bool {
+        guard let made = record.instances[instance], !stale.contains(instance) else {
+            return true
+        }
+
+        return !keptAt(made.file, made.line)
+    }
+
+    /// Finds 'wanted', of the bodies kept as they are now.
+    fn want() {
+        var home: Dictionary<String, String> = [:]
+        for file in record.order {
+            for function in record.functions[file] ?? [] {
+                home[function] = file
+            }
+        }
+
+        wanted = []
+        for asker in KeptUnit.sorted(record.requests) {
+            var keeps = asker.isEmpty
+            if let file = home[asker], !keeps {
+                keeps = self.keeps(file)
+                if let at = record.askedAt[asker], !keeps && !stale.contains(asker) {
+                    keeps = keptAt(at.file, at.line)
+                }
+            }
+
+            if !keeps {
+                continue
+            }
+
+            for instance in record.requests[asker]! {
+                if let file = home[instance], !file.isEmpty && !self.keeps(file) && lowersAgain(instance), let made = record.instances[instance], !made.origin.isEmpty {
+                    wanted.append((asker: asker, name: instance, origin: made.origin))
+                }
+            }
+        }
+    }
 
     /// Whether a declaration's body is kept (Compilation.keepsBody).
     fn keepsBody(_ node: SyntaxNode) -> Bool => !released && (keptNodes.contains(node) || keptRoots.contains(node.root))
@@ -629,9 +768,10 @@ struct KeptParts {
         }
 
         // To a fixed point: a part that copies in a function always inlined
-        // of a part written is written; and a body kept that asks for an instance a part written has
-        // asks for it again, with its part: the instance is lowered from
-        // what its generic is now, not kept.
+        // of a part written is written; and a body kept that asks for an
+        // instance to be lowered again, of a generic function in a body, asks
+        // for it again, with its part. Any other is asked for without it
+        // (plan.wanted).
         var asked: Set<String> = Set()
         var more = true
         while more {
@@ -655,7 +795,13 @@ struct KeptParts {
                     continue
                 }
 
-                guard let instance = instances.first(where: { home[$0] != none && !home[$0]!.isEmpty && plan.reached.contains(home[$0]!) }) else {
+                guard let instance = instances.first(where: { name in
+                    guard let file = home[name], !file.isEmpty && plan.reached.contains(file) && plan.lowersAgain(name) else {
+                        return false
+                    }
+
+                    return kept.instances[name]?.origin.isEmpty != false
+                }) else {
                     continue
                 }
 
@@ -764,6 +910,51 @@ struct KeptParts {
         return calls
     }
 
+    /// Of each part of a unit's module, the types of its layouts the units
+    /// agree on that its functions name, the parts kept as they were
+    /// (KeptUnit.laidOut).
+    static fn laidOutOf(_ silModule: SilModule, _ plan: KeptPlan?) -> Dictionary<String, String[]> {
+        guard let info = silModule.unit else {
+            return [:]
+        }
+
+        var names = Set<String>()
+        for (type, _) in info.abi {
+            if let (_, name) = type.splitOnce(" ") {
+                names.insert(name)
+            }
+        }
+
+        var seen: Dictionary<String, Set<Int>> = [:]
+        var found: Dictionary<String, NominalType[]> = [:]
+        for function in silModule.functions where !function.blocks.isEmpty {
+            let part = KeptParts.partOf(function)
+            LibraryInterface.nominalsOf(function, &seen[part, default: Set<Int>()], &found[part, default: []])
+        }
+
+        var laid: Dictionary<String, String[]> = [:]
+        for (part, types) in found {
+            laid[part] = Set(types.map({ $0.name })).filter({ names.contains($0) }).sorted()
+        }
+
+        if let last = plan, !last.joins {
+            for file in last.record.order {
+                if !last.reached.contains(file) {
+                    laid[file] = last.record.laidOut[file] ?? []
+                }
+            }
+        }
+
+        for (_, types) in laid {
+            for type in types {
+                names.remove(type)
+            }
+        }
+
+        laid["*"] = names.sorted()
+        return laid
+    }
+
     /// The functions with a body that no other part can link with, each
     /// that calls one having its own copy (UnitParts.copies): those always
     /// inlined, and the unit's copies of other units'. Of 'plan', those of
@@ -817,6 +1008,26 @@ struct KeptParts {
         return at
     }
 
+    /// The instances of generic functions the unit has, those of the parts
+    /// kept as the last build had them ('last').
+    static fn instancesOf(_ silModule: SilModule, _ last: KeptPlan?) -> Dictionary<String, KeptInstance> {
+        var found: Dictionary<String, KeptInstance> = [:]
+        for (name, made) in last?.record.instances ?? [:] {
+            if last!.keeps(made.file) {
+                found[name] = made
+            }
+        }
+
+        let origins = silModule.unit?.origins ?? [:]
+        for function in silModule.functions {
+            if !function.blocks.isEmpty, let file = function.sourceFile, let origin = origins[function.name] ?? last?.record.instances[function.name]?.origin {
+                found[function.name] = KeptInstance(file: file, line: function.line, origin: origin)
+            }
+        }
+
+        return found
+    }
+
     /// The words of the names that the code of each instance writes, and by
     /// "" those of the shared part's functions and of what it registers: the
     /// types whose layout that code has are among them (KeptUnit.mentions).
@@ -846,6 +1057,11 @@ struct KeptParts {
         var shared = LlvmEmitter.registered(silModule)
         for function in silModule.functions {
             if function.blocks.isEmpty {
+                continue
+            }
+
+            // As the last build had it: said below.
+            if let last = plan, last.joins, last.spliced.contains(function.name), !last.reached.contains(KeptParts.partOf(function)) {
                 continue
             }
 
@@ -910,7 +1126,7 @@ struct KeptParts {
         var lowered = Set<String>()
         for function in silModule.functions {
             if function.blocks.isEmpty {
-                if let part = home[function.name], plan.reached.contains(part), !part.isEmpty, function.checkedBefore {
+                if let part = home[function.name], plan.joins || plan.reached.contains(part) && !part.isEmpty && function.checkedBefore {
                     return "\(function.name), of a part written, has no SIL kept"
                 }
 
@@ -918,6 +1134,12 @@ struct KeptParts {
             }
 
             lowered.insert(function.name)
+            // Of an optimised unit, what lowering made now is the unit's,
+            // whichever part is kept (keepRaw).
+            if plan.joins {
+                continue
+            }
+
             if function.vectorised {
                 return "a vectorised function, \(function.name), is lowered"
             }
@@ -944,6 +1166,15 @@ struct KeptParts {
             }
         }
 
+        // What sets up a global is lowered whichever bodies are.
+        if !plan.joins && !plan.reached.contains("") {
+            for name in kept.functions[""] ?? [] {
+                if (name.hasPrefix(SilGen.globalInitPrefix) || name.hasPrefix(SilGen.globalDeinitPrefix)) && !lowered.contains(name) {
+                    return "the shared part has \(name), whose global is gone"
+                }
+            }
+        }
+
         // What the unit's code has registered with the runtime, which
         // lowering a body makes and its SIL does not say: the shared part
         // kept registers all of it, and one written now all the bodies kept
@@ -951,7 +1182,8 @@ struct KeptParts {
         let registered = LlvmEmitter.registered(silModule)
         let before = plan.reached.contains("") ? registered : kept.registered
         let had = Set(before)
-        for line in plan.reached.contains("") ? kept.registered : registered {
+        // An optimised unit's registers what both do (joinTables).
+        for line in plan.reached.contains("") ? kept.registered : plan.joins ? [] : registered {
             if !had.contains(line) {
                 return "the shared part does not register the \(line)"
             }
@@ -1015,7 +1247,7 @@ struct KeptParts {
     /// (EmittedIr.names) — calls, and what its copies of the types' tables
     /// and metadata name —, kept beside its object (UnitPartsContext.marker);
     /// a name the unit's last build had in no part is another unit's.
-    static fn lacking(_ plan: KeptPlan, _ silModule: SilModule, _ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext) -> String? {
+    static fn lacking(_ plan: KeptPlan, _ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext) -> String? {
         var had = Set<String>()
         for file in plan.record.order {
             for function in plan.record.functions[file] ?? [] {
@@ -1122,11 +1354,19 @@ struct KeptParts {
         }
 
         // Each part written's SIL, read with the declarations it was
-        // written with.
-        var saved: Dictionary<String, SilFunction> = [:]
-        var heads: Dictionary<String, String> = [:]
+        // written with; of its functions, those taken.
+        var saved: Dictionary<String, SilTexts> = [:]
         fn read(_ file: String) -> String? {
             guard let key = plan.record.keys[file] else {
+                return none
+            }
+
+            if plan.joins {
+                guard let functions = try? File.read(Path.join(directory, key + KeptParts.raw)) else {
+                    return "the SIL of the part of '\(file)' is gone"
+                }
+
+                saved[plan.record.head]!.add(functions)
                 return none
             }
 
@@ -1139,35 +1379,68 @@ struct KeptParts {
                 return "the SIL of the part of '\(file)' is broken"
             }
 
-            if heads[head] == none {
-                guard let declarations = try? File.read(Path.join(directory, head)) else {
-                    return "the declarations the SIL of '\(file)' is read with are gone"
-                }
-
-                heads[head] = declarations
+            if let texts = saved[head] {
+                texts.add(functions)
+                return none
             }
 
-            var parsed: SilModule? = none
+            guard let declarations = try? File.read(Path.join(directory, head)) else {
+                return "the declarations the SIL of '\(file)' is read with are gone"
+            }
+
             do {
-                parsed = try SilParser.parse(heads[head]! + functions, types: silModule)
+                let texts = try SilTexts(declarations, types: silModule)
+                // Its types that the module lacks (made for the part's
+                // instances) last as long as the module.
+                silModule.ownedTypes.keep(texts.owner)
+                texts.add(functions)
+                saved[head] = texts
             } catch {
-                return "the SIL of the part of '\(file)' does not read: \(error.message) (line \(error.line))"
-            }
-
-            // Its types that the module lacks (made for the part's
-            // instances) last as long as the module.
-            silModule.ownedTypes.keep(parsed!.ownedTypes)
-            for function in parsed!.functions {
-                if !function.blocks.isEmpty {
-                    saved[function.name] = function
-                }
+                return "the declarations the SIL of '\(file)' is read with do not read: \(error.message) (line \(error.line))"
             }
 
             return none
         }
 
-        for file in plan.reached {
-            if !file.isEmpty, let problem = read(file) {
+        fn has(_ name: String) -> Bool => saved.contains(where: { $0.1.has(name) })
+
+        fn taken(_ name: String) -> (function: SilFunction?, why: String) {
+            for (_, texts) in saved {
+                do {
+                    if let function = try texts.function(name) {
+                        return (function: function, why: "")
+                    }
+                } catch {
+                    return (function: none, why: "the SIL of \(name) does not read: \(error.message) (line \(error.line) of it)")
+                }
+            }
+
+            return (function: none, why: "")
+        }
+
+        // The entry point's file, which the shared part's debug information
+        // is in, where its body is kept.
+        if let entry = silModule.entryPoint, let found = silModule.find(entry), found.sourceFile == none, let file = home[entry], !file.isEmpty {
+            found.sourceFile = file
+        }
+
+        if plan.joins {
+            guard let declarations = try? File.read(Path.join(directory, plan.record.head)) else {
+                return "the declarations its SIL is read with are gone"
+            }
+
+            do {
+                let texts = try SilTexts(declarations, types: silModule)
+                silModule.ownedTypes.keep(texts.owner)
+                saved[plan.record.head] = texts
+                plan.last = texts.declarations
+            } catch {
+                return "the declarations its SIL is read with do not read: \(error.message) (line \(error.line))"
+            }
+        }
+
+        for file in plan.joins ? plan.record.order : plan.reached.sorted() {
+            if !(file.isEmpty && plan.reached.contains(file)), let problem = read(file) {
                 return problem
             }
         }
@@ -1185,17 +1458,39 @@ struct KeptParts {
             }
         }
 
-        for (asker, instances) in plan.record.requests {
-            let lowered = silModule.find(asker).map({ !$0.blocks.isEmpty }) ?? false
-            if !asker.isEmpty && lowered {
-                continue
-            }
+        // Of an optimised unit, every function of the parts kept.
+        if plan.joins {
+            for file in plan.record.order {
+                if plan.reached.contains(file) {
+                    continue
+                }
 
+                for function in plan.record.functions[file] ?? [] {
+                    // What sets up a global is lowered for each there is.
+                    if !function.hasPrefix(SilGen.globalInitPrefix) && !function.hasPrefix(SilGen.globalDeinitPrefix) {
+                        pending.append(function)
+                    }
+                }
+            }
+        }
+
+        // One of a part written that is not lowered now asks for its own only
+        // where its SIL is taken: it may be gone.
+        fn ask(_ instances: String[]) {
             for instance in instances {
                 if let part = home[instance], plan.reached.contains(part), !part.isEmpty {
                     pending.append(instance)
                 }
             }
+        }
+
+        for (asker, instances) in plan.record.requests {
+            let lowered = silModule.find(asker).map({ !$0.blocks.isEmpty }) ?? false
+            if !asker.isEmpty && (lowered || home[asker] != none && plan.reached.contains(home[asker]!)) {
+                continue
+            }
+
+            ask(instances)
         }
 
         var stubs = Set<String>()
@@ -1206,7 +1501,7 @@ struct KeptParts {
                 continue
             }
 
-            if let part = home[name], !plan.reached.contains(part) {
+            if let part = home[name], !plan.joins && !plan.reached.contains(part) {
                 if !within.contains(name) {
                     continue
                 }
@@ -1215,7 +1510,7 @@ struct KeptParts {
                     return problem
                 }
 
-                if saved[name] == none {
+                if !has(name) {
                     return "\(name), which each part has its own copy of, has no SIL kept"
                 }
             }
@@ -1224,7 +1519,16 @@ struct KeptParts {
                 return "\(name) names a type that changed, and is not lowered"
             }
 
-            guard let from = saved[name] else {
+            let (read, unread) = taken(name)
+            if !unread.isEmpty {
+                return unread
+            }
+
+            guard let from = read else {
+                if plan.joins && home[name] != none && home[name] != "" {
+                    return "\(name) has no SIL kept"
+                }
+
                 continue
             }
 
@@ -1234,6 +1538,7 @@ struct KeptParts {
 
             plan.spliced.insert(name)
             copied.append(from)
+            ask(plan.record.requests[name] ?? [])
             for reference in LibraryInterface.references(from) {
                 pending.append(reference.function)
             }
@@ -1243,6 +1548,7 @@ struct KeptParts {
             _ = silModule.removeAll({ stubs.contains($0.name) && $0.blocks.isEmpty })
         }
 
+        let lowered = stubs.filter({ info.owned.contains($0) })
         for function in copied {
             if let problem = KeptParts.shift(function, plan) {
                 return problem
@@ -1255,14 +1561,114 @@ struct KeptParts {
                 }
             }
 
-            // Its closures are the unit's alone, as lowering it says.
+            // A declaration's closures are the unit's alone, as lowering it
+            // says; an instance's are not, which another unit may make too.
             if !stubs.contains(function.name) {
-                for stub in stubs {
+                for stub in lowered {
                     if function.name.hasPrefix(stub + "$") && !function.name.hasSuffix("$thunk") {
                         info.owned.insert(function.name)
                         break
                     }
                 }
+            }
+        }
+
+        if plan.joins {
+            for name in plan.record.owned where plan.spliced.contains(name) {
+                info.owned.insert(name)
+            }
+
+            for name in plan.record.copied where plan.spliced.contains(name) {
+                info.copied.insert(name)
+            }
+
+            for name in plan.record.notInlined {
+                info.notInlined.insert(name)
+            }
+        }
+
+        // The globals and C functions the copies name that nothing lowered
+        // does, as the last build declared them.
+        var globals = Set<String>()
+        for global in silModule.globals {
+            globals.insert(global.name)
+        }
+
+        for function in copied {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let address = instruction as? GlobalAddrInst, !globals.contains(address.global) {
+                        for (_, texts) in saved {
+                            let last = texts.declarations
+                            if let declared = last.globals.first(where: { $0.name == address.global }), globals.insert(address.global) {
+                                silModule.globals.append(declared)
+                                if last.lazyGlobals.contains(address.global) {
+                                    silModule.lazyGlobals.insert(address.global)
+                                } else if last.constantGlobals.contains(address.global) {
+                                    silModule.constantGlobals.insert(address.global)
+                                }
+                            }
+                        }
+                    } else if let reference = instruction as? FunctionRefInst, silModule.find(reference.function) == none, silModule.foreign[reference.function] == none {
+                        for (_, texts) in saved {
+                            if let declared = texts.declarations.foreign[reference.function] {
+                                silModule.foreign[reference.function] = declared
+                                if let count = texts.declarations.foreignVariadic[reference.function] {
+                                    silModule.foreignVariadic[reference.function] = count
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The witness tables the copies' code names, and those of the
+        // protocols they refine, which no code lowered now does: their code
+        // would look each up as the program runs, and find it only where
+        // another unit registers it. An optimised unit's are joined all
+        // (joinTables).
+        var tables: (type: SilType, protocolName: String)[] = []
+        for function in plan.joins ? [] : copied {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let builtin = instruction as? BuiltinInst, builtin.name.hasPrefix(KeptParts.knownTable), let metadata = builtin.operands.first as? MetadataInst {
+                        tables.append((type: metadata.described, protocolName: builtin.name.slice(from: KeptParts.knownTable.count, to: builtin.name.count)))
+                    }
+                }
+            }
+        }
+
+        while let (type, protocolName) = tables.popLast() {
+            if silModule.findWitnessTable(type, protocolName) != none {
+                continue
+            }
+
+            for (_, texts) in saved {
+                guard let table = texts.declarations.findWitnessTable(type, protocolName), !table.isTemplate else {
+                    continue
+                }
+
+                for entry in table.entries {
+                    guard let witness = entry.function, silModule.find(witness) == none, silModule.foreign[witness] == none, info.external[witness] == none else {
+                        continue
+                    }
+
+                    if home[witness] == none {
+                        info.external[witness] = entry.type
+                    } else if plan.reached.contains(home[witness]!) {
+                        return "\(witness), a witness of \(type.description), is neither lowered nor kept"
+                    } else if let signature = entry.type {
+                        _ = silModule.add(SilFunction(witness, signature))
+                    }
+                }
+
+                _ = silModule.addWitnessTable(table)
+                for base in table.bases {
+                    tables.append((type: type, protocolName: base))
+                }
+
+                break
             }
         }
 
@@ -1284,6 +1690,282 @@ struct KeptParts {
 
                     info.external[reference.function] = type
                 }
+            }
+        }
+
+        return none
+    }
+
+    /// What the name of the builtin that gives a type's witness table begins
+    /// with, before the protocol's.
+    static let knownTable = "witness_table_known:"
+
+    /// The extension of a part's SIL kept of an optimised unit, named by
+    /// the hash of its text and read with the unit's declarations
+    /// (KeptUnit.head).
+    static let raw = ".raw"
+
+    /// Gives an optimised unit's module what the bodies kept had it
+    /// register with the runtime, as the last build did: the witness
+    /// tables, the functions registered for types. Where the shared part is
+    /// reached, lowering made each again (missed). None, or why not.
+    static fn joinTables(_ plan: KeptPlan, _ silModule: SilModule) -> String? {
+        guard let last = plan.last, let info = silModule.unit else {
+            return "no declarations"
+        }
+
+        var home = Set<String>()
+        for file in plan.record.order {
+            for function in plan.record.functions[file] ?? [] {
+                home.insert(function)
+            }
+        }
+
+        // Whether a table may name a function: one the unit has, or one of
+        // another unit's, which lowering declared (SilUnit.elsewhere).
+        fn has(_ name: String, _ type: FunctionType?) -> Bool {
+            if silModule.find(name) != none || silModule.foreign[name] != none || info.external[name] != none {
+                return true
+            }
+
+            if home.contains(name) {
+                return false
+            }
+
+            if let signature = type {
+                info.external[name] = signature
+            }
+
+            return true
+        }
+
+        fn borrow(_ type: SilType) {
+            var seen = Set<Int>()
+            var found: NominalType[] = []
+            LibraryInterface.visitType(type, &seen, &found)
+            for nominal in found {
+                if silModule.findType(nominal.name) == none {
+                    silModule.borrowType(nominal)
+                }
+            }
+        }
+
+        for (type, accessor) in last.superclassAccessors {
+            if silModule.superclassAccessors[type] == none && silModule.find(accessor) != none {
+                silModule.superclassAccessors[type] = accessor
+            }
+        }
+
+        if plan.reached.contains("") {
+            return none
+        }
+
+        fn joined(_ made: inout Dictionary<String, (type: SilType, function: String)>, _ before: Dictionary<String, (type: SilType, function: String)>) -> String? {
+            for (type, each) in before {
+                if made[type] != none {
+                    continue
+                }
+
+                if !has(each.function, none) {
+                    return "\(each.function), registered for \(type), is neither lowered nor kept"
+                }
+
+                made[type] = each
+                borrow(each.type)
+            }
+
+            return none
+        }
+
+        if let why = joined(&silModule.describers, last.describers) ?? joined(&silModule.debugDescribers, last.debugDescribers) ?? joined(&silModule.errorErasers, last.errorErasers) {
+            return why
+        }
+
+        if let why = joined(&silModule.boxers, last.boxers) ?? joined(&silModule.reconveners, last.reconveners) ?? joined(&silModule.casters, last.casters) ?? joined(&silModule.callables, last.callables) {
+            return why
+        }
+
+        for (type, function) in last.genericDeinits {
+            if silModule.genericDeinits[type] == none {
+                if !has(function, none) {
+                    return "\(function), the deinit of \(type), is neither lowered nor kept"
+                }
+
+                silModule.genericDeinits[type] = function
+            }
+        }
+
+        for table in last.witnessTables {
+            if silModule.findWitnessTable(table.conformer, table.protocolName) != none {
+                continue
+            }
+
+            for entry in table.entries {
+                if let function = entry.function, !has(function, entry.type) {
+                    return "\(function), a witness of \(table.conformer.description), is neither lowered nor kept"
+                }
+            }
+
+            for accessor in table.accessors {
+                if !has(accessor, none) {
+                    return "\(accessor), of \(table.conformer.description), is neither lowered nor kept"
+                }
+            }
+
+            _ = silModule.addWitnessTable(table)
+            borrow(table.conformer)
+        }
+
+        return none
+    }
+
+    /// The module of an optimised unit in an order that does not hang on
+    /// which of its bodies were lowered now and which kept.
+    static fn inAnyOrder(_ silModule: SilModule) {
+        KeptParts.inOrder(silModule)
+        silModule.types.sort(by: { $0.name < $1.name })
+        silModule.globals.sort(by: { $0.name < $1.name })
+        silModule.sortWitnessTables()
+    }
+
+    /// What an optimised unit's build keeps for the next, of its module as
+    /// lowering made it: each part's SIL, those kept as they were ('plan').
+    static fn keepRaw(_ silModule: SilModule, _ plan: KeptPlan?, _ directory: String, _ lowered: inout LoweredUnit) {
+        // A part has other SIL now where a file of it was reached, or
+        // lowering made a function of it (an instance a body asks for now).
+        var changed: Set<String>? = none
+        if let last = plan {
+            var home: Dictionary<String, String> = [:]
+            for file in last.record.order {
+                for function in last.record.functions[file] ?? [] {
+                    home[function] = file
+                }
+            }
+
+            var parts = last.reached
+            for function in silModule.functions where !function.blocks.isEmpty && !last.spliced.contains(function.name) {
+                parts.insert(KeptParts.partOf(function))
+                if let before = home[function.name] {
+                    parts.insert(before)
+                }
+            }
+
+            changed = parts
+        }
+
+        let texts = KeptParts.silTexts(silModule, only: changed)
+        _ = try? Directory.create(directory, recursive: true)
+        let head = CacheKey.checksum(texts.head) + ".head"
+        let headPath = Path.join(directory, head)
+        if !File.exists(headPath) {
+            _ = try? File.write(headPath, texts.head)
+        }
+
+        var functions: Dictionary<String, String[]> = [:]
+        for function in silModule.functions {
+            if !function.blocks.isEmpty {
+                functions[KeptParts.partOf(function), default: []].append(function.name)
+            }
+        }
+
+        var order = KeptUnit.sorted(functions).filter { !$0.isEmpty }
+        order.insert("", at: 0)
+        let now = UtcDateTime.now()
+        for file in order {
+            if let last = plan, !changed!.contains(file), let key = last.record.keys[file] {
+                _ = try? File.setModified(Path.join(directory, key + KeptParts.raw), now)
+                lowered.raw.append((file: file, key: key, functions: functions[file] ?? []))
+                continue
+            }
+
+            let text = texts.parts[file] ?? ""
+            let key = CacheKey.checksum(text)
+            let path = Path.join(directory, key + KeptParts.raw)
+            if File.exists(path) {
+                _ = try? File.setModified(path, now)
+            } else {
+                _ = try? File.write(path, text)
+            }
+
+            lowered.raw.append((file: file, key: key, functions: functions[file] ?? []))
+        }
+
+        _ = try? File.setModified(headPath, now)
+        lowered.head = head
+        if let info = silModule.unit {
+            lowered.owned = info.owned.filter({ name in silModule.find(name)?.blocks.isEmpty == false }).sorted()
+            lowered.copied = info.copied.filter({ name in silModule.find(name)?.blocks.isEmpty == false }).sorted()
+            lowered.notInlined = info.notInlined.sorted()
+            lowered.elsewhere = KeptParts.elsewhere(silModule, info)
+        }
+    }
+
+    /// The functions of other units that the module's types and witness
+    /// tables name, in order.
+    static fn elsewhere(_ silModule: SilModule, _ info: SilUnitInfo) -> String[] {
+        var named = Set<String>()
+        for type in silModule.types {
+            if let classType = type as? ClassType {
+                for method in classType.vTable {
+                    named.insert(method.function)
+                }
+
+                if let ending = classType.deinitFunction {
+                    named.insert(ending)
+                }
+            } else if let structType = type as? StructType, let ending = structType.deinitFunction {
+                named.insert(ending)
+            }
+        }
+
+        for table in silModule.witnessTables {
+            for entry in table.entries {
+                if let function = entry.function {
+                    named.insert(function)
+                }
+            }
+
+            for accessor in table.accessors {
+                named.insert(accessor)
+            }
+        }
+
+        return named.filter({ info.external[$0] != none }).sorted()
+    }
+
+    /// An instance lowered for what was to be kept (KeptPlan.wanted) and is
+    /// not in the unit after all, as nothing asks for it either: none, or
+    /// which. What asked, and is gone, asks for nothing.
+    static fn unasked(_ plan: KeptPlan, _ silModule: SilModule) -> String? {
+        guard let info = silModule.unit, !plan.wanted.isEmpty else {
+            return none
+        }
+
+        var parts = Set<String>()
+        for file in plan.record.order {
+            if !plan.reached.contains(file) {
+                for function in plan.record.functions[file] ?? [] {
+                    parts.insert(function)
+                }
+            }
+        }
+
+        for (asker, _, _) in plan.wanted {
+            if !asker.isEmpty && !plan.spliced.contains(asker) && !parts.contains(asker) && silModule.find(asker)?.blocks.isEmpty != false {
+                info.requests.remove(asker)
+            }
+        }
+
+        var asked = Set<String>()
+        for (_, instances) in info.requests {
+            for instance in instances {
+                asked.insert(instance)
+            }
+        }
+
+        for (_, name, _) in plan.wanted {
+            if !asked.contains(name) {
+                return "\(name) is lowered, which nothing asks for now"
             }
         }
 
@@ -1329,6 +2011,105 @@ struct KeptParts {
         }
 
         return none
+    }
+
+    /// What a unit's lowering says once the bodies kept are in place: of its
+    /// functions, of those it calls of other units, what it asks and the
+    /// types it laid out. 'calls' what its parts call, 'promised' what the
+    /// other units' said, 'has' the functions its parts have. Whether its
+    /// code describes values.
+    static fn settle(_ plan: KeptPlan, _ silModule: SilModule, _ calls: Dictionary<String, String[]>, _ promised: Dictionary<String, String>, _ has: Set<String>) -> Bool {
+        let info = silModule.unit!
+        // What lowering said of the functions kept is what it said of them
+        // last: their roots, and what they took of other units'; and what
+        // the unit asks, and the types it laid out.
+        var lastRoots: Dictionary<String, String> = [:]
+        IncrementalBuild.readRoots(plan.base + ".roots", into: &lastRoots)
+        var home: Dictionary<String, String> = [:]
+        for file in plan.record.order {
+            for function in plan.record.functions[file] ?? [] {
+                home[function] = file
+            }
+        }
+
+        // A function is kept if its part is, its SIL is, or its body is
+        // (declared, not lowered); one the last build had and this one has
+        // not (renamed by an overload) is not.
+        let kept = { (function: String) in
+            if plan.spliced.contains(function) {
+                return true
+            }
+
+            if let here = silModule.find(function) {
+                return here.blocks.isEmpty && here.checkedBefore
+            }
+
+            // An optimised unit has every function it kept.
+            if let part = home[function], !plan.joins {
+                return !plan.reached.contains(part)
+            }
+
+            return false
+        }
+
+        for (function, said) in lastRoots {
+            if !kept(function) {
+                continue
+            }
+
+            // The passes say what each borrows, once they have run.
+            if info.roots[function] == none {
+                info.roots[function] = FrontRecords.withoutBorrows(said)
+            }
+        }
+
+        // What the unit took of other units' is what those say now of each
+        // function its parts call and it has not, whether what calls it was
+        // lowered now or kept: where one says otherwise than it did, the
+        // front record finds the bodies kept that call it reached, and they
+        // are lowered again.
+        info.relied = SortedDictionary()
+        for (_, called) in calls {
+            for function in called {
+                if !has.contains(function), let said = promised[function] {
+                    info.relied[function] = said
+                }
+            }
+        }
+
+        for line in (try? File.readLines(plan.base + ".asks")) ?? [] {
+            if !line.isEmpty {
+                info.asks.insert(line)
+            }
+        }
+
+        // The types whose layout is still the unit's: those what is kept
+        // names. One it has no more may have changed since.
+        var laid = Set(plan.record.laidOut["*"] ?? [])
+        if !plan.joins {
+            for file in plan.record.order {
+                if !plan.reached.contains(file) {
+                    for type in plan.record.laidOut[file] ?? [] {
+                        laid.insert(type)
+                    }
+                }
+            }
+        }
+
+        var describes = SilPassManager.describesValues(silModule)
+        for line in (try? File.readLines(plan.base + ".abi")) ?? [] {
+            if line.hasPrefix(IncrementalBuild.describesLine) {
+                describes = true
+            } else if !line.hasPrefix(IncrementalBuild.describersLine), let (type, shape) = IncrementalBuild.splitAtTab(line, last: false), info.abi[type] == none {
+                if let (_, name) = type.splitOnce(" "), silModule.findType(name) == none && !laid.contains(name) {
+                    continue
+                }
+
+                info.abi[type] = shape
+            }
+        }
+
+        return describes
     }
 
     /// The hash of the print of each function of a unit's shared part,
@@ -1390,6 +2171,10 @@ struct KeptParts {
             byFile[part.file] = part
         }
 
+        // What only a body gone had the shared part register, which is kept
+        // as it is: that part is more than the whole unit's (saidOtherwise).
+        let registers = Set(LlvmEmitter.registered(whole))
+        let leftover = !plan.reached.contains("") && plan.record.registered.contains(where: { !registers.contains($0) })
         let target = settings.native.targetOrHost
         var seen = Set<String>()
         for (part, _) in parts {
@@ -1412,7 +2197,7 @@ struct KeptParts {
                     _ = try? File.write(Path.join(context.directory, hashed + ".whole.ll"), theirs)
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' written is not what the whole unit writes (\(hashed).reached.ll and .whole.ll in \(context.directory))"
                 }
-            } else {
+            } else if !leftover {
                 if let was = plan.record.wholeKeys[part.file], !was.isEmpty, was != full.key {
                     return "SABLE_CHECK_FRONT: the part of '\(shown)' is kept, but the whole unit keys it otherwise now"
                 }
@@ -1437,13 +2222,72 @@ struct KeptParts {
             }
         }
 
-        let mine = lowered.unit!
-        let theirs = whole.unit!
+        return KeptParts.saidOtherwise(lowered.unit!, whole.unit!, leftover: leftover)
+    }
+
+    /// Under SABLE_CHECK_FRONT=1, an optimised unit lowered whole as well,
+    /// and the module made of what a change reached and what was kept
+    /// ('joined') compared with it, before any pass: each function's SIL,
+    /// what it registers, and what lowering says of it. What differs, or
+    /// none.
+    static fn checkJoined(
+        _ compilation: Compilation, _ index: SilProgram, _ owned: Set<SourceFile>, _ settings: BuildSettings,
+        sees: ((SourceFile) -> Bool)?, asked: UnitAsks[], named: NamedInstances[], written: ProgramSources?, promised: Dictionary<String, String>, _ joined: SilModule
+    ) -> String? {
+        let unit = SilUnit({ tree in owned.contains(tree) })
+        unit.sees = sees
+        unit.asked = asked
+        unit.named = named
+        unit.promised = promised
+        if let sources = written {
+            unit.source = { tree in sources.writtenOf(tree) }
+        }
+
+        let (whole, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: false, patch: false)
+        if !lowering.isEmpty {
+            return "SABLE_CHECK_FRONT: lowering the whole unit reported what lowering the bodies reached did not"
+        }
+
+        for function in whole.functions where !function.blocks.isEmpty {
+            guard let mine = joined.find(function.name), !mine.blocks.isEmpty else {
+                return "SABLE_CHECK_FRONT: the whole unit has \(function.name), which the bodies reached and kept have not"
+            }
+
+            let ours = UnitParts.functionPrint(mine) + UnitParts.linkage(joined, function.name)
+            let theirs = UnitParts.functionPrint(function) + UnitParts.linkage(whole, function.name)
+            if ours != theirs {
+                return "SABLE_CHECK_FRONT: \(function.name) is not what the whole unit has:\n\(ours)\nthe whole unit's:\n\(theirs)"
+            }
+        }
+
+        // What only a body gone registered is registered until the unit is
+        // lowered whole, with the functions it needs (saidOtherwise).
+        let ours = LlvmEmitter.registered(joined)
+        let theirs = LlvmEmitter.registered(whole)
+        let lacks = theirs.filter({ !ours.contains($0) })
+        if !lacks.isEmpty {
+            return "SABLE_CHECK_FRONT: the bodies reached and kept do not register \(lacks), which the whole unit does"
+        }
+
+        let leftover = ours.count > theirs.count
+        for function in leftover ? [] : joined.functions {
+            if !function.blocks.isEmpty && whole.find(function.name)?.blocks.isEmpty != false {
+                return "SABLE_CHECK_FRONT: the bodies reached and kept have \(function.name), which the whole unit has not"
+            }
+        }
+
+        return KeptParts.saidOtherwise(joined.unit!, whole.unit!, moreAsked: true, leftover: leftover)
+    }
+
+    /// What a unit's lowering says ('mine') that lowering it whole does not
+    /// say, or the other way round; none where they say the same. With
+    /// 'moreAsked' it may ask more of the others' types than the whole does:
+    /// which body kept asked is not known, so what one gone asked lasts until
+    /// the unit is lowered whole. So does what one gone had registered with
+    /// the runtime for a type ('leftover'), and what is said of that.
+    static fn saidOtherwise(_ mine: SilUnitInfo, _ theirs: SilUnitInfo, moreAsked: Bool = false, leftover: Bool = false) -> String? {
         for (what, a, b) in [("roots", mine.roots, theirs.roots), ("relied", mine.relied, theirs.relied), ("types", mine.abi, theirs.abi)] {
-            // What the unit relies on may say more than lowering it whole
-            // does (lowerReached), never less.
-            let differs = what == "relied" ? b.contains(where: { a[$0.key] != $0.value }) : KeptParts.lines(a) != KeptParts.lines(b)
-            if differs {
+            if KeptParts.lines(a) != KeptParts.lines(b) {
                 var ours = Set<String>()
                 var theirLines = Set<String>()
                 for line in KeptParts.lines(a).lines() {
@@ -1464,12 +2308,18 @@ struct KeptParts {
                     lacks.append(line)
                 }
 
+                if leftover && lacks.isEmpty {
+                    continue
+                }
+
                 return "SABLE_CHECK_FRONT: what lowering the files reached says of the unit's \(what) is not what lowering it whole says (only it: \(only); only whole: \(lacks))"
             }
         }
 
-        if KeptParts.lines(mine.asks) != KeptParts.lines(theirs.asks) {
-            return "SABLE_CHECK_FRONT: what the unit asks is not what lowering it whole asks"
+        let lacks = theirs.asks.filter({ !mine.asks.contains($0) })
+        let more = moreAsked || leftover ? [] : mine.asks.filter({ !theirs.asks.contains($0) })
+        if !lacks.isEmpty || !more.isEmpty {
+            return "SABLE_CHECK_FRONT: what the unit asks is not what lowering it whole asks (only it: \(more); only whole: \(lacks))"
         }
 
         return none
@@ -1565,15 +2415,6 @@ struct KeptParts {
         return text.build()
     }
 
-    static fn lines(_ said: SortedSet<String>) -> String {
-        let text = TextBuilder()
-        for line in said {
-            text.append("\(line)\n")
-        }
-
-        return text.build()
-    }
-
     /// The parts of the files reached, written: each with its functions,
     /// the copies it makes of functions always inlined, and a key that is
     /// the hash of its IR, as what it is keyed by in a build of the whole
@@ -1621,7 +2462,9 @@ struct KeptParts {
                 continue
             }
 
-            guard let members = byFile[file] else {
+            // The shared part has the program's start, with no function of its
+            // own too.
+            guard let members = byFile[file] ?? (file.isEmpty ? [] : none) else {
                 continue
             }
 
@@ -1673,33 +2516,9 @@ extension IncrementalBuild {
         }
 
         var started = BuildTimings.start(timings)
-        let unit = SilUnit({ tree in owned.contains(tree) })
-        unit.sees = sees
-        unit.asked = asked
-        unit.named = named
-        // What root inference said of the functions kept, for the calls to
-        // them to be checked against, as other units' are (#1057).
-        var mine = promised
-        IncrementalBuild.readRoots(plan.base + ".roots", into: &mine)
-        unit.promised = mine
-        unit.keeps = { tree in owned.contains(tree) && plan.keeps(tree.path) }
-        unit.keepsBody = { node in plan.keepsBody(node) }
-        unit.keptInstances = plan.instances
-        if let sources = written {
-            unit.source = { tree in sources.writtenOf(tree) }
-        }
-
-        let (silModule, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: false, patch: false)
-        if !lowering.isEmpty {
-            return (lowered: none, why: "lowering reported")
-        }
-
-        if silModule.readsFields && !settings.fieldDescriptors || silModule.profileSites != none {
-            return (lowered: none, why: "its code reads fields, or counts calls")
-        }
-
-        if settings.fieldDescriptors {
-            silModule.fieldDescriptors = true
+        let (reachedModule, unit, refused) = IncrementalBuild.lowerBodies(compilation, index, owned, settings, sees: sees, asked: asked, named: named, written: written, promised: promised, plan)
+        guard let silModule = reachedModule else {
+            return (lowered: none, why: refused)
         }
 
         silModule.checkExclusivity = settings.exclusivity
@@ -1725,6 +2544,20 @@ extension IncrementalBuild {
             return (lowered: none, why: why)
         }
 
+        if let why = KeptParts.unasked(plan, silModule) {
+            BuildTimings.end(timings, "parts: SIL kept", started)
+            return (lowered: none, why: why)
+        }
+
+        // What each part calls of other units', before the emitter's own
+        // functions are made: what root inference saw.
+        var calls = KeptParts.callsOf(silModule)
+        for file in plan.record.order {
+            if !plan.reached.contains(file), let kept = plan.record.calls[file] {
+                calls[file] = kept
+            }
+        }
+
         let texts = KeptParts.silTexts(silModule, only: plan.reached)
         BuildTimings.end(timings, "parts: SIL kept", started)
         started = BuildTimings.start(timings)
@@ -1746,7 +2579,7 @@ extension IncrementalBuild {
         }
 
         // Every function of the unit a part names is there to be linked with.
-        if let why = KeptParts.lacking(plan, silModule, parts, context) {
+        if let why = KeptParts.lacking(plan, parts, context) {
             for (_, ir) in parts {
                 ir?.discard()
             }
@@ -1761,96 +2594,14 @@ extension IncrementalBuild {
             info.describers = first
         }
 
-        // What lowering said of the functions kept is what it said of them
-        // last: their roots, and what they took of other units'; and what
-        // the unit asks, and the types it laid out.
-        var lastRoots: Dictionary<String, String> = [:]
-        IncrementalBuild.readRoots(plan.base + ".roots", into: &lastRoots)
-        var home: Dictionary<String, String> = [:]
-        for file in plan.record.order {
-            for function in plan.record.functions[file] ?? [] {
-                home[function] = file
+        var has = Set<String>()
+        for (part, _) in parts {
+            for function in part.functions {
+                has.insert(function)
             }
         }
 
-        // A function is kept if its part is, its SIL is, or its body is
-        // (declared, not lowered); one the last build had and this one has
-        // not (renamed by an overload) is not.
-        let kept = { (function: String) in
-            if plan.spliced.contains(function) {
-                return true
-            }
-
-            if let here = silModule.find(function) {
-                return here.blocks.isEmpty && here.checkedBefore
-            }
-
-            if let part = home[function] {
-                return !plan.reached.contains(part)
-            }
-
-            return false
-        }
-
-        for (function, said) in lastRoots {
-            if !kept(function) {
-                continue
-            }
-
-            if info.roots[function] == none {
-                info.roots[function] = said
-            }
-
-            info.relied.remove(function)
-        }
-
-        // What the functions kept took of other units' is what those say
-        // now: where one says otherwise, the front record finds the bodies
-        // calling it reached, and the unit is lowered whole.
-        var lastRelied: Dictionary<String, String> = [:]
-        IncrementalBuild.readRoots(KeptParts.reliedOf(plan.base), into: &lastRelied)
-        // Of those, the ones another unit still has: what a body reached
-        // took last and no longer calls stays until the unit is lowered
-        // whole, which at worst compiles it again for nothing. And what
-        // the functions kept call that says something now, which they may
-        // have been lowered without: the front record finds the bodies
-        // calling it reached, and they are lowered again.
-        for (function, _) in lastRelied {
-            if info.relied[function] == none && lastRoots[function] == none, let said = promised[function] {
-                info.relied[function] = said
-            }
-        }
-
-        var calls = KeptParts.callsOf(silModule)
-        for file in plan.record.order {
-            if !plan.reached.contains(file), let kept = plan.record.calls[file] {
-                calls[file] = kept
-            }
-        }
-
-        for (_, called) in calls {
-            for function in called {
-                if info.relied[function] == none && lastRoots[function] == none && home[function] == none, let said = promised[function] {
-                    info.relied[function] = said
-                }
-            }
-        }
-
-        for line in (try? File.readLines(plan.base + ".asks")) ?? [] {
-            if !line.isEmpty {
-                info.asks.insert(line)
-            }
-        }
-
-        var describes = SilPassManager.describesValues(silModule)
-        for line in (try? File.readLines(plan.base + ".abi")) ?? [] {
-            if line.hasPrefix(IncrementalBuild.describesLine) {
-                describes = true
-            } else if !line.hasPrefix(IncrementalBuild.describersLine), let (type, shape) = IncrementalBuild.splitAtTab(line, last: false), info.abi[type] == none {
-                info.abi[type] = shape
-            }
-        }
-
+        let describes = KeptParts.settle(plan, silModule, calls, promised, has)
         var abi: String[] = []
         for (type, shape) in info.abi {
             abi.append("\(type)\t\(shape)")
@@ -1865,16 +2616,17 @@ extension IncrementalBuild {
         }
 
         var lowered = LoweredUnit(none, abi.joined(separator: "\n"), [])
-        lowered.askedAt = KeptParts.askedAt(silModule, plan.record)
+        IncrementalBuild.record(silModule, plan, &lowered)
         lowered.calls = calls
         lowered.keptParts = true
         lowered.parts = parts
         lowered.readForOrder = unit.readForOrder
         lowered.unit = info
-        lowered.shared = plan.reached.contains("") ? KeptParts.sharedPrints(silModule) : plan.record.shared
-        lowered.mentions = KeptParts.mentionsOf(silModule, plan)
-        lowered.within = KeptParts.withinParts(silModule, plan)
-        lowered.registered = plan.reached.contains("") ? LlvmEmitter.registered(silModule) : plan.record.registered
+        if !plan.reached.contains("") {
+            lowered.shared = plan.record.shared
+            lowered.registered = plan.record.registered
+        }
+
         for (part, _) in parts {
             lowered.wholeKeys[part.file] = plan.reached.contains(part.file) ? "" : plan.record.wholeKeys[part.file] ?? ""
         }
@@ -1887,6 +2639,107 @@ extension IncrementalBuild {
 
         return (lowered: lowered, why: "")
     }
+
+    /// Lowers the bodies of a unit a change reached ('plan'), the rest
+    /// declared: its module, or why it is to be lowered whole.
+    static fn lowerBodies(
+        _ compilation: Compilation, _ index: SilProgram, _ owned: Set<SourceFile>, _ settings: BuildSettings,
+        sees: ((SourceFile) -> Bool)?, asked: UnitAsks[], named: NamedInstances[], written: ProgramSources?, promised: Dictionary<String, String>, _ plan: KeptPlan
+    ) -> (silModule: SilModule?, unit: SilUnit, why: String) {
+        let unit = SilUnit({ tree in owned.contains(tree) })
+        unit.sees = sees
+        unit.asked = asked
+        unit.named = named
+        // What root inference said of the functions kept, for the calls to
+        // them to be checked against, as other units' are (#1057).
+        var mine = promised
+        IncrementalBuild.readRoots(plan.base + ".roots", into: &mine)
+        unit.promised = mine
+        unit.keeps = { tree in owned.contains(tree) && plan.keeps(tree.path) }
+        unit.keepsBody = { node in plan.keepsBody(node) }
+        unit.keptInstances = plan.instances
+        plan.want()
+        unit.wanted = plan.wanted
+        unit.saysOrigins = true
+        unit.elsewhere = plan.record.elsewhere
+        unit.keptOpensErrors = plan.record.flags.contains("opens")
+        unit.keptHoldsErrors = plan.record.flags.contains("holds")
+        if let sources = written {
+            unit.source = { tree in sources.writtenOf(tree) }
+        }
+
+        let (silModule, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: false, patch: false)
+        if !lowering.isEmpty {
+            return (silModule: none, unit: unit, why: "lowering reported")
+        }
+
+        if let why = unit.unwanted {
+            return (silModule: none, unit: unit, why: why)
+        }
+
+        if silModule.readsFields && !settings.fieldDescriptors || silModule.profileSites != none {
+            return (silModule: none, unit: unit, why: "its code reads fields, or counts calls")
+        }
+
+        if settings.fieldDescriptors {
+            silModule.fieldDescriptors = true
+        }
+
+        return (silModule: silModule, unit: unit, why: "")
+    }
+
+    /// Lowers the bodies of an optimised unit a change reached ('plan'),
+    /// with the rest as the last build's lowering made them (KeptParts.raw):
+    /// the whole unit's module, for its SIL passes, and what the next build
+    /// keeps of it; or why the unit is to be lowered whole. Under
+    /// SABLE_CHECK_FRONT=1 compared with the unit lowered whole.
+    static fn join(
+        _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[], _ settings: BuildSettings, _ timings: BuildTimings?,
+        sees: ((SourceFile) -> Bool)?, asked: UnitAsks[], named: NamedInstances[], written: ProgramSources?, promised: Dictionary<String, String>,
+        _ context: UnitPartsContext, _ plan: KeptPlan
+    ) -> (made: (silModule: SilModule, unit: SilUnit, said: LoweredUnit)?, why: String) {
+        var owned = Set<SourceFile>()
+        for tree in trees {
+            owned.insert(tree)
+        }
+
+        var started = BuildTimings.start(timings)
+        let (reachedModule, unit, refused) = IncrementalBuild.lowerBodies(compilation, index, owned, settings, sees: sees, asked: asked, named: named, written: written, promised: promised, plan)
+        BuildTimings.end(timings, "sil", started)
+        guard let silModule = reachedModule else {
+            return (made: none, why: refused)
+        }
+
+        started = BuildTimings.start(timings)
+        defer {
+            BuildTimings.end(timings, "parts: SIL kept", started)
+        }
+
+        if let why = KeptParts.splice(plan, silModule, context.directory) ?? KeptParts.unasked(plan, silModule) ?? KeptParts.missed(plan, silModule) ?? KeptParts.joinTables(plan, silModule) {
+            return (made: none, why: why)
+        }
+
+        KeptParts.inAnyOrder(silModule)
+        var said = LoweredUnit(none, "", [])
+        said.keptParts = true
+        KeptParts.keepRaw(silModule, plan, context.directory, &said)
+        IncrementalBuild.record(silModule, plan, &said)
+        var has = Set<String>()
+        for function in silModule.functions {
+            if !function.blocks.isEmpty {
+                has.insert(function.name)
+            }
+        }
+
+        _ = KeptParts.settle(plan, silModule, said.calls, promised, has)
+        if KeptParts.checking {
+            if let problem = KeptParts.checkJoined(compilation, index, owned, settings, sees: sees, asked: asked, named: named, written: written, promised: promised, silModule) {
+                return (made: (silModule: silModule, unit: unit, said: LoweredUnit(none, "", ["internal error: \(problem)"])), why: "")
+            }
+        }
+
+        return (made: (silModule: silModule, unit: unit, said: said), why: "")
+    }
 }
 
 extension IncrementalBuild {
@@ -1894,7 +2747,7 @@ extension IncrementalBuild {
     /// the others kept (KeptParts.plan); none, with why, where it is
     /// compiled as before. 'names' and 'hashes' are its files' and their
     /// texts' hashes.
-    static fn keptPlan(_ unit: BuildUnit, entry: Bool, _ names: String[], _ hashes: String[], _ objects: String, _ frontsDirectory: String, _ fronts: FrontRecords, _ context: UnitPartsContext) -> (plan: KeptPlan?, why: String) {
+    static fn keptPlan(_ unit: BuildUnit, entry: Bool, _ names: String[], _ hashes: String[], _ objects: String, _ frontsDirectory: String, _ fronts: FrontRecords, _ context: UnitPartsContext, joins: Bool) -> (plan: KeptPlan?, why: String) {
         let record = KeptUnit.read(KeptParts.path(frontsDirectory, unit.name))
         let last = FrontRecord.read(fronts.pathOf(unit.name))
         if let front = last, front.salt != fronts.salt {
@@ -1938,12 +2791,18 @@ extension IncrementalBuild {
         }
 
         for file in made.record.order {
-            if !made.reached.contains(file) && !context.kept(made.record.keys[file] ?? "") {
+            let key = made.record.keys[file] ?? ""
+            if joins {
+                if !File.exists(Path.join(context.directory, key + KeptParts.raw)) {
+                    return (plan: none, why: "the SIL of a part kept is gone")
+                }
+            } else if !made.reached.contains(file) && !context.kept(key) {
                 return (plan: none, why: "the object of a part kept is gone")
             }
         }
 
         made.base = base
+        made.joins = joins
         return (plan: made, why: "")
     }
 
@@ -1989,7 +2848,7 @@ extension IncrementalBuild {
             record.bodies[tree.path] = bodies
         }
 
-        for (part, _) in lowered.parts {
+        for (part, _) in lowered.raw.isEmpty ? lowered.parts : [] {
             record.order.append(part.file)
             record.keys[part.file] = part.key
             record.wholeKeys[part.file] = lowered.wholeKeys[part.file] ?? ""
@@ -1997,6 +2856,19 @@ extension IncrementalBuild {
             record.copies[part.file] = part.copies
         }
 
+        // Of an optimised unit, a part is what is kept of its SIL.
+        for (file, key, functions) in lowered.raw {
+            record.order.append(file)
+            record.keys[file] = key
+            record.functions[file] = functions
+        }
+
+        record.head = lowered.head
+        record.owned = lowered.owned
+        record.copied = lowered.copied
+        record.notInlined = lowered.notInlined
+        record.elsewhere = lowered.elsewhere
+        record.flags = lowered.flags
         record.shared = lowered.shared
         record.within = lowered.within
         record.registered = lowered.registered
@@ -2016,6 +2888,8 @@ extension IncrementalBuild {
         }
 
         record.calls = lowered.calls
+        record.laidOut = lowered.laidOut
+        record.instances = lowered.instances
         for (function, words) in lowered.mentions {
             let named = words.filter({ types.contains($0) })
             if named.isEmpty {

@@ -10,6 +10,24 @@ import Sable.Syntax
 import Sable.Collections
 import Sable.Text
 
+/// The name of the type asked for last (SilGen.qualifiedName): a type's
+/// functions are named one after another.
+struct OwnerName {
+    private var type: NamedTypeSymbol? = none
+    private var name: String = ""
+
+    init() { }
+
+    mutating fn of(_ owner: NamedTypeSymbol) -> String {
+        if type !== owner {
+            type = owner
+            name = SilGen.qualifiedName(owner)
+        }
+
+        return name
+    }
+}
+
 extension SilGen {
     public static var globalsInit: String => "$globals.init"
     public static var globalsDeinit: String => "$globals.deinit"
@@ -19,76 +37,51 @@ extension SilGen {
     /// 'all': declare every global of the program, as the whole program and
     /// the unit the program starts in, which sets them all up, do;
     /// otherwise only the unit's own, and the rest when named.
-    fn declareGlobals(all: Bool) {
-        for tree in compilation.syntaxTrees {
-            let model = compilation.getSemanticModel(tree)
-            var fields: FieldSymbol[] = []
-            if takesInterface(tree) {
-                for declared in compilation.interfaceDeclarations(tree) {
-                    if let field = declared as? FieldSymbol {
-                        fields.append(field)
-                    }
-                }
-            } else {
-                for declaration in declarations(tree) {
-                    if FieldDeclarationSyntax.cast(declaration) == none && ConstDeclarationSyntax.cast(declaration) == none {
-                        continue
-                    }
-
-                    if let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol {
-                        fields.append(field)
-                    }
-                }
+    fn declareGlobals(_ globals: (field: FieldSymbol, model: SemanticModel)[], all: Bool) {
+        for (field, model) in globals {
+            let tree = model.tree
+            if let owner = field.containingSymbol as? NamedTypeSymbol, owner.isGenericDefinition {
+                continue
             }
 
-            for field in fields {
-                if !SilGen.isGlobal(field) {
-                    continue
+            // One set up on first use is set up by its own unit: another,
+            // the one the program starts in too, makes its storage only
+            // where its code names it.
+            if (!all || setUpOnFirstUse(field)) && !ownsOrWhole(tree) {
+                otherGlobals.insert(field)
+                if all && !patch && !SilGen.isStandardLibraryMember(field) && ofAnotherPackage(field) && startShows(field, model) {
+                    startedGlobals.append(field)
                 }
 
-                if let owner = field.containingSymbol as? NamedTypeSymbol, owner.isGenericDefinition {
-                    continue
-                }
+                continue
+            }
 
-                // One set up on first use is set up by its own unit: another,
-                // the one the program starts in too, makes its storage only
-                // where its code names it.
-                if (!all || setUpOnFirstUse(field)) && !ownsOrWhole(tree) {
-                    otherGlobals.insert(field)
-                    if all && !patch && !SilGen.isStandardLibraryMember(field) && ofAnotherPackage(field) && startShows(field, model) {
-                        startedGlobals.append(field)
-                    }
+            // Compile-time evaluation sets up no global of a file of the
+            // standard library it does not check: none it computes reads
+            // one, and one it names is declared then.
+            if evaluation != none && !field.isConstant && isUnchecked(tree) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) {
+                otherGlobals.insert(field)
+                continue
+            }
 
-                    continue
-                }
-
-                // Compile-time evaluation sets up no global of a file of the
-                // standard library it does not check: none it computes reads
-                // one, and one it names is declared then.
-                if evaluation != none && !field.isConstant && isUnchecked(tree) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) {
-                    otherGlobals.insert(field)
-                    continue
-                }
-
-                if let name = declareGlobal(field) {
-                    if silModule.lazyGlobals.contains(name) {
-                        if !patch {
-                            firstUseGlobals.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
-                            // A library C links starts with its own unit
-                            // (#1149), whose package's globals are set up on
-                            // first use too, as no other unit can tell it
-                            // from a dependency's: it reaches them first as
-                            // it loads, after its dependencies'.
-                            if library && !SilGen.isStandardLibraryMember(field) && startShows(field, model) {
-                                startedGlobals.append(field)
-                            }
+            if let name = declareGlobal(field) {
+                if silModule.lazyGlobals.contains(name) {
+                    if !patch {
+                        firstUseGlobals.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
+                        // A library C links starts with its own unit
+                        // (#1149), whose package's globals are set up on
+                        // first use too, as no other unit can tell it
+                        // from a dependency's: it reaches them first as
+                        // it loads, after its dependencies'.
+                        if library && !SilGen.isStandardLibraryMember(field) && startShows(field, model) {
+                            startedGlobals.append(field)
                         }
-                    } else {
-                        // A library's constant whose value is written needs
-                        // no syntax of its own, nor its file read.
-                        let held = isGivenConstant(field) ? model : bodyModel(model, field.declarations[0])
-                        globalFields.append((field: field, name: name, model: held))
                     }
+                } else {
+                    // A library's constant whose value is written needs
+                    // no syntax of its own, nor its file read.
+                    let held = isGivenConstant(field) ? model : bodyModel(model, field.declarations[0])
+                    globalFields.append((field: field, name: name, model: held))
                 }
             }
         }
@@ -1094,7 +1087,22 @@ extension SilGen {
         return TypeSubstitution.reveal(substitution.apply(type), standsFor)
     }
 
-    static fn isGeneric(_ symbol: FunctionSymbol) -> Bool => !SilGen.typeParametersOf(symbol).isEmpty
+    static fn isGeneric(_ symbol: FunctionSymbol) -> Bool {
+        if let owner = SilGen.owner(symbol)?.originalDefinition, !owner.typeParameters.isEmpty || owner.typeKind == .Protocol && owner.selfTypeParameter != none {
+            return true
+        }
+
+        // One that gives its class's Self is made for each class.
+        if symbol.dynamicSelf != none {
+            return true
+        }
+
+        if symbol.functionKind == .Accessor, let indexer = symbol.containingSymbol as? FunctionSymbol, indexer.functionKind == .Subscript, !indexer.typeParameters.isEmpty {
+            return true
+        }
+
+        return !symbol.ownTypeParameters.isEmpty
+    }
 
     /// What an access gave a generic subscript requirement's own type
     /// parameters, given to its witness's as well, in order (#1124).
@@ -1260,6 +1268,14 @@ extension SilGen {
         instances[name] = type
         instanceOrigins[name] = (symbol: symbol, substitution: substitution, requester: loweringInstance)
         requests[name] = at
+        if unit?.saysOrigins == true && localGenerics[symbol] == none {
+            var origin = baseName
+            for parameter in SilGen.typeParametersOf(symbol) {
+                origin += " " + SilGen.hex(SymbolWriter.typeBytes(substitution.lookup(parameter)!))
+            }
+
+            silModule.unit?.origins[name] = origin
+        }
 
         // One a kept part has (SilUnit.keptInstances): declared, not lowered.
         if unit?.keptInstances.contains(name) == true {
@@ -1269,6 +1285,48 @@ extension SilGen {
 
         pending.append((symbol: symbol, name: name, type: type, substitution: substitution))
         return (name: name, type: type)
+    }
+
+    /// Asks for the instances the unit wants though what asks for them is
+    /// not lowered (SilUnit.wanted), as it asked for them.
+    fn askAgain() {
+        guard let owner = unit, !owner.wanted.isEmpty else {
+            return
+        }
+
+        var byName: Dictionary<String, FunctionSymbol> = [:]
+        for (symbol, name) in names {
+            byName[name] = symbol
+        }
+
+        for wanted in owner.wanted {
+            let words = wanted.origin.split(separator: ' ')
+            guard let symbol = byName[words[0]], let source = declarationsBySymbol[symbol] else {
+                owner.unwanted = "\(wanted.name) is of no function now"
+                return
+            }
+
+            let parameters = SilGen.typeParametersOf(symbol)
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for i in 0..<parameters.count {
+                if i + 1 < words.count, let type = SymbolReader.type(SilGen.bytes(hex: words[i + 1]), compilation.modules) {
+                    map[parameters[i]] = type
+                }
+            }
+
+            if parameters.count + 1 != words.count || map.count != parameters.count {
+                owner.unwanted = "\(wanted.name) is of types that are not found"
+                return
+            }
+
+            requester = wanted.asker
+            let made = instance(symbol, TypeSubstitution(map), source.syntaxOr(compilation.syntaxTrees[0].root))
+            requester = ""
+            if made?.name != wanted.name {
+                owner.unwanted = "\(wanted.name) is another instance now"
+                return
+            }
+        }
     }
 
     /// A protocol's default implementation, for the type Self stands for:
@@ -1835,7 +1893,8 @@ extension SilGen {
     /// binder makes every concrete subclass override it, and an abstract
     /// class cannot be made.
     fn abstractStub(_ method: FunctionSymbol) {
-        let name = names[method] ?? SilGen.mangle(method, false)
+        var owner = OwnerName()
+        let name = names[method] ?? SilGen.mangle(method, false, &owner)
         guard silModule.find(name) == none, !method.declarations.isEmpty, let type = signatureOf(method, method.declarations[0], .empty) else {
             return
         }
@@ -1950,14 +2009,14 @@ extension SilGen {
     /// extension gives a type of another module says whose it is last,
     /// 'Sable.Core.Int.tag$in$App': two modules may each give the type one
     /// (#1018), and a name is the same whatever else a program holds.
-    static fn mangle(_ symbol: FunctionSymbol, _ overloaded: Bool) -> String {
+    static fn mangle(_ symbol: FunctionSymbol, _ overloaded: Bool, _ last: inout OwnerName) -> String {
         var member: Symbol = symbol
         if symbol.functionKind == .Accessor, let accessed = symbol.containingSymbol, accessed is FieldSymbol || accessed is FunctionSymbol {
             member = accessed
         }
 
         // An array's extension is named within its own module already.
-        let name = SilGen.nameInType(symbol, overloaded)
+        let name = SilGen.nameInType(symbol, overloaded, &last)
         guard let ext = member.containingSymbol as? ExtensionSymbol, let giver = ext.givenBy, ext.extendedType.extendedArray == none else {
             return name
         }
@@ -1965,12 +2024,12 @@ extension SilGen {
         return "\(name)$in$\(giver.name)"
     }
 
-    static fn nameInType(_ symbol: FunctionSymbol, _ overloaded: Bool) -> String {
+    static fn nameInType(_ symbol: FunctionSymbol, _ overloaded: Bool, _ last: inout OwnerName) -> String {
         // A module's computed variable's accessor is the module's:
         // 'M.ready.get'.
         var owner = symbol.containingSymbol?.name ?? ""
         if let type = SilGen.owner(symbol) {
-            owner = SilGen.qualifiedName(type)
+            owner = last.of(type)
         } else if let property = symbol.containingSymbol as? FieldSymbol, let declaring = property.containingSymbol as? ModuleSymbol {
             owner = declaring.name
         }
@@ -2052,6 +2111,19 @@ extension SilGen {
     /// specialiser puts a type's name where another's has a type parameter
     /// (replaceOpaqueInName).
     public static fn sanitise(_ text: String) -> String {
+        // Most have nothing to replace.
+        var plain = true
+        for c in text.utf8Slice() {
+            if !(c >= 0x61 && c <= 0x7A || c >= 0x41 && c <= 0x5A || c >= 0x30 && c <= 0x39 || c == 0x5F || c == 0x2E || c == 0x24) {
+                plain = false
+                break
+            }
+        }
+
+        if plain {
+            return text
+        }
+
         let builder = TextBuilder()
         for c in text {
             if c.codePoint > 0xFFFF {

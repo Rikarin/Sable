@@ -93,13 +93,10 @@ public final class Compilation {
     /// The files with a 'public import', once asked for.
     var handingFiles: SourceFile[]? = none
 
-    /// The program extends a type of the library's: its symbols are then
-    /// declared from source.
-    var extendsInterface: Bool = false
-
-    /// Optional's conformances are to be checked: an extension conforms it.
-    /// Optional is declared by the compiler, so nothing else asks.
-    var checksOptional: Bool = false
+    /// The types whose conformances are checked for an extension's sake, no
+    /// declaration of theirs asking: Optional, which the compiler declares,
+    /// and those taken from a library's symbols, checked there without it.
+    public internal(set) var checkedForExtensions = Set<NamedTypeSymbol>()
 
     public let syntaxTrees: SourceFile[]
     public let options: ParseOptions
@@ -322,8 +319,7 @@ public final class Compilation {
 
     /// A compilation of the files, taking the libraries' declarations from
     /// their symbols where it can: unless the program brings a file of one,
-    /// or extends one of their types, when they are declared from the
-    /// source as ever (Compilation.Create).
+    /// when they are declared from the source as ever (Compilation.Create).
     public static fn create(_ syntaxTrees: SourceFile[], _ options: ParseOptions, libraries given: LibrarySymbols[] = []) -> Compilation {
         var libraries = given
         if libraries.isEmpty, let forced = LibrarySymbols.forced(syntaxTrees, options) {
@@ -332,7 +328,7 @@ public final class Compilation {
 
         if !libraries.isEmpty {
             let compilation = Compilation(syntaxTrees, options, libraries: libraries)
-            if compilation.isAgainstInterface && !compilation.extendsInterface {
+            if compilation.isAgainstInterface {
                 return compilation
             }
         }
@@ -1451,10 +1447,8 @@ public final class Compilation {
                 diagnostic.related.append(related)
             }
 
-            if let file = tree, let written = Compilation.programsOwn(earlier, file) {
-                let library = CoreLibrary.moduleOf(file) ?? CoreLibrary.moduleName
-                reportDeclaration(.error(.ERR_DuplicateDeclaration, written.span, "'\(function.name)(\(labels.build()))' is already declared by '\(library)', whose type this extends, with the same parameters"), written.tree)
-                return
+            if let library = Compilation.libraryOf(earlier, tree) {
+                diagnostic = .error(.ERR_DuplicateDeclaration, declaration.identifier.span, "'\(function.name)(\(labels.build()))' is already declared by '\(library)', whose type this extends, with the same parameters")
             }
 
             reportDeclaration(diagnostic, tree)
@@ -2519,6 +2513,18 @@ public final class Compilation {
     /// This runs after all files are declared, because an extension may
     /// precede the declaration it extends, in this file or another.
     fn attachExtensions() {
+        // The standard library's own first: a type's members come in one
+        // order, whether the library is declared from its files or taken
+        // from its symbols, which have those already.
+        if interfaceLibrary == none {
+            let library = { (pending: PendingExtension) in CoreLibrary.isStandardLibrary(pending.scope?.tree.moduleName) }
+            var ordered = extensions.filter({ library($0) })
+            if !ordered.isEmpty && ordered.count < extensions.count {
+                ordered.append(contentsOf: extensions.filter({ !library($0) }))
+                extensions = ordered
+            }
+        }
+
         // By index, not 'for': an extension written inside another is
         // declared, and so added to the list, while its outer one is
         // attached.
@@ -2531,7 +2537,6 @@ public final class Compilation {
             currentScope = scope
 
             if isArrayExtension(declaration) {
-                extendsInterface = extendsInterface || isAgainstInterface
                 attachArrayExtension(declaration, scope)
                 continue
             }
@@ -2555,10 +2560,6 @@ public final class Compilation {
                 continue
             }
 
-            if let library = interfaceLibrary, library.declares(extended) {
-                extendsInterface = true
-            }
-
             let ext = ExtensionSymbol(extended, declaration.node, declaringModule: scope?.moduleSymbol, file: scope?.tree)
             if let element = wrapped {
                 attachOptionalExtension(ext, declaration, element, scope)
@@ -2568,6 +2569,12 @@ public final class Compilation {
 
             recordDeclaration(declaration.node, ext)
             typeBinder.bindExtensionWhereClause(ext, declaration, scope)
+
+            // Once, however many extensions it has.
+            let undeclared = extended.extendedOptional != none ? declaration.baseTypes != none : isTakenFromInterface(extended)
+            if undeclared && checkedForExtensions.insert(extended) {
+                typeBinder.deferConformanceCheck(extended)
+            }
 
             // ': P' on an extension is retroactive conformance. With a
             // 'where' clause it is conditional: 'extension Box: P where T: P'
@@ -2599,12 +2606,6 @@ public final class Compilation {
                 })
 
                 extended.addConforming(ext)
-
-                // Once, however many extensions conform it.
-                if extended.extendedOptional != none && !checksOptional {
-                    checksOptional = true
-                    typeBinder.deferConformanceCheck(extended)
-                }
             }
 
             // A value type's extension may add an initialiser that gives self
@@ -2870,17 +2871,15 @@ public final class Compilation {
             || declaresRequirement && other.containingSymbol is ExtensionSymbol
     }
 
-    /// Where a declaration that one in the standard library's 'tree' repeats
-    /// is written, where that is in the program: the library's is never the
-    /// one too many, whichever was declared first.
-    static fn programsOwn(_ earlier: Symbol, _ tree: SourceFile) -> (span: TextSpan, tree: SourceFile)? {
-        guard CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)), let file = (earlier.containingSymbol as? ExtensionSymbol)?.file, !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(file)),
-            !earlier.declaringSyntax.isEmpty else {
+    /// The standard library's module that has a declaration which one in
+    /// 'tree', the program's, repeats in an extension of its type.
+    static fn libraryOf(_ existing: Symbol, _ tree: SourceFile?) -> String? {
+        guard let written = tree, !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(written)) else {
             return none
         }
 
-        let written = earlier.declaringSyntax[0]
-        return (span: Symbol.nameTokenOf(earlier, written)?.span ?? written.span, tree: file)
+        let home = (existing.containingSymbol as? ExtensionSymbol).map({ $0.declaringModule }) ?? existing.containingModule
+        return CoreLibrary.isStandardLibrary(home?.name) ? home?.name : none
     }
 
     fn reportDuplicate(_ identifier: SyntaxToken, _ name: String, _ existing: Symbol) {
@@ -2904,8 +2903,8 @@ public final class Compilation {
             }
         }
 
-        if let scope = currentScope, let written = Compilation.programsOwn(existing, scope.tree) {
-            reportDeclaration(.error(.ERR_DuplicateDeclaration, written.span, "'\(name)' is already declared by '\(scope.moduleSymbol.name)', whose type this extends"), written.tree)
+        if let library = Compilation.libraryOf(existing, currentScope?.tree) {
+            reportDeclaration(.ERR_DuplicateDeclaration, identifier.span, "'\(name)' is already declared by '\(library)', whose type this extends")
             return
         }
 

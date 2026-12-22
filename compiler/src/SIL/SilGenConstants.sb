@@ -17,6 +17,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.Syntax
+import Sable.Text
 
 /// A constant's value as compile-time evaluation computed it: what the
 /// C#'s interpreter gives, a number, a Bool, a Char, a string, the parts of
@@ -229,6 +230,40 @@ extension SilGen {
         })
     }
 
+    /// Where the text has the word, no letter, digit or '_' beside it.
+    static fn placesOf(_ word: String, _ text: String) -> Int[] {
+        if !text.contains(word) {
+            return []
+        }
+
+        let bytes = text.utf8Bytes()
+        let wanted = word.utf8Bytes()
+        var places: Int[] = []
+        var i = 0
+        while i + wanted.count <= bytes.count {
+            if bytes[i] != wanted[0] || i > 0 && isWord(bytes[i - 1]) || i + wanted.count < bytes.count && isWord(bytes[i + wanted.count]) {
+                i += 1
+                continue
+            }
+
+            var same = 1
+            while same < wanted.count && bytes[i + same] == wanted[same] {
+                same += 1
+            }
+
+            if same == wanted.count {
+                places.append(i)
+            }
+
+            i += same
+        }
+
+        return places
+    }
+
+    static fn isWord(_ byte: U8) -> Bool =>
+        byte >= 0x61 && byte <= 0x7A || byte >= 0x41 && byte <= 0x5A || byte >= 0x30 && byte <= 0x39 || byte == 0x5F || byte >= 0x80
+
     fn evaluate() -> ConstantTable {
         let evaluation = self.evaluation!
         var constants: (field: FieldSymbol, syntax: ConstDeclarationSyntax, model: SemanticModel)[] = []
@@ -241,9 +276,10 @@ extension SilGen {
             // time. A file the lowering does not check has its constants
             // bound alone ('bodyModel'). A 'comptime' block may be in a body,
             // so it is looked for by its keyword. The text is searched
-            // first: walking every file's tree for either was most of a
-            // small edit's lowering, the standard library's files having
-            // neither. A library taken from its interface has no block, and
+            // first, for the word on its own, and the tree walked only down
+            // to where one is: walking every file's tree for either, or each
+            // file's whose comments have one, was most of a small edit's
+            // lowering. A library taken from its interface has no block, and
             // says which of its constants are computed.
             if compilation.isFromInterface(tree) {
                 for declared in compilation.interfaceDeclarations(tree) {
@@ -272,17 +308,19 @@ extension SilGen {
                 continue
             }
 
-            let text = tree.text
             var declarations: ConstDeclarationSyntax[] = []
-            if text.contains("const") {
-                for node in tree.root.descendantNodes() {
-                    if let declaration = ConstDeclarationSyntax.cast(node) {
+            for start in SilGen.placesOf("const", tree.text) {
+                for node in tree.root.descendantNodes(within: TextSpan(start: start, length: 1)) {
+                    if let declaration = ConstDeclarationSyntax.cast(node), declaration.constKeyword.span.start == start {
                         declarations.append(declaration)
                     }
                 }
             }
 
-            let comptime = text.contains("comptime") && tree.root.descendantTokens().contains(where: { $0.kind == SableKind.ComptimeKeyword.raw })
+            let comptime = SilGen.placesOf("comptime", tree.text).contains(where: { start in
+                tree.root.descendantTokens(within: TextSpan(start: start, length: 1)).contains(where: { $0.kind == SableKind.ComptimeKeyword.raw })
+            })
+
             if declarations.isEmpty && !comptime {
                 continue
             }

@@ -2315,10 +2315,14 @@ the shared part where its functions, or what it registers, name one
 the parts of the functions of other units' files it has (their generic
 functions' instances, the functions always inlined it copies); every
 body of a file whose imports changed (what a name finds there may be
-another declaration, #992); then, to a fixed point, each body asking for
-an instance in a part reached, with its part (the instance is lowered
-from its generic as it is now, never kept), and each part copying a
-function always inlined of a part reached. A place is in a name's
+another declaration, #992); then, to a fixed point, each part copying a
+function always inlined of a part reached. An instance of a generic
+function whose body is reached, or whose types changed, is lowered again
+from its generic as it is now, though what asks for it is kept: the record
+says what each is of, the generic function and its type arguments, for it to
+be asked for again without lowering what asks (`SilUnit.wanted`,
+`SilGen.askAgain`, #1406). Only a generic function declared in a body is
+asked for by the body that holds it, which is reached with it. A place is in a name's
 fingerprint only where code a body lowers carries it (a generic's body, a
 field's initial value), so a line added above a declaration reaches only
 the bodies that lower its code. The parts of the files with no body reached are kept whole. Of a
@@ -2327,7 +2331,8 @@ file with one, only the bodies reached are bound, checked and lowered
 as checked before, with what root inference said of them last as #1057's
 promises, and their SIL is read from the part's saved SIL, moved by the
 lines the bodies above them gained or lost, and spliced in before the
-part is emitted, with the closures and instances it has. A body kept
+part is emitted, with the closures and instances it has. Of the saved text only the
+functions taken are parsed (`SilTexts`). A body kept
 keeps its warnings. Every file of the unit is parsed, for its
 declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
 of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
@@ -2366,8 +2371,7 @@ functions is what those say now (each part records the other units'
 functions it calls), so a summary another unit changed reaches the bodies
 kept that call it — and another unit compiled again with its key as it
 was, as its `.relied` no longer holds (#1057), keeps its parts, reaching
-only those bodies; what a body reached no longer calls
-stays in `.relied` until the unit is lowered whole.
+only those bodies; what no body calls now is not in its `.relied`.
 
 `--timings` counts `files kept`, `files reached`, `bodies kept`,
 `functions from SIL kept` and `units kept in parts lowered whole`; with
@@ -2379,7 +2383,7 @@ its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
 functions it had and the key the whole unit's lowering gives it; the
 shared part's functions are as kept; and the unit's roots, types and asks
-are the same, its relied at least as much. An internal error says which,
+are the same, and what it relied on of other units. An internal error says which,
 and writes the IR of a part that differs (`<hash>.reached.ll`,
 `<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
 checking and lowering that body alone (and again with lines added above
@@ -2514,19 +2518,38 @@ within each part, and ThinLTO across the parts at the link, as across
 units. What the linker keeps one of is `weak_odr` in such a part rather
 than `linkonce_odr`, as another part may use what its own does not, and a
 copy of another unit's function, internal, is copied into each part that
-calls it. The parts are not kept by keys of their own: the SIL passes
-inline across files, so a part would have to be keyed by what it inlines
-from every other; a unit changed is split and optimised again, and lld's
-ThinLTO cache (`cache/thinlto`, below) keeps the backends that did not
-change. As in a dev build, a unit is compiled whole the first time, and
+calls it. Each part is keyed as a dev build's is, by its SIL once the
+passes have run on the unit whole (#1406): what they inlined from another
+file is in it by then, so a rebuild writes and compiles the parts the
+change and what it is inlined into reach, and the others' objects are
+linked as they were; lld's ThinLTO cache (`cache/thinlto`, below) keeps the
+backends that did not change. As in a dev build, a unit is compiled whole the first time, and
 in parts from its next compile on, so a release build from nothing is as
 it was (the parts cost more in all: compiler/ from nothing in parts was
 307 s rather than 256 s). `SABLE_OPTIMISED_PART_SIZE` sets the size, a
 test's, to split a small program
 (`an-optimised-unit-compiled-again-is-optimised-in-parts` of
-`unit-parts-tests.sb`). With parts, the emitter and LLVM do work in
-proportion to the change; the front end, which checks and lowers the unit
-whole, is most of what is left (#1228, above).
+`unit-parts-tests.sb`).
+
+An optimised unit compiled again keeps the bodies no change reached too
+(**Parts kept**, above, #1406; `KeptParts.join`). The passes need every
+body, so what is kept is not objects but SIL as lowering made it, before
+any pass: each file's functions as `cache/objects/parts/<hash>.raw`, named
+by the hash of the text, and the unit's declarations (`<hash>.head`), which
+`cache/fronts/<unit>.kept` names, with the functions the unit alone defines
+and those it has copies of. A rebuild reaches the same bodies as a dev
+build's and checks and lowers those; every other function is read back, with
+the witness tables and what else the kept bodies had registered, and the
+libraries' code copied in, the passes run and the parts written as for a
+unit lowered whole, its functions, types and tables in the order of their
+names, so that the parts' keys do not hang on what was kept. What the front
+record finds reached by what lowering said (#996) is found before the
+passes. `SABLE_CHECK_FRONT=1` compares the module, before the passes, with
+the unit lowered whole: each function's SIL and linkage, what is registered,
+the roots, types, asks and what it relied on. Which body had a type
+registered with the runtime, or asked another unit for its tables, is not
+known: what one that is gone did lasts, unused, until the unit is next
+lowered whole, in a dev build too, and is all that the check lets differ.
 
 **A test harness in parts.** `sable test`, unoptimised, with no
 debug information, no coverage, no `--emit llvm-ir`, and for this machine
@@ -2584,6 +2607,30 @@ holding it), where before those 6 units were compiled whole;
 `SABLE_CHECK_PARTS` found the other 517 the same. A compiler built in
 release parts runs as fast as one built whole (`sable fmt --check lib
 compiler/src` 4.37 s of processor time either way).
+
+Measured again on compiler/ (Windows, 16 cores, a machine other work kept
+busy, so the processor time is given; `-j 8`), statements added in a body of
+`Driver/ExplainCommand.sb`, before #1406 and after:
+
+| | before | after |
+|---|---|---|
+| dev: SIL | 1.02–1.16 s | 0.13–0.17 s (0.14–0.21 s by the clock) |
+| dev: bind | 2.5–2.8 s | 0.63–0.73 s |
+| dev, in all, by the clock | 22–36 s | 7.1–8.2 s |
+| release: bodies checked and lowered | 844, the unit's | 1 |
+| release: bind; SIL; the SIL kept, read back | 3.3–3.4 s; 3.0–3.2 s; — | 0.7–0.9 s; 0.2 s; 1.5–1.6 s |
+| release: the SIL passes, over the unit whole | 8.8–9.4 s | 8.4–9.9 s |
+| release: parts written and compiled, of 5 | 5 (emit 3.4–3.8 s, LLVM 37–39 s) | none where the passes leave the code as it was, else 1 (emit 0.9 s, LLVM 8.8–9.5 s) |
+
+Of the bind, 1.4 s was the library of the checkout declared from its source
+and checked (`SABLE_LIBRARY_SOURCE`, below).
+
+A build from nothing takes the memory it took before parts and records were
+kept (0.23.0): compiler/, dev, one unit at a time (`-j 1`), 4,296 MB at its
+peak with 5,891 MB committed, where 0.23.0 took 4,301 MB and 5,884 MB for the
+same source; with `-j 4`, side by side, 9.22 and 9.20 GB committed, which
+hangs on the units LLVM compiles at once (8.6 to 9.2 GB from one run of
+0.23.0 to another).
 
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard
@@ -2750,10 +2797,14 @@ build looks for an extended name in the library's text only when no unit
 declares a type of it, and only as a whole word, so `extension Point` of the
 program's `Point` reads neither `CodePoint` nor `FloatingPoint` (#479).
 
+A program that extends a type of the library's takes its declarations from the
+symbols too (#1406): the extension's members come after the library's own, as
+they do where the library is declared from source, whose extensions are attached
+first, and the type's conformances are checked again with it.
+
 The library is declared from its source, as before, whenever that could differ
 or is not worth it: a program that brings a file of the library or declares
-in one of its modules, or extends one of its types (whose members then come in
-another order); a first build, which compiles the library; a compile of a
+in one of its modules; a first build, which compiles the library; a compile of a
 single file (an optimised build, `sable dump sil`, a fallback to compiling
 whole) until a compile of it has checked the library whole (below); `sable check`,
 `sable test`'s harness, the documentation, and the language server, whose
@@ -3502,12 +3553,15 @@ did too, from 0.9.3):
 generators) and `<root>/runtime/*` (the C, and `runtime/browser/`'s modules),
 from disk, under the names the embedded copies have. One place
 decides where they come from, and every reader goes through it
-(`LibrarySource`, `compiler/src/Symbols/LibrarySource.sb`). A library
-read so is used as source, never as a built interface or `std.symbols`
-(as `SABLE_LIBRARY_SYMBOLS=source`), and its files, by name and content,
-are hashed into the compiler's identity, with a mark that it reads a
-checkout: nothing the build cache holds from the embedded library is used
-with it, and two runs over the same files share their entries. A root that
+(`LibrarySource`, `compiler/src/Symbols/LibrarySource.sb`). Its files, by
+name and content, are hashed into the compiler's identity, with a mark that
+it reads a checkout: nothing the build cache holds from the embedded library
+is used with it, and two runs over the same files share their entries. Among
+them the library's own unit: a build that finds it kept declares the library
+from the symbols beside it (`std.symbols`), as with the embedded one, and the
+first build of a library changed declares it from its source (until 0.24.0
+every one did, and computed its constants again: 1.4 s of binding and 0.5 s
+of lowering in each rebuild of `compiler/`, #1406). A root that
 is not a directory, has no `lib/package.sb`, `lib/Sable.Core` or
 `runtime/sable_runtime.c`, or cannot be read is an error (exit status 2),
 never the embedded library instead. It is what lets a released compiler
@@ -4638,7 +4692,8 @@ What surprised:
 `LlvmMetadata`, and asks `LlvmDebugBuilder` for each node; the numbering is
 the text's (in the order made, one node for those alike that are not
 distinct), and the escaping of a name is the builder's. The global that keeps
-the types a debugger is told of, `sable.debug.types`, and gdb's scripts are
+the types a debugger is told of, `sable.debug.types` (of a unit compiled in
+parts, in each part the classes its code makes), and gdb's scripts are
 variables of a module, `section:` and `debug:` new to `variable` and
 `constant`; `LlvmModule.use` is `llvm.used`.
 

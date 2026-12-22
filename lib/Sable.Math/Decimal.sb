@@ -28,9 +28,9 @@ module Sable.Math
 /// A value keeps the scale it was made with, so 1.20 and 1.2 are equal but
 /// write themselves differently. A sum has the larger scale of the two, a
 /// product the sum of the scales, and a quotient as many places as its
-/// exact value needs, or every one that fits when it has no end. What does
-/// not fit is rounded to nearest with ties to even; `rounded(scale:_:)`
-/// rounds by any rule. A result too large for 96 bits traps; the checked
+/// exact value needs, or every one that fits when it has no end, without
+/// the zeros rounding leaves at its end. What does not fit is rounded to
+/// nearest with ties to even; `rounded(scale:_:)` rounds by any rule. A result too large for 96 bits traps; the checked
 /// forms (`checkedAdd` and the rest) give none instead. Zero has no sign.
 ///
 /// ```sable
@@ -264,8 +264,9 @@ public struct Decimal: SignedNumeric, Comparable, Hashable {
 
     /// The quotient. An exact one has the dividend's scale less the
     /// divisor's, or as few places more as it needs; one with no end has as
-    /// many places as fit, the last rounded. A zero divisor traps, and so
-    /// does a quotient too large.
+    /// many places as fit, the last rounded, and then no zeros at its end:
+    /// one that rounds to zero is 0. A zero divisor traps, and so does a
+    /// quotient too large.
     ///
     /// ```sable
     /// assert("\(Decimal(240, scale: 2) / Decimal(2))" == "1.20")
@@ -285,11 +286,13 @@ public struct Decimal: SignedNumeric, Comparable, Hashable {
     }
 
     /// The remainder of dividing toward zero: the dividend's sign, at the
-    /// larger of the two scales. A zero divisor traps.
+    /// larger of the two scales. A dividend nearer to zero than the divisor
+    /// is its own remainder, at its own scale. A zero divisor traps.
     ///
     /// ```sable
     /// assert("\(Decimal(36, scale: 1) % Decimal(13, scale: 1))" == "1.0")
     /// assert("\(Decimal(-10) % Decimal(3))" == "-1")
+    /// assert("\(Decimal(2) % Decimal(250, scale: 2))" == "2")
     /// ```
     public operator % (lhs: Decimal, rhs: Decimal) -> Decimal {
         if rhs.isZero {
@@ -530,18 +533,7 @@ public struct Decimal: SignedNumeric, Comparable, Hashable {
 
         if rest == 0 {
             // Exact: the zeros added past the ideal scale come off again.
-            let least = ideal < 0 ? 0 : ideal
-            while scale > least {
-                let (tenth, digit) = divRem(quotient, 10)
-                if digit != 0 {
-                    break
-                }
-
-                quotient = tenth
-                scale -= 1
-            }
-
-            return .make(quotient, scale, negative)
+            return .withoutZeros(quotient, scale, ideal < 0 ? 0 : ideal, negative)
         }
 
         let twice = rest * 2
@@ -556,10 +548,25 @@ public struct Decimal: SignedNumeric, Comparable, Hashable {
             return none
         }
 
-        return .make(quotient, scale, negative)
+        // The zeros the rounding left, whatever the ideal scale: .NET's rule.
+        return .withoutZeros(quotient, scale, 0, negative)
     }
 
-    /// a - b × trunc(a / b), b not zero, at the larger scale.
+    /// The value 'coefficient' × 10^-scale with its trailing zeros cut off,
+    /// down to the scale 'least'.
+    static fn withoutZeros(_ coefficient: U128, _ scale: Int, _ least: Int, _ negative: Bool) -> Decimal {
+        var kept = coefficient
+        var places = scale
+        while places > least && isMultipleOfTen(kept) {
+            kept = divRem(kept, 10).0
+            places -= 1
+        }
+
+        return .make(kept, places, negative)
+    }
+
+    /// a - b × trunc(a / b), b not zero, at the larger scale; a itself where
+    /// it is the nearer to zero.
     static fn remainder(_ a: Decimal, _ b: Decimal) -> Decimal {
         let x = a.magnitude
         let y = b.magnitude
@@ -573,15 +580,17 @@ public struct Decimal: SignedNumeric, Comparable, Hashable {
         }
 
         // x × 10^places mod y, nine places at a time.
-        var rest = divRem(x, y).1
+        var (quotient, rest) = divRem(x, y)
+        var isLess = quotient == 0
         var places = yScale - xScale
         while places > 0 {
             let step = places < 9 ? places : 9
-            rest = divRem(rest * powerOfTen(step), y).1
+            (quotient, rest) = divRem(rest * powerOfTen(step), y)
+            isLess = isLess && quotient == 0
             places -= step
         }
 
-        return .make(rest, yScale, a.isNegative)
+        return isLess ? a : .make(rest, yScale, a.isNegative)
     }
 
     /// -1, 0 or 1 as a is less than, equal to or greater than b.
@@ -707,6 +716,16 @@ fn divRem(_ a: U128, _ b: U128) -> (U128, U128) {
 
     let q = a / b
     return (q, a - q * b)
+}
+
+/// Whether a coefficient's last decimal digit is 0, with no 128-bit
+/// division: 2^32 is one more than a multiple of 5, so its three words' sum
+/// has the remainder by 5 it has. One branch, seldom taken, for the callers.
+fn isMultipleOfTen(_ coefficient: U128) -> Bool {
+    let low = coefficient unchecked as U64
+    let high = (coefficient >> 64) unchecked as U64
+    let sum = (low & 0xFFFF_FFFF) + (low >> 32) + high
+    return (sum % 5 | low & 1) == 0
 }
 
 /// The value with its last 'digits' decimal digits cut off, rounded by the

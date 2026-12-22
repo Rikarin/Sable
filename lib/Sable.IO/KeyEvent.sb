@@ -42,7 +42,10 @@ public struct KeyEvent {
     }
 
     /// The keys the bytes a terminal sent are: each sequence a key, an
-    /// escape alone the Escape key. What is not UTF-8 is U+FFFD.
+    /// escape alone the Escape key. What is not UTF-8, a character written in
+    /// more bytes than it needs among it, is U+FFFD; a sequence of a number
+    /// greater than any code point, or longer than any key's, is one key,
+    /// Unrecognised.
     public static fn decode(_ bytes: U8[]) -> KeyEvent[] {
         return KeyEvent.decode(bytes, complete: true).keys
     }
@@ -109,7 +112,8 @@ public struct KeyEvent {
             i += 1
         }
 
-        if length == 1 {
+        // No lead, or a character in more bytes than it needs.
+        if length == 1 || value < (length == 4 ? 0x10000 : length == 3 ? 0x800 : 0x80) {
             value = 0xFFFD
         }
 
@@ -202,6 +206,26 @@ public struct KeyEvent {
         }
     }
 
+    // The greatest number a sequence has: a code point.
+    static var greatest: Int => 0x10FFFF
+
+    // A number with a digit after it, which past the greatest does not grow.
+    static fn withDigit(_ number: Int, _ byte: Int) -> Int {
+        return number > KeyEvent.greatest ? number : number * 10 + (byte - 0x30)
+    }
+
+    // The bytes the longest sequence that may be a key has.
+    static var longest: Int => 256
+
+    // The next byte put after a key cut short ('decodeOne' gave none): of a
+    // sequence longer than any key's only its last byte is, so that a paste of
+    // digits is not kept, nor read from its start for each of them.
+    static fn append(_ byte: U8, to pending: inout U8[]) {
+        if pending.count < KeyEvent.longest || byte < 0x20 || byte > 0x3F {
+            pending.append(byte)
+        }
+    }
+
     static fn text(_ bytes: U8[], _ from: Int, _ count: Int) -> String {
         return .fromUtf8Lossy(bytes[from..<(from + count)])
     }
@@ -231,7 +255,7 @@ public struct KeyEvent {
             if b >= 0x30 && b <= 0x39 {
                 if !sub {
                     let last = parameters.count - 1
-                    parameters[last] = parameters[last] * 10 + (b - 0x30)
+                    parameters[last] = KeyEvent.withDigit(parameters[last], b)
                 }
             } else if b == 0x3B {
                 parameters.append(0)
@@ -252,8 +276,12 @@ public struct KeyEvent {
 
         let length = i - at + 1
         let last = Int(bytes[i])
-        let modifiers = KeyModifiers(bits: parameters.count > 1 && parameters[1] > 0 ? parameters[1] - 1 : 0)
         let whole = KeyEvent.text(bytes, at + 1, length - 1)
+        if length > KeyEvent.longest || (parameters.contains { $0 > KeyEvent.greatest }) {
+            return (KeyEvent(.Unrecognised(whole)), length)
+        }
+
+        let modifiers = KeyModifiers(bits: parameters.count > 1 && parameters[1] > 0 ? parameters[1] - 1 : 0)
         if last == 0x7E {
             let key: Key? = match parameters[0] {
                 case 1, 7 => .Home

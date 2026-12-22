@@ -210,6 +210,7 @@ public struct ConformanceChecker {
         ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core), program)
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
+        ConformanceChecker.checkRequiredInitializers(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
     }
 
@@ -438,6 +439,86 @@ public struct ConformanceChecker {
                 )
             }
         }
+    }
+
+    /// A class that declares an initialiser inherits none, so it declares each
+    /// 'required' one its superclass has, 'required' itself: code that knows
+    /// it only as the superclass, or by a protocol, makes it with that one.
+    static fn checkRequiredInitializers(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let own = type.members(named: "init").compactMap { $0 as? FunctionSymbol }
+        guard type.typeKind == .Class, own.contains(where: { !$0.isSynthesized }),
+            let superclass = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol)?.typeKind == .Class }) as? NamedTypeSymbol else {
+            return
+        }
+
+        let seen = TypeSubstitution.forType(superclass)
+        for member in superclass.originalDefinition.members(named: "init") {
+            guard let required = member as? FunctionSymbol, required.isRequired else {
+                continue
+            }
+
+            // As the subclass declares it: its labels, and the types the
+            // superclass's have for it.
+            let meeting = own.first { made in
+                made.parameters.count == required.parameters.count && (0..<made.parameters.count).allSatisfy { i in
+                    let given = made.parameters[i]
+                    let asked = required.parameters[i]
+                    return (given.label ?? given.name) == (asked.label ?? asked.name) && (seen.apply(asked.type).equals(given.type) || given.type.isError)
+                }
+            }
+
+            let said = ConformanceChecker.describe(required)
+            guard let made = meeting else {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_MissingRequiredInit,
+                    type,
+                    "'\(type.name)' does not declare 'required \(said)', which '\(superclass.name)' requires of its subclasses: one that declares an initialiser inherits none",
+                    required.declaredHere("the initialiser required")
+                )
+                continue
+            }
+
+            if !made.isRequired {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_MissingRequiredInit,
+                    made,
+                    "'\(said)' is 'required' in '\(superclass.name)', so '\(type.name)' marks its own 'required' too: its subclasses have it as well",
+                    required.declaredHere("the initialiser required")
+                )
+                continue
+            }
+
+            var mismatch: String? = none
+            if made.isAsync && !required.isAsync {
+                mismatch = "which is not 'async', but is"
+            } else if let thrown = made.thrownType, !thrown.isError {
+                let allowed = required.thrownType.map { seen.apply($0) }
+                if allowed == none {
+                    mismatch = "which throws nothing, but throws '\(thrown.toDisplayString())'"
+                } else if let permitted = allowed, !permitted.isError && !permitted.equals(thrown) {
+                    mismatch = "which throws '\(permitted.toDisplayString())', but throws '\(thrown.toDisplayString())'"
+                }
+            }
+
+            if let wrong = mismatch {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_OverrideSignatureMismatch,
+                    made,
+                    "'\(type.name).init' overrides '\(superclass.name).init', \(wrong)",
+                    required.declaredHere("the initialiser required")
+                )
+            }
+        }
+    }
+
+    /// The class a member is declared in, itself or an extension of it; none
+    /// for another type's, or a protocol's default.
+    static fn classOf(_ member: Symbol) -> NamedTypeSymbol? {
+        let owner = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
+        return owner?.typeKind == .Class ? owner?.originalDefinition : none
     }
 
     /// The name of what a symbol is declared in, empty for none (the C#'s
@@ -1525,6 +1606,12 @@ public struct ConformanceChecker {
                 continue
             }
 
+            // A superclass's is the class's own only where it inherits it,
+            // as a member of its own.
+            if candidate.functionKind == .Initializer, let owner = ConformanceChecker.classOf(candidate), owner !== type.originalDefinition {
+                continue
+            }
+
             if let named = candidate.explicitProtocol, !ConformanceChecker.sameProtocol(named, proto) {
                 continue
             }
@@ -1589,6 +1676,21 @@ public struct ConformanceChecker {
         for candidate in candidates {
             if ConformanceChecker.mismatch(requirement, candidate, proto, arguments, site.route) != none {
                 continue
+            }
+
+            // A subclass conforms too, and is made through the protocol with
+            // the initialiser required, which it need not have otherwise.
+            if candidate.functionKind == .Initializer && !candidate.isRequired && type.typeKind == .Class && !type.isFinal && ConformanceChecker.classOf(candidate) != none {
+                let implicit = candidate.isSynthesized ? "declare it" : "mark it"
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_DoesNotConform,
+                    candidate.isSynthesized ? site.at : candidate,
+                    "'\(site.name)' is not 'final', so '\(ConformanceChecker.describe(requirement))' of '\(proto.name)' is met only by a 'required' initialiser, "
+                    + "which every subclass has: \(implicit) 'required', or make '\(site.name)' 'final'",
+                    requiredHere()
+                )
+                return
             }
 
             // A witness has to be visible wherever the conformance is, or the

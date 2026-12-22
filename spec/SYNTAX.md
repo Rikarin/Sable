@@ -777,7 +777,11 @@ public open class Document: Serializable, Equatable {
 ```
 
 - Single inheritance, multiple protocol conformance.
-- `required init` must be implemented by subclasses.
+- `required init` is one every subclass has: a subclass that declares an
+  initialiser, and so inherits none, declares each of its superclass's
+  `required` ones too, `required` again (S3145). Only a `required`
+  initialiser meets a protocol's `init` requirement in a class that is not
+  `final`: a subclass conforms as well, and is made with it.
 - `convenience init` must delegate to a designated `init`, `self.init(…)`
   (S3141); a struct's initialiser may delegate the same way. One that
   delegates leaves the fields' initial values to the one it calls.

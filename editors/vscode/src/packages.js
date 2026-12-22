@@ -18,7 +18,8 @@ const tasks = require("./tasks");
  * @typedef {{ kind: "library" | "binary" | "tests" | "benches", name: string, path: string }} Target
  * @typedef {{ name: string, kind: "normal" | "dev" | "tool", requirement: string | null, version: string, source: string, directory: string }} Dependency
  * @typedef {{ name: string, imports: string[] }} Module
- * @typedef {{ name: string, version: string, directory: string, manifest: string, targets: Target[], modules: (string | Module)[], dependencies: Dependency[] }} Member
+ * @typedef {{ file: string, line: number | null, column: number | null, code: string | null, message: string }} MemberError
+ * @typedef {{ name: string, version: string | null, directory: string, manifest: string, targets: Target[], modules: (string | Module)[], dependencies: Dependency[], error?: MemberError }} Member
  * @typedef {{ name: string, version: string, source: string, directory: string, manifest: string, git?: string, features: string[], dependencies: string[] }} Resolved
  * @typedef {{ root: string, lock: string, members: Member[], packages: Resolved[] }} Tree
  */
@@ -258,8 +259,22 @@ function item(node) {
       return item;
     }
     case "package": {
+      // One no command can work on, for an error of its manifest or of one
+      // it depends on, or because it is not there: opened at the error.
+      const { error } = node.member;
+      if (error) {
+        const item = new vscode.TreeItem(node.member.name, node.member.targets.length > 0 ? Collapsed : None);
+        item.description = error.message;
+        item.tooltip = `${error.file}${error.line ? `:${error.line}:${error.column ?? 1}` : ""}: ${error.message}`;
+        item.iconPath = new vscode.ThemeIcon("error");
+        item.contextValue = "sable.error";
+        const [line, column] = [(error.line ?? 1) - 1, (error.column ?? 1) - 1];
+        item.command = { title: "Open", command: "vscode.open", arguments: [vscode.Uri.file(error.file), { selection: new vscode.Range(line, column, line, column) }] };
+        return item;
+      }
+
       const item = new vscode.TreeItem(node.member.name, Expanded);
-      item.description = node.member.version;
+      item.description = node.member.version ?? undefined;
       item.tooltip = node.member.directory;
       item.iconPath = new vscode.ThemeIcon("package");
       const runnable = node.member.targets.some((t) => t.kind === "binary");

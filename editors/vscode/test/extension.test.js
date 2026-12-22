@@ -556,6 +556,28 @@ test("the Sable Packages view lists each member's targets, modules and dependenc
   assert.deepEqual(recorded.shown.map((u) => u.fsPath), [path.join(w.home, "numbers", "src", "lib.sb"), path.join(w.home, "digits", "package.sb"), w.at("app", "package.sb")]);
 });
 
+test("a member with an error is shown with it, in its place among the others", async () => {
+  const w = packagesWorkspace();
+  const printed = JSON.parse(fs.readFileSync(w.at("tree.json"), "utf8"));
+  const none = { targets: [], modules: [], dependencies: [] };
+  const broken = { file: w.at("ui", "package.sb"), line: 10, column: 5, code: "S1002", message: "expected an expression but found 'end of file'" };
+  const missing = { file: w.at("workspace.sb"), line: null, column: null, code: null, message: 'member "gone" of workspace.sb has no package.sb' };
+  printed.members.splice(1, 0, { name: "ui", version: null, directory: w.at("ui"), manifest: w.at("ui", "package.sb"), ...none, error: broken });
+  printed.members.push({ name: "gone", version: null, directory: w.at("gone"), manifest: w.at("gone", "package.sb"), ...none, error: missing });
+  fs.writeFileSync(w.at("tree.json"), JSON.stringify(printed));
+  const { modules, recorded } = load({ folders: [w.root], settings: w.settings });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  const [workspace] = view.getChildren(undefined);
+  assert.deepEqual(shownBelow(view, workspace), [["app", "1.0.0"], ["ui", broken.message], ["util", "0.3.0"], ["gone", missing.message]]);
+  const [, ui, , gone] = view.getChildren(workspace).map((node) => view.getTreeItem(node));
+  assert.deepEqual([ui.contextValue, gone.contextValue], ["sable.error", "sable.error"]);
+  const [file, { selection }] = ui.command.arguments;
+  assert.deepEqual([file.fsPath, selection.start.line, selection.start.character], [broken.file, 9, 4]);
+  assert.equal(gone.command.arguments[1].selection.start.line, 0);
+});
+
 test("the view's packages and targets build, run, test and debug through the tasks and the debug configuration", async () => {
   const w = packagesWorkspace();
   const { modules, recorded } = load({ folders: [w.root], settings: w.settings, extensions: ["llvm-vs-code-extensions.lldb-dap"] });

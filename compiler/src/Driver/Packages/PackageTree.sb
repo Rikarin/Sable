@@ -16,8 +16,8 @@ struct PackageTree {
         var options = ResolveOptions()
         options.locked = parsed.flag("locked")
         do {
-            let workspace = try PackageCommand.loadWorkspace()
             let json = parsed.flag("json") || GlobalOptions.current.messageFormat == "json"
+            let workspace = try PackageCommand.loadWorkspace(listing: json)
             let text = json ? try PackageTree.json(workspace, members, options) : try PackageTree.tree(workspace, members, options)
             var output = StandardOutput()
             output.write(text)
@@ -30,9 +30,10 @@ struct PackageTree {
     /// The tree of each selected member: its dependencies, then its
     /// dev-dependencies and tools under headings of their own.
     static fn tree(_ workspace: Workspace, _ packageNames: String[], _ options: ResolveOptions = ResolveOptions()) throws(PackageError) -> String {
+        let selected = try PackageBuilder.selected(workspace, packageNames)
         let graph = try PackageGraph.resolve(workspace, options)
         let builder = TextBuilder()
-        for member in try PackageBuilder.selected(workspace, packageNames) {
+        for member in selected {
             let root = graph.packages[member.name]!
             builder.append(PackageTree.label(root, workspace, true))
             builder.append("\n")
@@ -58,7 +59,17 @@ struct PackageTree {
     /// its dependencies (as its manifest asks for them, and the version
     /// chosen); then every package of the resolved graph, with its modules
     /// and what it depends on, so a dependency can be expanded.
+    ///
+    /// Of a whole workspace, the members no command can work on are listed
+    /// in their places, each with its 'error' (#1204, #1205).
     static fn json(_ workspace: Workspace, _ packageNames: String[], _ options: ResolveOptions = ResolveOptions()) throws(PackageError) -> String {
+        var selected = workspace.listed
+        if !packageNames.isEmpty || workspace.current != none {
+            selected = (try PackageBuilder.selected(workspace, packageNames)).map { ListedMember.Usable($0) }
+        } else if let problem = workspace.currentProblem {
+            selected = [.Unusable(problem)]
+        }
+
         let graph = try PackageGraph.resolve(workspace, options)
         let json = JsonText(compact: GlobalOptions.current.messageFormat == "json")
         json.startObject()
@@ -92,7 +103,15 @@ struct PackageTree {
         json.endArray()
         let modules = PackageModules(graph)
         json.startArray("members")
-        for member in try PackageBuilder.selected(workspace, packageNames) {
+        for entry in selected {
+            guard case .Usable(let member) = entry else {
+                if case .Unusable(let member) = entry {
+                    PackageTree.writeUnusable(json, member, modules)
+                }
+
+                continue
+            }
+
             let root = graph.packages[member.name]!
             json.startObject()
             json.string("name", member.name)
@@ -172,6 +191,66 @@ struct PackageTree {
         json.endArray()
         json.endObject()
         return json.text.build() + "\n"
+    }
+
+    /// A member no command can work on: what is known of it, no dependency
+    /// among it, and why, the first of its errors.
+    static fn writeUnusable(_ json: JsonText, _ member: UnusableMember, _ modules: PackageModules) {
+        json.startObject()
+        json.string("name", member.name)
+        if let pkg = member.pkg {
+            json.string("version", pkg.version.toString())
+        } else {
+            json.null("version")
+        }
+
+        json.string("directory", member.directory)
+        json.string("manifest", member.isMissing ? Path.join(member.directory, ManifestFiles.packageFile) : ManifestFiles.pathIn(member.directory))
+        if let pkg = member.pkg {
+            let resolved = ResolvedPackage(pkg, true, [], [], [])
+            PackageTree.writeTargets(json, pkg, resolved, modules)
+            modules.write(json, resolved)
+        } else {
+            json.startArray("targets")
+            json.endArray()
+            json.startArray("modules")
+            json.endArray()
+        }
+
+        json.startArray("dependencies")
+        json.endArray()
+        json.startObject("error")
+        if let error = member.error.errors.first {
+            json.string("file", error.file)
+            PackageTree.writePlace(json, "line", error.line)
+            PackageTree.writePlace(json, "column", error.column)
+            // A manifest's other errors are of a key of it, not of a code.
+            let isCode = error.key.count == 5 && TextScan.code(Toml.charsOf(error.key), 0)
+            if isCode {
+                json.string("code", error.key)
+            } else {
+                json.null("code")
+            }
+
+            json.string("message", isCode || member.isMissing ? error.message : "\(error.key): \(error.message)")
+        } else {
+            json.string("file", ManifestFiles.pathIn(member.directory))
+            json.null("line")
+            json.null("column")
+            json.null("code")
+            json.string("message", member.error.message)
+        }
+
+        json.endObject()
+        json.endObject()
+    }
+
+    static fn writePlace(_ json: JsonText, _ name: String, _ value: Int) {
+        if value > 0 {
+            json.number(name, value)
+        } else {
+            json.null(name)
+        }
     }
 
     /// Where a resolved package comes from: "member" (of the workspace),

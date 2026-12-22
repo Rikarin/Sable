@@ -131,6 +131,16 @@ hands on with `public import` among them, by name. A binary among a
 member's `targets` has its entry file's `module` and `imports`. What a
 source generator writes is not read.
 
+At a workspace's root, a member that no command can work on (§5.2.3) is
+listed in its place with an `error`, and the command exits 0 (#1204, #1205):
+`{file, line, column, code, message}`, the first error of its manifest, of
+the manifest of a package on disk it depends on, or, for one that is not
+there, of its entry in `workspace.sb`; `line` and `column` null where the
+error is of the file as a whole, `code` null where it is not one of the
+compiler's (`S1234`). Its `dependencies` are empty. Where its own manifest
+cannot be read, `version` is null, `targets` and `modules` are empty, and
+`name` is what the manifest writes, or else the folder's name.
+
 A diagnostic a build or a check kept from an earlier run (a unit's warnings,
 said again) says all it said then, whatever form that run's messages had.
 
@@ -1056,11 +1066,25 @@ one inside builds on its own and takes nothing from it (#912). A
 read while looking for a workspace above the package, and is taken not to
 list it, unless the `members` it writes as string literals do: then its
 errors fail the build, as an error in a workspace that lists the package
-(in its `workspace.sb`, the `package.sb` beside it, or a member's) does,
+(in its `workspace.sb` or the `package.sb` beside it) does,
 each followed by a note of why that file was read. `sable build`, `check`,
 `run`, `test`, `fmt`, `lint`, `bench` and the rest, the language server's
 packages and `sable new`'s search for a workspace to join all look this
 one way.
+
+An error in one member's manifest is that member's (#1204). A command on
+another member goes on where that one's own manifest, and those of the
+packages on disk it depends on, are well; the lock file keeps what it holds
+for the members left out. A command on the member with the error, or on one
+that depends on it, fails with the error, and a command over the whole
+workspace says the errors of every manifest that has one, and fails. The
+`package.sb` beside `workspace.sb` is the exception: the profiles, the
+targets' settings and the registry of every build are read from it, so its
+errors are every command's. A member in `members` that has no `package.sb`,
+or a pattern that takes no folder with one, is a warning of every command
+that reads the workspace (#1205), and is otherwise left out.
+`sable tree --json` at the root lists every member, those that cannot be
+worked on in their places (§5.1).
 
 A command run in a member's directory works on that member. At the root
 (when the root is not itself a package), and with `-p <member>` to name one

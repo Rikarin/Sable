@@ -133,6 +133,46 @@ fn aMalformedRequestIsRefusedAndTheConnectionClosed(_ request: String, _ code: I
     await running.stop()
 }
 
+// RFC 9112 §2.2, §7.1: what follows such a body is no request, whether the
+// handler read it or not, or went on when it could not.
+@test(arguments: [
+    "3\nabc\r\n0\r\n\r\n",
+    "3\r\r\nabc\r\n0\r\n\r\n",
+    "3;a\rb\r\nabc\r\n0\r\n\r\n",
+    "3;a\nb\r\nabc\r\n0\r\n\r\n",
+    "3\r\nabc\n0\r\n\r\n",
+    "3\r\nabc\r\n0\r\nx: y\n\r\n",
+    "+3\r\nabc\r\n0\r\n\r\n",
+    " 3\r\nabc\r\n0\r\n\r\n",
+    "3 \r\nabc\r\n0\r\n\r\n",
+    "0x3\r\nabc\r\n0\r\n\r\n",
+    "10000000000000003\r\nabc\r\n0\r\n\r\n",
+])
+fn aMalformedChunkedBodyIsA400AndTheConnectionClosed(_ chunks: String) async {
+    let running = await start { request in
+        if request.path == "/read" {
+            return text(try await request.body.text())
+        }
+
+        if request.path == "/tried" {
+            return text((try? await request.body.text()) ?? "broken")
+        }
+
+        return text("not read")
+    }
+
+    for (path, code) in [("/read", 400), ("/tried", 200), ("/left", 200)] {
+        let raw = await RawClient.connect(running.port)
+        await raw.send("POST \(path) HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\(chunks)GET /next HTTP/1.1\r\nHost: a\r\n\r\n")
+        let response = await raw.response()
+        expect(response?.0.status.code == code, path)
+        expect(await raw.isClosed(), path)
+        raw.close()
+    }
+
+    await running.stop()
+}
+
 @test
 fn aHeadOrABodyPastTheLimitsIsRefused() async {
     var options = HttpServerOptions()

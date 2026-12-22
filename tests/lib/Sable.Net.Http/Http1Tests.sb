@@ -212,6 +212,52 @@ fn aBrokenChunkedBodyThrows(_ chunks: String) async {
     expect((try? await body.bytes()) == none)
 }
 
+/// Chunked bodies whose lines are not ended by CRLF, or have a CR among
+/// them: another reader takes other requests from what follows.
+let bareLines: String[] = [
+    "3\nabc\r\n0\r\n\r\n",
+    "3\r\r\nabc\r\n0\r\n\r\n",
+    "3;a\rb\r\nabc\r\n0\r\n\r\n",
+    "3;a\nb\r\nabc\r\n0\r\n\r\n",
+    "3\r\nabc\n0\r\n\r\n",
+    "3\r\nabc\r\r\n0\r\n\r\n",
+    "3\r\nabc\r0\r\n\r\n",
+    "3\r\nabc\r\n0\n\r\n",
+    "3\r\nabc\r\n0\r\n\n",
+    "3\r\nabc\r\n0\r\nx: y\n\r\n",
+    "3\r\nabc\r\n0\r\nx: y\r\r\n\r\n",
+    "3\r\nabc\r\n0\r\nx: y\rz: a\r\n\r\n",
+]
+
+// RFC 9112 §2.2, §7.1, of a response's body as the client reads it.
+@test(arguments: bareLines)
+fn aLineOfAChunkedBodyEndsInCrlfAlone(_ chunks: String) async {
+    // 0 is all of it at once, else a byte at a time.
+    for size in [0, 1] {
+        let pipe = Pipe()
+        if size == 0 {
+            try! await pipe.writer.write(chunks.utf8Bytes())
+        } else {
+            for b in chunks.utf8 {
+                try! await pipe.writer.write([b])
+            }
+        }
+
+        await pipe.writer.complete()
+        let body = Http1Reader(pipe.reader).body(.Chunked)
+        do {
+            _ = try await body.bytes()
+            expect(false, "taken")
+        } catch {
+            if case .Io(.InvalidData(_)) = error {
+                continue
+            }
+
+            expect(false, error.description())
+        }
+    }
+}
+
 @test
 fn aBodyShorterThanItsLengthThrows() async {
     let reader = await readerOf("abc")
@@ -281,7 +327,7 @@ fn bodiesAreReadIntoBuffers() async throws {
 
 @test
 fn aChunkedBodyIsReadIntoASmallBufferAcrossItsChunks() async throws {
-    let reader = await readerOf("3\r\nabc\r\n 4 ;x=y\r\ndefg\r\nA\t\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\nrest")
+    let reader = await readerOf("3\r\nabc\r\n4 ;x=y\r\ndefg\r\n000A\t;q=\"a b\"\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\nrest")
     let body = reader.body(.Chunked)
     var buffer = U8[](repeating: 0, count: 4)
     var all: U8[] = []
@@ -299,7 +345,7 @@ fn aChunkedBodyIsReadIntoASmallBufferAcrossItsChunks() async throws {
     expect(try await reader.body(.UntilClose).text() == "rest")
 }
 
-@test(arguments: ["g", "", "1 2", "+1", "-1", "10000000000000000"])
+@test(arguments: ["g", "", "1 2", "+1", "-1", "10000000000000000", " 1", "1 ", "\t1", "1\t", "0x1", "1h", "1;a\0b", "1 \u{B};a"])
 fn aChunkSizeThatIsNotOneThrows(_ size: String) async {
     let reader = await readerOf(size + "\r\nab\r\n0\r\n\r\n")
     var buffer = U8[](repeating: 0, count: 8)

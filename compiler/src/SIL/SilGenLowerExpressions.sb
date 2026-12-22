@@ -929,7 +929,7 @@ extension FunctionLowering {
 
         // A global: read where it lives.
         if SilGen.isGlobal(fieldSymbol), let global = generator.globalOf(fieldSymbol) {
-            return ExpressionCase(readField(emit(GlobalAddrInst(global.name, global.type))))
+            return ExpressionCase(readField(emit(GlobalAddrInst(global.name, global.type)), access))
         }
 
         if let receiver = access.receiver, fieldSymbol.isComputed, isInlineArray(receiver) {
@@ -1757,13 +1757,9 @@ extension FunctionLowering {
         beginDeferred(borrows)
         _ = unhold(value)
         let pointee = (targetAddress.type as! AddressType).pointee
-        if pointee is WeakStorageType {
+        if pointee is WeakStorageType || pointee is UnownedStorageType {
             // A weak or unowned field is given the object without taking the value.
-            _ = emit(StoreWeakInst(value, targetAddress))
-            destroy(value)
-        } else if pointee is UnownedStorageType {
-            _ = emit(StoreUnownedInst(value, targetAddress))
-            destroy(value)
+            storeHeld(value, targetAddress)
         } else {
             _ = emit(StoreInst(asFunction(value, pointee), targetAddress, .Assign))
         }
@@ -2259,15 +2255,17 @@ extension FunctionLowering {
         return address
     }
 
-    /// A field's or a global's value, read as its storage says: a copy, or the object a weak or unowned reference holds.
-    fn readField(_ fieldAddress: SilValue) -> SilValue {
+    /// A field's or a global's value, read as its storage says: a copy, or
+    /// the object a weak or unowned reference holds, as the type it is
+    /// declared.
+    fn readField(_ fieldAddress: SilValue, _ access: BoundExpression) -> SilValue {
         let pointee = (fieldAddress.type as! AddressType).pointee
         if pointee is WeakStorageType {
-            return emit(LoadWeakInst(fieldAddress))
+            return generator.declaredValue(emit(LoadWeakInst(fieldAddress)), sub(access.type), access.syntax, { self.emit($0) })
         }
 
         if pointee is UnownedStorageType {
-            return emit(LoadUnownedInst(fieldAddress))
+            return generator.declaredValue(emit(LoadUnownedInst(fieldAddress)), sub(access.type), access.syntax, { self.emit($0) })
         }
 
         return emit(LoadInst(fieldAddress))
@@ -2287,7 +2285,7 @@ extension FunctionLowering {
         }
 
         if SilGen.isGlobal(fieldSymbol), let global = generator.globalOf(fieldSymbol) {
-            return readField(emit(GlobalAddrInst(global.name, global.type)))
+            return readField(emit(GlobalAddrInst(global.name, global.type)), access)
         }
 
         if isInlineType(receiver.type) {
@@ -2312,7 +2310,7 @@ extension FunctionLowering {
                 back = hopInto(reference, [])
             }
 
-            let loaded = readField(emit(RefElementAddrInst(reference, index)))
+            let loaded = readField(emit(RefElementAddrInst(reference, index)), access)
             if let hop = back {
                 hopBack(hop, loaded)
             }
@@ -2324,17 +2322,17 @@ extension FunctionLowering {
         // A field of a self shared in a box: that field alone, as a call
         // with another field of it inout may be in progress.
         if selfBox != none && FunctionLowering.selfPart(access), let shared = place(access) {
-            return readField(shared)
+            return readField(shared, access)
         }
 
         // A field of something in memory, read without copying the whole of it.
         if !isTrivialType(receiver.type) && !isBorrowable(access), let found = place(access) {
-            return readField(found)
+            return readField(found, access)
         }
 
         // A field of a struct in an object: that field alone, where it is.
         if let fieldType = lowerType(access.type), !fieldType.isTrivial, readsInObject(receiver), let found = fieldInObject(access) {
-            let read = readField(found.address)
+            let read = readField(found.address, access)
             end(found.reference)
             return read
         }
@@ -2350,7 +2348,7 @@ extension FunctionLowering {
             }
 
             let extracted = emit(StructExtractInst(borrowed, borrowedIndex))
-            let read = SilGen.outOfField(extracted, { instruction in self.emit(instruction) })
+            let read = outOfField(extracted, access)
             var copy = read
             if read === extracted {
                 copy = owned(extracted)

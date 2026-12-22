@@ -696,3 +696,162 @@ fn main() {
     owner = kept
     print("\(owner.id) \(Pool.first.id)")
 }
+//=== an-existential-of-a-protocol-limited-to-classes-is-held-as-its-object
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1426: in a field of a class and of a struct, in a closure, of a
+// composition, of a protocol that refines a limited one, and of a generic one.
+module Test
+protocol Listener: AnyObject {
+    var name: String { get }
+    fn ended() -> Int
+}
+
+protocol Louder: Listener { fn shout() -> String }
+protocol Marked { fn mark() -> String }
+protocol Source<Item>: AnyObject { fn next() -> Item }
+
+class Base: Louder, Marked {
+    let name: String
+    var count: Int = 0
+    init(_ name: String) { self.name = name }
+    fn ended() -> Int {
+        count += 1
+        return count
+    }
+
+    fn shout() -> String { return name + "!" }
+    fn mark() -> String { return "<" + name + ">" }
+    deinit { print("bye " + name) }
+}
+
+final class Derived: Base { }
+final class Ones: Source<Int> { fn next() -> Int { return 1 } }
+
+final class Work {
+    weak var listener: (any Listener)? = none
+    weak var both: (any Louder & Marked)? = none
+    weak var source: (any Source<Int>)? = none
+    unowned let owner: any Listener
+    init(_ owner: any Listener) { self.owner = owner }
+}
+
+struct Link {
+    weak var target: (any Listener)?
+    unowned var owner: any Listener
+}
+
+fn nameOf(_ listener: (any Listener)?) -> String { return listener?.name ?? "gone" }
+
+fn later(_ listener: any Listener) -> () -> String {
+    return [weak listener] { "\(listener?.ended() ?? -1) \(nameOf(listener))" }
+}
+
+fn now(_ listener: any Listener) -> () -> String {
+    return [unowned listener] { "\(listener.ended()) \(listener.name)" }
+}
+
+fn run() {
+    let owner = Base("owner")
+    let work = Work(owner)
+    print("\(work.owner.name) \(nameOf(work.listener))")
+    var after: (() -> String)? = none
+    var link = Link(target: none, owner: owner)
+    do {
+        let d = Derived("d")
+        work.listener = d
+        work.both = d
+        link.target = d
+        after = later(d)
+        print("\(nameOf(work.listener)) \(work.both?.shout() ?? "-") \(work.both?.mark() ?? "-") \(nameOf(link.target))")
+        print("\(work.listener?.ended() ?? 0) \(after!()) \(d.count) \(now(d)())")
+        if let same = work.listener {
+            print((same as? AnyObject)! === (d as AnyObject))
+        }
+
+        let copy = link
+        print(nameOf(copy.target))
+        let ones = Ones()
+        work.source = ones
+        print(work.source?.next() ?? 0)
+    }
+
+    print("\(nameOf(work.listener)) \(work.both?.shout() ?? "-") \(nameOf(link.target)) \(after!()) \(work.source?.next() ?? 0) \(link.owner.name)")
+    work.listener = owner
+    print(nameOf(work.listener))
+    work.listener = none
+    print(nameOf(work.listener))
+}
+
+run()
+//=== a-weak-global-existential-does-not-hold-its-object
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1387 with #1426: a global and a static of an 'any P' limited to classes.
+module Test
+protocol Listener: AnyObject { fn name() -> String }
+final class A: Listener {
+    let called: String
+    init(_ called: String) { self.called = called }
+    fn name() -> String { return called }
+    deinit { print("bye \(called)") }
+}
+
+weak var current: (any Listener)? = none
+let kept = A("kept")
+unowned var owner: any Listener = kept
+struct Holder { static weak var listener: (any Listener)? = none }
+
+fn use() {
+    let a = A("a")
+    current = a
+    Holder.listener = a
+    print("\(current?.name() ?? "gone") \(Holder.listener?.name() ?? "gone")")
+}
+
+@main
+fn main() {
+    print(current?.name() ?? "unset")
+    use()
+    print("\(current?.name() ?? "gone") \(Holder.listener?.name() ?? "gone")")
+    current = kept
+    print("\(current?.name() ?? "gone") \(owner.name())")
+    current = none
+    print(current?.name() ?? "gone")
+}
+//=== an-unowned-existential-traps-once-its-object-is-gone
+//@ agree: interpret
+module Test
+protocol Listener: AnyObject { fn ended() -> Int }
+final class A: Listener { fn ended() -> Int { return 1 } }
+final class Work {
+    unowned var listener: any Listener
+    init(_ listener: any Listener) { self.listener = listener }
+}
+
+fn make() -> Work {
+    let a = A()
+    let work = Work(a)
+    print(work.listener.ended())
+    return work
+}
+
+print(make().listener.ended())
+//=== misplaced-weak-and-unowned-are-errors-6
+//@ run: check
+// #1426.
+module Test
+protocol Listener { fn ended() }
+protocol Held: AnyObject { }
+class Work {
+    weak var a: (any Listener)? = none
+    unowned let b: any Listener
+    weak var c: any Held
+    weak let d: (any Held)? = none
+    init(_ b: any Listener, _ c: any Held) {
+        self.b = b
+        self.c = c
+    }
+}
+
+fn later(_ l: any Listener) -> () -> Void { return [weak l] { l?.ended() } }

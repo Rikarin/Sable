@@ -1329,7 +1329,10 @@ extension U8[:] { fn toString() -> String { } }
   is a box, and not a struct or an enum, even one that names it (S3023). Such a
   parameter compares with `===`, is held `weak` or `unowned`
   (`weak var key: Key?`), and has an `ObjectIdentity`, the object's identity as
-  a `Hashable` value (#578).
+  a `Hashable` value (#578). An `any Delegate`, of a protocol limited to
+  classes, can be held `weak` or `unowned` too: its object is, and makes an
+  `any Delegate` again when it is read. Of a protocol that is not limited so it
+  cannot (S3055, S3056).
 - It may conform the arrays to protocols, `extension<Element: Debug>
   Element[:]: Debug`, and conforms them where its element meets its
   constraints. So every kind of array, and a slice, is Equatable, Hashable and
@@ -2651,13 +2654,14 @@ closure that needs it is passed in the parentheses:
 `Task.spawn([n = n] { n })`. Swift's place for it, after the `{`
 (`{ [n = n] in n }`), is an error (S1015).
 
-`[weak x]` and `[unowned x]` capture a class instance without keeping it
-alive, under a name of the closure's own — `self` included. A weak capture is
-optional, and reads as `none` once the object is gone, so the body unwraps
-it (`guard let self`, `if let s = self`, `self?.total`); a member reached
-implicitly through a weak `self` is an error until it is unwrapped. An
-unowned capture is the object itself, and reading it once the object is gone
-traps. `[weak x = expression]` captures what the expression gives.
+`[weak x]` and `[unowned x]` capture a class instance, or an `any P` of a
+protocol limited to classes, without keeping it alive, under a name of the
+closure's own — `self` included. A weak capture is optional, and reads as
+`none` once the object is gone, so the body unwraps it (`guard let self`, `if
+let s = self`, `self?.total`); a member reached implicitly through a weak
+`self` is an error until it is unwrapped. An unowned capture is the object
+itself, and reading it once the object is gone traps. `[weak x = expression]`
+captures what the expression gives.
 
 A closure parameter is non-escaping unless its type says `@escaping`
 (`fn on(_ handler: @escaping () -> Void)`): one that is not may only be

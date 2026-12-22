@@ -1,0 +1,185 @@
+module Compiler.SIL
+
+// A weak or unowned 'any P' of a P limited to classes (#1426). An existential
+// is a box around its value, made anew where one is, so there is no one box to
+// hold weakly; what is held is the object in it, as an 'AnyObject' is, and
+// what is read is that object made an 'any P' again, its conformance looked
+// up as 'object as? any P' does.
+
+import Compiler.Symbols
+import Sable.Syntax
+
+extension SilGen {
+    /// Whether a value of the type is an 'any P', or an optional one.
+    fn holdsExistential(_ type: SilType) -> Bool {
+        if let optional = type as? EnumType, let payload = TypeMetadata.optionalPayload(optional) {
+            return isExistentialLayout(payload)
+        }
+
+        return isExistentialLayout(type)
+    }
+
+    /// 'AnyObject?', what a weak existential's object is read as.
+    fn optionalObject() -> EnumType? {
+        guard let object = core.anyObject else {
+            return none
+        }
+
+        return lower(OptionalTypeSymbol(object)) as? EnumType
+    }
+
+    fn objectType(optional: Bool) -> SilType? => optional ? optionalObject() : .object
+
+    /// What a field or a capture of a weak or unowned existential holds: the
+    /// object. None for any other, which holds what it is of.
+    fn heldObject(_ kind: ReferenceKind, _ type: SilType) -> SilType? {
+        if kind == .Weak, type is EnumType, holdsExistential(type), let objects = optionalObject() {
+            return WeakStorageType(objects)
+        }
+
+        return kind == .Unowned && isExistentialLayout(type) ? UnownedStorageType(.object) : none
+    }
+
+    /// What a field holds: SilGen.stored, or a weak existential's object.
+    fn held(_ kind: ReferenceKind, _ type: SilType) -> SilType {
+        return heldObject(kind, type) ?? SilGen.stored(kind, type)
+    }
+
+    /// The function that gives the object of an existential, or of an
+    /// optional one, to hold weakly: the box's, copied.
+    fn objectOfExistential(_ given: SilType) -> (name: String, type: FunctionType)? {
+        let optional = given as? EnumType
+        guard let result = objectType(optional: optional != none) else {
+            return none
+        }
+
+        let name = "$object$of$\(SilGen.sanitise(given.description))"
+        let type = FunctionType([given], result)
+        if silModule.find(name) != none {
+            return (name: name, type: type)
+        }
+
+        let function = SilFunction(name, type)
+        _ = silModule.add(function)
+        let entry = function.addBlock()
+        let value = entry.addArgument(given)
+        let inBox = { (block: SilBlock, existential: SilValue) -> SilValue in
+            let box = block.append(StructExtractInst(existential, 0))
+            return block.append(BuiltinInst("opaque_copy_as", .object, [block.append(BuiltinInst("box_held", SilGen.heldValue, [box]))]))
+        }
+
+        guard let from = optional, let to = result as? EnumType else {
+            _ = entry.append(ReturnInst(inBox(entry, value)))
+            return (name: name, type: type)
+        }
+
+        let present = function.addBlock()
+        let existential = FunctionLowering.payload(present, TypeMetadata.optionalPayload(from))
+        let without = function.addBlock()
+        _ = entry.append(SwitchEnumInst(value, [(caseIndex: from.caseIndex("Some"), target: present)], without))
+        _ = present.append(ReturnInst(present.append(EnumInst(to, to.caseIndex("Some"), inBox(present, existential)))))
+        _ = without.append(ReturnInst(without.append(EnumInst(to, to.caseIndex("None"), none))))
+        return (name: name, type: type)
+    }
+
+    /// The function that makes an object held weakly the existential it was
+    /// given as, or an optional one the optional existential.
+    fn existentialOfObject(_ declared: TypeSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+        let target = (declared as? OptionalTypeSymbol)?.underlyingType ?? declared
+        guard let result = lower(declared), let cast = existentialCast(target, at), let casted = cast.type.result as? EnumType,
+            let given = objectType(optional: declared is OptionalTypeSymbol) else {
+            return none
+        }
+
+        let name = "$held$as$\(SilGen.sanitise(result.description))"
+        let type = FunctionType([given], result)
+        if silModule.find(name) != none {
+            return (name: name, type: type)
+        }
+
+        describableObject(.object, at)
+        boxesAnObject()
+        let function = SilFunction(name, type)
+        _ = silModule.add(function)
+        let entry = function.addBlock()
+        let value = entry.addArgument(given)
+        let asked = { (block: SilBlock, object: SilValue) -> SilValue in
+            let box = block.append(AllocRefInst(self.existentialBox(.object)))
+            _ = block.append(StoreInst(block.append(CopyValueInst(object)), block.append(RefElementAddrInst(box, 0)), .Init))
+            let made = block.append(ApplyInst(block.append(FunctionRefInst(cast.name, cast.type)), casted, [block.append(UpcastInst(box, self.existentialBoxRoot()))]))
+            _ = block.append(DestroyValueInst(box))
+            return made
+        }
+
+        let present = function.addBlock()
+        let without = function.addBlock()
+        if let objects = given as? EnumType {
+            let object = FunctionLowering.payload(present, .object)
+            _ = entry.append(SwitchEnumInst(value, [(caseIndex: objects.caseIndex("Some"), target: present)], without))
+            _ = present.append(ReturnInst(asked(present, object)))
+            _ = without.append(ReturnInst(without.append(EnumInst(casted, casted.caseIndex("None"), none))))
+            return (name: name, type: type)
+        }
+
+        // What was given as an 'any P' is one still.
+        let made = asked(entry, value)
+        let existential = FunctionLowering.payload(present, result)
+        _ = entry.append(SwitchEnumInst(made, [(caseIndex: casted.caseIndex("Some"), target: present)], without))
+        let own = present.append(CopyValueInst(existential))
+        _ = present.append(DestroyValueInst(made))
+        _ = present.append(ReturnInst(own))
+        _ = without.append(UnreachableInst())
+        return (name: name, type: type)
+    }
+
+    /// What is read from weak or unowned storage, owned, as the type the
+    /// field or the capture was declared with; what is given back is owned.
+    fn declaredValue(_ read: SilValue, _ declared: TypeSymbol, _ at: SyntaxNode, _ emit: (SilInstruction) -> SilValue) -> SilValue {
+        guard let wanted = lower(declared), holdsExistential(wanted), read.type != wanted, let made = existentialOfObject(declared, at) else {
+            return read
+        }
+
+        let value = emit(ApplyInst(emit(FunctionRefInst(made.name, made.type)), made.type.result, [read]))
+        _ = emit(DestroyValueInst(read))
+        return value
+    }
+
+    /// An owned value about to be stored weakly or unowned, as what the
+    /// storage holds: the object of an existential, which this ends.
+    fn heldValue(_ value: SilValue, _ storage: SilType, _ emit: (SilInstruction) -> SilValue) -> SilValue {
+        guard storage is WeakStorageType || storage is UnownedStorageType, holdsExistential(value.type), let made = objectOfExistential(value.type) else {
+            return value
+        }
+
+        let object = emit(ApplyInst(emit(FunctionRefInst(made.name, made.type)), made.type.result, [value]))
+        _ = emit(DestroyValueInst(value))
+        return object
+    }
+}
+
+extension FunctionLowering {
+    /// SilGen.intoField of a value of the type the field is declared.
+    fn intoField(_ field: SilType, _ value: SilValue) -> SilValue {
+        return SilGen.intoField(field, generator.heldValue(value, field, { self.emit($0) }), { self.emit($0) })
+    }
+
+    /// SilGen.outOfField, as the type the field is declared.
+    fn outOfField(_ extracted: SilValue, _ access: BoundFieldAccess) -> SilValue {
+        let read = SilGen.outOfField(extracted, { self.emit($0) })
+        return read === extracted ? read : generator.declaredValue(read, sub(access.type), access.syntax, { self.emit($0) })
+    }
+
+    /// Gives a weak or unowned field or capture its object, without keeping
+    /// it: the value, owned, is let go.
+    fn storeHeld(_ value: SilValue, _ address: SilValue) {
+        let storage = (address.type as! AddressType).pointee
+        let object = generator.heldValue(value, storage, { self.emit($0) })
+        if storage is WeakStorageType {
+            _ = emit(StoreWeakInst(object, address))
+        } else {
+            _ = emit(StoreUnownedInst(object, address))
+        }
+
+        destroy(object)
+    }
+}

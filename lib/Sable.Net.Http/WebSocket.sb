@@ -177,10 +177,18 @@ public struct WebSocketOptions: Sendable {
 /// ```
 @immutable
 public final class WebSocket {
+    // The two ends, which are not Sendable: kept under a lock, and lent out
+    // of it, as one task at a time uses each. The writer's is the one that
+    // holds 'writeLock'; the reader's the one that reads the messages.
+    let ends: Mutex<WebSocketEnds>
+
     /// What reads the other end's frames: one task at a time.
-    let reader: any AsyncReader
-    let writer: any AsyncWriter
-    let ending: () -> ()
+    var reader: any AsyncReader => ends.withLock { $0.reader }
+
+    /// What writes this end's: whoever holds 'writeLock'.
+    var writer: any AsyncWriter => ends.withLock { $0.writer }
+
+    let ending: @Sendable () -> ()
     let writeLock: AsyncMutex = AsyncMutex()
 
     /// Whether this end masks its frames: a client's does.
@@ -253,9 +261,8 @@ public final class WebSocket {
         }
     }
 
-    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int) {
-        self.reader = reader
-        self.writer = writer
+    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping @Sendable () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int) {
+        ends = Mutex(WebSocketEnds { reader: reader, writer: writer })
         self.ending = ending
         self.masks = masks
         self.subprotocol = subprotocol
@@ -314,7 +321,12 @@ public final class WebSocket {
 
         let transport = try await connections.connect(url, connections.proxyFor(url), ["http/1.1"], tunnel: true)
         do {
-            return try await .connect(url, reader: Http1Reader(transport), writer: transport, options: options, ending: { transport.close() })
+            return try await .connect(url, reader: Http1Reader(transport), writer: transport, options: options, ending: {
+                // The WebSocket's alone by then, which is done with it.
+                unsafe {
+                    transport.close()
+                }
+            })
         } catch {
             transport.close()
             throw error
@@ -326,7 +338,7 @@ public final class WebSocket {
     /// handshake for the URL written to the writer and its answer read off
     /// the reader. 'ending' is called once the WebSocket is done with them.
     public static fn connect(
-        _ url: Url, reader: Http1Reader, writer: any AsyncWriter, options: WebSocketOptions = WebSocketOptions(), ending: @escaping () -> () = { }
+        _ url: Url, reader: Http1Reader, writer: any AsyncWriter, options: WebSocketOptions = WebSocketOptions(), ending: @escaping @Sendable () -> () = { }
     ) async throws(HttpError) -> WebSocket {
         let request = HttpRequest(.get, url)
         let key = Base64.encode(SecureRandom.bytes(16))
@@ -515,8 +527,11 @@ public final class WebSocket {
         do {
             let (chosen, deflate, serverReset) = try WebSocket.agreed(answer, options)
             return WebSocket(Http1Reader(tunnel), tunnel, {
-                tunnel.close()
-                connection.close()
+                // The WebSocket's alone by then, which is done with it.
+                unsafe {
+                    tunnel.close()
+                    connection.close()
+                }
             }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
         } catch {
             tunnel.close()
@@ -564,8 +579,11 @@ public final class WebSocket {
         do {
             let (chosen, deflate, serverReset) = try WebSocket.agreed(answer, options)
             return WebSocket(Http1Reader(tunnel), tunnel, {
-                tunnel.close()
-                connections.closeConnections()
+                // The WebSocket's alone by then, which is done with it.
+                unsafe {
+                    tunnel.close()
+                    connections.closeConnections()
+                }
             }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
         } catch {
             tunnel.close()
@@ -582,7 +600,7 @@ public final class WebSocket {
     /// 'ending' is called once the WebSocket is done with the connection.
     public static fn accept(
         _ head: Http1RequestHead, reader: Http1Reader, writer: any AsyncWriter, subprotocols: String[:] = [], compression: Bool = false,
-        maxMessageSize: Int = 16 << 20, headers extra: HttpHeaders = HttpHeaders(), ending: @escaping () -> () = { }
+        maxMessageSize: Int = 16 << 20, headers extra: HttpHeaders = HttpHeaders(), ending: @escaping @Sendable () -> () = { }
     ) async throws(HttpError) -> WebSocket {
         guard let key = head.headers["Sec-WebSocket-Key"] else {
             throw .InvalidRequest("the request has no Sec-WebSocket-Key")
@@ -628,7 +646,7 @@ public final class WebSocket {
     /// let socket = WebSocket.over(HttpBody.empty, writer: pipe.writer, agreed)
     /// assert(socket.subprotocol == none && !socket.isCompressed)
     /// ```
-    public static fn over(_ reader: any AsyncReader, writer: any AsyncWriter, _ agreed: WebSocketAgreement, maxMessageSize: Int = 16 << 20, ending: @escaping () -> () = { }) -> WebSocket {
+    public static fn over(_ reader: any AsyncReader, writer: any AsyncWriter, _ agreed: WebSocketAgreement, maxMessageSize: Int = 16 << 20, ending: @escaping @Sendable () -> () = { }) -> WebSocket {
         return WebSocket(
             Http1Reader(reader), writer, ending, masks: false, subprotocol: agreed.subprotocol, compressed: agreed.compressed,
             resetInflater: agreed.clientResets, deflateWindow: agreed.deflateWindow, maxMessageSize: maxMessageSize)
@@ -1358,4 +1376,10 @@ struct DeflateParameters {
     static fn unquoted(_ value: String) -> String {
         return value.utf8Count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"") ? value.dropFirst(1).dropLast(1).toString() : value
     }
+}
+
+// What a WebSocket reads from and writes to.
+struct WebSocketEnds {
+    let reader: any AsyncReader
+    let writer: any AsyncWriter
 }

@@ -3146,7 +3146,7 @@ awaited as the scope ends.
 @inline_layout struct Packet { }    // contiguous, pointer-free, serialisable
 @noncopy struct Handle { }          // move-only
 @reflectable class Model { }        // described at run time; (callable): called, too
-@immutable class Config { }         // deeply immutable, therefore Sendable
+@immutable class Config { }         // deeply immutable, therefore Sendable (S3097)
 @immortal static let shared = Registry()  // never released
 
 weak var delegate: Delegate?
@@ -3168,6 +3168,13 @@ rebound along a list, to references that read, would be refused. `r.toOwned()`
 of any reference is what it refers to, copied into a value of its own; a
 value that holds references holds them still, rooted where they were, so
 returning one out of its region is refused as the reference would be.
+
+Every property of an `@immutable` class is a `let` of a Sendable type, looked
+into through structs, unions, tuples, optionals and collections; one that
+holds a closure is `@Sendable` (`let call: @Sendable () -> Int`), and what is
+stored in it is checked as an argument would be. An `Atomic`, a `Mutex` or an
+actor in it may change, one task at a time. A generic one is Sendable where
+its type arguments make what it holds so.
 
 See [../docs/02-memory-model.md](../docs/02-memory-model.md) for the semantics.
 
@@ -3270,7 +3277,7 @@ left out when its value is an `#embed`, as for any literal.
 | `@noncopy` | struct, union | Move-only |
 | `@reflectable` | type | Conforms it to `Reflectable`: `TypeInfo.of` describes it |
 | `@reflectable(callable)` | type | Conforms it to `Callable` too: its public initialisers, methods and operators are called with boxed arguments, and it is listed among the types that conform to a protocol (docs/06 §6.3). Not for a move-only type (S3080) |
-| `@immutable` | class | Deeply immutable; implies `Sendable` |
+| `@immutable` | class | Deeply immutable: `let`s of Sendable types (S3097); implies `Sendable` |
 | `@immortal` | static let | Skip refcounting |
 | `@sideways` | stored property of a class | A single strong reference of the class's own kind that points across, not back up (a YAML alias's node): S3460 does not take it for a way back up beside the class's children |
 | `@flags` | enum | Bitset semantics |

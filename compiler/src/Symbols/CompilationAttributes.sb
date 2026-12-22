@@ -1181,8 +1181,9 @@ extension Compilation {
     }
 
     /// An '@immutable' class is deeply immutable: every stored property a
-    /// 'let', and of a type that cannot change either: a value, or another
-    /// '@immutable' class.
+    /// 'let' of a Sendable type, all the way down, and a closure '@Sendable'
+    /// (#1613). What it holds of its own type parameters is as Sendable as
+    /// its arguments, which is asked where they are known.
     fn checkImmutable(_ declaration: ClassDeclarationSyntax) {
         guard let type = getDeclaredSymbol(declaration.node) as? NamedTypeSymbol else {
             return
@@ -1207,35 +1208,19 @@ extension Compilation {
                 continue
             }
 
-            // Through an optional or an array, to the objects it holds.
-            var fieldType = field.type
-            while true {
-                if let optional = fieldType as? OptionalTypeSymbol {
-                    fieldType = optional.underlyingType
-                } else if let array = fieldType as? ArrayTypeSymbol {
-                    fieldType = array.elementType
-                } else {
-                    break
-                }
-            }
-
-            // An actor's state changes, but only on the actor, which every
-            // task waits for: holding one is as safe as holding a value.
-            guard let held = fieldType as? NamedTypeSymbol, held.typeKind == .Class else {
+            // A '@Sendable' closure was checked where it was stored.
+            if field.isSendable {
                 continue
             }
 
-            let heldSyntax = held.originalDefinition.declaringSyntax
-            if !heldSyntax.isEmpty && Compilation.attributesOf(heldSyntax[0]).contains(where: { Compilation.attributeName($0) == "immutable" }) {
-                continue
+            var walked = HeldTypes(assuming: type.typeParameters, in: .forSymbol(type))
+            if let reason = Sendability.why(field.type, &walked) {
+                reportDeclaration(
+                    .ERR_NotDeeplyImmutable,
+                    written.span,
+                    "'\(type.name)' is '@immutable', so what '\(field.name)' holds must be Sendable, and '\(field.type.toDisplayString())' is not: \(reason)"
+                )
             }
-
-            reportDeclaration(
-                .ERR_NotDeeplyImmutable,
-                written.span,
-                "'\(type.name)' is '@immutable', so '\(field.name)' cannot hold '\(held.toDisplayString())', "
-                + "an object that can change; make that class '@immutable' too"
-            )
         }
     }
 

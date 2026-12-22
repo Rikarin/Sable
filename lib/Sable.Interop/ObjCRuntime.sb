@@ -200,8 +200,7 @@ public struct ObjCRuntime: Sendable {
 
         // A place for the Sable value of each object, and a dealloc that lets
         // it go: one, in the first of a line of classes Sable defines.
-        let inherited = sableValueIvar.withCString { ivar in functions.instanceVariable(superclass.raw, ivar.pointer) }
-        if inherited.isNull {
+        if !hasSableValue(functions, superclass.raw) {
             let alignment = U8.truncating(MemoryLayout<Int>.size.trailingZeroCount)
             let added = sableValueIvar.withCString { ivar in
                 return "^v".withCString { types in
@@ -324,6 +323,12 @@ fn sableValuePlace(_ functions: ObjCFunctions, _ object: ObjCObject) -> RawPtr<I
     return RawPtr(address: object.raw.address + functions.ivarOffset(ivar))
 }
 
+// Whether the class is one Sable defined, or below one: its objects keep a
+// Sable value. None has no class above it (nil).
+fn hasSableValue(_ functions: ObjCFunctions, _ type: RawPtr<Opaque>) -> Bool {
+    return !sableValueIvar.withCString { ivar in functions.instanceVariable(type, ivar.pointer) }.isNull
+}
+
 fn releaseSableValue(_ held: Int) {
     if held != 0 {
         unsafe {
@@ -335,8 +340,10 @@ fn releaseSableValue(_ held: Int) {
 }
 
 // The dealloc of the first class in a line of those Sable defines: the Sable
-// value let go of, then the dealloc of the superclass of the first class whose
-// dealloc this is not — the classes above may define this one too.
+// value let go of, then the dealloc of the superclass of that class. Which it
+// is, the instance variable says, added to it and inherited by those below:
+// not where this function is found, as a class below may have a dealloc of its
+// own, which sends to super and comes here.
 fn deallocSableObject(_ me: ObjCObject, _ command: ObjCSelector) {
     let functions = objcFunctions()
     let place = sableValuePlace(functions, me)
@@ -346,9 +353,8 @@ fn deallocSableObject(_ me: ObjCObject, _ command: ObjCSelector) {
         releaseSableValue(held)
     }
 
-    let own = cFunction(deallocSableObject)
-    var above = functions.objectClass(me.raw)
-    while functions.methodImplementation(above, command.raw) == own.pointer {
+    var above = functions.superclass(functions.objectClass(me.raw))
+    while hasSableValue(functions, above) {
         above = functions.superclass(above)
     }
 
@@ -414,7 +420,6 @@ final class ObjCFunctions: Sendable {
     let addIvar: (RawPtr<Opaque>, RawPtr<CChar>, CSize, U8, RawPtr<CChar>) -> U8
     let instanceVariable: (RawPtr<Opaque>, RawPtr<CChar>) -> RawPtr<Opaque>
     let ivarOffset: (RawPtr<Opaque>) -> Int
-    let methodImplementation: (RawPtr<Opaque>, RawPtr<Opaque>) -> RawPtr<Opaque>
     let retain: (RawPtr<Opaque>) -> RawPtr<Opaque>
     let release: (RawPtr<Opaque>) -> ()
     let poolPush: () -> RawPtr<Opaque>
@@ -442,7 +447,6 @@ final class ObjCFunctions: Sendable {
         addIvar = try library.function("class_addIvar")
         instanceVariable = try library.function("class_getInstanceVariable")
         ivarOffset = try library.function("ivar_getOffset")
-        methodImplementation = try library.function("class_getMethodImplementation")
         retain = try library.function("objc_retain")
         release = try library.function("objc_release")
         poolPush = try library.function("objc_autoreleasePoolPush")

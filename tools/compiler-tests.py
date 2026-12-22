@@ -2121,15 +2121,18 @@ def check_same_tree(out, err, status, source, c):
 
 
 def same_tree(before, after):
-    """Two trees' dumps: the same shape, tokens and comments, and no error in the second."""
+    """Two trees' dumps: the same shape, tokens and comments, and no error in
+    the second. A ';' and the empty statement of one alone are not compared:
+    the formatter takes out what a line's end makes redundant (#1569)."""
     trees = []
     for name, dump in (("input", before), ("output", after)):
         root, items, diagnostics = read_dump(dump)
         if root is None:
             return f"'dump tree' of the {name} printed no tree"
-        tokens = [i.text for i in items if i.token]
+        tokens = [i.text for i in items if i.token and i.text != ";"]
         comments = [t[3].rstrip() for i in items if i.token for t in i.leading + i.trailing if "Comment" in t[0]]
-        trees.append((shape(root), tokens, comments, [d for d in diagnostics if d.startswith("error")]))
+        statements = shape(root).replace(" (EmptyStatement ;)", "").replace(" ;", "")
+        trees.append((statements, tokens, comments, [d for d in diagnostics if d.startswith("error")]))
     (shape_before, tokens_before, comments_before, _), (shape_after, tokens_after, comments_after, errors) = trees
     if errors:
         return "the output does not parse:\n    " + "\n    ".join(errors[:5])

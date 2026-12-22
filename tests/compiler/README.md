@@ -252,7 +252,8 @@ Checks:
   `view: file`, the file, run again in place.
 - `same-tree`: the output (with `stdin`) or the file (with `view: file`)
   parses (`dump tree`) with no error to the input's tree: the same shape,
-  tokens and comments (what `fmt` must keep).
+  tokens and comments (what `fmt` must keep), but for a `;` and an empty
+  statement (which it takes out).
 - `empty`: the command printed nothing and exited 0. With
   `run: dump roundtrip`, which prints nothing for a file whose tree gives
   back its text and tiles, this is `roundtrip` and `tiles` checked by the

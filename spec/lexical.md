@@ -83,9 +83,12 @@ Three consequences are deliberate and worth stating:
   parenthesise it instead.
 
 A `;` may be written explicitly to put several statements on one line. The
-formatter removes redundant ones. One with no statement before it (after a
-block's `}`, or a second `;`) is an empty statement, in a body and at the top
-level of a file that holds statements alike. Among declarations, a type's
+formatter puts each on a line of its own and removes redundant ones. It keeps
+one that a newline could not stand for: `a; -b` is two statements, and `-b` on
+the next line would go on with the first. A `;` with no statement before it
+(after a block's `}`, or a second `;`) is an empty statement, in a body and at
+the top level of a file that holds statements alike. It is as if it were not
+written: `{ f(); ; }` is a closure of one expression, which it returns. Among declarations, a type's
 members or those of a file that holds no statement, it is an error (S1008).
 
 ## 5. Keywords

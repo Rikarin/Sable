@@ -887,6 +887,9 @@ final class Http3ClientConnection {
             body.sending = sending
             let responseBody = HttpBody(source: .Stream(body), length: length, contentType: kept["content-type"], trailerBox: body.trailers)
             responseBody.onEnd = { body.abandon() }
+            if bodiless && sending == none {
+                body.leaveEarly()
+            }
 
             var response = HttpResponse(HttpStatus(code: status), headers: kept, body: responseBody)
             response.version = .Http3
@@ -1239,6 +1242,9 @@ final class Http3BodyStream: AsyncReader {
     var declared: Int? = none
     var received: Int = 0
 
+    /// Whether the request counts as over before the stream's end was read.
+    var left: Bool = false
+
     init(_ connection: Http3ClientConnection, _ stream: QuicStream, _ reader: Http3FrameReader) {
         self.connection = connection
         self.stream = stream
@@ -1254,8 +1260,18 @@ final class Http3BodyStream: AsyncReader {
         if !ended {
             ended = true
             connection.stop(stream, sending)
-            connection.leave()
+            if !left {
+                connection.leave()
+            }
         }
+    }
+
+    /// The request over as its head has come, as none of a body will: nobody
+    /// need read one to find its end, so a connection let go of does not
+    /// wait for that.
+    fn leaveEarly() {
+        left = true
+        connection.leave()
     }
 
     /// The rest, if there is any, not read: the server asked to stop.
@@ -1384,6 +1400,11 @@ final class Http3BodyStream: AsyncReader {
             }
         } catch {
             end()
+            if left && connection.quic.isClosed && !Task.isCancelled && connection.state.withLock({ $0.retired }) {
+                // Closed by this end, which had all there was.
+                return false
+            }
+
             broken = connection.failed(stream, error).asIoError
             throw broken!
         }

@@ -130,6 +130,53 @@ fn onlyTheSinksOwnFilesAreRemoved() {
     expect(try! rolled.list("logs").sorted() == ["app-2023.log", "app-20231114x.log", "app-20231116.log", "app-audit.log"])
 }
 
+// The first numbered files pruned, the numbers go on from the highest
+// there is, and every event is in the file it was written to (#1480).
+@test
+fn theNumbersGoOnOnceTheFirstFilesArePruned() {
+    let files = InMemoryFileSystem()
+    let sink = FileEventSink("out/app.log", sizeLimit: 2, retain: 3, formatter: plain, files: files)
+    for n in 0..<20 {
+        written(sink, [event("event \(n)", at: day1)])
+        let name = n == 0 ? "out/app.log" : (n < 10 ? "out/app_00\(n).log" : "out/app_0\(n).log")
+        expect(text(files, name) == "event \(n)\n", name)
+    }
+
+    expect(try! files.list("out").sorted() == ["app_017.log", "app_018.log", "app_019.log"])
+    // A sink made anew, which has written nothing, finds the same number.
+    written(FileEventSink("out/app.log", sizeLimit: 2, retain: 3, formatter: plain, files: files), [event("later", at: day1)])
+    expect(text(files, "out/app_020.log") == "later\n")
+    expect(try! files.list("out").sorted() == ["app_018.log", "app_019.log", "app_020.log"])
+}
+
+// Numbers are compared as numbers: "_1000" is newer than "_999", though its
+// name sorts before (#1480).
+@test
+fn aNumberOfFourDigitsIsAfterOneOfThree() {
+    let files = InMemoryFileSystem(["app_998.log": "a", "app_999.log": "b"])
+    let sink = FileEventSink("app.log", sizeLimit: 1, retain: 2, formatter: plain, files: files)
+    for n in 1000...1002 {
+        written(sink, [event("\(n)", at: day1)])
+        expect(text(files, "app_\(n).log") == "\(n)\n")
+    }
+
+    expect(try! files.list(".").sorted() == ["app_1001.log", "app_1002.log"])
+}
+
+// The file being written is not pruned: not where an event of an earlier
+// period makes the oldest file, nor where none is to be kept.
+@test
+fn theFileBeingWrittenIsNeverPruned() {
+    let files = InMemoryFileSystem()
+    let sink = FileEventSink("app-.log", rolling: .Day, retain: 1, formatter: plain, files: files)
+    written(sink, [event("new", at: day2)])
+    written(sink, [event("late", at: day1)])
+    expect(text(files, "app-20231114.log") == "late\n" && text(files, "app-20231115.log") == "new\n")
+    let single = InMemoryFileSystem()
+    written(FileEventSink("app.log", retain: 0, formatter: plain, files: single), [event("only", at: day1)])
+    expect(text(single, "app.log") == "only\n")
+}
+
 @test
 fn aFileThatCannotBeWrittenFailsTheBatch() async {
     let files = InMemoryFileSystem()

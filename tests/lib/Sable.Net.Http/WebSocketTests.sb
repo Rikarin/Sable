@@ -695,3 +695,46 @@ fn aFramesClaimedLengthIsNotMadeRoomFor() async throws {
     await expectThrows { _ = try await socket.receive() }
     expect(socket.closeStatus == .abnormalClosure)
 }
+
+/// The status of the close frame a server's end wrote, unmasked, if that is
+/// what it wrote first.
+fn closeWritten(_ output: Pipe) async -> Int? {
+    guard let bytes = try? await output.reader.read(upTo: 4096), bytes.count >= 4, bytes[0] == 0x88 else {
+        return none
+    }
+
+    return Int(bytes[2]) << 8 | Int(bytes[3])
+}
+
+// RFC 6455 §5.2, §7.4.1: a length up to 2^63-1, added to what had come of the
+// message, was past the greatest Int.
+@test(arguments: [1, 1 << 24, Int.max - 1])
+fn aContinuationPastTheLargestMessageClosesWith1009(_ most: Int) async throws {
+    var bytes: U8[] = [0x01, 0x81, 0, 0, 0, 0, 0x61]
+    bytes.append(contentsOf: longHead(0x80, .max))
+    let (socket, output) = await reading(bytes, maxMessageSize: most)
+    await expectThrows { _ = try await socket.receive() }
+    expect(socket.closeStatus == .messageTooBig)
+    expect(await closeWritten(output) == 1009)
+}
+
+@test
+fn aFrameWithItsLengthsTopBitSetClosesWith1002() async throws {
+    var head = longHead(0x82, 0)
+    head[2] = 0x80
+    let (socket, output) = await reading(head, maxMessageSize: 1 << 24)
+    await expectThrows { _ = try await socket.receive() }
+    expect(await closeWritten(output) == 1002)
+}
+
+@test
+fn aCompressedMessageMayBeOfAnyLength() async throws {
+    var headers = HttpHeaders()
+    headers.add("Sec-WebSocket-Extensions", "permessage-deflate")
+    let agreed = WebSocket.agree(headers, compression: true)
+    // RFC 7692 §7.2.3.1: "Hello", compressed.
+    let input = Pipe()
+    try await input.writer.write([0xC1, 0x87, 0, 0, 0, 0, 0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00])
+    let socket = WebSocket.over(input.reader, writer: Pipe().writer, agreed, maxMessageSize: .max)
+    expect(try await socket.receive() == .Text("Hello"))
+}

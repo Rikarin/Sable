@@ -537,7 +537,7 @@ final class OpenApiDocumentStep {
 ///     members.append(member("x-generated", boolean(true)))
 ///     document = object(members)
 /// }
-/// let document = OpenApi.document(of: [], options)
+/// let document = try! OpenApi.document(of: [], options)
 /// assert(render(field(document, "info")!) == #"{"title":"Orders","version":"2.0.0"}"#)
 /// assert(render(field(document, "security")!) == #"[{"bearer":[]}]"#)
 /// assert(field(document, "x-generated") != none)
@@ -624,6 +624,21 @@ public struct OpenApiOptions: Sendable {
 /// is not, and the document's schemas are only of the types that what is in
 /// it refers to.
 ///
+/// A path and method can be in a document once, and a path in it has no
+/// constraints: of two endpoints that only they tell apart
+/// (`/items/{id:int}` and `/items/{id:alpha}`) neither is dropped nor are
+/// they made one, but `RouteError.SameOperation` is thrown, naming both.
+/// Leave one out, and say of the other what both answer (`withOpenApi`).
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.get("/items/{id:int}") { () in "by number" }
+/// let word = app.get("/items/{id:alpha}") { () in "by word" }
+/// assert((try? app.openApiDocument()) == none)
+/// word.excludeFromDescription()
+/// assert(keysOf(field(try! app.openApiDocument(), "paths")!) == ["/items/{id}"])
+/// ```
+///
 /// ```sable
 /// let app = WebApplication()
 /// app.get("/hello/{name:alpha}") { (name: RouteValue<String>) in "hello \(name.value)" }.named("hello").withSummary("Greets")
@@ -638,10 +653,13 @@ public struct OpenApi {
     /// Where a document's schemas are: `$ref`s are this and their names.
     public static let schemaPrefix = "#/components/schemas/"
 
-    /// The document of the endpoints.
-    public static fn document(of endpoints: Endpoint[:], _ options: OpenApiOptions = OpenApiOptions()) -> JsonValue {
+    /// The document of the endpoints: `SameOperation` if two of them are
+    /// one operation of it.
+    public static fn document(of endpoints: Endpoint[:], _ options: OpenApiOptions = OpenApiOptions()) throws(RouteError) -> JsonValue {
         var schemas: Member[] = []
         var paths: Member[] = []
+        // The endpoint of each operation: "get /items/{id}".
+        var sources: Dictionary<String, Endpoint> = Dictionary()
         for endpoint in endpoints {
             let path = OpenApi.path(of: endpoint.template)
             for method in endpoint.methods {
@@ -666,6 +684,18 @@ public struct OpenApi {
                 if operation.isExcluded {
                     continue
                 }
+
+                let named = "\(key) \(path)"
+                if let other = sources[named] {
+                    // An endpoint given a method twice is one all the same.
+                    if other === endpoint {
+                        continue
+                    }
+
+                    throw .SameOperation(named, other.template.text, endpoint.template.text)
+                }
+
+                sources[named] = endpoint
 
                 // A path's parameters are each required, and none is left out.
                 for parameter in routeParameters {

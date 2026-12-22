@@ -129,8 +129,13 @@ public struct VorbisDecoder {
         try VorbisDecoder.header(&set, type: 5)
         var codebooks: VorbisCodebook[] = []
         let bookCount = set.read(8) + 1
+        // What the books' tables may have in all: a few bytes may code
+        // millions of entries in runs of a length, book after book, where
+        // an encoder's have some ten thousand entries and values.
+        var entriesLeft = 1 << 22
+        var valuesLeft = 1 << 24
         for _ in 0..<bookCount {
-            codebooks.append(try VorbisCodebook(&set))
+            codebooks.append(try VorbisCodebook(&set, entriesLeft: &entriesLeft, valuesLeft: &valuesLeft))
         }
 
         books = codebooks
@@ -518,7 +523,9 @@ struct VorbisCodebook {
     // The VQ vectors, `dimensions` floats an entry; empty without a lookup.
     var values: F32[]
 
-    init(_ bits: inout VorbisBits) throws(AudioError) {
+    // The entries and values the stream's books may still have are lowered
+    // by this one's.
+    init(_ bits: inout VorbisBits, entriesLeft: inout Int, valuesLeft: inout Int) throws(AudioError) {
         if bits.read(24) != 0x564342 {
             throw .Corrupt("a Vorbis codebook without its sync pattern")
         }
@@ -527,6 +534,11 @@ struct VorbisCodebook {
         entries = bits.read(24)
         if bits.ended {
             throw .Truncated
+        }
+
+        entriesLeft -= entries
+        if entriesLeft < 0 {
+            throw .Unsupported("Vorbis codebooks of more than \(1 << 22) entries")
         }
 
         lengths = U8[](repeating: 0, count: entries)
@@ -573,8 +585,13 @@ struct VorbisCodebook {
             let valueBits = bits.read(4) + 1
             let sequence = bits.read(1) == 1
             let count = lookup == 1 ? VorbisCodebook.lookup1Values(entries, dimensions) : entries * dimensions
-            if count * valueBits > bits.remaining || entries * dimensions > 1 << 22 {
+            if count * valueBits > bits.remaining {
                 throw .Truncated
+            }
+
+            valuesLeft -= entries * dimensions
+            if valuesLeft < 0 {
+                throw .Unsupported("Vorbis codebooks of more than \(1 << 24) values")
             }
 
             var multiplicands = Int[](repeating: 0, count: count)

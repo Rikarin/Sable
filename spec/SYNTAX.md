@@ -758,7 +758,7 @@ public open class Document: Serializable, Equatable {
 
     public init(title: String, store: Store) {
         self.title = title
-        self.store = store
+        self.store = store     // its own fields first
         super.init()           // required when the base has a non-trivial init
     }
 
@@ -787,9 +787,25 @@ public open class Document: Serializable, Equatable {
   initialisers, each of which sets the subclass's fields and then calls the
   one it inherits.
 - A subclass's own initialiser calls `super.init(…)` on every path that
-  returns, or delegates with `self.init(…)` (S3143). Only a superclass made
-  with the implicit `init()` may be left to it: one that never calls
-  `super.init` has that `init()` called for it.
+  returns, or delegates with `self.init(…)` (S3143), once: not again on the
+  same path, nor in a loop. Only a superclass made with the implicit `init()`
+  may be left to it: one that never calls `super.init` has that `init()`
+  called for it, before the body begins.
+- The order is the fields, then `super.init(…)`, then the rest. Each of the
+  class's own fields without an initial value is set before `super.init(…)`
+  is called, on every path to the call (S6008): the superclass's initialiser
+  may call a method the class overrides, which must find them set. `self`, a
+  method of it and a field of the superclass's are used only after the call.
+- In an initialiser that calls `self.init(…)`, of a class or a struct,
+  nothing of `self` is used before the call, a field written included
+  (S6008): the initialiser called sets every field, and would lose it. It is
+  called once on every path that returns (S3143).
+- Where the initialiser called throws and the body goes on in a `catch`, or
+  after a `try?`, a class's object is gone: `self` cannot be used, only an
+  error thrown. A struct may be made by another `self.init(…)` there.
+- A stored `let` is set once on every path, as a local one is (§3): a second
+  assignment, one a loop runs again, and one to a `let` with an initial value
+  are errors (S3010).
 - In an expression, `Self` is the enclosing type: `Self(x: 3)` makes one,
   `Self.zero` reads a static member.
 - `override` is mandatory when overriding, of a method, a property and a

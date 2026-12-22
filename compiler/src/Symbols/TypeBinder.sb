@@ -2752,21 +2752,22 @@ public final class TypeBinder {
     public fn lookup(_ name: String, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, report: Bool = true) -> Symbol? {
         // Enclosing declarations: their type parameters, then their members.
         var at: Symbol? = context
+        var inBody: NamedTypeSymbol? = none
         while let symbol = at {
             if let type = symbol as? NamedTypeSymbol {
                 if let typeParameter = TypeBinder.match(type.typeParameters, name) {
-                    return typeParameter
+                    return outOfReach(typeParameter, inBody, span, report)
                 }
 
                 if let associated = TypeBinder.match(type.associatedTypes, name) {
-                    return associated
+                    return outOfReach(associated, inBody, span, report)
                 }
 
                 // A protocol's members speak of what the protocols it
                 // refines declare as well: Collection's subscript gives
                 // Sequence's Element.
                 if type.typeKind == .Protocol, let inherited = AssociatedTypes.find([type], name) {
-                    return inherited
+                    return outOfReach(inherited, inBody, span, report)
                 }
 
                 if let selfParameter = type.selfTypeParameter, selfParameter.name == name {
@@ -2778,7 +2779,7 @@ public final class TypeBinder {
                 }
             } else if let function = symbol as? FunctionSymbol {
                 if let functionParameter = TypeBinder.match(function.typeParameters, name) {
-                    return functionParameter
+                    return outOfReach(functionParameter, inBody, span, report)
                 }
 
                 var locals: Symbol[] = []
@@ -2801,6 +2802,10 @@ public final class TypeBinder {
                         return written
                     }
                 }
+            }
+
+            if let type = symbol as? NamedTypeSymbol, type.containingSymbol is FunctionSymbol {
+                inBody = type
             }
 
             at = symbol.containingSymbol
@@ -2842,6 +2847,27 @@ public final class TypeBinder {
         }
 
         return hidden
+    }
+
+    /// A type parameter or an associated type found from inside a type a body
+    /// declares, reported where that cannot be given it (#1597): a protocol
+    /// is one protocol, whatever the arguments of the function around it,
+    /// and what conforms to the protocol a default method is for is not
+    /// among a type's arguments.
+    fn outOfReach(_ parameter: TypeParameterSymbol, _ inBody: NamedTypeSymbol?, _ span: TextSpan, _ report: Bool) -> Symbol {
+        guard let type = inBody, report else {
+            return parameter
+        }
+
+        let owner = parameter.containingSymbol
+        let ofProtocol = (owner as? NamedTypeSymbol)?.typeKind == .Protocol
+        if type.typeKind == .Protocol && !type.typeParameters.contains(where: { $0 === parameter }) {
+            _ = error(.ERR_NotAllowedInBody, span, "'\(parameter.name)' belongs to '\(owner?.name ?? "")', which '\(type.name)' is declared in, and a protocol cannot use it: declare the protocol outside, with a type parameter or an associated type of its own")
+        } else if ofProtocol {
+            _ = error(.ERR_NotAllowedInBody, span, "'\(parameter.name)' is an associated type of the protocol '\(owner?.name ?? "")', which the \(Compilation.lowercased(type.typeKind)) '\(type.name)', declared in a method of it, cannot use: give '\(type.name)' a type parameter of its own")
+        }
+
+        return parameter
     }
 
     /// The types and aliases among 'members' a file can see, noting the

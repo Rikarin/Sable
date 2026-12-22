@@ -617,6 +617,13 @@ fn outer() {
 }
 ```
 
+A type declared in a body may use the type parameters of the functions around
+it and of the type or the extension they are members of, as a type nested in a
+generic one does: `struct Pair { var a: T, var b: T }` in a `fn f<T>` is a
+type for each `T`, and so has no static stored property (S3146). A protocol
+there may not, nor may a type in a protocol's default method use the
+protocol's associated types (S3050).
+
 A function or type declared in a body takes the modifiers that apply there,
 after its attributes: `final` and `abstract` on a class, `unsafe`,
 `const` and `async` on a function (`final class Node { ... }`). An access

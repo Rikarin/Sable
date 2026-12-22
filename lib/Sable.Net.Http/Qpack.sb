@@ -16,6 +16,14 @@ fn qpackError(_ why: String) -> HttpError {
     return .Http3(.qpackDecompressionFailed, why)
 }
 
+/// The largest integer QPACK has: of 62 bits (RFC 9204 §4.1.1).
+let qpackLargest: Int = (1 << 62) - 1
+
+/// How many sections that refer to the dynamic table an encoder keeps until
+/// they are acknowledged. While there are as many, those after refer to
+/// none of it.
+let qpackMostOutstanding: Int = 1024
+
 /// An integer of the prefix of so many bits (RFC 7541 §5.1), from the
 /// index on: none, the index where it was, if the bytes end first.
 fn qpackInteger(_ bytes: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> Int? {
@@ -36,11 +44,16 @@ fn qpackInteger(_ bytes: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) 
 
             let b = Int(bytes[end])
             end += 1
-            if shift > 49 {
+            // The ninth byte has the last 6 bits.
+            if shift > 56 || shift == 56 && (b & 127) > 63 {
                 throw qpackError("an integer is too large")
             }
 
             value += (b & 127) << shift
+            if value > qpackLargest {
+                throw qpackError("an integer is too large")
+            }
+
             shift += 7
             if (b & 128) == 0 {
                 break
@@ -67,7 +80,7 @@ fn qpackString(_ bytes: U8[:], _ at: inout Int, _ bits: Int, _ tree: Int[:], mos
         return none
     }
 
-    if (huffman ? (length * 8 - 7) / 30 : length) > most {
+    if (huffman ? length / 30 * 8 + (length % 30 * 8 - 7) / 30 : length) > most {
         throw qpackError("a string of \(length) bytes where \(most) is the most")
     }
 
@@ -226,7 +239,8 @@ public struct QpackEncoder: Sendable {
 
     /// The sections that refer to the dynamic table and are not yet
     /// acknowledged: the stream, the Required Insert Count, and the
-    /// least absolute index referred to, which may not be evicted.
+    /// least absolute index referred to, which may not be evicted. No more
+    /// than 'qpackMostOutstanding': a decoder may acknowledge none.
     var outstanding: (Int, Int, Int)[] = []
 
     /// The encoder stream's instructions not yet taken.
@@ -332,9 +346,11 @@ public struct QpackEncoder: Sendable {
 
     /// The fields as a field section of the stream's: a line each, referring
     /// to the entries of the dynamic table the decoder has, and those it has
-    /// not inserted for the sections after.
+    /// not inserted for the sections after. Where the decoder leaves many
+    /// sections unacknowledged, it refers to no more of them.
     public mutating fn encode(_ fields: HttpHeaders, stream: Int = 0) -> U8[] {
         let base = knownReceived
+        let dynamic = table.capacity > 0 && outstanding.count < qpackMostOutstanding
         var lines: U8[] = []
         var least = Int.max
         var largest = -1
@@ -348,7 +364,7 @@ public struct QpackEncoder: Sendable {
             }
 
             let sensitive = field.name == "authorization" || field.name == "cookie" || field.name == "set-cookie" || field.name == "proxy-authorization"
-            let (dynamicWhole, dynamicName) = table.capacity > 0 ? table.find(field.name, field.value, below: base) : (-1, -1)
+            let (dynamicWhole, dynamicName) = dynamic ? table.find(field.name, field.value, below: base) : (-1, -1)
             if dynamicWhole >= 0 && !sensitive {
                 // Indexed field line, of the dynamic table, relative to the
                 // base.
@@ -358,7 +374,7 @@ public struct QpackEncoder: Sendable {
                 continue
             }
 
-            if !sensitive && table.capacity > 0 && QpackTable.entrySize(field.name, field.value) * 4 <= table.capacity && table.find(field.name, field.value, below: .max).0 < 0 {
+            if !sensitive && dynamic && QpackTable.entrySize(field.name, field.value) * 4 <= table.capacity && table.find(field.name, field.value, below: .max).0 < 0 {
                 inserts.append(field)
             }
 
@@ -688,11 +704,11 @@ public struct QpackDecoder: Sendable {
                 dynamic = false
             } else if (b & 0x10) != 0 {
                 // Indexed field line with a post-base index.
-                absolute = base + (try line(section, &at, 4))
+                absolute = try postBase(section, &at, 4, base, needed)
                 whole = true
             } else {
                 // Literal field line with a post-base name reference.
-                absolute = base + (try line(section, &at, 3))
+                absolute = try postBase(section, &at, 3, base, needed)
             }
 
             if dynamic {
@@ -730,6 +746,13 @@ public struct QpackDecoder: Sendable {
         }
 
         return fields
+    }
+
+    /// The entry at a post-base index: 'needed', which no section may refer
+    /// to, for any past those it needs.
+    fn postBase(_ section: U8[:], _ at: inout Int, _ bits: Int, _ base: Int, _ needed: Int) throws(HttpError) -> Int {
+        let index = try line(section, &at, bits)
+        return base >= needed || index >= needed - base ? needed : base + index
     }
 
     fn line(_ section: U8[:], _ at: inout Int, _ bits: Int) throws(HttpError) -> Int {

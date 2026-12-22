@@ -2258,3 +2258,221 @@ fn aRequestsBodyClosedBeforeItsEndResetsItsStreamOverHttp3(_ aside: Bool) async 
     await server.value
     listener.close()
 }
+
+// Integers go to 62 bits (RFC 9204 §4.1.1), and no further.
+@test(arguments: [
+    ("ffffffffffffffff3f", true, "of 55 bits"),
+    ("ff80ffffffffffffff3f", true, "2^62 - 1"),
+    ("ff81ffffffffffffff3f", false, "2^62"),
+    ("ff80ffffffffffffff40", false, "of 63 bits"),
+    ("ff8080808080808080807f", false, "of ten bytes"),
+])
+fn anIntegerOfQpacksIsOf62Bits(_ text: String, _ taken: Bool, _ what: String) {
+    // A Section Acknowledgment of a stream nothing was sent on: refused for
+    // that, once its number is read.
+    var encoder = QpackEncoder()
+    let why = taken ? "not outstanding" : "an integer is too large"
+    do {
+        try encoder.receive(instructions: hex(text))
+        expect(false, what)
+    } catch {
+        expect(error.description().contains(why), "\(what): \(error.description())")
+    }
+}
+
+// Numbers that large are refused where they are too much, not added up past
+// what an Int has.
+@test(arguments: ["037f80ffffffffffffff3f 1ff0ffffffffffffff3f", "037f80ffffffffffffff3f 07f8ffffffffffffff3f 00", "0381 2f f8ffffffffffffff3f", "0381 27 f8ffffffffffffff3f", "0381 5f f0ffffffffffffff3f 00"])
+fn aSectionOfNumbersOf62BitsIsRefused(_ text: String) throws {
+    var decoder = QpackDecoder(maxTableCapacity: 220)
+    try decoder.receive(instructions: hex("3fbd01 c00f7777772e6578616d706c652e636f6d c10c2f73616d706c652f70617468"))
+    expectThrows { _ = try decoder.decode(hex(text), stream: 4) }
+}
+
+@test
+fn anInsertOfALengthOf62BitsIsRefused() {
+    var decoder = QpackDecoder(maxTableCapacity: 220)
+    expectThrows { try decoder.receive(instructions: hex("3fbd01 c0 ff80ffffffffffffff3f")) }
+    var plain = QpackDecoder(maxTableCapacity: 220)
+    expectThrows { try plain.receive(instructions: hex("3fbd01 c0 7f80ffffffffffffff3f")) }
+}
+
+// An encoder whose sections are never acknowledged stops referring to the
+// table, so that it keeps no more of them, and goes on once they are.
+@test
+fn sectionsNeverAcknowledgedAreNotKeptWithoutEnd() throws {
+    var encoder = QpackEncoder()
+    var decoder = QpackDecoder(maxTableCapacity: 4096)
+    encoder.useDynamicTable(capacity: 4096, maximum: 4096)
+    let fields = HttpHeaders([HttpField("x-request-kind", "repeated")])
+    _ = encoder.encode(fields)
+    try decoder.receive(instructions: encoder.takeInstructions())
+    try encoder.receive(instructions: decoder.takeInstructions())
+    var referring = 0
+    for i in 1...5000 {
+        let section = encoder.encode(fields, stream: i * 4)
+        referring += section[0] == 0 ? 0 : 1
+        expect(try decoder.decode(section, stream: i * 4) == fields)
+    }
+
+    expect(referring > 0 && referring < 5000, "\(referring)")
+    expect(encoder.encode(fields, stream: 20_004)[0] == 0)
+    try encoder.receive(instructions: decoder.takeInstructions())
+    expect(encoder.encode(fields, stream: 20_008)[0] != 0)
+}
+
+// A server that acknowledges the entries of the client's encoder stream,
+// which it does not read, has the connection closed once they have
+// gathered, where they gathered for as long as there were requests.
+@test(timeout: .seconds(120))
+fn instructionsTheServerDoesNotReadEndTheConnection() async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 3
+    options.connection.streamReceiveWindow = 16384
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let over = Oneshot<Bool>()
+    let server = Task.spawn {
+        defer {
+            over.send(true)
+        }
+
+        guard let connection = try? await listener.accept(), let control = try? await connection.openStream(bidirectional: false),
+            let instructions = try? await connection.openStream(bidirectional: false) else {
+            return false
+        }
+
+        var settings = Http3Settings()
+        settings.qpackMaxTableCapacity = 4096
+        var first: U8[] = [0x00]
+        first.append(contentsOf: settings.frame().encoded())
+        try? await control.write(first)
+        try? await instructions.write([U8(Http3Frame.qpackDecoderStream)])
+        // One the client opens once this one is over is closed.
+        let next = Task.spawn {
+            while let more = try? await listener.accept() {
+                await more.close(errorCode: 0)
+            }
+        }
+
+        // The client's own streams, kept and not read, but for the start of
+        // its encoder's: that it uses the table, as it has the settings. A
+        // request that comes before it waits.
+        var others: QuicStream[] = []
+        var waiting: QuicStream[] = []
+        var uses = false
+        while !uses, let stream = try? await connection.acceptStream() {
+            if stream.isBidirectional {
+                waiting.append(stream)
+                continue
+            }
+
+            others.append(stream)
+            if (try? await stream.read(upTo: 1)) == [U8(Http3Frame.qpackEncoderStream)] {
+                uses = (try? await stream.read(upTo: 3)) != none
+            }
+        }
+
+        while true {
+            if waiting.isEmpty {
+                guard let more = try? await connection.acceptStream() else {
+                    break
+                }
+
+                waiting.append(more)
+            }
+
+            let stream = waiting.remove(at: 0)
+            if !stream.isBidirectional {
+                others.append(stream)
+                continue
+            }
+
+            guard let head = try? await Http3FrameReader(stream).next() else {
+                break
+            }
+
+            // A long section has four entries inserted; a short one refers
+            // to the last once the client knows the server has it.
+            let refers = head.payload[0] != 0
+            var told: U8[] = []
+            if head.payload.count > 2000 {
+                told = [4]
+            } else if refers {
+                told = acknowledgment(stream.id)
+            }
+
+            if !told.isEmpty {
+                try? await instructions.write(told)
+            }
+
+            let answer = Http3Frame(Http3Frame.headers, payload: statusSection("200", ["x-refers", refers ? "yes" : "no"]))
+            try? await stream.write(answer.encoded())
+            stream.finishWriting()
+        }
+
+        // Before the listener is closed, which ends the connection too.
+        let ended = connection.error
+        _ = (control.id, others.count)
+        over.send(true)
+        await next.value
+        if case .Application(let code, reason: _, byPeer: true)? = ended {
+            return code == Http3ErrorCode.excessiveLoad.code
+        }
+
+        return false
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let ask = { (values: String[], last: String) in
+        var request = http3Request(.get, "https://localhost:\(listener.localAddress.port)/")
+        // Of no authority of its own, which would be an entry too.
+        request.headers.add("Host", "")
+        request.headers.add("Accept-Encoding", "gzip, deflate, br")
+        for value in values {
+            request.headers.add("Referer", value)
+        }
+
+        request.headers.add("User-Agent", last)
+        return request
+    }
+
+    var failed = false
+    var rounds = 0
+    // With no entry of its own, answered once the table is used.
+    expect(try await client.send(ask([], "")).headers["x-refers"] == "no")
+    while !failed && rounds < 2000 {
+        rounds += 1
+        let values = (0..<3).map { i in "\(rounds).\(i)" + "!".repeated(960) }
+        do {
+            _ = try await client.send(ask(values, "\(rounds)")).body.bytes()
+            while try await client.send(ask([], "\(rounds)")).headers["x-refers"] != "yes" { }
+        } catch {
+            failed = true
+        }
+    }
+
+    connections.closeConnections()
+    _ = await over.receive()
+    listener.close()
+    expect(failed && rounds > 10, "\(rounds)")
+    expect(await server.value)
+}
+
+/// A Section Acknowledgment of the stream (RFC 9204 §4.4.1).
+fn acknowledgment(_ stream: Int) -> U8[] {
+    if stream < 127 {
+        return [U8(0x80 | stream)]
+    }
+
+    var bytes: U8[] = [0xFF]
+    var rest = stream - 127
+    while rest >= 128 {
+        bytes.append(U8(rest & 127 | 128))
+        rest >>= 7
+    }
+
+    bytes.append(U8(rest))
+    return bytes
+}

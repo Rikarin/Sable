@@ -4,7 +4,8 @@ module Compiler.SIL
 // SIL/StackHeaders.sb) leaves out the header's bytes only as far as the
 // heap's alignment, so that its fields stay as aligned as on the heap.
 // The item of v0.9.3's tests/Sable.SIL.Tests/StackHeadersTests.cs that #690
-// lists; the others are tests/compiler cases. Run from the repository's
+// lists; the others are tests/compiler cases. And what a long function's
+// arrays are asked costs each the same (#1119), counted, not timed. Run from the repository's
 // root with
 //
 //     sable test compiler/src compiler/tests
@@ -27,4 +28,78 @@ fn theBytesLeftOutAreTheHeadersAsFarAsTheHeapsAlignment(_ pointerBytes: Int, _ d
     let narrow = ClassType("M.Narrow\(pointerBytes)")
     narrow.fields = [(name: "x", type: SilType.i32)]
     expect(TypeLayout.headerlessDropped(narrow) == (pointerBytes == 8 ? 16 : 0), "\(TypeLayout.headerlessDropped(narrow))")
+}
+
+/// A function, 'f', of 'n' lines, each a block or two: a slot made where the
+/// function starts is given an array, read, and emptied before the next
+/// line; where 'read', it is read again once it is emptied.
+fn arrays(_ n: Int, read: Bool = false) -> SilModule {
+    var text = "sil @f : $(Int, Bool) -> Int {\nbb0(%0 : $Int, %1 : $Bool):\n"
+    for i in 0..<n {
+        text += "  %\(i + 2) = alloc_stack $[Int]\n"
+    }
+
+    var value = n + 2
+    text += "  br bb1\n"
+    for i in 0..<n {
+        let slot = i + 2
+        text += """
+            bb\(2 * i + 1):
+              %\(value) = builtin "array_literal_stack"(%0, %0) : $[Int]
+              store %\(value) to [assign] %\(slot)
+              cond_br %1, bb\(2 * i + 2), bb\(2 * i + 3)
+            bb\(2 * i + 2):
+              %\(value + 1) = load_borrow %\(slot)
+              %\(value + 2) = builtin "array_count"(%\(value + 1)) : $Int
+              end_borrow %\(value + 1)
+              %\(value + 3) = builtin "array_empty"() : $[Int]
+              store %\(value + 3) to [assign] %\(slot)
+
+            """
+        value += 4
+        if read {
+            text += """
+                  %\(value) = load_borrow %\(slot)
+                  %\(value + 1) = builtin "array_count"(%\(value)) : $Int
+                  end_borrow %\(value)
+
+                """
+            value += 2
+        }
+
+        text += "  br bb\(2 * i + 3)\n"
+    }
+
+    text += "bb\(2 * n + 1):\n"
+    for i in 0..<n {
+        text += "  destroy_addr [uncounted] %\(i + 2)\n"
+    }
+
+    for i in 0..<n {
+        text += "  dealloc_stack %\(n + 1 - i)\n"
+    }
+
+    return passInput(text + "  return %0\n}\n")
+}
+
+@test
+fn theArraysOfALongFunctionAreFollowedInWorkThatGrowsWithIt() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let silModule = arrays(n)
+        let facts = StackHeadersFacts(require(silModule.find("f")))
+        let found = StackHeaders.findArrays(facts, { StackHeaders.summarise(silModule) })
+        expect(found.arrays.count == n, "\(found.arrays.count) of \(n)")
+        work.append(facts.work)
+    }
+
+    expect(work[0] > 0 && work[1] < 5 * work[0], "\(work)")
+}
+
+/// One read after it is emptied keeps its header, whose count then says so.
+@test
+fn anArrayReadOnceItIsEmptiedKeepsItsHeader() {
+    let silModule = arrays(3, read: true)
+    let found = StackHeaders.findArrays(StackHeadersFacts(require(silModule.find("f"))), { StackHeaders.summarise(silModule) })
+    expect(found.arrays.isEmpty, "\(found.arrays.count)")
 }

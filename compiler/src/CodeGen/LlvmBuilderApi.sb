@@ -63,6 +63,10 @@ public final class LlvmNative {
     /// symbol, quoted and bare, are one function or variable.
     var keys: Dictionary<String, String> = [:]
 
+    /// How many times a block was looked at to mark where slots are live
+    /// (LlvmNativeLifetimes), for a test to count.
+    var lifetimesWork: Int = 0
+
     /// The metadata nodes, by their LlvmMetadata handles; the first is none.
     var nodes: LlvmRef[] = [.null]
 
@@ -1986,6 +1990,15 @@ struct LlvmNativeLifetimes {
         // alone.
         var before: Dictionary<Int, Int[]> = [:]
         var after: Dictionary<Int, Int[]> = [:]
+        // What is known of a block for the slot being looked at: each says
+        // the slot it was last true of.
+        let ranks = FlowRanks.of(successors)
+        var used = Int[](repeating: -1, count: blocks)
+        var first = Int[](repeating: 0, count: blocks)
+        var last = Int[](repeating: 0, count: blocks)
+        var toUse = Int[](repeating: -1, count: blocks)
+        var liveInto = Int[](repeating: -1, count: blocks)
+        var looked = Int[](repeating: -1, count: blocks)
         for k in 0..<f.lifetimes.count {
             let slot = f.lifetimes[k]
             let start = k * 3
@@ -1999,86 +2012,93 @@ struct LlvmNativeLifetimes {
                 continue
             }
 
-            var first: Int[] = []
-            var last: Int[] = []
-            var fromUse: Bool[] = []
-            var toUse: Bool[] = []
-            var seen: Bool[] = []
-            for _ in 0..<blocks {
-                first.append(-1)
-                last.append(0)
-                fromUse.append(false)
-                toUse.append(false)
-                seen.append(false)
-            }
-
+            // The blocks with a use, and the first and the last in each: the uses are in order.
+            var users: Int[] = []
+            var highest = 0
             for use in uses {
                 let b = blockOf[use]
-                if first[b] < 0 || use < first[b] {
+                if used[b] != k {
+                    used[b] = k
                     first[b] = use
+                    toUse[b] = k
+                    users.append(b)
+                    highest = highest.max(other: ranks[b])
                 }
 
-                last[b] = last[b].max(other: use)
+                last[b] = use
             }
 
-            var pending: Int[] = []
-            for b in 0..<blocks {
-                if first[b] >= 0 {
-                    pending.append(b)
-                    toUse[b] = true
-                }
-            }
-
-            while !pending.isEmpty {
-                let b = pending.removeLast()
+            // Those that can reach a use, but for any ranked above every
+            // use: no use reaches one, so the slot is live into none.
+            var pending = users
+            while let b = pending.popLast() {
+                n.lifetimesWork += 1
                 for p in predecessors[b] {
-                    if !toUse[p] {
-                        toUse[p] = true
+                    if toUse[p] != k && ranks[p] <= highest {
+                        toUse[p] = k
                         pending.append(p)
                     }
                 }
             }
 
-            for b in 0..<blocks {
-                if first[b] >= 0 {
-                    pending.append(b)
-                }
-            }
-
-            while !pending.isEmpty {
-                let b = pending.removeLast()
-                if seen[b] {
-                    continue
-                }
-
-                seen[b] = true
+            // Of those, the ones a use reaches: the slot is live into them.
+            // Every block on the way from a use to one can reach a use.
+            var live: Int[] = []
+            pending = users
+            while let b = pending.popLast() {
+                n.lifetimesWork += 1
                 for s in successors[b] {
-                    if !fromUse[s] {
-                        fromUse[s] = true
+                    if toUse[s] == k && liveInto[s] != k {
+                        liveInto[s] = k
+                        live.append(s)
                         pending.append(s)
                     }
                 }
             }
 
-            for b in 0..<blocks {
-                let liveIn = fromUse[b] && toUse[b]
-                let touched = first[b] >= 0 || fromUse[b]
-                let liveOut = touched && successors[b].contains(where: { toUse[$0] })
-                if first[b] >= 0 && !liveIn {
+            // It starts and ends only in those, the ones with a use and the
+            // ones that lead to one it is live into.
+            var places: Int[] = []
+            for b in users {
+                looked[b] = k
+                places.append(b)
+            }
+
+            for b in live {
+                if looked[b] != k {
+                    looked[b] = k
+                    places.append(b)
+                }
+
+                for p in predecessors[b] {
+                    if looked[p] != k {
+                        looked[p] = k
+                        places.append(p)
+                    }
+                }
+            }
+
+            places.sort()
+            for b in places {
+                n.lifetimesWork += 1
+                let isUsed = used[b] == k
+                let liveIn = liveInto[b] == k
+                let liveOut = (isUsed || liveIn) && successors[b].contains(where: { toUse[$0] == k })
+                if isUsed && !liveIn {
                     LlvmNativeLifetimes.add(&before, first[b], start)
                 }
 
-                if !touched && ends[b] > starts[b] && successors[b].contains(where: { fromUse[$0] && toUse[$0] }) {
+                if !isUsed && !liveIn && ends[b] > starts[b] && successors[b].contains(where: { liveInto[$0] == k }) {
                     LlvmNativeLifetimes.add(&before, ends[b] - 1, start)
                 }
 
-                if first[b] >= 0 && !liveOut && !successors[b].isEmpty {
+                if isUsed && !liveOut && !successors[b].isEmpty {
                     LlvmNativeLifetimes.add(&after, last[b], finish)
                 }
 
                 if liveOut {
                     for s in successors[b] {
-                        if !toUse[s] {
+                        if toUse[s] != k {
                             if let at = firstAfterPhis(s) {
                                 LlvmNativeLifetimes.add(&before, at, finish)
                             }
@@ -2180,15 +2200,23 @@ struct LlvmNativeLifetimes {
         var found: Int[] = []
         var use = c.getFirstUse(value)
         while !use.isNull {
-            if let i = index[c.getUser(use).address], !found.contains(i) {
+            if let i = index[c.getUser(use).address] {
                 found.append(i)
             }
 
             use = c.getNextUse(use)
         }
 
+        // One that uses it twice is there twice, side by side once sorted.
         found.sort()
-        return found
+        var each: Int[] = []
+        for i in found {
+            if each.last != i {
+                each.append(i)
+            }
+        }
+
+        return each
     }
 
     /// The instructions that use a slot, or addresses made from it, or none

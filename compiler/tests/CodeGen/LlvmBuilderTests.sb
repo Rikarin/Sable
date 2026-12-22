@@ -210,6 +210,46 @@ fn slotsEmptiedAsTheirLifeStarts() {
     expect(written == "define internal void @f(i64 %p0) {\nbb0:\n  %t0 = alloca { i64, [4 x ptr] }, align 8\n  call void @first()\n  call void @llvm.lifetime.start.p0(ptr %t0)\n  store { i64, [4 x ptr] } zeroinitializer, ptr %t0, align 8\n  %t1 = getelementptr inbounds { i64, [4 x ptr] }, ptr %t0, i32 0, i32 1, i64 %p0\n  %t2 = load ptr, ptr %t1, align 8\n  ret void\n}\n")
 }
 
+/// A slot is looked for only in the blocks between its uses: for a
+/// function of four times as many blocks and slots, four times the work,
+/// not sixteen (#1119).
+@test
+fn slotsAreMarkedLiveInWorkThatGrowsWithTheFunction() {
+    var work: Int[] = []
+    for n in [50, 200] {
+        let builder = LlvmBuilder(testModule())
+        let given = builder.define("f", .void, [(type: .i1, name: "p0")])
+        var block = builder.block(named: "start")
+        builder.place(block)
+        builder.open(block)
+        for i in 0..<n {
+            let slot = builder.slot(.i64, whereUsed: true)
+            let (yes, after) = (builder.block(named: "yes\(i)"), builder.block(named: "after\(i)"))
+            builder.call("fill", .void, [slot])
+            builder.branch(if: given[0], yes, after)
+            builder.place(yes)
+            builder.open(yes)
+            _ = builder.load(.i64, slot)
+            builder.branch(after)
+            builder.place(after)
+            builder.open(after)
+            block = after
+        }
+
+        builder.returns()
+        builder.complete()
+        work.append(builder.owner.native.lifetimesWork)
+        let written = printed(builder)
+        expect(count(of: "@llvm.lifetime.start.p0(ptr %", in: written) == n, written)
+        expect(count(of: "@llvm.lifetime.end.p0(ptr %", in: written) == 2 * n, written)
+    }
+
+    expect(work[0] > 0 && work[1] < 5 * work[0], "\(work)")
+}
+
+/// How many times the text has the piece.
+fn count(of piece: String, in text: String) -> Int => text.split(piece, maxSplits: .max, omittingEmpty: false).count - 1
+
 /// An intrinsic is declared once, by the first call of it.
 @test
 fn intrinsicsAreDeclaredByTheirCalls() {

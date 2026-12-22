@@ -5982,12 +5982,25 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   tests have `openssl` read, decrypt and verify the library's where it is on
   the PATH.
 - **Secrets** (`SecretStore` of Sable.Crypto) are Windows' Credential
-  Manager's, macOS's keychain's and, on Linux, the kernel's keyring of the
-  user, which keeps them while the user has a session; elsewhere
-  `CryptoError.Unavailable`. libsecret is not used: it is GLib's and needs
-  a D-Bus session with a Secret Service daemon running, which servers,
-  containers and CI do not have, while every Linux has the keyring. What
-  this gives up is a secret kept past a reboot on a Linux desktop.
+  Manager's, macOS's keychain's and, on Linux, the desktop's Secret Service
+  (GNOME Keyring, KWallet) where the user's bus has one, else the kernel's
+  keyring of the user, which keeps them while the user has a session, as
+  servers, containers and CI have no more; elsewhere
+  `CryptoError.Unavailable`. `SecretStore.persistence` says which:
+  `Permanent`, `Session` or none. What the keyring has from before is read
+  still, until it is saved again.
+- **The Secret Service** is asked over D-Bus by a client of the module's own
+  (`SessionBus.sb`, `SecretService.sb`), neither libsecret nor libdbus: a
+  Unix socket waited on with a limit (`runtime/keystore.c`), the EXTERNAL
+  authentication, method calls and one signal, a connection for each of the
+  store's calls. Secrets cross as they are (the `plain` algorithm): the
+  socket is between the user's own processes, whoever could read it could ask
+  the service for the secret, and the other algorithm is Diffie-Hellman in a
+  group of 1024 bits. A locked collection is unlocked by the desktop's own
+  prompt, whose answer is waited for as long as `unlockTimeout` says and
+  believed from the service alone; after that the prompt is dismissed and
+  the call throws, not falling back to a store that forgets. The tests have
+  a bus and a service of their own (`SecretServiceTests`).
 - **Keys held in hardware** (the Secure Enclave, a TPM through CNG,
   PKCS #11) are not had. A `PrivateKey` is its numbers, which such keys
   never give out: they need a key that signs by asking the device, which

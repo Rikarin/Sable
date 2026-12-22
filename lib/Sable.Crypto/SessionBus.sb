@@ -1,0 +1,520 @@
+module Sable.Crypto
+
+import Sable.Text
+import Sable.Time
+
+// The user's message bus, as much of D-Bus as the Secret Service needs
+// (SecretService.sb): a Unix socket, the EXTERNAL authentication, method calls
+// and their replies, and one signal. Its specification is
+// https://dbus.freedesktop.org/doc/dbus-specification.html. Private to the
+// module, and Linux's alone.
+
+#if os(linux)
+
+/// Why a call on the bus gave nothing.
+union BusError: Error {
+    /// The bus is not there, went away, or said what is not D-Bus.
+    Broken(what: String)
+
+    /// It was not answered in time.
+    TimedOut
+
+    /// It was answered with an error, of the name.
+    Refused(name: String)
+
+    fn description() -> String {
+        return match self {
+            case .Broken(let what)  => what
+            case .TimedOut          => "it did not answer in time"
+            case .Refused(let name) => "it answered \(name)"
+        }
+    }
+}
+
+/// Bytes as D-Bus writes values, each aligned to its size, from a message's
+/// or a body's start. Little-endian. May hold a secret: 'wipe' it.
+final class BusWriter {
+    var bytes: U8[] = []
+
+    init() {
+        // More than a secret and its names take: grown, what it held would
+        // be left where it was.
+        bytes.reserveCapacity(16384)
+    }
+
+    fn align(_ size: Int) {
+        while bytes.count % size != 0 {
+            bytes.append(0)
+        }
+    }
+
+    fn number(_ value: Int) {
+        align(4)
+        for shift in [0, 8, 16, 24] {
+            bytes.append(U8((value >> shift) & 0xFF))
+        }
+    }
+
+    fn flag(_ value: Bool) {
+        number(value ? 1 : 0)
+    }
+
+    /// A string, or an object's path.
+    fn text(_ value: String) {
+        number(value.utf8Count)
+        bytes.append(contentsOf: value.utf8Bytes())
+        bytes.append(0)
+    }
+
+    fn signature(_ value: String) {
+        bytes.append(U8(value.utf8Count))
+        bytes.append(contentsOf: value.utf8Bytes())
+        bytes.append(0)
+    }
+
+    fn blob(_ value: U8[:]) {
+        number(value.count)
+        bytes.append(contentsOf: value)
+    }
+
+    /// An array, whose elements the body writes: its length does not count
+    /// what aligns the first.
+    fn array(aligned size: Int, _ elements: () -> ()) {
+        number(0)
+        let length = bytes.count - 4
+        align(size)
+        let start = bytes.count
+        elements()
+        let count = bytes.count - start
+        for i in 0..<4 {
+            bytes[length + i] = U8((count >> (8 * i)) & 0xFF)
+        }
+    }
+
+    fn wipe() {
+        secureZero(&bytes)
+    }
+}
+
+/// A message received, read value by value. May hold a secret: 'wipe' it.
+final class BusMessage {
+    var bytes: U8[]
+    var at: Int = 0
+    let end: Int
+
+    // Its header's fields.
+    var kind: Int = 0
+    var path: String = ""
+    var member: String = ""
+    var interface: String = ""
+    var errorName: String = ""
+    var sender: String = ""
+    var signature: String = ""
+    var replyTo: Int = 0
+
+    /// Of a whole message, its reading at the body's start.
+    init(_ bytes: U8[], bodyStart: Int) throws(BusError) {
+        self.bytes = bytes
+        end = bytes.count
+        kind = Int(bytes[1])
+        at = 12
+        let fields = try number() + 16
+        while at < fields {
+            try align(8)
+            let field = try byte()
+            match (field, try readSignature()) {
+                case (1, "o") => path = try text()
+                case (2, "s") => interface = try text()
+                case (3, "s") => member = try text()
+                case (4, "s") => errorName = try text()
+                case (5, "u") => replyTo = try number()
+                case (6, "s") => _ = try text()
+                case (7, "s") => sender = try text()
+                case (8, "g") => signature = try readSignature()
+                case (_, "s") => _ = try text()
+                case (_, "o") => _ = try text()
+                case (_, "u") => _ = try number()
+                case (_, "g") => _ = try readSignature()
+                case _        => throw .Broken(what: "it sent a message with a field no one knows")
+            }
+        }
+
+        at = bodyStart
+    }
+
+    /// How long a message is, from its first 16 bytes, and where its body
+    /// starts: refused past a megabyte, which nothing asked for here is, and
+    /// for the other byte order, which no service of this machine has.
+    static fn size(_ start: U8[]) throws(BusError) -> (whole: Int, body: Int) {
+        fn number(_ i: Int) -> Int => Int(start[i]) | (Int(start[i + 1]) << 8) | (Int(start[i + 2]) << 16) | (Int(start[i + 3]) << 24)
+        let body = (16 + number(12) + 7) / 8 * 8
+        let whole = body + number(4)
+        if start[0] != 0x6C || start[3] != 1 || whole > 1 << 20 {
+            throw .Broken(what: "it sent what is no message")
+        }
+
+        return (whole, body)
+    }
+
+    fn need(_ count: Int) throws(BusError) {
+        if count > end - at {
+            throw .Broken(what: "it sent a message cut short")
+        }
+    }
+
+    fn align(_ size: Int) throws(BusError) {
+        let skipped = (size - at % size) % size
+        try need(skipped)
+        at += skipped
+    }
+
+    fn byte() throws(BusError) -> Int {
+        try need(1)
+        at += 1
+        return Int(bytes[at - 1])
+    }
+
+    fn number() throws(BusError) -> Int {
+        try align(4)
+        try need(4)
+        at += 4
+        return Int(bytes[at - 4]) | (Int(bytes[at - 3]) << 8) | (Int(bytes[at - 2]) << 16) | (Int(bytes[at - 1]) << 24)
+    }
+
+    fn flag() throws(BusError) -> Bool {
+        return try number() != 0
+    }
+
+    /// A string, or an object's path.
+    fn text() throws(BusError) -> String {
+        return try characters(try number())
+    }
+
+    fn readSignature() throws(BusError) -> String {
+        return try characters(try byte())
+    }
+
+    fn characters(_ count: Int) throws(BusError) -> String {
+        try need(count + 1)
+        at += count + 1
+        return .fromUtf8Lossy(bytes[(at - count - 1)..<(at - 1)])
+    }
+
+    fn blob() throws(BusError) -> U8[] {
+        let count = try number()
+        try need(count)
+        at += count
+        return bytes[(at - count)..<at].toArray()
+    }
+
+    /// An array of objects' paths.
+    fn paths() throws(BusError) -> String[] {
+        let count = try number()
+        try need(count)
+        let stop = at + count
+        var paths: String[] = []
+        while at < stop {
+            paths.append(try text())
+        }
+
+        return paths
+    }
+
+    fn wipe() {
+        secureZero(&bytes)
+    }
+}
+
+/// A connection to the user's bus, closed as it is let go.
+final class SessionBus {
+    let socket: Int
+    var serial: Int = 0
+
+    // Signals that came while a reply was waited for.
+    var signals: BusMessage[] = []
+
+    // As long as libdbus waits for an answer, starting a service included.
+    static let patience: Duration = .seconds(25)
+
+    init(socket: Int) {
+        self.socket = socket
+    }
+
+    deinit {
+        unsafe {
+            busClose(socket)
+        }
+    }
+
+    /// Connected and greeted, or none where the user has no bus: a server, a
+    /// container, a service of the system.
+    static fn open() -> SessionBus? {
+        var user = -1
+        unsafe {
+            user = busUser()
+        }
+
+        if user < 0 {
+            return none
+        }
+
+        for (name, isAbstract) in SessionBus.addresses() {
+            let bytes = name.utf8Bytes()
+            let socket = bytes.withPointer { at in
+                unsafe {
+                    return busConnect(at.address, bytes.count, isAbstract)
+                }
+            }
+
+            if socket >= 0 {
+                let bus = SessionBus(socket: socket)
+                do {
+                    try bus.greet(user)
+                    return bus
+                } catch {
+                    continue
+                }
+            }
+        }
+
+        return none
+    }
+
+    // The Unix sockets of DBUS_SESSION_BUS_ADDRESS, in turn, or the one a
+    // systemd user has where it does not say.
+    static fn addresses() -> (name: String, isAbstract: Bool)[] {
+        guard let said = Runtime.environment("DBUS_SESSION_BUS_ADDRESS") else {
+            if let directory = Runtime.environment("XDG_RUNTIME_DIR") {
+                return directory.isEmpty ? [] : [(name: directory + "/bus", isAbstract: false)]
+            }
+
+            return []
+        }
+
+        var found: (name: String, isAbstract: Bool)[] = []
+        for address in said.split(";") where address.hasPrefix("unix:") {
+            for part in address.dropFirst("unix:".count).toString().split(",") {
+                for (key, isAbstract) in [("path=", false), ("abstract=", true)] where part.hasPrefix(key) {
+                    if let name = SessionBus.unescaped(part.dropFirst(key.count).toString()) {
+                        found.append((name: name, isAbstract: isAbstract))
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    // An address's value, '%' and two hexadecimal digits for a byte; none
+    // for one that is not so.
+    static fn unescaped(_ text: String) -> String? {
+        let given = text.utf8Bytes()
+        var bytes: U8[] = []
+        var i = 0
+        while i < given.count {
+            if given[i] != 0x25 {
+                bytes.append(given[i])
+                i += 1
+                continue
+            }
+
+            if i + 2 >= given.count {
+                return none
+            }
+
+            guard let high = SessionBus.digit(given[i + 1]), let low = SessionBus.digit(given[i + 2]) else {
+                return none
+            }
+
+            bytes.append(high * 16 + low)
+            i += 3
+        }
+
+        return bytes.isEmpty || bytes.contains(0) ? none : .fromUtf8Lossy(bytes)
+    }
+
+    static fn digit(_ byte: U8) -> U8? {
+        return match byte {
+            case 0x30...0x39 => byte - 0x30
+            case 0x41...0x46 => byte - 0x41 + 10
+            case 0x61...0x66 => byte - 0x61 + 10
+            case _           => none
+        }
+    }
+
+    // EXTERNAL: the user's number, in hexadecimal of its digits, which the
+    // bus holds against what the kernel says of the socket.
+    fn greet(_ user: Int) throws(BusError) {
+        let until = SessionBus.deadline(SessionBus.patience)
+        var hello = "\u{0}AUTH EXTERNAL ".utf8Bytes()
+        for digit in "\(user)".utf8Bytes() {
+            hello.append(0x33)
+            hello.append(digit)
+        }
+
+        hello.append(contentsOf: "\r\n".utf8Bytes())
+        try send(hello, until)
+        var line: U8[] = []
+        while line.last != 0x0A {
+            if line.count > 1024 {
+                throw .Broken(what: "it is no message bus")
+            }
+
+            line.append(try receive(1, until)[0])
+        }
+
+        if !String.fromUtf8Lossy(line).hasPrefix("OK ") {
+            throw .Broken(what: "it would not have this user")
+        }
+
+        try send("BEGIN\r\n".utf8Bytes(), until)
+        _ = try call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", giving: "s", until)
+    }
+
+    static fn deadline(_ limit: Duration) -> Int {
+        let count = limit.totalNanoseconds
+        return Runtime.monotonicNanoseconds() + (count < 0 ? 0 : count > Int.max / 2 ? Int.max / 2 : count)
+    }
+
+    /// The method called with the body, and its reply, whose values are of the
+    /// signature. The body is wiped once sent.
+    fn call(
+        _ destination: String, _ path: String, _ interface: String, _ member: String, _ signature: String = "", _ body: BusWriter = BusWriter(), giving: String,
+        _ until: Int = SessionBus.deadline(SessionBus.patience)
+    ) throws(BusError) -> BusMessage {
+        serial += 1
+        let message = BusWriter()
+        defer {
+            message.wipe()
+            body.wipe()
+        }
+
+        message.bytes.append(contentsOf: [0x6C, 1, 0, 1])
+        message.number(body.bytes.count)
+        message.number(serial)
+        message.array(aligned: 8) {
+            for (field, kind, value) in [(1, "o", path), (2, "s", interface), (3, "s", member), (6, "s", destination)] {
+                message.align(8)
+                message.bytes.append(U8(field))
+                message.signature(kind)
+                message.text(value)
+            }
+
+            if !signature.isEmpty {
+                message.align(8)
+                message.bytes.append(8)
+                message.signature("g")
+                message.signature(signature)
+            }
+        }
+
+        message.align(8)
+        message.bytes.append(contentsOf: body.bytes)
+        try send(message.bytes, until)
+        while true {
+            let reply = try next(until)
+            if reply.kind == 4 {
+                signals.append(reply)
+            } else if reply.replyTo == serial {
+                if reply.kind == 3 {
+                    throw .Refused(name: reply.errorName)
+                }
+
+                if reply.kind != 2 || reply.signature != giving {
+                    throw .Broken(what: "it answered \(member) with '\(reply.signature)', not '\(giving)'")
+                }
+
+                return reply
+            }
+        }
+    }
+
+    /// The next signal of the object and the name, from the sender.
+    fn signal(_ path: String, _ interface: String, _ member: String, from sender: String, _ until: Int) throws(BusError) -> BusMessage {
+        while true {
+            let message = signals.isEmpty ? try next(until) : signals.remove(at: 0)
+            if message.kind == 4 && message.path == path && message.interface == interface && message.member == member && message.sender == sender {
+                return message
+            }
+        }
+    }
+
+    fn next(_ until: Int) throws(BusError) -> BusMessage {
+        var bytes = try receive(16, until)
+        let size = try BusMessage.size(bytes)
+        bytes.append(contentsOf: try receive(size.whole - 16, until))
+        return try BusMessage(bytes, bodyStart: size.body)
+    }
+
+    // All of the bytes.
+    fn send(_ bytes: U8[], _ until: Int) throws(BusError) {
+        var sent = 0
+        while sent < bytes.count {
+            let from = sent
+            sent += try moved(until) { milliseconds in
+                bytes.withPointer { at in
+                    unsafe {
+                        return busTransfer(socket, at.address + from, bytes.count - from, true, milliseconds)
+                    }
+                }
+            }
+        }
+    }
+
+    // As many bytes as asked, and no more read.
+    fn receive(_ count: Int, _ until: Int) throws(BusError) -> U8[] {
+        var bytes = U8[](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let from = got
+            let more = try moved(until) { milliseconds in
+                bytes.withMutablePointer { at in
+                    unsafe {
+                        return busTransfer(socket, at.address + from, count - from, false, milliseconds)
+                    }
+                }
+            }
+
+            if more == 0 {
+                throw .Broken(what: "it closed the connection")
+            }
+
+            got += more
+        }
+
+        return bytes
+    }
+
+    fn moved(_ until: Int, _ transfer: (Int) -> Int) throws(BusError) -> Int {
+        while true {
+            // Rounded up, so that none is left when it says the time is up.
+            let result = transfer((until - Runtime.monotonicNanoseconds() + 999_999) / 1_000_000)
+            if result == -2 {
+                throw .TimedOut
+            }
+
+            if result == -1 {
+                throw .Broken(what: "the connection to it broke")
+            }
+
+            if result >= 0 {
+                return result
+            }
+        }
+    }
+}
+
+// runtime/keystore.c's.
+@extern("c", "sable_bus_user")
+unsafe fn busUser() -> Int
+
+@extern("c", "sable_bus_connect")
+unsafe fn busConnect(_ name: Int, _ length: Int, _ isAbstract: Bool) -> Int
+
+@extern("c", "sable_bus_transfer")
+unsafe fn busTransfer(_ bus: Int, _ bytes: Int, _ count: Int, _ sends: Bool, _ milliseconds: Int) -> Int
+
+@extern("c", "sable_bus_close")
+unsafe fn busClose(_ bus: Int)
+
+#endif

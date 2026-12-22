@@ -357,6 +357,116 @@ fn dataPastTheStreamsWindowResetsIt() async throws {
     await server.value
 }
 
+/// Whether the request, its body read, fails with the code.
+fn fails(_ client: HttpClient, _ url: String, with expected: Http2ErrorCode) async -> Bool {
+    do {
+        _ = try await client.send(priorKnowledge(.get, url)).body.bytes()
+    } catch {
+        if case .Protocol(let code, _) = error {
+            return code == expected
+        }
+
+        // What a body's read throws keeps the text alone.
+        return error.description().contains(expected.name)
+    }
+
+    return false
+}
+
+// VU#421644: the frames of a header block are bounded by no window, so a
+// block has as many bytes as a response's head may and no more: neither as
+// it comes, end or no end, nor once its fields are taken from the table.
+@test(arguments: ["continuations without end", "one frame", "a small block of large fields"])
+fn aHeaderBlockLongerThanAHeadMayBeEndsTheConnection(_ what: String) async {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            let full = U8[](repeating: 0x88, count: 600)
+            if what == "one frame" {
+                return Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: U8[](repeating: 0x88, count: 1001)).encoded()
+            }
+
+            if what == "a small block of large fields" {
+                // :status 200 forty times, a byte each here and 42 bytes as
+                // they are counted.
+                return Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: U8[](repeating: 0x88, count: 40)).encoded()
+            }
+
+            var bytes = Http2Frame(.headers, streamId: 1, payload: full).encoded()
+            for _ in 0..<200 {
+                bytes.append(contentsOf: Http2Frame(.continuation, streamId: 1, payload: full).encoded())
+            }
+
+            return bytes
+        }
+    }
+
+    let connections = directHandler { $0.maxResponseHeadersLength = 1000 }
+    let code: Http2ErrorCode = what == "a small block of large fields" ? .protocolError : .enhanceYourCalm
+    expect(await fails(HttpClient(connections), base(listener) + "/", with: code), what)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn theClientSaysHowLongAHeadMayBe() async throws {
+    let listener = listen()
+    let said = Oneshot<Int?>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let frames = Http2FrameReader(tcp)
+        _ = try? await frames.readPreface()
+        var settings = Http2Settings()
+        if let frame = try? await frames.next() {
+            _ = try? settings.apply(frame.payload)
+        }
+
+        // Nor is there another connection for the client to try.
+        listener.close()
+        said.send(settings.maxHeaderListSize)
+        tcp.close()
+    }
+
+    let connections = directHandler { $0.maxResponseHeadersLength = 5000 }
+    _ = try? await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/"))
+    expect(await said.receive() == .Some(5000))
+    connections.closeConnections()
+    await server.value
+}
+
+// RFC 9113 §8.1: after a response's header fields only trailers come, which
+// end the stream; any number of blocks that do not would be kept for a
+// body nobody reads yet.
+@test
+fn headerFieldsAfterTheResponsesThatDoNotEndItResetTheStream() async {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            var bytes: U8[] = []
+            // Informational ones, and frames of nothing, are passed over.
+            for _ in 0..<100 {
+                bytes.append(contentsOf: Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "103", "a", "b"])).encoded())
+            }
+
+            bytes.append(contentsOf: Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded())
+            bytes.append(contentsOf: Http2Frame(.data, streamId: 1).encoded())
+            bytes.append(contentsOf: Http2Frame(.data, streamId: 1, payload: [1]).encoded())
+            bytes.append(contentsOf: Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block(["a", "b"])).encoded())
+            return bytes
+        }
+    }
+
+    let connections = directHandler()
+    expect(await fails(HttpClient(connections), base(listener) + "/", with: .protocolError))
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
 /// A server that answers each request at once, its stream ended, and takes
 /// none of its body past the window it begins with.
 fn answeringAtOnce(_ listener: TcpListener) async {

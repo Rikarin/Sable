@@ -85,25 +85,32 @@ final class Http2ClientConnection {
     let frames: Http2FrameReader
     let writeLock: AsyncMutex = AsyncMutex()
     var encoder: HpackEncoder = HpackEncoder()
-    var decoder: HpackDecoder = HpackDecoder()
+    var decoder: HpackDecoder
     let state: Mutex<Http2State> = Mutex(Http2State())
+
+    /// The most bytes a header block may have, and its fields.
+    let maxHeaderSize: Int
 
     /// The window each stream is given, and the connection's beyond its
     /// first 65535: what this end can take before it reads.
     static var streamWindow: Int => 4 << 20
     static var connectionWindow: Int => 16 << 20
 
-    init(_ transport: Transport) {
+    init(_ transport: Transport, _ maxHeaderSize: Int) {
         self.transport = transport
+        self.maxHeaderSize = maxHeaderSize
         frames = Http2FrameReader(transport)
+        decoder = HpackDecoder(maxHeaderListSize: maxHeaderSize)
     }
 
     /// A connection over the transport, its preface and settings sent and
-    /// its reading task started.
-    static fn start(_ transport: Transport) async throws(HttpError) -> Http2ClientConnection {
-        let connection = Http2ClientConnection(transport)
+    /// its reading task started: a response's header block, and its fields,
+    /// may have as many bytes as 'maxHeaderSize'.
+    static fn start(_ transport: Transport, maxHeaderSize: Int) async throws(HttpError) -> Http2ClientConnection {
+        let connection = Http2ClientConnection(transport, maxHeaderSize)
         var settings = Http2Settings()
         settings.enablePush = false
+        settings.maxHeaderListSize = maxHeaderSize < 0x7FFFFFFF ? maxHeaderSize : 0x7FFFFFFF
         settings.initialWindowSize = Http2ClientConnection.streamWindow
         var bytes = Http2Frame.clientPreface
         bytes.append(contentsOf: settings.frame().encoded())
@@ -600,8 +607,9 @@ final class Http2ClientConnection {
                     case 1 => {
                         block = try frame.headerBlock()
                         blockEnds = frame.has(Http2Frame.endStream)
+                        try checkBlock(block)
                         if frame.has(Http2Frame.endHeaders) {
-                            try receivedHeaders(frame.streamId, block, blockEnds)
+                            try await receivedHeaders(frame.streamId, block, blockEnds)
                         } else {
                             blockStream = frame.streamId
                         }
@@ -612,9 +620,10 @@ final class Http2ClientConnection {
                         }
 
                         block.append(contentsOf: frame.payload)
+                        try checkBlock(block)
                         if frame.has(Http2Frame.endHeaders) {
                             blockStream = 0
-                            try receivedHeaders(frame.streamId, block, blockEnds)
+                            try await receivedHeaders(frame.streamId, block, blockEnds)
                         }
                     }
                     case 3 => {
@@ -706,7 +715,12 @@ final class Http2ClientConnection {
         }
 
         if let live = stream {
-            live.events.trySend(.Data(bytes, end))
+            // A frame of nothing takes nothing of the window: there may be
+            // any number, and none is kept.
+            if end || !bytes.isEmpty {
+                live.events.trySend(.Data(bytes, end))
+            }
+
             if end {
                 live.events.close()
             }
@@ -720,19 +734,35 @@ final class Http2ClientConnection {
         }
     }
 
-    fn receivedHeaders(_ streamId: Int, _ block: U8[:], _ end: Bool) throws(HttpError) {
+    /// Throws where a header block has come to more than it may: no window
+    /// bounds the frames of one, of which there may be any number (the
+    /// CONTINUATION flood, VU#421644).
+    fn checkBlock(_ block: U8[:]) throws(HttpError) {
+        if block.count > maxHeaderSize {
+            throw .Protocol(.enhanceYourCalm, "a header block of more than \(maxHeaderSize) bytes")
+        }
+    }
+
+    fn receivedHeaders(_ streamId: Int, _ block: U8[:], _ end: Bool) async throws(HttpError) {
         // Decoded whether the stream is known or not, for the table's sake.
         let fields = try decoder.decode(block)
+        let status = (try? Int.parse(fields[":status"] ?? "")) ?? 0
+        var again = false
         let stream: StreamState? = state.withLock { all in
             guard var found = all.streams[streamId] else {
                 return none
             }
 
-            let status = try? Int.parse(fields[":status"] ?? "")
-            if !found.hasHeaders && (status ?? 0) >= 200 {
-                found.hasHeaders = true
+            // No window bounds header frames either: informational ones, of
+            // which there may be any number, are passed over here, and once
+            // the final ones have come only trailers may, which end the
+            // stream (RFC 9113 §8.1).
+            if !end && !found.hasHeaders && status >= 100 && status < 200 {
+                return none
             }
 
+            again = !end && found.hasHeaders
+            found.hasHeaders = true
             if end {
                 all.streams[streamId] = none
                 all.wake()
@@ -741,6 +771,12 @@ final class Http2ClientConnection {
             }
 
             return found
+        }
+
+        if again {
+            stream?.events.close(error: .Protocol(.protocolError, "header fields came after the response's that do not end the stream"))
+            await reset(streamId, .protocolError)
+            return
         }
 
         if let live = stream {

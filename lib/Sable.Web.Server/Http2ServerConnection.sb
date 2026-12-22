@@ -331,7 +331,7 @@ final class Http2ServerConnection: ServerConnection {
                     try await received(priority: frame)
                 }
                 case 3 => {
-                    try received(rstStream: frame)
+                    try await received(rstStream: frame)
                 }
                 case 4 => {
                     try await received(settings: frame)
@@ -412,6 +412,7 @@ final class Http2ServerConnection: ServerConnection {
         if let live = stream {
             live.events.close(error: .Protocol(code, "the stream was reset"))
             live.abort.cancel()
+            await creditUnread(live)
         }
 
         try await send(Http2Frame.rstStream(id, code).encoded())
@@ -534,6 +535,24 @@ final class Http2ServerConnection: ServerConnection {
 
         if !bytes.isEmpty {
             try? await write(bytes)
+        }
+    }
+
+    /// The DATA of a stream let go that nobody read, credited back to the
+    /// connection, whose window it took: a request's body need not be read,
+    /// and what is left of it would shut the window for every other stream
+    /// (RFC 9113 §6.9). Once the stream is forgotten nothing more is queued,
+    /// and each frame is taken once, by this or by the body's reader.
+    fn creditUnread(_ stream: ServerStream) async {
+        var count = 0
+        while let event = stream.events.tryReceive() {
+            if case .Data(let bytes, _) = event {
+                count += bytes.count
+            }
+        }
+
+        if count > 0 {
+            await credit(none, connectionCount: count, streamCount: 0)
         }
     }
 
@@ -822,7 +841,8 @@ final class Http2ServerConnection: ServerConnection {
     fn finish(_ id: Int) async {
         let ending = state.withLock { (all: inout Http2ServerState) in
             var unfinished = false
-            if let live = all.streams[id] {
+            let stream = all.streams[id]
+            if let live = stream {
                 unfinished = !live.remoteClosed
                 all.forget(id)
                 if all.resets > 0 {
@@ -835,10 +855,14 @@ final class Http2ServerConnection: ServerConnection {
             if all.readerDone && all.active == 0 {
                 let told = all.finished
                 all.finished = none
-                return (unfinished, told)
+                return (unfinished, told, stream)
             }
 
-            return (unfinished, none)
+            return (unfinished, none, stream)
+        }
+
+        if let live = ending.2 {
+            await creditUnread(live)
         }
 
         if ending.0 {
@@ -1120,7 +1144,7 @@ final class Http2ServerConnection: ServerConnection {
         }
     }
 
-    fn received(rstStream frame: Http2Frame) throws(HttpError) {
+    fn received(rstStream frame: Http2Frame) async throws(HttpError) {
         if frame.streamId == 0 {
             throw .Protocol(.protocolError, "RST_STREAM on stream 0")
         }
@@ -1155,6 +1179,7 @@ final class Http2ServerConnection: ServerConnection {
         if let live = stream {
             live.events.close(error: .Protocol(frame.errorCode, "the client reset the stream"))
             live.abort.cancel()
+            await creditUnread(live)
         }
     }
 

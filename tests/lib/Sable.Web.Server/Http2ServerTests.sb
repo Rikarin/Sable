@@ -476,3 +476,85 @@ fn aRequestWithAFieldThatIsNotOneIsReset(_ name: String, _ value: String) async 
     raw.close()
     await running.stop()
 }
+
+// RFC 9113 §6.9: what a request's body took of the connection's window is
+// given back when nobody reads it.
+@test
+fn bodiesNobodyReadsDoNotShutTheConnectionsWindow() async throws {
+    let running = await start { request in text("ok") }
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    // Three times the window of 1 MiB, one after another on one connection.
+    for i in 0..<5 {
+        let response = try await client.send(priorKnowledge(.post, running.base + "/", body: HttpBody(bytes: counting(600 * 1024))))
+        expect(try await response.body.text() == "ok", "\(i)")
+    }
+
+    expect(running.server.connectionCount == 1)
+    connections.closeConnections()
+    await running.stop()
+}
+
+/// DATA of so many bytes on the stream, in frames of at most 16 KiB.
+fn sendData(_ raw: RawHttp2, _ id: Int, _ count: Int, end: Bool) async {
+    var left = count
+    while left > 0 {
+        let size = left < 16384 ? left : 16384
+        left -= size
+        await raw.send(Http2Frame(.data, flags: end && left == 0 ? Http2Frame.endStream : 0, streamId: id, payload: counting(size)))
+    }
+}
+
+/// The WINDOW_UPDATEs of the connection read until they come to so many
+/// bytes; false if the connection ends first.
+fn credited(_ raw: RawHttp2, _ count: Int) async -> Bool {
+    var left = count
+    while left > 0 {
+        guard let frame = await raw.next(.windowUpdate) else {
+            return false
+        }
+
+        if frame.streamId == 0 {
+            left -= Int(frame.payload[0]) << 24 | Int(frame.payload[1]) << 16 | Int(frame.payload[2]) << 8 | Int(frame.payload[3])
+        }
+    }
+
+    return true
+}
+
+// Whichever way a stream is let go: its request answered, reset by the
+// client, or reset by the server.
+@test(arguments: ["answered", "the client's reset", "the server's reset"])
+fn aStreamLetGoGivesItsUnreadDataBack(_ how: String) async {
+    var options = HttpServerOptions()
+    options.limits.http2ConnectionWindow = 65535
+    options.limits.http2StreamWindow = 65535
+    let gate = Gate()
+    let running = await start(options) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let fields = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "40000"]
+    await raw.send(raw.headers(1, fields, end: false))
+    await gate.waitedAt()
+    if how == "answered" {
+        await sendData(raw, 1, 40000, end: true)
+        await raw.send(Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0]))
+        expect(await raw.next(.ping) != none)
+        gate.open()
+    } else if how == "the client's reset" {
+        await sendData(raw, 1, 40000, end: false)
+        await raw.send(.rstStream(1, .cancel))
+    } else {
+        // An empty frame that ends the body before its length is a fault.
+        await sendData(raw, 1, 39999, end: false)
+        await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1))
+    }
+
+    expect(await credited(raw, how == "the server's reset" ? 39999 : 40000))
+    gate.open()
+    raw.close()
+    await running.stop()
+}

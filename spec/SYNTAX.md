@@ -204,6 +204,12 @@ when it is first reached, and reading it while its own initial value is being
 worked out traps rather than giving nothing. For a value worked
 out when it is first asked for, a type has `lazy` properties (§13).
 
+A generic type has no static stored property, nor has a type nested in one
+(S3146): there would be one for each set of type arguments, and no one variable
+to give its value before `main`. It is kept in a type that is not generic, or at
+module level. Static computed properties, functions and `const`s may be a
+generic type's.
+
 The standard library's are the exception, as Swift's globals are: each is
 given its initial value the first time code reaches it, by the thread that
 does (another that reaches it meanwhile waits), and one holding what is

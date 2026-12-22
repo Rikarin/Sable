@@ -437,7 +437,7 @@ function packagesWorkspace() {
           { kind: "binary", name: "app", path: at("app", "src", "main.sb") },
           { kind: "tests", name: "tests", path: at("app", "tests") },
         ],
-        modules: ["App"],
+        modules: [{ name: "App", imports: ["Util"] }],
         dependencies: [
           { name: "util", kind: "normal", requirement: null, version: "0.3.0", source: "member", directory: at("util") },
           { name: "numbers", kind: "dev", requirement: "^1", version: "1.2.0", source: "registry", directory: numbers.directory },

@@ -17,7 +17,8 @@ const tasks = require("./tasks");
  * What `sable tree --json` prints.
  * @typedef {{ kind: "library" | "binary" | "tests" | "benches", name: string, path: string }} Target
  * @typedef {{ name: string, kind: "normal" | "dev" | "tool", requirement: string | null, version: string, source: string, directory: string }} Dependency
- * @typedef {{ name: string, version: string, directory: string, manifest: string, targets: Target[], modules: string[], dependencies: Dependency[] }} Member
+ * @typedef {{ name: string, imports: string[] }} Module
+ * @typedef {{ name: string, version: string, directory: string, manifest: string, targets: Target[], modules: (string | Module)[], dependencies: Dependency[] }} Member
  * @typedef {{ name: string, version: string, source: string, directory: string, manifest: string, git?: string, features: string[], dependencies: string[] }} Resolved
  * @typedef {{ root: string, lock: string, members: Member[], packages: Resolved[] }} Tree
  */
@@ -28,7 +29,7 @@ const tasks = require("./tasks");
  *   | { type: "package", tree: Tree, member: Member }
  *   | { type: "target", member: Member, target: Target }
  *   | { type: "modules", member: Member }
- *   | { type: "module", name: string }
+ *   | { type: "module", name: string, imports: string[] }
  *   | { type: "dependencies", tree: Tree, member: Member }
  *   | { type: "dependency", tree: Tree, member: Member | undefined, resolved: Resolved, dependency?: Dependency }
  *   | { type: "stale", directory: string }
@@ -224,7 +225,8 @@ function children(node) {
       return list;
     }
     case "modules":
-      return node.member.modules.map((name) => ({ type: "module", name }));
+      // A toolchain up to 0.24 gives a module as its name alone.
+      return node.member.modules.map((m) => (typeof m === "string" ? { type: "module", name: m, imports: [] } : { type: "module", name: m.name, imports: m.imports }));
     case "dependencies":
       return node.member.dependencies.flatMap((dependency) => {
         const resolved = node.tree.packages.find((p) => p.name === dependency.name);
@@ -286,6 +288,7 @@ function item(node) {
     }
     case "module": {
       const item = new vscode.TreeItem(node.name, None);
+      item.tooltip = node.imports.length > 0 ? `imports ${node.imports.join(", ")}` : undefined;
       item.iconPath = new vscode.ThemeIcon("symbol-module");
       return item;
     }

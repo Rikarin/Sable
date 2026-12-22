@@ -1,0 +1,133 @@
+module Main
+
+// The modules of a resolved graph and what each imports, for 'sable tree
+// --json' (#1420): what an editor draws a package's module dependencies
+// from. Read off the files a build compiles, with the features and for the
+// machine it compiles them for, as the compiler resolves an import: by the
+// module's whole name, with what that module hands on ('public import').
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Syntax
+
+/// The modules the packages of a graph declare.
+final class PackageModules {
+    let graph: PackageGraph
+
+    // What each module hands on; and each file's header, read once.
+    var handed: Dictionary<String, String[]> = [:]
+    var headers: Dictionary<String, SourceHeader> = [:]
+
+    // The standard library's, as they are asked for: none for no module.
+    var standard: Dictionary<String, String[]?> = [:]
+
+    init(_ graph: PackageGraph) {
+        self.graph = graph
+        for (_, pkg) in graph.packages {
+            for file in graph.librarySources(pkg) {
+                if let header = header(pkg, file), let name = header.moduleName {
+                    handed[name, default: []].append(contentsOf: header.handsOn)
+                }
+            }
+        }
+    }
+
+    /// The header of a package's file; none for one that cannot be read.
+    fn header(_ pkg: ResolvedPackage, _ file: String) -> SourceHeader? {
+        if let known = headers[file] {
+            return known
+        }
+
+        guard let tree = try? PackageBuilder.parse(graph, pkg, file, false) else {
+            return none
+        }
+
+        headers[file] = tree.header
+        return tree.header
+    }
+
+    /// What a module hands on, in the graph or in the standard library;
+    /// none where there is no such module.
+    fn handsOn(_ name: String) -> String[]? {
+        if let own = handed[name] {
+            return own
+        }
+
+        if let known = standard[name] {
+            return known
+        }
+
+        let files = Library.module(name, ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch()))
+        let found = files.isEmpty ? none : files.flatMap { $0.header.handsOn }
+        standard[name] = found
+        return found
+    }
+
+    /// The modules 'names' resolves to, and those they hand on, by name.
+    fn resolved(_ names: String[], but own: String) -> String[] {
+        var found = Set<String>()
+        var pending = names
+        while let name = pending.popLast() {
+            if name == own || found.contains(name) {
+                continue
+            }
+
+            if let given = handsOn(name) {
+                found.insert(name)
+                pending.append(contentsOf: given)
+            }
+        }
+
+        var sorted = found.map { $0 }
+        sorted.sort()
+        return sorted
+    }
+
+    /// The modules of a package's library, by name, each with the modules
+    /// its files import.
+    fn of(_ pkg: ResolvedPackage) -> (name: String, imports: String[])[] {
+        var imports: Dictionary<String, String[]> = [:]
+        for file in graph.librarySources(pkg) {
+            if let header = header(pkg, file) {
+                // One declaring none is a unit of its own, by its name.
+                imports[header.moduleName ?? Path.withoutExtension(Path.fileName(file)), default: []].append(contentsOf: header.imports)
+            }
+        }
+
+        var names = imports.map { $0.0 }
+        names.sort()
+        return names.map { (name: $0, imports: resolved(imports[$0] ?? [], but: $0)) }
+    }
+
+    /// An entry file's module and what it imports.
+    fn of(_ pkg: ResolvedPackage, entry file: String) -> (name: String, imports: String[])? {
+        return header(pkg, file).map { header in
+            let name = header.moduleName ?? "Main"
+            return (name: name, imports: resolved(header.imports, but: name))
+        }
+    }
+
+    /// '"modules": [{"name": "App", "imports": ["Sable.IO", "Util"]}]'.
+    fn write(_ json: JsonText, _ pkg: ResolvedPackage) {
+        json.startArray("modules")
+        for (name, imports) in of(pkg) {
+            json.startObject()
+            json.string("name", name)
+            PackageModules.write(json, imports)
+            json.endObject()
+        }
+
+        json.endArray()
+    }
+
+    static fn write(_ json: JsonText, _ imports: String[]) {
+        json.startArray("imports")
+        for name in imports {
+            json.stringValue(name)
+        }
+
+        json.endArray()
+    }
+}

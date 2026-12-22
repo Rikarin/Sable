@@ -54,9 +54,10 @@ struct PackageTree {
 
     /// 'sable tree --json' (#702), for an editor's view of the packages:
     /// the workspace's root; each selected member with its targets, its
-    /// library's modules and its dependencies (as its manifest asks for
-    /// them, and the version chosen); then every package of the resolved
-    /// graph, with what it depends on, so a dependency can be expanded.
+    /// library's modules, each with those it imports (PackageModules), and
+    /// its dependencies (as its manifest asks for them, and the version
+    /// chosen); then every package of the resolved graph, with its modules
+    /// and what it depends on, so a dependency can be expanded.
     static fn json(_ workspace: Workspace, _ packageNames: String[], _ options: ResolveOptions = ResolveOptions()) throws(PackageError) -> String {
         let graph = try PackageGraph.resolve(workspace, options)
         let json = JsonText(compact: GlobalOptions.current.messageFormat == "json")
@@ -89,6 +90,7 @@ struct PackageTree {
         }
 
         json.endArray()
+        let modules = PackageModules(graph)
         json.startArray("members")
         for member in try PackageBuilder.selected(workspace, packageNames) {
             let root = graph.packages[member.name]!
@@ -97,13 +99,8 @@ struct PackageTree {
             json.string("version", member.version.toString())
             json.string("directory", member.directory)
             json.string("manifest", member.manifestPath)
-            PackageTree.writeTargets(json, member)
-            json.startArray("modules")
-            for (moduleName, _) in AffectedScopes.byModule(member.librarySources()) {
-                json.stringValue(moduleName)
-            }
-
-            json.endArray()
+            PackageTree.writeTargets(json, member, root, modules)
+            modules.write(json, root)
             json.startArray("dependencies")
             PackageTree.writeDependencies(json, graph, workspace, root.dependencies, member.manifest.dependencies, "normal")
             PackageTree.writeDependencies(json, graph, workspace, root.devDependencies, member.manifest.devDependencies, "dev")
@@ -162,6 +159,7 @@ struct PackageTree {
             }
 
             json.endArray()
+            modules.write(json, resolved)
             json.startArray("dependencies")
             for dependency in resolved.dependencies {
                 json.stringValue(dependency)
@@ -190,9 +188,10 @@ struct PackageTree {
         return resolved.isLocal ? "path" : "registry"
     }
 
-    /// A member's targets: its library, its binaries, and its 'tests/' and
-    /// 'benches/' when they hold a '.sb' file.
-    static fn writeTargets(_ json: JsonText, _ member: LocalPackage) {
+    /// A member's targets: its library, its binaries, each with the module of
+    /// its entry file and what that imports, and its 'tests/' and 'benches/'
+    /// when they hold a '.sb' file.
+    static fn writeTargets(_ json: JsonText, _ member: LocalPackage, _ resolved: ResolvedPackage, _ modules: PackageModules) {
         json.startArray("targets")
         if !member.librarySources().isEmpty {
             json.startObject()
@@ -207,6 +206,11 @@ struct PackageTree {
             json.string("kind", "binary")
             json.string("name", bin.name)
             json.string("path", bin.path)
+            if let entry = modules.of(resolved, entry: bin.path) {
+                json.string("module", entry.name)
+                PackageModules.write(json, entry.imports)
+            }
+
             json.endObject()
         }
 

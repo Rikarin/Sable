@@ -123,7 +123,13 @@ given another meaning is, and is said in the release's notes. The types:
 `sable tree --json` adds `profiles` (`[{name, optLevel, debug}]`: `dev`,
 `release`, then the workspace's own) and, for each package,
 `declaredFeatures` (`[{name, enables}]`, each feature it declares) beside
-`features`, those turned on.
+`features`, those turned on. A member and a package have `modules`
+(`[{name, imports}]`, #1420; up to 0.24 a member's were names alone): each
+module of the library, and the modules its files import, as a build with
+those features resolves them for this machine, those that one it imports
+hands on with `public import` among them, by name. A binary among a
+member's `targets` has its entry file's `module` and `imports`. What a
+source generator writes is not read.
 
 A diagnostic a build or a check kept from an earlier run (a unit's warnings,
 said again) says all it said then, whatever form that run's messages had.

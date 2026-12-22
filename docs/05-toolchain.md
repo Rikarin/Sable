@@ -2632,6 +2632,16 @@ same source; with `-j 4`, side by side, 9.22 and 9.20 GB committed, which
 hangs on the units LLVM compiles at once (8.6 to 9.2 GB from one run of
 0.23.0 to another).
 
+**A small program over libraries of generic code** (#1372). What a program
+of 20 lines instantiates from two libraries is most of its unit: a program
+that calls 120 generic types and functions of two published packages, one
+line of it changed, was 16.7–16.9 s with 0.23.0, 10–12 s of it LLVM on
+that unit. In parts, the instances are in those of the files declaring
+them, which the line does not reach: 1.8–2.2 s, one part of 130 written and
+compiled, in under 40 ms (Windows). The build before it, the second of
+all, makes every part, once: 9.9 s. (`a-line-changed-in-a-program-of-a-librarys-instances-compiles-its-own-part`
+of `unit-parts-tests.sb`.)
+
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard
 library's, 186 files and 15.7k lines of it imported; `sable` built Release,

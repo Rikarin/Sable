@@ -1824,7 +1824,10 @@ public struct ConformanceChecker {
             }
 
             // An async requirement waits: its witness hops into the actor.
-            if !requirement.isAsync {
+            // What the call takes in and gives out crosses.
+            if requirement.isAsync {
+                ConformanceChecker.reportUnsendableWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
+            } else {
                 ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
             }
 
@@ -2142,6 +2145,43 @@ public struct ConformanceChecker {
             + "code reaching it through the protocol would not wait for the actor; declare it 'nonisolated', reaching only what is",
             requiredHere()
         )
+    }
+
+    /// An isolated method that meets an async requirement is called through
+    /// the protocol by code outside the actor, which sees no actor and checks
+    /// nothing: what it takes and gives is Sendable, said where the type
+    /// conforms (S3207, #1606).
+    static fn reportUnsendableWitness(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ requirement: FunctionSymbol,
+        _ witness: FunctionSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        _ requiredHere: () -> DiagnosticLocation?
+    ) {
+        if !Binder.isIsolable(witness) || !Binder.isActorIsolated(witness) || witness.functionKind != .Ordinary || requirement.isOnMainActor {
+            return
+        }
+
+        var crossing: (String, TypeSymbol)[] = []
+        for parameter in witness.parameters where !parameter.isSendable {
+            crossing.append(("its parameter '\(parameter.name)'", parameter.type))
+        }
+
+        crossing.append(("its result", witness.returnType))
+        for (what, held) in crossing {
+            var walked = HeldTypes(in: .forSymbol(witness))
+            if let reason = Sendability.why(held, &walked) {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_NotSendable,
+                    witness,
+                    "'\(type.name).\(witness.name)' meets '\(proto.name)''s requirement, and a call through the protocol crosses the boundary of \(Binder.isolation(witness)): "
+                    + "\(what) must be Sendable, and '\(held.toDisplayString())' is not: \(reason)",
+                    requiredHere()
+                )
+            }
+        }
     }
 
     static fn declaredNonisolated(_ member: Symbol) -> Bool {

@@ -76,7 +76,7 @@ extension Binder {
             }
         }
 
-        let value = bindExpression(syntax.right, expectedType: wanted)
+        let value = bindGiven(syntax.right, wanted, isSendable: Binder.sendableProperty(target) != none)
 
         if !checkStore(target, syntax.left, none) {
             return BoundError(node, [target, value])
@@ -172,9 +172,8 @@ extension Binder {
         }
 
         if !target.hasError && !isChangeable(target) && !initialisesLetField(target) {
-            if let waited = target as? BoundUnaryOperator, waited.operatorKind == .Await, let isolated = isolatedPart(waited.operand) {
+            if reportWaitedWrite(target) {
                 // 'await a.n += 1': waiting does not make it writable.
-                reportIsolatedWrite(isolated, left.node)
                 return true
             } else if let later = target as? BoundLocalAccess, later.local.isAssignedLater {
                 // Once on each path, in its own body: definite assignment
@@ -587,18 +586,46 @@ extension Binder {
     /// The part of a place that is an actor's state, or the main actor's,
     /// written from outside it; none where the write is its own.
     fn isolatedPart(_ place: BoundExpression) -> BoundFieldAccess? {
-        return Binder.writtenProperties(place).first(where: { Binder.isIsolable($0.field) && isolatedFromHere($0.field) })
+        return Binder.writtenProperties(place).first(where: { Binder.isIsolable($0.field) && isolatedFromHere($0.field, $0.receiver) })
     }
 
+    /// Whether a place being changed is an actor's state behind an 'await':
+    /// reported as that, whichever way it is reached.
+    fn reportWaitedWrite(_ place: BoundExpression) -> Bool {
+        guard let waited = place as? BoundUnaryOperator, waited.operatorKind == .Await else {
+            return false
+        }
+
+        if let isolated = isolatedPart(waited.operand) {
+            reportIsolatedWrite(isolated, place.syntax)
+            return true
+        }
+
+        if let element = waited.operand as? BoundIndexAccess, let function = element.subscriptFunction, Binder.isIsolable(function), isolatedFromHere(function, element.receiver) {
+            reportIsolatedWrite("the subscript", Binder.isolation(function), place.syntax)
+            return true
+        }
+
+        return false
+    }
+
+    /// A property a call changes, which was bound as one that is read: that
+    /// it is not to be changed from here is said instead of how to read it.
     fn reportIsolatedWrite(_ access: BoundFieldAccess, _ at: SyntaxNode) {
+        let read = access.syntax.span
+        diagnosticBag.withdraw({ $0.span == read && ($0.code == .ERR_MustUseAwait || $0.code == .ERR_AwaitOutsideAsync || $0.code == .ERR_IsolatedStateInSendableClosure) })
         reportIsolatedWrite(access.field, at)
     }
 
     /// A change to an actor's state from outside it, said once: not that the
     /// 'await' around it waits for nothing as well.
     fn reportIsolatedWrite(_ field: FieldSymbol, _ at: SyntaxNode) {
+        reportIsolatedWrite("'\(field.name)'", Binder.isolation(field), at)
+    }
+
+    fn reportIsolatedWrite(_ what: String, _ isolation: String, _ at: SyntaxNode) {
         suspendedInAwait = true
-        error(.ERR_ActorStateFromOutside, at.span, "'\(field.name)' is the state of \(Binder.isolation(field)), which only it changes; give it a method that changes it, and call that")
+        error(.ERR_ActorStateFromOutside, at.span, "\(what) is the state of \(isolation), which only it changes; give it a method that changes it, and call that")
     }
 
     /// Every write to a place, an assignment, a call of a 'mutating' member

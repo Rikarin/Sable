@@ -2455,7 +2455,19 @@ object dropped by its spawner while the task ran looked like a race.
   checked — a named function, or another `@Sendable` parameter. In an
   `unsafe` block the programmer vouches for what is shared. `Task` is
   `@immutable`, so a handle crosses; an `@immutable` class may hold an
-  actor.
+  actor. A method given as a value brings its receiver, and a local function
+  what its body uses and what those it calls use, which is looked at once
+  every body is bound (`SharedCapture`, `checkTaskUses`), as it may be
+  declared after the task. What the tasks give is `Sendable` by the
+  constraints of `Task` and the groups; an `async let`'s result is checked
+  where it is bound (`checkChildResult`).
+- *Whose code it is.* The binder (BinderActors.sb) answers one question for
+  calls, closures, function values and property accesses: on which executor
+  does this code run, and is that the one the state is of? It is `self`'s,
+  so another actor of the same type is another; a closure that a task runs
+  has none; and `SilGenActors.sb` hops by the same answer
+  (`tests/negative/106-where-code-runs.sb`, `107-crossing.sb`,
+  `tests/compiler/codegen/isolation-tests.sb`).
 - *What is reached later.* A value stored into a field of an object that
   is shared already is shared as it is stored (`share_into`, a test of the
   header's bit, before every store of a value holding references into a
@@ -2466,8 +2478,9 @@ object dropped by its spawner while the task ran looked like a race.
   plain count.
 - *Actor state from closures.* An assignment to an actor's state from an
   async closure written inside it — `Task.spawn { count += 1 }` in an
-  actor's method — hops onto the actor for the read and the write
-  together, as its reads and calls did. A closure that cannot wait, run on
+  actor's method — is refused (S3206), as from any code outside the actor;
+  the closure calls a method that makes the change, `await add(1)`. A
+  closure that cannot wait, run on
   another thread (`Task.blocking`'s), may not touch an actor's state at all
   (S3238).
 - *Globals and statics* are reached by every task with nothing captured, so

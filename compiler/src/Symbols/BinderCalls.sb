@@ -738,6 +738,9 @@ extension Binder {
 
         if type.isAsync {
             markAsync(node.span, "this call")
+            for i in 0..<converted.count where i < type.parameterTypes.count && type.isInOut(i) {
+                checkLent(converted[i], "this call waits")
+            }
         }
 
         return BoundIndirectCall(node, type.returnType, callee, converted)
@@ -798,7 +801,7 @@ extension Binder {
             typeArguments.append(found)
         }
 
-        return compilation.typeBinder.applyAlias(aliasSymbol, typeArguments, containingSymbol, syntax.span)
+        return compilation.typeBinder.applyAlias(aliasSymbol, typeArguments, containingSymbol, syntax.span, syntax)
     }
 
     fn bindCallToGroup(_ syntax: SyntaxNode, _ group: BoundFunctionGroup, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?) -> BoundExpression {
@@ -1003,11 +1006,11 @@ extension Binder {
 
                 let parameter = Binder.parameterFor(resolved, slots, i)
                 if let deferred = parameter, deferred.isAutoclosure, let lazyType = substitution.apply(deferred.type) as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
-                    arguments[i] = bindAutoclosure(syntaxes[i], lazyType)
+                    arguments[i] = asTaskBody(syntaxes[i].node, deferred.isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
                     continue
                 }
 
-                arguments[i] = bindExpression(syntaxes[i], expectedType: takesParameterType(syntaxes[i]) ? Binder.parameterTypeFor(parameter, substitution, resolved) : none)
+                arguments[i] = bindGiven(syntaxes[i], takesParameterType(syntaxes[i]) ? Binder.parameterTypeFor(parameter, substitution, resolved) : none, isSendable: parameter?.isSendable ?? false)
             }
         }
 
@@ -1054,11 +1057,13 @@ extension Binder {
                 // result decides if the literals convert to what it says,
                 // as '1.0' does to an F32 and '2.5' does not to the Int of
                 // '{ 1 }'.
+                let taking = Binder.parameterFor(resolved, slots, i)
+                let isSendable = taking?.isSendable ?? false
                 let deferred = slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure
                 if ready && !deferred && Binder.isFunctionSyntax(syntaxes[i]), let known = expected, let early = Binder.closureExpected(resolved, slots, i, strong), !early.equals(known) {
                     openTypeParameters = strongOpen
                     let before = diagnosticBag.suppressedErrors
-                    let trial = speculate(syntaxes[i], early)
+                    let trial = asTaskBody(syntaxes[i].node, isSendable, { self.speculate(syntaxes[i], early) })
                     var tried = arguments
                     tried[i] = trial
                     if diagnosticBag.suppressedErrors == before && !TypeSubstitution.containsError(trial.type)
@@ -1077,9 +1082,9 @@ extension Binder {
 
                 let reported = diagnosticBag.items.count + diagnosticBag.suppressedErrors
                 if slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure, let lazyType = expected as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
-                    arguments[i] = bindAutoclosure(syntaxes[i], lazyType)
+                    arguments[i] = asTaskBody(syntaxes[i].node, isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
                 } else {
-                    arguments[i] = bindExpression(syntaxes[i], expectedType: expected)
+                    arguments[i] = bindGiven(syntaxes[i], expected, isSendable: isSendable)
                 }
 
                 if diagnosticBag.items.count + diagnosticBag.suppressedErrors == reported && (isLiteral || Binder.givesNone(arguments[i])) {
@@ -1347,8 +1352,8 @@ extension Binder {
         }
 
         if resolved.isMutating, let mutated = group.receiver, !isObject(mutated.type) {
-            if let waited = mutated as? BoundUnaryOperator, waited.operatorKind == .Await, let isolated = isolatedPart(waited.operand) {
-                reportIsolatedWrite(isolated, mutated.syntax)
+            if reportWaitedWrite(mutated) {
+                // Said as what it is, not as a value that cannot be changed.
             } else if !isChangeable(mutated) {
                 error(.ERR_NotMutable, syntax.span, "'\(resolved.name)' is mutating, so it needs a value it can change")
             } else {
@@ -1395,10 +1400,11 @@ extension Binder {
 
         // An async generator's call only captures its arguments: what
         // waits is 'next()'.
+        let crosses = crossesIntoActor(resolved, group.receiver)
         if resolved.isAsync && !resolved.isGenerator {
             markAsync(syntax.span, "'\(resolved.name)'")
-        } else if crossesIntoActor(resolved) {
-            markAsync(syntax.span, "'\(resolved.name)', isolated to \(Binder.onMainActor(resolved) ? "the main actor" : "its actor"),")
+        } else if crosses {
+            markIsolated(syntax.span, "'\(resolved.name)'", resolved)
         } else if Binder.isIsolable(resolved) && (resolved.functionKind == .Ordinary || resolved.functionKind == .Accessor) && hopsFromAsyncClosure(resolved) {
             suspendedInAwait = true
         }
@@ -1413,12 +1419,19 @@ extension Binder {
             }
         }
 
-        // What goes into the actor, and what comes back out, crosses.
-        if crossesIntoActor(resolved) {
-            for i in 0..<converted.count {
-                checkSendable(converted[i].type, converted[i].syntax.span, "argument \(i + 1) of '\(resolved.name)'", resolved)
-            }
+        if crosses || resolved.isAsync && !resolved.isGenerator {
+            checkLentState(resolved, group.receiver, converted)
+        }
 
+        // What goes into the actor, and what comes back out, crosses. An
+        // actor's initialiser is given what the actor then has, while its
+        // caller has it still (#1601).
+        let makesActor = resolved.functionKind == .Initializer && Binder.initializedType(resolved)?.typeKind == .Actor
+        if crosses || makesActor {
+            checkSendableArguments(resolved, converted)
+        }
+
+        if crosses {
             checkSendable(substitution.apply(resolved.returnType), syntax.span, "the result of '\(resolved.name)'", resolved)
         }
 
@@ -1617,7 +1630,8 @@ extension Binder {
             inner.locals = local.declaredAmong
         }
 
-        return inner.bindDefaultValue(clause.value, parameter, substitution.apply(parameter.type))
+        inner.runsWhereCalled = true
+        return inner.asTaskBody(clause.value.node, parameter.isSendable, { inner.bindDefaultValue(clause.value, parameter, substitution.apply(parameter.type)) })
     }
 
     /// A field's initial value, as a memberwise initialiser left it to:

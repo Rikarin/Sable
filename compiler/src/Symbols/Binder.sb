@@ -169,6 +169,20 @@ public final class Binder {
     /// Whether the body being bound may 'await'.
     var inAsyncContext: Bool = false
 
+    /// The closure given to a '@Sendable' parameter, payload or property that
+    /// is being bound, and those further out that it is in: a task may run it
+    /// (FunctionSymbol.isTaskBody).
+    var taskBodies: SyntaxNode[] = []
+
+    /// The local functions tasks run, to check once their bodies, here by
+    /// function, are all bound.
+    var taskUses: TaskUse[] = []
+    var localBodies: Dictionary<FunctionSymbol, BoundBlock> = [:]
+
+    /// Whether this binds a parameter's default value, which its function's
+    /// caller works out, wherever that runs, before the call.
+    var runsWhereCalled: Bool = false
+
     /// Depth of 'await' operands being bound.
     var awaitDepth: Int = 0
 
@@ -612,6 +626,7 @@ public final class Binder {
     fn checkEscapes(_ body: BoundBlock, _ function: FunctionSymbol) {
         if !(function.containingSymbol is FunctionSymbol) {
             let started = compilation.phaseStart()
+            checkTaskUses()
             EscapeChecker.check(body, function, diagnosticBag)
             ScopeChecker.check(body, function, diagnosticBag)
             CycleChecker.checkClosures(body, diagnosticBag)
@@ -729,6 +744,7 @@ public final class Binder {
     /// field's initial value, as declared: a default that needs itself is
     /// reported here, once, rather than at every call that leaves it off.
     public fn forDeclaredDefault(_ owner: Symbol) -> Binder {
+        runsWhereCalled = owner is ParameterSymbol
         if owner.declaringSyntax.count == 1 {
             defaultsBeingBound = [DefaultBeingBound(owner.declaringSyntax[0], owner.name)]
             bindsDeclaredDefault = true
@@ -1196,6 +1212,7 @@ public final class Binder {
             if isAsyncLet {
                 let child = bindAsyncLetChild(initSyntax.value, declaredType)
                 checkTaskCaptures(child, "'async let'")
+                checkChildResult(child, initSyntax.value.node)
                 initializer = child
             } else {
                 var value = bindExpression(initSyntax.value, expectedType: declaredType)
@@ -1240,6 +1257,7 @@ public final class Binder {
 
         let local = LocalSymbol(name, containingSymbol, declaration.node, isMutable)
         local.isAsyncLet = isAsyncLet
+        local.isSendable = !isMutable && (initializer.map({ Binder.isSendableClosure($0) }) ?? false)
         if isAsyncLet, let child = initializer?.type as? FunctionTypeSymbol {
             local.asyncLetThrownType = child.thrownType
         }
@@ -1289,6 +1307,7 @@ public final class Binder {
     fn bindAsyncLetChild(_ value: ExpressionSyntax, _ declaredType: TypeSymbol?) -> BoundClosure {
         let symbol = FunctionSymbol("", containingSymbol, value.node, .Private, .Ordinary)
         symbol.isAsync = true
+        symbol.isTaskBody = true
         symbol.parameters = []
         let anyError = core.anyError
         symbol.thrownTypeResolver = { anyError }

@@ -1,0 +1,373 @@
+//=== a-task-made-in-an-actor-hops-to-its-state
+//@ run: run
+//@ run: run -O0
+//@ run: run -O3
+// A task's closure runs on no actor, whatever it is written in: it reaches
+// the actor's state by waiting for its turn, and eight of them lose no
+// element (#1610).
+module Test
+actor A {
+    var items: Int[] = []
+
+    fn fill() async {
+        let tasks = (0..<8).map { i in
+            Task.spawn {
+                for _ in 0..<20000 {
+                    await self.add(i)
+                }
+            }
+        }
+
+        for task in tasks {
+            await task.value
+        }
+    }
+
+    fn add(_ i: Int) {
+        items.append(i)
+    }
+
+    fn within() -> Int {
+        [1, 2, 3].forEach { items.append($0) }
+        return items.count
+    }
+
+    var size: Int => items.count
+}
+
+@main
+async fn main() {
+    let a = A()
+    await a.fill()
+    print(await a.size)
+    print(await a.within())
+}
+//=== a-task-made-on-the-main-actor-hops-back-to-it
+//@ run: run
+//@ run: run -O0
+module Test
+@MainActor
+final class Counter {
+    var n = 0
+
+    fn bump() {
+        n += 1
+    }
+
+    fn count() async {
+        let tasks = (0..<8).map { _ in
+            Task.spawn {
+                for _ in 0..<5000 {
+                    await self.bump()
+                }
+            }
+        }
+
+        for task in tasks {
+            await task.value
+        }
+
+        [1, 2].forEach { n += $0 }
+        print(n)
+    }
+}
+
+@main
+async fn main() {
+    await Counter().count()
+}
+//=== another-actor-of-the-same-type-is-hopped-into
+//@ run: run
+//@ run: run -O0
+//@ agree: interpret
+// Isolation is to 'self', not to the type (#1611): sixteen actors change
+// one more, each from its own turn.
+module Test
+actor A {
+    var n = 0
+
+    fn bump() {
+        n += 1
+    }
+
+    fn many(_ other: A) async {
+        for _ in 0..<1000 {
+            await other.bump()
+            n += 1
+        }
+
+        print(await other.n >= 1000)
+    }
+
+    static fn both(_ a: A, _ b: A) async -> Int {
+        return (await a.n) + (await b.n)
+    }
+}
+
+@main
+async fn main() {
+    let shared = A()
+    let own = (0..<16).map { _ in A() }
+    let tasks = own.map { a in Task.spawn { await a.many(shared) } }
+    for task in tasks {
+        await task.value
+    }
+
+    print(await shared.n)
+    print(await A.both(shared, own[0]))
+}
+//=== an-initialiser-of-the-main-actor-runs-there
+//@ run: run
+//@ run: run -O0
+// One written, one the compiler writes for a class, with a property's own
+// initial value, and one of a struct's: each made by a task (#1612).
+module Test
+@MainActor var made = 0
+
+@MainActor
+fn next() -> Int {
+    made += 1
+    return made
+}
+
+@MainActor
+final class Written {
+    let id: Int
+
+    init() {
+        id = next()
+    }
+}
+
+@MainActor
+final class Unwritten {
+    let id: Int = next()
+}
+
+@MainActor
+struct Point {
+    let x: Int
+}
+
+fn makes() async {
+    for _ in 0..<2000 {
+        _ = await Written()
+        _ = await Unwritten()
+    }
+}
+
+@main
+async fn main() {
+    let tasks = (0..<8).map { _ in Task.spawn { await makes() } }
+    for task in tasks {
+        await task.value
+    }
+
+    print(made)
+    print(await Task.spawn { await Point(x: 4).x }.value)
+}
+//=== a-function-of-the-main-actor-taken-as-a-value-there
+//@ run: run
+//@ agree: interpret
+module Test
+@MainActor
+final class Counter {
+    var n: Int
+
+    init() {
+        n = 0
+    }
+
+    fn bump(_ by: Int) {
+        n += by
+    }
+}
+
+@MainActor
+fn twice(_ c: Counter) {
+    c.bump(1)
+    c.bump(1)
+}
+
+@MainActor
+fn run() {
+    let c = Counter()
+    [c, c].forEach(twice)
+    [1, 2, 3].forEach(c.bump)
+    let make = Counter.init
+    print(c.n + make().n)
+}
+
+@main
+fn main() {
+    run()
+}
+//=== an-actors-subscript-is-waited-for
+//@ run: run
+//@ run: run -O0
+//@ agree: interpret
+module Test
+actor Table {
+    var cells: [Int: Int] = [:]
+
+    subscript(key: Int) -> Int {
+        get {
+            return cells[key] ?? 0
+        }
+
+        set {
+            cells[key] = newValue
+        }
+    }
+
+    fn add(_ key: Int) {
+        self[key] += 1
+    }
+}
+
+@main
+async fn main() {
+    let table = Table()
+    let tasks = (0..<8).map { _ in
+        Task.spawn {
+            for i in 0..<1000 {
+                await table.add(i % 10)
+                _ = await table[i % 10]
+            }
+        }
+    }
+
+    for task in tasks {
+        await task.value
+    }
+
+    print(await table[3])
+}
+//=== a-local-function-a-task-runs-waits-for-the-actor
+//@ run: run
+//@ run: run -O0
+module Test
+actor A {
+    var n = 0
+
+    fn bump() {
+        n += 1
+    }
+
+    fn work() async {
+        let times = 2000
+        fn bumps() async {
+            for _ in 0..<times {
+                await self.bump()
+            }
+        }
+
+        fn direct() {
+            n += 1
+        }
+
+        let tasks = (0..<8).map { _ in Task.spawn { await bumps() } }
+        for task in tasks {
+            await task.value
+        }
+
+        direct()
+        print(n)
+    }
+}
+
+@main
+async fn main() {
+    await A().work()
+}
+//=== an-actors-state-crosses-with-its-type-arguments-put-in
+//@ run: run
+//@ agree: interpret
+module Test
+actor Kept<T> {
+    var value: T
+    var all: T[] => [value, value]
+
+    init(_ value: T) {
+        self.value = value
+    }
+
+    fn give() -> T { return value }
+}
+
+@main
+async fn main() {
+    let numbers = Kept<Int>(3)
+    print(await numbers.value)
+    print((await numbers.all).count)
+    print(await numbers.give())
+}
+//=== an-actors-state-that-is-not-sendable-stays-in-it
+//@ run: check
+module Test
+class Box { var n = 0 }
+
+actor Kept<T> {
+    var value: T
+
+    init(_ value: T) {
+        self.value = value
+    }
+}
+
+async fn reads(_ kept: Kept<Box>) {
+    print((await kept.value).n)              //! S3207 'value' crosses the boundary of the actor
+}
+//=== an-actors-state-is-not-lent-to-a-call-that-waits
+//@ run: check
+module Test
+async fn grows(_ n: inout Int) {
+    await Task.yield()
+    n += 1
+}
+
+struct Steps {
+    var n = 0
+
+    mutating async fn go() {
+        await Task.yield()
+        n += 1
+    }
+}
+
+actor Counter {
+    var n = 0
+    var steps = Steps()
+
+    fn work() async {
+        await grows(&n)                      //! S3212 'n' is the state of the actor 'Counter'
+        await steps.go()                     //! S3212 'steps' is the state of the actor 'Counter'
+        var copy = n
+        await grows(&copy)
+        n = copy
+    }
+}
+//=== what-a-task-gives-back-is-sendable
+//@ run: check
+module Test
+class Box { var n = 0 }
+
+async fn gives() {
+    let a = Task.spawn { () -> Box in Box() }       //! S3007 'T' would be 'Box', which is not 'Sendable'
+    let b = Task.detached { () -> Box in Box() }    //! S3007 'T' would be 'Box', which is not 'Sendable'
+    async let c = Box()                             //! S3207 the result of an 'async let' comes from another task
+    await withTaskGroup(of: Int.self) { group in
+        group.spawn { 1 }
+    }
+}
+//=== a-group-of-what-is-not-sendable-is-refused
+//@ run: check
+module Test
+class Box { var n = 0 }
+
+async fn first(_ group: TaskGroup<Int>) -> Int { return 1 }
+
+async fn gives() {
+    print(await withTaskGroup(of: Int.self, first))
+    let boxes = TaskGroup<Box>()                    //! S3023 'Box' does not conform to 'Sendable'
+}

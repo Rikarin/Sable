@@ -3080,7 +3080,21 @@ awaited as the scope ends.
   have changed after it. An isolated method meets a protocol's `async`
   requirement, whose callers await it — through a generic or an
   existential too, the call hops into the actor — but not a synchronous
-  one (S3237).
+  one (S3237). What that requirement takes and gives crosses, so it is
+  Sendable (S3207).
+- The actor of a piece of code is that of the `self` it is written in, not
+  the type: a method of `A` reaches another `A` as code outside does, with
+  `await`, and so do a `static` method and an extension's. A closure or a
+  local function that runs where it is written, as `forEach`'s does, is the
+  actor's own code. A task's closure is not, whatever it is written in: it
+  runs beside the actor, and reaches it with `await`. The code of a
+  `@MainActor` declaration is the main actor's alike, an implicit `init`
+  among it: made elsewhere, such an object is `await Window()`.
+- A function's type does not say whose it is, so an actor's isolated method,
+  or a `@MainActor` function, method or `init`, is a value only in that
+  actor's own code (S3237); elsewhere write the closure that waits,
+  `{ await render($0) }`. A key path to an actor's isolated property is
+  refused (S3238).
 - A `nonisolated` member runs wherever its caller does, so it reaches the
   actor's other state as code outside the actor does: a `var` or an isolated
   method by an `await` (S3035 where the member is not `async`), changing
@@ -3089,15 +3103,32 @@ awaited as the scope ends.
   (S3211).
 - Only the actor changes its state. From outside, an assignment, a compound
   one, a call of a `mutating` method (`await a.items.append(1)`) and an `&`
-  argument are S3206 alike; so they are for `@MainActor` state elsewhere than
-  on the main actor.
+  argument are S3206 alike, with `await` or without; so they are for a
+  subscript of the actor, and for `@MainActor` state elsewhere than on the
+  main actor.
+- Nor does the actor lend its state while it waits: an `&` argument of an
+  `async` call, or an `async` `mutating` method called on it, is S3212, as
+  another call of the actor could reach the state meanwhile. Give the call a
+  local copy, and store it after.
 - `Sendable` is a protocol; crossing an isolation boundary requires it, checked
   at compile time. A task's closure — `Task.spawn`'s, `Task.detached`'s, a
   group's `spawn`'s, `Task.blocking`'s, an `async let`'s — crosses one:
   what it captures must be Sendable, and a `var` is captured only by value
   (S3236). A closure parameter run as a task is declared `@Sendable`, and
   takes a closure written there, a named function, or another `@Sendable`
-  parameter, payload or stored property. In an `unsafe` block the programmer vouches for what is shared.
+  parameter, payload or stored property, or a `let` made of one. A method
+  taken as a value (`Task.spawn(box.increment)`) brings what it is called on,
+  which must be Sendable; a local function brings what it uses, and what the
+  local functions it calls do, by the rules of a closure's captures. In an
+  `unsafe` block the programmer vouches for what is shared.
+- What a task gives back crosses too: the result of `Task.spawn`,
+  `Task.detached`, `Task.blocking`, `Task.limited` and a group's children is
+  `T: Sendable`, and so is that of an `async let`, and what it throws
+  (S3207). What goes into an actor and comes out is a call's arguments and
+  result, those of its `init` and its subscripts, and a property's type, with
+  the actor's type arguments put in: `await g.value` of a `G<Int>` crosses,
+  of a `G<Box>` does not. An `onCancel` handler runs on the thread that
+  cancels, so it is `@Sendable`.
   A thread's closure (`Thread.spawn`) and a parallel loop's are the same; one
   spawned on a `Thread.scope`'s scope may name a `var` of the function around
   it, if it is that thread's alone for the length of the scope. An `inout`

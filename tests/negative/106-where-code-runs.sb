@@ -1,0 +1,153 @@
+module Negative.WhereCodeRuns
+
+// An actor's state is reached freely by the actor itself: by its 'self', in
+// code that runs on it. A task's closure runs elsewhere, whatever it is
+// written in, and another actor of the same type is another actor
+// (SYNTAX.md §19, #1610, #1611, #1612).
+
+import Sable.Concurrency
+
+final class Box { var n = 0 }
+
+actor A {
+    var n = 0
+    var items: Int[] = []
+    let box = Box()
+
+    fn bump() { n += 1 }
+    fn add(_ i: Int) { items.append(i) }
+    fn take(_ b: Box) { }
+
+    fn spawns() async {
+        let a = Task.spawn { items.append(1) }              //! S3206 'items' is the state of the actor 'A'
+        let b = Task.spawn { n += 1 }                       //! S3206 'n' is the state of the actor 'A'
+        let c = Task.spawn { self.n = 1 }                   //! S3206 'n' is the state of the actor 'A'
+        let d = Task.spawn { bump() }                       //! S3034 'bump', isolated to the actor 'A', is async
+        let e = Task.spawn { n }                            //! S3034 reading 'n', isolated to the actor 'A', is async
+        let f = Task.detached { items.append(1) }           //! S3206 'items'
+        let g = Task.spawn { box.n }                        //! S3207 'box' crosses the boundary
+        let h = Task.spawn { await take(Box()) }            //! S3207 argument 1 of 'take'
+        let i = Task.spawn { [1].forEach { items.append($0) } } //! S3206 'items'
+        let j = Task.spawn { Task.spawn { bump() } }        //! S3034 'bump'
+        async let k = items.count
+        async let l = items.append(1)                       //! S3206 'items'
+        await withTaskGroup(of: Void.self) { group in
+            items.append(1)
+            group.spawn { items.append(1) }                 //! S3206 'items'
+            group.spawn { await add(1) }
+        }
+
+        let fine = Task.spawn {
+            await bump()
+            await add(await n)
+            print(await self.items.count)
+        }
+    }
+
+    fn within() {
+        [1, 2].forEach { items.append($0) }
+        n = [1, 2].map { $0 + n }.count
+        let later = { n += 1 }
+        later()
+        Thread.spawn { n += 1 }                             //! S3206 'n' is the state
+    }
+
+    fn weakly() {
+        let later = [weak self] {
+            self?.n += 1
+            if let self {
+                self.n += 1
+            }
+        }
+        later()
+    }
+
+    fn other(_ b: A) async {
+        b.n += 1                                            //! S3206 'n' is the state of the actor 'A'
+        b.items.append(1)                                   //! S3206 'items' is the state
+        b.bump()                                            //! S3034 'bump', isolated to the actor 'A', is async
+        print(b.n)                                          //! S3034 reading 'n'
+        print(b.box.n)                                      //! S3207 'box'
+        await b.bump()
+        print(await b.n)
+        [1].forEach { b.items.append($0) }                  //! S3206 'items'
+    }
+
+    fn otherWithoutWaiting(_ b: A) -> Int {
+        return b.n                                          //! S3035 reading 'n'
+    }
+
+    static fn all(_ b: A) {
+        b.n += 1                                            //! S3206 'n' is the state
+        b.bump()                                            //! S3035 'bump'
+    }
+
+    init() { }
+
+    init(from b: A) {
+        b.n += 1                                            //! S3206 'n' is the state
+        n = 2
+    }
+}
+
+extension A {
+    fn extended(_ b: A) {
+        n += 1
+        b.n += 1                                            //! S3206 'n' is the state
+    }
+}
+
+@MainActor var level = 0
+
+@MainActor
+final class Window {
+    var titles: String[] = []
+
+    init() { level += 1 }
+
+    fn show() { }
+
+    fn spawns() async {
+        let a = Task.spawn { titles.append("x") }           //! S3206 'titles' is the state of the main actor
+        let b = Task.spawn { show() }                       //! S3034 'show', isolated to the main actor, is async
+        let c = Task.spawn { level += 1 }                   //! S3206 'level' is the state of the main actor
+        let d = Task.spawn { await show() }
+        ["y"].forEach { titles.append($0) }
+        let e = Task.spawn(show)                            //! S3237 'show' is isolated to the main actor
+    }
+}
+
+extension Window {
+    fn extended() { titles.append("z") }
+}
+
+@MainActor
+final class Plain { var n: Int = level }
+
+@MainActor fn render(_ w: Window) { w.show() }
+@MainActor fn title(_ t: String = "\(level)") -> String { return t } //! S3035 reading 'level', isolated to the main actor
+
+@MainActor
+fn onTheMainActor(_ w: Window) async {
+    let f = render
+    f(w)
+    [w].forEach(render)
+    let g = w.show
+    g()
+    let make = Window.init
+    print(make().titles.count)
+    let t = Task.spawn { f(w) }                             //! S3236 'f' is captured
+}
+
+fn elsewhere(_ w: Window, _ a: A) async {
+    let f = render                                          //! S3237 'render' is isolated to the main actor
+    [w].forEach(render)                                     //! S3237 'render' is isolated to the main actor
+    let g = w.show                                          //! S3237 'show' is isolated to the main actor
+    let make = Window.init                                  //! S3237 'Window.init' is isolated to the main actor
+    let h = a.bump                                          //! S3237 'bump' is isolated to the actor 'A'
+    let made = Window()                                     //! S3034 'init', isolated to the main actor, is async
+    let plain = Plain()                                     //! S3034 'init', isolated to the main actor, is async
+    let waited = await Window()
+    let path = \A.n                                         //! S3238 'n' is isolated to the actor 'A'
+    await render(w)
+}

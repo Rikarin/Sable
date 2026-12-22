@@ -1,0 +1,194 @@
+module Negative.Crossing
+
+// Whatever crosses to another task or actor, in or out, is Sendable
+// (SYNTAX.md §19): #1600 to #1606.
+
+import Sable.Concurrency
+
+class Box {
+    var n = 0
+    fn inc() { n += 1 }
+}
+
+fn plain() { }
+fn runs(_ body: @Sendable () -> Void) { body() }
+
+fn references(_ b: Box) async {
+    let a = Task.spawn(b.inc)                    //! S3236 'inc' is taken with what it is called on
+    let c = Task.detached(b.inc)                 //! S3236 'inc' is taken with what it is called on
+    await withTaskGroup(of: Void.self) { group in
+        group.spawn(b.inc)                       //! S3236 'inc'
+    }
+    runs(b.inc)                                  //! S3236 'inc'
+    runs(plain)
+    let s = "abc"
+    let d = Task.spawn(s.uppercased)
+}
+
+fn locals(_ box: Box) async {
+    var n = 0
+    let limit = 3
+    fn one() { n += 1 }
+    fn inc() { one() }
+    fn touch() { box.inc() }
+    fn pure(_ x: Int) -> Int { return x * limit }
+    fn fact(_ x: Int) -> Int { return x < 2 ? 1 : x * fact(x - 1) }
+    let a = Task.spawn { inc() }                 //! S3236 'inc' calls 'one' uses 'n', a 'var' of the code around it
+    let b = Task.spawn(inc)                      //! S3236 'n', a 'var' of the code around it
+    let c = Task.spawn { touch() }               //! S3236 'touch' uses 'box'
+    let d = Task.spawn { pure(2) + fact(3) }
+    async let f = inc()                          //! S3236 'n'
+    let g = Task.spawn {
+        var own = 0
+        fn mine() { own += 1 }
+        mine()
+        return own
+    }
+    inc()
+    Thread.scope { s in s.spawn { inc() } }      //! S3236 'n'
+}
+
+actor Keeper {
+    var n = 0
+    fn bump() { n += 1 }
+    fn work() async {
+        fn direct() { n += 1 }
+        fn waits() async { await bump() }
+        let a = Task.spawn { direct() }          //! S3238 'direct' reaches 'n', isolated to the actor 'Keeper'
+        let b = Task.spawn { await waits() }
+        direct()
+    }
+}
+
+fn body<T: Sendable>(_ group: TaskGroup<T>) async -> Int { return 1 }
+
+fn results() async {
+    let a = Task.spawn { () -> Box in Box() }    //! S3007 'T' would be 'Box', which is not 'Sendable'
+    let b = Task.detached { Box() }              //! S3007 'T' would be 'Box', which is not 'Sendable'
+    async let c = Box()                          //! S3207 the result of an 'async let' comes from another task
+    print((await c).n)
+    let d = await withTaskGroup(of: Box.self, body) //! S3007 'ChildResult' would be 'Box', which is not 'Sendable'
+    let e = await Task.blocking { Box() }        //! S3007 'T' would be 'Box', which is not 'Sendable'
+    let f = await Task.limited(nanoseconds: 1) { Box() } //! S3007 'T' would be 'Box'
+}
+
+actor Holder {
+    let b: Box
+    init(_ b: Box) { self.b = b }                // checked where it is called
+    init(count: Int, run: @escaping @Sendable () -> Void) { b = Box() }
+    subscript(i: Int) -> Box { get { return b } }
+    subscript(of b: Box) -> Int { get { return b.n } }
+    subscript(at i: Int) -> Int { get { return i } set { } }
+}
+
+actor Generic<T> {
+    var x: T
+    var all: T[] => [x]
+    init(_ x: T) { self.x = x }
+    fn get() -> T { return x }
+}
+
+fn intoActors(_ b: Box) async {
+    let h = Holder(b)                            //! S3207 argument 1 of init
+    let i = Holder(count: 1, run: { })
+    let j = Holder(count: 1, run: { b.inc() })   //! S3236 'b' is captured
+    let x = await h[0]                           //! S3207 the subscript's result
+    let y = await h[of: b]                       //! S3207 argument 1 of the subscript
+    let z = await h[at: 1]
+    print(h[at: 1])                              //! S3034 the subscript, isolated to the actor 'Holder'
+    h[at: 1] = 2                                 //! S3206 the subscript is the state of the actor 'Holder'
+    await h[at: 1] += 2                          //! S3206 the subscript is the state of the actor 'Holder'
+    let g = Generic<Int>(1)
+    print(await g.x)
+    print(await g.all.count)
+    print(await g.get())
+    let k = Generic(b)                           //! S3207 argument 1 of init
+    print((await k.x).n)                         //! S3207 'x' crosses
+    print((await k.all).count)                   //! S3207 'all' crosses
+}
+
+fn inside<T>(_ g: Generic<T>) async {
+    print(await g.all.count)                     //! S3207 'T' is not constrained to be Sendable
+}
+
+protocol Taking: Sendable {
+    fn take(_ b: Box) async
+    fn give() async -> Box
+    fn both(_ n: Int) async -> Int
+}
+
+actor Taker: Taking {
+    let b = Box()
+    fn take(_ x: Box) { }                        //! S3207 'Taker.take' meets 'Taking''s requirement
+    fn give() -> Box { return b }                //! S3207 its result must be Sendable
+    fn both(_ n: Int) -> Int { return n }
+}
+
+actor Free: Taking {
+    nonisolated fn take(_ x: Box) async { }
+    nonisolated fn give() async -> Box { return Box() }
+    fn both(_ n: Int) -> Int { return n }
+}
+
+fn changes(_ x: inout Int) async { x += 1 }
+struct Step { var n = 0; mutating fn go() async { n += 1 } }
+
+actor Lender {
+    var n = 0
+    var step = Step()
+    var steps = [Step()]
+
+    fn lends(_ other: Lender) async {
+        await changes(&n)                        //! S3212 'n' is the state of the actor 'Lender'
+        await step.go()                          //! S3212 'step' is the state of the actor 'Lender'
+        await steps[0].go()                      //! S3212 'steps' is the state of the actor 'Lender'
+        await changes(&step.n)                   //! S3212 'step' is the state
+        await other.store(&n)                    //! S3212 'n' is the state
+        let f = changes
+        await f(&n)                              //! S3212 'n' is the state
+        var copy = n
+        await changes(&copy)
+        n = copy
+    }
+
+    fn store(_ x: inout Int) { x = 1 }
+}
+
+@MainActor
+final class Panel {
+    var n = 0
+    fn lends() async {
+        await changes(&n)                        //! S3212 'n' is the state of the main actor
+    }
+}
+
+// ---- Other ways across: a 'defer', a payload, a property, an optional closure ----
+
+fn opt(_ body: @Sendable (() -> Void)? = none) { body?() }
+struct Work { let run: @Sendable () -> Void }
+union Msg { Go(@Sendable () -> Void) }
+
+actor Several {
+    var n = 0
+    fn bump() { n += 1 }
+    fn ways() async {
+        let t = Task.spawn {
+            defer { n += 1 }          //! S3206
+            return 1
+        }
+        let u = Task.spawn { "\(n)" } //! S3034
+        let v = Task.spawn { [n] }    //! S3034
+        let w = Task.spawn { if n > 0 { print(1) } } //! S3034
+        let x = Task.spawn { for i in 0..<n { print(i) } } //! S3034
+    }
+}
+
+fn many(_ b: Box) async {
+    opt({ b.n += 1 })                  //! S3236 'b'
+    opt { b.n += 1 }                   //! S3236 'b'
+    let w = Work(run: { b.n += 1 })    //! S3236 'b'
+    let x = Work { run: { b.n += 1 } } //! S3236 'b'
+    let m = Msg.Go({ b.n += 1 })       //! S3236 'b'
+    let c = Channel<Box>(capacity: 1)  //! S3023 'Box' does not conform to 'Sendable'
+    let s = AsyncStream<Box> { c in }  //! S3023
+}

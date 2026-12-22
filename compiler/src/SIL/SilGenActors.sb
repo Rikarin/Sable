@@ -10,10 +10,8 @@ module Compiler.SIL
 // its caller may run on different threads. A call that stays inside the
 // actor, or to what is 'nonisolated', does not hop.
 //
-// The C#'s Symbol.IsOnMainActor and IsInEntryPoint (src/Sable.Symbols/
-// Symbol.cs:170-198) are not properties of Compiler.Symbols's Symbol, and
-// its Binder's own are not public: 'onMainActor' and 'inEntryPoint' here
-// walk the symbols as they do.
+// The binder's answer to where code runs is 'Binder.executor(of:)', and it
+// refuses what does not wait; here the same is asked to place the hops.
 
 import Compiler.Symbols
 import Compiler.Syntax
@@ -35,17 +33,22 @@ extension SilGen {
 
     /// Declared '@MainActor', or inside a declaration that is; not one that
     /// is 'nonisolated', nor what is inside it.
-    static fn onMainActor(_ symbol: Symbol) -> Bool {
-        var at: Symbol? = symbol
-        while let here = at, !(here is ModuleSymbol) {
-            if here.hasAttribute("MainActor") {
-                return !Symbol.isNonisolated(symbol, inside: here)
-            }
+    static fn onMainActor(_ symbol: Symbol) -> Bool => symbol.isOnMainActor
 
-            at = here.containingSymbol
+    /// Whether a member is reached through the 'self' of the code it is in,
+    /// written or not: isolation is to an actor, not to its type, so another
+    /// one's is hopped into (#1611). A closure's own name for 'self' is not
+    /// followed: a hop to where the task is already is a comparison.
+    static fn isSelf(_ receiver: BoundExpression?) -> Bool {
+        guard let of = receiver else {
+            return true
         }
 
-        return false
+        if let conversion = of as? BoundConversion {
+            return SilGen.isSelf(conversion.operand)
+        }
+
+        return of is BoundSelfAccess
     }
 
     /// The program's entry point, or code inside it: it runs on the main
@@ -115,16 +118,19 @@ extension SilGen {
 }
 
 extension FunctionLowering {
-    /// Where a call to 'callee' from here must hop: its actor's object (the
-    /// receiver), the main actor, or nowhere. Only an async function hops:
-    /// the binder made a crossing call await, so it is in one.
-    fn crossing(_ callee: FunctionSymbol) -> (hops: Bool, main: Bool) {
-        if !function.type.isAsync || SilGen.isNonisolated(callee) || callee.isStatic && !SilGen.onMainActor(callee) || !(callee.functionKind == .Ordinary || callee.functionKind == .Accessor) {
+    /// Where a call to 'callee' on 'receiver' from here must hop: its actor's
+    /// object (the receiver), the main actor, or nowhere. Only an async
+    /// function hops: the binder made a crossing call await, so it is in one.
+    /// The main actor's initialisers hop as its functions do; an actor's own
+    /// run where they are called, as nobody else has the actor yet.
+    fn crossing(_ callee: FunctionSymbol, _ receiver: BoundExpression?) -> (hops: Bool, main: Bool) {
+        let isCall = callee.functionKind == .Ordinary || callee.functionKind == .Accessor || callee.functionKind == .Initializer && SilGen.onMainActor(callee)
+        if !function.type.isAsync || SilGen.isNonisolated(callee) || callee.isStatic && !SilGen.onMainActor(callee) || !isCall {
             return (hops: false, main: false)
         }
 
         if !callee.isStatic, let actorSymbol = SilGen.actorOf(callee) {
-            return (hops: inClosure || !SilGen.inside(symbol, actorSymbol), main: false)
+            return (hops: inNested || !SilGen.inside(symbol, actorSymbol) || !SilGen.isSelf(receiver), main: false)
         }
 
         if SilGen.onMainActor(callee) && offMainActor {
@@ -134,18 +140,37 @@ extension FunctionLowering {
         return (hops: false, main: false)
     }
 
-    /// Whether code here may run elsewhere than on the main actor.
-    var offMainActor: Bool => inClosure || !SilGen.onMainActor(symbol) && !SilGen.inEntryPoint(symbol)
+    /// An initialiser nobody wrote is lowered where it is called: one of the
+    /// main actor's there, its fields' initial values too.
+    fn onMainFor(_ initializer: FunctionSymbol, _ lower: () -> SilValue?) -> SilValue? {
+        if !crossing(initializer, none).hops {
+            return lower()
+        }
 
-    /// Code in an async closure: it may run as a task of its own, spawned
-    /// where it was written but not on the actor that code is on, so it
-    /// hops into the actor whatever encloses it — at no more than a
+        let back = hopInto(none, [])
+        let made = lower()
+        if current != none {
+            hopBack(back, made)
+        }
+
+        return made
+    }
+
+    /// Whether code here may run elsewhere than on the main actor.
+    var offMainActor: Bool => inNested || !SilGen.onMainActor(symbol) && !SilGen.inEntryPoint(symbol)
+
+    /// Code in an async closure or local function: a task of its own may run
+    /// it, spawned where it was written but not on the actor that code is on,
+    /// so it hops into the actor whatever encloses it — at no more than a
     /// comparison when it is there already.
+    var inNested: Bool => inClosure || symbol.functionKind == .Ordinary && symbol.containingSymbol is FunctionSymbol
+
     var inClosure: Bool => symbol.name.isEmpty
 
     /// An actor's 'var' read from outside it, in an async function: on the
     /// actor. The main actor's too, a global or a static among them.
-    fn isolatedRead(_ field: FieldSymbol) -> Bool {
+    fn isolatedRead(_ access: BoundFieldAccess) -> Bool {
+        let field = access.field
         guard function.type.isAsync && field.isMutable && !SilGen.isNonisolated(field) else {
             return false
         }
@@ -154,7 +179,7 @@ extension FunctionLowering {
             return offMainActor && SilGen.onMainActor(field)
         }
 
-        return inClosure || !SilGen.inside(symbol, actorSymbol)
+        return inNested || !SilGen.inside(symbol, actorSymbol) || !SilGen.isSelf(access.receiver)
     }
 
     /// The actor whose state an assignment writes, from an async closure
@@ -221,7 +246,7 @@ extension FunctionLowering {
 
     /// The main actor's global read from code that runs elsewhere: there.
     fn readGlobal(_ access: BoundFieldAccess, _ address: SilValue) -> SilValue {
-        if !isolatedRead(access.field) {
+        if !isolatedRead(access) {
             return readField(address, access)
         }
 

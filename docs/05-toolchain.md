@@ -42,7 +42,7 @@ sable explain <S1234>              print the full documentation for a diagnostic
 sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
 sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
 sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
-sable target <add|list|remove>     provide another machine's C library (§5.2.14)
+sable target <add|list|remove>     the targets there are, and another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
 sable <name> [args...]             a package's command: runs sable-<name> (below)
@@ -108,7 +108,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
-| `target` | `target list` | `triple`, `release` (null for a sysroot no pin names), `state` (`installed`, `not installed`, `another sysroot`, `provided`), `directory` (or null) |
+| `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `llvmAr`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
 | `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `directory` |
 | `lint` | `lint --list` | `name`, `level` (the default), `code`, `description` |
@@ -1529,7 +1529,8 @@ missing one is said with where it is looked for and how to get one
 (`NativeBuild.NoSysroot`).
 
 `sable target add <triple>` provides one (#396), as `rustup target add`
-does: `sable target list` names the targets it provides and those there are,
+does: `sable target list` names every target there is to build for, whether
+this machine can, what it needs where it cannot, and the sysroot found, and
 `sable target remove <triple>` takes one away. Linux's are
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, made from
 Ubuntu 22.04's (`jammy`) packages — `libc6`, `libc6-dev`, `linux-libc-dev`,

@@ -1,0 +1,146 @@
+module Compiler.CodeGen
+
+// Every target there is to build for, and what this machine lacks for each:
+// what 'sable target list' says (#1337), so that a person, or an IDE, need
+// not learn it from a build that fails.
+
+import Sable.IO
+
+/// Something a build for a target needs that this machine has not: its name,
+/// for a program ("windowsSdk", "wasiLibc", "xcode", "androidNdk",
+/// "linuxSysroot", "macosSdk", "msvcTools", "cCompiler", "llvmAr",
+/// "wasmLd"), and what it is and how it is had, for a person.
+public struct TargetNeed {
+    public let name: String
+    public let message: String
+
+    public init(_ name: String, _ message: String) {
+        self.name = name
+        self.message = message
+    }
+}
+
+/// What this machine has that a build for another needs, asked once.
+public struct TargetTools {
+    public let host: NativePlatform
+
+    /// Whether there is a C compiler, clang; and beside it LLVM's linker for
+    /// WebAssembly.
+    public let hasCompiler: Bool
+    public let hasWasmLinker: Bool
+
+    /// On Windows, the processors Visual Studio's C++ tools have the C
+    /// runtime for: "arm64", "x86_64".
+    public let msvcRuntimes: String[]
+
+    public init(host: NativePlatform, hasCompiler: Bool, hasWasmLinker: Bool, msvcRuntimes: String[] = []) {
+        self.host = host
+        self.hasCompiler = hasCompiler
+        self.hasWasmLinker = hasWasmLinker
+        self.msvcRuntimes = msvcRuntimes
+    }
+
+    public static var here: TargetTools {
+        get {
+            let compiler = NativeObjects.compilerAvailable
+            return TargetTools(host: NativeBuild.host, hasCompiler: compiler, hasWasmLinker: compiler && NativeBuild.programOfCompiler("wasm-ld") != none, msvcRuntimes: TargetTools.runtimesHere())
+        }
+    }
+
+    /// The processors with a 'lib' directory in Visual Studio's C++ tools,
+    /// where the linker looks for them: those of the prompt it is run from,
+    /// else of any edition installed.
+    static fn runtimesHere() -> String[] {
+        if NativeBuild.host != .Windows {
+            return []
+        }
+
+        var tools: String[] = []
+        if let chosen = Environment.variable("VCToolsInstallDir"), !chosen.isEmpty {
+            tools.append(chosen)
+        } else {
+            for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+                let root = Path.join(Environment.variable(variable) ?? "", "Microsoft Visual Studio")
+                for year in TargetTools.directories(root) {
+                    for edition in TargetTools.directories(year) {
+                        tools.append(contentsOf: TargetTools.directories(Path.join(edition, "VC/Tools/MSVC")))
+                    }
+                }
+            }
+        }
+
+        return [("arm64", "arm64"), ("x86_64", "x64")].filter { each in
+            tools.contains(where: { Directory.exists(Path.join($0, "lib/\(each.1)")) })
+        }.map { $0.0 }
+    }
+
+    /// The directories in a directory; none where it is not there.
+    static fn directories(_ path: String) -> String[] {
+        return ((try? Directory.list(path)) ?? []).map { Path.join(path, $0) }.filter { Directory.exists($0) }
+    }
+}
+
+extension NativeTarget {
+    /// Every target '--target' takes, by the triple docs/05 names it by:
+    /// others name the same ones ('arm64-apple-darwin', a version in it).
+    public static var known: String[] => [
+        "aarch64-apple-macos", "x86_64-apple-macos", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+        "aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc", "aarch64-apple-ios", "arm64-apple-ios-simulator",
+        "aarch64-linux-android", "x86_64-linux-android", "wasm32-wasi", "wasm32-wasip1-threads", "wasm32-wasip2", "wasm32-browser",
+    ]
+
+    /// Whether this machine's own: its system and its processor.
+    public var isThisMachine: Bool => platform == NativeTarget.host.platform && arch == NativeTarget.host.arch
+
+    /// What a build for it needs and 'tools' and 'sysroot', the C library
+    /// found for it, have not: nothing where it can be built for.
+    public fn missing(_ tools: TargetTools, sysroot: String?) -> TargetNeed[] {
+        var needs: TargetNeed[] = []
+        // Windows's and macOS's own tools have the C library of each of
+        // their processors.
+        let ownSystem = platform == tools.host && (platform == .Windows || platform == .MacOS)
+        if sysroot == none && !isThisMachine && !ownSystem {
+            needs.append(match platform {
+                case .Windows        => TargetNeed("windowsSdk", "Microsoft's C runtime and Windows SDK in \(sysrootHome), which xwin makes (docs/05 §5.2.15)")
+                case .Linux          => TargetNeed("linuxSysroot", "a Linux sysroot: 'sable target add \(given)'")
+                case .Wasi, .Browser => TargetNeed("wasiLibc", "wasi-libc: wasi-sdk's share/wasi-sysroot, in \(sysrootHome), or named by WASI_SYSROOT or WASI_SDK_PATH")
+                case .IOS            => TargetNeed("xcode", "Xcode's \(isSimulator ? "simulator" : "device") SDK\(tools.host == .MacOS ? "" : ", which only a Mac has")")
+                case .Android        => TargetNeed("androidNdk", "Android's NDK, named by ANDROID_NDK_HOME or in an SDK's ndk/ (ANDROID_HOME)")
+                default              => TargetNeed("macosSdk", "Xcode's macOS SDK in \(sysrootHome)")
+            })
+        }
+
+        // On Windows, the C runtime for another processor is a part of Visual
+        // Studio of its own.
+        if ownSystem && platform == .Windows && !isThisMachine && !tools.msvcRuntimes.contains(arch) {
+            needs.append(TargetNeed("msvcTools", "Visual Studio's C++ build tools for \(arch == "arm64" ? "ARM64" : "x64"), which its installer adds"))
+        }
+
+        // Android, iOS, WebAssembly, and macOS from elsewhere are linked by
+        // clang.
+        let linksWithCompiler = family == .Wasi || platform == .IOS || platform == .Android || platform == .MacOS && tools.host != .MacOS
+        if linksWithCompiler && !tools.hasCompiler {
+            needs.append(TargetNeed("cCompiler", "clang, which links for it (CC names one)"))
+        } else if family == .Wasi && !tools.hasWasmLinker {
+            needs.append(TargetNeed("wasmLd", "LLVM's wasm-ld beside clang"))
+        }
+
+        return needs
+    }
+
+    /// What this machine lacks for a build for it.
+    public fn missingHere(_ tools: TargetTools) -> TargetNeed[] {
+        var needs = missing(tools, sysroot: findSysroot())
+        var options = NativeOptions()
+        options.target = isThisMachine ? none : self
+        if tools.hasCompiler {
+            if !isThisMachine && needs.isEmpty, let problem = NativeBuild.missingArchiver(self) {
+                needs.append(TargetNeed("llvmAr", problem))
+            }
+        } else if !needs.contains(where: { $0.name == "cCompiler" }), let problem = NativeBuild.missingRuntimeCompiler(options) {
+            needs.append(TargetNeed("cCompiler", problem))
+        }
+
+        return needs
+    }
+}

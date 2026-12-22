@@ -70,9 +70,14 @@ extension Binder {
         // An element of what a reference refers to: 'c.column()[i]'.
         var receiver = Binder.dereferenced(given)
 
+        // 'Color["red"]': the type's static subscript, and through a value
+        // one of its values' (SYNTAX.md §13, "Subscripts", #1384).
+        let onType = receiver is BoundTypeExpression
+        let ofKind: (Symbol) -> Bool = { Binder.isStaticMember($0) == onType }
+
         // As a member is (bindMemberAccess), a subscript the narrowed type
         // lacks is that of the type it was known by before (#999).
-        if !(receiver.type is ArrayTypeSymbol), !typesKnown(receiver).isEmpty, lookupMember(receiver.type, "subscript") == none,
+        if !onType, !(receiver.type is ArrayTypeSymbol), !typesKnown(receiver).isEmpty, lookupMember(receiver.type, "subscript") == none,
             let other = known(receiver, where: { $0 is ArrayTypeSymbol || self.lookupMember($0, "subscript") != none }) {
             receiver = other
         }
@@ -85,21 +90,21 @@ extension Binder {
         // as a place"), except a store straight to a range of a growable
         // array, which the RangeReplaceableCollection subscript's setter
         // replaces with as many elements as are stored.
-        if let placed = receiver.type as? ArrayTypeSymbol, isSlicingRange(indices), !isReplacedRange(syntax, placed, indices) {
+        if !onType, let placed = receiver.type as? ArrayTypeSymbol, isSlicingRange(indices), !isReplacedRange(syntax, placed, indices) {
             return BoundIndexAccess(node, ArrayTypeSymbol(placed.elementType, .Slice), receiver, indices)
         }
 
         // 'xs[^1]' and a range of another RangeExpression are the collection
         // protocols' subscripts, an array's as any collection's, written over
         // its own indexing.
-        if let array = receiver.type as? ArrayTypeSymbol, !indexesThroughSubscript(indices), !isReplacedRange(syntax, array, indices), !isDeclaredSubscript(syntax, array, indices) {
+        if !onType, let array = receiver.type as? ArrayTypeSymbol, !indexesThroughSubscript(indices), !isReplacedRange(syntax, array, indices), !isDeclaredSubscript(syntax, array, indices) {
             indices = bindUnbound(indices)
             indices = checkIndices(indices, core.int, node)
             return BoundIndexAccess(node, array.elementType, receiver, indices)
         }
 
         // A type may declare its own indexing with 'subscript'.
-        if let found = lookupMember(receiver.type, "subscript") {
+        if let found = lookupMember(receiver.type, "subscript", ofKind) {
             var candidates: FunctionSymbol[] = []
             for member in found.members {
                 if let function = member as? FunctionSymbol {
@@ -120,7 +125,14 @@ extension Binder {
                     labels.append(argument.nameToken?.text)
                 }
 
-                guard let resolved = resolveOverload(candidates, indices, labels, node, found.substitution, use: use) else {
+                // 'Box["a"]' through the type named bare: its parameters are
+                // what the indices make them, as 'Box.make("a")''s are.
+                let open = found.substitution.isEmpty ? Binder.bareTypeParameters(receiver, candidates) : []
+                let savedOwner = ownerTypeParameters
+                ownerTypeParameters = open
+                let chosen = resolveOverload(candidates, indices, labels, node, found.substitution, use: use)
+                ownerTypeParameters = savedOwner
+                guard let resolved = chosen else {
                     var children = [receiver]
                     children.append(contentsOf: bindUnbound(indices))
                     return BoundError(node, children)
@@ -135,8 +147,21 @@ extension Binder {
                 // A subscript's own type parameters are what its indices
                 // make them, as a function's are of its arguments (#1124).
                 var substitution = found.substitution
-                if !resolved.typeParameters.isEmpty {
+                if !resolved.typeParameters.isEmpty || !open.isEmpty {
+                    ownerTypeParameters = open
                     substitution = Binder.combine(substitution, infer(resolved, indices, labels, substitution))
+                    ownerTypeParameters = savedOwner
+                }
+
+                let mentions: (TypeParameterSymbol) -> Bool = { parameter in
+                    TypeSubstitution.mentions(resolved.returnType, parameter) || resolved.parameters.contains(where: { TypeSubstitution.mentions($0.type, parameter) })
+                }
+
+                if let unknown = open.first(where: { substitution.lookup($0) == none && !self.isInScope($0) && mentions($0) }) {
+                    error(.ERR_CannotInferTypeArgument, node.span, "cannot infer '\(unknown.name)' of '\(receiver.type.toDisplayString())' from these indices")
+                    var children = [receiver]
+                    children.append(contentsOf: bindUnbound(indices))
+                    return BoundError(node, children)
                 }
 
                 // An ambiguous one is reported once, not again as what its
@@ -188,6 +213,14 @@ extension Binder {
             }
         }
 
+        if let other = lookupMember(receiver.type, "subscript") {
+            let owner = other.owner.toDisplayString()
+            error(.ERR_MemberAccessMismatch, node.span, onType ? "'\(owner)' is a type, and its subscript is of its values: index one of them" : "the subscript of '\(owner)' is static, so the type is indexed, '\(owner)[…]', rather than a value")
+            var children = [receiver]
+            children.append(contentsOf: bindUnbound(indices))
+            return BoundError(node, children)
+        }
+
         // Or with 'operator []', the alternative form (SYNTAX.md §13).
         var syntaxes: ExpressionSyntax[] = []
         for argument in syntax.argumentList.arguments {
@@ -206,6 +239,24 @@ extension Binder {
         var children = [receiver]
         children.append(contentsOf: bindUnbound(indices))
         return BoundError(node, children)
+    }
+
+    /// The type parameters of a generic type named bare, which one of its own
+    /// static members infers; none of any other receiver.
+    static fn bareTypeParameters(_ receiver: BoundExpression, _ candidates: FunctionSymbol[]) -> TypeParameterSymbol[] {
+        guard let named = receiver as? BoundTypeExpression, let bare = named.referencedType as? NamedTypeSymbol, !bare.isConstructed, !bare.typeParameters.isEmpty else {
+            return []
+        }
+
+        let areOwn = candidates.allSatisfy({ candidate in
+            if let declaredIn = candidate.containingSymbol as? ExtensionSymbol {
+                return candidate.isStatic && declaredIn.extendedType === bare
+            }
+
+            return candidate.isStatic && candidate.containingSymbol === bare
+        })
+
+        return areOwn ? bare.typeParameters : []
     }
 
     /// An index converted to what its subscript's parameter wants, bound

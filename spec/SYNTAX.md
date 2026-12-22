@@ -1499,6 +1499,22 @@ struct Grid<T> {
 }
 ```
 
+A `static` subscript indexes the type rather than a value of it, as a static
+method is called on it: `Color["red"]`, and `Registry["a"] = 1` where it has a
+`set`. In it there is no `self`. A type may have both kinds; which one is
+meant is what is indexed, and indexing a value by a static one, or the type by
+one of its values', is an error (S3039). An extension may give one, a
+protocol's too, reached through the types that conform; a protocol's own
+requirement cannot be a static subscript (S3673).
+
+```sable
+struct Celsius {
+    static subscript(fahrenheit f: F64) -> F64 => (f - 32.0) / 1.8
+}
+
+let boiling = Celsius[fahrenheit: 212.0]
+```
+
 A parameter of a subscript may have a default, as a function's may: an index
 left out takes it, for the getter, the setter and a compound assignment alike.
 

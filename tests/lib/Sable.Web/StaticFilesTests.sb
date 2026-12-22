@@ -6,6 +6,7 @@ module StaticFilesTests
 // written at the Unix epoch. Tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Web
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.IO.Compression
 import Sable.Net.Http
@@ -299,3 +300,109 @@ fn anAssetsUrlIsPercentEncoded() async throws {
 
 // The disk's files, counting those opened and those read whole.
 @immutable
+final class Counted: FileSystem {
+    let disk: DiskFileSystem = DiskFileSystem()
+    let opened: Atomic<Int> = Atomic(0)
+    let readWhole: Atomic<Int> = Atomic(0)
+
+    // What is done to the path before it is opened.
+    let before: @Sendable (FilePath) -> ()
+
+    init(before: @escaping @Sendable (FilePath) -> () = { _ in }) {
+        self.before = before
+    }
+
+    fn openFile(_ path: some PathLike) throws(IoError) -> FileHandle? {
+        opened.add(1)
+        before(path.filePath)
+        return try disk.openFile(path)
+    }
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] {
+        readWhole.add(1)
+        return try disk.readBytes(path)
+    }
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try disk.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try disk.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
+        return try disk.metadata(path, followLinks: followLinks)
+    }
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try disk.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] {
+        return try disk.list(path)
+    }
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try disk.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try disk.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try disk.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try disk.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        return try disk.watch(filter)
+    }
+}
+
+@test
+fn aFileOnDiskIsReadAsItIsSentAndOnlyWhereItIs() async throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("digits.txt"), "0123456789")
+    let files = Counted()
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: temp.path.string!))
+    let etag = (await get(app, "/digits.txt", method: .head)).headers["ETag"]!
+    let unread: (HttpField, HttpMethod, Int)[] = [
+        (HttpField("Accept", "*/*"), .head, 200), (HttpField("Range", "bytes=0-0"), .head, 206), (HttpField("If-None-Match", etag), .get, 304),
+        (HttpField("If-Modified-Since", "Fri, 31 Dec 2100 00:00:00 GMT"), .get, 304), (HttpField("If-Match", "\"other\""), .get, 412),
+        (HttpField("Range", "bytes=10-"), .get, 416),
+    ]
+    for (field, method, status) in unread {
+        let response = await get(app, "/digits.txt", [field], method: method)
+        expect(response.status.code == status && try await response.body.bytes().isEmpty, "\(status)")
+    }
+
+    expect(files.opened.load() == 0 && files.readWhole.load() == 0)
+    let part = await get(app, "/digits.txt", [HttpField("Range", "bytes=3-5")])
+    let (_, offset, count) = part.body.fileRegion!
+    expect(offset == 3 && count == 3 && part.status == .partialContent && part.contentType == "text/plain; charset=utf-8")
+    expect(try await part.body.text() == "345")
+    let whole = await get(app, "/digits.txt")
+    expect(whole.body.fileRegion != none && whole.body.length == 10 && whole.headers["ETag"] == etag && whole.headers["Content-Length"] == "10")
+    expect(try await whole.body.text() == "0123456789")
+    expect(files.opened.load() == 2 && files.readWhole.load() == 0)
+}
+
+// One replaced between its being looked for and opened is answered with the
+// validators and the length of what is sent.
+@test
+fn aFileReplacedMeanwhileIsAnsweredAsItIs() async throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("a.txt"), "old")
+    let files = Counted(before: { path in try! File.write(path, "newer text") })
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: temp.path.string!))
+    let old = (await get(app, "/a.txt", method: .head)).headers["ETag"]!
+    let response = await get(app, "/a.txt")
+    expect(response.headers["Content-Length"] == "10" && response.headers["ETag"] != old && try await response.body.text() == "newer text")
+}

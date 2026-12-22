@@ -5451,9 +5451,8 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 Time is a clock each is given (a test's `TestClock`). Not here: a
 database's own health check (there is no database module: a
 `ClosureHealthCheck` runs its query), `Forwarded` (RFC 7239, only the
-`X-Forwarded-*` fields are read), multipart byte ranges, streaming a large
-file (a file is read whole as it is served), and output-cache stores
-other than memory.
+`X-Forwarded-*` fields are read), multipart byte ranges, and output-cache
+stores other than memory.
 
 ### Authentication and authorization
 

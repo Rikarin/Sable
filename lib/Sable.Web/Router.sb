@@ -2,12 +2,13 @@ module Sable.Web
 
 import Sable.Net
 import Sable.Net.Http
+import Sable.Text
 
 // The router: a trie of the templates' segments. A path is matched segment
 // by segment, a literal before a constrained parameter, a constrained one
 // before one of no constraint, and a catch-all last, going back to try the
 // next when a branch matches no endpoint. Literals are matched whatever
-// their case, parameters' values after percent-decoding.
+// their case, parameters' values after percent-decoding (Router.decoded).
 
 /// A node of the trie: what follows a path's segments so far.
 final class RouteNode {
@@ -59,6 +60,18 @@ final class RouteNode {
 /// assert(router.match(.get, "/orders/latest")!.0.template.text == "/orders/latest")
 /// assert(router.match(.get, "/orders/x")?.0.template.text == none)
 /// assert(router.allowed("/orders/42") == ["GET"])
+/// ```
+///
+/// A parameter's value is its segment percent-decoded, but for an encoded
+/// separator, which is left as it was written: a value has no '/' or '\\'
+/// that its request's path did not show, and a catch-all's tells the segment
+/// `a%2Fb` from the two of `a/b`.
+///
+/// ```sable
+/// let router = Router()
+/// try! router.add(Endpoint(try! RouteTemplate.parse("/items/{name}"), methods: [.get]) { _ in HttpResponse(.ok) })
+/// assert(router.match(.get, "/items/a%20b")!.1["name"] == "a b")
+/// assert(router.match(.get, "/items/..%2F..%2Fx")!.1["name"] == "..%2F..%2Fx")
 /// ```
 public final class Router {
     let root: RouteNode = RouteNode()
@@ -136,6 +149,23 @@ public final class Router {
         return parts
     }
 
+    /// A segment as it is matched and bound: percent-decoded, but for "%2F"
+    /// and "%5C", the separators' own, which stay as they are, for a '/'
+    /// that is encoded is data and none between segments (RFC 3986 §2.2).
+    /// One whose bytes are then not UTF-8 stays encoded as a whole.
+    static fn decoded(_ segment: String) -> String {
+        if !segment.contains("%") {
+            return segment
+        }
+
+        var kept = segment
+        for (separator, encoded) in [("%2F", "%252F"), ("%2f", "%252f"), ("%5C", "%255C"), ("%5c", "%255c")] {
+            kept = kept.replacing(separator, with: encoded)
+        }
+
+        return (try? String.fromUtf8(PercentEncoding.decode(kept))) ?? segment
+    }
+
     /// The endpoint that answers the method at the path, and the values of
     /// its parameters; none if no endpoint has the path and the method.
     public fn match(_ method: HttpMethod, _ path: String) -> (Endpoint, Dictionary<String, String>)? {
@@ -186,14 +216,13 @@ public final class Router {
                 }
             }
         } else {
-            let segment = segments[at]
-            if let next = node.literals[PercentEncoding.decodeText(segment).asciiLowercased()] {
+            let decoded = Router.decoded(segments[at])
+            if let next = node.literals[decoded.asciiLowercased()] {
                 if walk(next, segments, at + 1, &values, visitor) {
                     return true
                 }
             }
 
-            let decoded = PercentEncoding.decodeText(segment)
             for (parameter, next) in node.parameters {
                 if parameter.accepts(decoded) {
                     values[parameter.name] = decoded
@@ -212,7 +241,7 @@ public final class Router {
             var rest: String[] = []
             var i = at
             while i < segments.count {
-                rest.append(PercentEncoding.decodeText(segments[i]))
+                rest.append(Router.decoded(segments[i]))
                 i += 1
             }
 

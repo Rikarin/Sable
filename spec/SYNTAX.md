@@ -2724,6 +2724,13 @@ fn caller() throws(AppError) {
 }
 ```
 
+`try? e` is the value of `e` in an optional, or none if `e` throws. Where `e`
+is of an optional type already, `try? e` is of that type and not of an optional
+of it: `if let line = try? reader.readLine()`, of a `readLine() throws ->
+String?`, binds a `String`, and is not run where there is no line or where
+reading it failed. A program that has to tell those two apart catches the
+error. In a generic function, a `try? e` of an `e: T` is a `T?`.
+
 The clauses are tried in the order they are written, and the first that
 matches takes the error. `catch let e as Base`, and `catch is Base`, take an
 object of `Base` and of any class derived from it, the object itself, as

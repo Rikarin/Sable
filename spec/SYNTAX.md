@@ -716,7 +716,18 @@ the one whose requirements mean the other's, by a protocol that refines it, a
 further requirement or a type a `where` clause names. So `name<T: Dog>(_ t: T)`
 comes before `name<T: Animal>(_ t: T)`, and that before `name<T>(_ t: T)`.
 Where neither means the other, as with `T: Equatable` and `T: Animal`, a value
-that is both makes the call ambiguous (S3008).
+that is both makes the call ambiguous (S3008). A `some P` parameter asks what
+a `T: P` of its own does: `f(_ x: some P)` comes before `f<T>(_ x: T)`, after
+`f(_ x: A)` for an `A`, and beside `f<T: P>(_ x: T)` is ambiguous.
+
+`none` fits a parameter that is an optional and no other: `g(none)` is
+`g(_ x: Int?)` rather than `g(_ x: Int)`, and beside `g(_ x: String?)`
+ambiguous.
+
+These rules choose of functions, methods, initialisers, subscripts and
+operators alike, prefix and postfix ones too: of a `-` in an `extension Box
+where T: FloatingPoint` and one in an `extension Box where T == F64`, `-b` of a
+`Box<F64>` is the second.
 
 Of two that take the same arguments, one with no variadic parameter comes
 before one with, and then the one that leaves fewer parameters to their
@@ -1767,7 +1778,10 @@ exact one wins over a generic one, and two that fit alike are ambiguous
 (S3008). A generic `==` gives `!=`, and a generic `<` the other three, where
 it gives a `Bool`, and a generic operator meets a protocol's requirement as a
 generic method does, one with as many type parameters. A `<` is written apart
-from its type parameters, `operator < <N>(…)`: `<<` is the shift.
+from its type parameters, `operator < <N>(…)`: `<<` is the shift. Of the
+operators an operand's type and those it inherits from have, the one whose
+operands convert least is called, by the rules of overloading (§5); of two
+types' own that fit alike, the left operand's.
 
 An assignment goes from left to right: what its target is made of — the
 object it is in, a subscript's receiver and its indices — is evaluated once,

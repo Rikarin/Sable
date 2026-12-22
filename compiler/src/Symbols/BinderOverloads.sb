@@ -253,6 +253,14 @@ extension Binder {
         }
 
         let node = argument.node
+
+        // 'none' is an optional's, and of the overloads that take one it is
+        // for: 'g(none)' is 'g(_ x: Int?)', not 'g(_ x: Int)' (#1592).
+        if Binder.isNoneSyntax(argument) {
+            let isOpen = type == none || (type?.isError ?? false) || type is TypeParameterSymbol || type is DependentMemberTypeSymbol
+            return !(wanted is OptionalTypeSymbol) && !isOpen
+        }
+
         if let array = ArrayExpressionSyntax.cast(node) {
             // Where an array is wanted, an element its element type cannot
             // be: '[.A(7)]' for a 'P[]' where P has no 'A' (#866).
@@ -1831,9 +1839,28 @@ extension Binder {
                 continue
             }
 
+            // Of two generic ones with more or fewer type parameters, the one
+            // that asks more: 'show<K, V>(_: [K: V])' before 'show<T>(_: T)'.
+            let ownCount = candidate.ownTypeParameters.count
+            let currentCount = current.ownTypeParameters.count
+            if ownCount != currentCount && ownCount > 0 && currentCount > 0,
+                let specific = Binder.asksMore(current, Binder.align(current, labels, arguments.count), candidate, Binder.align(candidate, labels, arguments.count), arguments.count) {
+                if specific === candidate {
+                    best = candidate
+                    bestCost = cost
+                    bestViews = views
+                    bestConversions = converts
+                    ambiguous = false
+                    tied = []
+                }
+
+                continue
+            }
+
             // A concrete overload beats one that had to infer a parameter:
-            // 'both(aPoint)' means the one written for Point.
-            if candidate.typeParameters.count < current.typeParameters.count {
+            // 'both(aPoint)' means the one written for Point. A 'some P'
+            // parameter is one inferred (#1580).
+            if ownCount < currentCount {
                 best = candidate
                 bestCost = cost
                 bestViews = views
@@ -1843,7 +1870,7 @@ extension Binder {
                 continue
             }
 
-            if candidate.typeParameters.count > current.typeParameters.count {
+            if ownCount > currentCount {
                 continue
             }
 
@@ -2117,6 +2144,7 @@ extension Binder {
         rejection = none
         misfit = none
         headerConversions = 0
+        var noneMisfit: String? = none
         let substitution = Binder.combine(outer, infer(candidate, arguments, labels, outer, supertypes: supertypes))
         let parameters = candidate.parameters
 
@@ -2328,7 +2356,7 @@ extension Binder {
                 )
             }
 
-            cost += Conversions.cost(kind)
+            cost += Binder.cost(kind, for: wanted)
 
             // A tuple whose labels are the parameter's costs less than one
             // that gains or loses them: of 'f(_: (a: Int, b: Int))' and
@@ -2348,8 +2376,11 @@ extension Binder {
                 arrayViews += 1
             }
 
-            if let waiting = arguments[i] as? BoundUnboundClosure, isMisshapen(ExpressionSyntax.cast(waiting.syntax), wanted) {
+            if let waiting = arguments[i] as? BoundUnboundClosure, let written = ExpressionSyntax.cast(waiting.syntax), isMisshapen(written, wanted) {
                 cost += Binder.misshapenArgumentCost
+                if Binder.isNoneSyntax(written) {
+                    noneMisfit = noneMisfit ?? "argument \(i + 1) is 'none', and '\(parameter.name)' takes '\(wanted.toDisplayString())'"
+                }
             }
         }
 
@@ -2432,7 +2463,19 @@ extension Binder {
             }
         }
 
+        misfit = misfit ?? noneMisfit
         return cost
+    }
+
+    /// What a conversion to a parameter's type costs a call. A 'some P'
+    /// parameter is a type parameter without a name, which takes its argument
+    /// as it is, and so costs what a 'T: P' does (#1580).
+    static fn cost(_ kind: ConversionKind, for wanted: TypeSymbol) -> Int {
+        if kind == .Existential, let opaque = wanted as? OpaqueTypeSymbol, opaque.origin == none {
+            return 0
+        }
+
+        return Conversions.cost(kind)
     }
 
     /// Said of a call that leaves a parameter without a value: which one its

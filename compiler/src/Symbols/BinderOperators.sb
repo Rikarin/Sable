@@ -31,6 +31,14 @@ struct UserOperator {
     }
 }
 
+/// The operator chosen so far of those that fit, what passing the operands
+/// to it costs, and another that fits as well, if one does.
+struct OperatorChoice {
+    var best: UserOperator? = none
+    var cost: Int = 0
+    var alike: FunctionSymbol? = none
+}
+
 extension Binder {
     // -----------------------------------------------------------------------
     // Assignment
@@ -2134,6 +2142,7 @@ extension Binder {
     /// Looks for a one-operand 'operator' member on the operand's type.
     fn findUserUnaryOperator(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> FunctionSymbol? {
         rivalOperators = none
+        alikeOperators = none
         // '-x' on an x: T where T: SignedNumeric: the protocol's
         // requirement, met by whatever T turns out to be, as a binary
         // operator's is.
@@ -2158,7 +2167,7 @@ extension Binder {
         // requirements hold: '-v' on a SIMD<F32, 4>, from 'extension SIMD
         // where Scalar: SignedNumeric', and not on a SIMD<U8, 4>.
         let members = TypeSubstitution.forType(named)
-        var fit: FunctionSymbol? = none
+        var choice = OperatorChoice()
         for member in named.originalDefinition.members {
             guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
                 continue
@@ -2172,14 +2181,74 @@ extension Binder {
                 continue
             }
 
-            if conversions.hasImplicitConversion(operand, members.apply(function.parameters[0].type)) {
-                if fit.map({ prefers(function, over: $0) }) ?? true {
-                    fit = function
-                }
+            if let cost = passingCost(operand, members.apply(function.parameters[0].type), isLiteral: false) {
+                choose(UserOperator(function, none, none, members), cost, &choice)
             }
         }
 
-        return fit
+        return chosen(choice)?.method
+    }
+
+    /// Weighs an operator that fits the operands against the best before it,
+    /// as a call's overloads are: the one whose operands convert at less
+    /// cost, and of two that take them alike, the one that is more specific
+    /// (moreSpecific) or asks more (asksMore), prefix and postfix operators
+    /// as infix ones (#1615).
+    fn choose(_ found: UserOperator, _ cost: Int, _ choice: inout OperatorChoice) {
+        guard let current = choice.best else {
+            choice.best = found
+            choice.cost = cost
+            return
+        }
+
+        if current.method === found.method {
+            return
+        }
+
+        var better = cost < choice.cost
+        if cost == choice.cost {
+            let slots = found.method.parameters.count == 1 ? [0] : [0, 1]
+            if let specific = Binder.moreSpecific(found.method, current.method, found.owner) ?? Binder.asksMore(found.method, slots, current.method, slots, slots.count) {
+                better = specific === found.method
+            } else if Visibility.areRivals(current.method, found.method) {
+                better = prefers(found.method, over: current.method)
+            } else if Binder.declaringTypeOf(found.method) === Binder.declaringTypeOf(current.method) {
+                // Of two types' own, the left operand's comes first.
+                choice.alike = found.method
+            }
+        }
+
+        if better {
+            choice.best = found
+            choice.cost = cost
+            choice.alike = none
+            rivalOperators = none
+        }
+    }
+
+    /// The operator chosen; one that another fits as well as is noted, for
+    /// what asked to report (reportRivalOperators).
+    fn chosen(_ choice: OperatorChoice) -> UserOperator? {
+        if let best = choice.best, let other = choice.alike {
+            alikeOperators = (best.method, other)
+        }
+
+        return choice.best
+    }
+
+    /// What passing an operand to a parameter costs, as an argument; none
+    /// where it does not fit.
+    fn passingCost(_ operand: TypeSymbol, _ parameter: TypeSymbol, isLiteral: Bool) -> Int? {
+        return conversions.classify(operand, parameter, isLiteral).map({ Binder.cost($0, for: parameter) })
+    }
+
+    /// What both operands cost, passed to an infix operator.
+    fn passingCost(_ left: TypeSymbol, _ leftParameter: TypeSymbol, _ leftLiteral: Bool, _ right: TypeSymbol, _ rightParameter: TypeSymbol, _ rightLiteral: Bool) -> Int? {
+        guard let first = passingCost(left, leftParameter, isLiteral: leftLiteral), let second = passingCost(right, rightParameter, isLiteral: rightLiteral) else {
+            return none
+        }
+
+        return first + second
     }
 
     /// Whether an operator another module's extension gives takes the place
@@ -2204,13 +2273,26 @@ extension Binder {
         return own === function
     }
 
-    /// Reports an operator that two modules the file imports both give.
+    /// Reports an operator that two modules the file imports both give, or
+    /// that fits the operands no better than another (S3008).
     fn reportRivalOperators(_ syntax: SyntaxNode) {
         if let (first, second) = rivalOperators {
             diagnosticBag.add(Visibility.givenTwice(first, second, syntax.span))
         }
 
+        if let (first, second) = alikeOperators {
+            var diagnostic = SableDiagnostic.error(.ERR_AmbiguousOverload, syntax.span, "the use of '\(first.name)' is ambiguous between '\(Binder.signature(first))' and '\(Binder.signature(second))'")
+            for contender in [first, second] {
+                if let there = contender.declaredHere("declared here") {
+                    diagnostic.related.append(there)
+                }
+            }
+
+            diagnosticBag.add(diagnostic)
+        }
+
         rivalOperators = none
+        alikeOperators = none
     }
 
     /// True for a type '==' compares without an operator of its own: the
@@ -2325,6 +2407,8 @@ extension Binder {
     /// the two; 'swapped' when the left operand is passed second, as '>'
     /// passes its operands to '<'.
     fn findUserOperator(_ symbol: String, _ left: TypeSymbol, _ right: TypeSymbol, swapped: Bool = false, leftLiteral: Bool = false, rightLiteral: Bool = false) -> UserOperator? {
+        rivalOperators = none
+        alikeOperators = none
         // 'a < b' on two T: Comparable: the protocol's requirement, met by
         // whatever T turns out to be. 'C.Item' with 'associatedtype Item:
         // Comparable' is the same: its constraints are as good as T's.
@@ -2344,6 +2428,7 @@ extension Binder {
         // Self, rhs: F32) -> Self': the requirement, Self the left operand's
         // type, the other operand converted to what it says.
         if !swapped && Binder.takesRequiredOperators(left) && !Binder.takesRequiredOperators(right) {
+            var choice = OperatorChoice()
             for proto in constraintProtocols(left) {
                 for member in proto.members {
                     guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement) else {
@@ -2361,10 +2446,14 @@ extension Binder {
                         continue
                     }
 
-                    if conversions.hasImplicitConversion(right, second, sourceIsLiteral: rightLiteral) {
-                        return UserOperator(requirement, none, second)
+                    if let cost = passingCost(right, second, isLiteral: rightLiteral) {
+                        choose(UserOperator(requirement, none, second), cost, &choice)
                     }
                 }
+            }
+
+            if let found = chosen(choice) {
+                return found
             }
         }
 
@@ -2372,11 +2461,16 @@ extension Binder {
         // b: Int) -> Int': the existential opened, as a method's receiver
         // is (#1123).
         if !swapped {
+            var choice = OperatorChoice()
             for requirement in existentialOperators(symbol, left) where Binder.opensAsReceiver(requirement) {
                 let second = requirement.parameters[1].type
-                if conversions.hasImplicitConversion(right, second, sourceIsLiteral: rightLiteral) {
-                    return UserOperator(requirement, none, second)
+                if let cost = passingCost(right, second, isLiteral: rightLiteral) {
+                    choose(UserOperator(requirement, none, second), cost, &choice)
                 }
+            }
+
+            if let found = chosen(choice) {
+                return found
             }
         }
 
@@ -2384,11 +2478,8 @@ extension Binder {
         // base class compares two values of a subclass.
         var owners = Binder.operatorOwners(left)
         owners.append(contentsOf: Binder.operatorOwners(right))
+        var declared = OperatorChoice()
         for named in owners {
-            // Of the operators that fit, the first, unless a later one is
-            // more specific: 'extension Tensor where T == F32' over 'where
-            // T: Numeric', as a call's overloads are chosen (MoreSpecific).
-            var fit: UserOperator? = none
             for member in named.originalDefinition.members {
                 guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
                     continue
@@ -2410,7 +2501,7 @@ extension Binder {
                 let second = members.apply(function.parameters[1].type)
                 let leftParameter = swapped ? second : first
                 let rightParameter = swapped ? first : second
-                if !conversions.hasImplicitConversion(left, leftParameter, sourceIsLiteral: leftLiteral) || !conversions.hasImplicitConversion(right, rightParameter, sourceIsLiteral: rightLiteral) {
+                guard let cost = passingCost(left, leftParameter, leftLiteral, right, rightParameter, rightLiteral) else {
                     continue
                 }
 
@@ -2418,22 +2509,17 @@ extension Binder {
                     continue
                 }
 
-                if let current = fit {
-                    if let specific = Binder.moreSpecific(function, current.method) {
-                        if specific === function {
-                            fit = UserOperator(function, leftParameter, rightParameter, members)
-                        }
-                    } else if prefers(function, over: current.method) {
-                        fit = UserOperator(function, leftParameter, rightParameter, members)
-                    }
-                } else {
-                    fit = UserOperator(function, leftParameter, rightParameter, members)
-                }
+                choose(UserOperator(function, leftParameter, rightParameter, members), cost, &declared)
             }
 
-            if let found = fit {
-                return found
+            // Nothing fits better than what takes both as they are.
+            if declared.best != none && declared.cost == 0 {
+                break
             }
+        }
+
+        if let found = chosen(declared) {
+            return found
         }
 
         // An operator an array extension declares: 'xs < ys' on two arrays
@@ -2445,6 +2531,7 @@ extension Binder {
                     continue
                 }
 
+                var choice = OperatorChoice()
                 for member in found.members {
                     guard let function = member as? FunctionSymbol, Binder.isInfixOperator(function), !function.isGenericOperator else {
                         continue
@@ -2454,9 +2541,13 @@ extension Binder {
                     let second = found.substitution.apply(function.parameters[1].type)
                     let leftParameter = swapped ? second : first
                     let rightParameter = swapped ? first : second
-                    if conversions.hasImplicitConversion(left, leftParameter, sourceIsLiteral: leftLiteral) && conversions.hasImplicitConversion(right, rightParameter, sourceIsLiteral: rightLiteral) {
-                        return UserOperator(function, leftParameter, rightParameter, found.substitution)
+                    if let cost = passingCost(left, leftParameter, leftLiteral, right, rightParameter, rightLiteral) {
+                        choose(UserOperator(function, leftParameter, rightParameter, found.substitution), cost, &choice)
                     }
+                }
+
+                if let best = chosen(choice) {
+                    return best
                 }
             }
         }
@@ -2464,6 +2555,7 @@ extension Binder {
         // An operator a protocol's extension gives every conformer, on two
         // of one conforming type: 'a &+ b' on two Ints is FixedWidthInteger's.
         if let conformer = left as? NamedTypeSymbol, conformer.typeKind != .Protocol, left.equals(right) {
+            var choice = OperatorChoice()
             for proto in protocolsConformedToBy(conformer) {
                 for member in proto.members {
                     guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol, !given.isGenericOperator, reaches(given) else {
@@ -2487,10 +2579,12 @@ extension Binder {
                     // Where it has the conformance, and not only under a
                     // condition it does not meet.
                     if allSelf && Conversions.satisfies(conformer, proto, conversions.equivalence) {
-                        return UserOperator(given, conformer, conformer)
+                        choose(UserOperator(given, conformer, conformer), 0, &choice)
                     }
                 }
             }
+
+            return chosen(choice)
         }
 
         return none

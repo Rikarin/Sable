@@ -18,15 +18,13 @@ extension Binder {
             return throwing
         }
 
-        let firstFits = Binder.takesWhat(first, firstSlots, second, secondSlots, arguments.count)
-        let secondFits = Binder.takesWhat(second, secondSlots, first, firstSlots, arguments.count)
-        if firstFits != secondFits {
-            return firstFits ? second : first
+        if let asking = Binder.asksMore(first, firstSlots, second, secondSlots, arguments.count) {
+            return asking
         }
 
         // Two that take the same: 'f(_ x: Int)' before 'f(_ xs: Int...)' and
         // before 'f(_ x: Int, _ y: Int = 0)'.
-        if !firstFits {
+        if !Binder.takesWhat(first, firstSlots, second, secondSlots, arguments.count) {
             return none
         }
 
@@ -37,6 +35,16 @@ extension Binder {
 
         let left = Binder.leftToDefaults(first, firstSlots) - Binder.leftToDefaults(second, secondSlots)
         return left == 0 ? none : left < 0 ? first : second
+    }
+
+    /// Of two functions or operators whose arguments match alike, the one
+    /// that asks more of them: the one whose parameters the other could take
+    /// too, whatever they are given. None where each could take the other's,
+    /// or neither.
+    static fn asksMore(_ first: FunctionSymbol, _ firstSlots: Int[], _ second: FunctionSymbol, _ secondSlots: Int[], _ count: Int) -> FunctionSymbol? {
+        let firstTakes = Binder.takesWhat(first, firstSlots, second, secondSlots, count)
+        let secondTakes = Binder.takesWhat(second, secondSlots, first, firstSlots, count)
+        return firstTakes == secondTakes ? none : firstTakes ? second : first
     }
 
     /// How many parameters a call passes nothing for.
@@ -124,37 +132,51 @@ extension Binder {
     static fn takesWhat(_ general: FunctionSymbol, _ generalSlots: Int[], _ special: FunctionSymbol, _ specialSlots: Int[], _ count: Int) -> Bool {
         var types: (wanted: TypeSymbol, given: TypeSymbol)[] = []
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        let open = general.ownTypeParameters
         for i in 0..<count {
             guard let wanted = Binder.parameterFor(general, generalSlots, i), let given = Binder.parameterFor(special, specialSlots, i) else {
                 return false
             }
 
-            let each = (wanted: Binder.elementTaken(wanted), given: Binder.elementTaken(given))
+            // A 'some P' is the type parameter it stands for.
+            var taken = Binder.elementTaken(wanted)
+            if let opaque = taken as? OpaqueTypeSymbol, let standing = general.standing(for: opaque) {
+                taken = standing
+            }
+
+            let each = (wanted: taken, given: Binder.elementTaken(given))
             types.append(each)
-            if !general.typeParameters.isEmpty && !TypeSubstitution.unify(each.wanted, each.given, general.typeParameters, &map) {
+            if !open.isEmpty && !TypeSubstitution.unify(each.wanted, each.given, open, &map) {
                 return false
             }
         }
 
+        // The same type as 'special' knows it: a 'Box<T>' is the 'Box<F64>'
+        // of an 'extension Box where T == F64'.
         let substitution = TypeSubstitution(map)
+        let known = TypeEquivalence.forSymbol(special)
         for each in types {
-            if !substitution.apply(each.wanted).equals(each.given) {
+            let wanted = substitution.apply(each.wanted)
+            if !wanted.equals(each.given) && !known.areSame(wanted, each.given) {
                 return false
             }
         }
 
-        let known = TypeEquivalence.forSymbol(special)
         let meets = { (type: TypeSymbol, constraint: TypeSymbol) in
             Conversions.satisfies(known.canonical(substitution.apply(type)), substitution.apply(constraint), known)
         }
 
-        for parameter in general.typeParameters {
+        for parameter in open {
             guard let given = map[parameter] else {
                 if !parameter.constraints.isEmpty {
                     return false
                 }
 
                 continue
+            }
+
+            if let opaque = parameter.opaqueParameter, !Conversions.satisfies(known.canonical(given), opaque.constraint, known) || !Conversions.meetsArguments(known.canonical(given), opaque, known) {
+                return false
             }
 
             if !parameter.allowsNoncopyable && Copyability.isNoncopyable(given) || !parameter.constraints.allSatisfy({ meets(parameter, $0) }) {

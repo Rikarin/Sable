@@ -83,12 +83,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     let counts: OtlpCounts
     let worker: Task<Void>
 
-    // Sent true once the worker has sent its last.
-    let ended: Oneshot<Bool>
-
-    // Whether the oneshot is sent true, waited for so long on the clock at
-    // most.
-    let within: async (Duration, Oneshot<Bool>) -> Bool
+    // Whether the worker ended, and whether what is queued was sent, within
+    // so long on the clock.
+    let endedWithin: async (Duration) -> Bool
+    let flushedWithin: async (Duration) -> Bool
     let pendingLogs: Mutex<LogRecord[]> = Mutex([])
     let deltas: MetricDeltas
     let start: Int
@@ -127,7 +125,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.logLimits = logLimits
         start = Runtime.wallClockNanoseconds()
         deltas = MetricDeltas(start: start)
-        let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize, fullMode: .DropWrite)
+        let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize)
         let counts = OtlpCounts()
         let client = HttpClient(RetryHandler(pipeline, clock: clock, policy: retry), timeout: timeout, clock: clock)
         let began = clock.now()
@@ -136,12 +134,15 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
             GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), timeout, grpcRetry,
             elapsed: { clock.now().durationSince(began) }, sleep: { delay in try await clock.sleep(for: delay) }
         )
-        within = { limit, told in
-            (try? await withTimeout(limit, clock: clock) { (await told.receive()) ?? false }) ?? false
+        let ended = Oneshot<Bool>()
+        endedWithin = { limit in
+            (try? await withTimeout(limit, clock: clock) { (await ended.receive()) ?? false }) ?? false
         }
 
-        let ended = Oneshot<Bool>()
-        self.ended = ended
+        flushedWithin = { limit in
+            (try? await withTimeout(limit, clock: clock) { await OtlpExporter.flushed(queue) }) ?? false
+        }
+
         self.pipeline = pipeline
         self.queue = queue
         self.counts = counts
@@ -381,16 +382,22 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     @discardable
     public fn forceFlush(timeout: Duration? = Duration.seconds(30)) async -> Bool {
         flush()
+        guard let limit = timeout else {
+            return await OtlpExporter.flushed(queue)
+        }
+
+        return await flushedWithin(limit)
+    }
+
+    // Whether all that is queued now was sent, or given up on. A full queue
+    // is waited for, so that what is queued is never taken for sent.
+    static fn flushed(_ queue: Channel<OtlpDelivery>) async -> Bool {
         let done = Oneshot<Bool>()
         if await queue.send(.Flush(done)) != .Sent {
             return false
         }
 
-        guard let limit = timeout else {
-            return (await done.receive()) ?? false
-        }
-
-        return await within(limit, done)
+        return (await done.receive()) ?? false
     }
 
     /// Everything given so far sent, the exporter's task ended, and its
@@ -409,7 +416,7 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         queue.close()
         if let limit = timeout {
             // On a task of its own: in one cancelled, the time is as long.
-            if !(await Task.detached { await self.within(limit, self.ended) }.value) {
+            if !(await Task.detached { await self.endedWithin(limit) }.value) {
                 worker.cancel()
             }
         }

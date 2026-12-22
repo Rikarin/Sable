@@ -3996,7 +3996,8 @@ archive's `package.sb`, evaluated, is the package and version its entry claims.
 registry token` issues its tokens (only their hashes are kept). It listens at
 the address of its `--listen` URL and no other, `http://127.0.0.1:8742/` where
 there is none: `http://[::1]:<port>/`, `localhost` for loopback, another
-address of the machine's, or every one it has for `0.0.0.0` and `[::]` alone.
+address of the machine's, or every one it has for `[::]` alone, and every IPv4
+one for `0.0.0.0`.
 A path in the URL is one it serves under; a host's name is refused.
 
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for

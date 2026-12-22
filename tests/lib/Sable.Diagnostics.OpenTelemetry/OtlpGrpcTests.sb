@@ -218,6 +218,36 @@ fn aFlushEndsByItsTimeout() async throws {
     await collector.stop()
 }
 
+// A flush of a full queue waits for room, where it gave up at once and said
+// that nothing was sent (#1645).
+@test(timeout: .minutes(1))
+fn aFlushWaitsForAFullQueue() async throws {
+    let collector = await GrpcCollector.start(statuses: [exhausted(9, 0)])
+    let clock = TestClock()
+    let exporter = OtlpExporter(endpoint: collector.endpoint, exportProtocol: .Grpc, resource: resource, maxQueueSize: 1, pipeline: directHandler(), clock: clock)
+    exporter.export([span("a")])
+    try await clock.waitForSleepers(1)
+    // The first is taken from the queue and waits to be sent again; the
+    // second fills the queue, and the third is dropped.
+    exporter.export([span("b")])
+    exporter.export([span("c")])
+    expect(exporter.dropped == 1)
+    let late = Task.spawn { await exporter.forceFlush(timeout: .seconds(2)) }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(2))
+    expect(!(await late.value))
+    expect(exporter.exported == 0)
+    let inTime = Task.spawn { await exporter.forceFlush(timeout: .seconds(20)) }
+    let unlimited = Task.spawn { await exporter.forceFlush(timeout: none) }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(7))
+    expect(await inTime.value && await unlimited.value)
+    expect(exporter.exported == 2 && exporter.failed == 0 && exporter.dropped == 1)
+    await exporter.shutdown()
+    await collector.stop()
+    expect(collector.calls.count == 3)
+}
+
 @test(arguments: [false, true])
 fn aShutdownEndsByItsTimeout(_ cancelled: Bool) async throws {
     let collector = await GrpcCollector.start(statuses: [exhausted(9, 0)])

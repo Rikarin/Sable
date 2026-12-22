@@ -388,6 +388,43 @@ fn urlsOfConfigurationAreEndpoints() throws {
     }
 }
 
+// Whether a request to the application at the address is answered.
+fn answers(_ app: WebApplication, _ address: String) async -> Bool {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    let connections = HttpClientHandler(options: options)
+    let text = try? await HttpClient(connections).getText("http://\(address):\(app.ports[0])/")
+    connections.closeConnections()
+    return text == "here"
+}
+
+// What each form of every address listens on: ASP.NET Core's "0.0.0.0" is
+// IPv4's alone, and "[::]", "*" and "+" are both's (#1645).
+@test(arguments: [("0.0.0.0", "0.0.0.0", false), ("[::]", "[::]", true), ("[0:0::0]", "[::]", true), ("*", "[::]", true), ("+", "[::]", true)])
+fn everyAddressIsOfTheFamiliesItsFormSays(_ host: String, _ at: String, _ both: Bool) async throws {
+    let endpoint = try WebApplicationBuilder.endpoints("http://\(host):8080")[0]
+    expect("\(endpoint.address)" == at + ":8080" && endpoint.dualStack == both)
+    try skip(if: Platform.os == "wasi", "WASI's sockets have no dual stack")
+    let six = try? TcpListener.bind(SocketAddress(.v6Loopback, port: 0))
+    try skip(if: six == none, "this machine has no IPv6")
+    six?.close()
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    builder.host.configuration.addValues(["Urls": "http://\(host):0"])
+    let app = try await builder.build()
+    app.get("/") { () in "here" }
+    let answered = Promise<Bool[], Never>()
+    _ = app.host!.lifetime.started.register {
+        _ = Task.detached {
+            answered.succeed([await answers(app, "127.0.0.1"), await answers(app, "[::1]")])
+            app.stop()
+        }
+    }
+
+    try await app.run()
+    assertEqual(await answered.value(), [true, both])
+}
+
 @test(arguments: [
     ("https://127.0.0.1:5001", "has no certificate to be served by"), ("http://myhost:8080", "is not an IP address"), ("127.0.0.1:9000", "is not a URL"),
     ("ftp://127.0.0.1", "does not begin with 'http://'"), ("http://bad host", "is not a URL"), ("http://127.0.0.1/app", "has more than a host and a port"),

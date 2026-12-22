@@ -1,0 +1,211 @@
+module Sable.Crypto.X509
+
+import Sable.Serialize.Asn1
+import Sable.Text
+
+extension DistinguishedName {
+    /// The name of a text as RFC 4514 has it, the narrowest part first:
+    /// what `format` writes. A kind of part is one of the letters of
+    /// `ObjectIdentifier`'s names of them, in any case (CN, C, L, ST, STREET,
+    /// O, OU, DC, UID, serialNumber, emailAddress), or an object identifier's
+    /// numbers. A value is text, in which `"+,;<>\` and a space or a `#` at
+    /// an end stand after a `\`, and any byte of UTF-8 may be a `\` and two
+    /// hexadecimal digits; or a `#` and a value's DER in hexadecimal. Parts
+    /// joined by `+` are of one set. Spaces around `,`, `+` and `=` are
+    /// passed over, as many write them. An empty text is the empty name.
+    ///
+    /// ```sable
+    /// let name = try! DistinguishedName.parse("CN=Lu\\C4\\8Di\\C4\\87 + UID=7, DC=example, DC=net")
+    /// assert(name.first(.commonName) == "Lu\u{10D}i\u{107}" && name.parts.count == 3)
+    /// assert(name.all(.domainComponent) == ["net", "example"])
+    /// assert((try? DistinguishedName.parse("CN=a,b")) == none)
+    /// ```
+    public static fn parse(_ text: String) throws(CertificateError) -> DistinguishedName {
+        var parser = NameParser(text.utf8Bytes())
+        return DistinguishedName(parts: try parser.name())
+    }
+}
+
+/// Reads RFC 4514's text of a name, a byte at a time.
+struct NameParser {
+    let bytes: U8[]
+    var at = 0
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    var isAtEnd: Bool => at == bytes.count
+
+    fn malformed(_ reason: String) -> CertificateError {
+        return .Malformed(reason: "not a name: \(reason) at byte \(at)")
+    }
+
+    mutating fn skipSpaces() {
+        while at < bytes.count && bytes[at] == 0x20 {
+            at += 1
+        }
+    }
+
+    /// The parts, the widest first.
+    mutating fn name() throws(CertificateError) -> NameAttribute[][] {
+        var parts: NameAttribute[][] = []
+        self.skipSpaces()
+        if isAtEnd {
+            return parts
+        }
+
+        while true {
+            var part: NameAttribute[] = []
+            while true {
+                part.append(try self.attribute())
+                if isAtEnd || bytes[at] != 0x2B {
+                    break
+                }
+
+                at += 1
+            }
+
+            parts.append(part)
+            if isAtEnd {
+                return NameAttribute[][](parts.reversed())
+            }
+
+            // A value ends at a ',' where it ends at no '+'.
+            at += 1
+        }
+    }
+
+    mutating fn attribute() throws(CertificateError) -> NameAttribute {
+        self.skipSpaces()
+        let start = at
+        while at < bytes.count && (bytes[at] == 0x2E || bytes[at] == 0x2D || NameParser.isAlphanumeric(bytes[at])) {
+            at += 1
+        }
+
+        let written = String.fromUtf8Lossy(bytes[start..<at])
+        self.skipSpaces()
+        if !written.isEmpty && (isAtEnd || bytes[at] != 0x3D) {
+            throw self.malformed("no '=' after '\(written)'")
+        }
+
+        let type = try self.type(written)
+        at += 1
+        self.skipSpaces()
+        if !isAtEnd && bytes[at] == 0x23 {
+            at += 1
+            return try self.encoded(type)
+        }
+
+        let text = try self.value()
+        do {
+            return try NameAttribute(type, checking: text)
+        } catch {
+            throw .Malformed(reason: "not a name: '\(text)' as \(written): \(error.description())")
+        }
+    }
+
+    static fn isAlphanumeric(_ byte: U8) -> Bool {
+        return (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+    }
+
+    fn type(_ written: String) throws(CertificateError) -> ObjectIdentifier {
+        if written.isEmpty {
+            throw self.malformed("no kind of part")
+        }
+
+        let lower = written.lowercased()
+        var i = 0
+        while i < nameLetters.count {
+            if nameLetters[i].lowercased() == lower {
+                return nameTypes[i]
+            }
+
+            i += 1
+        }
+
+        guard let identifier = try? ObjectIdentifier.parse(written) else {
+            throw self.malformed("a kind of part that is not known, '\(written)',")
+        }
+
+        return identifier
+    }
+
+    /// A value in DER, in hexadecimal, its '#' read.
+    mutating fn encoded(_ type: ObjectIdentifier) throws(CertificateError) -> NameAttribute {
+        let start = at
+        while at < bytes.count && NameParser.isAlphanumeric(bytes[at]) {
+            at += 1
+        }
+
+        guard let der = try? Hex.decode(String.fromUtf8Lossy(bytes[start..<at])) else {
+            throw self.malformed("a '#' without hexadecimal digits after it")
+        }
+
+        self.skipSpaces()
+        if !isAtEnd && bytes[at] != 0x2C && bytes[at] != 0x2B {
+            throw self.malformed("more after a value")
+        }
+
+        do {
+            var reader = AsnReader(der, rules: .Der)
+            let text = try DistinguishedName.readText(&reader)
+            try reader.finish()
+            return NameAttribute(type, encoded: der, text: text)
+        } catch {
+            throw .Malformed(reason: "not a name: a value that is not DER: \(error.description())")
+        }
+    }
+
+    /// A value's text, up to a ',' or a '+' that is not escaped, without the
+    /// spaces around it that are not.
+    mutating fn value() throws(CertificateError) -> String {
+        var text: U8[] = []
+        // How much of the text there is up to its last byte that is no space,
+        // or an escaped one.
+        var kept = 0
+        while at < bytes.count && bytes[at] != 0x2C && bytes[at] != 0x2B {
+            let c = bytes[at]
+            if c == 0x5C {
+                text.append(try self.escaped())
+                kept = text.count
+                continue
+            }
+
+            if c == 0 || DistinguishedName.special.contains(c) {
+                throw self.malformed("a character that needs a '\\' before it")
+            }
+
+            text.append(c)
+            at += 1
+            if c != 0x20 {
+                kept = text.count
+            }
+        }
+
+        guard let read = try? String.fromUtf8(text[..<kept]) else {
+            throw self.malformed("a value that is not UTF-8")
+        }
+
+        return read
+    }
+
+    /// What a '\' and what is after it stand for.
+    mutating fn escaped() throws(CertificateError) -> U8 {
+        if at + 1 < bytes.count {
+            let next = bytes[at + 1]
+            // Those, and ' ', '#' and '='.
+            if DistinguishedName.special.contains(next) || next == 0x20 || next == 0x23 || next == 0x3D {
+                at += 2
+                return next
+            }
+
+            if at + 2 < bytes.count, let pair = try? Hex.decode(String.fromUtf8Lossy(bytes[at + 1..<at + 3])) {
+                at += 3
+                return pair[0]
+            }
+        }
+
+        throw self.malformed("a '\\' before nothing it stands before")
+    }
+}

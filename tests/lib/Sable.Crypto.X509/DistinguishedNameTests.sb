@@ -1,0 +1,129 @@
+module DistinguishedNameTests
+
+// Names from text and back (Sable.Crypto.X509): RFC 4514's examples, what
+// other tools write, and what is no name. Run with tools/stdlib-coverage.sh
+// Sable.Crypto.X509.
+
+import Sable.Crypto.X509
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Text
+
+// RFC 4514 §4's examples, and their parts, the widest first.
+let examples: (String, String[])[] = [
+    ("UID=jsmith,DC=example,DC=net", ["DC|net", "DC|example", "UID|jsmith"]),
+    ("OU=Sales+CN=J.  Smith,DC=example,DC=net", ["DC|net", "DC|example", "OU|Sales+CN|J.  Smith"]),
+    ("CN=James \\\"Jim\\\" Smith\\, III,DC=example,DC=net", ["DC|net", "DC|example", "CN|James \"Jim\" Smith, III"]),
+    ("CN=Before\\0dAfter,DC=example,DC=net", ["DC|net", "DC|example", "CN|Before\rAfter"]),
+    ("1.3.6.1.4.1.1466.0=#04024869", ["1.3.6.1.4.1.1466.0|none"]),
+    ("CN=Lu\\C4\\8Di\\C4\\87", ["CN|Lu\u{10D}i\u{107}"]),
+]
+
+let letters: (ObjectIdentifier, String)[] = [
+    (.commonName, "CN"), (.serialNumber, "serialNumber"), (.countryName, "C"), (.localityName, "L"), (.stateOrProvinceName, "ST"),
+    (.streetAddress, "STREET"), (.organizationName, "O"), (.organizationalUnitName, "OU"), (.domainComponent, "DC"),
+    (.emailAddress, "emailAddress"), (.userId, "UID"),
+]
+
+fn shown(_ name: DistinguishedName) -> String[] {
+    return name.parts.map { (part) in
+        part.map { (each) in
+            let kind = letters.first(where: { $0.0 == each.type })?.1 ?? "\(each.type)"
+            return kind + "|" + (each.text ?? "none")
+        }.joined(separator: "+")
+    }
+}
+
+@test(arguments: examples)
+fn theRfcsExamplesAreRead(_ text: String, _ parts: String[]) throws {
+    let name = try DistinguishedName.parse(text)
+    expect(shown(name) == parts)
+    // What is written reads as the same.
+    expect(try DistinguishedName.parse("\(name)").der == name.der)
+}
+
+@test
+fn everyKindOfPartIsNamedInAnyCase() throws {
+    for (type, written) in letters {
+        for text in [written, written.lowercased(), written.uppercased(), "\(type)"] {
+            let name = try DistinguishedName.parse(text + "=x")
+            expect(name.parts == [[NameAttribute(type, "x")]], "\(text)")
+            assertEqual("\(name)", written + "=x")
+        }
+    }
+}
+
+// As OpenSSL and .NET show names: spaces around what parts them.
+@test
+fn spacesAroundPartsArePassedOver() throws {
+    let name = DistinguishedName([NameAttribute(.countryName, "CH"), NameAttribute(.organizationName, "Example  Ltd"), NameAttribute(.commonName, "a b")])
+    expect(try DistinguishedName.parse(" CN = a b , O=Example  Ltd,  C =CH  ").der == name.der)
+    expect(try DistinguishedName.parse("CN=\\ a\\ \\  ,O=\\20b").parts == [[NameAttribute(.organizationName, " b")], [NameAttribute(.commonName, " a  ")]])
+    expect(try DistinguishedName.parse("CN=\\ a\\ \\  ").first(.commonName) == " a  ")
+    expect(try DistinguishedName.parse("").isEmpty && DistinguishedName.parse("   ").isEmpty)
+    expect(try DistinguishedName.parse("CN=").first(.commonName) == "" && DistinguishedName.parse("CN=,O=a").parts.count == 2)
+}
+
+@test
+fn aValueInDerIsReadAsItIs() throws {
+    let name = try DistinguishedName.parse("CN=#1301 61".replacing(" ", with: "") + ",1.2.3=#0C0178 + O=b")
+    expect(name.parts[1] == [NameAttribute(.commonName, "a")] && name.parts[1][0].encoded == [0x13, 1, 0x61])
+    expect(name.first(ObjectIdentifier([1, 2, 3])) == "x" && name.parts[0].count == 2)
+}
+
+let refused: (String, String)[] = [
+    ("CN", "no '=' after 'CN' at byte 2"),
+    ("CN=a,b", "no '=' after 'b' at byte 6"),
+    ("CN=a,", "no kind of part at byte 5"),
+    (",CN=a", "no kind of part at byte 0"),
+    ("CN=a,,O=b", "no kind of part at byte 5"),
+    ("CN=a+", "no kind of part at byte 5"),
+    ("=a", "no kind of part at byte 0"),
+    ("XY=a", "a kind of part that is not known, 'XY', at byte 2"),
+    ("OID.2.5.4.3=a", "a kind of part that is not known, 'OID.2.5.4.3', at byte 11"),
+    ("CN=a;O=b", "a character that needs a '\\' before it at byte 4"),
+    ("CN=\"a\"", "a character that needs a '\\' before it at byte 3"),
+    ("CN=a\u{0}", "a character that needs a '\\' before it at byte 4"),
+    ("CN=a\\", "a '\\' before nothing it stands before at byte 4"),
+    ("CN=\\zz", "a '\\' before nothing it stands before at byte 3"),
+    ("CN=\\4", "a '\\' before nothing it stands before at byte 3"),
+    ("CN=\\FF", "a value that is not UTF-8 at byte 6"),
+    ("CN=#0c017", "a '#' without hexadecimal digits after it at byte 9"),
+    ("CN=#0c0178 x", "more after a value at byte 11"),
+]
+
+@test(arguments: refused)
+fn whatIsNoNameIsRefused(_ text: String, _ reason: String) {
+    expectThrows(CertificateError.Malformed(reason: "not a name: " + reason)) { _ = try DistinguishedName.parse(text) }
+}
+
+@test(arguments: ["CN=#", "CN=#0c05", "CN=#0c01780500", "C=\u{E9}", "serialNumber=a_b", "2=a", "3.1.2=a", "1..2=a"])
+fn valuesOfNoKindAreRefused(_ text: String) {
+    expectThrows { _ = try DistinguishedName.parse(text) }
+}
+
+// Whatever a value is, what is written of it reads as it.
+@test
+fn whatIsWrittenIsRead() {
+    let characters = Gen.element(of: Char[]("ab ,+\"\\<>;=#\u{0}\n\u{7F}\u{E9}\u{301}\u{1F600}"))
+    let values = Gen.string(of: characters, count: 0...8)
+    forAll(values, values, Gen.element(of: letters.map { $0.0 }.filter { $0 != .countryName && $0 != .serialNumber }), cases: 500) { one, two, type in
+        let name = DistinguishedName([NameAttribute(type, one), NameAttribute(.commonName, two)])
+        expect((try? DistinguishedName.parse("\(name)"))?.der == name.der, "\(name)")
+    }
+
+    // A comma with a mark on it is one character, and is escaped still.
+    assertEqual("\(DistinguishedName(commonName: "a,\u{301}O=b"))", "CN=a\\,\u{301}O=b")
+    assertEqual("\(DistinguishedName(commonName: " \n\u{0} "))", "CN=\\ \\0a\\00\\ ")
+}
+
+// Any text is a name or is refused, and never traps.
+@test
+fn anyTextIsReadOrRefused() {
+    let characters = Gen.element(of: Char[]("CNOU=,+#\\ 0123.4aF\"\u{E9}\u{0}"))
+    forAll(Gen.string(of: characters, count: 0...24), cases: 3000) { text in
+        if let name = try? DistinguishedName.parse(text) {
+            expect((try? DistinguishedName.parse("\(name)")) == name, "\(text)")
+        }
+    }
+}

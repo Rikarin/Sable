@@ -2716,7 +2716,9 @@ replacement:)`, and `scaled(3) { … }` for `scaled(_ x: Int, scale: Int = 2,
 by f: …)`. It passes over one with a default that does take a function, too,
 where the next parameter without a default takes one and would be left with
 nothing (SE-0286): `act("a") { … }` for `act(_ name: String, when: (() ->
-Bool)? = none, _ run: () -> Void)` is `run`. A parameter named by the label of
+Bool)? = none, _ run: () -> Void)` is `run`. A variadic parameter, whose
+elements may be none, is passed over by the same two rules: `total(1, 2)
+{ … }` for `total(_ xs: Int..., by f: …)`. A parameter named by the label of
 a closure after it ends the search. In the parentheses an argument still needs
 its parameter's label.
 

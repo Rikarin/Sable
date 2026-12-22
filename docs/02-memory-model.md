@@ -186,14 +186,18 @@ each of its functions in words: `gives:N`, the parameters its result may be
 rooted in (`gives:-1`, what a closure it gives back captured); `keeps:N`,
 the closures it keeps past the call (`keeps:-1`, a closure's body that keeps
 what it captured); `fills:N`, the caller's variables it may put what the
-heap holds in; and, in a build that promotes to the stack, `borrows:N`, the
-parameters no reference given in which outlives the call. A function whose
+heap holds in; in a build that promotes to the stack, `borrows:N`, the
+parameters no reference given in which outlives the call; and `reads:N:…`,
+the fields and entries, of plain bits all, that are everything it reads of a
+struct or an inline array it is lent (#1260). A function whose
 words name no parameter gives back none and keeps no closure, but each of
 its parameters not named by `borrows:` may escape. The units
 lowered after it take a direct call to it as these words say, as the whole
 program would its body: root inference checks the call against them, and
 stack promotion makes in the caller's frame an object given only in
-borrowed parameters. A function another unit calls with no summary — one
+borrowed parameters, and an array's element lent after a call that may have
+changed the array is copied, before that call, only in the parts read (docs/05
+§5.4). A function another unit calls with no summary — one
 not lowered yet — is taken at its worst: its result rooted in every
 reference given, every closure kept, every parameter escaping. So is a
 method called through its class's table or a protocol's witness, in a unit

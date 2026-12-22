@@ -571,7 +571,8 @@ profile points at.
 One gap is open in 0.18.0, and a workaround for it is still right where a
 benchmark shows it: a large struct bound with `let` from an object's array is
 copied whole where all of it is lent to a function the compiler does not
-inline, after a call that may have changed the array
+inline, which reads more of it than plain fields or lends it on, after a call
+that may have changed the array
 ([#1061](https://github.com/Rikarin/Sable/issues/1061)). Pass the fields, or
 make that call first.
 

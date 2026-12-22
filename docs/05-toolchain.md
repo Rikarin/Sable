@@ -2074,7 +2074,8 @@ cache entry) each unit writes a summary of each of its functions, in the
 words docs/02 §2.2 lists — which parameters a result is rooted in, which
 closures are kept past the call, which of the caller's variables what the
 heap holds may be put in, and, where stack promotion runs, which parameters
-it only borrows — and the units lowered after it check their direct calls
+it only borrows and which plain parts it reads of one laid out in place
+(#1260) — and the units lowered after it check their direct calls
 against that, and make in the frame an object given only to borrowed
 parameters, rather than assume the worst of a body they do not see. A call
 through a class's table or a witness is taken at the worst, as the whole
@@ -2251,7 +2252,7 @@ rather than a protocol's default) those writing the name;
 `tests/compiler/packages/front-end-reach-tests.sb` has a case of each.
 
 **#996's summaries in the fingerprint.** What a function does with the
-references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, docs/02
+references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, `reads:`, docs/02
 §2.2) is a result of lowering, not of the source, so it cannot be in the
 `.sbi` or a print worked out before anything is lowered. A unit's record is
 therefore made after the unit is lowered, and a name's fingerprint in it

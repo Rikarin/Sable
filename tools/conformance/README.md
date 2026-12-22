@@ -77,7 +77,9 @@ https://sparse.tamu.edu (each archive checked against its SHA-256, only its
 `.mtx` taken out) and `sparse/run.py` solves each with the solvers listed for
 it — direct, Krylov, least squares, LOBPCG — and with dense Gaussian
 elimination, and compares (its head says how closely). The `sparse.yml`
-workflow runs both every night.
+workflow runs both every night, and keeps the matrices between runs. A
+download that is refused or not reached exits with 75 and is an error of its
+own in the run ("The matrices could not be downloaded"), not a failed check.
 
 ## geometry: System.Numerics
 

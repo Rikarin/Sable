@@ -4,6 +4,7 @@ module HttpBodyTests
 // with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Net.Http
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net.Http
 import Sable.Testing
@@ -82,6 +83,37 @@ fn aStreamsBodyIsReadWholeIntoItsOwnRoomOrPassedOver() async throws {
     let passed = try await piped(bytes)
     try await passed.discard()
     expect((try await passed.read(upTo: 10)).isEmpty)
+}
+
+// #1520: the length is what the other end says, not what there is.
+@test(arguments: [1 << 20, (1 << 20) + 1, 4_000_000_000_000, Int.max])
+fn aLengthClaimedMakesNoRoomForItself(_ claimed: Int) async throws {
+    expect(try await (try await piped([1, 2, 3], length: claimed)).bytes() == [1, 2, 3])
+    let read = try await piped([1, 2, 3], length: claimed)
+    _ = try await read.read(upTo: 1)
+    expect(try await read.text() == "\u{2}\u{3}", "what is left of it")
+    let long = try await piped([1, 2, 3], length: claimed)
+    await expectThrows(saying: "the body is longer than 1000 bytes") { _ = try await long.bytes(limit: 1000) }
+}
+
+@test
+fn aBodyLongerThanTheFirstRoomIsReadWhole() async throws {
+    var bytes: U8[] = []
+    for i in 0..<5_000_000 {
+        bytes.append(U8(i * 11 % 251))
+    }
+
+    for count in [(1 << 20) - 1, 1 << 20, (1 << 20) + 1, 2 << 20, 5_000_000] {
+        let part = bytes[0..<count].toArray()
+        let pipe = Pipe()
+        let writing = Task.spawn {
+            try? await pipe.writer.write(part)
+            await pipe.writer.complete()
+        }
+
+        expect(try await HttpBody(stream: pipe.reader, length: count).bytes() == part, "\(count) bytes")
+        await writing.value
+    }
 }
 
 @test

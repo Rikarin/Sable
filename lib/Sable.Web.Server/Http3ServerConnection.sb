@@ -451,10 +451,7 @@ final class Http3ServerConnection: ServerConnection {
             return
         }
 
-        var declared: Int? = none
-        if let text = given["content-length"] {
-            declared = try? Int.parse(text)
-        }
+        let declared = request.length
 
         // A tunnel's bytes (an extended CONNECT's: a WebSocket's) are no
         // body of a size, and come when they come.
@@ -464,6 +461,7 @@ final class Http3ServerConnection: ServerConnection {
             responseRate: limits.minResponseDataRate)
         bodyState.declared = declared
         let source = Http3RequestStream(reader, stream)
+        source.declared = tunnel ? none : declared
         let body = RequestBodyReader(HttpBody(stream: source, length: declared), bodyState, tunnel ? none : timer, id: stream.id)
         let outer = HttpBody(stream: body, length: declared, contentType: request.headers["content-type"])
         body.outer = outer
@@ -815,6 +813,14 @@ final class Http3RequestStream: AsyncReader {
     let stream: QuicStream
     var ended: Bool = false
 
+    /// Whether it ended in a fault: a read after that fails as well.
+    var failed: Bool = false
+
+    /// The length the request declared, and how much the DATA frames begun
+    /// say has come.
+    var declared: Int? = none
+    var received: Int = 0
+
     /// Whether the frame whose payload is left is DATA: what is left of
     /// any other is passed over.
     var inData: Bool = false
@@ -828,10 +834,28 @@ final class Http3RequestStream: AsyncReader {
     /// The request ended for a fault of the client's: its stream reset with
     /// the code, and the error for the body's reader.
     fn fault(_ code: Http3ErrorCode) -> IoError {
-        ended = true
         stream.abortRead(errorCode: code.code)
         stream.abortWrite(errorCode: code.code)
+        ended = true
+        failed = true
         return broken
+    }
+
+    /// The error of a read that failed: every one after it fails as well.
+    fn fail() -> IoError {
+        ended = true
+        failed = true
+        return Task.isCancelled ? .Cancelled : broken
+    }
+
+    /// The body's end, where it is as long as the request declared: the
+    /// request is malformed else (RFC 9114 §4.1.2).
+    fn end() throws(IoError) {
+        if let length = declared, length != received {
+            throw fault(.messageError)
+        }
+
+        ended = true
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
@@ -845,12 +869,10 @@ final class Http3RequestStream: AsyncReader {
                 return part
             }
         } catch {
-            ended = true
-            throw broken
+            throw fail()
         }
 
-        ended = true
-        throw broken
+        throw fail()
     }
 
     /// Up to as many bytes as the slice has of the DATA frame being read,
@@ -866,12 +888,10 @@ final class Http3RequestStream: AsyncReader {
                 return got
             }
         } catch {
-            ended = true
-            throw broken
+            throw fail()
         }
 
-        ended = true
-        throw broken
+        throw fail()
     }
 
     /// What a body that is broken off or not HTTP/3 is.
@@ -887,12 +907,17 @@ final class Http3RequestStream: AsyncReader {
                 }
 
                 guard let (type, length) = try await reader.nextHead() else {
-                    ended = true
+                    try end()
                     return false
                 }
 
                 inData = type == Http3Frame.data
                 if type == Http3Frame.data {
+                    received += length
+                    if let most = declared, received > most {
+                        throw fault(.messageError)
+                    }
+
                     continue
                 }
 
@@ -919,14 +944,16 @@ final class Http3RequestStream: AsyncReader {
                         throw fault(.messageError)
                     }
 
+                    try end()
                     trailersTo?.trailers = fields
-
-                    ended = true
                     return false
                 }
             }
         } catch {
-            ended = true
+            throw fail()
+        }
+
+        if failed {
             throw broken
         }
 

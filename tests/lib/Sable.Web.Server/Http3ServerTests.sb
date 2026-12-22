@@ -912,3 +912,67 @@ fn aSlowClientHasItsStreamResetOverHttp3(_ path: String) async throws {
     await quic.close(errorCode: 0)
     await running.stop()
 }
+
+// RFC 9114 §4.1.2: a request whose content-length is no number, or not as
+// long as its DATA, is malformed: H3_MESSAGE_ERROR, and its reader fails.
+@test(arguments: [
+    ("5", [2, 3], false, true),
+    ("5", [2, 3], true, true),
+    ("5", [2], false, false),
+    ("5", [2], true, false),
+    ("5", [], false, false),
+    ("5", [2, 4], false, false),
+    ("0", [1], false, false),
+    ("abc", [], false, false),
+    ("-5", [], false, false),
+    ("+5", [5], false, false),
+    ("5, 5", [5], false, false),
+    ("", [], false, false),
+    ("99999999999999999999", [], false, false),
+])
+fn aBodyIsHeldToTheLengthARequestDeclaresOverHttp3(_ length: String, _ parts: Int[], _ trailers: Bool, _ whole: Bool) async throws {
+    let pki = TestPki()
+    let read = Mutex<String?>(none)
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        do {
+            let count = (try await request.body.bytes()).count
+            read.withLock { $0 = "\(count)" }
+        } catch {
+            read.withLock { $0 = "failed" }
+            throw error
+        }
+
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    var bytes = http3Head("POST", "/", ["content-length", length])
+    for count in parts {
+        bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: U8[](repeating: 1, count: count)).encoded())
+    }
+
+    if trailers {
+        bytes.append(contentsOf: http3Fields(["x-t", "1"]))
+    }
+
+    try await stream.write(bytes)
+    stream.finishWriting()
+    let answer = try? await stream.readAll()
+    expect((answer != none) == whole)
+    if !whole {
+        if case .StreamAborted(let code)? = stream.error {
+            expect(code == Http3ErrorCode.messageError.code)
+        } else {
+            expect(false, "\(stream.error:?)")
+        }
+    }
+
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+    // One of a bad value never came to the handler.
+    let got = read.withLock { $0 }
+    expect(got == (whole ? "5" : length == "5" || length == "0" ? "failed" : none), "\(got:?)")
+}

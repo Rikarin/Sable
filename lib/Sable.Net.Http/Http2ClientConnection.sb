@@ -409,12 +409,15 @@ final class Http2ClientConnection {
         }
 
         let (status, kept, end) = answer!
-        var length: Int? = none
-        if let text = kept["content-length"] {
-            length = try? HttpRange.number(text)
+        // Checked as the fields were.
+        let length = try kept.declaredLength()
+        let bodiless = request.method == .head || status == 204 || status == 304
+        if end && !bodiless && (length ?? 0) != 0 {
+            throw .InvalidResponse("a response ended before its Content-Length")
         }
 
         let stream = Http2BodyStream(self, streamId, events, ended: end)
+        stream.declared = bodiless ? none : length
         let responseBody = HttpBody(source: .Stream(stream), length: end ? 0 : length, contentType: kept["content-type"], trailerBox: stream.trailers)
         let connection = self
         responseBody.onEnd = {
@@ -1011,6 +1014,10 @@ final class Http2BodyStream: AsyncReader {
     /// Bytes read and not yet credited to the stream's window.
     var used: Int = 0
 
+    /// The length the response declared, and how much has come of it.
+    var declared: Int? = none
+    var received: Int = 0
+
     init(_ connection: Http2ClientConnection, _ streamId: Int, _ events: ThrowingChannel<StreamEvent, HttpError>, ended: Bool) {
         self.connection = connection
         self.streamId = streamId
@@ -1090,6 +1097,8 @@ final class Http2BodyStream: AsyncReader {
 
             match got {
                 case .Data(let bytes, let end) => {
+                    received += bytes.count
+                    try checkLength(end)
                     pending = bytes
                     at = 0
                     ended = end
@@ -1101,6 +1110,7 @@ final class Http2BodyStream: AsyncReader {
                     }
                 }
                 case .Headers(let fields, _) => {
+                    try checkLength(true)
                     trailers.headers = fields
                     ended = true
                 }
@@ -1108,6 +1118,20 @@ final class Http2BodyStream: AsyncReader {
         }
 
         return true
+    }
+
+    /// Throws where the body, at its end or not, is not as long as the
+    /// response declared: the response is malformed (RFC 9113 §8.1.1).
+    fn checkLength(_ end: Bool) throws(IoError) {
+        guard let length = declared else {
+            return
+        }
+
+        if received > length || end && received != length {
+            ended = true
+            connection.giveUp(streamId)
+            throw .InvalidData(what: "a response's body is not as long as its Content-Length")
+        }
     }
 }
 

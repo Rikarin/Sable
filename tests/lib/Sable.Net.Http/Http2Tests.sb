@@ -1169,3 +1169,52 @@ fn aReadOfABodyThatIsCancelledThrows() async throws {
     listener.close()
     await server.value
 }
+
+/// Bodies that are not as long as the response said: the length, the DATA
+/// that comes, and whether trailers end it.
+let wrongLengths: (String, Int[], Bool)[] = [("5", [2], false), ("5", [2], true), ("5", [], false), ("5", [2, 4], false), ("0", [1], false)]
+
+// RFC 9113 §8.1.1: such a response is malformed.
+@test(arguments: wrongLengths)
+fn aResponseOfAnotherLengthThanItSaysThrowsOverHttp2(_ length: String, _ parts: Int[], _ trailers: Bool) async {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            let last = parts.isEmpty && !trailers ? Http2Frame.endStream : 0
+            var all = [Http2Frame(.headers, flags: Http2Frame.endHeaders | last, streamId: 1, payload: block([":status", "200", "content-length", length]))]
+            for i in 0..<parts.count {
+                all.append(Http2Frame(.data, flags: i + 1 == parts.count && !trailers ? Http2Frame.endStream : 0, streamId: 1, payload: U8[](repeating: 1, count: parts[i])))
+            }
+
+            if trailers {
+                all.append(Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: block(["x-t", "1"])))
+            }
+
+            return frames(all)
+        }
+    }
+
+    let connections = directHandler()
+    await expectThrows { _ = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")).body.bytes() }
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+// A HEAD's says what a GET's would be, and a 304's.
+@test
+fn aResponseWithNoBodyMaySayAnyLength() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            frames([Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: block([":status", "200", "content-length", "5"]))])
+        }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).send(priorKnowledge(.head, base(listener) + "/"))
+    expect(response.headers["content-length"] == "5" && try await response.body.bytes().isEmpty)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}

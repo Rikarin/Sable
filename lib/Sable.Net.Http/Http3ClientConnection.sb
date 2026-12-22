@@ -871,16 +871,16 @@ final class Http3ClientConnection {
                 continue
             }
 
-            var length: Int? = none
-            if let text = kept["content-length"] {
-                length = try? HttpRange.number(text)
-            }
-
-            if request.method == .head || status == 204 || status == 304 {
+            // Checked as the fields were.
+            var length = try kept.declaredLength()
+            let bodiless = request.method == .head || status == 204 || status == 304
+            let declared = bodiless ? none : length
+            if bodiless {
                 length = 0
             }
 
             let body = Http3BodyStream(self, requestStream, reader)
+            body.declared = declared
             body.pushed = pushed
             let responseBody = HttpBody(source: .Stream(body), length: length, contentType: kept["content-type"], trailerBox: body.trailers)
             responseBody.onEnd = { body.abandon() }
@@ -1186,6 +1186,11 @@ final class Http3BodyStream: AsyncReader {
     /// of a body that was cut off.
     var broken: IoError? = none
 
+    /// The length the response declared, and how much the DATA frames begun
+    /// say has come of it.
+    var declared: Int? = none
+    var received: Int = 0
+
     init(_ connection: Http3ClientConnection, _ stream: QuicStream, _ reader: Http3FrameReader) {
         self.connection = connection
         self.stream = stream
@@ -1274,11 +1279,14 @@ final class Http3BodyStream: AsyncReader {
                 }
 
                 guard let (type, length) = try await reader.nextHead() else {
+                    try checkLength(true)
                     end()
                     return false
                 }
 
                 if type == Http3Frame.data {
+                    received += length
+                    try checkLength(false)
                     inData = true
                     continue
                 }
@@ -1309,6 +1317,7 @@ final class Http3BodyStream: AsyncReader {
                         throw HttpError.Http3(.messageError, "a response's trailers are malformed")
                     }
 
+                    try checkLength(true)
                     trailers.headers = fields
                     end()
                     return false
@@ -1322,6 +1331,19 @@ final class Http3BodyStream: AsyncReader {
             end()
             broken = connection.failed(stream, error).asIoError
             throw broken!
+        }
+    }
+
+    /// Throws where the body, at its end or not, is not as long as the
+    /// response declared: the response is malformed (RFC 9114 §4.1.2).
+    fn checkLength(_ end: Bool) throws(HttpError) {
+        guard let length = declared else {
+            return
+        }
+
+        if received > length || end && received != length {
+            connection.abandon(stream, .messageError)
+            throw .Http3(.messageError, "a response's body is not as long as its Content-Length")
         }
     }
 }

@@ -821,6 +821,10 @@ let manifest = Package {
 }
 ```
 
+- `name:` is lower-case letters, digits, `-` and `_`, starting with a letter,
+  optionally `org/name`. No part is a name Windows keeps for a device (`con`,
+  `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`), which no directory can
+  have there, nor is it `self`, whose module would be the keyword `Self`.
 - There is no `module` line: each manifest is a module of its own, so the
   manifests of a workspace's members never clash, and no package's code can
   see one.

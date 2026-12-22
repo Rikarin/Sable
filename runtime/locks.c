@@ -116,6 +116,11 @@ static inline void lock_wake_timed(void *mutex) {
 // more threads than cores that may be the holder (#931). And the lock is
 // looked at before it is tried (mutex_looks_free), as a try that fails takes
 // the line from the holder too.
+//
+// Measured on Intel's and AMD's processors, a desktop's among them, and on
+// ARM (#1023; the table is benchmarks/README.md's, 'Locks'): the longest
+// pause costs two threads that only hand over to each other up to a tenth on
+// some of AMD's, and halves what eight at one lock take.
 #if defined(__aarch64__)
 enum { LOCK_SPINS = 40, LOCK_FIRST_PAUSES = 8, LOCK_MOST_PAUSES = 8, LOCK_YIELDS_FROM = 9 };
 #else

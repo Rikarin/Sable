@@ -192,6 +192,29 @@ SABLE=$PINNED tools/bench/locks.py --base "$SABLE_0_16_0" --side 14-128-16
 gh workflow run benchmarks.yml --ref <branch> -f only=locks     # on CI's processors
 ```
 
+x86's numbers (14 looks, pauses doubling to 256, letting others run from 16
+on) were chosen by run 50147258308, on every processor it met, and on an
+i7-13700K. Processor time over 0.16.0's (on the i7, over that of 0.16.0's lock
+in today's library), 128 pauses beside them in brackets:
+
+| processor | 2 threads at a `Mutex` | 8 | 100 | `pipe`, one core | two cores | all |
+|:--|--:|--:|--:|--:|--:|--:|
+| Xeon 6973P-C | 0.75 (0.83) | 0.51 | 0.47 | 0.91 (0.92) | 0.75 (0.78) | 0.73 (0.73) |
+| Xeon 8573C | 0.74 (0.80) | 0.44 | 0.50 | 0.96 (0.96) | 0.77 (0.85) | 0.85 (0.88) |
+| EPYC 9V74, twice | 0.86 (0.89), 0.79 (0.81) | 0.49–0.52 | 0.71–0.74 | 0.98 (0.98) | 1.03 (1.01) | 1.03–1.08 (1.01–1.02) |
+| AMD family 25 (Windows) | 0.58 (0.61) | 0.52 | 0.57 | 1.10 (1.01) | 1.00 (0.96) | 1.04 (0.97) |
+| i7-13700K (Windows) | 0.85 (0.88) | 0.76 | 0.32 | 1.00 (1.00) | 0.82 (0.84) | 0.98 (0.97) |
+
+`channel` was 0.96–1.01 and `channel-bounded` 0.82–0.99 there; `rw-lock`,
+`os-pipe` and `process-pipe`, whose waits are not these, were the same within
+their spreads, as everything was with ARM's own numbers on Linux (`pipe` 0.84,
+`Mutex` 0.92 with 8 threads) and on an M1, where `pipe` was 1.09, its
+quartiles 1.02–1.12, and 1.05 with 0.16.0's lock itself. What is slower is
+`pipe` on AMD's, by 3 to 10%, and it is the price of the longest pause: two
+threads that only hand over to each other find a lock let go no sooner than
+their pause ends. Eight threads at one lock pay half as much for it, so it
+stays.
+
 Other numbers change when a thread sleeps, and so which of a lock's sleeps
 and wakes meet: `tools/bench/rw-lock-churn.sb` makes RwLocks one after
 another with readers sleeping for writers, and fails a run that hangs. Run it

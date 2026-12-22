@@ -667,6 +667,17 @@ struct LoweredUnit {
     /// Of each part, the other units' functions it calls (KeptUnit.calls).
     var calls: Dictionary<String, String[]> = [:]
 
+    /// The functions each part has its own copy of (KeptUnit.within).
+    var within: String[] = []
+
+    /// What its shared part registers with the runtime
+    /// (LlvmEmitter.registered).
+    var registered: String[] = []
+
+    /// The words its instances' code names, and its shared part's
+    /// (KeptParts.mentionsOf).
+    var mentions: Dictionary<String, String[]> = [:]
+
     /// What the unit asks of types it does not see (SilUnitInfo.asks).
     var asks: String[] {
         get {
@@ -1567,14 +1578,8 @@ struct IncrementalBuild {
             var fileWarnings: Dictionary<String, Dictionary<String, String[]>> = [:]
             var warningStarts: Dictionary<String, Dictionary<String, Int[]>> = [:]
             var warningsDiffer: String? = none
-            warnings = IncrementalBuild.unitWarnings(own, { unit in
-                var mine = Set<SourceFile>()
-                for tree in unit.trees {
-                    if checked.contains(tree) {
-                        mine.insert(tree)
-                    }
-                }
-
+            // What checking those files said, and where.
+            let warnedOf = { (unit: BuildUnit, mine: Set<SourceFile>) in
                 var byFile: Dictionary<String, String[]> = [:]
                 var starts: Dictionary<String, Int[]> = [:]
                 for (path, text, start) in IncrementalBuild.placedDiagnostics(compilation, all, program, mine, .Warning) {
@@ -1583,6 +1588,18 @@ struct IncrementalBuild {
                 }
 
                 warningStarts[unit.name] = starts
+                return byFile
+            }
+
+            warnings = IncrementalBuild.unitWarnings(own, { unit in
+                var mine = Set<SourceFile>()
+                for tree in unit.trees {
+                    if checked.contains(tree) {
+                        mine.insert(tree)
+                    }
+                }
+
+                var byFile = warnedOf(unit, mine)
 
                 // Of a file kept, what was said of it last.
                 if let plan = keeping[unit.name] {
@@ -1759,7 +1776,12 @@ struct IncrementalBuild {
 
                         if let tree = unit.trees.first(where: { $0.path == body.file }) {
                             plan.unkeep(body.key, tree, why: "uses \(body.why ?? "")")
+                            compilation.getSemanticModel(tree).bindReleased()
                         }
+                    }
+
+                    if tries > 2 {
+                        plan.release(compilation, unit.trees)
                     }
 
                     lowered = IncrementalBuild.lower(
@@ -1772,6 +1794,27 @@ struct IncrementalBuild {
                         split: settings.splitsOptimised && !unit.isLibrary && partsContext?.seen(unit.name) == true ? unit.key : none,
                         kept: tries > 2 ? none : plan
                     )
+                }
+
+                // Bodies kept at first were checked after all: what is
+                // recorded of their files is what that said, where it was
+                // the last build's until now.
+                if let plan = keeping[unit.name], plan.released || tries > 0 {
+                    var bound = Set<SourceFile>()
+                    for tree in unit.trees {
+                        if plan.released || !plan.keeps(tree.path) {
+                            bound.insert(tree)
+                        }
+                    }
+
+                    var byFile = warnedOf(unit, bound)
+                    for tree in unit.trees {
+                        if !bound.contains(tree) {
+                            byFile[tree.path] = plan.record.warnings[tree.path]
+                        }
+                    }
+
+                    fileWarnings[unit.name] = byFile
                 }
 
                 // A unit that reads a type's fields where the program's files
@@ -1904,7 +1947,7 @@ struct IncrementalBuild {
                         _ = try? File.write(unit.partsPath, keys.map({ $0 + "\n" }).joined())
                         unit.partObjects = paths
                         if settings.inParts && settings.debugDirectory != none {
-                            IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, name), unit, fileHash, lowered.keptParts ? keeping[name] : none, fileWarnings[name] ?? [:], warningStarts[name] ?? [:], lowered)
+                            IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, name), unit, fileHash, lowered.keptParts ? keeping[name] : none, fileWarnings[name] ?? [:], warningStarts[name] ?? [:], lowered, types.concrete.union(types.generic).union(types.abstracted), fronts)
                         }
                     } else {
                         _ = try? File.remove(unit.partsPath)
@@ -2726,6 +2769,8 @@ struct IncrementalBuild {
             if timings != none && GlobalOptions.current.verbosity == .Verbose {
                 timings?.count("parts not kept: \(why)")
             }
+
+            plan.release(compilation, trees)
         }
 
         var owned = Set<SourceFile>()
@@ -2902,6 +2947,9 @@ struct IncrementalBuild {
         lowered.calls = KeptParts.callsOf(silModule)
         lowered.parts = inParts
         lowered.shared = shared
+        lowered.within = KeptParts.withinParts(silModule, none)
+        lowered.registered = LlvmEmitter.registered(silModule)
+        lowered.mentions = inParts.isEmpty ? [:] : KeptParts.mentionsOf(silModule, none)
         lowered.wholeKeys = wholeKeys
         lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder

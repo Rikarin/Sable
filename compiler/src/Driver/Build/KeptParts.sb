@@ -51,7 +51,7 @@ struct KeptBody {
 /// What a unit compiled in parts left for the next build to keep of it,
 /// 'cache/fronts/<unit>.kept', under the unit's name.
 final class KeptUnit {
-    static let header = "sable-kept 4"
+    static let header = "sable-kept 6"
 
     /// What the unit was compiled with: its key but for its own files and
     /// the declarations of other units it sees; and the hash of those.
@@ -95,6 +95,22 @@ final class KeptUnit {
     /// (KeptParts.callsOf): what the unit relies on of them, kept or not.
     var calls: Dictionary<String, String[]> = [:]
 
+    /// The unit's functions each part that calls one has its own copy of,
+    /// none to link with (KeptParts.withinParts): what a part written needs
+    /// the SIL of, though the part they are in is kept.
+    var within: String[] = []
+
+    /// What the shared part registers with the runtime
+    /// (LlvmEmitter.registered).
+    var registered: String[] = []
+
+    /// The program's types the code of each instance of a generic function
+    /// names, by the instance, and of the shared part's functions, by "":
+    /// the generic's body does not name them, whose layout its code has;
+    /// and what each of them was as that code was written (KeptParts.mentionsOf).
+    var mentions: Dictionary<String, String[]> = [:]
+    var types: Dictionary<String, String> = [:]
+
     /// Lines, each a word and fields parted by tabs; a file's warnings as a
     /// JSON array.
     fn text() -> String {
@@ -122,6 +138,22 @@ final class KeptUnit {
 
         for name in KeptUnit.sorted(shared) {
             written.append("shared\t\(name)\t\(shared[name]!)\n")
+        }
+
+        for line in registered {
+            written.append("registers\t\(line)\n")
+        }
+
+        for name in KeptUnit.sorted(mentions) {
+            written.append("mentions\t\(name)\t\(mentions[name]!.joined(separator: " "))\n")
+        }
+
+        for name in KeptUnit.sorted(types) {
+            written.append("type\t\(name)\t\(types[name]!)\n")
+        }
+
+        if !within.isEmpty {
+            written.append("within\t\(within.joined(separator: " "))\n")
         }
 
         for file in KeptUnit.sorted(calls) {
@@ -194,6 +226,14 @@ final class KeptUnit {
                 }
             } else if word == "shared" && fields.count == 3 {
                 kept.shared[fields[1]] = fields[2]
+            } else if word == "registers" && fields.count == 2 {
+                kept.registered.append(fields[1])
+            } else if word == "mentions" && fields.count == 3 {
+                kept.mentions[fields[1]] = KeptUnit.words(fields[2])
+            } else if word == "type" && fields.count == 3 {
+                kept.types[fields[1]] = fields[2]
+            } else if word == "within" && fields.count == 2 {
+                kept.within = KeptUnit.words(fields[1])
             } else if word == "calls" && fields.count == 3 {
                 kept.calls[fields[1]] = KeptUnit.words(fields[2])
             } else {
@@ -237,9 +277,16 @@ final class KeptPlan {
     /// they moved: the first and last line, then the lines.
     var shifts: Dictionary<String, (line: Int, end: Int, by: Int)[]> = [:]
 
+    /// The instances that name a type declared otherwise now: lowered
+    /// again, their SIL kept is not theirs.
+    var stale = Set<String>()
+
     /// The functions whose SIL the last build's gave, and the declarations
     /// they took the place of.
     var spliced = Set<String>()
+
+    /// Whether the unit is lowered whole after all: nothing of it is kept.
+    var released = false
 
     /// The trees of the files reached, walked for their bodies.
     var walked = Set<String>()
@@ -251,7 +298,16 @@ final class KeptPlan {
     fn keeps(_ file: String) -> Bool => !reached.contains(file)
 
     /// Whether a declaration's body is kept (Compilation.keepsBody).
-    fn keepsBody(_ node: SyntaxNode) -> Bool => keptNodes.contains(node) || keptRoots.contains(node.root)
+    fn keepsBody(_ node: SyntaxNode) -> Bool => !released && (keptNodes.contains(node) || keptRoots.contains(node.root))
+
+    /// Keeps nothing: the bodies kept bound, as the rest of the unit's are,
+    /// for the unit to be lowered whole, and recorded as it is.
+    fn release(_ compilation: Compilation, _ trees: SourceFile[]) {
+        released = true
+        for tree in trees {
+            compilation.getSemanticModel(tree).bindReleased()
+        }
+    }
 
     /// How many bodies are kept: those of the parts kept, and those kept
     /// of the parts written.
@@ -442,8 +498,8 @@ struct KeptParts {
     /// when its file changed or a body of it is reached, or it copies in a
     /// function always inlined of a part written. 'last' is the unit's
     /// front record, 'declared' a name's fingerprint now, without what
-    /// lowering says of functions.
-    static fn plan(_ record: KeptUnit?, around: String, sees: String, key: String, entry: Bool, files: (tree: SourceFile, text: String)[], last: FrontRecord?, declared: (String) -> String) -> (plan: KeptPlan?, why: String) {
+    /// lowering says of functions, 'layout' a type's.
+    static fn plan(_ record: KeptUnit?, around: String, sees: String, key: String, entry: Bool, files: (tree: SourceFile, text: String)[], last: FrontRecord?, declared: (String) -> String, layout: (String) -> String) -> (plan: KeptPlan?, why: String) {
         guard let kept = record else {
             return (plan: none, why: "nothing kept")
         }
@@ -535,8 +591,6 @@ struct KeptParts {
             }
         }
 
-        // To a fixed point: a part that copies in a function always inlined
-        // of a part written is written.
         var home: Dictionary<String, String> = [:]
         for file in kept.order {
             for function in kept.functions[file] ?? [] {
@@ -544,7 +598,38 @@ struct KeptParts {
             }
         }
 
-        // And a body kept that asks for an instance a part written has
+        // An instance, or the shared part, whose code names a type declared
+        // otherwise now: written again with what the type is, its layout
+        // among it. The generic's body names no such type, and is reached
+        // by none.
+        var otherwise = Set<String>()
+        for (name, was) in kept.types {
+            if layout(name) != was {
+                otherwise.insert(name)
+            }
+        }
+
+        if !otherwise.isEmpty {
+            for (function, names) in kept.mentions {
+                guard let name = names.first(where: { otherwise.contains($0) }), let file = function.isEmpty ? "" : home[function] else {
+                    continue
+                }
+
+                let why = "\(function.isEmpty ? "it" : function) names \(name)"
+                if !function.isEmpty {
+                    plan.stale.insert(function)
+                }
+
+                if let tree = trees[file] {
+                    plan.reach(tree, why: why)
+                } else if plan.reached.insert(file) {
+                    plan.why[file] = why
+                }
+            }
+        }
+
+        // To a fixed point: a part that copies in a function always inlined
+        // of a part written is written; and a body kept that asks for an instance a part written has
         // asks for it again, with its part: the instance is lowered from
         // what its generic is now, not kept.
         var asked: Set<String> = Set()
@@ -679,6 +764,40 @@ struct KeptParts {
         return calls
     }
 
+    /// The functions with a body that no other part can link with, each
+    /// that calls one having its own copy (UnitParts.copies): those always
+    /// inlined, and the unit's copies of other units'. Of 'plan', those of
+    /// the parts kept too.
+    static fn withinParts(_ silModule: SilModule, _ plan: KeptPlan?) -> String[] {
+        var found = Set<String>()
+        for function in silModule.functions {
+            if !function.blocks.isEmpty && (function.inline == .Always || silModule.unit?.copied.contains(function.name) == true) {
+                found.insert(function.name)
+            }
+        }
+
+        if let last = plan {
+            let before = Set(last.record.within)
+            for file in last.record.order {
+                if !last.reached.contains(file) {
+                    for function in last.record.functions[file] ?? [] {
+                        if before.contains(function) {
+                            found.insert(function)
+                        }
+                    }
+                }
+            }
+        }
+
+        var sorted: String[] = []
+        for name in found {
+            sorted.append(name)
+        }
+
+        sorted.sort()
+        return sorted
+    }
+
     /// Where each function that asked for instances is: as lowered or
     /// spliced now, else as the last build had it, its part kept.
     static fn askedAt(_ silModule: SilModule, _ last: KeptUnit?) -> Dictionary<String, (file: String, line: Int)> {
@@ -696,6 +815,64 @@ struct KeptParts {
         }
 
         return at
+    }
+
+    /// The words of the names that the code of each instance writes, and by
+    /// "" those of the shared part's functions and of what it registers: the
+    /// types whose layout that code has are among them (KeptUnit.mentions).
+    /// Of 'plan', what the last build's says of the parts kept.
+    static fn mentionsOf(_ silModule: SilModule, _ plan: KeptPlan?) -> Dictionary<String, String[]> {
+        fn words(_ texts: String[]) -> String[] {
+            var names = Set<String>()
+            for text in texts {
+                UnitParts.names(text, &names)
+            }
+
+            var found = Set<String>()
+            for name in names {
+                for part in name.split(separator: '$') {
+                    for word in part.split(separator: '.') {
+                        if !word.isEmpty {
+                            found.insert(word)
+                        }
+                    }
+                }
+            }
+
+            return found.sorted()
+        }
+
+        var mentions: Dictionary<String, String[]> = [:]
+        var shared = LlvmEmitter.registered(silModule)
+        for function in silModule.functions {
+            if function.blocks.isEmpty {
+                continue
+            }
+
+            if KeptParts.partOf(function).isEmpty {
+                shared.append(UnitParts.functionPrint(function))
+            } else if function.name.contains("$of$") {
+                mentions[function.name] = words([UnitParts.functionPrint(function)])
+            }
+        }
+
+        guard let last = plan else {
+            mentions[""] = words(shared)
+            return mentions
+        }
+
+        mentions[""] = last.reached.contains("") ? words(shared) : last.record.mentions[""] ?? []
+        for file in last.record.order {
+            if !last.reached.contains(file) {
+                for function in last.record.functions[file] ?? [] {
+                    if let said = last.record.mentions[function] {
+                        mentions[function] = said
+                    }
+                }
+            }
+        }
+
+        return mentions
     }
 
     /// The file of a body's key (BodyPrint.key: its file, ': ', the rest).
@@ -767,6 +944,25 @@ struct KeptParts {
             }
         }
 
+        // What the unit's code has registered with the runtime, which
+        // lowering a body makes and its SIL does not say: the shared part
+        // kept registers all of it, and one written now all the bodies kept
+        // had it do.
+        let registered = LlvmEmitter.registered(silModule)
+        let before = plan.reached.contains("") ? registered : kept.registered
+        let had = Set(before)
+        for line in plan.reached.contains("") ? kept.registered : registered {
+            if !had.contains(line) {
+                return "the shared part does not register the \(line)"
+            }
+        }
+
+        // The entry point calls what sets up the globals where there are
+        // any (SilGen.startsGlobals), which its body, kept, does not say.
+        if lowered.contains(SilGen.globalsInit) != (home[SilGen.globalsInit] != none) {
+            return "the program's start sets up globals \(lowered.contains(SilGen.globalsInit) ? "now" : "no more")"
+        }
+
         // What asks for instances: each function lowered, as now, and each
         // kept or whose SIL was kept, as before; and what the unit asked
         // for around its functions (the witnesses of the types their code
@@ -807,6 +1003,38 @@ struct KeptParts {
         for instance in plan.instances {
             if !asked.contains(instance) {
                 return "the part of '\(home[instance] ?? "")' has \(instance), which nothing asks for now"
+            }
+        }
+
+        return none
+    }
+
+    /// The function of the unit that a part names, a kept one or one just
+    /// written, and no part has now, with why; none where each has all it
+    /// names. What a part names is what its code was written with
+    /// (EmittedIr.names) — calls, and what its copies of the types' tables
+    /// and metadata name —, kept beside its object (UnitPartsContext.marker);
+    /// a name the unit's last build had in no part is another unit's.
+    static fn lacking(_ plan: KeptPlan, _ silModule: SilModule, _ parts: (part: UnitPart, ir: EmittedIr?)[], _ context: UnitPartsContext) -> String? {
+        var had = Set<String>()
+        for file in plan.record.order {
+            for function in plan.record.functions[file] ?? [] {
+                had.insert(function)
+            }
+        }
+
+        var has = Set<String>()
+        for (part, _) in parts {
+            for function in part.functions {
+                has.insert(function)
+            }
+        }
+
+        for (part, ir) in parts {
+            for name in ir?.names ?? context.namesOf(part.key) {
+                if !has.contains(name) && had.contains(name) {
+                    return "the part of '\(part.file)' names \(name), which no part has now"
+                }
             }
         }
 
@@ -875,7 +1103,10 @@ struct KeptParts {
     /// build's (writeSil), each in place of its declaration, with the
     /// closures and instances it calls that are not lowered now, and the
     /// instances of those parts what is kept asks for; each moved by the
-    /// lines its file moved it (KeptPlan.shifts). None, or why not.
+    /// lines its file moved it (KeptPlan.shifts). A function of a part kept
+    /// that each part has its own copy of (KeptUnit.within) is given its SIL
+    /// too where a part written calls it: declared alone, there would be
+    /// nothing to link with (#1424). None, or why not.
     static fn splice(_ plan: KeptPlan, _ silModule: SilModule, _ directory: String) -> String? {
         guard let info = silModule.unit else {
             return "no unit"
@@ -894,18 +1125,14 @@ struct KeptParts {
         // written with.
         var saved: Dictionary<String, SilFunction> = [:]
         var heads: Dictionary<String, String> = [:]
-        for file in plan.reached {
-            guard !file.isEmpty, let key = plan.record.keys[file] else {
-                continue
+        fn read(_ file: String) -> String? {
+            guard let key = plan.record.keys[file] else {
+                return none
             }
 
             let path = Path.join(directory, key + ".sil")
             guard let text = try? File.read(path) else {
-                if plan.record.functions[file]?.isEmpty == false {
-                    return "the SIL of the part of '\(file)' is gone"
-                }
-
-                continue
+                return plan.record.functions[file]?.isEmpty == false ? "the SIL of the part of '\(file)' is gone" : none
             }
 
             guard let (head, functions) = text.splitOnce("\n") else {
@@ -935,13 +1162,25 @@ struct KeptParts {
                     saved[function.name] = function
                 }
             }
+
+            return none
+        }
+
+        for file in plan.reached {
+            if !file.isEmpty, let problem = read(file) {
+                return problem
+            }
         }
 
         // The declarations of the bodies kept, and the instances asked for
-        // by what is kept.
+        // by what is kept; and what a part written has its own copy of.
+        let within = Set(plan.record.within)
+        var alsoRead = Set<String>()
         var pending: String[] = []
         for function in silModule.functions {
-            if function.blocks.isEmpty && function.checkedBefore, let part = home[function.name], plan.reached.contains(part), !part.isEmpty {
+            if function.blocks.isEmpty && within.contains(function.name) {
+                pending.append(function.name)
+            } else if function.blocks.isEmpty && function.checkedBefore, let part = home[function.name], plan.reached.contains(part), !part.isEmpty {
                 pending.append(function.name)
             }
         }
@@ -965,6 +1204,24 @@ struct KeptParts {
             let here = silModule.find(name)
             if here != none && !here!.blocks.isEmpty || plan.spliced.contains(name) {
                 continue
+            }
+
+            if let part = home[name], !plan.reached.contains(part) {
+                if !within.contains(name) {
+                    continue
+                }
+
+                if alsoRead.insert(part), let problem = read(part) {
+                    return problem
+                }
+
+                if saved[name] == none {
+                    return "\(name), which each part has its own copy of, has no SIL kept"
+                }
+            }
+
+            if plan.stale.contains(name) {
+                return "\(name) names a type that changed, and is not lowered"
             }
 
             guard let from = saved[name] else {
@@ -1486,6 +1743,15 @@ extension IncrementalBuild {
             }
         }
 
+        // Every function of the unit a part names is there to be linked with.
+        if let why = KeptParts.lacking(plan, silModule, parts, context) {
+            for (_, ir) in parts {
+                ir?.discard()
+            }
+
+            return (lowered: none, why: why)
+        }
+
         KeptParts.writeSil(context.directory, texts, emitted)
         let info = silModule.unit!
         let sharedKey = plan.record.keys[""] ?? ""
@@ -1603,7 +1869,10 @@ extension IncrementalBuild {
         lowered.parts = parts
         lowered.readForOrder = unit.readForOrder
         lowered.unit = info
-        lowered.shared = plan.record.shared
+        lowered.shared = plan.reached.contains("") ? KeptParts.sharedPrints(silModule) : plan.record.shared
+        lowered.mentions = KeptParts.mentionsOf(silModule, plan)
+        lowered.within = KeptParts.withinParts(silModule, plan)
+        lowered.registered = plan.reached.contains("") ? LlvmEmitter.registered(silModule) : plan.record.registered
         for (part, _) in parts {
             lowered.wholeKeys[part.file] = plan.reached.contains(part.file) ? "" : plan.record.wholeKeys[part.file] ?? ""
         }
@@ -1647,7 +1916,7 @@ extension IncrementalBuild {
         IncrementalBuild.readRoots(KeptParts.reliedOf(base), into: &relied)
         let summaries = FrontRecords.summaries(KeptParts.sortedOf(roots), KeptParts.sortedOf(relied))
         let fingerprints = fronts.namesNow()
-        let (plan, why) = KeptParts.plan(record, around: unit.around, sees: unit.sees, key: unit.key, entry: entry, files: files, last: last, declared: { name in fingerprints.of(name, summaries) })
+        let (plan, why) = KeptParts.plan(record, around: unit.around, sees: unit.sees, key: unit.key, entry: entry, files: files, last: last, declared: { name in fingerprints.of(name, summaries) }, layout: { name in fingerprints.of(name, [:]) })
         guard let made = plan else {
             return (plan: none, why: why)
         }
@@ -1678,8 +1947,9 @@ extension IncrementalBuild {
 
     /// Writes what the next build keeps of a unit just compiled in parts
     /// (KeptUnit): 'plan' where only the files a change reached were
-    /// lowered, 'warnings' its files' warnings.
-    static fn writeKept(_ path: String, _ unit: BuildUnit, _ fileHash: Dictionary<String, String>, _ plan: KeptPlan?, _ warnings: Dictionary<String, String[]>, _ warned: Dictionary<String, Int[]>, _ lowered: LoweredUnit) {
+    /// lowered, 'warnings' its files' warnings, 'types' the names of the
+    /// types the program declares.
+    static fn writeKept(_ path: String, _ unit: BuildUnit, _ fileHash: Dictionary<String, String>, _ plan: KeptPlan?, _ warnings: Dictionary<String, String[]>, _ warned: Dictionary<String, Int[]>, _ lowered: LoweredUnit, _ types: Set<String>, _ fronts: FrontRecords) {
         let record = KeptUnit()
         record.around = unit.around
         record.sees = unit.sees
@@ -1726,6 +1996,8 @@ extension IncrementalBuild {
         }
 
         record.shared = lowered.shared
+        record.within = lowered.within
+        record.registered = lowered.registered
         if let info = lowered.unit {
             for (asker, instances) in info.requests {
                 var sorted: String[] = []
@@ -1742,6 +2014,19 @@ extension IncrementalBuild {
         }
 
         record.calls = lowered.calls
+        for (function, words) in lowered.mentions {
+            let named = words.filter({ types.contains($0) })
+            if named.isEmpty {
+                continue
+            }
+
+            record.mentions[function] = named
+            for name in named {
+                if record.types[name] == none {
+                    record.types[name] = fronts.namesNow().of(name, [:])
+                }
+            }
+        }
 
         _ = try? Directory.create(Path.directory(path), recursive: true)
         _ = try? File.write(path, record.text())

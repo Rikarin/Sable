@@ -2287,7 +2287,9 @@ takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
 are), each file's text hash, each body's place and text hash and whether
 it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
 always inlined it copies, the print hash of each function of the shared
-part, and which instances of generic functions each function asked for,
+part, the functions each part that calls one has its own copy of (those
+always inlined: a part written takes their SIL from the part kept that has
+them, as it has no symbol of theirs to link with), and which instances of generic functions each function asked for,
 with where it is. Each part emitted also saves its functions' SIL beside its object
 (`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
 declarations it is read with (`<hash>.head`).
@@ -2296,7 +2298,11 @@ The next build of the unit with the same settings reaches: each body that
 is new, whose text or column changed, that was warned of, or that uses a
 name whose fingerprint (above) changed — a name's fingerprint takes in
 the types a type's layout, vtable or witnesses depend on, and #996's
-summary of a function; where what it sees changed, the shared part and
+summary of a function; each instance of a generic function whose code names
+a type of the program declared otherwise now, whose layout it has though the
+generic's body names no such type, with its part and what asks for it, and
+the shared part where its functions, or what it registers, name one
+(`KeptParts.mentionsOf`, #1424); where what it sees changed, the shared part and
 the parts of the functions of other units' files it has (their generic
 functions' instances, the functions always inlined it copies); every
 body of a file whose imports changed (what a name finds there may be
@@ -2324,9 +2330,18 @@ name, so that a part's IR is the same whichever of its bodies were kept.
 What lowering made is then compared with what was kept, and the unit is
 lowered whole, in parts, as before, if: a function lowered belongs in a
 part kept that does not have it (an instance asked for anew); a function
-of the shared part kept is not the one kept; a vectorised function is
-lowered; an instance a kept part has is no longer asked for; a body kept
-has no saved SIL; lowering reports an error. The front record (above),
+of the shared part kept is not the one kept; the shared part does not
+register with the runtime what the unit's code has it register (a witness
+table, a boxer, a describer: lowering a body makes them, and its SIL kept
+does not say so, `LlvmEmitter.registered`); a vectorised function is
+lowered; an instance a kept part has is no longer asked for; the program
+has its first global, or has lost its last (the entry point calls what sets
+them up); a body kept
+has no saved SIL; a part, kept or written, names a function the unit had
+and has in no part now (`KeptParts.lacking`: each part records the
+functions its IR names that others define); lowering reports an error. The
+bodies kept are bound then (`SemanticModel.bindReleased`), for the unit's
+lowering to find them as it finds the rest (#1424). The front record (above),
 made with the bodies kept as they were, may find a body kept reached
 after all — by a summary of #996 that lowering changed: it is lowered
 too, and the unit lowered again (`reached after lowering`), twice at

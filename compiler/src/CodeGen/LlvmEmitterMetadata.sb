@@ -781,23 +781,7 @@ extension LlvmEmitter {
         }
 
         if !silModule.witnessTables.contains(where: { $0.isTemplate }) && !silModule.functions.contains(where: { f in
-            if !(self.reachable?.contains(f.name) ?? true) {
-                return false
-            }
-
-            if !f.associatedMetadata.isEmpty {
-                return true
-            }
-
-            return f.blocks.contains(where: { b in
-                b.instructions.contains(where: { i in
-                    if let builtin = i as? BuiltinInst {
-                        return LlvmEmitter.asksRegistry(builtin.name)
-                    }
-
-                    return false
-                })
-            })
+            (self.reachable?.contains(f.name) ?? true) && LlvmEmitter.asksRegistry(f)
         }) {
             return none
         }
@@ -839,6 +823,57 @@ extension LlvmEmitter {
     static fn asksRegistry(_ builtin: String) -> Bool =>
         builtin.hasPrefix("witness_table:") || builtin.hasPrefix("witness_table_required:")
         || builtin.hasPrefix("metadata_is") || builtin == "existential_cast" || builtin == "box_error" || builtin.hasPrefix("class_conforms:")
+
+    /// Whether a function asks the conformance registry about a type known
+    /// as the program runs.
+    static fn asksRegistry(_ function: SilFunction) -> Bool {
+        if !function.associatedMetadata.isEmpty {
+            return true
+        }
+
+        return function.blocks.contains(where: { b in
+            b.instructions.contains(where: { i in
+                if let builtin = i as? BuiltinInst {
+                    return LlvmEmitter.asksRegistry(builtin.name)
+                }
+
+                return false
+            })
+        })
+    }
+
+    /// What the shared part of a unit registers with the runtime, one line
+    /// each: the witness tables, the templates, the functions made for a
+    /// type, whether it gives what structural types conform to. Lowering a
+    /// body makes them, not the body's own code: a unit of which only some
+    /// bodies were lowered may lack one, or have one its shared part, kept,
+    /// does not register (KeptParts.missed, #1424).
+    public static fn registered(_ silModule: SilModule) -> String[] {
+        var lines: String[] = []
+        for table in silModule.witnessTables {
+            lines.append("\(table.isTemplate ? "template" : "witnesses") \(table.conformer.description): \(table.protocolName)")
+        }
+
+        for (what, functions) in [
+            ("describer", silModule.describers), ("debug describer", silModule.debugDescribers), ("eraser", silModule.errorErasers),
+            ("boxer", silModule.boxers), ("reconvener", silModule.reconveners), ("callable", silModule.callables), ("caster", silModule.casters),
+        ] {
+            for (type, _) in functions {
+                lines.append("\(what) \(type)")
+            }
+        }
+
+        for (type, _) in silModule.genericDeinits {
+            lines.append("deinit \(type)")
+        }
+
+        if silModule.functions.contains(where: { LlvmEmitter.asksRegistry($0) }) {
+            lines.append("structural")
+        }
+
+        lines.sort()
+        return lines
+    }
 
     /// A constructor that hands the runtime each template table the module
     /// made (SilGen.Templates.cs), by its generic type's name, with the

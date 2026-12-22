@@ -80,48 +80,59 @@ public final class HybridCache {
     /// the options say. Made or read once, however many ask at a time: what
     /// it throws, they all do. What the distributed cache holds that is not
     /// a `T`, or not a value at all, is made again.
+    ///
+    /// It is made in a task of its own, with the task-locals of the first who
+    /// asked: a caller that is cancelled ends its own wait, with
+    /// CancellationError, and not that of the others. Once all of them are,
+    /// the making is cancelled, and who asks next has it made anew.
     public async fn getOrCreate<T: Serializable & Sendable>(
         _ key: String,
         tags: String[] = [],
         options: CacheEntryOptions? = none,
-        _ make: async () throws -> T
+        _ make: @escaping @Sendable async () throws -> T
     ) throws -> T {
         if let found = fresh(local.get(key), T.self) {
             return found
         }
 
-        let (flight, isOwn) = state.withLock { (held: inout HybridState) in
-            if let flight = held.flights[key] {
-                return (flight, false)
+        // Who is cancelled already starts nothing.
+        try Task.checkCancellation()
+        let (flight, reply, isOwn) = state.withLock { (held: inout HybridState) in
+            if let flight = held.flights[key], let reply = flight.join() {
+                return (flight, reply, false)
             }
 
-            let flight = Promise<HybridEntry, any Error>()
+            let flight = CacheFlight<HybridEntry>()
             held.flights[key] = flight
-            return (flight, true)
+            return (flight, flight.join()!, true)
         }
 
-        if !isOwn {
-            if let found = fresh(try await flight.value(), T.self) {
-                return found
-            }
-
-            return try await make()
+        if isOwn {
+            flight.start { await self.fly(key, flight, tags, options, make) }
+            return (try await flight.value(reply)).value as! T
         }
 
+        if let found = fresh(try await flight.value(reply), T.self) {
+            return found
+        }
+
+        return try await make()
+    }
+
+    // The value read or made, and those who wait told: the flight's work.
+    async fn fly<T: Serializable & Sendable>(_ key: String, _ flight: CacheFlight<HybridEntry>, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) {
         do {
             let entry = try await read(key, flight, tags, options, make)
             landed(key, flight)
-            flight.succeed(entry)
-            return entry.value as! T
+            flight.land(.Ok(entry))
         } catch {
             landed(key, flight)
-            flight.fail(error)
-            throw error
+            flight.land(.Err(error))
         }
     }
 
     // The distributed cache's, or made and set: the flight's own work.
-    async fn read<T: Serializable & Sendable>(_ key: String, _ flight: Promise<HybridEntry, any Error>, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) throws -> HybridEntry {
+    async fn read<T: Serializable & Sendable>(_ key: String, _ flight: CacheFlight<HybridEntry>, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) throws -> HybridEntry {
         if let distributed = distributed {
             if let bytes = try await distributed.get(key) {
                 if let entry = try await decoded(bytes, T.self) {
@@ -253,11 +264,11 @@ public final class HybridCache {
     }
 
     // Whether what the flight makes is still what the key is to have.
-    fn isCurrent(_ key: String, _ flight: Promise<HybridEntry, any Error>) -> Bool {
+    fn isCurrent(_ key: String, _ flight: CacheFlight<HybridEntry>) -> Bool {
         return state.withLock { (held: inout HybridState) in held.flights[key] === flight }
     }
 
-    fn landed(_ key: String, _ flight: Promise<HybridEntry, any Error>) {
+    fn landed(_ key: String, _ flight: CacheFlight<HybridEntry>) {
         state.withLock { (held: inout HybridState) in
             if held.flights[key] === flight {
                 held.flights.remove(key)
@@ -396,6 +407,6 @@ public final class HybridCache {
 }
 
 struct HybridState {
-    var flights: [String: Promise<HybridEntry, any Error>] = [:]
+    var flights: [String: CacheFlight<HybridEntry>] = [:]
     var generations: [String: Int] = [:]
 }

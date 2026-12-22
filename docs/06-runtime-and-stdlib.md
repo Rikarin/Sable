@@ -4836,7 +4836,10 @@ known only as `any Request`.
   however many tasks ask at a time: they wait for one `Promise`, and what it
   throws they all throw. A key set or removed, or a cache cleared, while its
   value is made wins over that value, which was made of what was there
-  before: only those who had asked get it, and it is not kept. Time is a `Clock`'s, so a `TestClock` expires
+  before: only those who had asked get it, and it is not kept. It is made in
+  a task of its own, with the first one's task-locals, as a `HybridCache`'s
+  is: a caller cancelled stops waiting and leaves the others be, and once
+  all of them are, the making is cancelled. Time is a `Clock`'s, so a `TestClock` expires
   entries in a test. `statistics` are .NET's `MemoryCacheStatistics`; with a
   `Meter`, `cache.requests` (hit, miss) and `cache.evictions` are counted.
   A read takes no lock, as .NET's does: an entry is a node of raw memory

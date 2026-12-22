@@ -1,0 +1,96 @@
+module Sable.Caching
+
+import Sable.Concurrency
+
+// What is being made for a key, in a task of its own, for all who ask
+// meanwhile: no one caller's, so that one that is cancelled ends its own
+// wait alone. Once all of them have, nobody wants it any more: the task is
+// cancelled, and who asks next begins another.
+@immutable
+final class CacheFlight<Value: Sendable> {
+    let state: Mutex<CacheFlightState<Value>>
+
+    init() {
+        state = Mutex(CacheFlightState())
+    }
+
+    // One more waits, for what comes there; none if all who did gave up.
+    fn join() -> Oneshot<Outcome<Value, any Error>>? {
+        return state.withLock { (held: inout CacheFlightState<Value>) in
+            if held.isAbandoned {
+                return none
+            }
+
+            let reply = Oneshot<Outcome<Value, any Error>>()
+            if let outcome = held.outcome {
+                reply.send(outcome)
+            } else {
+                held.waiting.append(reply)
+            }
+
+            held.count += 1
+            return reply
+        }
+    }
+
+    // The work begun, which ends by landing: with what is bound where it is
+    // asked for bound, as a child task would have it.
+    fn start(_ work: @escaping @Sendable async () -> Void) {
+        let locals = TaskLocals.capture()
+        let task = Task.detached {
+            await locals.run { await work() }
+        }
+
+        state.withLock { (held: inout CacheFlightState<Value>) in
+            if held.outcome == none {
+                held.task = task
+            }
+        }
+    }
+
+    // What came, waiting for it, or CancellationError once the running task
+    // is cancelled.
+    async fn value(_ reply: Oneshot<Outcome<Value, any Error>>) throws -> Value {
+        if let outcome = await reply.receive() {
+            return try outcome.get()
+        }
+
+        let unwanted = state.withLock { (held: inout CacheFlightState<Value>) -> Task<Void>? in
+            held.count -= 1
+            if held.count > 0 || held.outcome != none {
+                return none
+            }
+
+            held.isAbandoned = true
+            return held.task
+        }
+
+        unwanted?.cancel()
+        throw CancellationError()
+    }
+
+    // What was made, or why it was not, told to all who wait.
+    fn land(_ outcome: Outcome<Value, any Error>) {
+        let waiting = state.withLock { (held: inout CacheFlightState<Value>) in
+            let waiting = held.waiting
+            held.waiting = []
+            held.outcome = outcome
+            held.task = none
+            return waiting
+        }
+
+        for reply in waiting {
+            reply.send(outcome)
+        }
+    }
+}
+
+struct CacheFlightState<Value: Sendable> {
+    var waiting: Oneshot<Outcome<Value, any Error>>[] = []
+    var count: Int = 0
+    var isAbandoned: Bool = false
+    var outcome: Outcome<Value, any Error>? = none
+    var task: Task<Void>? = none
+
+    init() { }
+}

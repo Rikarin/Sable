@@ -1,0 +1,194 @@
+module CacheFlightTests
+
+// Who waits for a value being made may be cancelled, whoever began it
+// (#1648): getOrCreate of both caches.
+
+import Sable.Caching
+import Sable.Concurrency
+import Sable.Testing
+
+@derive(Equatable, Debug)
+enum Kind {
+    Memory
+    Hybrid
+    Shared
+}
+
+// Either cache, as one.
+@immutable
+final class Either {
+    let memory: MemoryCache<String, Int> = MemoryCache()
+    let hybrid: HybridCache
+    let kind: Kind
+
+    init(_ kind: Kind) {
+        self.kind = kind
+        hybrid = HybridCache(distributed: kind == .Shared ? MemoryDistributedCache() : none)
+    }
+
+    async fn getOrCreate(_ key: String, _ make: @escaping @Sendable async () throws -> Int) throws -> Int {
+        return kind == .Memory ? try await memory.getOrCreate(key, make) : try await hybrid.getOrCreate(key, make)
+    }
+
+    // What a caller is given: the value, or -1 where it is cancelled.
+    async fn ask(_ make: @escaping @Sendable async () throws -> Int) -> Int {
+        do {
+            return try await getOrCreate("k", make)
+        } catch let error as CancellationError {
+            return -1
+        } catch {
+            return -2
+        }
+    }
+}
+
+// A making that says it has begun, and goes on once let through; cancelled,
+// it says so and throws.
+@immutable
+final class Making {
+    let began: Channel<Bool> = Channel(capacity: 8)
+    let gate: Channel<Bool> = Channel(capacity: 8)
+    let ended: Channel<Bool> = Channel(capacity: 8)
+    let count: Atomic<Int> = Atomic(0)
+
+    async fn run() throws -> Int {
+        let made = count.add(1) + 1
+        await began.send(true)
+        if await gate.receive() == none {
+            // Its task is cancelled, so it is said from another.
+            let ended = self.ended
+            _ = Task.detached { await ended.send(true) }
+            throw CancellationError()
+        }
+
+        return made
+    }
+}
+
+@test(arguments: [Kind.Memory, .Hybrid, .Shared])
+async fn aCallerCancelledEndsItsOwnWaitAlone(kind: Kind) {
+    let cache = Either(kind)
+    let making = Making()
+    let first = Task.spawn { await cache.ask { try await making.run() } }
+    _ = await making.began.receive()
+    let second = Task.spawn { await cache.ask { 7 } }
+    let third = Task.spawn { await cache.ask { 8 } }
+    await Task.settle()
+    // The one who began it, and one who waits, while it is held.
+    first.cancel()
+    assertEqual(await first.value, -1)
+    third.cancel()
+    assertEqual(await third.value, -1)
+    await making.gate.send(true)
+    assertEqual(await second.value, 1)
+    assertEqual(await cache.ask { 9 }, 1)
+    assertEqual(making.count.load(), 1)
+}
+
+@test(arguments: [Kind.Memory, .Hybrid, .Shared])
+async fn aMakingNobodyWaitsForIsCancelledAndTheNextAnew(kind: Kind) {
+    let cache = Either(kind)
+    let making = Making()
+    let first = Task.spawn { await cache.ask { try await making.run() } }
+    _ = await making.began.receive()
+    let second = Task.spawn { await cache.ask { 7 } }
+    await Task.settle()
+    first.cancel()
+    second.cancel()
+    assertEqual(await first.value, -1)
+    assertEqual(await second.value, -1)
+    expect(await making.ended.receive() == true)
+    assertEqual(await cache.ask { 3 }, 3)
+    assertEqual(await cache.ask { 4 }, 3)
+}
+
+// One who asks after all have given up, while the making they left has not
+// yet ended, waits for one of its own, which the old one's end leaves be.
+@test(arguments: [Kind.Memory, .Hybrid, .Shared])
+async fn aMakingThatHeedsNoCancellingIsNotWaitedFor(kind: Kind) {
+    let cache = Either(kind)
+    let began = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let first = Task.spawn {
+        await cache.ask {
+            began.succeed(true)
+            _ = await gate.value()
+            return 1
+        }
+    }
+
+    _ = await began.value()
+    first.cancel()
+    assertEqual(await first.value, -1)
+    let making = Making()
+    let second = Task.spawn { await cache.ask { try await making.run() + 10 } }
+    _ = await making.began.receive()
+    gate.succeed(true)
+    await Task.settle()
+    await making.gate.send(true)
+    assertEqual(await second.value, 11)
+    assertEqual(await cache.ask { 5 }, 11)
+}
+
+@test(arguments: [Kind.Memory, .Hybrid, .Shared])
+async fn whoIsCancelledAlreadyIsGivenWhatIsThereAndMakesNothing(kind: Kind) {
+    let cache = Either(kind)
+    let made = Atomic(0)
+    let go = Promise<Bool, Never>()
+    let early = Task.spawn {
+        _ = await go.value()
+        return await cache.ask {
+            made.add(1)
+            return 1
+        }
+    }
+
+    early.cancel()
+    go.succeed(true)
+    assertEqual(await early.value, -1)
+    assertEqual(made.load(), 0)
+    assertEqual(await cache.ask { 2 }, 2)
+    let late = Task.spawn {
+        _ = await go.value()
+        return await cache.ask { 3 }
+    }
+
+    late.cancel()
+    assertEqual(await late.value, 2)
+}
+
+// In a task of its own, it sees what is bound where it was asked for.
+@test(arguments: [Kind.Memory, .Hybrid, .Shared])
+async fn aMakingHasTheTaskLocalsOfWhoBeganIt(kind: Kind) {
+    let cache = Either(kind)
+    let request = TaskLocal(0)
+    assertEqual(await request.withValue(17) { await cache.ask { request.value } }, 17)
+}
+
+// Callers cancelled as the value comes: each has it or is cancelled, and
+// the cache has one value.
+@test
+async fn callersMayBeCancelledAsTheValueComes() {
+    for _ in 0..<500 {
+        let cache = Either(.Memory)
+        let gate = Promise<Bool, Never>()
+        var asking: Task<Int>[] = []
+        for i in 0..<4 {
+            asking.append(Task.spawn {
+                await cache.ask {
+                    _ = await gate.value()
+                    return i + 1
+                }
+            })
+        }
+
+        gate.succeed(true)
+        asking[0].cancel()
+        asking[1].cancel()
+        let values = [await asking[0].value, await asking[1].value, await asking[2].value, await asking[3].value]
+        let kept = await cache.ask { 9 }
+        expect(kept >= 1 && kept <= 4)
+        expect(values[2] == kept && values[3] == kept, "\(values): \(kept)")
+        expect((values[0] == kept || values[0] == -1) && (values[1] == kept || values[1] == -1), "\(values): \(kept)")
+    }
+}

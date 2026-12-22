@@ -230,7 +230,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
     // Sets the key's value; one that a flight made, only if the key was
     // neither set nor removed meanwhile, and the flight has landed.
-    fn put(_ key: Key, _ value: Value, _ entry: CacheEntryOptions, madeBy flight: Promise<Value, any Error>?) {
+    fn put(_ key: Key, _ value: Value, _ entry: CacheEntryOptions, madeBy flight: CacheFlight<Value>?) {
         if (entry.expiresAfter != none || entry.sliding != none) && !timed.load(ordering: .Relaxed) {
             timed.store(true)
         }
@@ -339,6 +339,11 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// it is made once, and those who ask while it is wait for it: what it
     /// throws, they all do, and nothing is set.
     ///
+    /// It is made in a task of its own, with the task-locals of the first who
+    /// asked: a caller that is cancelled ends its own wait, with
+    /// CancellationError, and not that of the others. Once all of them are,
+    /// the making is cancelled, and who asks next has it made anew.
+    ///
     /// What is being made while its key is set or removed, or the cache
     /// cleared, was made of what was there before: those who asked for it
     /// before get it, and it is not kept, so that whoever asks after gets
@@ -354,27 +359,30 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// let again = try! await cache.getOrCreate(1) { "uno" }
     /// assert(first == "one" && again == "one" && made.load() == 1)
     /// ```
-    public async fn getOrCreate(_ key: Key, options: CacheEntryOptions? = none, _ make: async () throws -> Value) throws -> Value {
+    public async fn getOrCreate(_ key: Key, options: CacheEntryOptions? = none, _ make: @escaping @Sendable async () throws -> Value) throws -> Value {
         if let found = get(key) {
             return found
         }
 
+        // Who is cancelled already starts nothing.
+        try Task.checkCancellation()
         let time = self.time()
-        let (found, flight, isOwn, left) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, Promise<Value, any Error>, Bool, CacheLeft<Key, Value>) in
+        let (found, waiting, isOwn, left) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, (CacheFlight<Value>, Oneshot<Outcome<Value, any Error>>)?, Bool, CacheLeft<Key, Value>) in
             let node = held.find(key, time)
             if node != 0 {
-                return (CacheStore<Key, Value>.valueOf(node), Promise(), false, held.taken())
+                return (CacheStore<Key, Value>.valueOf(node), none, false, held.taken())
             }
 
-            if let flight = held.flights[key] {
-                return (none, flight, false, held.taken())
+            if let flight = held.flights[key], let reply = flight.join() {
+                return (none, (flight, reply), false, held.taken())
             }
 
-            let flight = Promise<Value, any Error>()
+            let flight = CacheFlight<Value>()
+            let reply = flight.join()!
             Runtime.share(key)
             held.flights[key] = flight
             held.changed = true
-            return (none, flight, true, held.taken())
+            return (none, (flight, reply), true, held.taken())
         }
 
         tell(left)
@@ -382,12 +390,19 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             return found
         }
 
-        if !isOwn {
-            return try await flight.value()
+        let (flight, reply) = waiting!
+        if isOwn {
+            let entry = options ?? entryOptions
+            flight.start { await self.fly(key, flight, entry, make) }
         }
 
+        return try await flight.value(reply)
+    }
+
+    // The value made and set, and those who wait told: the flight's work.
+    async fn fly(_ key: Key, _ flight: CacheFlight<Value>, _ options: CacheEntryOptions, _ make: async () throws -> Value) {
         do {
-            var entry = options ?? entryOptions
+            var entry = options
             var made: Value? = none
             if linksEntries {
                 let link = CacheLink()
@@ -399,12 +414,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             }
 
             put(key, made!, entry, madeBy: flight)
-            flight.succeed(made!)
-            return made!
+            flight.land(.Ok(made!))
         } catch {
             withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in _ = held.land(key, flight) }
-            flight.fail(error)
-            throw error
+            flight.land(.Err(error))
         }
     }
 

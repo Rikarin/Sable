@@ -3918,6 +3918,10 @@ lowered and after the last pass, `1` as lowered and after every pass, so
 that a failure names the pass. `sable build --timings` says what it took
 (`verify`, and `pass: verify`).
 
+One check is made of every build as lowered, verified or not (`check slots`
+in the timings): that no vtable or witness table has two methods in one slot,
+which would call one for the other (#1586).
+
 **For a bug report.** A verifier's failure is an internal error that stops
 the build. An optimised build that skips the verifier goes on with the same
 bad SIL, and what would have been that message may be clang rejecting the

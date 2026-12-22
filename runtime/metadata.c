@@ -1144,6 +1144,26 @@ void *sable_box_unwrapped(const void *box) {
     return sable_opaque_box(held, wrapped);
 }
 
+// Whether a box holds the 'none' of an optional, which is one of whichever
+// optional a cast asks for (#1518).
+bool sable_box_holds_none(const void *box) {
+    box = sable_box_innermost(box);
+    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *type = box_type->argument_count == 1 ? type_argument(box_type, 0) : NULL;
+    if (type == NULL || type->kind != SABLE_KIND_OPTIONAL || type->argument_count != 1) {
+        return false;
+    }
+
+    const SableTypeMetadata *wrapped = type_argument(type, 0);
+    if (is_never(wrapped)) {
+        return true;
+    }
+
+    int64_t some;
+    const SableTypeMetadata *optional = optional_made(wrapped, &some);
+    return sable_enum_tag((char *)box + type_fields(box_type)[0].offset, optional) != some;
+}
+
 // 'e as? T' in code that knows T only by its metadata (#297): an existential
 // is asked of the caster the image made where the type was known, registered
 // as boxers are, or, with none, of the registry; any other type is the one
@@ -1226,7 +1246,18 @@ bool sable_existential_cast(void *box, const SableTypeMetadata *to, void *into) 
 
     void *held = sable_box_unwrapped(box);
     if (held == NULL) {
-        return false;
+        if (to->kind != SABLE_KIND_OPTIONAL || to->argument_count != 1 || !sable_box_holds_none(box)) {
+            return false;
+        }
+
+        memset(into, 0, (size_t)to->size);
+        if (!is_never(type_argument(to, 0))) {
+            int64_t some;
+            const SableTypeMetadata *optional = optional_made(type_argument(to, 0), &some);
+            sable_enum_inject(into, 1 - some, optional);
+        }
+
+        return true;
     }
 
     bool is_one = sable_existential_cast(held, to, into);

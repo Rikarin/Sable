@@ -54,7 +54,9 @@ optional of unions is boxed as the type it is. A box holding an optional keeps
 it, so `type(of:)` one is `Int?`, but `is`, `as?`, `as!` and the patterns ask
 the optional first and then what it holds, at any depth: a boxed `(3 as Int?)`
 or `(3 as (Int | String)?)` is an `Int`, and a boxed `none` is not
-(SYNTAX.md §16, "Casts and tests").
+(SYNTAX.md §16, "Casts and tests"). It is one of any optional asked for, as a
+`none` is where its type is known (§3.5): a boxed `none as Puppy?` is a `Dog?`,
+and gives `none`.
 
 The other way, a value is one of a union where it is one of the union's
 types: `x is (Int | String)`, `x as? (Int | String)` and the patterns ask an

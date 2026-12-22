@@ -2449,7 +2449,8 @@ of the value it holds: `none` is no `T`, and `as!` of it traps.
 Of an existential that holds an optional they ask first whether that optional is
 one, and then, at any depth, of the value it holds: of `let x: any Any = (3 as
 Int?)`, `x is Int?`, `x is Int` and `x is Comparable` are true and `x as?
-Int` is `3`; of `(none as Int?)`, only `x is Int?` is. `type(of: x)` stays
+Int` is `3`; of `(none as Int?)`, only `x is Int?` is, and any other optional
+asked for, `x is String?`, as a `none` is one of each. `type(of: x)` stays
 `Int?`.
 
 Of a structural union they ask the same of the value it holds, whichever case

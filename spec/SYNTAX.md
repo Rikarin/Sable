@@ -433,7 +433,19 @@ What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter
 — and an element is one only where its array is: `&xs[0]` and `xs[0] = 1`
 are refused for a `let xs`, and for an array a call gives, `&make()[0]`
-(S3010), rather than writing a copy that is then dropped.
+(S3010), rather than writing a copy that is then dropped. It is of the
+parameter's own type: the call may store any `T` in what an `inout T` names,
+so a subclass's variable is not lent as an `inout Base`, nor an `Int`'s as an
+`inout Int?`, nor a conformer's as an `inout any P` (S3007). A binding a test
+narrowed is lent as it was declared.
+
+A change made in place writes every property on its way, up to an object:
+`s.items.append(1)`, `s.items[0] = 1`, `s.items[0].n = 1` and `f(&s.items)`
+all write the property `items` of `s`, as `s.items = []` does. So each is
+refused where that is: with a setter not visible there (`private(set)`,
+S3010), and for the state of an actor the code is outside of (S3206, §19).
+`c.window.title = "x"`, with `window` a class, writes the window, and only
+reads `c.window`.
 
 ### References that write
 
@@ -941,7 +953,10 @@ metadata and, for each protocol it names, the type's witness table for that
 conformance: three words for `any P`, a word more per extra protocol of `any
 A & B` (docs/06 §6.2). Copying one shares the box; changing the value through
 it (a setter, a `mutating` requirement) first copies the box if another `any P`
-shares it. A requirement is called through the table, with the value where
+shares it. It is a value, then, and changes only where one may: a `let`, a
+parameter or a call's result of type `any P` refuses both (S3010, S3041), as
+one of a concrete type does, unless `P` is met by classes alone (`protocol P:
+AnyObject`), whose setters write the object. A requirement is called through the table, with the value where
 the box holds it. A member of an extension of `P` that is no requirement, and
 generic code given the existential for a type parameter (`fn twice<T: P>(_ x:
 T)` called with an `any P`), **open** it: they run with the value's own type,
@@ -2972,6 +2987,16 @@ awaited as the scope ends.
   requirement, whose callers await it — through a generic or an
   existential too, the call hops into the actor — but not a synchronous
   one (S3237).
+- A `nonisolated` member runs wherever its caller does, so it reaches the
+  actor's other state as code outside the actor does: a `var` or an isolated
+  method by an `await` (S3035 where the member is not `async`), changing
+  neither (S3206); a `let` and what else is `nonisolated` freely. A
+  `nonisolated` property is a `let` or computed, never a stored `var`
+  (S3211).
+- Only the actor changes its state. From outside, an assignment, a compound
+  one, a call of a `mutating` method (`await a.items.append(1)`) and an `&`
+  argument are S3206 alike; so they are for `@MainActor` state elsewhere than
+  on the main actor.
 - `Sendable` is a protocol; crossing an isolation boundary requires it, checked
   at compile time. A task's closure — `Task.spawn`'s, `Task.detached`'s, a
   group's `spawn`'s, `Task.blocking`'s, an `async let`'s — crosses one:

@@ -57,6 +57,13 @@ extension Binder {
         let definition = actorType.originalDefinition
         var at: Symbol? = containingSymbol
         while let here = at {
+            // A 'nonisolated' member, and a closure or a local function
+            // inside one, runs wherever its caller does: to the actor's
+            // state it is code outside the actor (#1343).
+            if here.isNonisolated {
+                return true
+            }
+
             if here === definition {
                 return false
             }
@@ -80,12 +87,13 @@ extension Binder {
         return member.containingSymbol
     }
 
-    /// Whether a declaration, or what it is in, is '@MainActor'.
+    /// Whether a declaration, or what it is in, is '@MainActor'. One that is
+    /// 'nonisolated' is not, whatever its type is.
     static fn onMainActor(_ symbol: Symbol) -> Bool {
         var at: Symbol? = symbol
         while let here = at, !(here is ModuleSymbol) {
             if here.hasAttribute("MainActor") {
-                return true
+                return !Symbol.isNonisolated(symbol, inside: here)
             }
 
             at = here.containingSymbol
@@ -121,7 +129,7 @@ extension Binder {
     /// An actor's stored property reached from outside it (SYNTAX.md §19):
     /// read only by waiting for the actor, as a call is; never changed but
     /// by the actor itself. A 'let' cannot change, so reading one does not
-    /// wait.
+    /// wait; what it holds comes out of the actor all the same.
     fn checkIsolatedField(_ syntax: SyntaxNode, _ field: FieldSymbol) {
         if field.isStatic || !isolatedFromHere(field) {
             if field.isMutable && !field.isStatic && hopsFromAsyncClosure(field) {
@@ -131,17 +139,36 @@ extension Binder {
             return
         }
 
-        if assignedSpine.contains(where: { $0 == syntax }) {
-            error(.ERR_ActorStateFromOutside, syntax.span, "'\(field.name)' is the state of \(Binder.isolation(field)), which only it changes; give it a method that changes it, and call that")
+        if isPlaceBeingWritten(syntax) && !isReadOnTheWay(syntax, field) {
+            reportIsolatedWrite(field, syntax)
             return
         }
 
-        if !field.isMutable && !field.isComputed {
-            return
+        if field.isMutable || field.isComputed {
+            markAsync(syntax.span, "reading '\(field.name)', isolated to \(Binder.isolation(field)),")
         }
 
-        markAsync(syntax.span, "reading '\(field.name)', isolated to \(Binder.isolation(field)),")
         checkSendable(field.type, syntax.span, "'\(field.name)'", field)
+    }
+
+    /// Whether a property named in a place being written is only read there:
+    /// 'a.window' of 'a.window.title = t' holds the object that is written.
+    fn isReadOnTheWay(_ syntax: SyntaxNode, _ field: FieldSymbol) -> Bool {
+        let held = (field.type as? OptionalTypeSymbol)?.underlyingType ?? field.type
+        guard isObject(held) else {
+            return false
+        }
+
+        var at = syntax
+        while let parent = Compilation.syntaxParent(at) {
+            if ParenthesizedExpressionSyntax.cast(parent) == none {
+                return isPlaceBeingWritten(parent)
+            }
+
+            at = parent
+        }
+
+        return false
     }
 
     /// What is passed to a '@Sendable' parameter: a closure written there,

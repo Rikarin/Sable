@@ -3,6 +3,7 @@ module Http1Tests
 // HTTP/1.1's messages (Sable.Net.Http), tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Net.Http
 
+import HttpSupport
 import Sable.Concurrency
 import Sable.IO
 import Sable.Net.Http
@@ -46,7 +47,7 @@ fn aRequestHeadIsParsedAndWritten() throws {
     var headers = HttpHeaders()
     headers.add("Host", "example.com")
     headers.add("Content-Length", "3")
-    let written = Http1.requestHead(Http1RequestHead(.put, "/a?b", headers: headers))
+    let written = try! Http1.requestHead(Http1RequestHead(.put, "/a?b", headers: headers))
     let head = try Http1.parseRequestHead(written)
     expect(head == Http1RequestHead(.put, "/a?b", headers: headers))
     expect(try Http1.requestFraming(head) == .Length(3))
@@ -123,7 +124,7 @@ fn aBrokenRequestHeadThrows(_ text: String) {
 fn aResponseHeadIsWritten() {
     var headers = HttpHeaders()
     headers.add("Content-Length", "0")
-    let text = String.fromUtf8Lossy(Http1.responseHead(Http1ResponseHead(.notFound, headers: headers)))
+    let text = String.fromUtf8Lossy(try! Http1.responseHead(Http1ResponseHead(.notFound, headers: headers)))
     expect(text == "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
 }
 
@@ -376,4 +377,33 @@ fn aBadChunkSizeAcrossSegmentsIsAnErrorWithItsText() async throws {
     let head = try await reader.readResponseHead()
     let body = reader.body(try Http1.responseFraming(head, method: .get))
     await expectThrows(saying: "'zz' is not a chunk's size") { _ = try await body.text() }
+}
+
+// A field with a CR, LF or NUL would be more than one, and a name that is
+// no token no field (RFC 9110 §5.1, §5.5).
+@test(arguments: [
+    ("X-User", "alice\r\nAuthorization: Bearer stolen"),
+    ("X-User", "alice\nX-Evil: 1"),
+    ("X-User", "alice\rX-Evil: 1"),
+    ("X-User", "a\0b"),
+    ("Bad Name\r\nX-Evil", "1"),
+    ("X-Evil:", "1"),
+    ("", "1"),
+])
+fn aHeadWithAFieldThatIsNotOneIsNotWritten(_ name: String, _ value: String) {
+    var headers = HttpHeaders()
+    headers.add("Host", "example.com")
+    headers.add(name, value)
+    expect(isInvalidField(expectThrows(HttpError.self) { _ = try Http1.requestHead(Http1RequestHead(.get, "/", headers: headers)) }))
+    var bytes: U8[] = []
+    expect(isInvalidField(expectThrows(HttpError.self) { try Http1.appendResponseHead(Http1ResponseHead(.found, headers: headers), to: &bytes) }))
+    expect(bytes.isEmpty)
+}
+
+@test
+fn aStartLineThatWouldBeMoreIsNotWritten() {
+    expect((try? Http1.requestHead(Http1RequestHead(HttpMethod("GET / HTTP/1.1\r\nX: 1\r\n\r\nGET"), "/"))) == none)
+    expect((try? Http1.requestHead(Http1RequestHead(.get, "/ HTTP/1.1\r\nX: 1"))) == none)
+    expect((try? Http1.responseHead(Http1ResponseHead(.ok, reason: "OK\r\nX: 1"))) == none)
+    expect((try? Http1.responseHead(Http1ResponseHead(.ok, headers: HttpHeaders([HttpField("X-Name", "été")])))) != none)
 }

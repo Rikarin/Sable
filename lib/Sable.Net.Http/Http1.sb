@@ -61,15 +61,35 @@ public union Http1Framing: Sendable {
 /// ```sable
 /// var headers = HttpHeaders()
 /// headers.add("Host", "example.com")
-/// let head = Http1.requestHead(Http1RequestHead(.get, "/", headers: headers))
+/// let head = try! Http1.requestHead(Http1RequestHead(.get, "/", headers: headers))
 /// assert(.fromUtf8Lossy(head) == "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 ///
 /// let response = try! Http1.parseResponseHead("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".utf8Bytes())
 /// assert(response.status == .ok && try! Http1.responseFraming(response, method: .get) == .Length(2))
 /// ```
 public struct Http1 {
-    /// The request's head as it is sent.
-    public static fn requestHead(_ head: Http1RequestHead) -> U8[] {
+    /// The request's head as it is sent. A head that would be read as
+    /// another, or as more than one, is refused: `InvalidField` for a field
+    /// `HttpHeaders.validate` refuses, `InvalidRequest` for a method that is
+    /// not a token or a target with white space or a control character
+    /// (RFC 9112 §3).
+    ///
+    /// ```sable
+    /// let headers = HttpHeaders([HttpField("X-User", "alice\r\nAuthorization: Bearer stolen")])
+    /// assert((try? Http1.requestHead(Http1RequestHead(.get, "/", headers: headers))) == none)
+    /// ```
+    public static fn requestHead(_ head: Http1RequestHead) throws(HttpError) -> U8[] {
+        if !Http1.isToken(head.method.name) {
+            throw .InvalidRequest("the method is not a token")
+        }
+
+        for b in head.target.utf8 {
+            if b <= 0x20 || b == 0x7F {
+                throw .InvalidRequest("the target has white space or a control character")
+            }
+        }
+
+        try head.headers.validate()
         var bytes: U8[] = []
         bytes.reserveCapacity(Http1.fieldsLength(head.headers) + head.target.utf8Count + 32)
         bytes.append(utf8: head.method.name)
@@ -83,22 +103,30 @@ public struct Http1 {
         return bytes
     }
 
-    /// The response's head as it is sent.
-    public static fn responseHead(_ head: Http1ResponseHead) -> U8[] {
+    /// The response's head as it is sent; refused as `appendResponseHead`
+    /// says.
+    public static fn responseHead(_ head: Http1ResponseHead) throws(HttpError) -> U8[] {
         var bytes: U8[] = []
-        Http1.appendResponseHead(head, to: &bytes)
+        try Http1.appendResponseHead(head, to: &bytes)
         return bytes
     }
 
     /// The response's head appended to the bytes, as it is sent: what a
     /// server writes its head and a body it has at hand by, in one write.
+    /// A field `HttpHeaders.validate` refuses, or a reason with a CR, LF or
+    /// NUL, throws `InvalidField`, and nothing is appended.
     ///
     /// ```sable
     /// var bytes: U8[] = []
-    /// Http1.appendResponseHead(Http1ResponseHead(.notFound), to: &bytes)
+    /// try! Http1.appendResponseHead(Http1ResponseHead(.notFound), to: &bytes)
     /// assert(.fromUtf8Lossy(bytes) == "HTTP/1.1 404 Not Found\r\n\r\n")
     /// ```
-    public static fn appendResponseHead(_ head: Http1ResponseHead, to bytes: inout U8[]) {
+    public static fn appendResponseHead(_ head: Http1ResponseHead, to bytes: inout U8[]) throws(HttpError) {
+        if !HttpHeaders.isFieldValue(head.reason) {
+            throw .InvalidField("the reason has a CR, LF or NUL")
+        }
+
+        try head.headers.validate()
         bytes.reserveCapacity(bytes.count + Http1.fieldsLength(head.headers) + head.reason.utf8Count + 20)
         Http1.appendStatusLine(head.status, version: head.version, reason: head.reason, to: &bytes)
         appendFields(&bytes, head.headers)
@@ -127,7 +155,9 @@ public struct Http1 {
         bytes.append(10)
     }
 
-    /// A field's line appended: "name: value" and CRLF.
+    /// A field's line appended: "name: value" and CRLF. The two are written
+    /// as they are: whoever writes a head with this checks its fields first
+    /// (`HttpHeaders.validate`).
     public static fn appendField(_ name: String, _ value: String, to bytes: inout U8[]) {
         bytes.append(utf8: name)
         bytes.append(0x3A)

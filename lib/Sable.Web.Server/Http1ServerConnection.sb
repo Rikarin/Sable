@@ -144,10 +144,8 @@ final class Http1ServerConnection: ServerConnection {
                 hosts += 1
             }
 
-            for b in field.value.utf8 {
-                if b == 0 || b == 13 || b == 10 {
-                    return .badRequest
-                }
+            if !HttpHeaders.isFieldValue(field.value) {
+                return .badRequest
             }
         }
 
@@ -224,7 +222,10 @@ final class Http1ServerConnection: ServerConnection {
         headers.add("Content-Length", "0")
         headers.add("Connection", "close")
         server.addServerFields(&headers, altSvc: altSvc)
-        try? await transport.write(Http1.responseHead(Http1ResponseHead(status, headers: headers)))
+        if let bytes = try? Http1.responseHead(Http1ResponseHead(status, headers: headers)) {
+            try? await transport.write(bytes)
+        }
+
         // Read past what the client still sends, so that closing with it
         // unread does not reset the connection before the answer is read.
         timer.expire(after: ServerTransport.lingerTimeout)
@@ -509,7 +510,7 @@ final class Http1ServerConnection: ServerConnection {
                 try await sender.send(buffer[start..<12 + got])
             }
 
-            try await sender.send(Http1ServerConnection.lastChunk(body.trailers))
+            try await sender.send(try Http1ServerConnection.lastChunk(body.trailers))
         } catch {
             failed = error
         }
@@ -531,8 +532,16 @@ final class Http1ServerConnection: ServerConnection {
         bytes.append(10)
     }
 
-    /// The last chunk, of no bytes, and the trailer fields after it.
-    static fn lastChunk(_ trailers: HttpHeaders) -> U8[] {
+    /// The last chunk, of no bytes, and the trailer fields after it; none
+    /// where a field cannot be sent, and the response is cut short: its head
+    /// has gone, so nothing else can tell the client.
+    static fn lastChunk(_ trailers: HttpHeaders) throws(IoError) -> U8[] {
+        do {
+            try trailers.validate()
+        } catch {
+            throw error.asIoError
+        }
+
         var text = "0\r\n"
         for field in trailers {
             text += "\(field.name): \(field.value)\r\n"

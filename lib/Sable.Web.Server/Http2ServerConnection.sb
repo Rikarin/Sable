@@ -705,6 +705,11 @@ final class Http2ServerConnection: ServerConnection {
         var pseudoDone = false
         for field in fields {
             let name = field.name
+            // A CR, LF or NUL in a value is malformed (RFC 9113 §8.2.1).
+            if !HttpHeaders.isFieldValue(field.value) {
+                return none
+            }
+
             if name.hasPrefix(":") {
                 if pseudoDone {
                     return none
@@ -728,6 +733,10 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             pseudoDone = true
+            if !Http1.isToken(name) {
+                return none
+            }
+
             let bytes = name.utf8
             for i in 0..<name.utf8Count {
                 let b = bytes[i]
@@ -887,7 +896,7 @@ final class Http2ServerConnection: ServerConnection {
             let withTrailers = !trailers.isEmpty && !noBody
             try await sendHeaders(id, fields, end: !withTrailers)
             if withTrailers {
-                try await sendHeaders(id, Http2ServerConnection.lowercased(trailers), end: true)
+                try await sendTrailers(id, trailers)
             }
 
             markResponded(id)
@@ -920,7 +929,7 @@ final class Http2ServerConnection: ServerConnection {
                 }
 
                 if !trailers.isEmpty {
-                    try await sendHeaders(id, Http2ServerConnection.lowercased(trailers), end: true)
+                    try await sendTrailers(id, trailers)
                 }
 
                 markResponded(id)
@@ -953,7 +962,7 @@ final class Http2ServerConnection: ServerConnection {
             if step.isEmpty {
                 let trailers = body.trailers
                 if !trailers.isEmpty {
-                    try await sendHeaders(id, Http2ServerConnection.lowercased(trailers), end: true)
+                    try await sendTrailers(id, trailers)
                 } else if !(try await sendData(id, [], end: true)) {
                     return
                 }
@@ -967,6 +976,19 @@ final class Http2ServerConnection: ServerConnection {
                 return
             }
         }
+    }
+
+    /// The trailer fields sent, ending the stream; it is reset if one of
+    /// them cannot be sent, the response's head having gone.
+    fn sendTrailers(_ id: Int, _ trailers: HttpHeaders) async throws(HttpError) {
+        do {
+            try trailers.validate()
+        } catch {
+            try await reset(id, .internalError)
+            return
+        }
+
+        try await sendHeaders(id, Http2ServerConnection.lowercased(trailers), end: true)
     }
 
     static fn lowercased(_ headers: HttpHeaders) -> HttpHeaders {

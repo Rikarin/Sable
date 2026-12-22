@@ -620,7 +620,9 @@ public final class HttpServer: HostedService {
     }
 
     /// The handler's response to the request; a handler that throws is
-    /// answered 500, or 413 if it read the body past its limit. Every
+    /// answered 500, or 413 if it read the body past its limit, and one
+    /// whose response has a header field that cannot be sent — a CR or LF
+    /// in it would split the response (RFC 9110 §5.5) — 500. Every
     /// protocol answers its requests by this. Where spans or metrics are
     /// recorded, it is a server span, the child of the context the request
     /// carries, and it is measured (`Instrumentation`).
@@ -634,7 +636,13 @@ public final class HttpServer: HostedService {
 
     fn answer(_ request: HttpServerRequest) async -> HttpResponse {
         do {
-            return try await app.handle(request)
+            let response = try await app.handle(request)
+            if HttpServer.isSendable(response) {
+                return response
+            }
+
+            response.body.close()
+            return HttpServer.errorResponse(.internalServerError)
         } catch {
             if request.isBodyTooLarge {
                 return HttpServer.errorResponse(.contentTooLarge)
@@ -642,6 +650,22 @@ public final class HttpServer: HostedService {
 
             return HttpServer.errorResponse(.internalServerError)
         }
+    }
+
+    /// Whether the response's fields, and its body's type, are ones a
+    /// response may have.
+    static fn isSendable(_ response: HttpResponse) -> Bool {
+        do {
+            try response.headers.validate()
+        } catch {
+            return false
+        }
+
+        if let type = response.body.contentType {
+            return HttpHeaders.isFieldValue(type)
+        }
+
+        return true
     }
 
     /// A response of the status and no body.

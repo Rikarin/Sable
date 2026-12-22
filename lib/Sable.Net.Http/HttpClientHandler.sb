@@ -75,6 +75,7 @@ public final class HttpClientHandler: HttpHandler {
                 }
             }
 
+            try HttpClientHandler.validate(outgoing)
             var response = try await sendOnce(outgoing)
             if response.version != .Http3 && options.allowHttp3 && outgoing.isSecure {
                 if let field = response.headers["Alt-Svc"] {
@@ -173,6 +174,20 @@ public final class HttpClientHandler: HttpHandler {
 
         if hostless {
             throw .InvalidUrl("'\(url.href)' has no host")
+        }
+    }
+
+    /// Why the request cannot be sent, in whatever version, thrown: its
+    /// method is not a token, or a field of it is one `HttpHeaders.validate`
+    /// refuses. Checked before a connection is taken for it.
+    static fn validate(_ request: HttpRequest) throws(HttpError) {
+        if !Http1.isToken(request.method.name) {
+            throw .InvalidRequest("the method is not a token")
+        }
+
+        try request.headers.validate()
+        if let type = request.body?.contentType, !HttpHeaders.isFieldValue(type) {
+            throw .InvalidField("the body's content type has a CR, LF or NUL")
         }
     }
 
@@ -603,8 +618,9 @@ public final class HttpClientHandler: HttpHandler {
             headers.add("Proxy-Authorization", credentials)
         }
 
+        let bytes = try Http1.requestHead(Http1RequestHead(.connect, authority, headers: headers))
         do {
-            try await tcp.write(Http1.requestHead(Http1RequestHead(.connect, authority, headers: headers)))
+            try await tcp.write(bytes)
         } catch {
             tcp.close()
             throw .of(error)
@@ -668,7 +684,14 @@ public final class HttpClientHandler: HttpHandler {
             }
         }
 
-        var bytes = Http1.requestHead(Http1RequestHead(request.method, target, headers: headers))
+        var bytes: U8[] = []
+        do {
+            bytes = try Http1.requestHead(Http1RequestHead(request.method, target, headers: headers))
+        } catch {
+            connection.close()
+            throw error
+        }
+
         // Expect: 100-continue: the head alone, the body once the server
         // says to go on, or the time is up (RFC 9110 §10.1.1).
         var continuing: ContinueGate? = none

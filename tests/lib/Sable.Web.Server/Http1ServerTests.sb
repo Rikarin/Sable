@@ -486,3 +486,63 @@ fn aStreamToAClientThatHasGoneEndsItsConnection() async {
     other.close()
     await running.stop()
 }
+
+/// A response with a field or a body's type that would split it, by the
+/// request's path.
+fn splitting(_ request: HttpServerRequest) -> HttpResponse {
+    var response = text("body")
+    match request.path {
+        case "/value" => { response.headers.add("Location", "/next\r\nSet-Cookie: session=attacker") }
+        case "/name"  => { response.headers.add("X\r\nSet-Cookie", "session=attacker") }
+        case "/type"  => { response = HttpResponse(.ok, body: HttpBody(text: "a", contentType: "text/plain\r\nSet-Cookie: session=attacker")) }
+        default       => { }
+    }
+
+    return response
+}
+
+// RFC 9110 §5.5: over every version, as `HttpServer.respond` checks them.
+@test
+fn aResponseAFieldWouldSplitIsA500() async throws {
+    let running = await start { request in splitting(request) }
+    let raw = await RawClient.connect(running.port)
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    for path in ["/value", "/name", "/type"] {
+        await raw.send("GET \(path) HTTP/1.1\r\nHost: a\r\n\r\n")
+        let (head, body) = (await raw.response())!
+        expect(head.status == .internalServerError && !head.headers.contains("Set-Cookie") && body == "", path)
+        let over2 = try await client.send(priorKnowledge(.get, running.base + path))
+        expect(over2.status == .internalServerError && !over2.headers.contains("Set-Cookie"), path)
+    }
+
+    await raw.send("GET /plain HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())!.1 == "body")
+    raw.close()
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn trailersThatWouldSplitTheResponseCutItShort() async throws {
+    let running = await start { request in
+        let pipe = Pipe()
+        try await pipe.writer.write("data".utf8Bytes())
+        await pipe.writer.complete()
+        let response = HttpResponse(.ok, body: HttpBody(stream: pipe.reader))
+        response.body.trailers = HttpHeaders([HttpField("X-Sum", "1\r\n\r\nHTTP/1.1 200 OK")])
+        return response
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())!.1 == "<broken>")
+    expect(await raw.isClosed())
+    raw.close()
+    let raw2 = await RawHttp2.connect(running.port)
+    await raw2.send(raw2.get(1))
+    let (stream, code) = (await raw2.reset())!
+    expect(stream == 1 && code == .internalError)
+    raw2.close()
+    await running.stop()
+}

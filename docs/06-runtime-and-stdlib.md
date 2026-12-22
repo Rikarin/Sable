@@ -2054,7 +2054,8 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     SHAKE; Hmac, KMAC; Hkdf, Pbkdf2,
                     Scrypt, Argon2id; PasswordHash (PHC strings); AesGcm,
                     AesCcm, ChaCha20Poly1305, XChaCha20Poly1305
-                    (AuthenticatedCipher, SealedBox); AesKeyWrap;
+                    (AuthenticatedCipher, SealedBox); EncryptingWriter and
+                    DecryptingReader; AesKeyWrap;
                     Hazmat.AesCbc, AesCtr, AesCfb and AesEcb;
                     SymmetricKey, SecureRandom, constantTimeEquals,
                     secureZero; Ed25519, ECDSA (P-256, P-384, P-521,
@@ -5798,6 +5799,17 @@ table is indexed by a secret anywhere.
   12 bytes unless the cipher is made for others. CBC, CTR, CFB and ECB are
   under `Hazmat`, where `InvalidPadding` is an oracle for whoever does not
   authenticate first; the padding itself is checked without branches.
+- **Streams** are encrypted in segments that each have a tag
+  (`EncryptingWriter`, `DecryptingReader` and the pair for tasks): Tink's
+  AES-GCM-HKDF streaming AEAD, an instance of STREAM, in which each stream has
+  a key derived from a random salt, and a segment's nonce has its number and
+  whether it is the last. A reader is given nothing whose tag was not
+  checked, and an error, not an end, where a stream was cut. There is no
+  stream over a cipher that does not authenticate (.NET's `CryptoStream` over
+  CBC), nor one that opens a single long AES-GCM message as it comes: either
+  would give out bytes nobody has checked, which is what those who use one
+  then act on. `finish()` alone writes the last segment, so that a writer let
+  go of by an error does not make what it had into a whole stream.
 - **Public keys** are the library's own mathematics too (issue #65 proposed
   the operating system's), so that a key, a signature and an error are the
   same everywhere, in the interpreter and on WASI as well. What that gives up

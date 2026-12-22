@@ -1,0 +1,71 @@
+module Sable.Crypto
+
+import Sable.IO
+
+/// What another reader reads, decrypted by a task that suspends while it
+/// waits: `DecryptingReader`, and all it says, over a connection or a pipe.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// let key = SymmetricKey.random(byteCount: 16)
+/// let pipe = Pipe()
+/// let writer = try! AsyncEncryptingWriter(pipe.writer, key: key)
+/// try! await writer.finish()
+/// await pipe.writer.complete()
+/// let reader = try! AsyncDecryptingReader(pipe.reader, key: .random(byteCount: 16))
+/// assert((try? await reader.read(upTo: 1)) == none)
+/// ```
+public final class AsyncDecryptingReader<Inner: AsyncReader>: AsyncReader {
+    var opener: SegmentOpener
+
+    /// The reader the encrypted bytes come from, which is read to its end.
+    public let inner: Inner
+
+    /// Reading the reader, and decrypting under the key, the associated data
+    /// and the segments' length it was encrypted with.
+    public init(_ inner: Inner, key: SymmetricKey, associatedData: U8[:] = [], segmentByteCount: Int = 65536) throws(CryptoError) {
+        opener = try SegmentOpener(key, associatedData: associatedData, segmentByteCount: segmentByteCount)
+        self.inner = inner
+    }
+
+    deinit {
+        secureZero(&opener.buffer)
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if count <= 0 {
+            return []
+        }
+
+        var bytes = U8[](repeating: 0, count: count.min(other: opener.segmentByteCount))
+        let got = try await self.read(into: &bytes[0...])
+        bytes.removeLast(bytes.count - got)
+        return bytes
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        while true {
+            let given = opener.give(into: &bytes)
+            if given > 0 || !opener.needsMore {
+                return given
+            }
+
+            opener.next()
+            while !opener.hasFailed && opener.filled < opener.buffer.count {
+                let got = try await inner.read(into: &opener.buffer[opener.filled...])
+                if got == 0 {
+                    break
+                }
+
+                opener.filled += got
+            }
+
+            try opener.open()
+        }
+    }
+}

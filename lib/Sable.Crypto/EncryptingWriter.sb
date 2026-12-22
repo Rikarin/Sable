@@ -1,0 +1,114 @@
+module Sable.Crypto
+
+import Sable.IO
+
+/// What is written to it written to another writer, encrypted and
+/// authenticated, however long it is: a segment at a time, each with a tag
+/// of its own, of which `DecryptingReader` gives none before it has checked
+/// it. For a message that fits in memory, `AesGcm` does.
+///
+/// The format is that of Tink's streaming AEAD AES-GCM-HKDF, whose keys
+/// AES128_GCM_HKDF_4KB, AES256_GCM_HKDF_4KB and AES256_GCM_HKDF_1MB have
+/// segments of 4096 and 1048576 bytes: what the one writes, the other reads.
+/// Each stream has a key of its own, derived from this one and a random
+/// salt, so that one key may encrypt any number of streams. A segment's
+/// place, and whether it is the last, are authenticated with it.
+///
+/// `finish()` writes the last segment, and must be called: a stream without
+/// it is not a whole one, and reading it is an error at its end. Letting go
+/// of the writer does not write it, since what had been written may not be
+/// all there was to write.
+///
+/// .NET's CryptoStream over AES in CBC mode is what this is instead of, and
+/// there is no such writer here: nobody can tell whether what it wrote was
+/// changed, or cut short, and whoever acts on what is read from it has done
+/// so before a code over the whole could be checked. Where a format asks for
+/// those modes, `Hazmat` has them.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// let key = SymmetricKey.random(byteCount: 32)
+/// let writer = try! EncryptingWriter(MemoryStream(), key: key, associatedData: [7])
+/// try! writer.write([1, 2, 3])
+/// try! writer.finish()
+/// let reader = try! DecryptingReader(MemoryStream(writer.inner.bytes), key: key, associatedData: [7])
+/// assert(try! reader.readToEnd() == [1, 2, 3])
+/// ```
+public final class EncryptingWriter<Inner: Writer>: Writer {
+    var sealer: SegmentSealer
+
+    /// The writer it writes to.
+    public var inner: Inner
+    var isFinished: Bool
+
+    /// What a write to the inner one failed with: the stream has a hole.
+    var failure: IoError?
+
+    /// Encrypting under a key of 16 or 32 bytes, and writing to the writer.
+    /// The associated data is not written, and whoever reads must have it:
+    /// what the stream is, or whose. The segments are as long as the reader
+    /// is told they are, 64 bytes to a gibibyte, with the 16 of the tag; one
+    /// is kept in memory.
+    public init(_ inner: Inner, key: SymmetricKey, associatedData: U8[:] = [], segmentByteCount: Int = 65536) throws(CryptoError) {
+        sealer = try SegmentSealer(key, associatedData: associatedData, segmentByteCount: segmentByteCount)
+        self.inner = inner
+        isFinished = false
+        failure = none
+    }
+
+    deinit {
+        secureZero(&sealer.buffer)
+    }
+
+    public fn write(_ bytes: U8[:]) throws(IoError) {
+        precondition(!isFinished, "writing after the end of the stream")
+        var rest = bytes
+        while !rest.isEmpty {
+            let taken = sealer.take(rest)
+            if taken == 0 {
+                try self.pass(isLast: false)
+            }
+
+            rest = rest[taken...]
+        }
+    }
+
+    /// The inner writer flushed. What the segment being filled has is not
+    /// written: it can be only when it is full, or the last.
+    public fn flush() throws(IoError) {
+        try inner.flush()
+    }
+
+    /// The last segment written, and the writer flushed. Nothing can be
+    /// written after; finishing again does nothing.
+    public fn finish() throws(IoError) {
+        if isFinished {
+            return
+        }
+
+        try self.pass(isLast: true)
+        isFinished = true
+        try inner.flush()
+    }
+
+    fn pass(isLast: Bool) throws(IoError) {
+        if let failure {
+            throw failure
+        }
+
+        var count = 0
+        do {
+            count = try sealer.seal(isLast: isLast)
+        } catch {
+            throw .Unsupported(what: error.description())
+        }
+
+        do {
+            try inner.write(sealer.buffer[..<count])
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+}

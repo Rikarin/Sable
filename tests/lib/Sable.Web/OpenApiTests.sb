@@ -10,6 +10,7 @@ import Sable.Concurrency
 import Sable.Net.Http
 import Sable.Serialize
 import Sable.Serialize.Json
+import Sable.Serialize.Yaml
 import Sable.Testing
 import Sable.Validation
 import Sable.Web
@@ -739,6 +740,63 @@ fn everyKindOfValueIsWrittenInYaml() async throws {
     app.mapOpenApi("/openapi.yml", options)
     let yaml = try await TestServer(app).client().getText("/openapi.yml")
     expect(yaml.hasSuffix("x-values:\n  - null\n  - false\n  - 1.5\n  - 1e+300\n  - -3\n"))
+}
+
+@test
+fn aNumberIsWrittenInYamlWithAllItsDigits() async throws {
+    let app = WebApplication()
+    app.get("/big/{id:min(9007199254740993)}") { () in "x" }
+    let written = "[9007199254740992,9007199254740993,-9007199254740993,9223372036854775807,-9223372036854775808,18446744073709551615,"
+        + "123456789012345678901234567890,0.12345678901234567890123,1e400,1e20,0,-7,2.5]"
+    var options = OpenApiOptions()
+    options.transformDocument { document in
+        var members = membersOf(document)
+        members.append(member("x-values", try! parse(written)))
+        document = object(members)
+    }
+
+    app.mapOpenApi("/openapi.yaml", options)
+    let yaml = try await TestServer(app).client().getText("/openapi.yaml")
+    expect(yaml.contains("            minimum: 9007199254740993\n"))
+    let values = "9007199254740992 9007199254740993 -9007199254740993 9223372036854775807 -9223372036854775808 18446744073709551615 "
+        + "123456789012345678901234567890 0.12345678901234567890123 1e+400 1e+20 0 -7 2.5"
+    expect(yaml.hasSuffix("x-values:\n\(values.split(" ").map((each) => "  - \(each)\n").joined(separator: ""))"))
+    for item in try Yaml.parse(yaml)["x-values"]!.items {
+        expect(item.type == .Int || item.type == .Float)
+    }
+}
+
+@test
+fn aTextIsATextInYaml() async throws {
+    let texts = [
+        "", " ", "~", "null", "Null", "true", "False", "yes", "no", "on", "Off", "1", "-1", "+1", "007", "1_000", "0x1F", "0o17", "1.5", ".5", "1e3",
+        ".inf", "-.INF", ".nan", "9007199254740993", "2001-01-01", "2001-12-14T21:59:43Z", "12:30:45", "<<", "=", "-", "- a", "a: b", "a #b", "#a", "&a", "*a",
+        "!a", "|", ">", "%a", "@a", "`a", "'a'", "\"a\"", "[a]", "{a}", "a\nb", "a\n", "\na", "a\tb", " a", "a ", "\u{0}", "\u{7F}", "\u{FEFF}", "\u{85}", "---", "...", "?", "? a",
+        "ünï 🙂", "a\r\nb", "\\d+",
+    ]
+    let app = WebApplication()
+    var options = OpenApiOptions(title: "1.0", version: "2.0")
+    options.transformDocument { document in
+        var members = membersOf(document)
+        members.append(member("x-values", array(texts.map((each) => text(each)))))
+        members.append(member("x-keys", object(texts.map((each) => member(each, text(each))))))
+        document = object(members)
+    }
+
+    app.mapOpenApi("/openapi.yaml", options)
+    let yaml = try await TestServer(app).client().getText("/openapi.yaml")
+    // As a reader of either YAML has it.
+    for schema in [YamlSchema.Core, .Yaml11] {
+        let read = try Yaml.parse(yaml, YamlOptions(schema: schema))
+        expect(read["info"]!["title"]!.string == "1.0" && read["info"]!["version"]!.string == "2.0")
+        let values = read["x-values"]!.items
+        let keys = read["x-keys"]!.entries
+        require(values.count == texts.count && keys.count == texts.count)
+        for i in 0..<texts.count {
+            expect(values[i].string == texts[i], "\(schema): \(render(text(texts[i])))")
+            expect(keys[i].key.string == texts[i] && keys[i].value.string == texts[i], "\(schema): the key \(render(text(texts[i])))")
+        }
+    }
 }
 
 @test

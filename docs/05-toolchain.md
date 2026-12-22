@@ -31,6 +31,7 @@ sable search <query> [--json]      search the registry; --versions: a package's 
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
 sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin
+sable workspace <init|add|remove>  make a workspace, add a member, take one out (§5.2.3)
 sable tool <run|list>              run or list the package's tools, built at their locked versions
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
 sable registry <serve|token>       run a network registry, issue its tokens
@@ -1140,6 +1141,21 @@ the last one alone.
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add
 instead of editing it.
+
+`sable workspace` does it by hand (#1206). `sable workspace init` writes a
+`workspace.sb` here, with `members: ["."]` where the directory has a package
+and none yet where it has not; it refuses where there is one, or where the
+package here is another workspace's member. `sable workspace add <path>`
+makes the package in that directory, a path from where the command is run,
+a member of the nearest workspace from here up; one a member already, by a
+pattern too, is left as it is. It refuses a directory with no `package.sb`,
+one `exclude` takes out, a workspace, and a package with another member's
+name. `sable workspace remove <path>` takes the member's entry out and
+leaves its files; the directory may be gone already. One a pattern takes is
+refused, with the `exclude` to write. Both edit the `members` list as
+`sable add` edits a dependency list (§5.2.7): the entry's own text, so the
+comments, the layout and the line ends stay; a list that is computed is not
+edited, and the error says what to write.
 
 ### 5.2.4 What the manifest may do
 

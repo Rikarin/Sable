@@ -79,7 +79,7 @@ struct SableManifestEditor {
     /// Removes the dependency from whichever dependency list has it; none
     /// when none does.
     static fn remove(_ text: String, _ file: String, _ name: String) throws(PackageError) -> String? {
-        let (_, record) = try SableManifestEditor.record(text, file, "(removing \(name))", "manifest", "Package")
+        let (_, record) = try SableManifestEditor.record(text, file, SableManifestEditor.quote(name), "manifest", "Package", taking: true)
         let bytes = text.utf8Bytes()
         for field in SableManifestEditor.dependencyFields {
             guard let found = SableManifestEditor.field(record, field), let expression = found.expression, let array = ArrayExpressionSyntax.cast(expression.node) else {
@@ -87,50 +87,56 @@ struct SableManifestEditor {
             }
 
             let elements = array.elements
-            let separators = elements.separators
             for i in 0..<elements.count {
                 if SableManifestEditor.nameOf(elements[i]) != name {
                     continue
                 }
 
-                let element = elements[i].node.span
-                let hasSeparator = i < separators.count
-                let end = hasSeparator ? separators[i].span.end : element.end
-                let start = SableManifestEditor.lastIndex(bytes, 0x0A, element.start - 1) + 1
-                let lineEnd = SableManifestEditor.index(bytes, 0x0A, end)
-                if lineEnd >= 0 && SableManifestEditor.isAlone(bytes, start, element.start, end, lineEnd) {
-                    // The element's whole lines, its indentation, its comment and line break with it.
-                    return SableManifestEditor.slice(bytes, 0, start) + SableManifestEditor.slice(bytes, lineEnd + 1, bytes.count)
-                }
-
-                // Beside something else on its line: the element and the separator beside it.
-                if hasSeparator {
-                    var after = end
-                    while after < bytes.count && bytes[after] == 0x20 {
-                        after += 1
-                    }
-
-                    // The last on its line leaves no space at the line's end.
-                    var before = element.start
-                    if after < bytes.count && (bytes[after] == 0x0A || bytes[after] == 0x0D) {
-                        while before > 0 && (bytes[before - 1] == 0x20 || bytes[before - 1] == 0x09) {
-                            before -= 1
-                        }
-                    }
-
-                    return SableManifestEditor.slice(bytes, 0, before) + SableManifestEditor.slice(bytes, after, bytes.count)
-                }
-
-                // The separator before it goes too, unless a comment is between them.
-                if i > 0 && SableManifestEditor.slice(bytes, separators[i - 1].span.end, element.start).trimmed().isEmpty {
-                    return SableManifestEditor.slice(bytes, 0, separators[i - 1].span.start) + SableManifestEditor.slice(bytes, element.end, bytes.count)
-                }
-
-                return SableManifestEditor.slice(bytes, 0, element.start) + SableManifestEditor.slice(bytes, element.end, bytes.count)
+                return SableManifestEditor.removing(bytes, elements, i)
             }
         }
 
         return none
+    }
+
+    /// The text without the element of a list at 'i': its lines, where it is
+    /// alone on them, else it and the separator beside it.
+    static fn removing(_ bytes: U8[], _ elements: SeparatedSyntaxList<ExpressionSyntax>, _ i: Int) -> String {
+        let separators = elements.separators
+        let element = elements[i].node.span
+        let hasSeparator = i < separators.count
+        let end = hasSeparator ? separators[i].span.end : element.end
+        let start = SableManifestEditor.lastIndex(bytes, 0x0A, element.start - 1) + 1
+        let lineEnd = SableManifestEditor.index(bytes, 0x0A, end)
+        if lineEnd >= 0 && SableManifestEditor.isAlone(bytes, start, element.start, end, lineEnd) {
+            // The element's whole lines, its indentation, its comment and line break with it.
+            return SableManifestEditor.slice(bytes, 0, start) + SableManifestEditor.slice(bytes, lineEnd + 1, bytes.count)
+        }
+
+        // Beside something else on its line: the element and the separator beside it.
+        if hasSeparator {
+            var after = end
+            while after < bytes.count && bytes[after] == 0x20 {
+                after += 1
+            }
+
+            // The last on its line leaves no space at the line's end.
+            var before = element.start
+            if after < bytes.count && (bytes[after] == 0x0A || bytes[after] == 0x0D) {
+                while before > 0 && (bytes[before - 1] == 0x20 || bytes[before - 1] == 0x09) {
+                    before -= 1
+                }
+            }
+
+            return SableManifestEditor.slice(bytes, 0, before) + SableManifestEditor.slice(bytes, after, bytes.count)
+        }
+
+        // The separator before it goes too, unless a comment is between them.
+        if i > 0 && SableManifestEditor.slice(bytes, separators[i - 1].span.end, element.start).trimmed().isEmpty {
+            return SableManifestEditor.slice(bytes, 0, separators[i - 1].span.start) + SableManifestEditor.slice(bytes, element.end, bytes.count)
+        }
+
+        return SableManifestEditor.slice(bytes, 0, element.start) + SableManifestEditor.slice(bytes, element.end, bytes.count)
     }
 
     /// Whether the lines from 'lineStart' to 'lineEnd' hold nothing but what
@@ -159,17 +165,59 @@ struct SableManifestEditor {
         return SableManifestEditor.append(bytes, last, array.elements.separators.count == array.elements.count, SableManifestEditor.linesOf(array), element)
     }
 
-    static fn record(_ text: String, _ file: String, _ element: String, _ value: String, _ type: String) throws(PackageError) -> (SourceFile, RecordExpressionSyntax) {
+    /// Takes the elements that are the literals 'members' out of a
+    /// 'workspace.sb''s list of them.
+    static fn removeWorkspaceMembers(_ text: String, _ file: String, _ members: String[]) throws(PackageError) -> String {
+        let names = members.map { SableManifestEditor.quote($0) }.joined(separator: ", ")
+        var edited = text
+        var found = false
+        while true {
+            let (tree, record) = try SableManifestEditor.record(edited, file, names, "workspace", "Workspace", taking: true)
+            guard let field = SableManifestEditor.field(record, "members") else {
+                return edited
+            }
+
+            let elements = try SableManifestEditor.array(tree, file, field, "members", names, taking: true).elements
+            guard let at = (0..<elements.count).first(where: { i in
+                ManifestEvaluator.textOf(elements[i]).map { members.contains($0) } ?? false
+            }) else {
+                if !found {
+                    throw PackageError("\(file):\(ManifestEvaluator.lineOf(tree.text, field.node.span.start)): 'members' has \(names) computed, not as a literal, so it cannot be edited safely; take it out by hand")
+                }
+
+                return edited
+            }
+
+            found = true
+            edited = SableManifestEditor.removing(edited.utf8Bytes(), elements, at)
+        }
+    }
+
+    /// An edited text with its line ends as the original's, where that ends
+    /// each line as Windows does.
+    static fn lineEnds(_ edited: String, as original: String) -> String {
+        let unix = original.replacing("\r\n", with: "")
+        if !original.contains("\r\n") || unix.contains("\n") {
+            return edited
+        }
+
+        return edited.replacing("\r\n", with: "\n").replacing("\n", with: "\r\n")
+    }
+
+    /// The record 'let <value>' is written as, to add 'element' to it, or
+    /// with 'taking' to take it out.
+    static fn record(_ text: String, _ file: String, _ element: String, _ value: String, _ type: String, taking: Bool = false) throws(PackageError) -> (SourceFile, RecordExpressionSyntax) {
         let tree = SableManifestEditor.tree(text, file)
+        let change = taking ? "take \(element) out" : "add \(element)"
         if tree.diagnostics.contains(where: { $0.severity == .Error }) {
-            throw PackageError("\(file) does not parse, so it cannot be edited; fix it, or add \(element) by hand")
+            throw PackageError("\(file) does not parse, so it cannot be edited; fix it, or \(change) by hand")
         }
 
         if let record = SableManifestEditor.record(in: tree, value) {
             return (tree, record)
         }
 
-        throw PackageError("\(file): `let \(value)` is not written as `\(type) { ... }`, so it cannot be edited safely; add \(element) by hand")
+        throw PackageError("\(file): `let \(value)` is not written as `\(type) { ... }`, so it cannot be edited safely; \(change) by hand")
     }
 
     /// A manifest's text, parsed.
@@ -203,12 +251,12 @@ struct SableManifestEditor {
         return none
     }
 
-    static fn array(_ tree: SourceFile, _ file: String, _ field: FieldInitializerSyntax, _ name: String, _ element: String) throws(PackageError) -> ArrayExpressionSyntax {
+    static fn array(_ tree: SourceFile, _ file: String, _ field: FieldInitializerSyntax, _ name: String, _ element: String, taking: Bool = false) throws(PackageError) -> ArrayExpressionSyntax {
         if let expression = field.expression, let array = ArrayExpressionSyntax.cast(expression.node) {
             return array
         }
 
-        throw PackageError("\(file):\(ManifestEvaluator.lineOf(tree.text, field.node.span.start)): '\(name)' is computed, not a list, so it cannot be edited safely; add \(element) to it there")
+        throw PackageError("\(file):\(ManifestEvaluator.lineOf(tree.text, field.node.span.start)): '\(name)' is computed, not a list, so it cannot be edited safely; \(taking ? "take \(element) out of it" : "add \(element) to it") there")
     }
 
     /// What a dependency element names: the first argument of

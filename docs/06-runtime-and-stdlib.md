@@ -149,6 +149,30 @@ lists them by type and prints the reference cycles among them, each as the
 types along it, each step naming the field that holds the next object
 (`Test.Pet.toy -> Test.Toy.pet -> Test.Pet`).
 
+**An array** (`SableArray`, `runtime/arrays.c`) is one pointer to a header, and
+the header points to the elements:
+
+```c
+typedef struct {
+    SableObject header;     // 16 bytes
+    int64_t     count;      // 16..24
+    int64_t     capacity;   // 24..32
+    char       *elements;   // 32..40, a block of its own; wasm32's is 32..36
+} SableArray;
+```
+
+The elements are apart so that an array grows in place, with no reference to
+it changed, and so that a slice or a file's mapping can stand where they
+would. The header is made in blocks of its own size class, of just 40 bytes:
+the one class whose blocks are aligned to 8 and not to 16, as nothing in a
+header needs more (`array_alloc`, #1251). In the frame, with its elements
+after it, it is given 48, so that they are 16-aligned. The elements have a
+block of a size class of the allocator too, so an array of 32 bytes is 40 + 32
+= 72 bytes, where .NET's, whose length and elements follow its header in one
+block, is 56. The compiler (`RuntimeRecord.arrayHeader`) reads and writes the
+header's fields inline, so the layout is part of what it and the runtime agree
+on.
+
 **Immortal objects.** An object with the immortal flag (bit 0 of the flags)
 is never counted: `sable_retain`, `sable_release` and compiled code's inline
 forms of them leave it alone, and it is never released. Its count is never
@@ -6154,7 +6178,10 @@ What holds it together:
   `RawPtr`. Making a pointer is safe and using it is `unsafe`, and giving one
   to C is using it (S3225).
 - **A function value is C's function and back.** `cFunction(f)` is the address
-  of an entry of C's convention over `f`, which captures nothing (S3226).
+  of an entry of C's convention over `f`, which captures nothing (S3226): one
+  in a program, whichever units and parts of units ask for it, as the linker
+  keeps one of the entries they write (a shared library's is its own; and the
+  linker may fold those of two functions of the same code into one).
   `CFunction.function()` is a closure over an address, its code compiled for
   the type: calling it costs a C call through a pointer. `CSignature`, which
   bounds both, is met by the function types C has and by nothing else.

@@ -199,7 +199,7 @@ static void numbers_add(Numbers *numbers, int64_t value) {
 static SableArray *numbers_array(Numbers *numbers, const SableMetadata *type) {
     SableArray *array = NULL;
     if (numbers->count > 0) {
-        array = sable_alloc(type, (int64_t)sizeof(SableArray));
+        array = array_alloc(type);
         array->elements = buffer_alloc(numbers->count * (int64_t)sizeof(int64_t));
         memcpy(array->elements, numbers->values, (size_t)numbers->count * sizeof(int64_t));
         array->capacity = numbers->count;

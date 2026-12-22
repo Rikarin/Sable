@@ -12,6 +12,8 @@ typedef struct SableArray {
     char *elements;
 } SableArray;
 
+_Static_assert(sizeof(SableArray) <= 40 && _Alignof(SableArray) <= 8, "an array's header is made in its class's blocks (array_alloc)");
+
 // A slice: a view of a run of an array's elements (see "Slices" below).
 typedef struct SableSlice {
     SableArray *buffer;
@@ -696,7 +698,7 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
         return array;
     }
 
-    SableArray *copy = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *copy = array_alloc(type);
     if (array != NULL) {
         int64_t size = type->element_size;
         copy->capacity = array->count + room;
@@ -771,7 +773,7 @@ static void frame_array_resize(SableArray **slot, const SableMetadata *type, Sab
     }
 
     if (sable_heap_tracked) {
-        SableArray *heap = sable_alloc(type, (int64_t)sizeof(SableArray));
+        SableArray *heap = array_alloc(type);
         heap->elements = buffer_alloc(capacity * size);
         memcpy(heap->elements, frame->elements, (size_t)(frame->count * size));
         heap->count = frame->count;
@@ -892,7 +894,7 @@ void sable_frame_array_append_taken(SableArray **slot, const SableMetadata *type
 SABLE_SLOW void sable_frame_array_copy(SableArray **slot, const SableMetadata *type) {
     SableArray *frame = *slot;
     int64_t size = type->element_size;
-    SableArray *heap = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *heap = array_alloc(type);
     heap->elements = frame->count == 0 ? NULL : buffer_alloc(frame->count * size);
     elements_copy(type, heap->elements, frame->elements, frame->count);
     heap->count = frame->count;
@@ -1211,7 +1213,7 @@ void sable_slice_make_unique(SableSlice *slice, const SableMetadata *type) {
     }
 
     int64_t size = type->element_size;
-    SableArray *copy = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *copy = array_alloc(type);
     copy->capacity = slice->count;
     copy->count = slice->count;
     copy->elements = buffer_alloc(copy->capacity * size);
@@ -1240,7 +1242,7 @@ SableArray *sable_array_of_slice(SableArray *buffer, int64_t start, int64_t coun
     }
 
     int64_t size = type->element_size;
-    SableArray *copy = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *copy = array_alloc(type);
     copy->capacity = count;
     copy->count = count;
     copy->elements = buffer_alloc(count * size);
@@ -1527,7 +1529,7 @@ SableArray *sable_array_from_elements(const char *elements, int64_t count, const
         return NULL;
     }
 
-    SableArray *copy = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *copy = array_alloc(type);
     copy->capacity = count;
     copy->count = count;
     copy->elements = buffer_alloc(count * type->element_size);
@@ -1807,7 +1809,7 @@ SableArray *sable_string_split(const SableString *s, int32_t separator) {
         n++;
     }
 
-    SableArray *parts = sable_alloc(&string_array_metadata, (int64_t)sizeof(SableArray));
+    SableArray *parts = array_alloc(&string_array_metadata);
     parts->elements = buffer_alloc(n * (int64_t)sizeof(SableString *));
     parts->capacity = n;
     bool ascii = s->count == s->length;

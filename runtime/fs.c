@@ -10,7 +10,7 @@ static SableArray *bytes_array(const char *bytes, size_t length, const SableMeta
         return NULL;
     }
 
-    SableArray *array = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *array = array_alloc(type);
     array->elements = buffer_alloc((int64_t)length);
     memcpy(array->elements, bytes, length);
     array->capacity = (int64_t)length;

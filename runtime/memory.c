@@ -47,6 +47,13 @@
 // one before above 64, so that elements sized as asked (a reserve, a copy)
 // waste less than a fifth of their block there. An array grown by appending
 // starts at 32 bytes (arrays.c), as it did with those classes alone.
+//
+// An array's header, which every array on the heap has beside its elements,
+// has a class of just its size, 40 bytes (ARRAY_CLASS, array_alloc): in 48,
+// a sixth of each was lost, and of a small array's bytes a tenth (#1251). Its
+// blocks are 8-aligned, which its words are, where every other class's are
+// 16-aligned, as compiled code takes an object's fields and an array's
+// elements to be: nothing else is made in it.
 // Built with AddressSanitizer ('sable fuzz'), every block is malloc's: ASan
 // knows nothing of the blocks of a slab, and would see neither a read past
 // one's end nor one after it was freed.
@@ -74,22 +81,26 @@ enum { CACHE_BATCH = 32, CACHE_FIRST = 2 * CACHE_BATCH, CACHE_MOST = 64 * 1024 }
 
 static const int64_t small_sizes[SMALL_CLASSES] = {
     0, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
-    16, 80, 112, 160, 224, 320, 448, 640, 896,
+    40, 16, 80, 112, 160, 224, 320, 448, 640, 896,
 };
+
+enum { ARRAY_CLASS = 12 };
+_Static_assert(ARRAY_CLASS <= SABLE_CLASS_MASK >> SABLE_CLASS_SHIFT, "an object's flags hold its class");
 
 // The class for a size up to 256, by sixteenths: the smallest that holds it.
 static const uint8_t small_class_of[SMALL_TABLED / 16 + 1] = { 1, 1, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7 };
 
 // The same of elements, up to 256 by sixteenths and on to 1024 by
 // sixty-fourths.
-static const uint8_t buffer_class_of[SMALL_TABLED / 16 + 1] = { 12, 12, 1, 2, 3, 13, 4, 14, 5, 15, 15, 6, 6, 16, 16, 7, 7 };
+static const uint8_t buffer_class_of[SMALL_TABLED / 16 + 1] = { 13, 13, 1, 2, 3, 14, 4, 15, 5, 16, 16, 6, 6, 17, 17, 7, 7 };
 static const uint8_t buffer_class_above[SMALL_LARGEST / 64 + 1] = {
-    0, 0, 0, 0, 0, 17, 8, 18, 9, 19, 19, 10, 10, 20, 20, 11, 11,
+    0, 0, 0, 0, 0, 18, 8, 19, 9, 20, 20, 10, 10, 21, 21, 11, 11,
 };
 
 // 64 KiB: sixty-three of the largest blocks, and Windows' allocation
 // granularity, so a slab is aligned as the system gives it there. The
-// header takes the first 64 bytes, which keeps the blocks 16-aligned.
+// header takes the first 64 bytes, which keeps the blocks 16-aligned (an
+// array's header's, of 40 bytes, 8-aligned).
 enum { SLAB_SIZE = 64 * 1024, SLAB_HEADER = 64 };
 
 typedef struct Slab {
@@ -721,6 +732,19 @@ int64_t sable_memory_allocations(void) {
 // A new object, its count one and the rest of it zero: every field empty.
 void *sable_alloc(const SableMetadata *type, int64_t size) {
     return alloc_object(type, size, true);
+}
+
+// An array's header, its count one and the rest of it zero: no elements, and
+// no room for any. Its size is SableArray's (arrays.c, which holds the two to
+// one another).
+static void *array_alloc(const SableMetadata *type) {
+    if (SABLE_ASAN) {
+        return large_object(type, small_sizes[ARRAY_CLASS], true);
+    }
+
+    char *array = small_object(type, ARRAY_CLASS);
+    memset(array + sizeof(SableObject), 0, (size_t)small_sizes[ARRAY_CLASS] - sizeof(SableObject));
+    return array;
 }
 
 // A new object, its count one, for compiled code that clears the rest itself:

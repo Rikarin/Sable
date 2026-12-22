@@ -564,7 +564,7 @@ SableArray *sable_file_read(int64_t file, int64_t most, int64_t offset, const Sa
         return NULL;
     }
 
-    SableArray *bytes = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *bytes = array_alloc(type);
     bytes->elements = buffer;
     bytes->capacity = most;
     bytes->count = got;
@@ -733,7 +733,7 @@ int64_t sable_file_lock(int64_t file, int64_t start, int64_t length, int64_t how
 // What the file is, as the integers of platform.h's FileMetadata: none
 // on failure.
 static SableArray *metadata_array(const FileMetadata *metadata, const SableMetadata *type) {
-    SableArray *array = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *array = array_alloc(type);
     array->elements = buffer_alloc((int64_t)sizeof *metadata);
     memcpy(array->elements, metadata, sizeof *metadata);
     array->capacity = (int64_t)(sizeof *metadata / sizeof(int64_t));
@@ -999,7 +999,7 @@ static SableArray *make_bytes(const char *text, size_t length, const SableMetada
         return NULL;
     }
 
-    SableArray *bytes = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *bytes = array_alloc(type);
     bytes->elements = buffer_alloc((int64_t)length);
     memcpy(bytes->elements, text, length);
     bytes->capacity = (int64_t)length;

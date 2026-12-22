@@ -73,6 +73,25 @@ struct Http2State {
     /// Whether the server's first SETTINGS has come.
     var hasPeerSettings: Bool = false
 
+    /// Whether another stream may be opened, as the server's settings allow:
+    /// a REFUSED_STREAM once the connection is ending, on which the request
+    /// goes to another.
+    fn hasRoom() throws(HttpError) -> Bool {
+        if failure != none {
+            throw .Protocol(.refusedStream, "the connection ended before the request was sent")
+        }
+
+        if goawayLastStream != none {
+            throw .Protocol(.refusedStream, "the server is ending the connection")
+        }
+
+        guard let most = peer.maxConcurrentStreams else {
+            return true
+        }
+
+        return streams.count < most
+    }
+
     /// Wakes every waiter.
     mutating fn wake() {
         for waiter in waiters {
@@ -530,55 +549,57 @@ final class Http2ClientConnection {
     /// leave room for it, ending it with them where asked: its id, and the
     /// channel of what comes on it.
     fn open(_ fields: HttpHeaders, ending: Bool) async throws(HttpError) -> (Int, ThrowingChannel<StreamEvent, HttpError>) {
-        // Room for another stream, as the server's settings allow.
+        let events = ThrowingChannel<StreamEvent, HttpError>()
+        var streamId = 0
         while true {
+            // Room for another stream, looked for before the turn to write,
+            // which one that waits for it does not hold, and again in it:
+            // others may have taken it meanwhile.
             let waiter = Oneshot<Bool>()
             let ready = try state.withLock { (all: inout Http2State) throws(HttpError) in
-                if all.failure != none {
-                    throw .Protocol(.refusedStream, "the connection ended before the request was sent")
+                let ready = try all.hasRoom()
+                if !ready {
+                    all.waiters.append(waiter)
                 }
 
-                if all.goawayLastStream != none {
-                    throw .Protocol(.refusedStream, "the server is ending the connection")
-                }
-
-                if let most = all.peer.maxConcurrentStreams {
-                    if all.streams.count >= most {
-                        all.waiters.append(waiter)
-                        return false
-                    }
-                }
-
-                return true
+                return ready
             }
 
-            if ready {
+            if !ready {
+                try await wait(for: waiter)
+                continue
+            }
+
+            try await lockWrites()
+            do {
+                if Task.isCancelled {
+                    throw .Cancelled
+                }
+
+                streamId = try state.withLock { (all: inout Http2State) throws(HttpError) in
+                    if !(try all.hasRoom()) {
+                        return 0
+                    }
+
+                    let id = all.nextStreamId
+                    all.nextStreamId += 2
+                    all.streams[id] = StreamState(events: events, sendWindow: all.peer.initialWindowSize)
+                    return id
+                }
+            } catch {
+                unlockWrites()
+                throw error
+            }
+
+            if streamId != 0 {
                 break
             }
 
-            try await wait(for: waiter)
+            unlockWrites()
         }
 
-        let events = ThrowingChannel<StreamEvent, HttpError>()
-        var streamId = 0
         var opening: U8[] = []
-        try await lockWrites()
         do {
-            if Task.isCancelled {
-                throw .Cancelled
-            }
-
-            streamId = try state.withLock { (all: inout Http2State) throws(HttpError) in
-                if all.failure != none {
-                    throw .Protocol(.refusedStream, "the connection ended before the request was sent")
-                }
-
-                let id = all.nextStreamId
-                all.nextStreamId += 2
-                all.streams[id] = StreamState(events: events, sendWindow: all.peer.initialWindowSize)
-                return id
-            }
-
             let block = encoder.encode(fields)
             let most = state.withLock { $0.peer.maxFrameSize }
             var bytes: U8[] = []
@@ -658,13 +679,18 @@ final class Http2ClientConnection {
     fn sendAside(_ streamId: Int, _ body: HttpBody, _ rest: U8[]) {
         let connection = self
         unsafe {
+            let aside = body.sendAside(reset: {
+                _ = Task.detached { await connection.reset(streamId, .cancel) }
+            })
             _ = Task.detached {
                 do {
                     _ = try await connection.sendBody(streamId, body, from: rest)
                 } catch {
-                    body.close()
+                    body.letGo()
                     await connection.reset(streamId, .cancel)
                 }
+
+                aside.end()
             }
         }
     }
@@ -679,11 +705,7 @@ final class Http2ClientConnection {
         var chunk = read
         while true {
             if chunk.isEmpty {
-                do {
-                    chunk = try await body.read(upTo: 65536)
-                } catch {
-                    throw .of(error)
-                }
+                chunk = try await body.readToSend()
             }
 
             if chunk.isEmpty {
@@ -706,7 +728,7 @@ final class Http2ClientConnection {
                 }
 
                 if granted == 0 || !(try await sendData(frame)) {
-                    body.close()
+                    body.letGo()
                     return none
                 }
 
@@ -846,6 +868,10 @@ final class Http2ClientConnection {
                         throw HttpError.Protocol(.protocolError, "the server pushed, which it was told not to")
                     }
                     case 6 => {
+                        if frame.payload.count != 8 {
+                            throw HttpError.Protocol(.frameSizeError, "a PING is not 8 bytes")
+                        }
+
                         if !frame.has(Http2Frame.ack) {
                             try await write(Http2Frame(.ping, flags: Http2Frame.ack, payload: frame.payload).encoded())
                         }
@@ -1026,6 +1052,7 @@ final class Http2ClientConnection {
 
         frames.maxFrameSize = Http2ClientConnection.ownMaxFrameSize
         try await lockWrites()
+        encoder.setMaxTableSize(Http2Settings.leastHeaderTableSize(frame.payload) ?? tableSize)
         encoder.setMaxTableSize(tableSize)
         try await writeHeld(Http2Frame(.settings, flags: Http2Frame.ack).encoded())
         _ = applied
@@ -1106,6 +1133,10 @@ final class Http2BodyStream: AsyncReader {
     var at: Int = 0
     var ended: Bool
 
+    /// Why a read failed: one after it fails too, rather than find the end
+    /// of a body that was cut off.
+    var broken: IoError? = none
+
     /// Bytes read and not yet credited to the stream's window.
     var used: Int = 0
 
@@ -1163,6 +1194,10 @@ final class Http2BodyStream: AsyncReader {
     /// are left: false at the body's end.
     fn more() async throws(IoError) -> Bool {
         while at == pending.count {
+            if let error = broken {
+                throw error
+            }
+
             if ended {
                 return false
             }
@@ -1172,7 +1207,8 @@ final class Http2BodyStream: AsyncReader {
                 event = try await events.receive()
             } catch {
                 ended = true
-                throw error.asIoError
+                broken = error.asIoError
+                throw broken!
             }
 
             guard let got = event else {
@@ -1182,8 +1218,15 @@ final class Http2BodyStream: AsyncReader {
                     throw .Cancelled
                 }
 
+                // Closed by its reader, meanwhile.
+                if ended {
+                    return false
+                }
+
+                // A stream ends with END_STREAM; this end gave it up.
                 ended = true
-                return false
+                broken = .Disconnected
+                throw .Disconnected
             }
 
             match got {
@@ -1221,7 +1264,8 @@ final class Http2BodyStream: AsyncReader {
         if received > length || end && received != length {
             ended = true
             connection.giveUp(streamId, events)
-            throw .InvalidData(what: "a response's body is not as long as its Content-Length")
+            broken = .InvalidData(what: "a response's body is not as long as its Content-Length")
+            throw broken!
         }
     }
 }

@@ -798,7 +798,7 @@ final class Http3ClientConnection {
         await encoderStream.send(instructions)
         Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
         head.append(contentsOf: section)
-        var sending: Http3Sending? = none
+        var sending: HttpBodySending? = none
         var unsent: HttpError? = none
         do {
             try await requestStream.write(head)
@@ -813,9 +813,7 @@ final class Http3ClientConnection {
                 }
 
                 if let left = rest {
-                    let aside = Http3Sending(requestStream)
-                    sending = aside
-                    sendAside(aside, body, left)
+                    sending = sendAside(requestStream, body, left)
                 }
             }
 
@@ -827,8 +825,7 @@ final class Http3ClientConnection {
             throw error
         } catch let error as IoError {
             if case .Cancelled = error {
-                abandon(requestStream)
-                requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+                giveUp(requestStream)
                 throw .Cancelled
             }
 
@@ -842,7 +839,7 @@ final class Http3ClientConnection {
                 throw why
             }
 
-            request.body?.close()
+            request.body?.letGo()
             unsent = why
         } catch {
             throw .Io(.Failed(path: "\(error)"))
@@ -853,7 +850,7 @@ final class Http3ClientConnection {
         do {
             return try await response(request, requestStream, reader, pushed: false, sending: sending)
         } catch {
-            sending?.stop()
+            stop(requestStream, sending)
             if let why = unsent {
                 if case .Cancelled = error {
                     throw error
@@ -869,7 +866,7 @@ final class Http3ClientConnection {
     /// The response to the request read off its stream, a request's or a
     /// push's, once its head has come: informational ones are passed over,
     /// and promises of pushes on a request's kept.
-    fn response(_ request: HttpRequest, _ requestStream: QuicStream, _ reader: Http3FrameReader, pushed: Bool, sending: Http3Sending? = none) async throws(HttpError) -> HttpResponse {
+    fn response(_ request: HttpRequest, _ requestStream: QuicStream, _ reader: Http3FrameReader, pushed: Bool, sending: HttpBodySending? = none) async throws(HttpError) -> HttpResponse {
         while true {
             var frame: Http3Frame? = none
             do {
@@ -1105,6 +1102,7 @@ final class Http3ClientConnection {
         Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
         head.append(contentsOf: section)
         do {
+            let aside = body.sendAside(reset: { connection.giveUp(stream) })
             try await tunnelStream.write(head)
         } catch {
             throw streamError(tunnelStream, error)
@@ -1119,6 +1117,23 @@ final class Http3ClientConnection {
             } catch {
                 throw failed(tunnelStream, error)
             }
+
+            return aside
+        }
+    }
+
+    /// The request given up both ways: its body not sent, its response not
+    /// read.
+    fn giveUp(_ stream: QuicStream) {
+        abandon(stream)
+        stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+    }
+
+    /// The rest of a request's body, where a task sends it still, not sent:
+    /// the request is over.
+    fn stop(_ stream: QuicStream, _ sending: HttpBodySending?) {
+        if let aside = sending, !aside.isOver {
+            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
 
             guard let got = frame else {
                 throw .Http3(.requestIncomplete, "the stream ended before an answer came")
@@ -1157,24 +1172,22 @@ final class Http3ClientConnection {
     /// The rest of the body, after the bytes of a frame of it not sent yet,
     /// sent by a task of its own while the response is read. What fails of
     /// it but the stream's writing ends the request.
-    fn sendAside(_ sending: Http3Sending, _ body: HttpBody, _ rest: U8[]) {
+    fn sendAside(_ stream: QuicStream, _ body: HttpBody, _ rest: U8[]) -> HttpBodySending {
         let connection = self
         unsafe {
             _ = Task.detached {
-                let stream = sending.stream
                 do {
                     try await stream.write(rest)
                     _ = try await connection.sendBody(stream, body)
                     stream.finishWriting()
                 } catch {
-                    body.close()
+                    body.letGo()
                     if error is HttpError {
-                        connection.abandon(stream)
-                        stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+                        connection.giveUp(stream)
                     }
                 }
 
-                sending.over.store(true)
+                aside.end()
             }
         }
     }
@@ -1184,13 +1197,7 @@ final class Http3ClientConnection {
     /// is given back once something of the response has come.
     fn sendBody(_ stream: QuicStream, _ body: HttpBody, unlessAnswered: Bool = false) async throws -> U8[]? {
         while true {
-            var chunk: U8[] = []
-            do {
-                chunk = try await body.read(upTo: 65536)
-            } catch {
-                throw HttpError.of(error)
-            }
-
+            let chunk = try await body.readToSend()
             if chunk.isEmpty {
                 return none
             }
@@ -1242,25 +1249,6 @@ final class Http3ClientConnection {
     }
 }
 
-/// A request's body that a task of its own sends while the response is
-/// read.
-@immutable
-final class Http3Sending {
-    let stream: QuicStream
-    let over: Atomic<Bool> = Atomic(false)
-
-    init(_ stream: QuicStream) {
-        self.stream = stream
-    }
-
-    /// The rest, if there is any, not sent: the request is over.
-    fn stop() {
-        if !over.load() {
-            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
-        }
-    }
-}
-
 /// A response's body as its stream's DATA frames bring it; HEADERS after
 /// them are its trailers, frames of extensions are passed over. The
 /// request it answers is over when it ends, or is let go of.
@@ -1278,7 +1266,7 @@ final class Http3BodyStream: AsyncReader {
     var pushed: Bool = false
 
     /// The request's body, where it is still being sent.
-    var sending: Http3Sending? = none
+    var sending: HttpBodySending? = none
 
     /// Why a read failed: one after it fails too, rather than find the end
     /// of a body that was cut off.
@@ -1303,7 +1291,7 @@ final class Http3BodyStream: AsyncReader {
     fn end() {
         if !ended {
             ended = true
-            sending?.stop()
+            connection.stop(stream, sending)
             connection.leave()
         }
     }

@@ -812,3 +812,78 @@ fn aHeadInPartsIsAnsweredAndItsTimeForgotten() async {
     raw.close()
     await running.stop()
 }
+
+// Of two header table sizes in one SETTINGS frame, the smaller is said as
+// well as the last (RFC 7541 §4.2).
+@test
+fn theSmallestTableSizeOfOneSettingsFrameIsSaid() async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(Http2Frame(.settings, payload: [0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 16, 0]))
+    await raw.send(raw.get(1))
+    let head = await raw.next(.headers)
+    expect(head?.payload[0..<4].toArray() == [0x20, 0x3F, 0xE1, 0x1F])
+    raw.stream.close()
+    await running.stop()
+}
+
+// A WebSocket's or a tunnel's handler cancelled as it writes leaves no
+// part of a frame behind: what it wrote goes on as the window opens, and
+// other streams are answered meanwhile.
+@test(timeout: .seconds(60))
+fn aTunnelsWriteThatIsCancelledLeavesWholeFrames() async throws {
+    let cut = Gate()
+    let running = await start { request in
+        if request.path == "/other" {
+            return text("other")
+        }
+
+        let pipe = Pipe()
+        let writer = pipe.writer
+        let writing = Task.spawn {
+            _ = try? await writer.write(U8[](repeating: 7, count: 200_000))
+            return Task.isCancelled
+        }
+
+        _ = Task.spawn {
+            await cut.pass()
+            writing.cancel()
+            _ = await writing.value
+            await writer.complete()
+        }
+
+        return HttpResponse(.ok, body: HttpBody(stream: pipe.reader))
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(extendedConnect(raw, 1))
+    // The whole of the window, and then nothing more.
+    var got = 0
+    while got < 65535, let frame = await raw.next(.data) {
+        expect(frame.streamId == 1 && frame.payload.allSatisfy { $0 == 7 })
+        got += frame.payload.count
+    }
+
+    cut.open()
+    await raw.send(raw.get(3, "/other"))
+    let head = await raw.next(.headers)
+    expect(head?.streamId == 3)
+    await raw.send(.windowUpdate(0, 1_000_000))
+    await raw.send(.windowUpdate(1, 1_000_000))
+    var other = 0
+    var ended = false
+    while !ended, let frame = await raw.next(.data) {
+        if frame.streamId == 3 {
+            other += frame.payload.count
+            continue
+        }
+
+        expect(frame.payload.allSatisfy { $0 == 7 })
+        got += frame.payload.count
+        ended = frame.has(Http2Frame.endStream)
+    }
+
+    expect(ended && other == 5 && got == 200_000)
+    raw.stream.close()
+    await running.stop()
+}

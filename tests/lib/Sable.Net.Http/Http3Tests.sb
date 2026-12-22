@@ -2202,3 +2202,59 @@ fn aResponseBeforeTheRequestsBodyWasReadIsTakenOverHttp3(_ how: String) async th
     await server.value
     listener.close()
 }
+
+// A body closed before its end is no whole one: its stream is reset, also
+// where it is closed while the response is read.
+@test(arguments: [true, false], timeout: .seconds(60))
+fn aRequestsBodyClosedBeforeItsEndResetsItsStreamOverHttp3(_ aside: Bool) async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    let told = Channel<Http3ErrorCode>()
+    let server = Task.spawn {
+        defer {
+            told.close()
+        }
+
+        guard let connection = try? await listener.accept(), let (stream, others) = await nextRequest(connection) else {
+            return
+        }
+
+        if aside {
+            try? await stream.write(Http3Frame(Http3Frame.headers, payload: statusSection("200")).encoded())
+        }
+
+        do {
+            _ = try await stream.readAll()
+        } catch {
+            if case .StreamAborted(let why)? = stream.error {
+                told.trySend(Http3ErrorCode(code: why))
+            }
+        }
+
+        told.close()
+        // The end of a body, were it taken for one, is answered.
+        try? await stream.write(Http3Frame(Http3Frame.headers, payload: statusSection("200")).encoded())
+        stream.finishWriting()
+        while (try? await connection.acceptStream()) != none { }
+        _ = others.count
+    }
+
+    let connections = http3Handler(pki)
+    let pipe = Pipe()
+    try await pipe.writer.write([1, 2, 3])
+    let body = aside ? HttpBody(stream: pipe.reader) : closingItself()
+    let request = http3Request(.post, "https://localhost:\(listener.localAddress.port)/", body: body)
+    if aside {
+        let response = try await HttpClient(connections).send(request)
+        body.close()
+        await expectThrows { _ = try await response.body.bytes() }
+    } else {
+        await expectThrows { _ = try await HttpClient(connections).send(request) }
+    }
+
+    // Before the connection's close, which may overtake it.
+    expect(await told.receive() == .requestCancelled)
+    connections.closeConnections()
+    await server.value
+    listener.close()
+}

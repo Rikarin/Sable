@@ -716,6 +716,8 @@ fn whatAServerMaySendIsTaken() async throws {
     "no status",
     "bad settings",
     "short window update",
+    "short ping",
+    "long ping acknowledged",
     "broken hpack",
 ])
 fn whatBreaksHttp2EndsTheRequest(_ broken: String) async throws {
@@ -732,7 +734,13 @@ fn whatBreaksHttp2EndsTheRequest(_ broken: String) async throws {
                 case "no status"           => frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block(["x", "y"]))])
                 case "bad settings"        => frames([Http2Frame(.settings, payload: [0, 5, 0, 0, 0, 1])])
                 case "short window update" => frames([Http2Frame(.windowUpdate, payload: [0, 1])])
-                default                    => frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: [0xFF])])
+                // Answered, these would be passed over.
+                case "short ping" => frames([Http2Frame(.ping, payload: [1, 2, 3, 4]), Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: ok)])
+                case "long ping acknowledged" => frames([
+                    Http2Frame(.ping, flags: Http2Frame.ack, payload: U8[](repeating: 0, count: 9)),
+                    Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: ok),
+                ])
+                default => frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: [0xFF])])
             }
         }
     }
@@ -1447,4 +1455,260 @@ fn aResponseBeforeTheRequestsBodyWasReadIsTakenOverHttp2(_ how: String) async th
     connections.closeConnections()
     listener.close()
     await server.value
+}
+
+// A body closed before its end is no whole one: its stream is reset, also
+// where it is closed while the response is read.
+@test(arguments: [true, false], timeout: .seconds(60))
+fn aRequestsBodyClosedBeforeItsEndResetsItsStreamOverHttp2(_ aside: Bool) async throws {
+    let listener = listen()
+    let server = Task.spawn { () -> Http2ErrorCode? in
+        guard let tcp = try? await listener.accept() else {
+            return none
+        }
+
+        defer {
+            tcp.close()
+        }
+
+        let reader = Http2FrameReader(tcp)
+        _ = try? await reader.readPreface()
+        try? await tcp.write(Http2Settings().frame().encoded())
+        while let frame = try? await reader.next() {
+            if frame.type == .headers && aside {
+                try? await tcp.write(Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded())
+            } else if frame.type == .rstStream {
+                return frame.errorCode
+            } else if frame.type == .data && frame.has(Http2Frame.endStream) {
+                try? await tcp.write(answer(1))
+                return none
+            }
+        }
+
+        return none
+    }
+
+    let connections = directHandler()
+    let pipe = Pipe()
+    try await pipe.writer.write([1, 2, 3])
+    let body = aside ? HttpBody(stream: pipe.reader) : closingItself()
+    let request = priorKnowledge(.post, base(listener) + "/", body: body)
+    if aside {
+        let response = try await HttpClient(connections).send(request)
+        body.close()
+        await expectThrows { _ = try await response.body.bytes() }
+    } else {
+        await expectThrows { _ = try await HttpClient(connections).send(request) }
+    }
+
+    expect(await server.value == .cancel)
+    connections.closeConnections()
+    listener.close()
+}
+
+@test(timeout: .seconds(60))
+fn aRequestsBodyClosedBeforeItsEndHasNoLastChunkOverHttp1() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return ""
+        }
+
+        defer {
+            tcp.close()
+        }
+
+        var all: U8[] = []
+        while let bytes = try? await tcp.read(upTo: 4096), !bytes.isEmpty {
+            all.append(contentsOf: bytes)
+            if String.fromUtf8Lossy(all).hasSuffix("0\r\n\r\n") {
+                try? await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8Bytes())
+                break
+            }
+        }
+
+        return .fromUtf8Lossy(all)
+    }
+
+    let connections = directHandler()
+    await expectThrows(saying: "the request cannot be sent: the request's body was closed before its end") {
+        _ = try await HttpClient(connections).send(HttpRequest(.post, try! Url.parse(base(listener) + "/"), body: closingItself()))
+    }
+
+    expect((await server.value).hasSuffix("3\r\n\u{1}\u{2}\u{3}\r\n"))
+    connections.closeConnections()
+    listener.close()
+}
+
+// A read that failed fails again, whatever cut the body off, and does not
+// find its end.
+@test(arguments: ["reset", "longer", "closed"], timeout: .seconds(60))
+fn aBodyThatWasCutOffHasNoEndOverHttp2(_ how: String) async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await scripted(listener) { _ in
+            let fields = how == "longer" ? block([":status", "200", "content-length", "1"]) : block([":status", "200"])
+            var all = [
+                Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: fields),
+                Http2Frame(.data, streamId: 1, payload: [1]),
+            ]
+            if how == "longer" {
+                all.append(Http2Frame(.data, streamId: 1, payload: [2]))
+            } else if how == "reset" {
+                all.append(.rstStream(1, .internalError))
+            } else {
+                all.append(Http2Frame(.windowUpdate, payload: [0]))
+            }
+
+            return frames(all)
+        }
+    }
+
+    let connections = directHandler()
+    // What follows a head that comes may be read before the head is taken.
+    if let response = try? await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")) {
+        var failed = 0
+        for _ in 0..<6 {
+            do {
+                expect(!(try await response.body.read(upTo: 10)).isEmpty)
+            } catch {
+                failed += 1
+            }
+        }
+
+        expect(failed >= 4)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+// Requests that wait for their turn to write take no more streams than the
+// server allows, though there was room for each as it came.
+@test(timeout: .seconds(60))
+fn requestsThatWaitToWriteKeepToTheStreamLimit() async throws {
+    let listener = listen()
+    let gate = Promise<Bool, Never>()
+    let most = Atomic(0)
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        defer {
+            tcp.close()
+        }
+
+        do {
+            let reader = Http2FrameReader(tcp)
+            _ = try await reader.readPreface()
+            var settings = Http2Settings()
+            settings.initialWindowSize = 0x7FFFFFFF
+            settings.maxConcurrentStreams = 2
+            try await tcp.write(settings.frame().encoded())
+            try await tcp.write(Http2Frame.windowUpdate(0, 0x7FFFFFFF - 65535).encoded())
+            // The streams open, but the first and the endless one: answered
+            // once what the client wrote before it saw a PING has come.
+            var open: Int[] = []
+            while let frame = try await reader.next() {
+                if frame.type == .headers && frame.streamId == 1 {
+                    try await tcp.write(answer(1))
+                } else if frame.type == .headers && frame.streamId == 3 {
+                    _ = await gate.value()
+                } else if frame.type == .headers {
+                    open.append(frame.streamId)
+                    if open.count > most.load() {
+                        most.store(open.count)
+                    }
+
+                    try await tcp.write(Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)).encoded())
+                } else if frame.type == .ping {
+                    for id in open {
+                        try await tcp.write(answer(id))
+                    }
+
+                    open = []
+                }
+            }
+        } catch { }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let url = base(listener) + "/"
+    expect(try await client.send(priorKnowledge(.get, url)).body.text() == "ok")
+    let began = Promise<Bool, Never>()
+    let filling = Task.spawn { (try? await client.send(priorKnowledge(.post, url, body: HttpBody(stream: EndlessBody(began), length: .max)))) != none }
+    _ = await began.value()
+    let asking = (0..<8).map { _ in
+        Task.spawn { (try? await client.send(priorKnowledge(.get, url)).body.text()) ?? "failed" }
+    }
+
+    for _ in 0..<1000 {
+        await Task.yield()
+    }
+
+    gate.succeed(true)
+    for one in asking {
+        expect(await one.value == "ok")
+    }
+
+    expect(most.load() == 1)
+    filling.cancel()
+    _ = await filling.value
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
+// Of two header table sizes in one SETTINGS frame, the smaller is said as
+// well as the last (RFC 7541 §4.2).
+@test(timeout: .seconds(60))
+fn theSmallestTableSizeOfOneSettingsFrameIsSaid() async throws {
+    let listener = listen()
+    let server = Task.spawn { () -> U8[] in
+        guard let tcp = try? await listener.accept() else {
+            return []
+        }
+
+        defer {
+            tcp.close()
+        }
+
+        let reader = Http2FrameReader(tcp)
+        _ = try? await reader.readPreface()
+        try? await tcp.write(Http2Frame(.settings, payload: [0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 16, 0]).encoded())
+        var acknowledged = false
+        while let frame = try? await reader.next() {
+            if frame.type == .settings && frame.has(Http2Frame.ack) {
+                acknowledged = true
+            } else if frame.type == .headers {
+                try? await tcp.write(answer(frame.streamId))
+                if acknowledged {
+                    return frame.payload[0..<4].toArray()
+                }
+            }
+        }
+
+        return []
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    // The settings may come after the first.
+    for _ in 0..<100 {
+        guard let response = try? await client.send(priorKnowledge(.get, base(listener) + "/")) else {
+            break
+        }
+
+        _ = try? await response.body.text()
+        if server.isFinished {
+            break
+        }
+    }
+
+    listener.close()
+    connections.closeConnections()
+    expect(await server.value == [0x20, 0x3F, 0xE1, 0x1F])
 }

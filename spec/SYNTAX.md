@@ -864,10 +864,14 @@ public open class Document: Serializable, Equatable {
   is called, on every path to the call (S6008): the superclass's initialiser
   may call a method the class overrides, which must find them set. `self`, a
   method of it and a field of the superclass's are used only after the call.
-- In an initialiser that calls `self.init(…)`, of a class or a struct,
-  nothing of `self` is used before the call, a field written included
-  (S6008): the initialiser called sets every field, and would lose it. It is
-  called once on every path that returns (S3143).
+- In an initialiser that calls `self.init(…)`, of any type, nothing of `self`
+  is used before the call, a field written or one with an initial value
+  included (S6008): the initialiser called sets every field, those with an
+  initial value too, and would lose what was written. It is called once on
+  every path that returns (S3143).
+- An enum's or a union's initialiser gives `self` its value whole, with
+  `self = …` or `self.init(…)`, on every path that returns (S3028), and uses
+  `self` only after it (S6008).
 - Where the initialiser called throws and the body goes on in a `catch`, or
   after a `try?`, a class's object is gone: `self` cannot be used, only an
   error thrown. A struct may be made by another `self.init(…)` there.

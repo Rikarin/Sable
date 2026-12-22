@@ -97,14 +97,14 @@ given another meaning is, and is said in the release's notes. The types:
 
 | `type` | from | members |
 |---|---|---|
-| `diagnostic` | any command | `severity` (`error`, `warning`, `info`, `note`), `code` (`S1234`, or null for one of the toolchain's own), `message`, `file`, `line`, `column`, and for the compiler's, `endLine`, `endColumn`, `related` (`[{file, line, column, endLine, endColumn, message}]`, the other places in its file it is about) and `fixes` (`[{title, edits: [{line, column, endLine, endColumn, text}]}]`, the changes that answer it, in its file); `rendered`, the text a person reads. Lines and columns from 1, columns in UTF-16 units, the end past the last character |
+| `diagnostic` | any command | `severity` (`error`, `warning`, `info`, `note`), `code` (`S1234`, or null for one of the toolchain's own), `message`, `file`, `line`, `column`, and for the compiler's, `endLine`, `endColumn`, `related` (`[{file, line, column, endLine, endColumn, message}]`, the other places it is about, each in its file) and `fixes` (`[{title, edits: [{line, column, endLine, endColumn, text}]}]`, the changes that answer it, in its file); `rendered`, the text a person reads. Lines and columns from 1, columns in UTF-16 units, the end past the last character |
 | `message` | any command | `text`: a status line (`Compiling`, `Finished`) or a note |
 | `output` | any command | `text`: a line of a command's own output that has no shape of its own |
 | `progress` | `build`, `run`, `test`, `bench`, `check`, `toolchain install` | `what` (`build`, `check`, `download <file>`), `done`, `total` (null where not known yet), of the whole: a build's steps, members checked, bytes downloaded; but for a download, what it is on: `unit` (or the package), `phase` (a step's name; both null between steps), and where the phase counts something, `phaseDone`, `phaseTotal` (null where not known) and `counts` (`files`, `bodies`, `functions`, `objects`) |
 | `step` | as `progress` | `step`, `id` (the same in each object of the one step), `state` (`start`, `running`, `end`, `stopped`; `on` with `-vv`), `package`, `unit` (or null), what it counts: `counts`, `done`, `total` (or null); for `codegen`, `threads` of `jobs`; `on`, `milliseconds`, `bytes` |
 | `cache` | as `progress` | `package`, `unit` (or null), `hit`, `key`, and for a miss `against` (the key of the entry it is compared with, or null), `changed` (`[{field, name, was, now}]`, each null where there is none) and `reason` (or null) |
 | `timings` | `build --timings`, `check --timings` | `phases` (`[{name, milliseconds, processorMilliseconds, peakBytes}]`), `counts` (`[{name, count}]`), `units` (`[{package, unit, milliseconds, steps}]`, `steps` an object of each step's milliseconds), `peakBytes` |
-| `artifact` | `build`, `run` | `kind` (`executable`, `library`), `package`, `name`, `path` (whole), `profile`: what a build made, for an editor to run or debug |
+| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `profile` (a file's: `release` where it is optimised, else `dev`): what a build made, for an editor to run or debug |
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
@@ -123,11 +123,10 @@ given another meaning is, and is said in the release's notes. The types:
 `sable tree --json` adds `profiles` (`[{name, optLevel, debug}]`: `dev`,
 `release`, then the workspace's own) and, for each package,
 `declaredFeatures` (`[{name, enables}]`, each feature it declares) beside
-`features`, those turned on. A diagnostic a build kept from an earlier run
-(a unit's warnings, said again) carries what its text says, but neither its
-end nor its related places nor its fixes when that run's messages were
-human; a related place in another file is left out of `related`, as its
-file is not known where the text is made.
+`features`, those turned on.
+
+A diagnostic a build or a check kept from an earlier run (a unit's warnings,
+said again) says all it said then, whatever form that run's messages had.
 
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,

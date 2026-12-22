@@ -141,7 +141,7 @@ struct LibraryGenerators {
         let carets = LibraryGenerators.caretLine(lineText, start - lineStart, spanEnd - lineStart)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
         let text = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(carets)"
-        if GlobalOptions.current.messageFormat != "json" {
+        if !LibraryGenerators.writesPlaces {
             return text
         }
 
@@ -223,7 +223,7 @@ struct LibraryGenerators {
         let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
         let written = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(place.path):\(at.line + 1):\(at.character + 1)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(LibraryGenerators.caretLine(lineText, from, to))"
-        if GlobalOptions.current.messageFormat != "json" {
+        if !LibraryGenerators.writesPlaces {
             return written
         }
 
@@ -241,7 +241,32 @@ struct LibraryGenerators {
     /// otherwise, one a build kept from a JSON run among them).
     static let jsonMarker: String = "   = json: "
 
-    /// Where a diagnostic ends, the other places it is about in its own
+    /// Whether a diagnostic's text ends with that line: where messages are
+    /// JSON, and in a command that keeps what it says for a later one to say
+    /// again, whose messages may be ('keepsPlaces').
+    static var writesPlaces: Bool => GlobalOptions.current.messageFormat == "json" || LibraryGenerators.keepsPlaces.load()
+
+    /// Set by a build and a check of a package, whose diagnostics are kept.
+    static let keepsPlaces: Atomic<Bool> = Atomic(false)
+
+    /// The compilation whose diagnostics are being written, for the files of
+    /// the places in others they are about.
+    static let writing: Mutex<CompilationWritten> = Mutex(CompilationWritten())
+
+    /// The file a node is in: the diagnostic's own, or another of the
+    /// compilation's; none where that is gone.
+    static fn fileOf(_ anchor: SyntaxNode?, _ tree: SourceFile) -> SourceFile? {
+        guard let node = anchor, node.root != tree.root else {
+            return tree
+        }
+
+        let root = node.root
+        return LibraryGenerators.writing.withLock { held in
+            held.compilation?.syntaxTrees.first(where: { $0.isParsed && $0.root == root })
+        }
+    }
+
+    /// Where a diagnostic ends, the other places it is about, each in its
     /// file, and the changes that would answer it, as a JSON object: its
     /// lines and columns from 1, columns in UTF-16 units as the start's.
     static fn places(_ diagnostic: SableDiagnostic, _ tree: SourceFile, _ lines: SourceLines, _ end: Int) -> String {
@@ -251,13 +276,13 @@ struct LibraryGenerators {
         json.number("endColumn", endColumn)
         var related: String[] = []
         for location in diagnostic.related {
-            if location.anchor != none && location.anchor?.root != tree.root {
+            guard let file = LibraryGenerators.fileOf(location.anchor, tree) else {
                 continue
             }
 
             let place = JsonLine()
-            place.string("file", tree.path)
-            LibraryGenerators.span(place, lines, location.span.start, location.span.start + location.span.length)
+            place.string("file", file.path)
+            LibraryGenerators.span(place, file === tree ? lines : SourceLines(file.text), location.span.start, location.span.start + location.span.length)
             place.string("message", location.message)
             related.append(place.build())
         }
@@ -372,4 +397,11 @@ struct LibraryGenerators {
     static fn nameOf(_ file: GeneratedFile) -> String => "\(LibraryGenerators.generatedPrefix)\(file.generator)/\(file.fileName)"
 
     static fn isGenerated(_ name: String) -> Bool => name.hasPrefix(LibraryGenerators.generatedPrefix)
+}
+
+/// The compilation whose diagnostics are being written, not kept by it.
+final class CompilationWritten {
+    weak var compilation: Compilation? = none
+
+    init() { }
 }

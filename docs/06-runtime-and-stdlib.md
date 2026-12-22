@@ -5773,6 +5773,14 @@ table is indexed by a secret anywhere.
   a PHC string strictly — one spelling of each number, the parameters in
   their order, a salt of at least 8 bytes and a hash of at least 16 — and
   refuses one that asks for more memory or work than the caller's limits.
+- **What a JWE asks for** (`JsonWebEncryption`) is held to a limit before it
+  is done, since whoever sends it need not know the key (RFC 8725 §3.6):
+  PBES2's `p2c` is a whole number from 1000 to 1,000,000
+  (`JweAlgorithm.maximumIterations`), and that of all recipients the key may
+  be for 4,000,000 together; an `epk` that is a private key is not read; an
+  RSA key is of 2048 to 16384 bits, whoever gives it; and content compressed
+  (`zip`) is decompressed only once its tag is right, to 16 MiB at most
+  (`JsonWebEncryption.maximumDecompressedByteCount`).
 
 SHA-1, SHA-256, SHA-512, SHA3-256, MD5, HMAC, PBKDF2, AES-GCM,
 ChaCha20-Poly1305, AES-CBC and the random source are timed against .NET by

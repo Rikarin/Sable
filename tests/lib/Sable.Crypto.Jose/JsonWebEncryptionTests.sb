@@ -213,17 +213,53 @@ fn tooManyIterationsAreRefused() throws {
     let password = JsonWebKey(SymmetricKey("password".utf8.toArray()))
     let jwe = try JsonWebEncryption.encrypt([1], for: password, algorithm: .Pbes2Hs256A128Kw, encryption: .A128Gcm, header: JoseHeader(members: [member("p2c", integer(1000))]))
     expect(jwe.protectedHeader["p2c"] != none && jwe.protectedHeader["p2s"] != none)
-    var members = jwe.protectedHeader.members
-    members = members.map({ $0.key == "p2c" ? member("p2c", integer(2000000)) : $0 })
-    let parts = try jwe.compact().split(separator: '.')
-    let forged = Base64UrlText.of(JoseHeader(members: members).json) + "." + parts[1] + "." + parts[2] + "." + parts[3] + "." + parts[4]
-    expectThrows(saying: "a JWE of 2000000 PBES2 iterations, more than 1000000") {
-        _ = try JsonWebEncryption.parse(compact: forged).decrypt(with: password, algorithms: [.Pbes2Hs256A128Kw], encryptions: [.A128Gcm])
-    }
-
     expectThrows(saying: "a JWE of 10 PBES2 iterations, fewer than 1000") {
         _ = try JsonWebEncryption.encrypt([1], for: password, algorithm: .Pbes2Hs256A128Kw, encryption: .A128Gcm, header: JoseHeader(members: [member("p2c", integer(10))]))
     }
+}
+
+// The count is refused before any iteration: past what it may be, past an
+// Int, past an F64, and what is no whole number of 1000 or more.
+@test(arguments: [
+    ("2000000", JoseError.Unsupported(reason: "a JWE of more than 1000000 PBES2 iterations")),
+    ("1000001", .Unsupported(reason: "a JWE of more than 1000000 PBES2 iterations")),
+    ("1e30", .Unsupported(reason: "a JWE of more than 1000000 PBES2 iterations")),
+    ("9223372036854775808", .Unsupported(reason: "a JWE of more than 1000000 PBES2 iterations")),
+    ("1e999", .Unsupported(reason: "a JWE of more than 1000000 PBES2 iterations")),
+    ("1000.5", .Malformed(reason: "'p2c' of a JWE is not a whole number")),
+    ("-1e999", .Malformed(reason: "'p2c' of a JWE is not a whole number")),
+    ("-1e30", .Malformed(reason: "'p2c' of a JWE is not a whole number")),
+    (#""5000""#, .Malformed(reason: "'p2c' of a JWE is not a whole number")),
+    ("-5000", .Malformed(reason: "a JWE of -5000 PBES2 iterations, fewer than 1000")),
+    ("0", .Malformed(reason: "a JWE of 0 PBES2 iterations, fewer than 1000")),
+])
+fn aCountOfIterationsThatMayNotBeIsRefused(_ count: String, _ refused: JoseError) throws {
+    let password = JsonWebKey(SymmetricKey("password".utf8.toArray()))
+    let header = "{\"alg\":\"PBES2-HS256+A128KW\",\"enc\":\"A128GCM\",\"p2s\":\"AAAAAAAAAAA\",\"p2c\":\(count)}"
+    let jwe = try JsonWebEncryption.parse(compact: Base64UrlText.of(header) + ".AAAA.AA.AA.AA")
+    expectThrows(refused, count) { _ = try jwe.decrypt(with: password, algorithms: [.Pbes2Hs256A128Kw], encryptions: [.A128Gcm]) }
+    let own = try JoseHeader.parse(json: "{\"p2c\":\(count)}")
+    expectThrows(refused, count) { _ = try JsonWebEncryption.encrypt([1], for: password, algorithm: .Pbes2Hs256A128Kw, encryption: .A128Gcm, header: own) }
+}
+
+// Each recipient has a count of its own, and there may be any number of
+// them: what they ask for together is held to a limit too.
+@test
+fn theIterationsOfAllRecipientsAreLimited() throws {
+    let password = JsonWebKey(SymmetricKey("password".utf8.toArray()))
+    let recipient = #"{"header":{"alg":"PBES2-HS256+A128KW","p2s":"AAAAAAAAAAA","p2c":1000000},"encrypted_key":"AAAA"}"#
+    let many = String[](repeating: recipient, count: 1000).joined(separator: ",")
+    let jwe = try JsonWebEncryption.parse(json: "{\"unprotected\":{\"enc\":\"A128GCM\"},\"recipients\":[\(many)],\"iv\":\"AA\",\"ciphertext\":\"AA\",\"tag\":\"AA\"}")
+    expectThrows(JoseError.Unsupported(reason: "a JWE whose recipients ask for more than 4000000 PBES2 iterations together")) {
+        _ = try jwe.decrypt(with: password, algorithms: [.Pbes2Hs256A128Kw], encryptions: [.A128Gcm])
+    }
+}
+
+@test
+fn anEphemeralKeyThatIsPrivateIsRefused() throws {
+    let mine = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    let jwe = try JsonWebEncryption.parse(compact: Base64UrlText.of("{\"alg\":\"ECDH-ES\",\"enc\":\"A128GCM\",\"epk\":\(mine.json)}") + "..AA.AA.AA")
+    expectThrows(JoseError.Malformed(reason: "'epk' of a JWE is not a public key")) { _ = try jwe.decrypt(with: mine, algorithms: [.EcdhEs], encryptions: [.A128Gcm]) }
 }
 
 @test(arguments: [

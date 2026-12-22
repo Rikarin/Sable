@@ -88,6 +88,11 @@ public enum JweAlgorithm: Sendable {
     /// that one who sends it may make the receiver do (RFC 8725 §3.6).
     public static var maximumIterations: Int => 1000000
 
+    /// The most PBES2 iterations the recipients of one JWE may ask for
+    /// together: each has a count of its own, and there may be any number
+    /// of them.
+    static var maximumTotalIterations: Int => 4 * maximumIterations
+
     /// How long the key that wraps is, of those that wrap.
     var wrappingByteCount: Int => match self {
         case .A128Kw | .A128GcmKw | .EcdhEsA128Kw | .Pbes2Hs256A128Kw => 16
@@ -160,11 +165,7 @@ public enum JweAlgorithm: Sendable {
         let content = SymmetricKey.random(byteCount: encryption.keyByteCount)
         if isPbes2 {
             let salt = SecureRandom.bytes(16)
-            var count = 600000
-            if let given = header["p2c"] {
-                count = asNumber(given).map({ $0 as Int }) ?? 0
-            }
-
+            let count = try iterations(header["p2c"] ?? integer(600000))
             let wrapping = try derive(secret, salt, count)
             return (content, try JweAlgorithm.aesWrap(wrapping, content), [member("p2s", text(Base64Url.encode(salt))), member("p2c", integer(count))])
         }
@@ -223,6 +224,11 @@ public enum JweAlgorithm: Sendable {
                 throw .Malformed(reason: "a JWE by \(name) without 'epk'")
             }
 
+            // A private key is not read, which is work.
+            if field(epk, "d") != none {
+                throw .Malformed(reason: "'epk' of a JWE is not a public key")
+            }
+
             let theirs = try JsonWebKey(epk)
             guard case .Public(let point) = theirs.material else {
                 throw .Malformed(reason: "'epk' of a JWE is not a public key")
@@ -253,15 +259,11 @@ public enum JweAlgorithm: Sendable {
         }
 
         if isPbes2 {
-            guard let salt = try Base64Url.bytesMember(object(header.members), "p2s", "a JWE's header"), let given = header["p2c"], let count = asNumber(given) else {
+            guard let salt = try Base64Url.bytesMember(object(header.members), "p2s", "a JWE's header"), let given = header["p2c"] else {
                 throw .Malformed(reason: "a JWE by \(name) without 'p2s' and 'p2c'")
             }
 
-            if count > JweAlgorithm.maximumIterations as F64 {
-                throw .Unsupported(reason: "a JWE of \(count as Int) PBES2 iterations, more than \(JweAlgorithm.maximumIterations)")
-            }
-
-            return try JweAlgorithm.aesUnwrap(try derive(secret, salt, count as Int), encrypted)
+            return try JweAlgorithm.aesUnwrap(try derive(secret, salt, try iterations(given)), encrypted)
         }
 
         try checkLength(secret)
@@ -344,13 +346,41 @@ public enum JweAlgorithm: Sendable {
         return content
     }
 
-    /// PBES2's key (RFC 7518 §4.8): PBKDF2 of the password, the salt the
-    /// algorithm's name, a zero and the salt given.
-    fn derive(_ password: SymmetricKey, _ given: U8[:], _ count: Int) throws(JoseError) -> SymmetricKey {
+    /// The PBES2 iterations 'p2c' asks for: a whole number from 1000 (RFC
+    /// 7518 §4.8.1.2) to `maximumIterations`.
+    fn iterations(_ given: JsonValue) throws(JoseError) -> Int {
+        guard let count = asInteger(given, as: Int.self) else {
+            // Past an Int, or past an F64, is a count too large; else it is
+            // no whole number.
+            let isLarge = match given {
+                case .Number(let n)       => n > JweAlgorithm.maximumIterations as F64
+                case .BigNumber(let text) => !text.hasPrefix("-") && (asNumber(given) ?? F64.infinity) > JweAlgorithm.maximumIterations as F64
+                default                   => false
+            }
+
+            if isLarge {
+                throw JweAlgorithm.tooManyIterations
+            }
+
+            throw .Malformed(reason: "'p2c' of a JWE is not a whole number")
+        }
+
+        if count > JweAlgorithm.maximumIterations {
+            throw JweAlgorithm.tooManyIterations
+        }
+
         if count < 1000 {
             throw .Malformed(reason: "a JWE of \(count) PBES2 iterations, fewer than 1000")
         }
 
+        return count
+    }
+
+    static var tooManyIterations: JoseError => .Unsupported(reason: "a JWE of more than \(maximumIterations) PBES2 iterations")
+
+    /// PBES2's key (RFC 7518 §4.8): PBKDF2 of the password, the salt the
+    /// algorithm's name, a zero and the salt given.
+    fn derive(_ password: SymmetricKey, _ given: U8[:], _ count: Int) throws(JoseError) -> SymmetricKey {
         var salt = name.utf8.toArray()
         salt.append(0)
         salt.append(contentsOf: given)

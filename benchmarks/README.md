@@ -215,6 +215,16 @@ threads that only hand over to each other find a lock let go no sooner than
 their pause ends. Eight threads at one lock pay half as much for it, so it
 stays.
 
+With more threads than processors a lock's waiters must not spend what the
+holder needs (#931). Held to four processors of an i7-13700K (Windows, other
+work beside it), `sable dump sil -O2` of `examples/09-todo-api.sb`, whose
+passes run across the jobs, took 124–138 thousand million cycles with 24 jobs
+and 127–136 with four, and two of them at once, 48 threads on the four, 135
+each. `mutex-threads` took 0.28 with one thread, 0.32 with 8 and 0.55 with
+100, their making and ending included; `alloc-threads` 0.47, 0.90 and 1.12,
+where before a thread owned the slabs it takes blocks from (#1250) it took
+0.54, 0.97 and 1.20.
+
 Other numbers change when a thread sleeps, and so which of a lock's sleeps
 and wakes meet: `tools/bench/rw-lock-churn.sb` makes RwLocks one after
 another with readers sleeping for writers, and fails a run that hangs. Run it

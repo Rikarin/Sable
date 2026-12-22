@@ -8,6 +8,7 @@ module OtlpGrpcTests
 
 import OtelSupport
 import OtlpGrpcSupport
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.Net.Grpc
@@ -151,6 +152,90 @@ fn exhaustedResourcesAreRetriedOnlyWhenTheServerSaysWhen() async {
     // second, which says nothing of when, is not.
     expect(collector.calls.count == 3)
     expect(exporter.exported == 1 && exporter.failed == 1)
+}
+
+// A delay past the export's timeout is not waited for (#1640): the clock
+// stands still, and the export after it is sent.
+@test
+fn aRetryDelayPastTheTimeoutFailsTheExport() async {
+    let collector = await GrpcCollector.start(statuses: [exhausted(86_400, 0), exhausted(10, 0)])
+    let clock = TestClock()
+    let exporter = OtlpExporter(endpoint: collector.endpoint, exportProtocol: .Grpc, resource: resource, pipeline: directHandler(), clock: clock)
+    for name in ["a", "b", "c"] {
+        exporter.export([span(name)])
+    }
+
+    expect(await exporter.forceFlush())
+    await exporter.shutdown()
+    await collector.stop()
+    expect(collector.calls.count == 3)
+    expect(exporter.exported == 1 && exporter.failed == 2)
+}
+
+// The timeout is that of all the attempts: 4 seconds, 4 more, and no time
+// for a third wait.
+@test
+fn theAttemptsShareTheTimeout() async throws {
+    let collector = await GrpcCollector.start(statuses: [exhausted(4, 0), exhausted(4, 0), exhausted(4, 0)])
+    let clock = TestClock()
+    let exporter = OtlpExporter(endpoint: collector.endpoint, exportProtocol: .Grpc, resource: resource, pipeline: directHandler(), clock: clock)
+    exporter.export([span("a")])
+    for _ in 0..<2 {
+        try await clock.waitForSleepers(1)
+        await clock.advance(by: .seconds(4))
+    }
+
+    expect(await exporter.forceFlush(timeout: none))
+    expect(collector.calls.count == 3 && exporter.failed == 1)
+    await exporter.shutdown()
+    await collector.stop()
+}
+
+// An exporter whose first export waits 9 seconds to be sent again.
+fn waiting(_ collector: GrpcCollector, _ clock: TestClock<Instant>) async throws -> OtlpExporter {
+    let exporter = OtlpExporter(endpoint: collector.endpoint, exportProtocol: .Grpc, resource: resource, pipeline: directHandler(), clock: clock)
+    exporter.export([span("a")])
+    exporter.export([span("b"), span("c")])
+    try await clock.waitForSleepers(1)
+    return exporter
+}
+
+@test
+fn aFlushEndsByItsTimeout() async throws {
+    let collector = await GrpcCollector.start(statuses: [exhausted(9, 0)])
+    let clock = TestClock()
+    let exporter = try await waiting(collector, clock)
+    let flushing = Task.spawn { await exporter.forceFlush(timeout: .seconds(2)) }
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(2))
+    expect(!(await flushing.value))
+    expect(exporter.exported == 0 && exporter.failed == 0)
+    // It is still being sent.
+    await clock.advance(by: .seconds(7))
+    expect(await exporter.forceFlush(timeout: none))
+    expect(exporter.exported == 3)
+    await exporter.shutdown()
+    await collector.stop()
+}
+
+@test(arguments: [false, true])
+fn aShutdownEndsByItsTimeout(_ cancelled: Bool) async throws {
+    let collector = await GrpcCollector.start(statuses: [exhausted(9, 0)])
+    let clock = TestClock()
+    let exporter = try await waiting(collector, clock)
+    let stopping = Task.spawn { await exporter.shutdown(timeout: .seconds(2)) }
+    if cancelled {
+        stopping.cancel()
+    }
+
+    try await clock.waitForSleepers(2)
+    await clock.advance(by: .seconds(2))
+    await stopping.value
+    await collector.stop()
+    expect(collector.calls.count == 1)
+    expect(exporter.exported == 0 && exporter.failed == 3)
+    exporter.export([span("d")])
+    expect(exporter.dropped == 1 && !(await exporter.forceFlush()))
 }
 
 @test

@@ -4001,7 +4001,11 @@ records to an OpenTelemetry collector, with no code of anyone else's:
 - **Nothing waits on the collector.** A processor and the exporter hold
   bounded queues; what finds one full is dropped and counted (`dropped`). The
   exporter encodes on the caller and sends on a task of its own, retrying
-  429, 502, 503, 504 and failed connections with backoff.
+  429, 502, 503, 504 and failed connections with backoff, all the attempts
+  of a request within the one `timeout`: a delay the collector asks for that
+  goes past it fails the request at once. `forceFlush`, `flush` and
+  `shutdown` take a timeout, 30 seconds unless given; what `shutdown` leaves
+  unsent by then is counted as `failed`.
 - **OTLP over HTTP, as protobuf or JSON, or over gRPC.** The export
   requests are written field by field from what the SDK holds (`Otlp`); the
   JSON (`OtlpJson`, `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`) is the protobuf

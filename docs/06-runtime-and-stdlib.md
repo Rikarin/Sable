@@ -2086,6 +2086,8 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     task-local; sensitive fields and a Redactor; a
                     LogSampler), LogSink (ConsoleSink with Simple- or
                     SystemdLogFormatter, InMemoryLogSink, BufferingSink;
+                    a record is one line, its control characters escaped
+                    by LogText;
                     Sable.IO's FileLogSink, rolled by size;
                     Sable.Serialize.Json's JsonLogFormatter; Sable.Hosting's
                     JournalLogSink, systemd's journal by its native
@@ -4153,6 +4155,17 @@ $row
   keeps batches in files until the sink takes them, so a restart while the
   sink is down loses nothing (a test ends a process with its sink down
   and sends what it left from another). `flush()` and `close()` wait for the sinks.
+- **An event cannot look like two.** A text formatter or sink (an output
+  template's, syslog's, and `Sable.Diagnostics`' `SimpleLogFormatter` and
+  `SystemdLogFormatter`) escapes each control character of a message as it
+  does a field value's (`LogText`): a line break as `\n`, a carriage return
+  as `\r`, a tab as `\t`, another as `\u{1b}`. So text from outside neither
+  begins a line of its own nor moves a terminal's cursor. The lines of an
+  event are its output template's; an error's text (`{Exception}`) keeps its
+  line breaks, each line after the first indented by three spaces, as a
+  backtrace's frames are. JSON (CLEF, `JsonEventFormatter`,
+  `JsonLogFormatter`) has its own escapes and is as it was, and
+  `LogEvent.message` is the text itself.
 - **Rolling files** by interval and size, keeping the newest `retain`;
   processes sharing one file append whole batches.
 - **Configured from a file**: `LoggerConfiguration.from(section)` reads

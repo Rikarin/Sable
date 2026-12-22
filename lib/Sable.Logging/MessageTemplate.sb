@@ -1,6 +1,7 @@
 module Sable.Logging
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.Text
 
 /// A message template, parsed: the text of an event's kind, its holes named
@@ -91,6 +92,23 @@ public struct MessageTemplate: Sendable, Equatable, Debug {
 
     /// `render`'s message, written to the buffer.
     public fn write(_ properties: LogProperty[], format given: String = "", into buffer: TextBuilder) {
+        write(properties, given, buffer, escaped: false)
+    }
+
+    /// `render`'s message, written to the buffer as part of a line of a
+    /// log: a line break and any other control character, of the template
+    /// or of a value, is escaped (Sable.Diagnostics' `LogText`).
+    ///
+    /// ```sable
+    /// let line = TextBuilder()
+    /// MessageTemplate.parse("User {Name}").writeLine([LogProperty("Name", .Text("a\n[ERR] b"))], format: "l", into: line)
+    /// assert(line.build() == "User a\\n[ERR] b")
+    /// ```
+    public fn writeLine(_ properties: LogProperty[], format given: String = "", into buffer: TextBuilder) {
+        write(properties, given, buffer, escaped: true)
+    }
+
+    fn write(_ properties: LogProperty[], _ given: String, _ buffer: TextBuilder, escaped: Bool) {
         // A number with no spec of its own, and a text the format writes
         // as it is, need no more than appending. Read by index, nothing is
         // copied.
@@ -99,7 +117,13 @@ public struct MessageTemplate: Sendable, Equatable, Debug {
         for p in 0..<storage.pieces.count {
             let piece = storage.pieces[p]
             if piece < 0 {
-                buffer.append(storage.texts[-1 - piece])
+                // Each appended where it is, which copies no reference.
+                if escaped {
+                    buffer.append(storage.lines[-1 - piece])
+                } else {
+                    buffer.append(storage.texts[-1 - piece])
+                }
+
                 continue
             }
 
@@ -117,7 +141,7 @@ public struct MessageTemplate: Sendable, Equatable, Debug {
             }
 
             if at < 0 {
-                buffer.append(storage.holes[piece].raw)
+                LogValue.append(storage.holes[piece].raw, buffer, escaped)
                 continue
             }
 
@@ -131,7 +155,7 @@ public struct MessageTemplate: Sendable, Equatable, Debug {
 
                 if literal {
                     if case .Text(let text) = properties[at].value {
-                        buffer.append(text)
+                        LogValue.append(text, buffer, escaped)
                         continue
                     }
                 }
@@ -139,9 +163,9 @@ public struct MessageTemplate: Sendable, Equatable, Debug {
 
             let format = storage.holes[piece].format.isEmpty ? given : storage.holes[piece].format
             if storage.holes[piece].alignment == none {
-                properties[at].value.write(into: buffer, format: format)
+                properties[at].value.write(buffer, format, escaped: escaped)
             } else {
-                buffer.append(storage.holes[piece].aligned(properties[at].value.render(format: format)))
+                LogValue.append(storage.holes[piece].aligned(properties[at].value.render(format: format)), buffer, escaped)
             }
         }
     }
@@ -301,6 +325,9 @@ final class TemplateStorage: Sendable {
     let pieces: Int[]
     let texts: String[]
 
+    // The texts as `writeLine` has them: the same where nothing is escaped.
+    let lines: String[]
+
     // The hole each value is given to, by the value's index; -1 for none.
     // A value is its hole's in order, but where every hole is a number
     // ("{1} then {0}") as Serilog's positional holes are, the value of an
@@ -358,5 +385,6 @@ final class TemplateStorage: Sendable {
         self.holes = holes
         self.pieces = pieces
         self.texts = texts
+        lines = texts.map { LogText.escaped($0) }
     }
 }

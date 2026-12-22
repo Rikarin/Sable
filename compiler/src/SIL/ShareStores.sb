@@ -107,14 +107,40 @@ struct ShareStores {
     /// The owner of the storage at an address, as a path from a parameter.
     static fn ownerOfAddress(_ function: SilFunction, _ address: SilValue, _ found: [String: ShareStoresOwner]) -> ShareStoresOwner? {
         var seen = Set<SilValue>()
-        return ShareStores.ownerOfAddress(function, address, found, &seen)
+        var known: Dictionary<SilValue, ShareStoresOwner> = [:]
+        return ShareStores.ownerOfAddress(function, address, found, &seen, &known)
     }
 
-    static fn ownerOfAddress(_ function: SilFunction, _ address: SilValue, _ found: [String: ShareStoresOwner], _ seen: inout Set<SilValue>) -> ShareStoresOwner? {
+    /// 'seen' is every address looked at, 'known' the owners found: one
+    /// reached again, by another branch or as another part, has the owner
+    /// it had, and one reached while it is looked at, round a loop, none,
+    /// as then has all that leads to it.
+    static fn ownerOfAddress(
+        _ function: SilFunction,
+        _ address: SilValue,
+        _ found: [String: ShareStoresOwner],
+        _ seen: inout Set<SilValue>,
+        _ known: inout Dictionary<SilValue, ShareStoresOwner>,
+    ) -> ShareStoresOwner? {
         if !seen.insert(address) {
-            return none
+            return known[address]
         }
 
+        let owner = ShareStores.findOwner(function, address, found, &seen, &known)
+        if let has = owner {
+            known[address] = has
+        }
+
+        return owner
+    }
+
+    static fn findOwner(
+        _ function: SilFunction,
+        _ address: SilValue,
+        _ found: [String: ShareStoresOwner],
+        _ seen: inout Set<SilValue>,
+        _ known: inout Dictionary<SilValue, ShareStoresOwner>,
+    ) -> ShareStoresOwner? {
         // A block's argument: what each branch there passes, the same owner from each.
         if let argument = address as? SilArgument, !(argument.block === function.entry) {
             guard let index = argument.block.arguments.firstIndex(where: { $0 === argument }) else {
@@ -143,7 +169,7 @@ struct ShareStores {
                 }
 
                 for value in passed {
-                    guard let this = ShareStores.ownerOfAddress(function, value, found, &seen) else {
+                    guard let this = ShareStores.ownerOfAddress(function, value, found, &seen, &known) else {
                         return none
                     }
 
@@ -159,20 +185,20 @@ struct ShareStores {
         }
 
         if let element = address as? StructElementAddrInst {
-            return ShareStores.ownerOfAddress(function, element.address, found, &seen)
+            return ShareStores.ownerOfAddress(function, element.address, found, &seen, &known)
         }
 
         if let element = address as? TupleElementAddrInst {
-            return ShareStores.ownerOfAddress(function, element.address, found, &seen)
+            return ShareStores.ownerOfAddress(function, element.address, found, &seen, &known)
         }
 
         if let element = address as? EnumPayloadAddrInst {
-            return ShareStores.ownerOfAddress(function, element.address, found, &seen)
+            return ShareStores.ownerOfAddress(function, element.address, found, &seen, &known)
         }
 
         if let element = address as? BuiltinInst, element.name == "array_element_addr" || element.name == "array_element_addr_unique" {
             if ShareStores.inInlineArray(element) {
-                return ShareStores.ownerOfAddress(function, element.operands[0], found, &seen)
+                return ShareStores.ownerOfAddress(function, element.operands[0], found, &seen, &known)
             }
 
             return ShareStores.pathOf(function, element.operands[0])

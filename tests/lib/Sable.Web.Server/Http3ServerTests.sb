@@ -1139,3 +1139,35 @@ fn anEndpointOfEveryAddressInUseIsAnError(_ protocols: HttpProtocols) async thro
     udp?.close()
     tcp?.close()
 }
+
+// A time of `Duration.max` is never, however long the client takes.
+@test(arguments: [HttpVersion.Http11, .Http2, .Http3], timeout: .seconds(60))
+fn aTimeoutOfTheLongestDurationIsNever(_ version: HttpVersion) async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    var options = http3Options(pki)
+    options.limits.keepAliveTimeout = .max
+    options.limits.requestHeadersTimeout = .max
+    options.limits.shutdownTimeout = .max
+    let seen = Mutex<Int[]>([])
+    let running = await start(options, clock: clock) { request in
+        seen.withLock { $0.append(request.connection.id) }
+        return text("ok")
+    }
+
+    let connections = pki.trustingHandler()
+    for _ in 0..<2 {
+        var request = http3Request(.get, "https://localhost:\(running.port)/")
+        request.version = version
+        request.versionPolicy = version == .Http11 ? .OrLower : .Exact
+        expect(try await HttpClient(connections).send(request).body.text() == "ok")
+        try await clock.waitForSleepers()
+        await clock.advance(by: .minutes(5))
+    }
+
+    // Both on the one connection.
+    let ids = seen.withLock { $0 }
+    expect(ids.count == 2 && ids[0] == ids[1], "\(ids)")
+    connections.closeConnections()
+    await running.stop()
+}

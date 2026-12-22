@@ -56,21 +56,30 @@ public struct RelyingParty: Sendable {
     public var allowCrossOrigin: Bool = false
 
     /// The roots an attestation's certificates must chain to; none, to take
-    /// any attestation, and none at all. Where given, a passkey of no
-    /// attestation, or of self attestation, is refused. Not asked where
-    /// `metadata` is given.
+    /// any attestation, and none at all. Not asked where `metadata` is
+    /// given.
     public var attestationRoots: TrustStore? = none
 
     /// The Metadata Statements an attestation is held to; none, to hold it
-    /// to `attestationRoots` instead. Where given, an attestation of
-    /// "none" is taken, as saying nothing; any other must be of a model a
-    /// statement names (by its AAGUID, or a U2F one's by its certificate's
+    /// to `attestationRoots` instead. Where given, an attestation must be of
+    /// a model a statement names (by its AAGUID, or a U2F one's by its certificate's
     /// key), of a kind of attestation the statement lists ("basic_full" or
     /// "attca" for a certificate's, "basic_surrogate" for the credential's
     /// own, "anonca" for Apple's), whose certificates chain to one of its
     /// roots without including one (but for a lone certificate that is one
     /// of them), and of no status that says it is not to be trusted.
     public var metadata: AuthenticatorMetadata? = none
+
+    /// Whether a passkey of no attestation ("none") is refused where
+    /// `metadata` or `attestationRoots` is given; one of its own (self
+    /// attestation) is too, by the roots, which it does not chain to. It is
+    /// unless this is made false: whoever registers can always leave the
+    /// attestation out, and with it which authenticator it is, a revoked
+    /// one's say. But browsers leave it out where the user will not have it
+    /// sent, and passkeys that are synced mostly have none: false takes
+    /// those, and holds only what is attested to the metadata or the roots.
+    /// Where neither is given, none is asked for and any is taken.
+    public var requiresAttestation: Bool = true
 
     /// The COSE algorithms a credential's key may be of, preferred first.
     public var algorithms: Int[] = [-8, -7, -257]
@@ -279,11 +288,24 @@ public struct RelyingParty: Sendable {
         try checkTrust(attested, format, credential, time)
     }
 
+    // Whether an attestation is asked for: there is something to hold it to.
+    var asksAttestation: Bool => metadata != none || attestationRoots != none
+
     // Whether the attestation is to be believed: by the metadata, where it
     // is given, else by the attestation roots, where they are.
     fn checkTrust(_ attested: Attested, _ format: String, _ credential: AttestedCredential, _ time: UtcDateTime) throws(IdentityError) {
         if let known = metadata {
             if attested.kind == .None {
+                if requiresAttestation {
+                    throw rejected("the credential has no attestation")
+                }
+
+                // What it says it is may be made up, but is not taken where
+                // even that is not to be trusted.
+                if let status = known.statement(aaguid: credential.aaguid)?.untrustedStatus {
+                    throw rejected("the authenticator's metadata reports \(status)")
+                }
+
                 return
             }
 
@@ -320,6 +342,10 @@ public struct RelyingParty: Sendable {
         }
 
         guard let roots = attestationRoots else {
+            return
+        }
+
+        if !requiresAttestation && (attested.kind == .None || attested.kind == .Own) {
             return
         }
 

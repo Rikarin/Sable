@@ -213,12 +213,18 @@ Suffixes are **not** supported — use a type annotation or `as`.
 ```
 FloatLiteral   = DecimalLit "." DecimalLit [ Exponent ]
                | DecimalLit Exponent
-               | HexLit "." HexDigits "p" [ Sign ] DecimalLit
+               | HexLit [ "." HexDigits ] ( "p" | "P" ) [ Sign ] DecimalLit
 Exponent       = ( "e" | "E" ) [ "+" | "-" ] DecimalLit
 ```
 
 Default type `F64`. `1.` and `.5` are **not** valid — a digit is required on
-both sides, so that `1..<5` and `x.0` lex unambiguously.
+both sides, so that `1..<5` and `x.0` lex unambiguously. A hexadecimal one
+always has its binary exponent: `0x1.8p3`, `0x1p-1075`.
+
+A literal is rounded to its type's nearest value, to zero where that is nearest
+(`1e-400`). One so large that it would round to an infinity is a compile error
+(S3200), as an integer literal that does not fit is: `1e400`, or `1e39` as an
+`F32`. An infinity is written `F64.infinity`.
 
 ### Character
 

@@ -416,28 +416,31 @@ final class ConnectionPool {
 
     /// The HTTP/3 connection to the origin, if one is open, takes more
     /// requests and has not lived its lifetime; one that has is let go of,
-    /// its requests going on until QUIC's idle timeout ends it.
+    /// and closes once its requests end.
     fn http3(_ key: String) -> Http3ClientConnection? {
         let at = now()
-        return origins.withLock { all in
+        let (found, retired) = origins.withLock { (all: inout Dictionary<String, OriginConnections>) -> (Http3ClientConnection?, Http3ClientConnection?) in
             guard var entry = all[key] else {
-                return none
+                return (none, none)
             }
 
             if let connection = entry.http3 {
                 if hasOutlived(entry.http3OpenedAt, at) {
                     entry.http3 = none
                     all[key] = entry
-                    return none
+                    return (none, connection)
                 }
 
                 if connection.isUsable {
-                    return connection
+                    return (connection, none)
                 }
             }
 
-            return none
+            return (none, none)
         }
+
+        retired?.retire()
+        return found
     }
 
     /// The origin's HTTP/3 connection from now on; one opened while the
@@ -454,9 +457,7 @@ final class ConnectionPool {
             return old
         }
 
-        if let old = replaced {
-            Http3ClientConnection.closeLater(old)
-        }
+        replaced?.retire()
     }
 
     /// What the origin's Alt-Svc said of HTTP/3: the port it is offered
@@ -479,8 +480,10 @@ final class ConnectionPool {
     }
 
     /// Every connection kept closed; those in use close as they end, and
-    /// count against their origins until then.
-    fn closeAll() {
+    /// count against their origins until then. HTTP/2's and HTTP/3's, which
+    /// requests share, close once those they have end, or at once, their
+    /// requests failing, where they are to be ended.
+    fn closeAll(ending: Bool = false) {
         origins.withLock { all in
             var kept = Dictionary<String, OriginConnections>()
             for (key, entry) in all {
@@ -492,11 +495,19 @@ final class ConnectionPool {
                 }
 
                 if let shared = entry.http2 {
-                    shared.close()
+                    if ending {
+                        shared.close()
+                    } else {
+                        shared.retire()
+                    }
                 }
 
                 if let shared = entry.http3 {
-                    Http3ClientConnection.closeLater(shared)
+                    if ending {
+                        Http3ClientConnection.closeLater(shared)
+                    } else {
+                        shared.retire()
+                    }
                 }
 
                 let inUse = entry.http1Count - entry.idle.count

@@ -38,6 +38,11 @@ struct Http3State {
     /// Why the connection ended, once it has.
     var failure: HttpError? = none
 
+    /// Whether no request is sent on it any more, and it closes once those
+    /// it has, so many, are over: their responses read, or let go of.
+    var retired: Bool = false
+    var live: Int = 0
+
     /// Tasks that wait for the server's settings.
     var settingsWaiters: Oneshot<Bool>[] = []
 
@@ -243,7 +248,44 @@ final class Http3ClientConnection {
     }
 
     /// Whether a new request may be sent on it.
-    var isUsable: Bool => !quic.isClosed && state.withLock { $0.failure == none && $0.goaway == none }
+    var isUsable: Bool => !quic.isClosed && state.withLock { $0.failure == none && $0.goaway == none && !$0.retired }
+
+    /// No request sent on it from now on, and the connection closed once
+    /// those it has are over.
+    fn retire() {
+        if state.withLock({ all in
+            all.retired = true
+            return all.live == 0
+        }) {
+            Http3ClientConnection.closeLater(self)
+        }
+    }
+
+    /// One more request on it. One that came as it was let go of may go on
+    /// another, as nothing of it was sent.
+    fn enter() throws(HttpError) {
+        try state.withLock { (all: inout Http3State) throws(HttpError) in
+            if let failure = all.failure {
+                throw failure
+            }
+
+            if all.retired {
+                throw .Http3(.requestRejected, "the connection is let go of")
+            }
+
+            all.live += 1
+        }
+    }
+
+    /// A request over.
+    fn leave() {
+        if state.withLock({ all in
+            all.live -= 1
+            return all.retired && all.live == 0
+        }) {
+            Http3ClientConnection.closeLater(self)
+        }
+    }
 
     /// The connection ended, the server told.
     fn close() async {
@@ -664,10 +706,18 @@ final class Http3ClientConnection {
 
     /// The response to the request, once its head has come.
     fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        if let failure = state.withLock({ $0.failure }) {
-            throw failure
+        try enter()
+        do {
+            return try await exchange(request)
+        } catch {
+            leave()
+            throw error
         }
+    }
 
+    /// The request sent and its response's head read: its body, when it
+    /// ends, is the end of the request.
+    fn exchange(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         if maxPushes > 0 && request.method == .get && request.body == none {
             if let (pushStream, pushReader) = await takePush(request.authority, request.target) {
                 pushReader.maxFrameSize = maxFieldSectionSize
@@ -785,12 +835,7 @@ final class Http3ClientConnection {
             let body = Http3BodyStream(self, requestStream, reader)
             body.pushed = pushed
             let responseBody = HttpBody(source: .Stream(body), length: length, contentType: kept["content-type"], trailerBox: body.trailers)
-            responseBody.onEnd = {
-                if !body.ended {
-                    body.ended = true
-                    self.abandon(requestStream)
-                }
-            }
+            responseBody.onEnd = { body.abandon() }
 
             var response = HttpResponse(HttpStatus(code: status), headers: kept, body: responseBody)
             response.version = .Http3
@@ -895,6 +940,21 @@ final class Http3ClientConnection {
     /// carry the tunnel's bytes each way; else the stream is let go.
     fn connectTunnel(_ url: Url, protocol name: String, headers: HttpHeaders) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http3Tunnel?) {
         try headers.validate()
+        try enter()
+        do {
+            let answer = try await openTunnel(url, name, headers)
+            if answer.2 == none {
+                leave()
+            }
+
+            return answer
+        } catch {
+            leave()
+            throw error
+        }
+    }
+
+    fn openTunnel(_ url: Url, _ name: String, _ headers: HttpHeaders) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http3Tunnel?) {
         while true {
             let waiter = Oneshot<Bool>()
             let (peer, failure) = state.withLock { all in
@@ -1054,7 +1114,8 @@ final class Http3ClientConnection {
 }
 
 /// A response's body as its stream's DATA frames bring it; HEADERS after
-/// them are its trailers, frames of extensions are passed over.
+/// them are its trailers, frames of extensions are passed over. The
+/// request it answers is over when it ends, or is let go of.
 final class Http3BodyStream: AsyncReader {
     let connection: Http3ClientConnection
     let stream: QuicStream
@@ -1074,6 +1135,26 @@ final class Http3BodyStream: AsyncReader {
         self.reader = reader
     }
 
+    deinit {
+        abandon()
+    }
+
+    /// Nothing more to be read, and the request over.
+    fn end() {
+        if !ended {
+            ended = true
+            connection.leave()
+        }
+    }
+
+    /// The rest, if there is any, not read: the server asked to stop.
+    fn abandon() {
+        if !ended {
+            connection.abandon(stream)
+            end()
+        }
+    }
+
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
         if count <= 0 || !(try await self.more()) {
             return []
@@ -1087,7 +1168,7 @@ final class Http3BodyStream: AsyncReader {
 
             return part
         } catch {
-            ended = true
+            end()
             throw connection.failed(stream, error).asIoError
         }
     }
@@ -1107,7 +1188,7 @@ final class Http3BodyStream: AsyncReader {
 
             return got
         } catch {
-            ended = true
+            end()
             throw connection.failed(stream, error).asIoError
         }
     }
@@ -1130,7 +1211,7 @@ final class Http3BodyStream: AsyncReader {
                 }
 
                 guard let (type, length) = try await reader.nextHead() else {
-                    ended = true
+                    end()
                     return false
                 }
 
@@ -1160,7 +1241,7 @@ final class Http3BodyStream: AsyncReader {
                     }
 
                     trailers.headers = try await connection.decode(section, stream)
-                    ended = true
+                    end()
                     return false
                 }
 
@@ -1169,7 +1250,7 @@ final class Http3BodyStream: AsyncReader {
                 }
             }
         } catch {
-            ended = true
+            end()
             throw connection.failed(stream, error).asIoError
         }
     }
@@ -1207,9 +1288,6 @@ final class Http3Tunnel: AsyncReader, AsyncWriter {
     /// Nothing more written, and nothing more read.
     fn close() {
         body.stream.finishWriting()
-        if !body.ended {
-            body.ended = true
-            body.connection.abandon(body.stream)
-        }
+        body.abandon()
     }
 }

@@ -10,9 +10,11 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Testing
 import Sable.Text
+import Sable.Time
 
 fn base(_ listener: TcpListener) -> String {
     return "http://127.0.0.1:\(listener.port)"
@@ -179,4 +181,146 @@ fn anIdempotentRequestIsSentAgainWhole(_ method: String, _ size: Int) async thro
     expect(await server.value == 3)
     expect(log.requests.map { $0.connection } == [0, 0, 1])
     expect(log.requests.map { $0.body.count } == [0, size, size])
+}
+
+// ---- Responses under way when their handler is let go of (#1524) -------------------
+
+/// How the handler of a response still being read is let go of.
+@derive(Equatable, Debug)
+union Parting: Sendable {
+    /// Its connections closed.
+    Closed
+
+    /// Dropped with its client.
+    Dropped
+
+    /// Past its lifetime in a factory, which has made another.
+    Expired
+}
+
+/// The response to the request of a handler that is then let go of.
+fn answered(_ request: HttpRequest, _ parting: Parting, _ make: @escaping @Sendable () -> HttpClientHandler) async throws -> HttpResponse {
+    if parting != .Expired {
+        let connections = make()
+        let response = try await HttpClient(connections).send(request)
+        if parting == .Closed {
+            connections.closeConnections()
+        }
+
+        return response
+    }
+
+    let clock = TestClock()
+    let factory = HttpClientFactory(clock: clock)
+    factory.configure("api") { options in
+        options.timeout = none
+        options.primaryHandler { make() }
+    }
+
+    let response = try await factory.client("api").send(request)
+    await clock.advance(by: .minutes(2))
+    _ = factory.client("api")
+    expect(factory.expiredHandlerCount == 0)
+    return response
+}
+
+/// A server of one HTTP/2 connection that answers its one request in two
+/// parts, the second once told to, if at all; it is over when the client
+/// has closed the connection.
+fn inPartsOverHttp2(_ listener: TcpListener, _ more: Oneshot<Bool>) async {
+    guard let tcp = try? await listener.accept() else {
+        return
+    }
+
+    let frames = Http2FrameReader(tcp)
+    do {
+        if try await frames.readPreface() {
+            try await tcp.write(Http2Settings().frame().encoded())
+            while let frame = try await frames.next() {
+                if frame.type == .headers {
+                    var bytes = Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: frame.streamId, payload: block([":status", "200"])).encoded()
+                    bytes.append(contentsOf: Http2Frame(.data, streamId: frame.streamId, payload: "one".utf8Bytes()).encoded())
+                    try await tcp.write(bytes)
+                    if await more.receive() ?? false {
+                        try await tcp.write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: frame.streamId, payload: "two".utf8Bytes()).encoded())
+                    }
+                }
+            }
+        }
+    } catch { }
+
+    tcp.close()
+}
+
+/// The same over HTTP/3.
+fn inPartsOverHttp3(_ listener: QuicListener, _ more: Oneshot<Bool>) async {
+    guard let connection = try? await listener.accept() else {
+        return
+    }
+
+    do {
+        let control = try await connection.openStream(bidirectional: false)
+        var head: U8[] = [0x00]
+        head.append(contentsOf: Http3Settings().frame().encoded())
+        try await control.write(head)
+        while true {
+            let stream = try await connection.acceptStream()
+            if !stream.isBidirectional {
+                continue
+            }
+
+            // :status 200 is entry 25 of QPACK's static table.
+            var bytes = Http3Frame(Http3Frame.headers, payload: [0, 0, 0xD9]).encoded()
+            bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: "one".utf8Bytes()).encoded())
+            try await stream.write(bytes)
+            if await more.receive() ?? false {
+                try await stream.write(Http3Frame(Http3Frame.data, payload: "two".utf8Bytes()).encoded())
+                stream.finishWriting()
+            }
+        }
+    } catch { }
+}
+
+/// The response read, its second part sent once the first has come, where
+/// it is read at all; else it is dropped.
+fn read(_ response: HttpResponse, _ more: Oneshot<Bool>, whole: Bool) async throws {
+    if whole {
+        expect(try await response.body.read(upTo: 100) == "one".utf8Bytes())
+    }
+
+    more.send(whole)
+    if whole {
+        expect(try await response.body.text() == "two")
+    }
+}
+
+@test(arguments: [(Parting.Closed, true), (Parting.Closed, false), (Parting.Dropped, true), (Parting.Dropped, false), (Parting.Expired, true), (Parting.Expired, false)], timeout: .seconds(60))
+fn aResponseOverHttp2OutlivesItsHandler(_ parting: Parting, _ whole: Bool) async throws {
+    let listener = listen()
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp2(listener, more) }
+    var request = HttpRequest(.get, try Url.parse(base(listener) + "/"))
+    request.version = .Http2
+    request.versionPolicy = .Exact
+    try await read(try await answered(request, parting) { directHandler() }, more, whole: whole)
+    // Its connection is closed then.
+    await server.value
+    listener.close()
+}
+
+@test(arguments: [(Parting.Closed, true), (Parting.Closed, false), (Parting.Dropped, true), (Parting.Dropped, false), (Parting.Expired, true), (Parting.Expired, false)], timeout: .seconds(60))
+fn aResponseOverHttp3OutlivesItsHandler(_ parting: Parting, _ whole: Bool) async throws {
+    let pki = TestPki()
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.connection.maxInboundUnidirectionalStreams = 3
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let more = Oneshot<Bool>()
+    let server = Task.spawn { await inPartsOverHttp3(listener, more) }
+    var request = HttpRequest(.get, try Url.parse("https://localhost:\(listener.localAddress.port)/"))
+    request.version = .Http3
+    request.versionPolicy = .Exact
+    let trusted = pki.clientOptions()
+    try await read(try await answered(request, parting) { directHandler { $0.tls = trusted } }, more, whole: whole)
+    await server.value
+    listener.close()
 }

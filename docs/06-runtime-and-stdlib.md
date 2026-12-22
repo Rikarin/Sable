@@ -5105,7 +5105,8 @@ primary handler and `handlerLifetime`), and made cheaply where needed
   `handlerLifetime` (two minutes), then made again, so a name resolved
   anew reaches a changed address; those let go are kept while a request is
   under way through them and then dropped, an `HttpClientHandler`'s
-  connections closed. The lifetime is on the factory's clock.
+  connections closed, each once no response is read from it any more.
+  The lifetime is on the factory's clock.
 - **Containers.** It needs none. Sable.Hosting's `addHttpClient(name) { … }`
   registers the container's factory and a keyed `HttpClient`, the body
   applied first and then the configuration's `HttpClients:<name>`

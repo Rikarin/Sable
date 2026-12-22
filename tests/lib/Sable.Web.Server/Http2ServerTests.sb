@@ -462,17 +462,35 @@ fn aProtocolOfAnythingButAWellFormedConnectResetsTheStream(_ method: String, _ n
     await running.stop()
 }
 
-// RFC 9113 §8.2.1: such a request is malformed, a stream error.
-@test(arguments: [
-    ("x-user", "alice\r\nauthorization: x"),
-    ("x-user", "a\0b"),
-    ("bad name", "1"),
-    ("x\r\ny", "1"),
-])
+// RFC 9113 §8.2.1: such a request is malformed, a stream error, whether the
+// field is before its body or after it.
+@test(arguments: malformedFields)
 fn aRequestWithAFieldThatIsNotOneIsReset(_ name: String, _ value: String) async {
-    let running = await start { request in text("ok") }
+    let running = await start { request in
+        _ = try? await request.body.bytes()
+        return text("ok")
+    }
+
     let raw = await RawHttp2.connect(running.port)
     await raw.send(raw.headers(1, [":method", "GET", ":scheme", "http", ":path", "/", ":authority", "a", name, value]))
+    let (stream, code) = (await raw.reset())!
+    expect(stream == 1 && code == .protocolError)
+    await raw.send(raw.get(3, end: false))
+    await raw.send(raw.headers(3, [name, value]))
+    let (after, why) = (await raw.reset())!
+    expect(after == 3 && why == .protocolError)
+    raw.close()
+    await running.stop()
+}
+
+// The pseudo-fields' values are held to the same.
+@test(arguments: [":method", ":scheme", ":path", ":authority"])
+fn aPseudoFieldThatIsNotOneIsReset(_ name: String) async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    var pairs = [":method", "GET", ":scheme", "http", ":path", "/", ":authority", "a"]
+    pairs[pairs.firstIndex(of: name)! + 1] += "\r\nx-admin: yes"
+    await raw.send(raw.headers(1, pairs))
     let (stream, code) = (await raw.reset())!
     expect(stream == 1 && code == .protocolError)
     raw.close()

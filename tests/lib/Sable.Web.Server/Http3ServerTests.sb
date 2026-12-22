@@ -766,15 +766,65 @@ fn dotSegmentsAreRemovedOverEveryVersion(_ target: String) async throws {
     await cleartext.stop()
 }
 
-/// A request's HEADERS frame, of the method and path.
-fn http3Head(_ method: String, _ path: String) -> U8[] {
+/// A request's HEADERS frame, of the method and path, and more fields.
+/// after them, and trailers right behind them if any are given.
+fn http3Head(_ method: String, _ path: String, _ more: String[] = [], trailers: String[] = []) -> U8[] {
+    var pairs = [":method", method, ":scheme", "https", ":authority", "localhost", ":path", path]
+    pairs.append(contentsOf: more)
+    var bytes = http3Fields(pairs)
+    if !trailers.isEmpty {
+        bytes.append(contentsOf: http3Fields(trailers))
+    }
+
+    return bytes
+}
+
+/// A HEADERS frame of the fields.
+fn http3Fields(_ pairs: String[]) -> U8[] {
     var fields = HttpHeaders()
-    fields.add(":method", method)
-    fields.add(":scheme", "https")
-    fields.add(":authority", "localhost")
-    fields.add(":path", path)
+    var i = 0
+    while i + 1 < pairs.count {
+        fields.add(pairs[i], pairs[i + 1])
+        i += 2
+    }
+
     var encoder = QpackEncoder()
     return Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded()
+}
+
+/// Whether the server resets the request of these frames, its stream left
+/// open, with the code.
+fn isReset(_ quic: QuicConnection, _ frames: U8[], _ code: Http3ErrorCode) async -> Bool {
+    guard let stream = try? await quic.openStream(bidirectional: true) else {
+        return false
+    }
+
+    _ = try? await stream.write(frames)
+    let answer = try? await stream.readAll()
+    if case .StreamAborted(let got)? = stream.error {
+        return answer == none && got == code.code
+    }
+
+    return false
+}
+
+// RFC 9114 §4.2, §4.3: such a request is malformed, H3_MESSAGE_ERROR,
+// whether the field is before its body or after it.
+@test(arguments: malformedFields)
+fn aRequestWithAFieldThatIsNotOneIsResetOverHttp3(_ name: String, _ value: String) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        _ = try? await request.body.bytes()
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    expect(await isReset(quic, http3Head("GET", "/", [name, value]), .messageError))
+    expect(await isReset(quic, http3Head("GET", "/", trailers: [name, value]), .messageError))
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
 }
 
 // A client that takes nothing of its response, or sends nothing of its

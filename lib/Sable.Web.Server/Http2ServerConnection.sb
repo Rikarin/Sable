@@ -712,7 +712,7 @@ final class Http2ServerConnection: ServerConnection {
             return
         }
 
-        if !end || Http2ServerConnection.hasPseudo(fields) {
+        if !end || !fields.areTrailers() {
             try await reset(id, .protocolError)
             return
         }
@@ -742,22 +742,6 @@ final class Http2ServerConnection: ServerConnection {
         stream.events.close()
     }
 
-    /// Whether a field's name is a pseudo-field's.
-    static fn hasPseudo(_ fields: HttpHeaders) -> Bool {
-        for field in fields {
-            if field.name.hasPrefix(":") {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    /// Whether a name is of a field a connection has, which HTTP/2 has not.
-    static fn isConnectionField(_ name: String) -> Bool {
-        return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade"
-    }
-
     /// A request's pseudo-fields and fields, if they are well formed
     /// (§8.3): none if they are not, and the stream is reset.
     static fn requestFields(_ fields: HttpHeaders) -> Http2RequestFields? {
@@ -770,13 +754,8 @@ final class Http2ServerConnection: ServerConnection {
         var pseudoDone = false
         for field in fields {
             let name = field.name
-            // A CR, LF or NUL in a value is malformed (RFC 9113 §8.2.1).
-            if !HttpHeaders.isFieldValue(field.value) {
-                return none
-            }
-
             if name.hasPrefix(":") {
-                if pseudoDone {
+                if pseudoDone || !HttpHeaders.isFieldValue(field.value) {
                     return none
                 }
 
@@ -798,19 +777,7 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             pseudoDone = true
-            if !Http1.isToken(name) {
-                return none
-            }
-
-            let bytes = name.utf8
-            for i in 0..<name.utf8Count {
-                let b = bytes[i]
-                if b >= 0x41 && b <= 0x5A {
-                    return none
-                }
-            }
-
-            if Http2ServerConnection.isConnectionField(name) || (name == "te" && field.value != "trailers") {
+            if !HttpHeaders.isWellFormed(field) || name == "te" && field.value != "trailers" {
                 return none
             }
 
@@ -937,7 +904,7 @@ final class Http2ServerConnection: ServerConnection {
         fields.add(":status", "\(response.status.code)")
         for field in headers {
             let name = field.name.asciiLowercased()
-            if Http2ServerConnection.isConnectionField(name) || name == "content-length" {
+            if HttpHeaders.isConnectionField(name) || name == "content-length" {
                 continue
             }
 

@@ -88,8 +88,10 @@ public struct HttpHeaders: Sequence, Sendable {
         }
     }
 
-    /// Whether the text may be a field's value: one with no CR, LF or NUL,
-    /// which would end the field's line and begin another (RFC 9110 §5.5).
+    /// Whether the text may be a field's value: one with no control
+    /// character but a tab (RFC 9110 §5.5). A CR, LF or NUL would end the
+    /// field's line and begin another; one parser takes the others for a
+    /// line's end or for white space, and another does not.
     ///
     /// ```sable
     /// assert(HttpHeaders.isFieldValue("a, b") && HttpHeaders.isFieldValue(""))
@@ -97,7 +99,7 @@ public struct HttpHeaders: Sequence, Sendable {
     /// ```
     public static fn isFieldValue(_ text: String) -> Bool {
         for b in text.utf8 {
-            if b == 0 || b == 13 || b == 10 {
+            if HttpHeaders.isControl(b) {
                 return false
             }
         }
@@ -105,9 +107,93 @@ public struct HttpHeaders: Sequence, Sendable {
         return true
     }
 
+    /// Whether the byte is one no field's value may have, over any version.
+    static fn isControl(_ b: U8) -> Bool {
+        return b < 0x20 && b != 0x09 || b == 0x7F
+    }
+
+    /// Whether a field that came over HTTP/2 or HTTP/3, not a pseudo-field,
+    /// is well formed (RFC 9113 §8.2, RFC 9114 §4.2): its name a token of
+    /// no upper-case letter, and not one of a connection's own, which those
+    /// versions have not; its value one a field may have. Bytes of any kind
+    /// can come, and an HTTP/1.1 message or a log that is given a CR LF of
+    /// one's has another field after it.
+    package static fn isWellFormed(_ field: HttpField) -> Bool {
+        if !Http1.isToken(field.name) || !HttpHeaders.isFieldValue(field.value) {
+            return false
+        }
+
+        for b in field.name.utf8 {
+            if b >= 0x41 && b <= 0x5A {
+                return false
+            }
+        }
+
+        return !HttpHeaders.isConnectionField(field.name)
+    }
+
+    /// Whether a name, in lower case, is of a field a connection of
+    /// HTTP/1.1 has, which HTTP/2 and HTTP/3 have not (RFC 9113 §8.2.2).
+    package static fn isConnectionField(_ name: String) -> Bool {
+        return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade"
+    }
+
+    /// Whether the fields may be the trailers of a message over HTTP/2 or
+    /// HTTP/3: each well formed, and no pseudo-field among them (RFC 9113
+    /// §8.1, RFC 9114 §4.3).
+    package fn areTrailers() -> Bool {
+        for field in fields {
+            if !HttpHeaders.isWellFormed(field) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The status, and the fields but it, of a response's fields that came
+    /// over HTTP/2 or HTTP/3; none if they are malformed: `:status` is not
+    /// the one pseudo-field, before the others, and three digits (RFC 9113
+    /// §8.3.2, RFC 9114 §4.3.2), a field is not well formed, or a
+    /// Content-Length is no length.
+    fn responseParts() -> (Int, HttpHeaders)? {
+        guard let first = fields.first, first.name == ":status" && first.value.utf8Count == 3 else {
+            return none
+        }
+
+        guard let status = HttpHeaders.length(first.value), status >= 100 else {
+            return none
+        }
+
+        var kept = HttpHeaders()
+        kept.fields.reserveCapacity(fields.count - 1)
+        for field in fields.dropFirst(1) {
+            if !HttpHeaders.isWellFormed(field) || field.name == "content-length" && HttpHeaders.length(field.value) == none {
+                return none
+            }
+
+            kept.fields.append(field)
+        }
+
+        return (status, kept)
+    }
+
+    /// The number a Content-Length's value is: digits alone (RFC 9110
+    /// §8.6), as many as an Int holds; none if it is not one.
+    package static fn length(_ text: String) -> Int? {
+        for b in text.utf8 {
+            if b < 0x30 || b > 0x39 {
+                return none
+            }
+        }
+
+        return try? Int.parse(text)
+    }
+
     /// Throws `InvalidField` for the first field whose name is not a token
-    /// (RFC 9110 §5.1) or whose value has a CR, LF or NUL (§5.5): what a
-    /// client and a server check before they send any of the fields.
+    /// (RFC 9110 §5.1) or whose value has a control character but a tab
+    /// (§5.5): what a client and a server check before they send any of the
+    /// fields.
     ///
     /// ```sable
     /// var headers = HttpHeaders([HttpField("X-User", "alice")])
@@ -122,7 +208,7 @@ public struct HttpHeaders: Sequence, Sendable {
             }
 
             if !HttpHeaders.isFieldValue(field.value) {
-                throw .InvalidField("the value of '\(field.name)' has a CR, LF or NUL")
+                throw .InvalidField("the value of '\(field.name)' has a control character")
             }
         }
     }

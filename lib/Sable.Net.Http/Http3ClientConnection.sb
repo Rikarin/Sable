@@ -468,7 +468,15 @@ final class Http3ClientConnection {
         }
 
         let fields = try await decode(payload[at..<payload.count].toArray(), stream)
-        let usable = fields[":method"] == "GET" && fields[":scheme"] == "https" && fields[":path"] != none && fields[":authority"] != none
+        // Of a malformed one nothing is taken (RFC 9114 §4.6).
+        var wellFormed = true
+        for field in fields {
+            if field.name.hasPrefix(":") ? !HttpHeaders.isFieldValue(field.value) : !HttpHeaders.isWellFormed(field) {
+                wellFormed = false
+            }
+        }
+
+        let usable = wellFormed && fields[":method"] == "GET" && fields[":scheme"] == "https" && fields[":path"] != none && fields[":authority"] != none
         let cancel = state.withLock { (all: inout Http3State) in
             if !all.openPushes.contains(id) {
                 return false
@@ -814,27 +822,13 @@ final class Http3ClientConnection {
 
             let headers = try await decode(got.payload, requestStream)
 
-            let code = try? Int.parse(headers[":status"] ?? "")
-            guard let status = code else {
+            guard let (status, kept) = headers.responseParts() else {
                 requestStream.abortRead(errorCode: Http3ErrorCode.messageError.code)
-                throw .InvalidResponse("a response has no :status")
+                throw .InvalidResponse("a response's header fields are malformed")
             }
 
-            if status >= 100 && status < 200 {
+            if status < 200 {
                 continue
-            }
-
-            var kept = HttpHeaders()
-            for field in headers {
-                // Malformed (RFC 9114 §4.2).
-                if !HttpHeaders.isFieldValue(field.value) {
-                    requestStream.abortRead(errorCode: Http3ErrorCode.messageError.code)
-                    throw .InvalidResponse("a header field's value has a CR, LF or NUL")
-                }
-
-                if !field.name.hasPrefix(":") {
-                    kept.add(field.name, field.value)
-                }
             }
 
             var length: Int? = none
@@ -933,8 +927,8 @@ final class Http3ClientConnection {
 
     /// A response no longer read: the server asked to stop sending it, and
     /// QPACK's encoder told that its sections are given up.
-    fn abandon(_ stream: QuicStream) {
-        stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+    fn abandon(_ stream: QuicStream, _ code: Http3ErrorCode = .requestCancelled) {
+        stream.abortRead(errorCode: code.code)
         let id = stream.id
         let instructions = qpack.withLock { all in
             all.decoder.cancel(stream: id)
@@ -1046,29 +1040,17 @@ final class Http3ClientConnection {
             }
 
             let answer = try await decode(got.payload, tunnelStream)
-            guard let status = try? Int.parse(answer[":status"] ?? "") else {
-                abandon(tunnelStream)
-                throw .InvalidResponse("an answer has no :status")
+            guard let (status, kept) = answer.responseParts() else {
+                tunnelStream.abortWrite(errorCode: Http3ErrorCode.messageError.code)
+                abandon(tunnelStream, .messageError)
+                throw .InvalidResponse("an answer's header fields are malformed")
             }
 
-            if status >= 100 && status < 200 {
+            if status < 200 {
                 continue
             }
 
-            var kept = HttpHeaders()
-            for field in answer {
-                // Malformed (RFC 9114 §4.2).
-                if !HttpHeaders.isFieldValue(field.value) {
-                    tunnelStream.abortRead(errorCode: Http3ErrorCode.messageError.code)
-                    throw .InvalidResponse("a header field's value has a CR, LF or NUL")
-                }
-
-                if !field.name.hasPrefix(":") {
-                    kept.add(field.name, field.value)
-                }
-            }
-
-            if status < 200 || status >= 300 {
+            if status >= 300 {
                 abandon(tunnelStream)
                 tunnelStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
                 return (HttpStatus(code: status), kept, none)
@@ -1254,7 +1236,13 @@ final class Http3BodyStream: AsyncReader {
                         continue
                     }
 
-                    trailers.headers = try await connection.decode(section, stream)
+                    let fields = try await connection.decode(section, stream)
+                    if !fields.areTrailers() {
+                        connection.abandon(stream, .messageError)
+                        throw HttpError.Http3(.messageError, "a response's trailers are malformed")
+                    }
+
+                    trailers.headers = fields
                     end()
                     return false
                 }

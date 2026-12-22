@@ -477,27 +477,13 @@ final class Http2ClientConnection {
 
             match got {
                 case .Headers(let headers, let end) => {
-                    let code = try? Int.parse(headers[":status"] ?? "")
-                    guard let status = code else {
+                    guard let (status, kept) = headers.responseParts() else {
                         await reset(streamId, .protocolError)
-                        throw .InvalidResponse("a response has no :status")
+                        throw .InvalidResponse("a response's header fields are malformed")
                     }
 
-                    if status >= 100 && status < 200 {
+                    if status < 200 {
                         continue
-                    }
-
-                    var kept = HttpHeaders()
-                    for field in headers {
-                        // Malformed (RFC 9113 §8.2.1).
-                        if !HttpHeaders.isFieldValue(field.value) {
-                            await reset(streamId, .protocolError)
-                            throw .InvalidResponse("a header field's value has a CR, LF or NUL")
-                        }
-
-                        if !field.name.hasPrefix(":") {
-                            kept.add(field.name, field.value)
-                        }
                     }
 
                     return (status, kept, end)
@@ -747,7 +733,7 @@ final class Http2ClientConnection {
         // Decoded whether the stream is known or not, for the table's sake.
         let fields = try decoder.decode(block)
         let status = (try? Int.parse(fields[":status"] ?? "")) ?? 0
-        var again = false
+        var fault: String? = none
         let stream: StreamState? = state.withLock { all in
             guard var found = all.streams[streamId] else {
                 return none
@@ -761,7 +747,12 @@ final class Http2ClientConnection {
                 return none
             }
 
-            again = !end && found.hasHeaders
+            if found.hasHeaders && !end {
+                fault = "header fields came after the response's that do not end the stream"
+            } else if found.hasHeaders && !fields.areTrailers() {
+                fault = "a response's trailers are malformed"
+            }
+
             found.hasHeaders = true
             if end {
                 all.streams[streamId] = none
@@ -773,8 +764,8 @@ final class Http2ClientConnection {
             return found
         }
 
-        if again {
-            stream?.events.close(error: .Protocol(.protocolError, "header fields came after the response's that do not end the stream"))
+        if let why = fault {
+            stream?.events.close(error: .Protocol(.protocolError, why))
             await reset(streamId, .protocolError)
             return
         }

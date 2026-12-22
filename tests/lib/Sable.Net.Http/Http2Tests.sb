@@ -745,6 +745,51 @@ fn whatBreaksHttp2EndsTheRequest(_ broken: String) async throws {
     _ = await server.value
 }
 
+// RFC 9113 §8.2.1, §8.3.2: a response of such fields, or with such
+// trailers, is malformed.
+@test(arguments: malformedFields)
+fn aMalformedResponseIsRefusedOverHttp2(_ name: String, _ value: String) async throws {
+    for trailing in [false, true] {
+        // No body or trailers have a status.
+        let listener = listen()
+        let server = Task.spawn {
+            await scripted(listener) { _ in
+                let head = block(trailing ? [":status", "200"] : [":status", "200", name, value])
+                let trailers = Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: block([name, value]))
+                return frames([Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: head), trailers])
+            }
+        }
+
+        let connections = directHandler()
+        await expectThrows { _ = try await HttpClient(connections).send(priorKnowledge(.get, base(listener) + "/")).body.bytes() }
+        connections.closeConnections()
+        listener.close()
+        _ = await server.value
+    }
+}
+
+// The client sends none of them, over any version.
+@test(arguments: [("x-a", "1\r\nX-Admin: yes"), ("x-a", "nul\0nul"), ("x a", "1"), ("x-b\r\nx-admin", "1"), ("x-a", "\u{1}")])
+fn aMalformedFieldIsNotSentOverAnyVersion(_ name: String, _ value: String) async throws {
+    let connections = directHandler()
+    for version in [HttpVersion.Http11, .Http2, .Http3] {
+        var request = HttpRequest(.get, try Url.parse("https://localhost:1/"))
+        request.version = version
+        request.versionPolicy = .Exact
+        request.headers.add(name, value)
+        do {
+            _ = try await HttpClient(connections).send(request)
+            expect(false, "sent")
+        } catch {
+            if case .InvalidField(_) = error {
+                continue
+            }
+
+            expect(false, error.description())
+        }
+    }
+}
+
 @test
 fn aRequestTheServerWillNotAnswerIsSentOnANewConnection() async throws {
     let listener = listen()

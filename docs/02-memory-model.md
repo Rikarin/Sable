@@ -825,6 +825,9 @@ the churn** — is the idiom the language is designed to make natural.
   `heap` root).
 - `actor` types get a serial executor and `await`-mediated access, Swift-style.
   Data races on actor state are a compile error, not a runtime hazard.
+- A global or a static property is shared by every task, so it is a `let` of a
+  Sendable type, isolated to `@MainActor`, or `unsafe`, whose uses vouch that
+  no two tasks change it at once (S3211, spec/SYNTAX.md §3).
 
 ### Which counts are atomic
 

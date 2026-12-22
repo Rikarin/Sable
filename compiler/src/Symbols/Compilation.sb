@@ -63,6 +63,11 @@ public final class Compilation {
     var entryFile: SourceFile? = none
     var topLevelMainKnown: FunctionSymbol? = none
 
+    /// The module of an interactive session's program, whose globals are
+    /// the bindings of what was typed: like those of a program's top-level
+    /// statements, not shared state (checkSharedVariable).
+    let sessionModule: String?
+
     /// The declaration diagnostics, each with the file it is in when that
     /// is known (the C#'s _files).
     var declarationDiagnostics: (SableDiagnostic, SourceFile?)[] = []
@@ -218,7 +223,10 @@ public final class Compilation {
     /// declarations from them, and leaves the libraries' files alone until
     /// something asks for what only they say, as far as it has each
     /// library's files (create says when it does not take them at all).
-    public init(_ syntaxTrees: SourceFile[], _ options: ParseOptions, libraries: LibrarySymbols[] = []) {
+    ///
+    /// 'session' is the program of an interactive session, if it is one.
+    public init(_ syntaxTrees: SourceFile[], _ options: ParseOptions, libraries: LibrarySymbols[] = [], session: SourceFile? = none) {
+        sessionModule = session?.moduleName
         self.syntaxTrees = syntaxTrees
         self.options = options
         unparsedTrees = syntaxTrees
@@ -1672,6 +1680,7 @@ public final class Compilation {
         field.isOpen = Symbol.hasModifier(modifiers, .OpenKeyword)
         field.isFinal = Symbol.hasModifier(modifiers, .FinalKeyword)
         field.isImmortal = field.isStatic && isLet && Compilation.attributesOf(declaration.node).contains(where: { Compilation.attributeName($0) == "immortal" })
+        field.isUnsafe = Compilation.isUnsafeVariable(modifiers)
         field.setterAccessibility = Compilation.setterAccessibilityOf(modifiers)
         field.isLazy = Symbol.hasModifier(modifiers, .LazyKeyword)
         if Symbol.hasModifier(modifiers, .WeakKeyword) {
@@ -1730,6 +1739,15 @@ public final class Compilation {
                 binding.identifier.span,
                 "nothing keeps two tasks from changing '\(name)' at once: a 'nonisolated' property is reached without waiting for the actor, so it is a 'let' or computed; leave it the actor's, or make it a 'let' that holds a 'Mutex' or an 'Atomic'"
             )
+        }
+
+        // A static of a generic type (S3146) and a lazy one that is static or
+        // global (S3113) have had an error that takes the variable away.
+        let isNonisolatedConstant = !field.isMutable && Symbol.hasModifier(modifiers, .NonisolatedKeyword)
+        let isOfGenericType = field.isStatic && ((container as? NamedTypeSymbol).map({ $0.typeKind != .Protocol && !$0.typeParameters.isEmpty }) ?? false)
+        let isRefused = isOfGenericType || Symbol.hasModifier(modifiers, .LazyKeyword)
+        if !field.isConstant && !isRefused && (field.isStatic || container is ModuleSymbol || isNonisolatedConstant) {
+            typeBinder.deferLate(about: field, [unowned self] { self.checkSharedVariable(field, binding.identifier) })
         }
 
         // Seen by C (Compilation.Interop.cs).
@@ -2981,6 +2999,54 @@ public final class Compilation {
         }
 
         return ""
+    }
+
+    /// A global or a static property is reached from every task there is
+    /// (SYNTAX.md §19): what it holds is Sendable and never replaced, or the
+    /// main actor's, or 'unsafe', each use of it vouching for the rest (#1344).
+    fn checkSharedVariable(_ field: FieldSymbol, _ name: SyntaxToken) {
+        let isStored = !field.isComputed || field.backingField != none
+        if !isStored || field.isUnsafe || field.isAbstract || Binder.onMainActor(field) {
+            return
+        }
+
+        if !field.isStatic, let session = sessionModule, let owner = field.containingSymbol as? ModuleSymbol, owner.name == session {
+            return
+        }
+
+        if field.isMutable {
+            reportDeclaration(
+                .ERR_UnprotectedState,
+                name.span,
+                "nothing keeps two tasks from changing '\(field.name)' at once: every one of them reaches a \(field.isStatic ? "static" : "global") 'var'; "
+                + "make it a 'let' that holds an 'Atomic' or a 'Mutex', give it to the main actor with '@MainActor', or declare it 'unsafe' and use it in 'unsafe' blocks"
+            )
+            return
+        }
+
+        var walked = HeldTypes()
+        if !field.isSendable, let reason = Sendability.why(field.type, &walked) {
+            reportDeclaration(
+                .ERR_UnprotectedState,
+                name.span,
+                "every task reaches '\(field.name)', so what it holds must be Sendable, and '\(field.type.toDisplayString())' is not: \(reason); "
+                + "keep it in a 'Mutex', give it to the main actor with '@MainActor', or declare it 'unsafe' and use it in 'unsafe' blocks"
+            )
+        }
+    }
+
+    /// 'unsafe var', and not the 'unsafe' of 'unowned(unsafe)'.
+    public static fn isUnsafeVariable(_ modifiers: SyntaxTokenList) -> Bool {
+        var previous: U16 = 0
+        for modifier in modifiers {
+            if modifier.kind == SableKind.UnsafeKeyword.raw && previous != SableKind.OpenParenToken.raw {
+                return true
+            }
+
+            previous = modifier.kind
+        }
+
+        return false
     }
 
     /// Whether the modifiers say 'unowned(unsafe)', not plain or '(safe)'.

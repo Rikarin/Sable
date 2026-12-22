@@ -1,0 +1,88 @@
+module Negative.SharedVariables
+
+// A global or a static is reached from every task, so it is safe to share
+// where it is declared: a 'let' of a Sendable type, the main actor's, or
+// 'unsafe' (SYNTAX.md §3, §19, #1344).
+
+import Sable.Concurrency
+
+final class Shared {
+    var n = 0
+    static var count = 0                         //! S3211 nothing keeps two tasks from changing 'count' at once: every one of them reaches a static 'var'
+    static let first = Shared()                  //! S3211 every task reaches 'first', so what it holds must be Sendable, and 'Shared' is not
+    static var twice: Int => 2
+}
+
+private var counter = 0                          //! S3211 every one of them reaches a global 'var'
+private let shared = Shared()                    //! S3211 every task reaches 'shared'
+private let run: () -> Int = { 1 }               //! S3211 a closure may capture state that is not
+private let several = [Shared()]                 //! S3211 'Shared' is a class, whose state is shared
+
+private let checked: @Sendable () -> Int = { 1 }
+private let names = ["a", "b"]
+private let hits: Atomic<Int> = Atomic(0)
+private let table = Mutex<Dictionary<String, Int>>([:])
+private const limit = 10
+var computed: Int => limit
+
+actor Tally {
+    static var made = 0                          //! S3211 'made'
+    nonisolated let box = Shared()               //! S3211 every task reaches 'box'
+    let own = Shared()
+}
+
+@MainActor private var title = ""
+@MainActor private var titles: String[] = []
+@MainActor private let window = Window()
+
+@MainActor
+class Window {
+    static var opened = 0
+    var size = 1
+    static fn open() { opened += 1 }
+}
+
+@MainActor
+fn onTheMainActor() {
+    title = "x"
+    Window.opened += 1
+    Window.open()
+    window.size = 2
+}
+
+fn offTheMainActor() -> String {
+    title = "y"                                  //! S3206 'title' is the state of the main actor
+    Window.opened = 3                            //! S3206 'opened' is the state of the main actor
+    Window.open()                                //! S3035 'open', isolated to the main actor
+    return title                                 //! S3035 reading 'title', isolated to the main actor
+}
+
+fn waitsForTheMainActor(_ t: Tally) async -> String {
+    await titles.append("z")                     //! S3206 'titles' is the state of the main actor
+    await Window.open()
+    print(await Window.opened)
+    print(t.own.n)                               //! S3207 'own' crosses the boundary of the actor 'Tally'
+    return await title
+}
+
+unsafe private var level = 0
+unsafe private let raw = Shared()
+
+struct Settings {
+    unsafe static var depth = 0
+    unsafe var width = 0                         //! S3471 only a function, or a stored global or static, can be 'unsafe'
+}
+
+unsafe private var unstored: Int { get { return 1 } } //! S3471 only a function, or a stored global or static
+
+fn vouching() -> Int {
+    level = 1                                    //! S3470 'level' is an 'unsafe var'
+    raw.n = 1                                    //! S3470 'raw' is an 'unsafe let'
+    unsafe {
+        level += 1
+        Settings.depth += 1
+    }
+    return Settings.depth                        //! S3470 'depth' is an 'unsafe var'
+}
+
+unsafe fn vouchedFor() -> Int => level

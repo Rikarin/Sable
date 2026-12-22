@@ -217,6 +217,23 @@ released is destroyed as the program ends, the last set up first. A program
 pays for none it does not use, and a read checks first that the global was
 set up. One whose initial value reaches the global itself traps.
 
+A global or a static property is reached from every task, so it is safe only
+where no two can change it at once, which is checked where it is declared
+(S3211), as in Swift: a `let` whose type is `Sendable` (§19), or anything
+marked `@MainActor`, itself or by its type, which other code reaches with
+`await` and does not change. State every task may change is a `let` that holds
+an `Atomic`, a `Mutex` or an actor. A computed one, and a `const`, hold
+nothing. The bindings of top-level statements are locals of `main`, and any
+`let` or `var`; so are those typed at `sable repl`.
+
+```sable
+private let hits: Atomic<Int> = Atomic(0)
+private let names = Mutex<String[]>([])     // Mutex: from Sable.Concurrency
+@MainActor private var title = ""           // the main actor's
+unsafe private var level = 0                // 'unsafe { level += 1 }': the code vouches (§23)
+private var count = 0                       // error: S3211
+```
+
 Shadowing in a nested scope is allowed; shadowing in the same scope is an error.
 
 ---
@@ -3309,10 +3326,17 @@ unsafe {
 
 An `unsafe fn` may be called, or taken as a function value, only inside an
 `unsafe` block or in the body of another `unsafe fn`, a closure's within either
-included (S3470). Only a function can be `unsafe` (S3471).
+included (S3470).
 
-`sable build --deny-unsafe` fails the build on any `unsafe` block or `unsafe
-fn` in the program's own code (S3472); the standard library and the
+A stored global or static property may be `unsafe` too, `unsafe static var
+level = 0`, where something the compiler cannot see keeps two tasks from
+changing it at once: that it is only set before the first task starts, a lock
+of the operating system's, C's own rules. It is not checked where it is
+declared (S3211), and is read and written only where an `unsafe fn` may be
+called (S3470). Nothing else can be `unsafe` (S3471).
+
+`sable build --deny-unsafe` fails the build on any `unsafe` block, `unsafe
+fn` or `unsafe var` in the program's own code (S3472); the standard library and the
 package's dependencies may use them behind safe APIs. An allow-list of the
 packages that may is not built yet.
 
@@ -3351,9 +3375,10 @@ as that storage is. A struct whose one field is a pointer (`NonNull`, Sable.Inte
 a pointer is declared `unsafe fn` (S3225): what C does with it, the caller
 vouches for. (On WebAssembly C's addresses are 32 bits: a pointer is passed as
 C's, and a struct that holds one beside other fields does not cross by value.)
-`@export("name") var count: Int = 0` names a stored variable of the module for
-C, which reads and writes its storage by that name; it holds its initial value
-once the program has started.
+`@export("name") unsafe var count: Int = 0` names a stored variable of the
+module for C, which reads and writes its storage by that name; it holds its
+initial value once the program has started. It is `unsafe` (§3), since C may
+write it from any thread.
 A variadic C function takes `CVarArg...` (Sable.Core: the integers, the floats,
 `Bool` and `RawPtr`) after at least one fixed parameter, and an `@extern` alone may: each
 call passes its values with C's default promotions (an integer narrower than

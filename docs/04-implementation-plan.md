@@ -2470,6 +2470,9 @@ object dropped by its spawner while the task ran looked like a race.
   together, as its reads and calls did. A closure that cannot wait, run on
   another thread (`Task.blocking`'s), may not touch an actor's state at all
   (S3238).
+- *Globals and statics* are reached by every task with nothing captured, so
+  they are checked where they are declared (S3211, `checkSharedVariable`): a
+  `let` of a Sendable type, `@MainActor`, or `unsafe`.
 - *Calls that would not wait* are rejected, as Swift rejects them (S3237):
   an actor's isolated member cannot meet a protocol's synchronous
   requirement — code reaching it through a generic or an existential would

@@ -1499,6 +1499,9 @@ struct Grid<T> {
 }
 ```
 
+A parameter of a subscript may have a default, as a function's may: an index
+left out takes it, for the getter, the setter and a compound assignment alike.
+
 A subscript with a `get` and a `set` may have a `modify` too: a mutating
 accessor that takes the indices and gives a `T&` into its receiver, the
 value where it is kept. Changing part of what the subscript gives goes

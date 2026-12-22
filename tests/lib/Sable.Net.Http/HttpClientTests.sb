@@ -401,6 +401,72 @@ fn compressedBodiesAreDecompressed(_ coding: String) async throws {
     _ = await server.value
 }
 
+// #1522: a response with no body says how a GET's would be coded, and is
+// left as it is.
+@test(arguments: [
+    ("HEAD", "200 OK", "gzip"), ("HEAD", "200 OK", "br"), ("GET", "304 Not Modified", "gzip"), ("GET", "304 Not Modified", "zstd"),
+    ("GET", "204 No Content", "deflate"),
+])
+fn aResponseOfNoBodyKeepsItsCoding(_ method: String, _ status: String, _ coding: String) async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in .raw("HTTP/1.1 " + status + "\r\nContent-Encoding: " + coding + "\r\nContent-Length: 30\r\n\r\n") }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).send(HttpRequest(HttpMethod(method), try Url.parse(base(listener) + "/")))
+    expect(response.headers["Content-Encoding"] == coding && response.contentLength == 30)
+    expect(try await response.body.text() == "")
+    expect(connections.idleConnectionCount == 1)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test(arguments: ["gzip", "deflate", "br", "zstd"])
+fn anEmptyBodyDecodesToAnEmptyOne(_ coding: String) async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply(.ok, headers: HttpHeaders([HttpField("Content-Encoding", coding)]))
+            reply.chunked = request.head.target == "/chunked"
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    for path in ["/length", "/chunked"] {
+        expect(try await client.getText(base(listener) + path) == "")
+        let into = try await client.get(base(listener) + path)
+        var room = U8[](repeating: 0, count: 8)
+        expect(try await into.body.read(into: &room[0...]) == 0)
+        expect(connections.idleConnectionCount == 1)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 4)
+}
+
+// One cut short is not an empty one.
+@test
+fn aCodedBodyCutShortThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply.raw("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 30\r\n\r\n")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    await expectThrows(saying: "the stream ended before what was needed") { _ = try await HttpClient(connections).getText(base(listener) + "/") }
+    listener.close()
+    _ = await server.value
+}
+
 @test
 fn cookiesAreKeptAndSentBack() async throws {
     let listener = listen()

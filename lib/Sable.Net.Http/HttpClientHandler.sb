@@ -117,7 +117,7 @@ public final class HttpClientHandler: HttpHandler {
 
             response.url = current.url
             if options.automaticDecompression {
-                response = HttpClientHandler.decompressed(response)
+                response = HttpClientHandler.decompressed(response, to: current.method)
             }
 
             return response
@@ -251,13 +251,20 @@ public final class HttpClientHandler: HttpHandler {
     }
 
     /// The response with its body decompressed as it is read, as its
-    /// `Content-Encoding` says, and that field and its length removed.
-    static fn decompressed(_ response: HttpResponse) -> HttpResponse {
+    /// `Content-Encoding` says, and that field and its length removed; as
+    /// it is where a response to the method, or of its status, has no body
+    /// (RFC 9110 §6.4.1): what it says is then of the body a GET would get.
+    static fn decompressed(_ response: HttpResponse, to method: HttpMethod) -> HttpResponse {
+        let code = response.status.code
+        if method == .head || code < 200 || code == 204 || code == 304 {
+            return response
+        }
+
         guard let coding = response.headers["Content-Encoding"] else {
             return response
         }
 
-        let original = response.body
+        let original = EncodedBody(response.body)
         var reader: (any AsyncReader)? = none
         match coding.trimmed().asciiLowercased() {
             case "gzip"    => { reader = AsyncGzipReader(original) }
@@ -275,8 +282,8 @@ public final class HttpClientHandler: HttpHandler {
         var result = response
         result.headers.remove("Content-Encoding")
         result.headers.remove("Content-Length")
-        let body = HttpBody(stream: DecodedStream(decoding, original), length: none, contentType: original.contentType)
-        body.onEnd = { original.close() }
+        let body = HttpBody(stream: DecodedStream(decoding, original), length: none, contentType: response.body.contentType)
+        body.onEnd = { original.body.close() }
         result.body = body
         return result
     }
@@ -887,19 +894,62 @@ struct OpenedConnection {
     let http2: Http2ClientConnection?
 }
 
+/// A body as a decompressing reader reads it, which tells whether it had
+/// no bytes at all: nothing, of whatever coding, rather than a coding's
+/// stream cut short.
+final class EncodedBody: AsyncReader {
+    let body: HttpBody
+    var hasBytes: Bool = false
+
+    /// Whether it was read to its end and had no byte.
+    var isEmpty: Bool = false
+
+    init(_ body: HttpBody) {
+        self.body = body
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let got = try await body.read(upTo: count)
+        note(got.count, of: count)
+        return got
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await body.read(into: &bytes)
+        note(got, of: bytes.count)
+        return got
+    }
+
+    fn note(_ got: Int, of asked: Int) {
+        if got > 0 {
+            hasBytes = true
+        } else if asked > 0 && !hasBytes {
+            isEmpty = true
+        }
+    }
+}
+
 /// What a decompressing reader reads, and the body under it read to its end
 /// once that has ended, so that its connection can be kept.
 final class DecodedStream: AsyncReader {
     let decoding: any AsyncReader
-    let original: HttpBody
+    let original: EncodedBody
 
-    init(_ decoding: any AsyncReader, _ original: HttpBody) {
+    init(_ decoding: any AsyncReader, _ original: EncodedBody) {
         self.decoding = decoding
         self.original = original
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
-        let got = try await decoding.read(upTo: count)
+        var got: U8[] = []
+        do {
+            got = try await decoding.read(upTo: count)
+        } catch {
+            if !original.isEmpty {
+                throw error
+            }
+        }
+
         if got.isEmpty && count > 0 {
             try await self.finish()
         }
@@ -909,7 +959,15 @@ final class DecodedStream: AsyncReader {
 
     /// Decompressed into the slice where it lies.
     fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        let got = try await decoding.read(into: &bytes)
+        var got = 0
+        do {
+            got = try await decoding.read(into: &bytes)
+        } catch {
+            if !original.isEmpty {
+                throw error
+            }
+        }
+
         if got == 0 && !bytes.isEmpty {
             try await self.finish()
         }
@@ -920,7 +978,7 @@ final class DecodedStream: AsyncReader {
     // The body under it read to its end.
     fn finish() async throws(IoError) {
         do {
-            try await original.discard()
+            try await original.body.discard()
         } catch {
             throw error.asIoError
         }

@@ -6,6 +6,8 @@ import Sable.Serialize.Csv
 import Sable.Serialize.Json
 import Sable.Serialize.MessagePack
 import Sable.Serialize.Toml
+import Sable.Serialize.Xml
+import Sable.Serialize.Yaml
 import Sable.Testing
 
 // What the formats' modules share, through each of them: one type written
@@ -130,4 +132,129 @@ fn aDecimalIsTheNearestF64(_ text: String, _ value: F64) throws {
     expect(try reader.next())
     assertEqual(try reader.float(0), value)
     assertEqual(try Json.decode(F64.self, from: text), value)
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Single {
+    var x: F32
+}
+
+// A value written as text by each format that is text, and what it is
+// within: the format's name, its text about a number, and its text read.
+let textFormats: (String, String, String)[] = [
+    ("JSON", "{\"x\":", "}"),
+    ("TOML", "x = ", "\n"),
+    ("YAML", "x: ", "\n"),
+    ("XML", "<x>", "</x>"),
+    ("CSV", "x\r\n", "\r\n"),
+]
+
+fn written(_ value: Single, _ format: String) throws(SerializeError) -> String {
+    return match format {
+        case "JSON" => try Json.encode(value)
+        case "TOML" => try Toml.encode(value)
+        case "YAML" => try Yaml.encode(value)
+        case "XML"  => try Xml.encode(value, root: "r")
+        case _      => try Csv.encode([value])
+    }
+}
+
+fn read(_ text: String, _ format: String) throws(SerializeError) -> Single {
+    return match format {
+        case "JSON" => try Json.decode(Single.self, from: text)
+        case "TOML" => try Toml.decode(Single.self, from: text)
+        case "YAML" => try Yaml.decode(Single.self, from: text)
+        case "XML"  => try Xml.decode(Single.self, from: text)
+        case _      => try Csv.decode(Single[].self, from: text)[0]
+    }
+}
+
+// The digits "\(x)" writes, not those of the F64 it widens to; and the F32
+// that is not itself again where its digits are read as an F64 first, the
+// only one of them all.
+@test(arguments: textFormats)
+fn anF32IsWrittenInItsOwnDigits(_ format: (String, String, String)) throws {
+    let (name, before, after) = format
+    let values: F32[] = [
+        0.1, -0.1, 0.3, 0.0001, 0.00012, 0.00009, 1.0, -0.0, 0.0, 100.0, 1234.5, 999999.0, 1000000.0, 123456.7, 16777216.0, 1e10, 3.4028235e38,
+        -3.4028235e38, 1e-45, 1.1754944e-38, 7.038531e-26, 0.33333334, 5e15, 1e16,
+    ]
+    for x in values {
+        let text = try written(Single { x: x }, name)
+        var digits = "\(x)"
+        if name == "XML" {
+            digits = digits.trimmingSuffix(".0").replacing("e", with: "E")
+        }
+
+        // TOML's floats are held as F64s until they are written.
+        if name != "TOML" || x != 7.038531e-26 {
+            expect(text.contains(before + digits + after.trimmed()), "\(name) \(x): \(text)")
+        }
+
+        expect(try read(text, name).x.bits == x.bits, "\(name) \(x)")
+    }
+}
+
+// Every F32 is the same again: a walk over all their bits.
+@test(arguments: textFormats)
+fn anF32IsReadBack(_ format: (String, String, String)) throws {
+    var bits: U32 = 1
+    for _ in 0..<2000 {
+        bits = bits &* 1664525 &+ 1013904223
+        let x = F32.fromBits(bits)
+        if x.isFinite {
+            expect(try read(try written(Single { x: x }, format.0), format.0).x.bits == bits, "\(format.0) \(x)")
+        }
+    }
+}
+
+@test(arguments: textFormats)
+fn aNumberPastAnF32IsOutOfRange(_ format: (String, String, String)) throws {
+    let (name, before, after) = format
+    let place = name == "CSV" ? "$[0].x" : "$.x"
+    for number in ["1e40", "-1e40", "3.4028236e38"] {
+        let head = name == "XML" ? "<r>" + before : before
+        let text = head + number + after + (name == "XML" ? "</r>" : "")
+        guard let error = expectThrows(SerializeError.self, "\(name) \(number)", { _ = try read(text, name) }) else {
+            continue
+        }
+
+        guard case .InvalidValue(let path, let reason) = error else {
+            expect(false, "\(name) \(number): \(error)")
+            continue
+        }
+
+        expect(path == place && reason.hasSuffix(" is out of range"), "\(name): \(error)")
+    }
+}
+
+// Halfway between 1 and the F32 after it, and a little past: which an F64
+// does not tell apart, and would round to 1.
+@test(arguments: ["JSON", "YAML", "XML", "CSV"])
+fn anF32IsRoundedOnce(_ name: String) throws {
+    let (_, before, after) = textFormats.first { $0.0 == name }!
+    let cases: (String, U32)[] = [
+        ("1.000000059604644775390625", 0x3F80_0000),
+        ("1.00000005960464477539062500001", 0x3F80_0001),
+        ("-1.00000005960464477539062500001", 0xBF80_0001),
+    ]
+    for (number, bits) in cases {
+        let text = name == "XML" ? "<r>\(before)\(number)\(after)</r>" : before + number + after
+        expect(try read(text, name).x.bits == bits, "\(name) \(number)")
+    }
+}
+
+// The binary formats have it exactly, and refuse what is past it; infinity
+// is one of an F32's own.
+@test
+fn aBinaryFormatNarrowsWhatAnF32Has() throws {
+    let values: F32[] = [0.1, 7.038531e-26, 3.4028235e38, .infinity]
+    for x in values {
+        expect(try Cbor.decode(F32.self, from: try Cbor.encode(x)) == x)
+        expect(try MessagePack.decode(F32.self, from: try MessagePack.encode(x)) == x)
+    }
+
+    let error = SerializeError.InvalidValue(path: "$", reason: "1e+40 is out of range")
+    expectThrows(error) { _ = try Cbor.decode(F32.self, from: try Cbor.encode(1e40)) }
+    expectThrows(error) { _ = try MessagePack.decode(F32.self, from: try MessagePack.encode(1e40)) }
 }

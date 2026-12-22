@@ -318,6 +318,58 @@ public struct JsonWriter {
         isAfterValue = true
     }
 
+    /// A number, in the fewest digits that read back as the same F32: `0.1`,
+    /// not the `0.10000000149011612` of the F64 it widens to. JSON has no
+    /// NaN or infinity, which are refused.
+    ///
+    /// ```sable
+    /// var writer = JsonWriter()
+    /// try! writer.writeF32(0.1)
+    /// assert(writer.toString() == "0.1")
+    /// ```
+    public mutating fn writeF32(_ value: F32) throws(SerializeError) {
+        if !value.isFinite {
+            throw .InvalidValue(path: "$", reason: "JSON has no \(value)")
+        }
+
+        beforeValue(24)
+        if !shortF32(value) {
+            append("\(value)")
+        }
+
+        isAfterValue = true
+    }
+
+    // As `shortFloat`, where an F32 is from 0.0001 up to 10^6 and has six
+    // digits or fewer, which no other F32 is nearer to: every such F32 was
+    // tried, and has the digits "\(value)" writes.
+    mutating fn shortF32(_ value: F32) -> Bool {
+        let magnitude = F64(value.abs())
+        if !(magnitude >= 0.0001 && magnitude < 1e6) {
+            return false
+        }
+
+        var scale = 1.0
+        var power: U64 = 1
+        var places = 0
+        while true {
+            let scaled = magnitude * scale
+            if scaled >= 999_999.5 {
+                return false
+            }
+
+            let whole = U64.fromWideValue(scaled + 0.5)
+            if F64(F32(F64(whole) / scale)) == magnitude {
+                decimal(value < 0.0, whole, power, places)
+                return true
+            }
+
+            scale *= 10.0
+            power = power &* 10
+            places += 1
+        }
+    }
+
     // The float as Sable writes one ("\(value)"), with no string made, where
     // it is from 0.0001 up to 10^15 and has 15 digits or fewer: whether it
     // was written. Such a value's digits are the decimal that reads back as
@@ -340,29 +392,7 @@ public struct JsonWriter {
 
             let whole = U64.fromWideValue(scaled)
             if F64(whole) == scaled && F64(whole) / scale == magnitude {
-                if value < 0.0 {
-                    put(0x2D)
-                }
-
-                digits(whole / power)
-                reserve(places + 2)
-                put(0x2E)
-                if places == 0 {
-                    put(0x30)
-                    return true
-                }
-
-                // The places, zeros first.
-                var rest = whole % power
-                var i = count + places - 1
-                while i >= count {
-                    let next = rest / 10
-                    buffer[i] = U8.truncating(rest &- next &* 10) + 0x30
-                    rest = next
-                    i -= 1
-                }
-
-                count += places
+                decimal(value < 0.0, whole, power, places)
                 return true
             }
 
@@ -372,6 +402,34 @@ public struct JsonWriter {
         }
 
         return false
+    }
+
+    // The whole number over the power of ten of so many places, with a point.
+    @inline(always)
+    mutating fn decimal(_ negative: Bool, _ whole: U64, _ power: U64, _ places: Int) {
+        if negative {
+            put(0x2D)
+        }
+
+        digits(whole / power)
+        reserve(places + 2)
+        put(0x2E)
+        if places == 0 {
+            put(0x30)
+            return
+        }
+
+        // The places, zeros first.
+        var rest = whole % power
+        var i = count + places - 1
+        while i >= count {
+            let next = rest / 10
+            buffer[i] = U8.truncating(rest &- next &* 10) + 0x30
+            rest = next
+            i -= 1
+        }
+
+        count += places
     }
 
     /// `true` or `false`.

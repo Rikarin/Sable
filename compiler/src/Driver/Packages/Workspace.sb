@@ -41,16 +41,43 @@ final class LocalPackage {
     var manifestPath: String => ManifestFiles.pathIn(directory)
 
     /// The library's root file: '[lib] path', else 'src/lib.sb' when there
-    /// is one.
+    /// is one, of just that name: 'src/Lib.sb' is a file like any other,
+    /// also where the file system takes the one for the other.
     var libraryFile: String? {
         get {
             if let path = manifest.libPath {
-                return NativeBuild.fullPath(Path.join(directory, path))
+                return LocalPackage.asListed(directory, path)
             }
 
-            let library = Path.join(Path.join(directory, "src"), "lib.sb")
-            return File.exists(library) ? library : none
+            let source = Path.join(directory, "src")
+            return LocalPackage.lists(source, "lib.sb") ? Path.join(source, "lib.sb") : none
         }
+    }
+
+    /// Whether a directory has an entry of just the name, its case too:
+    /// 'File.exists' says yes for another case on Windows and, as it is by
+    /// default, on macOS (#1370).
+    static fn lists(_ directory: String, _ name: String) -> Bool => ((try? Directory.list(directory)) ?? []).contains(name)
+
+    /// The full path of 'path', as a manifest writes it, under 'directory',
+    /// each part of it by the name its directory lists it by, where the file
+    /// system finds it by another case of it: so that a file named and the
+    /// same file listed have one path.
+    static fn asListed(_ directory: String, _ path: String) -> String {
+        let full = NativeBuild.fullPath(Path.join(directory, path))
+        guard File.exists(full), let relative = FilePath(full).strippingPrefix(FilePath(directory)) else {
+            return full
+        }
+
+        var found = FilePath(directory)
+        for component in relative.components {
+            let name = "\(component)"
+            let names = (try? Directory.list(found)) ?? []
+            let folded = name.lowercased()
+            found = found.appending(names.contains(name) ? name : names.first(where: { $0.lowercased() == folded }) ?? name)
+        }
+
+        return Path.normalized("\(found)")
     }
 
     /// The binaries: the '[[bin]]' tables, else 'src/main.sb' (named for the
@@ -58,17 +85,17 @@ final class LocalPackage {
     var bins: BinTarget[] {
         get {
             if !manifest.bins.isEmpty {
-                return manifest.bins.map { BinTarget(name: $0.name, path: NativeBuild.fullPath(Path.join(directory, $0.path))) }
+                return manifest.bins.map { BinTarget(name: $0.name, path: LocalPackage.asListed(directory, $0.path)) }
             }
 
             var bins: BinTarget[] = []
-            let main = Path.join(Path.join(directory, "src"), "main.sb")
-            if File.exists(main) {
-                bins.append(BinTarget(name: LocalPackage.binaryName(name), path: main))
+            let source = Path.join(directory, "src")
+            if LocalPackage.lists(source, "main.sb") {
+                bins.append(BinTarget(name: LocalPackage.binaryName(name), path: Path.join(source, "main.sb")))
             }
 
-            let binDirectory = Path.join(Path.join(directory, "src"), "bin")
-            if Directory.exists(binDirectory), let names = try? Directory.list(binDirectory) {
+            let binDirectory = Path.join(source, "bin")
+            if LocalPackage.lists(source, "bin"), let names = try? Directory.list(binDirectory) {
                 var files: String[] = []
                 for file in names {
                     let path = Path.join(binDirectory, file)
@@ -109,19 +136,20 @@ final class LocalPackage {
             }
         }
 
-        if let library = libraryFile, !files.contains(library), File.exists(library) {
+        if let library = libraryFile, !files.contains(where: { FilePath($0) == FilePath(library) }), File.exists(library) {
             files.append(library)
         }
 
-        var binPaths = Set<String>()
+        var binPaths = Set<FilePath>()
         for bin in bins {
-            binPaths.insert(bin.path)
+            binPaths.insert(FilePath(bin.path))
         }
 
-        let binDirectory = Path.join(source, "bin") + Workspace.separator
+        let binDirectory = FilePath(source).appending("bin")
         var kept: String[] = []
         for file in files {
-            if !binPaths.contains(file) && !file.hasPrefix(binDirectory) {
+            let path = FilePath(file)
+            if !binPaths.contains(path) && !path.starts(with: binDirectory) {
                 kept.append(file)
             }
         }

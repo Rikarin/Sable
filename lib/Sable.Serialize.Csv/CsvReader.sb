@@ -1,5 +1,6 @@
 module Sable.Serialize.Csv
 
+import Sable.IO
 import Sable.Serialize
 import Sable.Text
 
@@ -13,7 +14,8 @@ import Sable.Text
 /// kept apart (`header`, `field(named:)`). Blank lines and comments are
 /// skipped. A record's bytes must be UTF-8; a quote in a field that is not
 /// quoted is taken as it is, and anything but a delimiter or a line break
-/// after a closing quote is an error.
+/// after a closing quote is an error. A byte order mark that the bytes begin
+/// with, as Excel's "CSV UTF-8" files do, is passed over.
 ///
 /// ```sable
 /// var reader = CsvReader("name,qty\nwidget,3\n\"bolt, large\",12\n")
@@ -38,6 +40,9 @@ public struct CsvReader {
     let quote: Int
     let escape: Int
     let comment: Int
+
+    // Whether the first bytes were looked at for a byte order mark.
+    var isBegun: Bool = false
 
     // Whether no more bytes will come.
     var isFinal: Bool
@@ -322,12 +327,37 @@ public struct CsvReader {
         return value
     }
 
+    // Lets a byte order mark at the start go, so that no position counts it:
+    // false when what there is yet may be a part of one.
+    mutating fn begin() -> Bool {
+        let count = bytes.count
+        if !isFinal && count < 3 && (count == 0 || bytes[0] == 0xEF && (count == 1 || bytes[1] == 0xBB)) {
+            return false
+        }
+
+        isBegun = true
+        if let found = TextEncoding.detect(byteOrderMark: bytes), found.encoding == .Utf8 {
+            if buffer.isEmpty {
+                bytes = bytes[found.length...]
+            } else {
+                buffer = buffer[found.length...].toArray()
+                bytes = buffer
+            }
+        }
+
+        return true
+    }
+
     // Reads a record from 'at' into 'starts' and 'ends': true when it did,
     // false at the end, none when it is not all there yet.
     mutating fn record() throws(CsvError) -> Bool? {
         starts.removeAll(keepingCapacity: true)
         ends.removeAll(keepingCapacity: true)
         escaped.removeAll(keepingCapacity: true)
+        if !isBegun && !begin() {
+            return none
+        }
+
         let count = bytes.count
         var p = at
 

@@ -13,11 +13,13 @@ in Docker.
   released `sable` from this checkout's `lib/` and `runtime/`.
 - `results.py`: the runner's results (its `-j` files) as a Markdown
   table of each pair Sable is one side of, failing unless every case asked
-  for passed both ways with each peer.
+  for passed both ways with each peer, but for those it explains (below).
 - `run.py self`: the endpoint against itself over loopback, without
   Docker, for each case below: the files fetched whole, and what the case
   checks of the client (resumed, early data taken, the version, the suite,
-  the preferred address moved to).
+  the preferred address moved to), and of its qlog traces what the runner
+  reads from its pcaps (the connections made, the Retry answered, the bytes
+  in 0-RTT packets, the new path challenged).
 
 ```bash
 python3 -I tools/conformance/quic/run.py self [case ...]
@@ -43,7 +45,25 @@ client and each peer's server with Sable's client: by default the cases
 multiplexing, connectionmigration) against quiche and quinn. The logs,
 qlog traces, pcaps and results are the run's artifact, its summary the
 table `results.py` prints, and a case asked for that did not pass with a
-peer either way, unsupported included, fails it.
+peer either way, unsupported included, fails it, but for those below. Each
+case of each pair is a run of the runner's own: a case that runs out of its
+time leaves the simulator's container behind, which would fail those after it.
+
+## What a peer cannot pass
+
+Where the other end does not do what the case asks, no change of Sable's can
+pass it. `results.py` has the list (`EXPLAINED`), with how each ends, and a
+case that ends otherwise fails the run; one that passes is said to, to be
+taken out. As the peers' sources were in December 2026:
+
+| Server | Client | Case | Why |
+|---|---|---|---|
+| sable | quiche | chacha20 | quiche's client ends it with 127, "unsupported" |
+| sable | quiche, quinn | connectionmigration | neither client moves to a server's preferred address: the runner "saw only a single path in use" |
+| quiche, quinn | sable | connectionmigration | neither server takes part: 127 |
+
+Sable's own client and server do both cases, against each other (`run.py
+self`, and `tests/lib/Sable.Net.Quic/QuicPreferredAddressTests.sb`).
 
 By hand, against quiche and quinn:
 
@@ -81,14 +101,14 @@ packets can be judged with Sable on both sides.
 | Case | Taken | How |
 |---|---|---|
 | handshake, transfer, longrtt, goodput, crosstraffic | yes | one connection, a stream a file |
-| multiplexing | yes | a stream each of many small files, side by side |
+| multiplexing | yes | a stream each of many small files, side by side, 100 at a time |
 | chacha20 | yes | the client offers TLS_CHACHA20_POLY1305_SHA256 alone |
-| retry | yes | the server validates addresses with Retry |
+| retry | yes | the server validates addresses with Retry, its tokens good for the client's address and 10 seconds |
 | resumption | yes | the first file on a connection, the rest on one that resumes its ticket |
-| zerortt | yes | as resumption, the rest sent as 0-RTT |
+| zerortt | yes | as resumption, the rest sent as 0-RTT; no search for the path's MTU, whose bytes the runner would count as 1-RTT |
 | keyupdate | yes | the client updates its keys once confirmed, before its requests |
 | v2 | yes | the client begins in version 1 offering 2; the server prefers 2 (RFC 9368, 9369) |
-| connectionmigration | yes | the server gives a preferred address (port 4433); the client moves there |
+| connectionmigration | yes | the server gives a preferred address (port 4433); the client moves there once it answers, and the server sends from there once the client has |
 | rebind-port, rebind-addr | yes | the server follows the client's new address after validating it |
 | ecn | yes | ECN-marked datagrams, counts acknowledged (where the system gives marks) |
 | ipv6 | yes | the server listens on `::` too |

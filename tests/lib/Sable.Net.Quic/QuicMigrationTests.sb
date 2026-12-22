@@ -343,3 +343,52 @@ fn aNewPathSlowerThanTheOldHasTheTimeToAnswer() {
     expect(pair.client.isPathValidated == true && pair.server.isPathValidated == true)
     expect(pair.server.remoteAddress == pair.clientFrom)
 }
+
+// A challenge from another address is no move (RFC 9000 §9.1): it is
+// answered there, in 1200 bytes, or three times what came if that is less,
+// and all else goes where it went.
+@test(arguments: [false, true])
+fn aChallengeOnAnotherPathIsAnsweredThereAndMovesNothing(padded: Bool) {
+    let elsewhere = SocketAddress(IpAddress(127, 0, 0, 2), port: 50009)
+    var rogue = RogueClient(QuicTestIdentity())
+    rogue.drain()
+    var frames: U8[] = [0x1A, 1, 2, 3, 4, 5, 6, 7, 8]
+    if padded {
+        frames.append(repeating: 0, count: 1150)
+    }
+
+    let asked = rogue.packet(frames)
+    rogue.server.receive(asked, from: elsewhere, now: rogue.now)
+    let answer = require(rogue.server.pollPath(now: rogue.now))
+    expect(answer.address == elsewhere && !answer.fromPreferredAddress)
+    expect(answer.bytes.count == (padded ? 1200 : 3 * asked.count))
+    expect(rogue.server.remoteAddress == clientAddress && rogue.server.error == none)
+    // Once for each, and of many at once no more than four are kept.
+    expect(rogue.server.pollPath(now: rogue.now) == none)
+    for _ in 0..<10 {
+        rogue.server.receive(rogue.packet(frames), from: elsewhere, now: rogue.now)
+    }
+
+    var answers = 0
+    while rogue.server.pollPath(now: rogue.now) != none {
+        answers += 1
+    }
+
+    expect(answers == 4)
+    // The same packet again is no new challenge.
+    rogue.server.receive(asked, from: elsewhere, now: rogue.now)
+    expect(rogue.server.pollPath(now: rogue.now) == none)
+}
+
+// What follows the challenge from there, and is no probing frame, moves the
+// server, which then challenges the address and is held to its limit.
+@test
+fn aPacketThatIsNoProbeMovesTheServer() {
+    let elsewhere = SocketAddress(IpAddress(127, 0, 0, 2), port: 50009)
+    var rogue = RogueClient(QuicTestIdentity())
+    rogue.drain()
+    rogue.send([0x1A, 1, 2, 3, 4, 5, 6, 7, 8], from: elsewhere)
+    expect(rogue.server.remoteAddress == clientAddress)
+    rogue.send([0x01], from: elsewhere)
+    expect(rogue.server.remoteAddress == elsewhere && rogue.server.isPathValidated == none)
+}

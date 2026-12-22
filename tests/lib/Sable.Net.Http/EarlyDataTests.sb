@@ -1,0 +1,227 @@
+module EarlyDataTests
+
+// Which requests of HTTP/3 go in early data (0-RTT) (Sable.Net.Http): none
+// unless it is asked for, and then those of a safe method alone, as an
+// attacker can have the server do them twice (RFC 8470 §4). Run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Text
+
+/// What a server received of its connections in 0-RTT packets: the streams
+/// they carried. `came` is opened once the stream awaited has come so.
+@immutable
+final class EarlyStreams: QuicQlogSink {
+    let seen: Mutex<Set<Int>> = Mutex(Set())
+    let awaited: Int
+    let came: Promise<Bool, Never> = Promise()
+
+    init(awaiting stream: Int) {
+        awaited = stream
+    }
+
+    fn write(_ record: String, connection id: String) {
+        if !record.contains("packet_received") || !record.contains("\"packet_type\":\"0RTT\"") {
+            return
+        }
+
+        for stream in [0, 2, 6, 10] {
+            if record.contains("\"stream_id\":\(stream),") {
+                seen.withLock { _ = $0.insert(stream) }
+                if stream == awaited {
+                    came.succeed(true)
+                }
+            }
+        }
+    }
+}
+
+/// A path between a client and a listener, on a socket of its own, that
+/// can hold back what the listener sends.
+@immutable
+final class HeldPath {
+    let front: UdpSocket
+    let back: UdpSocket
+    let server: SocketAddress
+    let client: Mutex<SocketAddress?> = Mutex(none)
+    let held: Mutex<U8[][]?> = Mutex(none)
+
+    init(to server: SocketAddress) throws {
+        front = try .bind(SocketAddress(.v4Loopback, port: 0))
+        back = try .bind(SocketAddress(.v4Loopback, port: 0))
+        self.server = server
+    }
+
+    var port: Int => front.localAddress.port
+
+    fn carry() async {
+        let up = Task.spawn {
+            while let datagram = try? await self.front.receive() {
+                self.client.withLock { $0 = datagram.source }
+                for each in datagram.segments {
+                    _ = try? await self.back.send(each, to: self.server)
+                }
+            }
+        }
+
+        while let datagram = try? await back.receive() {
+            for each in datagram.segments {
+                let kept = held.withLock { (all: inout U8[][]?) in
+                    if all == none {
+                        return false
+                    }
+
+                    all!.append(each.toArray())
+                    return true
+                }
+
+                if !kept {
+                    await self.forward(each.toArray())
+                }
+            }
+        }
+
+        await up.value
+    }
+
+    fn forward(_ bytes: U8[]) async {
+        if let to = client.withLock({ $0 }) {
+            _ = try? await front.send(bytes, to: to)
+        }
+    }
+
+    fn hold() {
+        held.withLock { $0 = [] }
+    }
+
+    fn release() async {
+        let kept = held.withLock { (all: inout U8[][]?) in
+            let kept = all ?? []
+            all = none
+            return kept
+        }
+
+        for bytes in kept {
+            await forward(bytes)
+        }
+    }
+
+    fn close() {
+        front.close()
+        back.close()
+    }
+}
+
+/// Every request answered with 200 and its method.
+fn answerAll(_ listener: QuicListener) async {
+    while let connection = try? await listener.accept() {
+        _ = Task.spawn {
+            var others: QuicStream[] = []
+            while let stream = try? await connection.acceptStream() {
+                if !stream.isBidirectional {
+                    others.append(stream)
+                    continue
+                }
+
+                _ = try? await stream.readAll()
+                var fields = HttpHeaders()
+                fields.add(":status", "200")
+                var encoder = QpackEncoder()
+                _ = try? await stream.write(Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
+                stream.finishWriting()
+            }
+
+            return others.count
+        }
+    }
+}
+
+/// The streams of a second connection's 0-RTT packets, on which a request
+/// of the method goes: what the server sends is held till the stream
+/// awaited has come early, so that the request is made before the
+/// handshake is over.
+fn earlyStreams(_ method: HttpMethod, awaiting stream: Int?, asked: Bool = true) async throws -> Set<Int> {
+    // A numeric host: early data is for one of a single address.
+    let pki = TestPki(host: "127.0.0.1")
+    let early = EarlyStreams(awaiting: stream ?? -1)
+    var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+    options.tls.ticketKey = .random(byteCount: 32)
+    options.tls.earlyDataReplayCache = TlsReplayCache()
+    options.tls.time = pki.clientOptions().time
+    options.connection.qlog = early
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let path = try HeldPath(to: listener.localAddress)
+    let carrying = Task.spawn { await path.carry() }
+    let serving = Task.spawn { await answerAll(listener) }
+
+    let sessions = TlsSessionCache()
+    fn send(_ method: HttpMethod) async throws -> HttpStatus {
+        // Its own connections, so that the connection is a new one.
+        let connections = directHandler { options in
+            options.tls = pki.clientOptions()
+            options.tls.sessionCache = sessions
+            options.tls.earlyData = asked
+        }
+
+        var request = HttpRequest(method, try Url.parse("https://127.0.0.1:\(path.port)/"), body: method.isSafe ? none : HttpBody(bytes: [1, 2, 3]))
+        request.version = .Http3
+        request.versionPolicy = .Exact
+        let response = try await HttpClient(connections).send(request)
+        _ = try await response.body.bytes()
+        // The ticket comes after the handshake: a bounded number of looks.
+        for _ in 0..<500 {
+            if sessions.count(host: "127.0.0.1") > 0 {
+                break
+            }
+
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        connections.closeConnections()
+        return response.status
+    }
+
+    expect(try await send(.get) == .ok)
+    expect(sessions.count(host: "127.0.0.1") > 0 && early.seen.withLock { $0.isEmpty })
+    if stream != none {
+        path.hold()
+        _ = Task.spawn {
+            _ = await early.came.value()
+            await path.release()
+        }
+    }
+
+    expect(try await send(method) == .ok)
+    let seen = early.seen.withLock { $0 }
+    listener.close()
+    path.close()
+    await serving.value
+    await carrying.value
+    return seen
+}
+
+@test(timeout: .seconds(60))
+fn aSafeRequestGoesInEarlyDataWhereItIsAskedFor() async throws {
+    expect(try await earlyStreams(.get, awaiting: 0).contains(0))
+}
+
+// What it did would be done twice, were its packets sent again: it waits
+// for the handshake, though the connection's own streams went early.
+@test(arguments: [HttpMethod.post, .put, .delete, .patch], timeout: .seconds(60))
+fn aRequestThatMayNotBeRepeatedWaitsForTheHandshake(_ method: HttpMethod) async throws {
+    expect(try await earlyStreams(method, awaiting: 10) == Set<Int>([2, 6, 10]))
+}
+
+@test(timeout: .seconds(60))
+fn nothingGoesEarlyUnlessItIsAskedFor() async throws {
+    expect(!TlsClientOptions().earlyData && !HttpConnectionOptions().tls.earlyData)
+    expect(try await earlyStreams(.get, awaiting: none, asked: false).isEmpty)
+}

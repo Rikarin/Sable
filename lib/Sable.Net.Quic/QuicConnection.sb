@@ -159,7 +159,10 @@ public final class QuicConnection {
     /// A connection to the host — a name or a numeric address — and port,
     /// its handshake done, to whichever of its addresses answers first:
     /// IPv6 ones tried first and IPv4 ones soon after, beside them, as RFC
-    /// 8305 says (`HappyEyeballs`). The host is also the name the server's
+    /// 8305 says (`HappyEyeballs`). Of a host of several addresses it is not
+    /// known which answers before one has, so early data
+    /// (`connect(to:host:options:)`) goes to one of a single address, or to
+    /// a numeric one, alone. The host is also the name the server's
     /// certificate must have. QuicError.HandshakeFailed if the handshake
     /// fails, IdleTimeout if no address answers within the idle timeout,
     /// and Io if the host has no address.
@@ -177,15 +180,35 @@ public final class QuicConnection {
         // that fails, lets the other addresses be tried; what the last of
         // those threw is kept whole, as HappyEyeballs speaks IoError.
         let failure: Mutex<QuicError?> = Mutex(none)
+        // How many families' addresses were looked for, and how many there
+        // are: none of either for a numeric address, which is not.
+        let found = Mutex((0, 0))
         var outcome: Outcome<QuicConnection, QuicError>? = none
         do {
             outcome = try await HappyEyeballs().connect(
                 host: host,
                 port: port,
-                resolve: resolve,
+                resolve: { (name, family) throws(IoError) in
+                    var addresses: IpAddress[] = []
+                    defer {
+                        found.withLock { $0 = ($0.0 + 1, $0.1 + addresses.count) }
+                    }
+
+                    addresses = try await resolve(name, family)
+                    return addresses
+                },
                 connect: { (address) throws(IoError) -> Outcome<QuicConnection, QuicError> in
                     do {
-                        return .Ok(try await QuicConnection.connect(to: address, host: host, options: options))
+                        // Early data goes before the server has said a
+                        // word: with an address beside this one, that may
+                        // be all there is of a server here, it has to.
+                        let (families, known) = found.withLock { $0 }
+                        var own = options
+                        if families == 1 || known > 1 {
+                            own.tls.earlyData = false
+                        }
+
+                        return .Ok(try await QuicConnection.connect(to: address, host: host, options: own))
                     } catch {
                         match error {
                             case .IdleTimeout, .Io(_) => {
@@ -213,7 +236,7 @@ public final class QuicConnection {
     /// (`TlsClientOptions.earlyData`) and a session to resume that takes
     /// it, it returns at once: streams opened and written before the
     /// handshake is over go in 0-RTT packets, and a handshake that fails
-    /// is their error.
+    /// is their error. `waitForHandshake` is for what may not go so.
     public static async fn connect(to address: SocketAddress, host: String, options: QuicClientOptions = QuicClientOptions()) throws(QuicError) -> QuicConnection {
         var socket: UdpSocket? = none
         do {
@@ -236,6 +259,25 @@ public final class QuicConnection {
         }
 
         return connection
+    }
+
+    /// Returns once the handshake is over: at once, but on a connection that
+    /// `connect` gave before it was, for early data to be sent on it. What is
+    /// sent after goes in no 0-RTT packet, so no attacker can have the
+    /// server take it twice (RFC 8446 §8): for what may not be repeated.
+    /// Whether the early data was taken is known then
+    /// (`isEarlyDataAccepted`). QuicError if the handshake fails.
+    ///
+    /// ```sable
+    /// fn pay(_ connection: QuicConnection, _ order: U8[]) async throws {
+    ///     try await connection.waitForHandshake()
+    ///     let stream = try await connection.openStream(bidirectional: true)
+    ///     try await stream.write(order)
+    ///     stream.finishWriting()
+    /// }
+    /// ```
+    public fn waitForHandshake() async throws(QuicError) {
+        _ = try await waitUntil { engine in engine.isEstablished ? true : none }
     }
 
     /// The connection's task started, and, for a client's, the task that
@@ -561,6 +603,15 @@ public final class QuicConnection {
     /// came, that a program would end later for.
     var drainsSocket: Bool => !ownsSocket && !(listener?.isClosed ?? true)
 
+    /// What the engine has for a path that is not the one in use, seldom
+    /// any, sent; as if lost, where it cannot be.
+    fn sendPathDatagrams(_ now: Instant) async {
+        while let datagram = shared.withLock({ $0.engine.pollPath(now: now) }) {
+            let from = datagram.fromPreferredAddress ? listener?.preferredSocket ?? socket : socket
+            _ = try? await from.send(datagram.bytes, to: datagram.address)
+        }
+    }
+
     /// The connection's task: what the engine has to send sent, then what
     /// comes, or its next timer, waited for, until the connection is
     /// closed.
@@ -585,7 +636,7 @@ public final class QuicConnection {
             while more {
                 outgoing.removeAll(keepingCapacity: true)
                 sizes.removeAll(keepingCapacity: true)
-                let (address, next, ended, draining, ecn, preferred) = shared.withLock { (state: inout QuicShared) in
+                let (address, next, ended, draining, others, ecn, preferred) = shared.withLock { (state: inout QuicShared) in
                     while sizes.count < QuicConnection.sendBatch {
                         guard let size = state.engine.poll(now: now, appendingTo: &outgoing) else {
                             break
@@ -596,13 +647,17 @@ public final class QuicConnection {
 
                     state.wake()
 
-                    return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.isDraining, state.engine.ecnCodepoint, state.engine.usesPreferredAddress)
+                    return (state.engine.remoteAddress, state.engine.nextTimeout, state.engine.isClosed, state.engine.isDraining, state.engine.mayHavePathDatagram, state.engine.ecnCodepoint, state.engine.usesPreferredAddress)
                 }
 
                 deadline = next
                 closed = ended || draining && !drainsSocket
                 tellAborted()
                 more = sizes.count == QuicConnection.sendBatch
+                if others {
+                    await sendPathDatagrams(now)
+                }
+
                 if sizes.isEmpty {
                     break
                 }

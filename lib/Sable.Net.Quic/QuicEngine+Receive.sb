@@ -19,8 +19,15 @@ extension QuicEngine {
             return
         }
 
+        if isClient && address != remoteAddress && address != firstAddress && address != pathProbe?.address {
+            // A server is where it was found, or where it said it would be
+            // (RFC 9000 §9): from elsewhere nothing is taken.
+            return
+        }
+
         receivingEcn = ecn
         receivingViaPreferred = viaPreferredAddress
+        receivingFrom = address
         receivingCount = datagram.count
         if address == remoteAddress {
             bytesReceived += datagram.count
@@ -313,8 +320,15 @@ extension QuicEngine {
                 migrate(to: address, now)
             }
 
-            // The client moved to the preferred address, or back.
-            usesPreferredAddress = receivingViaPreferred
+            // The client moved to the preferred address, which is what this
+            // end sends from once the path from there has answered (RFC 9000
+            // §9.6.2), or back.
+            clientIsAtPreferred = receivingViaPreferred
+            if !receivingViaPreferred {
+                usesPreferredAddress = false
+            } else if !usesPreferredAddress {
+                movePreferred(now)
+            }
         }
 
         return true
@@ -493,7 +507,7 @@ extension QuicEngine {
 
         let tagAt = header.end - 16
         let wanted = retryIntegrityTag(originalConnectionId: originalDestination, retry: datagram[start..<tagAt], version: version)
-        if !sameBytes(wanted, datagram[tagAt..<header.end]) || header.source.isEmpty {
+        if !sameBytes(wanted, datagram[tagAt..<header.end]) || header.source.isEmpty || sameBytes(header.source, originalDestination[0..<originalDestination.count]) {
             return
         }
 
@@ -582,12 +596,14 @@ extension QuicEngine {
                 try receiveRetireConnectionId(sequence)
             }
             case .PathChallenge(let data) => {
-                if pathResponses.count < 4 {
-                    pathResponses.append(data)
+                if pathAnswers.count < 4 {
+                    pathAnswers.append(PathAnswer(data: data, address: receivingFrom, viaPreferred: receivingViaPreferred, received: receivingCount))
                 }
             }
             case .PathResponse(let data) => {
-                if let challenge = pathChallenge, sameBytes(challenge, data) {
+                if let probe = pathProbe, sameBytes(probe.challenge, data) {
+                    probeAnswered(now)
+                } else if let challenge = pathChallenge, sameBytes(challenge, data) {
                     addressValidated = true
                     if pathChallengeShort {
                         // The peer is there; whether the path carries 1200
@@ -597,6 +613,7 @@ extension QuicEngine {
                     } else {
                         pathChallenge = none
                         pathDeadline = none
+                        pathChallengeAgain = none
                         previousAddress = none
                         pathValidated = true
                     }
@@ -817,11 +834,10 @@ extension QuicEngine {
     }
 
     /// A client whose server gave a preferred address of the family it
-    /// speaks moves there once the handshake is confirmed (RFC 9000 §9.6.1):
-    /// its datagrams go to the address with the id given for it, the old id
-    /// retired, and the path is challenged, with a PING the server moves
-    /// for. If the path does not answer, datagrams go back to the address
-    /// the handshake was with.
+    /// speaks asks it, once the handshake is confirmed, whether it answers
+    /// (RFC 9000 §9.6.1), in packets with the id given for it, and once it
+    /// has sends there (`useNewPath`). Till then, and if it does not answer,
+    /// datagrams go to the address the handshake was with.
     mutating fn moveToPreferredAddress(_ now: Instant) {
         guard let parameters = peerParameters, let preferred = parameters.preferredAddress, let address = preferred.address(for: remoteAddress.ip.family) else {
             return
@@ -831,32 +847,10 @@ extension QuicEngine {
             return
         }
 
-        var kept: PeerConnectionId[] = []
-        var found = false
-        for each in peerIds {
-            if each.sequence == 1 {
-                found = true
-            }
-
-            if each.sequence != peerIdInUse {
-                kept.append(each)
-            }
+        if peerIds.contains(where: { $0.sequence == 1 }) {
+            pathValidated = none
+            probe(address, viaPreferred: false, now)
         }
-
-        if !found {
-            return
-        }
-
-        retirePeerId(peerIdInUse)
-        peerIds = kept
-        peerIdInUse = 1
-        previousAddress = remoteAddress
-        remoteAddress = address
-        usesPreferredAddress = true
-        challengePath(now)
-        pingPending = true
-        congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
-        restartMtuSearch()
     }
 
     /// A space's keys discarded, and its packets in flight forgotten.
@@ -1050,40 +1044,43 @@ extension QuicEngine {
         bytesSent = 0
     }
 
-    /// The path a PATH_CHALLENGE is owed on, and answered on within three
-    /// probe timeouts: this path's, or, if longer, those of one whose round
-    /// trip is not known, as the new path's is not (RFC 9000 §8.2.4).
+    /// The path a PATH_CHALLENGE is owed on, and answered on within its time
+    /// (`pathTimeout`), in which it is sent three times at most.
     mutating fn challengePath(_ now: Instant) {
         pathChallenge = SecureRandom.bytes(8)
         pathChallengePending = true
         pathChallengeShort = false
         pathValidated = none
-        let known = rtt.probeBase + peerMaxAckDelay
-        let unknown = QuicRtt().probeBase
-        pathDeadline = now + Duration.nanoseconds(3 * (known > unknown ? known : unknown))
+        let timeout = pathTimeout
+        pathDeadline = now + timeout
+        pathChallengeAgain = now + Duration.nanoseconds(timeout.totalNanoseconds / 3)
     }
 
     /// A connection id of the peer's not used yet taken in the place of
     /// the one in use, which is retired: whether there was one.
     mutating fn useNewPeerId() -> Bool {
-        // Those kept are not used yet, but for the one in use.
-        var next: Int? = none
-        var kept: PeerConnectionId[] = []
-        for each in peerIds {
-            if each.sequence != peerIdInUse {
-                kept.append(each)
-                if next == none || each.sequence < next! {
-                    next = each.sequence
-                }
-            }
-        }
-
-        guard let sequence = next else {
+        guard let next = spareId else {
             return false
         }
 
-        retirePeerId(peerIdInUse)
-        peerIds = kept
+        // That of the preferred address, being asked, is for there.
+        if isClient && pathProbe != none && next.sequence == 1 {
+            return peerIds.contains(where: { $0.sequence == 2 }) && usePeerId(2)
+        }
+
+        return usePeerId(next.sequence)
+    }
+
+    /// The connection id of the peer's of the number taken in the place of
+    /// the one in use, which is retired: false if it is not there.
+    mutating fn usePeerId(_ sequence: Int) -> Bool {
+        if sequence == peerIdInUse || !peerIds.contains(where: { $0.sequence == sequence }) {
+            return false
+        }
+
+        let old = peerIdInUse
+        retirePeerId(old)
+        peerIds.removeAll { $0.sequence == old }
         peerIdInUse = sequence
         return true
     }
@@ -1135,6 +1132,7 @@ extension QuicEngine {
         pathChallenge = none
         pathChallengePending = false
         pathDeadline = none
+        pathChallengeAgain = none
         pathValidated = false
         setLossTimer(now)
     }

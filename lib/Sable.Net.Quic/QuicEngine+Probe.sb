@@ -1,0 +1,257 @@
+module Sable.Net.Quic
+
+import Sable.Crypto
+import Sable.Net
+import Sable.Time
+
+// What goes on a path that is not the one in use (RFC 9000 §8.2, §9.1): an
+// answer to a PATH_CHALLENGE that came on another, and the challenges of a
+// path this end is to move to, a client to the server's preferred address
+// (§9.6.1) and a server from it (§9.6.2). Nothing else goes there before the
+// path has answered. Each is a datagram of one packet of probing frames
+// alone, with a connection id of the peer's not used on the path in use
+// (§9.5), if there is one to spare. It counts towards no congestion window
+// and is not looked for as lost: an answer is owed once, and a challenge is
+// sent again on a timer of its own.
+
+/// A datagram for another path than the one in use.
+public struct QuicPathDatagram: Sendable {
+    /// Its bytes, protected.
+    public let bytes: U8[]
+
+    /// Where it goes.
+    public let address: SocketAddress
+
+    /// Whether a server sends it from its preferred address, not from the
+    /// one the connection was made to; false on a client.
+    public let fromPreferredAddress: Bool
+}
+
+/// An answer owed to a PATH_CHALLENGE, on the path it came by.
+struct PathAnswer {
+    let data: U8[]
+    let address: SocketAddress
+    let viaPreferred: Bool
+
+    /// The bytes of the datagram that asked: three times as many may
+    /// answer it.
+    let received: Int
+}
+
+/// A path being asked whether it answers, before it is moved to.
+struct PathProbe {
+    let address: SocketAddress
+    let viaPreferred: Bool
+    let challenge: U8[]
+    let interval: Duration
+    let deadline: Instant
+    var due: Instant
+}
+
+extension QuicEngine {
+    /// How long a path has to answer: three probe timeouts, of this path or,
+    /// if longer, of one whose round trip is not known, as a new path's is
+    /// not (RFC 9000 §8.2.4).
+    var pathTimeout: Duration {
+        get {
+            let known = rtt.probeBase + peerMaxAckDelay
+            let unknown = QuicRtt().probeBase
+            return .nanoseconds(3 * (known > unknown ? known : unknown))
+        }
+    }
+
+    /// Another path asked whether it answers: at once, and twice more if it
+    /// has not by a third and two thirds of its time.
+    mutating fn probe(_ address: SocketAddress, viaPreferred: Bool, _ now: Instant) {
+        let timeout = pathTimeout
+        pathProbe = PathProbe(address: address, viaPreferred: viaPreferred, challenge: SecureRandom.bytes(8), interval: .nanoseconds(timeout.totalNanoseconds / 3), deadline: now + timeout, due: now)
+    }
+
+    /// Whether the answer goes in a packet of the path in use.
+    fn isOnPath(_ answer: PathAnswer) -> Bool {
+        return answer.address == remoteAddress && (isClient || answer.viaPreferred == usesPreferredAddress)
+    }
+
+    /// The next answer owed on the path in use, taken.
+    mutating fn takePathAnswer() -> U8[]? {
+        for i in 0..<pathAnswers.count {
+            if isOnPath(pathAnswers[i]) {
+                return pathAnswers.remove(at: i).data
+            }
+        }
+
+        return none
+    }
+
+    /// Whether an answer is owed on the path in use.
+    var owesPathAnswer: Bool {
+        get {
+            for each in pathAnswers {
+                if isOnPath(each) {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// Whether `pollPath` is worth asking.
+    var mayHavePathDatagram: Bool => !pathAnswers.isEmpty || pathProbe != none
+
+    /// The next datagram that goes on another path than the one in use, if
+    /// there is one now: call it, as `poll(now:)`, until it gives none. Most
+    /// connections never have one.
+    public mutating fn pollPath(now: Instant) -> QuicPathDatagram? {
+        if !mayHavePathDatagram || phase != .Established || spaces[2].writeKeys == none {
+            return none
+        }
+
+        var i = 0
+        while i < pathAnswers.count {
+            if isOnPath(pathAnswers[i]) {
+                i += 1
+                continue
+            }
+
+            let answer = pathAnswers.remove(at: i)
+            var challenge: U8[]? = none
+            if answer.viaPreferred && answer.address == remoteAddress && answeredPreferred != remoteAddress {
+                // A client that asks a server's preferred address is about
+                // to move there: it is asked in the same datagram.
+                if pathProbe?.address != remoteAddress {
+                    probe(remoteAddress, viaPreferred: true, now)
+                }
+
+                pathProbe!.due = now + pathProbe!.interval
+                challenge = pathProbe!.challenge
+            }
+
+            if let datagram = pathDatagram(response: answer.data, challenge: challenge, to: answer.address, viaPreferred: answer.viaPreferred, most: 3 * answer.received, now) {
+                return datagram
+            }
+        }
+
+        guard let probe = pathProbe, !(now < probe.due) else {
+            return none
+        }
+
+        pathProbe!.due = probe.due + probe.interval
+        // The client's address may be one it has just moved to: what goes
+        // there from either address is held to three times what came.
+        let datagram = pathDatagram(response: none, challenge: probe.challenge, to: probe.address, viaPreferred: probe.viaPreferred, most: datagramRoom, now)
+        if let sent = datagram, !isClient {
+            bytesSent += sent.bytes.count
+        }
+
+        return datagram
+    }
+
+    /// A datagram of the frames and PADDING to 1200 bytes (RFC 9000 §8.2.1),
+    /// or to as many as may be sent.
+    mutating fn pathDatagram(response: U8[]?, challenge: U8[]?, to address: SocketAddress, viaPreferred: Bool, most: Int, _ now: Instant) -> QuicPathDatagram? {
+        let size = most < QuicEngine.datagramSize ? most : QuicEngine.datagramSize
+        if size < 64 {
+            return none
+        }
+
+        let number = spaces[2].nextPacketNumber
+        let numberLength = QuicPacketHeader.numberLength(number, largestAcked: spaces[2].largestAcked)
+        var datagram: U8[] = []
+        datagram.reserveCapacity(size)
+        datagram.append(U8(0x40 | (keyPhase ? 0x04 : 0) | (numberLength - 1)))
+        datagram.append(contentsOf: spareId?.id ?? destinationId)
+        appendNumber(&datagram, number, numberLength)
+        let headerCount = datagram.count
+        if let data = response {
+            QuicFrame.PathResponse(data).encode(into: &datagram)
+        }
+
+        if let data = challenge {
+            QuicFrame.PathChallenge(data).encode(into: &datagram)
+        }
+
+        datagram.append(repeating: 0, count: size - datagram.count)
+        let packet = PlainPacket(space: 2, start: 0, headerCount: headerCount, lengthAt: -1, numberLength: numberLength, number: number, payloadCount: size - headerCount - 16, frames: SentFrames(), isAckEliciting: true, isEarly: false)
+        protect(packet, in: &datagram)
+        spaces[2].nextPacketNumber += 1
+        packetsSent += 1
+        packetsInPhase += 1
+        if let trace = qlog {
+            trace.event(now, "transport:packet_sent", "{\"header\":\(QuicQlogTrace.header(2, early: false, number)),\"raw\":{\"length\":\(size)},\"frames\":[]}")
+        }
+
+        return QuicPathDatagram(bytes: datagram, address: address, fromPreferredAddress: viaPreferred)
+    }
+
+    /// The connection id a new path is given: on a client that asks the
+    /// server's preferred address, the one that came with it; else the first
+    /// not used yet, if there is one.
+    var spareId: PeerConnectionId? {
+        get {
+            var found: PeerConnectionId? = none
+            for each in peerIds {
+                if each.sequence != peerIdInUse && (found == none || each.sequence < found!.sequence) {
+                    found = each
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// The path that was asked answered: it is moved to.
+    mutating fn probeAnswered(_ now: Instant) {
+        guard let probe = pathProbe else {
+            return
+        }
+
+        pathProbe = none
+        if isClient {
+            useNewPath(probe.address, now)
+        } else {
+            answeredPreferred = probe.address
+            if clientIsAtPreferred {
+                movePreferred(now)
+            }
+        }
+    }
+
+    /// The client's packets come to a server's preferred address: what it
+    /// sends goes from there if the client answered from there, and else it
+    /// is asked (RFC 9000 §9.6.2).
+    mutating fn movePreferred(_ now: Instant) {
+        if answeredPreferred == remoteAddress {
+            _ = useNewPeerId()
+            usesPreferredAddress = true
+        } else if pathProbe?.address != remoteAddress {
+            probe(remoteAddress, viaPreferred: true, now)
+        }
+    }
+
+    /// A client's datagrams go to the server's preferred address from now
+    /// on, with the connection id given for it.
+    mutating fn useNewPath(_ address: SocketAddress, _ now: Instant) {
+        if !usePeerId(1) {
+            pathValidated = false
+            return
+        }
+
+        remoteAddress = address
+        usesPreferredAddress = true
+        pathValidated = true
+        // A PING, which is no probing frame, has the server move too.
+        pingPending = true
+        congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
+        restartMtuSearch()
+        setLossTimer(now)
+    }
+
+    /// The path that was asked did not answer: the one in use stays.
+    mutating fn probeFailed() {
+        pathProbe = none
+        if isClient {
+            pathValidated = false
+        }
+    }
+}

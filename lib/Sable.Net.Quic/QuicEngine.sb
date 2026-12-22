@@ -60,6 +60,9 @@ public struct QuicEngine: Sendable {
     /// Where the peer is: where datagrams go.
     public private(set) var remoteAddress: SocketAddress
 
+    /// The peer's address as the connection was made.
+    let firstAddress: SocketAddress
+
     let options: QuicConnectionOptions
     let resetKey: SymmetricKey?
     var tls: QuicTls
@@ -262,10 +265,21 @@ public struct QuicEngine: Sendable {
 
     var datagramsOut: U8[][] = []
     var datagramsIn: U8[][] = []
-    var pathResponses: U8[][] = []
+    var pathAnswers: PathAnswer[] = []
+
+    /// The path asked whether it answers while another is in use.
+    var pathProbe: PathProbe? = none
+
+    /// On a server, whether the client's last packets came to the preferred
+    /// address, and the client's address that answered from there.
+    var clientIsAtPreferred: Bool = false
+    var answeredPreferred: SocketAddress? = none
     var pathChallenge: U8[]? = none
     var pathChallengePending: Bool = false
     var pathDeadline: Instant? = none
+
+    /// When the path in use is challenged again, if it has not answered.
+    var pathChallengeAgain: Instant? = none
 
     /// Whether the challenge went in a datagram shorter than 1200 bytes, as
     /// a server may send no more to an address not validated: its answer
@@ -287,12 +301,14 @@ public struct QuicEngine: Sendable {
 
     /// Whether the path in use is to the server's preferred address (RFC
     /// 9000 §9.6): on a client, that it moved there; on a server, that what
-    /// it sends goes from there, as the client's last packets came there.
+    /// it sends goes from there, as the client's last packets came there and
+    /// the path from there answered.
     public private(set) var usesPreferredAddress: Bool = false
 
     /// Whether the datagram being taken in came to the server's preferred
-    /// address.
+    /// address, and where from.
     var receivingViaPreferred: Bool = false
+    var receivingFrom: SocketAddress
 
     /// How many packets were sent, received, and lost.
     public private(set) var packetsSent: Int = 0
@@ -352,6 +368,8 @@ public struct QuicEngine: Sendable {
         self.firstVersion = version
         self.versions = QuicEngine.spoken(options)
         self.remoteAddress = remote
+        self.receivingFrom = remote
+        self.firstAddress = remote
         self.options = options
         self.resetKey = resetKey
         self.tls = tls
@@ -635,6 +653,11 @@ public struct QuicEngine: Sendable {
             QuicEngine.earliest(&earliest, lossTimer)
             QuicEngine.earliest(&earliest, idleDeadline)
             QuicEngine.earliest(&earliest, pathDeadline)
+            QuicEngine.earliest(&earliest, pathChallengeAgain)
+            if let probe = pathProbe {
+                QuicEngine.earliest(&earliest, probe.due < probe.deadline ? probe.due : probe.deadline)
+            }
+
             for space in spaces {
                 if space.ackPending && !space.isDiscarded && !isChoosingVersion {
                     QuicEngine.earliest(&earliest, space.ackDeadline)
@@ -707,6 +730,17 @@ public struct QuicEngine: Sendable {
 
         if let deadline = pathDeadline, !(now < deadline) {
             pathFailed(now)
+        }
+
+        if let again = pathChallengeAgain, !(now < again) {
+            // The challenge, or its answer, may have been lost (RFC 9000
+            // §8.2.1).
+            pathChallengePending = true
+            pathChallengeAgain = again + Duration.nanoseconds(pathTimeout.totalNanoseconds / 3)
+        }
+
+        if let probe = pathProbe, !(now < probe.deadline) {
+            probeFailed()
         }
 
         if let deadline = lossTimer, !(now < deadline) {

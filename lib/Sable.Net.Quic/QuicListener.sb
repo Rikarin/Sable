@@ -273,14 +273,16 @@ public final class QuicListener {
         if options.validatesAddress && !validated {
             if header.token.isEmpty || isAddressToken {
                 let id = SecureRandom.bytes(QuicEngine.idLength)
-                let token = retryToken(original: header.destination, retrySource: id, address: source)
+                let token = retryToken(original: header.destination, retrySource: id, address: source, at: .now())
                 await send(QuicPacketHeader.retry(destination: header.source, source: id, token: token, originalDestination: header.destination, version: QuicVersion(header.version)), to: source, via: socket)
                 return
             }
 
-            guard let original = checkRetryToken(header.token, retrySource: header.destination, address: source) else {
-                // A token not of this listener's: dropped (§8.1.3 lets an
-                // INVALID_TOKEN close be sent; silence does as well).
+            guard let original = checkRetryToken(header.token, retrySource: header.destination, address: source, now: .now()) else {
+                // A token not of this listener's, not for this client or too
+                // old: said, for the client not to try on till it gives up
+                // (§8.1.3), and nothing is kept.
+                await send(QuicPacketHeader.refusal(destination: header.source, source: header.destination, version: QuicVersion(header.version), error: .invalidToken), to: source, via: socket)
                 return
             }
 
@@ -385,39 +387,51 @@ public final class QuicListener {
 
     // ---- Retry tokens -----------------------------------------------------------------
 
-    /// A Retry's token: the client's first Destination Connection ID, and
-    /// an HMAC of it, the Retry's id and the client's address.
-    fn retryToken(original: U8[:], retrySource: U8[:], address: SocketAddress) -> U8[] {
+    /// A Retry's token: the client's first Destination Connection ID, when
+    /// it was made, and an HMAC of both, the Retry's id and the client's
+    /// address, its port too (RFC 9000 §8.1.4).
+    fn retryToken(original: U8[:], retrySource: U8[:], address: SocketAddress, at now: Instant) -> U8[] {
         var token = [U8(original.count)]
         token.append(contentsOf: original)
-        token.append(contentsOf: retryTag(original: original, retrySource: retrySource, address: address))
+        appendNumber(&token, now.durationSince(.origin).totalNanoseconds, 8)
+        token.append(contentsOf: retryTag(token, retrySource: retrySource, address: address))
         return token
     }
 
     /// The first Destination Connection ID the token carries, if it is one
-    /// of this listener's for the address and the Retry's id.
-    fn checkRetryToken(_ token: U8[:], retrySource: U8[:], address: SocketAddress) -> U8[]? {
+    /// of this listener's for the address and the Retry's id, made no longer
+    /// than `retryTokenLifetime` before now.
+    fn checkRetryToken(_ token: U8[:], retrySource: U8[:], address: SocketAddress, now: Instant) -> U8[]? {
         if token.isEmpty {
             return none
         }
 
         let length = Int(token[0])
-        if token.count != 1 + length + 32 {
+        let head = 1 + length + 8
+        if token.count != head + 32 {
             return none
         }
 
-        let original = token[1..<1 + length]
-        let tag = retryTag(original: original, retrySource: retrySource, address: address)
-        if !sameBytes(token[1 + length..<token.count], tag[0..<tag.count]) {
+        let tag = retryTag(token[0..<head], retrySource: retrySource, address: address)
+        if !sameBytes(token[head..<token.count], tag[0..<tag.count]) {
             return none
         }
 
-        return original.toArray()
+        var made = 0
+        for i in 1 + length..<head {
+            made = made << 8 | Int(token[i])
+        }
+
+        let age = now.durationSince(.origin).totalNanoseconds - made
+        if age < 0 || age > options.retryTokenLifetime.totalNanoseconds {
+            return none
+        }
+
+        return token[1..<1 + length].toArray()
     }
 
-    fn retryTag(original: U8[:], retrySource: U8[:], address: SocketAddress) -> U8[] {
-        var message = [U8(original.count)]
-        message.append(contentsOf: original)
+    fn retryTag(_ head: U8[:], retrySource: U8[:], address: SocketAddress) -> U8[] {
+        var message = head.toArray()
         message.append(U8(retrySource.count))
         message.append(contentsOf: retrySource)
         message.append(contentsOf: "\(address)".utf8Bytes())

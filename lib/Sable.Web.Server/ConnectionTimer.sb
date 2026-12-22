@@ -55,11 +55,25 @@ struct ClientPace {
     var told: Bool = false
 }
 
+/// A request's head that has begun to come, and when it must have: a
+/// stream's of HTTP/3, or `connection` for one of an HTTP/2 connection,
+/// whose frames may have no other's among them.
+struct HeadWait {
+    let id: Int
+    let deadline: Duration
+
+    static var connection: Int => -1
+}
+
 /// What a connection waits for, and until when.
 struct TimerState {
     /// When the connection is closed unless it is set again: the end of a
-    /// keep-alive, or of a request's head coming.
+    /// keep-alive, or of an HTTP/1.1 request's head coming.
     var deadline: Duration? = none
+
+    /// The heads that are coming beside other requests, over HTTP/2 and
+    /// HTTP/3.
+    var heads: HeadWait[] = []
 
     /// The bytes of bodies that have come on the connection, and those of
     /// responses let go.
@@ -130,6 +144,25 @@ final class ConnectionTimer {
     /// No deadline.
     fn clear() {
         state.withLock { $0.deadline = none }
+    }
+
+    // ---- Heads read ----------------------------------------------------
+
+    /// A request's head has begun to come, and must have come after so
+    /// long, however many parts it comes in: one that has begun already has
+    /// no more time.
+    fn headBegins(_ id: Int, within duration: Duration) {
+        let at = now() + duration
+        state.withLock { (all: inout TimerState) in
+            if !all.heads.contains(where: { $0.id == id }) {
+                all.heads.append(HeadWait { id: id, deadline: at })
+            }
+        }
+    }
+
+    /// The head has come.
+    fn headCame(_ id: Int) {
+        state.withLock { $0.heads.removeAll(where: { $0.id == id }) }
     }
 
     // ---- Bodies read ---------------------------------------------------
@@ -261,6 +294,7 @@ final class ConnectionTimer {
     /// The stream is over.
     fn forget(_ id: Int) {
         state.withLock { (all: inout TimerState) in
+            all.heads.removeAll(where: { $0.id == id })
             if let i = all.find(id) {
                 all.paces.remove(at: i)
             }
@@ -280,9 +314,9 @@ final class ConnectionTimer {
     }
 
     /// Whether the client's time is up at the instant: the connection's,
-    /// past its deadline, or that of the streams that wait for it. One found
-    /// so and reset, but waiting still when its time is up again, is the
-    /// connection's.
+    /// past its deadline or an HTTP/2 head's, or that of the streams that
+    /// wait for it. One found so and reset, but waiting still when its time
+    /// is up again, is the connection's.
     fn delay(at instant: Duration, _ limits: HttpServerLimits) -> ClientDelay {
         return state.withLock { (all: inout TimerState) in
             if let deadline = all.deadline {
@@ -292,6 +326,20 @@ final class ConnectionTimer {
             }
 
             var slow: Int[] = []
+            for head in all.heads {
+                if instant >= head.deadline {
+                    if head.id == HeadWait.connection {
+                        return .Connection
+                    }
+
+                    slow.append(head.id)
+                }
+            }
+
+            if !slow.isEmpty {
+                all.heads.removeAll(where: { instant >= $0.deadline })
+            }
+
             for i in 0..<all.paces.count {
                 let pace = all.paces[i]
                 var isSlow = false

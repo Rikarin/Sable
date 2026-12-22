@@ -740,3 +740,75 @@ fn aReadOfARequestsBodyThatIsCancelledThrows() async {
     raw.close()
     await running.stop()
 }
+
+// A head that begins and does not end holds the connection, whose other
+// streams can send nothing: it is closed once the head's time is over,
+// with another stream open too, which has no deadline of its own.
+@test(arguments: ["a block without end", "a continuation without end", "a frame cut short"], timeout: .seconds(60))
+fn aHeadThatDoesNotEndInTimeClosesTheHttp2Connection(_ what: String) async {
+    let clock = TestClock()
+    let gate = Gate()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    await gate.waitedAt()
+    let whole = raw.get(3)
+    var bytes = Http2Frame(.headers, flags: Http2Frame.endStream, streamId: 3, payload: whole.payload[0..<2].toArray()).encoded()
+    if what == "a continuation without end" {
+        bytes.append(contentsOf: Http2Frame(.continuation, streamId: 3, payload: whole.payload[2..<3].toArray()).encoded())
+    } else if what == "a frame cut short" {
+        bytes = whole.encoded()
+        bytes.removeLast(1)
+    }
+
+    await raw.send(bytes)
+    let closed = Atomic(false)
+    unsafe {
+        let waiting = Task.spawn {
+            _ = await raw.next(.goaway)
+            closed.store(true)
+        }
+
+        await advance(clock, until: { closed.load() })
+        await waiting.value
+    }
+
+    gate.open()
+    raw.close()
+    await running.stop()
+}
+
+// One that ends in time, in as many frames as it likes, is answered, and
+// leaves no time running.
+@test
+fn aHeadInPartsIsAnsweredAndItsTimeForgotten() async {
+    let clock = TestClock()
+    let gate = Gate()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let whole = raw.get(1)
+    await raw.send(Http2Frame(.headers, flags: Http2Frame.endStream, streamId: 1, payload: whole.payload[0..<2].toArray()))
+    await raw.send(Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: whole.payload[2..<whole.payload.count].toArray()))
+    await gate.waitedAt()
+    for _ in 0..<3 {
+        try! await clock.waitForSleepers()
+        await clock.advance(by: .seconds(300))
+    }
+
+    gate.open()
+    expect((await raw.response(1))?.1 == "ok")
+    raw.close()
+    await running.stop()
+}

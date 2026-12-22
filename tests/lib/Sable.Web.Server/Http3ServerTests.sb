@@ -977,6 +977,52 @@ fn aBodyIsHeldToTheLengthARequestDeclaresOverHttp3(_ length: String, _ parts: In
     expect(got == (whole ? "5" : length == "5" || length == "0" ? "failed" : none), "\(got:?)")
 }
 
+// A head begun and not finished in time has its stream reset, and nothing
+// else on the connection.
+@test(arguments: ["a frame's type", "a frame cut short"], timeout: .seconds(60))
+fn aHeadThatDoesNotEndInTimeHasItsStreamResetOverHttp3(_ what: String) async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    let gate = Gate()
+    var options = http3Options(pki, .http3Only)
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let other = try await quic.openStream(bidirectional: true)
+    try await other.write(http3Head("GET", "/"))
+    other.finishWriting()
+    await gate.waitedAt()
+    let slow = try await quic.openStream(bidirectional: true)
+    let head = http3Head("GET", "/")
+    try await slow.write(what == "a frame's type" ? head[0..<1] : head[0..<head.count - 1])
+    let reset = Atomic(false)
+    let waiting = Task.spawn {
+        _ = try? await slow.readAll()
+        reset.store(true)
+    }
+
+    await advance(clock, until: { reset.load() })
+    await waiting.value
+    if case .StreamAborted(let code)? = slow.error {
+        expect(code == Http3ErrorCode.excessiveLoad.code)
+    } else {
+        expect(false, "\(slow.error:?)")
+    }
+
+    gate.open()
+    let frames = Http3FrameReader(other)
+    expect(try await frames.next()?.type == Http3Frame.headers)
+    expect(try await frames.next()?.payload == "ok".utf8Bytes())
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
 // A client that gives a request up cancels its handler, which neither reads
 // nor writes meanwhile: by RESET_STREAM, by STOP_SENDING, and by closing the
 // connection.

@@ -5345,7 +5345,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
 - **Time.** All the server knows of time is the clock it is given (a test's
   `TestClock`). A heartbeat each second of it closes connections past their
   deadline — a keep-alive's wait, a head's coming, a TLS handshake — and
-  keeps the `Date` field. It also finds the clients that are too slow: a
+  keeps the `Date` field. A head has its time (`requestHeadersTimeout`)
+  over every version, whatever other requests the connection has: one of
+  HTTP/2, whose frames nothing may come among, closes the connection, and
+  one of HTTP/3 has its stream reset. It also finds the clients that are too slow: a
   body that comes slower than `minRequestBodyDataRate`, a response taken
   slower than `minResponseDataRate`, each once its grace has passed. Only
   the time a read or a write waits for the client counts, so neither a

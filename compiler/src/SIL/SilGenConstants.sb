@@ -380,7 +380,9 @@ extension SilGen {
             }
         }
 
-        evaluation.interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
+        let interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
+        interpreter.isCompileTime = true
+        evaluation.interpreter = interpreter
 
         for constant in constants {
             ensureEvaluated(constant.field)
@@ -516,8 +518,56 @@ extension SilGen {
             return
         }
 
-        evaluation.table.values[field] = interpreter.globalValue(global.name) ?? .Nothing
+        let value = interpreter.globalValue(global.name) ?? .Nothing
+        evaluation.table.values[field] = lower(field.type).map({ SilGen.holdsHashes(value, $0) }) ?? false ? .Opaque : value
     }
+
+    /// Whether the value holds a dictionary that has entries. Where they are
+    /// in its table depends on the hash seed, which a program draws as it
+    /// starts: so no literal can say one, and the constant is computed again
+    /// as the program starts, with the program's seed (#1609).
+    static fn holdsHashes(_ value: ComputedValue, _ type: SilType) -> Bool {
+        match value {
+            case .Parts(let parts) => {
+                if let structType = type as? StructType {
+                    if structType.name.hasPrefix("Sable.Core.Dictionary$of$") {
+                        return SilGen.elementsIn(value) > 0
+                    }
+
+                    return parts.count == structType.fields.count && (0..<parts.count).contains(where: { SilGen.holdsHashes(parts[$0], structType.fields[$0].type) })
+                }
+
+                if let tuple = type as? TupleType {
+                    return parts.count == tuple.elements.count && (0..<parts.count).contains(where: { SilGen.holdsHashes(parts[$0], tuple.elements[$0]) })
+                }
+
+                if let fixed = type as? FixedArrayType {
+                    return parts.contains(where: { SilGen.holdsHashes($0, fixed.element) })
+                }
+
+                return false
+            }
+            case .Elements(let elements) => {
+                guard let arrayType = type as? ArrayType, SilGen.mayHoldHashes(arrayType.element) else {
+                    return false
+                }
+
+                return elements.contains(where: { SilGen.holdsHashes($0, arrayType.element) })
+            }
+            case .Case(let index, let payload) => {
+                guard let enumType = type as? EnumType, index < enumType.cases.count, let payloadType = enumType.cases[index].payload else {
+                    return false
+                }
+
+                return SilGen.holdsHashes(payload, payloadType)
+            }
+            default => return false
+        }
+    }
+
+    /// Whether a value of the type has parts to look into: a constant
+    /// array of a great many numbers has none.
+    static fn mayHoldHashes(_ type: SilType) -> Bool => type is StructType || type is TupleType || type is FixedArrayType || type is ArrayType || type is EnumType
 
     fn modelOf(_ syntax: SyntaxNode) -> SemanticModel? {
         guard let tree = compilation.treeOf(syntax) else {
@@ -564,6 +614,16 @@ extension SilGen {
                 table.diagnostics.append((diagnostic: .error(.ERR_CompileError, site.site.span, said.trimmed()), tree: site.tree))
                 return false
             }
+        }
+
+        // What a constant function of the library asked, that the rules the
+        // binder holds code to (CompileTimeRules) could not see from its name.
+        if message.hasPrefix(SilInterpreter.askedSystem) {
+            table.diagnostics.append((
+                diagnostic: .error(.ERR_NotConstant, at.span, "\(what) cannot be computed while compiling: it \(message), and each build would differ"),
+                tree: tree,
+            ))
+            return false
         }
 
         // Arithmetic that overflows or divides by zero is what the binder's

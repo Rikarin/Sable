@@ -2445,7 +2445,9 @@ it moves to the heap. Inline arrays' elements are where the value is (docs/02
   system's secure random source as the runtime starts), so that keys chosen
   to collide in one run collide in no other; `SABLE_DETERMINISTIC_HASHING=1`
   fixes it, natively and in the interpreter alike, and `Hasher(seed:)` takes
-  one of the caller's. A word is mixed in with one 64×64→128-bit multiply
+  one of the caller's. A `const` that holds a dictionary with entries is
+  therefore built as the program starts, not written into it (#1609), and code
+  run while compiling may take no hash (S3220). A word is mixed in with one 64×64→128-bit multiply
   whose halves are folded together, under the seed (foldhash's
   construction, which Rust's hashbrown uses by default); a string's bytes
   are hashed the same way, sixteen to a multiply, in Sable

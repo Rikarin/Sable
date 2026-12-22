@@ -3148,7 +3148,11 @@ global read there, and an object in a global set as the program starts; its type
 literal, another constant, a call, or arithmetic on those. What a constant's
 value, a `const fn` or a `comptime` block calls must be a `const fn` or a
 `const init`, something the compiler wrote (a memberwise initialiser), or a member of
-`Sable.Core` that neither reads, writes nor waits (S3220). A trap while
+`Sable.Core` that neither reads, writes nor waits, and whose answer is the same
+in every run (S3220): not a random number of the system's, though one from a
+`SeededRandomNumberGenerator` is, nor `hashValue` or a `Hasher()`, whose seed is
+each run's own. A constant that holds a dictionary with entries is computed
+again as the program starts, since where they lie depends on that seed. A trap while
 computing one — overflow, division by zero, a loop past the step limit — is
 an error at compile time (S3201 for arithmetic, S3221 otherwise), and so is reaching `compileError("...")`
 (S3222). A `comptime` block, at the top level or in a body, runs once, while

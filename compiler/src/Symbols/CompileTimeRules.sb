@@ -162,6 +162,38 @@ public struct CompileTimeRules {
         return none
     }
 
+    /// Why what Sable.Core declares answers differently from one run to the
+    /// next, so that a build of the same source would too: it draws random
+    /// numbers of the system's, or hashes with the run's own seed. None for
+    /// the rest, and for one given a generator, or a seed, to use.
+    static fn variesOf(_ symbol: Symbol) -> String? {
+        if let field = symbol as? FieldSymbol {
+            return field.name == "hashValue" && CompileTimeRules.inCore(field) ? "whose hash differs from run to run" : none
+        }
+
+        guard let function = symbol as? FunctionSymbol, CompileTimeRules.inCore(function) else {
+            return none
+        }
+
+        if function.functionKind == .Initializer {
+            guard function.parameters.isEmpty, let made = function.containingSymbol as? NamedTypeSymbol else {
+                return none
+            }
+
+            match made.name {
+                case "SystemRandomNumberGenerator", "ThreadRandomNumberGenerator" => return "whose numbers differ from run to run"
+                case "Hasher"                                                     => return "whose seed differs from run to run unless it is given one"
+                default                                                           => return none
+            }
+        }
+
+        match function.name {
+            case "random", "randomElement", "randomElements", "shuffle", "shuffled", "sample", "timeOrdered" =>
+                return function.parameters.contains(where: { $0.name == "generator" }) ? none : "which is random unless it is given a generator with a seed"
+            default => return none
+        }
+    }
+
     static fn isConstant(_ field: FieldSymbol) -> Bool {
         return field.declaringSyntax.count == 1 && ConstDeclarationSyntax.cast(field.declaringSyntax[0]) != none
     }
@@ -208,6 +240,9 @@ struct CompileTimeWalker {
     mutating fn visit(_ node: BoundNode) {
         if atRunTime && CompileTimeWalker.mayDoMore(node) {
             report(node.syntax, "more than a value is made")
+        } else if !atRunTime, let used = CompileTimeWalker.usedBy(node), let why = CompileTimeRules.variesOf(used) {
+            let name = (used as? FunctionSymbol)?.functionKind == .Initializer ? used.containingSymbol?.name ?? used.name : used.name
+            report(node.syntax, "\(what) runs at compile time, so it cannot use '\(name)', \(why)")
         } else if let call = node as? BoundCall, !CompileTimeRules.mayCall(call.function) {
             if let effectName = CompileTimeRules.effectOf(call.function) {
                 report(call.syntax, "\(what) runs at compile time, so it cannot use '\(effectName)', which reads, writes or waits")
@@ -247,6 +282,23 @@ struct CompileTimeWalker {
         for child in node.children {
             visit(child)
         }
+    }
+
+    /// The function or computed property a node uses.
+    static fn usedBy(_ node: BoundNode) -> Symbol? {
+        if let call = node as? BoundCall {
+            return call.function
+        }
+
+        if let reference = node as? BoundFunctionReference {
+            return reference.function
+        }
+
+        if let access = node as? BoundFieldAccess, access.field.isComputed {
+            return access.field
+        }
+
+        return none
     }
 
     /// Of what the rules of code run in the compiler let by, or see only as

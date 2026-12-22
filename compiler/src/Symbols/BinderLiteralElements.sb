@@ -11,11 +11,51 @@ import Compiler.Syntax
 import Sable.Syntax
 
 extension Binder {
+    /// An element of a literal, bound. What a literal holds is bound once
+    /// each and searched for nothing, however many elements there are, so
+    /// the statement's budget (S3038) is not spent on it: on none that is
+    /// itself written as data, and on one of a type already known only while
+    /// it is bound, unless this is a question asked of each overload (#1390).
+    fn bindElement(_ element: ExpressionSyntax, _ expected: TypeSymbol?) -> BoundExpression {
+        let before = steps
+        let bound = bindExpression(element, expectedType: expected)
+        if !budgetSpent && (Binder.isWrittenData(element.node) || expected != none && !diagnosticBag.isSuppressed) {
+            steps = before
+        }
+
+        return bound
+    }
+
+    /// A literal, a name or a member's, or a literal of those.
+    static fn isWrittenData(_ node: SyntaxNode) -> Bool {
+        if LiteralExpressionSyntax.cast(node) != none || Binder.isDottedName(node) || ImplicitMemberAccessExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        if let signed = PrefixUnaryExpressionSyntax.cast(node) {
+            return LiteralExpressionSyntax.cast(signed.operand.node) != none
+        }
+
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.allSatisfy({ Binder.isWrittenData($0.node) })
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            return dictionary.entries.allSatisfy({ Binder.isWrittenData($0.key.node) && Binder.isWrittenData($0.value.node) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.allSatisfy({ Binder.isWrittenData($0.expression.node) })
+        }
+
+        return false
+    }
+
     /// A dictionary literal's keys or its values, bound to the type its
     /// context gives them, or else to one that fits them all.
     fn bindColumn(_ written: ExpressionSyntax[], _ expected: TypeSymbol?) -> (parts: BoundExpression[], type: TypeSymbol)? {
         if let known = expected {
-            return (parts: written.map { convert(bindExpression($0, expectedType: known), known, $0.node) }, type: known)
+            return (parts: written.map { convert(bindElement($0, known), known, $0.node) }, type: known)
         }
 
         if written.isEmpty {
@@ -25,11 +65,11 @@ extension Binder {
         // The first that has a type of its own says what the others are of,
         // as '.High' after a 'Level.Low'.
         let first = written.firstIndex(where: { !Binder.takesOthersType($0) && !Binder.isNoneSyntax($0) }) ?? 0
-        let leading = bindExpression(written[first], expectedType: none)
+        let leading = bindElement(written[first], none)
         let others = leading.type.isError || Binder.isUntypedNone(leading) ? none : leading.type
         var parts: BoundExpression[] = []
         for i in 0..<written.count {
-            parts.append(i == first ? leading : bindExpression(written[i], expectedType: others))
+            parts.append(i == first ? leading : bindElement(written[i], others))
         }
 
         agreeOnNumbers(&parts)

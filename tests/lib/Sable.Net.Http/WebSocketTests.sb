@@ -660,3 +660,38 @@ fn aHandshakeWithAFieldThatIsNotOneIsNotWritten() async {
     await pipe.writer.complete()
     expect(try! await pipe.reader.read(upTo: 100).isEmpty)
 }
+
+/// A server's end of a WebSocket that reads the bytes from memory, and the
+/// frames it writes.
+fn reading(_ bytes: U8[], maxMessageSize: Int) async -> (WebSocket, Pipe) {
+    let input = Pipe(pauseWriterThreshold: 1 << 24)
+    try! await input.writer.write(bytes)
+    await input.writer.complete()
+    let output = Pipe(pauseWriterThreshold: 1 << 24)
+    return (.over(input.reader, writer: output.writer, WebSocket.agree(HttpHeaders()), maxMessageSize: maxMessageSize), output)
+}
+
+/// A client's frame's head: FIN or not, the opcode, a length of eight bytes
+/// and a mask of zeros.
+fn longHead(_ first: Int, _ length: Int) -> U8[] {
+    var head = [U8(first), 0xFF]
+    var shift = 56
+    while shift >= 0 {
+        head.append(U8(length >> shift & 0xFF))
+        shift -= 8
+    }
+
+    head.append(contentsOf: [0, 0, 0, 0])
+    return head
+}
+
+// RFC 6455 §5.2: a frame's length is up to 2^63-1, which is a claim, and no
+// room is made for it before its payload comes.
+@test
+fn aFramesClaimedLengthIsNotMadeRoomFor() async throws {
+    var bytes = longHead(0x82, 4_000_000_000_000)
+    bytes.append(contentsOf: [1, 2, 3])
+    let (socket, _) = await reading(bytes, maxMessageSize: .max)
+    await expectThrows { _ = try await socket.receive() }
+    expect(socket.closeStatus == .abnormalClosure)
+}

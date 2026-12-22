@@ -546,3 +546,57 @@ fn trailersThatWouldSplitTheResponseCutItShort() async throws {
     raw2.close()
     await running.stop()
 }
+
+// RFC 9110 §8.6: a Content-Length is what the client claims. One past the
+// limit is refused, and one within it, or with no limit, is made no room for
+// before its bytes come: any of these ended the process.
+@test(arguments: ["/bytes", "/text", "/json", "/read"])
+fn aClaimedLengthIsRefusedBeforeAnyRoomIsMadeForIt(_ path: String) async {
+    let running = await start { request in
+        match request.path {
+            case "/bytes" => { _ = try await request.body.bytes() }
+            case "/text"  => { _ = try await request.body.text() }
+            case "/json"  => { _ = try await request.body.json(Int[].self) }
+            case "/read"  => { _ = try await request.body.read(upTo: 10) }
+            default       => { }
+        }
+
+        return text("ok")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST \(path) HTTP/1.1\r\nHost: a\r\nContent-Length: 4000000000000\r\n\r\nx")
+    let refused = await raw.response()
+    expect(refused?.0.status.code == 413 && refused?.0.headers?["Connection"] == "close")
+    raw.close()
+    let raw2 = await RawHttp2.connect(running.port)
+    await raw2.send(raw2.headers(1, [":method", "POST", ":scheme", "http", ":path", path, ":authority", "a", "content-length", "4000000000000"], end: false))
+    await raw2.send(Http2Frame(.data, streamId: 1, payload: [120]))
+    expect((await raw2.response(1))?.0[":status"] == "413")
+    await raw2.send(raw2.get(3))
+    expect((await raw2.response(3))?.1 == "ok")
+    raw2.close()
+    await running.stop()
+}
+
+@test
+fn aClaimedLengthOfNoLimitIsMadeRoomForAsItComes() async {
+    var options = HttpServerOptions()
+    options.limits.maxRequestBodySize = none
+    let running = await start(options) { request in text("read \((try await request.body.bytes()).count)") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4000000000000\r\n\r\nx")
+    raw.stream.finishWriting()
+    // The body is broken off: whatever the answer, the server goes on.
+    _ = await raw.response()
+    raw.close()
+    let raw2 = await RawHttp2.connect(running.port)
+    await raw2.send(raw2.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "4000000000000"], end: false))
+    await raw2.send(Http2Frame(.data, streamId: 1, payload: [120]))
+    await raw2.send(.rstStream(1, .cancel))
+    await raw2.send(raw2.headers(3, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "3"], end: false))
+    await raw2.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 3, payload: [1, 2, 3]))
+    expect((await raw2.response(3))?.1 == "read 3")
+    raw2.close()
+    await running.stop()
+}

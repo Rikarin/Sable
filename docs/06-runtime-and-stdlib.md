@@ -5239,9 +5239,17 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   encoded in it ("..%2Fx").
 - **Time.** All the server knows of time is the clock it is given (a test's
   `TestClock`). A heartbeat each second of it closes connections past their
-  deadline — a keep-alive's wait, a head's coming, a TLS handshake — or
-  whose body comes slower than `minRequestBodyDataRate` once its grace has
-  passed, and keeps the `Date` field.
+  deadline — a keep-alive's wait, a head's coming, a TLS handshake — and
+  keeps the `Date` field. It also finds the clients that are too slow: a
+  body that comes slower than `minRequestBodyDataRate`, a response taken
+  slower than `minResponseDataRate`, each once its grace has passed. Only
+  the time a read or a write waits for the client counts, so neither a
+  handler's own work nor a stream of events with none to send does. Over
+  HTTP/1.1 such a connection is closed; over HTTP/2 and HTTP/3 the stream is
+  reset (`ENHANCE_YOUR_CALM`, `H3_EXCESSIVE_LOAD`) and the others go on, but
+  a client that takes nothing at all of an HTTP/2 connection has it closed.
+  A handler sets another rate, or none, for its own request
+  (`minBodyDataRate`, `minResponseDataRate`).
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once

@@ -57,6 +57,10 @@ final class Http1ServerConnection: ServerConnection {
         aborted.cancel()
     }
 
+    fn endSlow(_ streams: Int[]) {
+        close()
+    }
+
     fn drain() {
         let idle = flags.withLock { all in
             all.draining = true
@@ -239,7 +243,7 @@ final class Http1ServerConnection: ServerConnection {
             return false
         }
 
-        let state = BodyState(limit: limits.maxRequestBodySize, rate: limits.minRequestBodyDataRate)
+        let state = BodyState(limit: limits.maxRequestBodySize, rate: limits.minRequestBodyDataRate, responseRate: limits.minResponseDataRate)
         if case .Length(let length) = framing {
             state.declared = length
         }
@@ -254,13 +258,11 @@ final class Http1ServerConnection: ServerConnection {
             end.finished = finished
         })
 
-        let timer = self.timer
-        let body = RequestBodyReader(inner, state, progress: { count, ended in timer.bodyRead(count, ended: ended) })
+        let body = RequestBodyReader(inner, state, timer)
         let expects = head.version == .Http11 && head.headers.contains("Expect")
-        let transport = self.transport
-        body.beforeFirst = {
-            timer.bodyStarted(rate: state.rate)
-            if expects {
+        if expects {
+            let transport = self.transport
+            body.beforeFirst = {
                 end.continueSent = true
                 try await transport.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
             }
@@ -278,6 +280,7 @@ final class Http1ServerConnection: ServerConnection {
             head.method, target: head.target, headers: head.headers, body: outer, bodyState: state, version: head.version,
             scheme: info.isSecure ? "https" : "http", authority: head.headers["Host"] ?? "", connection: info, aborted: aborted.token)
         let response = await server.respond(to: request)
+        transport.writeRate = state.responseRate
         // The upgrader is let go of here: what it captures (a handler's
         // context) holds the request, which would hold it.
         let upgrader = request.upgrader
@@ -314,7 +317,6 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        timer.bodyRead(0, ended: true)
         return keep
     }
 
@@ -423,7 +425,7 @@ final class Http1ServerConnection: ServerConnection {
             if let (file, offset, count) = body.fileRegion {
                 if let tcp = transport.plainTcp {
                     try await transport.write(bytes)
-                    let sent = try await tcp.sendFile(file, offset: offset, count: count)
+                    let sent = try await transport.sendFile(file, over: tcp, offset: offset, count: count)
                     body.close()
                     if sent < count {
                         throw .UnexpectedEof

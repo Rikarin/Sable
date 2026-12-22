@@ -717,3 +717,70 @@ fn dotSegmentsAreRemovedOverEveryVersion(_ target: String) async throws {
     raw2.close()
     await cleartext.stop()
 }
+
+/// A request's HEADERS frame, of the method and path.
+fn http3Head(_ method: String, _ path: String) -> U8[] {
+    var fields = HttpHeaders()
+    fields.add(":method", method)
+    fields.add(":scheme", "https")
+    fields.add(":authority", "localhost")
+    fields.add(":path", path)
+    var encoder = QpackEncoder()
+    return Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded()
+}
+
+// A client that takes nothing of its response, or sends nothing of its
+// body, has that stream reset with H3_EXCESSIVE_LOAD (RFC 9114 §8.1), and
+// the connection goes on. QUIC keeps its own time, not the test clock's.
+@test(arguments: ["/endless", "/read"])
+fn aSlowClientHasItsStreamResetOverHttp3(_ path: String) async throws {
+    let pki = TestPki()
+    let clock = TestClock()
+    let ended = Atomic(false)
+    let (gate, cut) = (Gate(), Gate())
+    var options = http3Options(pki, .http3Only)
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { request in
+        if request.path == "/endless" {
+            gate.arrive()
+            return HttpResponse(.ok, body: HttpBody(stream: Endless(ended)))
+        }
+
+        if request.path == "/read" {
+            gate.arrive()
+            do {
+                _ = try await request.body.bytes()
+            } catch {
+                cut.arrive()
+            }
+        }
+
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let slow = try await quic.openStream(bidirectional: true)
+    try await slow.write(http3Head(path == "/read" ? "POST" : "GET", path))
+    await gate.waitedAt()
+    if path == "/read" {
+        // Less than would end the connection for a stream that waits on
+        // after its reset.
+        try! await clock.waitForSleepers()
+        await clock.advance(by: .seconds(8))
+        await cut.waitedAt()
+    } else {
+        await advance(clock, until: { ended.load() })
+    }
+
+    expect((try? await slow.readAll()) == none)
+    let other = try await quic.openStream(bidirectional: true)
+    try await other.write(http3Head("GET", "/"))
+    other.finishWriting()
+    let reader = Http3FrameReader(other)
+    expect(try await reader.next()?.type == Http3Frame.headers)
+    expect(try await reader.next()?.payload == "ok".utf8Bytes())
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}

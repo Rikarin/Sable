@@ -32,6 +32,9 @@ struct ServerStream {
     /// How many more bytes of DATA the client may send on it.
     var receiveWindow: Int
 
+    /// The fewest bytes a second the client must take its response at.
+    var responseRate: Int?
+
     /// The length the request declared, and how much of it came.
     var declared: Int? = none
     var received: Int = 0
@@ -59,6 +62,11 @@ struct Http2ServerState {
     var lastStreamId: Int = 0
     var sendWindow: Int = 65535
     var receiveWindow: Int
+
+    /// Whether the client has not the window of one more frame of 16 KiB,
+    /// for what the handlers have not read: what a body waits for is then
+    /// not the client.
+    var isShut: Bool = false
     var peer: Http2Settings = Http2Settings()
 
     /// The last stream taken, once GOAWAY was sent.
@@ -140,6 +148,22 @@ final class Http2ServerConnection: ServerConnection {
 
     fn close() {
         fail(.Io(.Cancelled))
+    }
+
+    /// Each stream reset with ENHANCE_YOUR_CALM, the others going on; 0 is
+    /// the connection, which has taken nothing it is sent.
+    fn endSlow(_ streams: Int[]) {
+        if streams.contains(0) {
+            close()
+            return
+        }
+
+        let connection = self
+        unsafe {
+            for id in streams {
+                _ = Task.detached { try? await connection.reset(id, .enhanceYourCalm) }
+            }
+        }
     }
 
     fn drain() {
@@ -435,6 +459,12 @@ final class Http2ServerConnection: ServerConnection {
                 throw .Protocol(.flowControlError, "DATA past the connection's window")
             }
 
+            timer.received(length)
+            if !all.isShut && all.receiveWindow < 16384 {
+                all.isShut = true
+                timer.shut(true)
+            }
+
             guard var stream = all.streams[id] else {
                 if id > all.lastStreamId {
                     throw .Protocol(.protocolError, "DATA on idle stream \(id)")
@@ -508,6 +538,10 @@ final class Http2ServerConnection: ServerConnection {
                 forConnection = all.uncredited
                 all.receiveWindow += forConnection
                 all.uncredited = 0
+                if all.isShut && all.receiveWindow >= 16384 {
+                    all.isShut = false
+                    timer.shut(false)
+                }
             }
 
             var forStream = 0
@@ -644,8 +678,14 @@ final class Http2ServerConnection: ServerConnection {
 
         let abort = CancellationTokenSource()
         let streamWindow = limits.http2StreamWindow
+        let responseRate = limits.minResponseDataRate
+        if !end {
+            timer.bodyBegins(id)
+        }
+
         state.withLock { all in
-            var stream = ServerStream(events: events, abort: abort, sendWindow: all.peer.initialWindowSize, receiveWindow: streamWindow)
+            var stream = ServerStream(
+                events: events, abort: abort, sendWindow: all.peer.initialWindowSize, receiveWindow: streamWindow, responseRate: responseRate)
             stream.declared = declared
             stream.remoteClosed = end
             all.streams[id] = stream
@@ -798,21 +838,13 @@ final class Http2ServerConnection: ServerConnection {
         // A tunnel's bytes (an extended CONNECT's: a WebSocket's) are no
         // body of a size, and come when they come.
         let tunnel = fields.connectProtocol != none
-        let bodyState = BodyState(limit: tunnel ? none : limits.maxRequestBodySize, rate: tunnel ? none : limits.minRequestBodyDataRate)
+        let bodyState = BodyState(
+            limit: tunnel ? none : limits.maxRequestBodySize, rate: tunnel ? none : limits.minRequestBodyDataRate,
+            responseRate: limits.minResponseDataRate)
         bodyState.declared = declared
-        let timer = self.timer
         let length = ended ? 0 : declared
         let stream = Http2RequestStream(self, id, events, ended: ended)
-        let body = RequestBodyReader(HttpBody(stream: stream, length: length), bodyState, progress: { count, end in
-            if !tunnel {
-                timer.bodyRead(count, ended: end)
-            }
-        })
-
-        if !tunnel {
-            body.beforeFirst = { timer.bodyStarted(rate: bodyState.rate) }
-        }
-
+        let body = RequestBodyReader(HttpBody(stream: stream, length: length), bodyState, tunnel ? none : timer, id: id, counts: false)
         let outer = HttpBody(stream: body, length: length, contentType: fields.headers["content-type"])
         body.outer = outer
         stream.trailersTo = outer
@@ -821,6 +853,12 @@ final class Http2ServerConnection: ServerConnection {
             authority: fields.authority, connection: info, aborted: abort.token)
         request.connectProtocol = fields.connectProtocol
         let response = await server.respond(to: request)
+        if bodyState.responseRate != limits.minResponseDataRate {
+            state.withLock { all in
+                _ = all.streams.modify(id) { $0.responseRate = bodyState.responseRate }
+            }
+        }
+
         do {
             if response.status == .switchingProtocols {
                 response.body.close()
@@ -832,7 +870,7 @@ final class Http2ServerConnection: ServerConnection {
             response.body.close()
         }
 
-        timer.bodyRead(0, ended: true)
+        timer.forget(id)
         await finish(id)
     }
 
@@ -1080,7 +1118,7 @@ final class Http2ServerConnection: ServerConnection {
 
         var at = 0
         while at < bytes.count {
-            let granted = try await reserve(id, bytes.count - at)
+            let granted = try await reserve(id, bytes.count - at, of: bytes.count)
             if granted == 0 {
                 return false
             }
@@ -1090,13 +1128,15 @@ final class Http2ServerConnection: ServerConnection {
             at += granted
         }
 
+        timer.sendDone(id)
         return true
     }
 
     /// Up to so many bytes of window taken from the stream's and the
     /// connection's, waiting while either is shut; none if the stream is
-    /// gone.
-    fn reserve(_ id: Int, _ wanted: Int) async throws(HttpError) -> Int {
+    /// gone. The waits for the bytes they are of, 'total', are timed as one:
+    /// a window opened a byte at a time does not begin the time again.
+    fn reserve(_ id: Int, _ wanted: Int, of total: Int) async throws(HttpError) -> Int {
         while true {
             let waiter = Oneshot<Bool>()
             let granted = try state.withLock { (all: inout Http2ServerState) throws(HttpError) in
@@ -1113,9 +1153,11 @@ final class Http2ServerConnection: ServerConnection {
                 most = most < stream.sendWindow ? most : stream.sendWindow
                 if most <= 0 {
                     all.waiters.append(waiter)
+                    timer.sendWaits(id, total, rate: stream.responseRate, inTurn: stream.sendWindow > 0)
                     return -1
                 }
 
+                timer.sent(most)
                 all.sendWindow -= most
                 stream.sendWindow -= most
                 all.streams[id] = stream
@@ -1127,6 +1169,7 @@ final class Http2ServerConnection: ServerConnection {
             }
 
             _ = await waiter.receive()
+            timer.sendWent(id)
         }
     }
 

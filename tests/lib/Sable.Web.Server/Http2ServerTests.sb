@@ -589,3 +589,106 @@ fn nothingPastABodysLengthIsSent(_ length: Int, _ count: Int, _ byField: Bool) a
     raw.close()
     await running.stop()
 }
+
+@test
+fn aHandlerThatWorksLongAfterTheBodyIsAnswered() async {
+    let clock = TestClock()
+    let gate = Gate()
+    let running = await start(clock: clock) { request in
+        let first = try await request.body.read(upTo: 100)
+        await gate.pass()
+        return text("\(first.count + (try await request.body.bytes()).count)")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "5"], end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "abcde".utf8Bytes()))
+    await gate.waitedAt()
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(600))
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: []))
+    gate.open()
+    expect((await raw.response(1))?.1 == "5")
+    raw.close()
+    await running.stop()
+}
+
+// The rate is each stream's: the end of another's body does not turn it
+// off, and the slow one alone is reset (RFC 9113 §7, ENHANCE_YOUR_CALM).
+@test
+fn aBodyThatComesTooSlowlyHasItsStreamReset() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let cut = Atomic(false)
+    let running = await start(options, clock: clock) { request in
+        do {
+            return text("read \((try await request.body.bytes()).count)")
+        } catch {
+            cut.store(true)
+            throw error
+        }
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let fields = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"]
+    await raw.send(raw.headers(1, fields, end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "ab".utf8Bytes()))
+    await raw.send(raw.headers(3, fields, end: false))
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 3, payload: "abc".utf8Bytes()))
+    expect((await raw.response(3))?.1 == "read 3")
+    await advance(clock, until: { cut.load() })
+    let (stream, code) = (await raw.reset())!
+    expect(stream == 1 && code == .enhanceYourCalm)
+    await raw.send(raw.get(5))
+    expect((await raw.response(5))?.1 == "read 0")
+    raw.close()
+    await running.stop()
+}
+
+// CVE-2019-9517, CVE-2019-9511: a client that never opens its window has
+// the stream reset, and one that opens the connection's goes on.
+@test
+fn aClientThatNeverOpensItsWindowHasItsStreamReset() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let gone = Atomic(false)
+    let running = await start(options, clock: clock) { request in
+        return request.path == "/endless" ? HttpResponse(.ok, body: HttpBody(stream: Endless(gone))) : text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1, "/endless"))
+    let head = (await raw.next(.headers))!
+    _ = try! raw.decoder.decode(head.headerBlock())
+    await advance(clock, until: { gone.load() })
+    let (stream, code) = (await raw.reset())!
+    expect(stream == 1 && code == .enhanceYourCalm)
+    await raw.send(Http2Frame(.windowUpdate, streamId: 0, payload: [0, 0, 0x40, 0]))
+    await raw.send(raw.get(3))
+    expect((await raw.response(3))?.1 == "ok")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aQuietEventStreamIsNotCutOffOverHttp2() async {
+    let clock = TestClock()
+    let pipe = Pipe()
+    let running = await start(clock: clock) { request in
+        return HttpResponse(.ok, body: HttpBody(stream: pipe.reader, contentType: "text/event-stream"))
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    try! await pipe.writer.write("data: 1\n\n".utf8Bytes())
+    expect((await raw.next(.data))?.payload == "data: 1\n\n".utf8Bytes())
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(3600))
+    try! await pipe.writer.write("data: 2\n\n".utf8Bytes())
+    expect((await raw.next(.data))?.payload == "data: 2\n\n".utf8Bytes())
+    await pipe.writer.complete()
+    raw.close()
+    await running.stop()
+}

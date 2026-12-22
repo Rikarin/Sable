@@ -30,6 +30,11 @@ protocol ServerConnection {
     /// Ended once the requests under way are answered: no others are
     /// taken.
     fn drain()
+
+    /// The client is too slow with what the streams of these numbers wait
+    /// for (ConnectionTimer): they are reset, or, where there are none or it
+    /// is the connection's, it is closed.
+    fn endSlow(_ streams: Int[])
 }
 
 /// A connection still in its TLS handshake, or not yet told its protocol.
@@ -45,6 +50,10 @@ final class PendingConnection: ServerConnection {
     }
 
     fn drain() {
+        raw.close()
+    }
+
+    fn endSlow(_ streams: Int[]) {
         raw.close()
     }
 }
@@ -65,6 +74,10 @@ final class PendingQuic: ServerConnection {
     }
 
     fn drain() {
+        close()
+    }
+
+    fn endSlow(_ streams: Int[]) {
         close()
     }
 }
@@ -489,7 +502,7 @@ public final class HttpServer: HostedService {
             connection.clientCertificates = tls!.peerCertificates
         }
 
-        let transport = ServerTransport(raw, tls)
+        let transport = ServerTransport(raw, tls, timer, writeRate: options.limits.minResponseDataRate)
         var http2 = false
         if tls != none {
             http2 = connection.applicationProtocol == "h2" || (!endpoint.protocols.http1 && connection.applicationProtocol == none)
@@ -548,9 +561,9 @@ public final class HttpServer: HostedService {
     }
 
     /// The heartbeat: each second, connections whose time is up closed,
-    /// and the Date field kept.
+    /// streams whose client is too slow reset, and the Date field kept.
     fn heartbeat() async {
-        let grace = options.limits.minRequestBodyDataRateGrace
+        let limits = options.limits
         while true {
             do {
                 try await sleep(.seconds(1))
@@ -560,20 +573,27 @@ public final class HttpServer: HostedService {
 
             let date = HttpDate.format(.now())
             let at = now()
-            let expired = state.withLock { all in
+            let (expired, slow) = state.withLock { all in
                 all.date = date
-                var each: (any ServerConnection)[] = []
+                var expired: (any ServerConnection)[] = []
+                var slow: (any ServerConnection, Int[])[] = []
                 for (_, entry) in all.connections {
-                    if entry.timer.isExpired(at: at, grace: grace) {
-                        each.append(entry.connection)
+                    match entry.timer.delay(at: at, limits) {
+                        case .None                 => { }
+                        case .Connection           => { expired.append(entry.connection) }
+                        case .Streams(let streams) => { slow.append((entry.connection, streams)) }
                     }
                 }
 
-                return each
+                return (expired, slow)
             }
 
             for connection in expired {
                 connection.close()
+            }
+
+            for (connection, streams) in slow {
+                connection.endSlow(streams)
             }
         }
     }

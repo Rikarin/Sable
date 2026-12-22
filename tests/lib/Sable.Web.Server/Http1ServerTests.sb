@@ -719,3 +719,95 @@ fn aPathHasNoDotSegments(_ target: String, _ path: String) {
     expect(request.path == path, request.path)
     expect(request.target == target)
 }
+
+// Only the time a read waits for the client counts against its rate, not
+// what the handler does with what came: a part of the body, or all of it.
+@test(arguments: ["abcde", "abc"])
+fn aHandlerThatWorksLongBetweenReadsIsAnswered(_ first: String) async {
+    let clock = TestClock()
+    let (gate, last) = (Gate(), Gate())
+    let running = await start(clock: clock) { request in
+        var all = try await request.body.read(upTo: 100)
+        while all.count < first.utf8Count {
+            all.append(contentsOf: try await request.body.read(upTo: 100))
+        }
+
+        await gate.pass()
+        all.append(contentsOf: try await request.body.bytes())
+        await last.pass()
+        return text(.fromUtf8Lossy(all))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n\(first)")
+    await gate.waitedAt()
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(600))
+    await raw.send("abcde".dropFirst(first.utf8Count).toString())
+    gate.open()
+    await last.waitedAt()
+    await clock.advance(by: .seconds(600))
+    last.open()
+    expect(await raw.response()?.1 == "abcde")
+    raw.close()
+    await running.stop()
+}
+
+// The slow read of CVE-2019-9511 and CVE-2019-9517, over HTTP/1.1, on by
+// default.
+@test
+fn aClientThatTakesNothingOfItsResponseHasItsConnectionClosed() async {
+    let clock = TestClock()
+    let gate = Gate()
+    let running = await start(clock: clock) { request in
+        gate.arrive()
+        return HttpResponse(.ok, body: HttpBody(stream: Endless()))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    await gate.waitedAt()
+    await advance(clock, until: { running.server.connectionCount == 0 })
+    raw.close()
+    await running.stop()
+}
+
+// Nothing waits for the client while there is nothing to send, and a
+// request may let its response be taken at any rate.
+@test
+fn aQuietEventStreamIsNotCutOff() async {
+    let clock = TestClock()
+    let pipe = Pipe()
+    let running = await start(clock: clock) { request in
+        return HttpResponse(.ok, body: HttpBody(stream: pipe.reader, contentType: "text/event-stream"))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    try! await pipe.writer.write("data: 1\n\n".utf8Bytes())
+    let head = try! await raw.reader.readResponseHead()
+    let body = raw.reader.body(try! Http1.responseFraming(head, method: .get))
+    expect(try! await body.read(upTo: 100) == "data: 1\n\n".utf8Bytes())
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(3600))
+    try! await pipe.writer.write("data: 2\n\n".utf8Bytes())
+    expect(try! await body.read(upTo: 100) == "data: 2\n\n".utf8Bytes())
+    await pipe.writer.complete()
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aRequestSetsTheRateItsResponseIsTakenAt() async throws {
+    let running = await start { request in
+        let before = request.minResponseDataRate
+        request.minResponseDataRate = none
+        return text("\(before ?? 0) \(request.minResponseDataRate ?? 0)")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()?.1 == "240 0")
+    raw.close()
+    await running.stop()
+}

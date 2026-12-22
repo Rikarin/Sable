@@ -1,22 +1,24 @@
 module Main
 
-// src/Sable.Driver/Packages/Installer.cs: 'sable install', a registry
-// package's binaries, built with the release profile and copied to
-// '$SABLE_HOME/bin', as 'cargo install' does. The package is built in a
-// directory of its own, which is removed afterwards, so the cache keeps
-// only sources. What is installed is recorded in
+// src/Sable.Driver/Packages/Installer.cs: 'sable install', a package's
+// binaries, built with the release profile and copied to
+// '$SABLE_HOME/bin', as 'cargo install' does. A registry's package is built
+// in a directory of its own, which is removed afterwards, so the cache keeps
+// only sources; one on disk ('--path') where 'sable build' builds it. What is installed is recorded in
 // '$SABLE_HOME/installed.json'.
 
 import Compiler.CodeGen
 import Sable.Collections
 import Sable.IO
 
-/// A package 'sable install' put in place: its version, and the binaries
-/// it installed.
+/// A package 'sable install' put in place: its version, the binaries it
+/// installed, and the directory it was built from, where that is on disk
+/// rather than a registry's package.
 struct InstalledPackage {
     let name: String
     let version: Version
     let binaries: String[]
+    var path: String? = none
 }
 
 struct Installer {
@@ -112,6 +114,48 @@ struct Installer {
             throw PackageError("could not build \(name) v\(entry.version)")
         }
 
+        return try Installer.place(InstalledPackage(name: name, version: entry.version, binaries: []), built, force, only: bin != none)
+    }
+
+    /// Installs the package in 'directory' as it is there, whatever its
+    /// manifest says of publishing: built with the release profile in its
+    /// own 'target/', with its workspace's lock file.
+    static fn installFrom(_ directory: String, _ bin: String?, _ force: Bool) throws(PackageError) -> InstalledPackage {
+        let full = NativeBuild.fullPath(directory)
+        if !ManifestFiles.exists(full) {
+            throw PackageError("there is no \(ManifestFiles.packageFile) in '\(directory)'")
+        }
+
+        let workspace = try Workspace.load(full)
+        guard let member = workspace.current else {
+            throw PackageError("'\(directory)' is a workspace, not a package: give the directory of the member to install")
+        }
+
+        if member.bins.isEmpty {
+            throw PackageError("\(member.name) has no binaries to install; it is a library")
+        }
+
+        if let wanted = bin, !member.bins.contains(where: { $0.name == wanted }) {
+            throw PackageError("no binary called '\(wanted)' in \(member.name)")
+        }
+
+        GlobalOptions.status("  Installing \(member.name) v\(member.version) (\(member.directory))")
+        var request = BuildRequest()
+        request.profile = "release"
+        request.packageNames = [member.name]
+        request.bin = bin
+        request.binariesOnly = true
+        guard let built = try PackageBuilder.build(workspace, request) else {
+            throw PackageError("could not build \(member.name) v\(member.version)")
+        }
+
+        return try Installer.place(InstalledPackage(name: member.name, version: member.version, binaries: [], path: member.directory), built, force, only: bin != none)
+    }
+
+    /// Copies the binaries built for 'given' where they are installed, and
+    /// records them as its; 'only' for one of its binaries, not all.
+    static fn place(_ given: InstalledPackage, _ built: BuiltBinary[], _ force: Bool, only: Bool) throws(PackageError) -> InstalledPackage {
+        let name = given.name
         let target = Installer.binDirectory()
         _ = try? Directory.create(target, recursive: true)
         let record = try Installer.load()
@@ -138,11 +182,33 @@ struct Installer {
             GlobalOptions.status("   Installed \(destination)")
         }
 
-        let pkg = InstalledPackage(name: name, version: entry.version, binaries: installed)
+        // What an earlier install of it put there: beside a binary installed
+        // alone it stays; one the package has no more goes.
+        for earlier in record.first(where: { $0.name == name })?.binaries ?? [] {
+            if installed.contains(earlier) {
+                continue
+            }
+
+            if only {
+                installed.append(earlier)
+            } else {
+                _ = try? File.remove(Path.join(target, earlier))
+            }
+        }
+
+        installed.sort()
+
+        let pkg = InstalledPackage(name: name, version: given.version, binaries: installed, path: given.path)
         var kept: InstalledPackage[] = []
         for other in record {
-            if other.name != name {
-                kept.append(other)
+            if other.name == name {
+                continue
+            }
+
+            // A binary replaced is the other package's no more.
+            let left = other.binaries.filter { !installed.contains($0) }
+            if !left.isEmpty {
+                kept.append(InstalledPackage(name: other.name, version: other.version, binaries: left, path: other.path))
             }
         }
 
@@ -214,7 +280,7 @@ struct Installer {
                 throw PackageError("\(path) is damaged")
             }
 
-            packages.append(InstalledPackage(name: name, version: version, binaries: binaries))
+            packages.append(InstalledPackage(name: name, version: version, binaries: binaries, path: ClangJson.string(value, "path")))
         }
 
         return packages
@@ -226,7 +292,12 @@ struct Installer {
         packages.sort(by: { $0.name < $1.name })
         var members: (String, ClangNode)[] = []
         for pkg in packages {
-            members.append((pkg.name, RegistryJson.object([("version", RegistryJson.string(pkg.version.toString())), ("binaries", RegistryJson.strings(pkg.binaries))])))
+            var fields = [("version", RegistryJson.string(pkg.version.toString())), ("binaries", RegistryJson.strings(pkg.binaries))]
+            if let path = pkg.path {
+                fields.append(("path", RegistryJson.string(path)))
+            }
+
+            members.append((pkg.name, RegistryJson.object(fields)))
         }
 
         let path = Installer.recordPath()

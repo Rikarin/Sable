@@ -30,7 +30,7 @@ sable publish [--dry-run]          publish to the registry
 sable search <query> [--json]      search the registry; --versions: a package's every version
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
-sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin
+sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin
 sable tool <run|list>              run or list the package's tools, built at their locked versions
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
 sable registry <serve|token>       run a network registry, issue its tokens
@@ -4175,6 +4175,18 @@ the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
 `install` (a package's binaries, built with the release profile, into
 `~/.sable/bin`), `uninstall`, `owner` and `cache list|prune|clean|warm` (§5.4,
 "The build cache") exist.
+
+`sable install --path <dir>` installs the package in that directory as it is
+there (#1422), whether or not its manifest lets it be published: it is built
+where `sable build --release` builds it, in its own workspace with that
+one's lock file, and installed as a registry's package is, `--bin` and
+`--force` among it. `$SABLE_HOME/installed.json` has the directory as its
+`path`, which `sable install --list` says; `uninstall` takes the package's
+name. A binary is recorded as its package's that installed it last: one
+replaced with `--force` is the other package's no more, one installed alone
+(`--bin`) joins those its package has there, and one the package no longer
+has is removed when it is installed whole. A workspace that is not itself a package is refused: a member is
+installed by its own directory.
 
 What a real deployment needs beyond this: TLS in front of the server (it
 speaks plain HTTP), a store that is backed up and served from more than one

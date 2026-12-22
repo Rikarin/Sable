@@ -1,0 +1,171 @@
+module Sable.Crypto.X509
+
+import Sable.Serialize.Asn1
+
+/// Where a certificate says there is a revocation list that is of it (RFC
+/// 5280 §4.2.1.13).
+///
+/// ```sable
+/// import Sable.Crypto
+///
+/// let key = Ed25519PrivateKey.generate().anyKey
+/// var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Test"))
+/// builder.crlDistributionPoints = [CrlDistributionPoint(uri: "http://crl.example/1.crl")]
+/// let point = try! builder.selfSigned(with: key).crlDistributionPoints[0]
+/// assert(point.uris == ["http://crl.example/1.crl"] && point.reasons == none && point.issuer.isEmpty)
+/// ```
+@derive(Equatable, Debug)
+public struct CrlDistributionPoint: Sendable {
+    /// Names of the point: any of them is where the list is. None if it has
+    /// a `relativeName`, or its issuer's name is enough.
+    public let names: GeneralName[]
+
+    /// What is put after the issuer's name to make the point's, if it is
+    /// named so; else nothing.
+    public let relativeName: NameAttribute[]
+
+    /// The reasons the list is of; none for every one.
+    public let reasons: RevocationReasons?
+
+    /// Who signs the list, if it is not who issued the certificate.
+    public let issuer: GeneralName[]
+
+    /// The point of these names, of which there is one at least, or one of
+    /// the issuer.
+    public init(names: GeneralName[:], reasons: RevocationReasons? = none, issuer: GeneralName[:] = []) {
+        precondition(!names.isEmpty || !issuer.isEmpty, "a distribution point with neither a name nor an issuer")
+        self.names = names.toArray()
+        relativeName = []
+        self.reasons = reasons
+        self.issuer = issuer.toArray()
+    }
+
+    /// The point at a URI.
+    public init(uri: String, reasons: RevocationReasons? = none) {
+        self.init(names: [.Uri(uri)], reasons: reasons)
+    }
+
+    init(reading reader: inout AsnReader) throws(AsnError) {
+        let at = reader.position
+        var sequence = try reader.readSequence()
+        (names, relativeName) = try CrlDistributionPoint.readName(&sequence)
+        reasons = sequence.isNext(.context(1)) ? try CrlDistributionPoint.readReasons(&sequence, .context(1)) : none
+        issuer = sequence.isNext(.context(2)) ? try GeneralName.readAll(&sequence, tag: .context(2)) : []
+        try sequence.finish()
+        if names.isEmpty && relativeName.isEmpty && issuer.isEmpty {
+            throw .Malformed(at: at, reason: "a distribution point with neither a name nor an issuer")
+        }
+    }
+
+    /// A DistributionPointName in its tag, if it is there: full names, or
+    /// one relative to the issuer.
+    static fn readName(_ reader: inout AsnReader) throws(AsnError) -> (GeneralName[], NameAttribute[]) {
+        if !reader.isNext(.context(0)) {
+            return ([], [])
+        }
+
+        var tagged = try reader.readExplicit(.context(0))
+        if tagged.isNext(.context(1)) {
+            var set = try tagged.readSetOf(tag: .context(1))
+            let relative = try DistinguishedName.readPart(&set)
+            try tagged.finish()
+            return ([], relative)
+        }
+
+        let names = try GeneralName.readAll(&tagged, tag: .context(0))
+        try tagged.finish()
+        return (names, [])
+    }
+
+    static fn readReasons(_ reader: inout AsnReader, _ tag: AsnTag) throws(AsnError) -> RevocationReasons {
+        let bits = try reader.readNamedBits(tag: tag)
+        var reasons: RevocationReasons = .None
+        var i = 1
+        let flags: RevocationReasons[] = [.KeyCompromise, .AuthorityCompromise, .AffiliationChanged, .Superseded, .CessationOfOperation, .CertificateHold, .PrivilegeWithdrawn, .AttributeAuthorityCompromise]
+        for flag in flags {
+            if bits.has(i) {
+                reasons = reasons | flag
+            }
+
+            i += 1
+        }
+
+        return reasons
+    }
+
+    /// CRLDistributionPoints: one or more.
+    static fn readAll(_ reader: inout AsnReader) throws(AsnError) -> CrlDistributionPoint[] {
+        var sequence = try reader.readSequence()
+        if sequence.isAtEnd {
+            throw .Malformed(at: reader.position, reason: "no distribution points")
+        }
+
+        var all: CrlDistributionPoint[] = []
+        while !sequence.isAtEnd {
+            all.append(try CrlDistributionPoint(reading: &sequence))
+        }
+
+        return all
+    }
+
+    static fn writeAll(_ all: CrlDistributionPoint[:], _ writer: AsnWriter) throws(AsnError) {
+        try writer.beginSequence()
+        for each in all {
+            try writer.beginSequence()
+            try writeName(each.names, each.relativeName, writer)
+            if let reasons = each.reasons {
+                try writer.writeNamedBits(flags: reasons as U64, tag: .context(1))
+            }
+
+            if !each.issuer.isEmpty {
+                try GeneralName.writeAll(each.issuer, writer, tag: .context(2))
+            }
+
+            try writer.endSequence()
+        }
+
+        try writer.endSequence()
+    }
+
+    static fn writeName(_ names: GeneralName[:], _ relative: NameAttribute[:], _ writer: AsnWriter) throws(AsnError) {
+        if names.isEmpty && relative.isEmpty {
+            return
+        }
+
+        try writer.beginExplicit(.context(0))
+        if names.isEmpty {
+            try writer.beginSetOf(tag: .context(1))
+            try DistinguishedName.writePart(relative, writer)
+            try writer.endSetOf()
+        } else {
+            try GeneralName.writeAll(names, writer, tag: .context(0))
+        }
+
+        try writer.endExplicit()
+    }
+
+    /// The URIs among the names.
+    public var uris: String[] {
+        get {
+            var uris: String[] = []
+            for name in names {
+                if case .Uri(let uri) = name {
+                    uris.append(uri)
+                }
+            }
+
+            return uris
+        }
+    }
+
+    /// Its names in full, of a certificate or a list of that issuer's.
+    static fn full(_ names: GeneralName[:], _ relative: NameAttribute[:], of issuer: DistinguishedName) -> GeneralName[] {
+        if relative.isEmpty {
+            return names.toArray()
+        }
+
+        var parts = issuer.parts
+        parts.append(relative.toArray())
+        return [.Directory(DistinguishedName(parts: parts))]
+    }
+}

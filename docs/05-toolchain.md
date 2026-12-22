@@ -3689,6 +3689,18 @@ Of a body edit, parsing fell from 0.37–0.59 s to 0.15–0.30 s (496 of the
 501 files are parsed from interfaces) and binding from 1.1–2.3 s to
 0.5–0.9 s. `IncrementalTests` counts the units each kind of edit compiles.
 
+*A member that is a library alone* is only type-checked by `sable build`,
+its files and its dependencies' as one program, and what that says is kept
+in `target/<profile>/cache/checked/<member>.json` by the text of those files
+and what they are parsed with, as `sable check` keeps its answers in
+`target/check/` (#1681). A build whose files are those of the last says the
+same again and parses, checks and lowers none of them; `-v` says it as `cache
+<member> check: hit`. Before, each build checked and lowered every such
+member: on the workspace above, unchanged, `sable build` took 16 min 20 s
+and takes 12.5 s (Windows, one run before and three after, on a machine
+several other builds were loading, so the times are rough; a first build is
+as long as before, 14–16 min).
+
 ### The library of a checkout: `SABLE_LIBRARY_SOURCE`
 
 A compiler carries its standard library and runtime, as `#embed` constants

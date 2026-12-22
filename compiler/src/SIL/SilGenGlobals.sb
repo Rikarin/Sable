@@ -55,7 +55,7 @@ extension SilGen {
                 // where its code names it.
                 if (!all || setUpOnFirstUse(field)) && !ownsOrWhole(tree) {
                     otherGlobals.insert(field)
-                    if all && !patch && !SilGen.isStandardLibraryMember(field) && ofAnotherPackage(field) {
+                    if all && !patch && !SilGen.isStandardLibraryMember(field) && ofAnotherPackage(field) && startShows(field, model) {
                         startedGlobals.append(field)
                     }
 
@@ -79,7 +79,7 @@ extension SilGen {
                             // first use too, as no other unit can tell it
                             // from a dependency's: it reaches them first as
                             // it loads, after its dependencies'.
-                            if library && !SilGen.isStandardLibraryMember(field) {
+                            if library && !SilGen.isStandardLibraryMember(field) && startShows(field, model) {
                                 startedGlobals.append(field)
                             }
                         }
@@ -92,6 +92,29 @@ extension SilGen {
                 }
             }
         }
+    }
+
+    /// Whether setting a global of a package up as the program starts, and
+    /// not when it is first reached, can be told (#1429): where making its
+    /// initial value may do anything but make it. One that cannot is not
+    /// reached by the program's start, so that one the program never
+    /// reaches is not in it, nor what only its initialiser reads, which may
+    /// be a whole embedded file.
+    fn startShows(_ field: FieldSymbol, _ model: SemanticModel) -> Bool {
+        guard let declaration = field.declarations.first else {
+            return true
+        }
+
+        // An embedded file's text is a literal: it need not be read to say so.
+        if SilGen.isEmbedded(field) {
+            return false
+        }
+
+        guard let initial = bodyModel(model, declaration).getFieldInitializer(field), !initial.hasError else {
+            return true
+        }
+
+        return !CompileTimeRules.onlyMakesAValue(initial)
     }
 
     /// A global's storage's name: its owner's, then its own.
@@ -320,15 +343,30 @@ extension SilGen {
     /// order would need of it (#769); the program's own units it reads as
     /// written (#522). Every unit decides the same from the declaration and
     /// the entry point's package, which a dependency's never is. A
-    /// package's is still made as the program starts, as the program's own
-    /// are (#1143): the unit the program starts in reaches each first
-    /// (startedGlobals); only the standard library's wait to be reached.
+    /// file embedded by the program's own package is set up so too
+    /// (isEmbedded). A package's is still made as the program starts, as
+    /// the program's own are (#1143): the unit the program starts in reaches
+    /// each first (startedGlobals), but for one whose initial value only
+    /// makes a value (startShows), which waits to be reached as the standard
+    /// library's do.
     fn setUpOnFirstUse(_ field: FieldSymbol) -> Bool {
         if lazyGlobals || evaluation != none || !field.hasInitializer || field.isConstant || field.exportName != none {
             return false
         }
 
-        return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field)
+        return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) || SilGen.isEmbedded(field)
+    }
+
+    /// Whether a global's initial value is an '#embed' and nothing else:
+    /// the program's own is set up on first use too, for a program that
+    /// never reaches it to be without the file (#1429).
+    static fn isEmbedded(_ field: FieldSymbol) -> Bool {
+        guard let declared = field.declarations.first, let written = FieldDeclarationSyntax.cast(declared)?.declarator.initializer?.value,
+            let builtin = BuiltinExpressionSyntax.cast(written.node) else {
+            return false
+        }
+
+        return builtin.nameToken.text == "embed"
     }
 
     /// Whether the symbol is declared in a module of the standard library,

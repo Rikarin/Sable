@@ -2052,7 +2052,16 @@ whole, which a note says, and `-v` why. A global of the standard library,
 or of a package other than the one holding the entry point, is set up by
 the initialiser its own unit lowers, which a read runs the first time it
 reaches it (#755, #769): a dependency's unit taken from the cache shows no
-body to order it by. The standard library's wait for that; a package's
+body to order it by. The standard library's wait for that, and so does one
+of a package whose initial value only makes a value
+(`CompileTimeRules.onlyMakesAValue`): a literal, an `#embed`, what `const`
+functions and Sable.Core's without effects make of them and of globals that
+do not change, with no object of the program's among it, whose deinit may
+do anything. When it is made cannot be told, and one the program never
+reaches is not in it, nor what its initialiser alone reads, such as the
+text of an embedded file (#1429): the linker drops an initialiser nothing
+calls. A global of the program's own that is an `#embed` and nothing else is
+set up so too. The rest of a package's
 are all reached as the program starts, by the unit holding the entry point,
 a package's after those of the packages whose modules it imports and before
 the program's own, in the order each package declares them, as the whole

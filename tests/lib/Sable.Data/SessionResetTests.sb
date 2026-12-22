@@ -1,0 +1,167 @@
+module SessionResetTests
+
+// What a DataSource (Sable.Data) does with the session of a connection it
+// lends again: the driver asked to reset it, when, and what comes of a
+// reset that fails, waits or is cancelled. Run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Concurrency
+import Sable.Data
+import Sable.Testing
+import Sable.Transactions
+
+fn source(_ driver: any DataDriver, _ maximumCount: Int = 1, validates: Bool = false) -> DataSource {
+    return DataSource(driver: driver, connectionString: ConnectionString(), options: PoolOptions(maximumCount: maximumCount, validatesOnRent: validates))
+}
+
+@test
+fn aUsedConnectionIsResetBeforeTheNextBorrowersFirstStatement() async throws {
+    let driver = TestDriver()
+    let pool = source(driver)
+    _ = try await pool.execute("SET search_path TO elsewhere")
+    expect(driver.log == ["connect", "SET search_path TO elsewhere"])
+    _ = try await pool.execute("SELECT 1")
+    expect(driver.log == ["connect", "SET search_path TO elsewhere", "reset", "SELECT 1"])
+}
+
+@test
+fn whatWasDoneBySqlDoesNotReachTheNextBorrower() async throws {
+    let pool = source(SessionDriver())
+    try await pool.withConnection { connection in
+        _ = try await connection.execute("SET search_path TO elsewhere")
+        _ = try await connection.execute("BEGIN")
+        expect(try await connection.query(String.self, "SHOW session") == ["SET search_path TO elsewhere", "BEGIN"])
+    }
+
+    expect(pool.idleCount == 1)
+    expect(try await pool.query(String.self, "SHOW session") == [])
+}
+
+@test
+fn aDriverWithoutAResetLendsTheSessionAsItWasLeft() async throws {
+    let driver = PlainDriver()
+    let pool = source(driver)
+    _ = try await pool.execute("BEGIN")
+    _ = try await pool.execute("SELECT 1")
+    expect(driver.written == ["BEGIN", "SELECT 1"] && pool.count == 1)
+}
+
+@test
+fn aConnectionThatRanNothingIsNotReset() async throws {
+    let driver = TestDriver()
+    let pool = source(driver)
+    try await pool.withConnection { connection in expect(connection.isOpen) }
+    try await pool.withConnection { connection in expect(connection.isOpen) }
+    _ = try await pool.execute("SELECT 1")
+    try await pool.withConnection { connection in expect(connection.isOpen) }
+
+    // Reset for the borrower before, who ran nothing: as it was opened.
+    _ = try await pool.execute("SELECT 2")
+    expect(driver.log == ["connect", "SELECT 1", "reset", "SELECT 2"])
+}
+
+@test
+fn whatWasLetGoOfIsSettledBeforeTheResetAndThePingComesAfter() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n FROM numbers", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    let pool = source(driver, validates: true)
+    try await pool.withConnection { connection in
+        let statement = try await connection.prepare("SELECT 1")
+        _ = try await statement.execute()
+        let rows = try await connection.query("SELECT n FROM numbers")
+        _ = try await rows.next()
+    }
+
+    _ = try await pool.execute("SELECT 2")
+    expect(driver.log == ["connect", "prepare SELECT 1", "run SELECT 1", "SELECT n FROM numbers", "unprepare SELECT 1", "reset", "ping", "SELECT 2"])
+}
+
+@test
+fn aRefusedResetDropsTheConnectionAndAnotherIsLent() async throws {
+    let driver = TestDriver()
+    driver.fail("RESET", DataError(.Other, "not this one"))
+    let pool = source(driver)
+    _ = try await pool.execute("SET x")
+    expect(try await pool.execute("SELECT 1") == 0)
+    expect(driver.log == ["connect", "SET x", "reset", "connect", "SELECT 1"])
+    expect(driver.openCount == 1 && pool.count == 1)
+}
+
+@test
+fn aSlowResetHoldsUpOnlyItsOwnBorrower() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, 2)
+    var first: AsyncLease<Connection>? = try await pool.open()
+    var _second: AsyncLease<Connection>? = try await pool.open()
+    _ = try await first!.value.execute("SET x")
+    driver.hold("RESET")
+    let slow = Task.spawn { try! await pool.execute("SELECT slow") }
+    await Task.settle()
+    let quick = Task.spawn { try! await pool.execute("SELECT quick") }
+    await Task.settle()
+    expect(pool.waitingCount == 2)
+    first = none
+    await driver.reached("RESET")
+
+    // The second connection ran nothing, so it goes to the next as it is.
+    _second = none
+    expect(await quick.value == 0)
+    expect(!driver.log.contains("SELECT slow"))
+    driver.release("RESET")
+    expect(await slow.value == 0)
+    expect(driver.connectCount == 2)
+}
+
+@test
+fn aBorrowerWhoseConnectionIsRefusedKeepsItsTurn() async throws {
+    let driver = TestDriver()
+    driver.fail("RESET", DataError(.Other, "not this one"))
+    let pool = source(driver)
+    var lease: AsyncLease<Connection>? = try await pool.open()
+    _ = try await lease!.value.execute("SET x")
+    let first = Task.spawn { try! await pool.execute("SELECT first") }
+    await Task.settle()
+    let second = Task.spawn { try! await pool.execute("SELECT second") }
+    await Task.settle()
+    lease = none
+    expect(await first.value == 0)
+    expect(await second.value == 0)
+    expect(driver.log == ["connect", "SET x", "reset", "connect", "SELECT first", "reset", "connect", "SELECT second"])
+}
+
+@test
+fn cancellingTheBorrowerStopsTheResetAndDropsTheConnection() async throws {
+    let driver = TestDriver()
+    let pool = source(driver)
+    _ = try await pool.execute("SET x")
+    driver.hold("RESET")
+    let borrower = Task.spawn {
+        do {
+            _ = try await pool.execute("SELECT 1")
+            return false
+        } catch {
+            return error is CancellationError
+        }
+    }
+
+    await driver.reached("RESET")
+    let next = Task.spawn { try! await pool.execute("SELECT 2") }
+    await Task.settle()
+    borrower.cancel()
+    expect(await borrower.value)
+    expect(await next.value == 0)
+    expect(driver.log == ["connect", "SET x", "reset", "cancel", "connect", "SELECT 2"])
+}
+
+@test
+fn aConnectionLentAgainInItsAmbientTransactionIsNotReset() async throws {
+    let driver = TestDriver()
+    let pool = source(driver)
+    try await Transaction.scope {
+        _ = try await pool.execute("SELECT 1")
+        _ = try await pool.execute("SELECT 2")
+    }
+
+    expect(driver.log == ["connect", "begin read committed", "SELECT 1", "SELECT 2", "commit"])
+}

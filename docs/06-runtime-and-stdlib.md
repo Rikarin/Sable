@@ -4575,7 +4575,7 @@ the query layer, `sable-db`, which no driver is part of.
   protocols: `DataDriver` (opens connections from a `ConnectionString`),
   `DriverConnection` (runs a `Statement`, prepares, begins, commits and
   rolls back, savepoints, two-phase commit, `cancel()`, `ping()`,
-  `close()`), `DriverResult` (columns, then rows of `DataValue`s one at a
+  `reset()`, `close()`), `DriverResult` (columns, then rows of `DataValue`s one at a
   time, then the count changed) and `DriverStatement` (a prepared one).
   A program uses the library's classes over them, `Connection`,
   `DataTransaction`, `PreparedStatement`, `RowStream` and `DataSource`,
@@ -4648,6 +4648,20 @@ the query layer, `sable-db`, which no driver is part of.
   any clock; a ping before lending where asked (`PoolOptions`, which reads
   ADO.NET's `Max Pool Size`, `Connection Idle Lifetime`, `Connection
   Lifetime` keys); `clear()` (`ClearPool`) and `drain()`.
+- **A session is reset by its driver.** What was let go of open (rows, a
+  transaction begun by `begin`, prepared statements) the pool itself
+  settles before it lends a connection again. What a program did by SQL
+  (`SET`, `SET ROLE`, a temporary table, a session's lock, a `BEGIN`) it
+  cannot know of: it calls the driver's `reset()`, on the borrower's task,
+  before the ping where one is asked for, and never for a connection that
+  has run nothing since it was opened or last reset. A `reset()` that
+  throws, or whose borrower is cancelled, drops the connection; the
+  borrower, unless cancelled, opens another in its place, keeping its turn,
+  and nobody else waits for either. The default does nothing, so with a
+  driver that has no `reset()` the next borrower gets the last one's
+  session, an open transaction included. It runs as the connection is lent,
+  not as it comes back, so an idle connection keeps what it held until
+  then. One lent again within the same ambient transaction is not reset.
 - **A connection string is redacted by what is harmless.**
   `ConnectionString.redacted()` shows the values of the keys it knows to say
   where, who and how, and hides every other, as a driver may name a secret
@@ -4658,7 +4672,7 @@ the query layer, `sable-db`, which no driver is part of.
   rule here (`ConnectionString.mayHoldSecret`).
 - **A test driver is in the module.** `TestDriver` is scripted, in memory:
   rows and counts for SQL, failures (at once or after so many rows, of
-  connecting, of a prepare), statements held until released or cancelled,
+  connecting, of a prepare, of a reset), statements held until released or cancelled,
   connections lost; it logs what its connections did. Code written against
   `Sable.Data` is tested with it, with no database.
 - **The tier is core.** The library itself reaches a database without
@@ -4689,6 +4703,7 @@ drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
 | Ambient enlistment | `Enlist=true` | (none) | `AutoEnlist` | `Enlist=true` | `Connection` enlists in `Transaction.current` |
 | Cancel a running command | `Cancel` (a cancel request) | `sqlite3_interrupt` | `KILL QUERY` | `Cancel` (attention) | `cancel()`, from the task cancelled |
 | Connection alive | `NpgsqlConnection.State` | (always) | `Ping` | (a query) | `ping()` |
+| Session reset before reuse | `DISCARD ALL` | (none) | `COM_RESET_CONNECTION` | a flag on the next request | `reset()` |
 | Pooling | its pool | its pool | its pool | its pool | `DataSource` (one for all) |
 | Errors | `PostgresException.SqlState` | `SqliteException.SqliteErrorCode` (mapped) | `MySqlException.SqlState` | `SqlException.Number` (mapped) | `DataError.sqlState`, `kind` |
 

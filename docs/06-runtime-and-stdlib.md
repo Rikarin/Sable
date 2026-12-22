@@ -5587,7 +5587,8 @@ into a `Configuration`.
 - **Versions.** The values are an immutable tree, replaced as a whole when
   `reload` finds a provider's values changed; `changes` gives the versions
   (a `Watch`), and `watch` reloads after a provider's files change
-  (`FileWatcher`), the delay after a change waited out on any `Clock`, so
+  (`FileWatcher`), or anything in a directory one is made of
+  (`KeyPerFileConfigurationProvider`), the delay after a change waited out on any `Clock`, so
   a test does it with a `TestClock` and no sleep.
 - **Options.** `OptionsMonitor<T>` is bound from a section and checked —
   by a `Validator` (`validatedOptions`) or a closure — at once, and again

@@ -120,8 +120,8 @@ struct LibraryGenerators {
     /// A diagnostic as Diagnostic.Format writes it (src/Sable.Syntax/Diagnostics.cs:397):
     /// its level, code and message, then its line with a caret under it.
     /// The text is UTF-8 and spans are in bytes, where the C#'s are in
-    /// UTF-16 units: its columns and the caret's width count those. Its
-    /// lines are SourceLines'.
+    /// UTF-16 units: the column it names counts those, and the carets the
+    /// columns of a terminal (caretLine). Its lines are SourceLines'.
     static fn format(_ diagnostic: SableDiagnostic, _ tree: SourceFile) -> String {
         let mappings = tree.mappings.isEmpty ? PackageGenerators.mappingsOf(tree.path) : tree.mappings
         if !mappings.isEmpty, let mapped = LibraryGenerators.formatMapped(diagnostic, tree, mappings) {
@@ -134,23 +134,64 @@ struct LibraryGenerators {
         let line = lines.linePosition(start).line
         let lineText = lines.lineText(line)
         let lineStart = lines.lineStart(line - 1)
-        let lineEnd = lineStart + lineText.utf8Count
         let spanEnd = start + diagnostic.span.length < bytes.count ? start + diagnostic.span.length : bytes.count
         let column = LibraryGenerators.utf16Count(bytes, lineStart, start) + 1
         let gutter = "\(line)"
         let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
-        let caretPad = LibraryGenerators.repeated(" ", column - 1 > 0 ? column - 1 : 0)
-        let room = LibraryGenerators.utf16Count(bytes, lineStart, lineEnd) - column + 1
-        let length = LibraryGenerators.utf16Count(bytes, start, spanEnd)
-        let width = length < room ? length : room
-        let caret = LibraryGenerators.repeated("^", width > 1 ? width : 1)
+        let carets = LibraryGenerators.caretLine(lineText, start - lineStart, spanEnd - lineStart)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
-        let text = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(caretPad)\(caret)"
+        let text = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(tree.path):\(line):\(column)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(carets)"
         if GlobalOptions.current.messageFormat != "json" {
             return text
         }
 
         return text + "\n" + LibraryGenerators.jsonMarker + LibraryGenerators.places(diagnostic, tree, lines, spanEnd)
+    }
+
+    /// The line under a line of source that has carets under its bytes from
+    /// 'start' to 'end', as a terminal shows both: each character takes the
+    /// columns it takes there (#1619), one of several scalars whole if any
+    /// of it is meant, and a tab is a tab in both. One caret at least.
+    static fn caretLine(_ line: String, _ start: Int, _ end: Int) -> String {
+        var marks = ""
+        var carets = false
+        var at = 0
+        for cluster in line.graphemes {
+            let character = cluster.toString()
+            let next = at + character.utf8Count
+            let isMeant = next > start && at < end
+            if at >= start && !isMeant {
+                break
+            }
+
+            if character == "\t" {
+                marks += "\t"
+            } else {
+                let width = character.columnWidth()
+                marks += LibraryGenerators.repeated(isMeant ? "^" : " ", width)
+                carets = carets || isMeant && width > 0
+            }
+
+            at = next
+        }
+
+        return carets ? marks : marks + "^"
+    }
+
+    /// The byte offset in a line of a place in UTF-16 units.
+    static fn byteOffset(_ line: String, _ units: Int) -> Int {
+        var left = units
+        var at = 0
+        for c in line {
+            if left <= 0 {
+                break
+            }
+
+            left -= c.utf16Length
+            at += c.utf8Length
+        }
+
+        return at
     }
 
     /// A diagnostic in a span a generator mapped to its input (docs/08
@@ -176,19 +217,12 @@ struct LibraryGenerators {
 
         let at = place.span.start
         let lineText = at.line < lines.count ? lines[at.line] : ""
-        var room = 0
-        for c in lineText {
-            room += c.utf16Length
-        }
-
-        room -= at.character
-        let length = place.span.end.line == at.line ? place.span.end.character - at.character : room
-        let width = length < room ? length : room
+        let from = LibraryGenerators.byteOffset(lineText, at.character)
+        let to = place.span.end.line == at.line ? LibraryGenerators.byteOffset(lineText, place.span.end.character) : lineText.utf8Count
         let gutter = "\(at.line + 1)"
         let pad = LibraryGenerators.repeated(" ", gutter.utf8Count)
-        let caret = LibraryGenerators.repeated("^", width > 1 ? width : 1)
         let level = diagnostic.severity == .Error ? "error" : diagnostic.severity == .Warning ? "warning" : "info"
-        let written = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(place.path):\(at.line + 1):\(at.character + 1)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(LibraryGenerators.repeated(" ", at.character))\(caret)"
+        let written = "\(level)[\(diagnostic.id)]: \(diagnostic.message)\n\(pad)--> \(place.path):\(at.line + 1):\(at.character + 1)\n\(pad) |\n\(gutter) | \(lineText)\n\(pad) | \(LibraryGenerators.caretLine(lineText, from, to))"
         if GlobalOptions.current.messageFormat != "json" {
             return written
         }

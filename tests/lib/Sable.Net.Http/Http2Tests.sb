@@ -499,12 +499,13 @@ fn theClientSaysHowLongAHeadMayBe() async throws {
 
 // RFC 9113 §8.1: after a response's header fields only trailers come, which
 // end the stream; any number of blocks that do not would be kept for a
-// body nobody reads yet.
-@test
+// body nobody reads yet. Whoever reads as the stream is reset, wherever they
+// are, is told why, and is given no DATA before the head: so many times.
+@test(timeout: .seconds(60))
 fn headerFieldsAfterTheResponsesThatDoNotEndItResetTheStream() async {
     let listener = listen()
     let server = Task.spawn {
-        await scripted(listener) { _ in
+        await scripted(listener, connections: 50) { _ in
             var bytes: U8[] = []
             // Informational ones, and frames of nothing, are passed over.
             for _ in 0..<100 {
@@ -519,9 +520,12 @@ fn headerFieldsAfterTheResponsesThatDoNotEndItResetTheStream() async {
         }
     }
 
-    let connections = directHandler()
-    expect(await fails(HttpClient(connections), base(listener) + "/", with: .protocolError))
-    connections.closeConnections()
+    for _ in 0..<50 {
+        let connections = directHandler()
+        expect(await fails(HttpClient(connections), base(listener) + "/", with: .protocolError))
+        connections.closeConnections()
+    }
+
     listener.close()
     _ = await server.value
 }
@@ -959,7 +963,8 @@ fn next(_ type: Http2FrameType, _ seen: Channel<Http2Frame>) async -> Http2Frame
 /// The frames of a client on a connection whose first request waits: once
 /// the second has come nothing is read until the gate opens, and then every
 /// frame, the requests after the first two answered, and the first when the
-/// second is reset, with the code kept.
+/// second is reset, with the code kept. The third, given up too, may be
+/// reset before the second.
 fn stalled(_ input: any AsyncReader, _ output: any AsyncWriter, _ asked: Promise<Bool, Never>, _ gate: Promise<Bool, Never>, _ code: Atomic<Int>) async throws {
     let reader = Http2FrameReader(input)
     _ = try await reader.readPreface()
@@ -975,6 +980,10 @@ fn stalled(_ input: any AsyncReader, _ output: any AsyncWriter, _ asked: Promise
         } else if frame.type == .headers && frame.streamId > 3 {
             try await output.write(answer(frame.streamId))
         } else if frame.type == .rstStream {
+            if frame.streamId == 5 {
+                continue
+            }
+
             expect(frame.streamId == 3)
             code.store(frame.errorCode.code)
             try await output.write(answer(1))
@@ -1232,6 +1241,96 @@ fn aReadOfABodyThatIsCancelledThrows() async throws {
     body.close()
     let reset = await next(.rstStream, seen)
     expect(reset.errorCode == .cancel)
+    connections.closeConnections()
+    listener.close()
+    await server.value
+}
+
+// What a task that is cancelled reads is credited to the server all the
+// same (RFC 9113 §6.9), which sends the rest of a body longer than the
+// stream's window to whoever reads on: also where another request's body
+// has the connection's writes as it reads.
+@test(timeout: .seconds(60))
+fn whatACancelledTaskReadsOpensTheWindow() async throws {
+    let listener = listen()
+    let come = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let server = Task.spawn {
+        guard let tcp = try? await listener.accept() else {
+            return
+        }
+
+        let reader = Http2FrameReader(tcp)
+        var ended = false
+        do {
+            _ = try await reader.readPreface()
+            var settings = Http2Settings()
+            settings.initialWindowSize = 0x7FFFFFFF
+            try await tcp.write(settings.frame().encoded())
+            try await tcp.write(Http2Frame.windowUpdate(0, 0x7FFFFFFF - 65535).encoded())
+            while let frame = try await reader.next() {
+                if frame.type == .headers && frame.streamId == 3 {
+                    _ = await gate.value()
+                } else if frame.type == .headers {
+                    // As much as the window takes, and answered once all of
+                    // it has come.
+                    var bytes = Http2Frame(.headers, flags: Http2Frame.endHeaders, streamId: 1, payload: block([":status", "200"])).encoded()
+                    for _ in 0..<256 {
+                        bytes.append(contentsOf: Http2Frame(.data, streamId: 1, payload: U8[](repeating: 7, count: 16384)).encoded())
+                    }
+
+                    bytes.append(contentsOf: Http2Frame(.ping, payload: U8[](repeating: 0, count: 8)).encoded())
+                    try await tcp.write(bytes)
+                } else if frame.type == .ping {
+                    come.succeed(true)
+                } else if frame.type == .windowUpdate && frame.streamId == 1 && !ended {
+                    ended = true
+                    try await tcp.write(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: [8]).encoded())
+                }
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let body = try await client.send(priorKnowledge(.get, base(listener) + "/")).body
+    _ = await come.value()
+    unsafe {
+        let began = Promise<Bool, Never>()
+        let sending = Task.spawn {
+            _ = try? await client.send(priorKnowledge(.post, base(listener) + "/", body: HttpBody(stream: EndlessBody(began), length: .max)))
+        }
+
+        // Until it waits for the server to read, which it does not yet.
+        _ = await began.value()
+        await Task.settle()
+        let reading = Task.spawn {
+            while !Task.isCancelled {
+                await Task.yield()
+            }
+
+            var count = 0
+            while count < 4 << 20 {
+                guard let part = try? await body.read(upTo: 16384), !part.isEmpty else {
+                    break
+                }
+
+                count += part.count
+            }
+
+            return count
+        }
+
+        reading.cancel()
+        expect(await reading.value == 4 << 20)
+        gate.succeed(true)
+        expect(try await body.bytes() == [8])
+        sending.cancel()
+        await sending.value
+    }
+
     connections.closeConnections()
     listener.close()
     await server.value

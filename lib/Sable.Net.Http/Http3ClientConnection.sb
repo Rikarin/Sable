@@ -51,9 +51,9 @@ struct Http3State {
     var pushes: Http3Push[] = []
     var maxPushId: Int = -1
 
-    /// How many pushes were taken or cancelled: each lets the server have
-    /// another.
-    var pushesLetGo: Int = 0
+    /// The push IDs allowed and neither taken nor cancelled, as many as the
+    /// options say: of the others nothing is kept, however many there were.
+    var openPushes: Int[] = []
 
     /// The push of the ID, made if it is not yet known.
     mutating fn push(_ id: Int) -> Int {
@@ -63,6 +63,23 @@ struct Http3State {
 
         pushes.append(Http3Push(id: id))
         return pushes.count - 1
+    }
+
+    /// The push of the ID over, taken or cancelled: nothing of it is kept,
+    /// and what waits for it goes on. Its stream, if that had come.
+    mutating fn endPush(_ id: Int) -> QuicStream? {
+        openPushes.removeAll(where: { $0 == id })
+        guard let index = pushes.firstIndex(where: { $0.id == id }) else {
+            return none
+        }
+
+        for waiter in pushes[index].waiters {
+            waiter.send(true)
+        }
+
+        let stream = pushes[index].stream
+        pushes.remove(at: index)
+        return stream
     }
 
     /// Wakes the tasks that wait for pushes.
@@ -94,7 +111,6 @@ struct Http3Push {
     var target: String? = none
     var stream: QuicStream? = none
     var reader: Http3FrameReader? = none
-    var cancelled: Bool = false
 
     /// Requests that wait for its stream.
     var waiters: Oneshot<Bool>[] = []
@@ -193,6 +209,10 @@ final class Http3ClientConnection {
         self.maxPushes = maxPushes > 0 ? maxPushes : 0
         var initial = Http3State()
         initial.maxPushId = self.maxPushes - 1
+        for id in 0..<self.maxPushes {
+            initial.openPushes.append(id)
+        }
+
         state = Mutex(initial)
     }
 
@@ -393,9 +413,15 @@ final class Http3ClientConnection {
             return
         }
 
+        var over = false
         let why = state.withLock { (all: inout Http3State) -> String? in
             if id > all.maxPushId {
                 return "a push stream of push \(id), which was never allowed"
+            }
+
+            if !all.openPushes.contains(id) {
+                over = true
+                return none
             }
 
             let index = all.push(id)
@@ -405,14 +431,11 @@ final class Http3ClientConnection {
 
             all.pushes[index].stream = stream
             all.pushes[index].reader = reader
-            if !all.pushes[index].cancelled {
-                for waiter in all.pushes[index].waiters {
-                    waiter.send(true)
-                }
-
-                all.pushes[index].waiters = []
+            for waiter in all.pushes[index].waiters {
+                waiter.send(true)
             }
 
+            all.pushes[index].waiters = []
             return none
         }
 
@@ -421,9 +444,8 @@ final class Http3ClientConnection {
             return
         }
 
-        if state.withLock({ all in
-            all.pushes.contains(where: { $0.id == id && $0.cancelled })
-        }) {
+        // Of a push cancelled.
+        if over {
             stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
         }
     }
@@ -448,13 +470,16 @@ final class Http3ClientConnection {
         let fields = try await decode(payload[at..<payload.count].toArray(), stream)
         let usable = fields[":method"] == "GET" && fields[":scheme"] == "https" && fields[":path"] != none && fields[":authority"] != none
         let cancel = state.withLock { (all: inout Http3State) in
+            if !all.openPushes.contains(id) {
+                return false
+            }
+
             let index = all.push(id)
-            if all.pushes[index].target != none || all.pushes[index].cancelled {
+            if all.pushes[index].target != none {
                 return false
             }
 
             if !usable {
-                all.pushes[index].cancelled = true
                 return true
             }
 
@@ -476,10 +501,7 @@ final class Http3ClientConnection {
     /// The push cancelled by this end: the server told (CANCEL_PUSH), its
     /// stream let go if it has come, and another push allowed.
     fn cancelPush(_ id: Int) async {
-        let stream = state.withLock { all in
-            all.pushes.first(where: { $0.id == id })?.stream
-        }
-
+        let stream = state.withLock { $0.endPush(id) }
         stream?.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
         await control.send(Http3Frame.pushIdFrame(Http3Frame.cancelPush, id).encoded())
         await letGo()
@@ -488,20 +510,13 @@ final class Http3ClientConnection {
     /// A push taken or cancelled: the server allowed another, as many as
     /// the options say ahead of those let go.
     fn letGo() async {
-        let raised = state.withLock { (all: inout Http3State) -> Int? in
-            all.pushesLetGo += 1
-            let most = all.pushesLetGo + maxPushes - 1
-            if most > all.maxPushId {
-                all.maxPushId = most
-                return most
-            }
-
-            return none
+        let most = state.withLock { (all: inout Http3State) in
+            all.maxPushId += 1
+            all.openPushes.append(all.maxPushId)
+            return all.maxPushId
         }
 
-        if let most = raised {
-            await control.send(Http3Frame.pushIdFrame(Http3Frame.maxPushId, most).encoded())
-        }
+        await control.send(Http3Frame.pushIdFrame(Http3Frame.maxPushId, most).encoded())
     }
 
     /// The stream of a push that promised a GET of the target at the
@@ -516,12 +531,12 @@ final class Http3ClientConnection {
                     return (none, false)
                 }
 
-                guard let index = all.pushes.firstIndex(where: { !$0.cancelled && $0.target == target && $0.authority == authority }) else {
+                guard let index = all.pushes.firstIndex(where: { $0.target == target && $0.authority == authority }) else {
                     return (none, false)
                 }
 
                 if let stream = all.pushes[index].stream, let reader = all.pushes[index].reader {
-                    all.pushes.remove(at: index)
+                    _ = all.endPush(all.pushes[index].id)
                     return ((stream, reader), false)
                 }
 
@@ -594,6 +609,8 @@ final class Http3ClientConnection {
     /// frames of extensions, until the connection ends. Its end is the
     /// connection's (H3_CLOSED_CRITICAL_STREAM).
     fn readControl(_ reader: Http3FrameReader) async {
+        // Its frames are numbers, and are held whole before they are read.
+        reader.maxFrameSize = 16384
         var first = true
         while true {
             var frame: Http3Frame? = none
@@ -657,24 +674,21 @@ final class Http3ClientConnection {
 
                 // The server will not send it: a request that waits for it
                 // asks for itself.
+                var pushed: QuicStream? = none
                 let (allowed, first) = state.withLock { (all: inout Http3State) in
                     if id > all.maxPushId {
                         return (false, false)
                     }
 
-                    let index = all.push(id)
-                    if all.pushes[index].cancelled {
+                    if !all.openPushes.contains(id) {
                         return (true, false)
                     }
 
-                    all.pushes[index].cancelled = true
-                    for waiter in all.pushes[index].waiters {
-                        waiter.send(true)
-                    }
-
-                    all.pushes[index].waiters = []
+                    pushed = all.endPush(id)
                     return (true, true)
                 }
+
+                pushed?.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
 
                 if !allowed {
                     await fail(.idError, "CANCEL_PUSH of push \(id), which was never allowed")

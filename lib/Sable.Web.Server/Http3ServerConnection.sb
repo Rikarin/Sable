@@ -34,9 +34,10 @@ struct Http3ServerState {
     var maxPushId: Int = -1
     var nextPushId: Int = 0
 
-    /// The pushes the client cancelled before their streams were opened,
-    /// and the streams of those under way.
-    var cancelledPushes: Int[] = []
+    /// The pushes promised whose streams are not opened yet, less those the
+    /// client cancelled, and the streams of those under way: what a
+    /// CANCEL_PUSH of any other says is not kept.
+    var promisedPushes: Int[] = []
     var pushStreams: (Int, QuicStream)[] = []
 
     /// The streams of the requests and pushes being answered.
@@ -288,6 +289,8 @@ final class Http3ServerConnection: ServerConnection {
     /// The client's control stream: SETTINGS first, then GOAWAY and the
     /// frames of extensions. Its end is the connection's.
     fn readControl(_ reader: Http3FrameReader) async {
+        // Its frames are numbers, and are held whole before they are read.
+        reader.maxFrameSize = 16384
         var first = true
         while true {
             var frame: Http3Frame? = none
@@ -383,8 +386,8 @@ final class Http3ServerConnection: ServerConnection {
             if let index = all.pushStreams.firstIndex(where: { $0.0 == id }) {
                 cancelled = all.pushStreams[index].1
                 all.pushStreams.remove(at: index)
-            } else if id < all.nextPushId {
-                all.cancelledPushes.append(id)
+            } else if let index = all.promisedPushes.firstIndex(of: id) {
+                all.promisedPushes.remove(at: index)
             }
 
             return none
@@ -460,7 +463,7 @@ final class Http3ServerConnection: ServerConnection {
             limit: tunnel ? none : limits.maxRequestBodySize, rate: tunnel ? none : limits.minRequestBodyDataRate,
             responseRate: limits.minResponseDataRate)
         bodyState.declared = declared
-        let source = Http3RequestStream(reader)
+        let source = Http3RequestStream(reader, stream)
         let body = RequestBodyReader(HttpBody(stream: source, length: declared), bodyState, tunnel ? none : timer, id: stream.id)
         let outer = HttpBody(stream: body, length: declared, contentType: request.headers["content-type"])
         body.outer = outer
@@ -560,6 +563,7 @@ final class Http3ServerConnection: ServerConnection {
 
             all.nextPushId += 1
             all.active += 1
+            all.promisedPushes.append(all.nextPushId - 1)
             return all.nextPushId - 1
         }
 
@@ -588,6 +592,12 @@ final class Http3ServerConnection: ServerConnection {
         do {
             try await stream.write(Http3Frame(Http3Frame.pushPromise, payload: payload).encoded())
         } catch {
+            state.withLock { all in
+                if let index = all.promisedPushes.firstIndex(of: id) {
+                    all.promisedPushes.remove(at: index)
+                }
+            }
+
             await answered()
             return false
         }
@@ -608,13 +618,14 @@ final class Http3ServerConnection: ServerConnection {
     fn fulfil(_ id: Int, _ request: HttpServerRequest) async {
         let response = await server.respond(to: request)
         var opened: QuicStream? = none
-        if !state.withLock({ $0.cancelledPushes.contains(id) }) {
+        if state.withLock({ $0.promisedPushes.contains(id) }) {
             if let stream = try? await quic.openStream(bidirectional: false) {
                 let kept = state.withLock { (all: inout Http3ServerState) in
-                    if all.cancelledPushes.contains(id) {
+                    guard let index = all.promisedPushes.firstIndex(of: id) else {
                         return false
                     }
 
+                    all.promisedPushes.remove(at: index)
                     all.pushStreams.append((id, stream))
                     all.answering.append(stream)
                     return true
@@ -646,8 +657,8 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         state.withLock { all in
-            if let index = all.cancelledPushes.firstIndex(of: id) {
-                all.cancelledPushes.remove(at: index)
+            if let index = all.promisedPushes.firstIndex(of: id) {
+                all.promisedPushes.remove(at: index)
             }
 
             if let index = all.pushStreams.firstIndex(where: { $0.0 == id }) {
@@ -801,6 +812,7 @@ final class Http3ServerConnection: ServerConnection {
 /// and its trailer section at its end.
 final class Http3RequestStream: AsyncReader {
     let reader: Http3FrameReader
+    let stream: QuicStream
     var ended: Bool = false
 
     /// Whether the frame whose payload is left is DATA: what is left of
@@ -808,8 +820,18 @@ final class Http3RequestStream: AsyncReader {
     var inData: Bool = false
     weak var trailersTo: HttpBody? = none
 
-    init(_ reader: Http3FrameReader) {
+    init(_ reader: Http3FrameReader, _ stream: QuicStream) {
         self.reader = reader
+        self.stream = stream
+    }
+
+    /// The request ended for a fault of the client's: its stream reset with
+    /// the code, and the error for the body's reader.
+    fn fault(_ code: Http3ErrorCode) -> IoError {
+        ended = true
+        stream.abortRead(errorCode: code.code)
+        stream.abortWrite(errorCode: code.code)
+        return broken
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
@@ -875,6 +897,12 @@ final class Http3RequestStream: AsyncReader {
                 }
 
                 if type == Http3Frame.headers {
+                    // Refused by its length, as the head is: no more than
+                    // that is gathered.
+                    if length > reader.maxFrameSize {
+                        throw fault(.excessiveLoad)
+                    }
+
                     var section: U8[] = []
                     while section.count < length {
                         let part = try await reader.readPayload(upTo: length - section.count)
@@ -885,7 +913,7 @@ final class Http3RequestStream: AsyncReader {
                         section.append(contentsOf: part)
                     }
 
-                    var decoder = QpackDecoder()
+                    var decoder = QpackDecoder(maxFieldSectionSize: reader.maxFrameSize)
                     if let body = trailersTo {
                         body.trailers = try decoder.decode(section)
                     }

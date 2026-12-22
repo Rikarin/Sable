@@ -236,12 +236,15 @@ fn isEnded(_ quic: QuicConnection) async -> Bool {
     return false
 }
 
-@test(arguments: ["no settings", "a push stream", "data on control", "settings twice", "control ended", "max push id down", "cancel push never allowed", "max push id cut short"])
+@test(arguments: ["no settings", "a push stream", "data on control", "settings twice", "control ended", "max push id down", "cancel push never allowed", "max push id cut short", "settings too long"])
 fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
     let pki = TestPki()
     let running = await start(http3Options(pki, .http3Only)) { _ in text("ok") }
     let quic = try await rawHttp3(running.port, pki)
     let settings = Http3Settings().frame().encoded()
+    var long: U8[] = []
+    QuicVarint.append(Http3Frame.settings, to: &long)
+    QuicVarint.append(16385, to: &long)
     var data = settings
     data.append(contentsOf: Http3Frame(Http3Frame.data, payload: [1]).encoded())
     var twice = settings
@@ -262,6 +265,7 @@ fn aFaultOfAControlStreamEndsTheConnection(_ name: String) async throws {
         case "max push id down"          => try await openControl(quic, lower)
         case "cancel push never allowed" => try await openControl(quic, cancel)
         case "max push id cut short"     => try await openControl(quic, cut)
+        case "settings too long"         => try await openControl(quic, long)
         default                          => none
     }
 
@@ -415,6 +419,48 @@ fn aRequestsBodyIsReadFromItsFrames(_ name: String, _ expected: String) async th
     }
 
     expect(String.fromUtf8Lossy(body) == expected, name)
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+// Trailers are gathered whole, as the head is, so are held to its limit:
+// by the length they say, before any of them comes, and by their fields'
+// once decoded.
+@test(arguments: ["a length said", "large fields"])
+fn trailersLongerThanTheHeadMayBeResetTheStream(_ name: String) async throws {
+    let pki = TestPki()
+    let read = Oneshot<Bool>()
+    var options = http3Options(pki, .http3Only)
+    options.limits.maxRequestHeadSize = 1000
+    let running = await start(options) { request in
+        read.send((try? await request.body.text()) != none)
+        return text("ok")
+    }
+
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    let stream = try await quic.openStream(bidirectional: true)
+    var bytes = http3Head("POST", "/")
+    bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: [1]).encoded())
+    if name == "large fields" {
+        // The static table's :status 200, 42 bytes as fields are counted.
+        var section: U8[] = [0, 0]
+        section.append(contentsOf: U8[](repeating: 0xC0 | 25, count: 100))
+        bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: section).encoded())
+    } else {
+        QuicVarint.append(Http3Frame.headers, to: &bytes)
+        QuicVarint.append(1 << 40, to: &bytes)
+    }
+
+    // Not ended: what is refused is refused as it stands.
+    try await stream.write(bytes)
+    expect(await read.receive() == .Some(false))
+    if name == "a length said" {
+        expect((try? await stream.readAll()) == none)
+        expect("\(stream.error!)".contains("\(Http3ErrorCode.excessiveLoad.code)"), "\(stream.error!)")
+    }
+
     _ = control.id
     await quic.close(errorCode: 0)
     await running.stop()

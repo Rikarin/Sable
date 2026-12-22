@@ -77,29 +77,59 @@ public struct CacheControl: Formattable, Parsable, Sendable {
 
     /// The directives of the field's value: ParseError where it is not a
     /// list of them, or a directive of seconds has none.
+    /// `HttpHeaders.cacheControl` reads what can be read of such a value.
     public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> CacheControl {
         var control = CacheControl()
         for element in HttpHeaders.listElements(text.toString()) {
-            var lexer = HeaderLexer(element)
-            guard let name = lexer.token() else {
-                throw lexer.failure("a directive of no name")
-            }
-
-            lexer.space()
-            var value: String? = none
-            if lexer.take(0x3D) {
-                lexer.space()
-                value = lexer.tokenOrQuoted()
-                if value == none {
-                    throw lexer.failure("a directive's value that is neither a token nor a quoted string")
-                }
-            }
-
-            try lexer.end("a directive")
-            try control.set(name.asciiLowercased(), value, lexer)
+            try control.read(element)
         }
 
         return control
+    }
+
+    /// What a field another end sent says, whatever is wrong with a part of
+    /// it: a directive that is not one is passed over, but for a `max-age`
+    /// or `s-maxage`, which is then zero (RFC 9111 §4.2.1 has a response of
+    /// a freshness that cannot be read taken as stale).
+    static fn received(_ text: String) -> CacheControl {
+        var control = CacheControl()
+        for element in HttpHeaders.listElements(text) {
+            var next = control
+            do {
+                try next.read(element)
+                control = next
+            } catch {
+                var lexer = HeaderLexer(element)
+                match (lexer.token() ?? "").asciiLowercased() {
+                    case "max-age"  => control.maxAge = .zero
+                    case "s-maxage" => control.sharedMaxAge = .zero
+                    default         => { }
+                }
+            }
+        }
+
+        return control
+    }
+
+    /// The directive read, and set.
+    mutating fn read(_ element: String) throws(ParseError) {
+        var lexer = HeaderLexer(element)
+        guard let name = lexer.token() else {
+            throw lexer.failure("a directive of no name")
+        }
+
+        lexer.space()
+        var value: String? = none
+        if lexer.take(0x3D) {
+            lexer.space()
+            value = lexer.tokenOrQuoted()
+            if value == none {
+                throw lexer.failure("a directive's value that is neither a token nor a quoted string")
+            }
+        }
+
+        try lexer.end("a directive")
+        try set(name.asciiLowercased(), value, lexer)
     }
 
     mutating fn set(_ name: String, _ value: String?, _ lexer: HeaderLexer) throws(ParseError) {

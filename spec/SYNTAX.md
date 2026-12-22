@@ -1218,7 +1218,10 @@ An extension of an alias is of what the alias names: after
 `alias Names = Box<String>`, `extension Names` is `extension Box<String>`, and
 after `alias Result<T> = Outcome<T, AppError>`, `extension Result<T>` is
 `extension Outcome<T, AppError>`. A type declared in a generic one is extended
-for every one of those, `extension Outer.Inner` (S3031).
+for every one of those, `extension Outer.Inner` (S3031), with the outer type's
+parameters in scope as they are in its own declaration: `extension Outer.Inner
+where T: Equatable` is of those whose `T` is. Arguments after its name are of
+its own parameters alone.
 
 ### What a file sees of them
 

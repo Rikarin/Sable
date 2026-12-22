@@ -2348,6 +2348,22 @@ public final class TypeBinder {
         return names[syntax.right.node] ?? type
     }
 
+    /// The type an extended one is declared in, the 'Outer' of 'extension
+    /// Outer.Inner': the generic type itself where it is one, whose
+    /// parameters are the nested type's too.
+    fn bindOwner(_ syntax: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
+        if let qualified = QualifiedNameSyntax.cast(syntax.node) {
+            return bindQualifiedName(qualified, context, scope, extended: true)
+        }
+
+        if let simple = SimpleNameTypeSyntax.cast(syntax.node), let found = lookup(simple.identifier.text, context, scope, simple.identifier.span, report: false), TypeBinder.isBare(found, simple), let type = found as? NamedTypeSymbol {
+            compilation.reportUse(diagnosticBag, found, simple.identifier.span, context, scope, simple.node)
+            return resolved(simple.node, found, type)
+        }
+
+        return bindType(syntax, context, scope)
+    }
+
     fn bindQualifiedName(_ syntax: QualifiedNameSyntax, _ context: Symbol, _ scope: FileScope?, bare: Bool = false, extended: Bool = false) -> TypeSymbol {
         // A dotted name may be a module path, so try the longest module first.
         // An alias the file imported stands for the module it names:
@@ -2395,9 +2411,19 @@ public final class TypeBinder {
         }
 
         // Otherwise the left side names a type, and the right a nested one.
-        let left = bindType(syntax.left, context, scope)
+        let left = extended ? bindOwner(syntax.left, context, scope) : bindType(syntax.left, context, scope)
         if left.isError {
             return left
+        }
+
+        // An alias of one of a generic type's instances, 'alias Ints =
+        // Outer<Int>': an extension of 'Ints.Inner' would be of every Outer's.
+        if extended, let owner = left as? NamedTypeSymbol, owner.isConstructed {
+            return error(
+                .ERR_CannotExtend,
+                syntax.left.node.span,
+                "a type declared in a generic one is extended for every one of those, not for '\(owner.toDisplayString())' alone: write '\(owner.name).\(right.identifier.text)'"
+            )
         }
 
         // 'T.Type': the type of 'T.self' — unless the type has a nested type

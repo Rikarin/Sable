@@ -1,0 +1,533 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// The addresses a call keeps of a value it was lent in a slot, made to be
+/// where that value is once it is back in its place (HeldStorage.lend, #1651).
+///
+/// 'f(&o.pair, o)' may give back '&pair.a', which is in the slot; so may an
+/// optional, a tuple, a struct, a union or an array it gives back, a variable
+/// it was given 'inout', or the value itself ('pair.r = pair.a'). Each such
+/// address is moved by as much as the value is, where it is in the slot; one
+/// in something the value refers to, an array's element, is the same
+/// wherever the value is.
+///
+/// A function of its own does it, never inlined: to the passes it is a call
+/// that is given the place and gives back an address in it, which is what the
+/// call it follows was before the slot (ShareStores follows it so).
+///
+/// What a closure has captured, 'let r = &pair.a' in '{ r }', cannot be looked
+/// through, nor what an object holds: 'plan' says none for a call that may leave an address there, whose
+/// place is then lent as it is.
+final class LentAddresses {
+    // What a value may hold of the lent one's addresses, the most of it last:
+    // nothing; addresses, where the type says they are; a closure, too, whose
+    // context may have one; something of which the type does not say.
+    static let nothing: Int = 0
+    static let known: Int = 1
+    static let closures: Int = 2
+    static let unknown: Int = 3
+
+    /// What is to be done after a call: its result's addresses moved, and
+    /// those in what it was given 'inout'.
+    struct Kept {
+        let call: SilInstruction
+        let result: Bool
+        let arguments: SilValue[]
+    }
+
+    static let marker: String = "$moved_back"
+    static let builtin: String = "address_moved_back"
+
+    let silModule: SilModule
+    let keeping: KeepingClosures
+    let caller: SilFunction
+    let lent: SilType
+
+    /// The functions made, by the type of what they are given.
+    var made: Dictionary<SilType, String> = [:]
+
+    init(_ keeping: KeepingClosures, _ caller: SilFunction, _ lent: SilType) {
+        silModule = keeping.silModule
+        self.keeping = keeping
+        self.caller = caller
+        self.lent = lent
+    }
+
+    /// Whether a function is one made here: it writes nothing but what it is given.
+    static fn isMade(_ function: String) -> Bool => function.contains(LentAddresses.marker)
+
+    // ---- What a call may keep -----------------------------------------------
+
+    /// What is to be done for the calls the value at a place is lent to;
+    /// none where one may keep an address that cannot be found again.
+    fn plan(_ instructions: SilInstruction[], _ place: SilValue) -> Kept[]? {
+        let itself = carried(by: lent)
+        var kept: Kept[] = []
+        for instruction in instructions {
+            var callee: SilValue? = none
+            var reads: Int[] = []
+            var given = instruction.type
+            if let apply = instruction as? ApplyInst {
+                callee = apply.callee
+                reads = apply.reads
+            } else if let tryApply = instruction as? TryApplyInst {
+                callee = tryApply.callee
+                reads = tryApply.reads
+                given = tryApply.resultType
+            }
+
+            guard let called = callee else {
+                continue
+            }
+
+            if (called as? FunctionRefInst).map({ LentAddresses.isMade($0.function) }) ?? false {
+                continue
+            }
+
+            // A frame dropped while the call waits puts the value back as it is.
+            if itself != LentAddresses.nothing && AsyncLowering.isSuspension(instruction) {
+                return none
+            }
+
+            let result = carried(by: given)
+            var most = itself.max(other: result)
+            var arguments: SilValue[] = []
+            for i in 1..<instruction.operands.count {
+                guard let pointer = instruction.operands[i].type as? AddressType, !reads.contains(i - 1), !LentAddresses.isPart(instruction.operands[i], of: place) else {
+                    continue
+                }
+
+                let holds = carried(by: pointer.pointee)
+                if holds == LentAddresses.nothing {
+                    continue
+                }
+
+                most = most.max(other: holds)
+                arguments.append(instruction.operands[i])
+            }
+
+            if most == LentAddresses.unknown || most == LentAddresses.closures && captures(called) {
+                return none
+            }
+
+            // Left by an error, what it was given 'out' holds nothing yet.
+            if instruction is TryApplyInst && !arguments.allSatisfy({ isSet($0, before: instruction) }) {
+                return none
+            }
+
+            if result != LentAddresses.nothing || !arguments.isEmpty {
+                kept.append(Kept(call: instruction, result: result != LentAddresses.nothing, arguments: arguments))
+            }
+        }
+
+        return kept
+    }
+
+    static fn isPart(_ address: SilValue, of place: SilValue) -> Bool {
+        var at = address
+        while !(at === place) {
+            guard let inner = HeldStorage.around(at) else {
+                return false
+            }
+
+            at = inner
+        }
+
+        return true
+    }
+
+    /// Whether what is at an address surely was before the instruction: a
+    /// variable of this function's is known to be only by a store in the
+    /// same block.
+    fn isSet(_ address: SilValue, before: SilInstruction) -> Bool {
+        var at = address
+        while let inner = HeldStorage.around(at) {
+            at = inner
+        }
+
+        if at is RefElementAddrInst || at is GlobalAddrInst || at is BuiltinInst {
+            return true
+        }
+
+        for instruction in before.block!.instructions {
+            if instruction === before {
+                return false
+            }
+
+            if let store = instruction as? StoreInst, store.address === at {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn carried(by type: SilType) -> Int {
+        var seen = Set<SilType>()
+        return most(type, inObject: false, &seen)
+    }
+
+    fn most(_ type: SilType, inObject: Bool, _ seen: inout Set<SilType>) -> Int {
+        if let address = type as? AddressType {
+            if !SilType.mentionsOpaque(address.pointee) && !HeldStorage.holds(lent, { $0 == address.pointee }) {
+                return LentAddresses.nothing
+            }
+
+            return inObject ? LentAddresses.unknown : LentAddresses.known
+        }
+
+        // An object keeps no closure that has a reference to what is lent (S3061).
+        if type is FunctionType || type is ThickFunctionType {
+            return inObject ? LentAddresses.nothing : LentAddresses.closures
+        }
+
+        if type is OpaqueType {
+            return LentAddresses.unknown
+        }
+
+        if type is NominalType && !seen.insert(type) {
+            return LentAddresses.nothing
+        }
+
+        var parts: SilType[] = []
+        if let structType = type as? StructType {
+            parts = structType.fields.map({ $0.type })
+        } else if let classType = type as? ClassType {
+            parts = classType.fields.map({ $0.type })
+        } else if let tuple = type as? TupleType {
+            parts = tuple.elements
+        } else if let enumType = type as? EnumType {
+            parts = enumType.cases.compactMap({ $0.payload })
+        } else if let element = ArrayType.elementOf(type) {
+            parts = [element]
+        }
+
+        var found = LentAddresses.nothing
+        for part in parts {
+            found = found.max(other: most(part, inObject: inObject || type is ClassType, &seen))
+        }
+
+        return found
+    }
+
+    /// Whether a call of the function may leave a closure that has captured
+    /// an address: it, or one it calls, makes one that it does not only call
+    /// or lend. So may one that is not known, if any in the program does.
+    fn captures(_ callee: SilValue) -> Bool {
+        guard keeping.any else {
+            return false
+        }
+
+        guard let first = callee as? FunctionRefInst else {
+            return true
+        }
+
+        var seen = Set<String>()
+        var pending = [first.function]
+        while !pending.isEmpty {
+            let name = pending.removeLast()
+            if !seen.insert(name) {
+                continue
+            }
+
+            guard let function = silModule.find(name), !function.blocks.isEmpty else {
+                return true
+            }
+
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let closure = instruction as? PartialApplyInst {
+                        if KeepingClosures.keeps(closure, function) {
+                            return true
+                        }
+
+                        continue
+                    }
+
+                    guard let called = (instruction as? ApplyInst)?.callee ?? (instruction as? TryApplyInst)?.callee else {
+                        continue
+                    }
+
+                    if let known = called as? FunctionRefInst {
+                        pending.append(known.function)
+                    } else if mayGiveClosure(instruction) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a call can give its caller a closure: as its result, or in
+    /// what it is given 'inout'.
+    fn mayGiveClosure(_ call: SilInstruction) -> Bool {
+        if carried(by: (call as? TryApplyInst)?.resultType ?? call.type) >= LentAddresses.closures {
+            return true
+        }
+
+        return call.operands.contains(where: { operand in
+            (operand.type as? AddressType).map({ self.carried(by: $0.pointee) >= LentAddresses.closures }) ?? false
+        })
+    }
+
+    // ---- Moving them ----------------------------------------------------------
+
+    /// Moves what a call kept, once it is done.
+    fn move(_ kept: Kept, from slot: SilValue, to place: SilValue) {
+        guard let throwing = kept.call as? TryApplyInst else {
+            let block = kept.call.block!
+            let next = block.instructions[SilEdit.indexOf(block.instructions, kept.call) + 1]
+            if kept.result {
+                moveResult(kept.call, before: next, from: slot, to: place)
+            }
+
+            moveArguments(kept, before: next, from: slot, to: place)
+            return
+        }
+
+        if kept.result {
+            moveResult(throwing.normal.arguments[0], before: throwing.normal.instructions[0], from: slot, to: place)
+        }
+
+        moveArguments(kept, before: throwing.normal.instructions[0], from: slot, to: place)
+        moveArguments(kept, before: throwing.error.instructions[0], from: slot, to: place)
+    }
+
+    fn moveArguments(_ kept: Kept, before: SilInstruction, from slot: SilValue, to place: SilValue) {
+        for argument in kept.arguments {
+            HeldStorage.insert(moving(at: argument, from: slot, to: place), before: before)
+        }
+    }
+
+    fn moveResult(_ result: SilValue, before: SilInstruction, from slot: SilValue, to place: SilValue) {
+        if let pointer = result.type as? AddressType {
+            let callee = FunctionRefInst(givingBack(pointer), FunctionType([pointer, slot.type, place.type], pointer))
+            let moved = ApplyInst(callee, pointer, [result, slot, place])
+            AsyncLowerer.replaceUses(caller, result, moved)
+            HeldStorage.insert([callee, moved], before: before)
+            return
+        }
+
+        let held = AllocStackInst(result.type)
+        let back = LoadInst(held, result.type.isTrivial ? .Trivial : .Take)
+        AsyncLowerer.replaceUses(caller, result, back)
+        var added: SilInstruction[] = [held, StoreInst(result, held, .Init)]
+        added.append(contentsOf: moving(at: held, from: slot, to: place))
+        added.append(contentsOf: [back, DeallocStackInst(held)])
+        HeldStorage.insert(added, before: before)
+    }
+
+    /// The call that moves the addresses in what is at an address.
+    fn moving(at address: SilValue, from slot: SilValue, to place: SilValue) -> SilInstruction[] {
+        let callee = FunctionRefInst(walking((address.type as! AddressType).pointee), FunctionType([address.type, slot.type, place.type], .unit))
+        return [callee, ApplyInst(callee, .unit, [address, slot, place])]
+    }
+
+    /// The function that gives back where an address is once the value is back.
+    fn givingBack(_ type: AddressType) -> String {
+        if let known = made[type] {
+            return known
+        }
+
+        let function = makeFunction(type, type)
+        let body = function.entry
+        _ = body.append(ReturnInst(body.append(BuiltinInst(LentAddresses.builtin, type, [body.arguments[0], body.arguments[1], body.arguments[2]]))))
+        made[type] = function.name
+        return function.name
+    }
+
+    /// The function that moves the addresses in a value of the type, where it is.
+    fn walking(_ type: SilType) -> String {
+        let given = SilType.address(type)
+        if let known = made[given] {
+            return known
+        }
+
+        let function = makeFunction(given, .unit)
+        made[given] = function.name
+        let end = walk(type, function.entry.arguments[0], function.entry)
+        _ = end.append(ReturnInst(none))
+        return function.name
+    }
+
+    fn makeFunction(_ given: SilType, _ result: SilType) -> SilFunction {
+        var next = 0
+        while silModule.find("\(caller.name)\(LentAddresses.marker)\(next)") != none {
+            next += 1
+        }
+
+        let place = SilType.address(lent)
+        let function = SilFunction("\(caller.name)\(LentAddresses.marker)\(next)", FunctionType([given, place, place], result))
+        function.inline = .Never
+        function.sourceFile = caller.sourceFile
+        function.line = caller.line
+        function.derived = true
+        let entry = function.addBlock()
+        for parameter in function.type.parameters {
+            _ = entry.addArgument(parameter)
+        }
+
+        return silModule.add(function)
+    }
+
+    /// Moves the addresses in the value at 'at', from the end of a block on;
+    /// where that ends.
+    fn walk(_ type: SilType, _ at: SilValue, _ block: SilBlock) -> SilBlock {
+        let carries = carried(by: type)
+        if carries == LentAddresses.nothing {
+            return block
+        }
+
+        let entry = block.function.entry
+        if type is AddressType {
+            let held = block.append(LoadInst(at, .Trivial))
+            _ = block.append(StoreInst(block.append(BuiltinInst(LentAddresses.builtin, type, [held, entry.arguments[1], entry.arguments[2]])), at, .Assign))
+            return block
+        }
+
+        var end = block
+        if let structType = type as? StructType {
+            for i in 0..<structType.fields.count where carried(by: structType.fields[i].type) != LentAddresses.nothing {
+                end = walk(structType.fields[i].type, end.append(StructElementAddrInst(at, i)), end)
+            }
+        } else if let tuple = type as? TupleType {
+            for i in 0..<tuple.elements.count where carried(by: tuple.elements[i]) != LentAddresses.nothing {
+                end = walk(tuple.elements[i], end.append(TupleElementAddrInst(at, i)), end)
+            }
+        } else if let enumType = type as? EnumType {
+            end = walkCases(enumType, at, end)
+        } else if let element = ArrayType.elementOf(type) {
+            end = walkElements(element, at, end)
+        }
+
+        return end
+    }
+
+    fn walkCases(_ type: EnumType, _ at: SilValue, _ block: SilBlock) -> SilBlock {
+        let value: SilInstruction = block.append(type.isTrivial ? LoadInst(at, .Trivial) : LoadBorrowInst(at))
+        let function = block.function
+        let done = function.addBlock()
+        let others = function.addBlock()
+        var cases: (caseIndex: Int, target: SilBlock)[] = []
+        for i in 0..<type.cases.count {
+            guard let payload = type.cases[i].payload, carried(by: payload) != LentAddresses.nothing else {
+                continue
+            }
+
+            let target = function.addBlock()
+            _ = target.addArgument(payload, guaranteed: !payload.isTrivial)
+            cases.append((caseIndex: i, target: target))
+            if !type.isTrivial {
+                _ = target.append(EndBorrowInst(value))
+            }
+
+            let end = walk(payload, target.append(EnumPayloadAddrInst(at, i)), target)
+            _ = end.append(BranchInst(done))
+        }
+
+        if !type.isTrivial {
+            _ = others.append(EndBorrowInst(value))
+        }
+
+        _ = others.append(BranchInst(done))
+        _ = block.append(SwitchEnumInst(value, cases, cases.count == type.cases.count ? none : others))
+        if cases.count == type.cases.count {
+            function.blocks.removeAll(where: { $0 === others })
+        }
+
+        return done
+    }
+
+    /// Each element's, in the buffer as it is: one that others hold too has
+    /// the same addresses for them. An element that is no address has a
+    /// function of its own, as it may hold an array of its like.
+    fn walkElements(_ element: SilType, _ at: SilValue, _ block: SilBlock) -> SilBlock {
+        let function = block.function
+        let header = function.addBlock()
+        let body = function.addBlock()
+        let done = function.addBlock()
+        let array = block.append(LoadBorrowInst(at))
+        let count = block.append(BuiltinInst("array_count", .int, [array]))
+        _ = block.append(EndBorrowInst(array))
+        _ = block.append(BranchInst(header, [block.append(IntegerLiteralInst(.int, 0))]))
+        let index = header.addArgument(.int)
+        let more = header.append(BuiltinInst("cmp_lt_Int", .bool, [index, count]))
+        _ = header.append(CondBranchInst(more, body, [], done, []))
+        let place = body.append(BuiltinInst("array_element_ref", .address(element), [at, index]))
+        if element is AddressType {
+            _ = walk(element, place, body)
+        } else {
+            for instruction in moving(at: place, from: function.entry.arguments[1], to: function.entry.arguments[2]) {
+                _ = body.append(instruction)
+            }
+        }
+
+        let next = body.append(BuiltinInst("add_Int", .int, [index, body.append(IntegerLiteralInst(.int, 1))]))
+        _ = body.append(BranchInst(header, [next]))
+        return done
+    }
+}
+
+/// Which closures keep an address: those that have captured one, a 'T&' and
+/// not an 'inout' parameter, which is moved into a box that they share, and
+/// that something may call later.
+final class KeepingClosures {
+    let silModule: SilModule
+    var found: Bool? = none
+
+    init(_ silModule: SilModule) {
+        self.silModule = silModule
+    }
+
+    /// Whether any in the program does. One of the units of a program does
+    /// not know of the others'.
+    var any: Bool {
+        get {
+            if let known = found {
+                return known
+            }
+
+            let one = silModule.unit != none || silModule.functions.contains(where: { function in
+                function.blocks.contains(where: { block in
+                    block.instructions.contains(where: { ($0 as? PartialApplyInst).map({ KeepingClosures.keeps($0, function) }) ?? false })
+                })
+            })
+
+            found = one
+            return one
+        }
+    }
+
+    static fn keeps(_ closure: PartialApplyInst, _ function: SilFunction) -> Bool {
+        return closure.operands.contains(where: { !($0 === closure.operands[0]) && ShareStores.mayHold($0.type) }) && !KeepingClosures.isLent(closure, function)
+    }
+
+    /// Whether a closure is only called, or lent to calls that do not keep it.
+    static fn isLent(_ closure: PartialApplyInst, _ function: SilFunction) -> Bool {
+        for block in function.blocks {
+            for user in block.instructions {
+                for i in 0..<user.operands.count where user.operands[i] === closure {
+                    if user is DestroyValueInst || user is EndBorrowInst {
+                        continue
+                    }
+
+                    var lentTo: Int[]? = none
+                    if let apply = user as? ApplyInst {
+                        lentTo = apply.lent
+                    } else if let tryApply = user as? TryApplyInst {
+                        lentTo = tryApply.lent
+                    }
+
+                    guard let kept = lentTo, i == 0 || kept.contains(i - 1) else {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+}

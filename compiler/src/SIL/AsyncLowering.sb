@@ -141,6 +141,9 @@ struct AsyncSuspension {
     let resume: SilBlock
     let owned: SilValue[]
     let callee: SilValue?
+
+    /// What is moved out of its place into a slot meanwhile (HeldStorage.lend).
+    let lent: StoreInst[]
 }
 
 final class AsyncLowerer {
@@ -152,6 +155,7 @@ final class AsyncLowerer {
 
     /// For the function being split, the owned values live at each place it may suspend.
     var ownedAt: Dictionary<SilInstruction, SilValue[]> = [:]
+    var lentAt: Dictionary<SilInstruction, StoreInst[]> = [:]
 
     /// For the function being split, its places it may suspend so far (the C#'s list Suspend is given).
     var suspensions: AsyncSuspension[] = []
@@ -668,6 +672,7 @@ final class AsyncLowerer {
         AsyncLowerer.reborrow(function)
 
         ownedAt = AsyncLowerer.ownedAtSuspensions(function)
+        lentAt = HeldStorage.lentAtSuspensions(function)
         let name = function.name
         let original = function.type
         let frameHead = head(original.result, original.thrown)
@@ -1020,6 +1025,13 @@ final class AsyncLowerer {
                 }
             }
 
+            // A whole place's value, lent in a slot, the last lent first.
+            for store in suspension.lent.reversed() {
+                if let slot = reached(block, store.address, suspension.owned), let place = reached(block, (store.value as! LoadInst).address, suspension.owned) {
+                    _ = block.append(StoreInst(block.append(LoadInst(slot, .Take)), place, .Assign))
+                }
+            }
+
             // Each range lent, given back where it still is, the last lent
             // first (a range of a range before the range): the view's
             // reference the lender's again, the view emptied. One whose
@@ -1243,7 +1255,7 @@ final class AsyncLowerer {
                 _ = suspendBlock.append(again)
             }
 
-            suspensions.append(AsyncSuspension(suspend: suspendBlock, resume: resume, owned: ownedAt[instruction] ?? [], callee: callee))
+            suspensions.append(AsyncSuspension(suspend: suspendBlock, resume: resume, owned: ownedAt[instruction] ?? [], callee: callee, lent: lentAt[instruction] ?? []))
             AsyncLowerer.setState(suspendBlock, frameSelf!, suspensions.count, location)
             let returned = ReturnInst(suspendBlock.append(IntegerLiteralInst(SilType.bool, 0)))
             returned.location = location

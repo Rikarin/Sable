@@ -359,11 +359,31 @@ such a build does with it is limited as follows:
   whole call. The array is moved out of its place where the call may reach that
   place, and put back after it: meanwhile the place reads as an empty array, and
   what was stored there is dropped when the call returns.
-- **A whole place lent** (`f(&o.item)`) is written and read where it is, so the
-  callee sees what else is stored there. This is **not memory safe**: what the
-  callee has borrowed out of the place (`g(item)`, `for x in items`) is freed
-  when something replaces the value there. Programs that cannot rule that out
+- **A whole place lent** (`f(&o.item)`) is held the same: where the call may
+  reach the place, what is in it is moved into storage of the caller's own,
+  which the call is given, and moved back after it. So what the callee has
+  borrowed out of it (`g(item)`, `for x in items`) is not freed when something
+  replaces the value in the place; that value is dropped when the call returns.
+  Read meanwhile, the place is empty: an array or a string with nothing in it,
+  and anything else that is counted, a class's reference or a string in a union,
+  is none at all, whose use ends the program. A value that holds nothing counted
+  is written and read where it is. A reference into the value that the callee
+  gives back, or leaves in the value itself or in another `inout` argument,
+  refers to the place once the value is back in it.
+- **A closure over the value** is the exception. Where the callee may give back,
+  or leave in one of those, a closure that has captured a reference into it
+  (`let name = &item.name`, then `return { name }`; one that names the `inout`
+  parameter itself has captured no reference), the place is lent as it is. This
+  is **not memory safe**: what is in the place is freed if something replaces it
+  before the callee is done with it. It is lent so too where a closure is part of
+  what the callee is lent or gives back and the callee's code is not known where
+  the call is compiled: a method that may be overridden, a function value, a
+  function of another part of the program. Programs that cannot rule that out
   are built with `--exclusivity=checked`.
+
+The move is no copy and no retain, and is made only where the call may reach the
+place: one that calls nothing unknown, runs no unknown `deinit` and writes no
+such field has its place lent as it is, at no cost.
 
 ---
 

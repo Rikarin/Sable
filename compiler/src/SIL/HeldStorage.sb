@@ -19,11 +19,39 @@ import Sable.Collections
 /// that the passes see the rest of the code as it is, and 'run' turns what is
 /// left into the moves once the passes are done, asking again: a call that
 /// was inlined, or a deinit that writes no such field, needs nothing held.
+///
+/// A whole place lent, 'f(&o.item, o)', is the same (#1651). What is in it is
+/// moved into a slot of the caller's own, which the call is given in its
+/// stead, and moved back after: so whatever a function is given 'inout' is
+/// its alone, as the passes and LLVM take it to be ('noalias'), and what it
+/// borrows out of there ('g(item)', 'for x in items') nothing else replaces.
+/// The place is empty meanwhile: no elements, an empty text, else all zeros,
+/// which is destroyed as nothing.
+/// That is neither a copy, which would have an array grow into another
+/// buffer, nor a retain. Its markers, 'access_hold_whole' and
+/// 'access_put_back_whole', are gone once 'prune' is done: a pass may tell the
+/// place given from the place reached only while one is a slot.
 struct HeldStorage {
     static let hold: String = "access_hold"
     static let putBack: String = "access_put_back"
+    static let holdWhole: String = "access_hold_whole"
+    static let putBackWhole: String = "access_put_back_whole"
 
-    static fn isMarker(_ name: String) -> Bool => name == HeldStorage.hold || name == HeldStorage.putBack
+    static fn isMarker(_ name: String) -> Bool => name == HeldStorage.hold || name == HeldStorage.putBack || HeldStorage.isWhole(name)
+
+    static fn isWhole(_ name: String) -> Bool => name == HeldStorage.holdWhole || name == HeldStorage.putBackWhole
+
+    /// Whether what is in the place may be moved out of it for a call that is
+    /// lent the whole of it: another part of the program can reach the place
+    /// (SharedStorage), and it may hold memory. A value laid out at run time
+    /// is left where it is.
+    static fn holdsWhole(_ place: SilValue) -> Bool {
+        guard SharedStorage.contains(place), let pointer = place.type as? AddressType else {
+            return false
+        }
+
+        return !pointer.pointee.isTrivial && !SilType.isIndirect(pointer.pointee) && !SilType.mentionsOpaque(pointer.pointee)
+    }
 
     /// The array or slice whose buffer an address is in, the outermost where
     /// one is in another: 'o.grid' of 'o.grid[i].cells[j].n'. Moved out of
@@ -83,6 +111,7 @@ struct HeldStorage {
     /// of them where the accesses are checked.
     static fn prune(_ silModule: SilModule) {
         var reach: PlaceWrites? = none
+        let keeping = KeepingClosures(silModule)
         for function in silModule.functions {
             let holds = HeldStorage.holds(function)
             if holds.isEmpty {
@@ -99,7 +128,11 @@ struct HeldStorage {
             for hold in holds {
                 let (ends, reached) = HeldStorage.ends(of: hold, writes)
                 if reached && !HeldStorage.isOwn(hold.operands[0]) {
-                    continue
+                    if hold.name == HeldStorage.hold {
+                        continue
+                    }
+
+                    HeldStorage.lend(keeping, hold, ends)
                 }
 
                 var markers = ends
@@ -116,7 +149,7 @@ struct HeldStorage {
         var found: BuiltinInst[] = []
         for block in function.blocks {
             for instruction in block.instructions {
-                if let marker = instruction as? BuiltinInst, marker.name == HeldStorage.hold {
+                if let marker = instruction as? BuiltinInst, marker.name == HeldStorage.hold || marker.name == HeldStorage.holdWhole {
                     found.append(marker)
                 }
             }
@@ -165,6 +198,7 @@ struct HeldStorage {
     /// and whether something on the way may reach its place.
     static fn ends(of hold: BuiltinInst, _ writes: PlaceWrites) -> (ends: BuiltinInst[], reached: Bool) {
         let place = hold.operands[0]
+        let closing = hold.name == HeldStorage.hold ? HeldStorage.putBack : HeldStorage.putBackWhole
         var ends: BuiltinInst[] = []
         var reached = false
         var seen = Set<SilBlock>()
@@ -176,7 +210,7 @@ struct HeldStorage {
             for i in from..<block.instructions.count {
                 let instruction = block.instructions[i]
                 if let marker = instruction as? BuiltinInst, SharedStorage.isMarker(marker.name) {
-                    if marker.name == HeldStorage.putBack && marker.operands[0] === place {
+                    if marker.name == closing && marker.operands[0] === place {
                         ends.append(marker)
                         ended = true
                         break
@@ -185,7 +219,7 @@ struct HeldStorage {
                     continue
                 }
 
-                reached = reached || writes.may(instruction, reach: place)
+                reached = reached || writes.may(instruction, reach: place, whole: hold.name == HeldStorage.holdWhole)
             }
 
             from = 0
@@ -218,6 +252,203 @@ struct HeldStorage {
         }
     }
 
+    /// What is in the place at 'hold' moved into a slot, which what uses the
+    /// place until 'ends' is given instead, and back at each of those; an
+    /// address in it that is kept is moved with it (LentAddresses). Left
+    /// where it is if one may be kept that cannot be found again.
+    static fn lend(_ keeping: KeepingClosures, _ hold: BuiltinInst, _ ends: BuiltinInst[]) {
+        let place = hold.operands[0]
+        guard let pointer = place.type as? AddressType else {
+            return
+        }
+
+        let addresses = LentAddresses(keeping, hold.block!.function, pointer.pointee)
+        guard let kept = addresses.plan(HeldStorage.between(hold, HeldStorage.putBackWhole), place) else {
+            return
+        }
+
+        let slot = AllocStackInst(pointer.pointee)
+        let held = LoadInst(place, .Take)
+        held.isHeld = true
+        for instruction in HeldStorage.between(hold, HeldStorage.putBackWhole) {
+            for i in 0..<instruction.operands.count {
+                if let moved = HeldStorage.rebased(instruction.operands[i], place, slot, before: instruction) {
+                    instruction.setOperand(i, moved)
+                }
+            }
+        }
+
+        HeldStorage.insert([slot, held, StoreInst(held, slot, .Init)], before: hold)
+        HeldStorage.insert(HeldStorage.emptying(place), before: hold)
+        for each in kept {
+            addresses.move(each, from: slot, to: place)
+        }
+
+        // The value's own, of what is in it: in the slot now, and in the place again.
+        let refersToItself = addresses.carried(by: pointer.pointee) != LentAddresses.nothing
+        if refersToItself {
+            HeldStorage.insert(addresses.moving(at: slot, from: place, to: slot), before: hold)
+        }
+
+        for end in ends {
+            if refersToItself {
+                HeldStorage.insert(addresses.moving(at: slot, from: slot, to: place), before: end)
+            }
+
+            let back = LoadInst(slot, .Take)
+            HeldStorage.insert([back, StoreInst(back, place, .Assign), DeallocStackInst(slot)], before: end)
+        }
+    }
+
+    /// Puts a text with nothing in it where a string was in a place all
+    /// zeros: an array of none is zero, and a string is an object.
+    static fn emptying(_ place: SilValue) -> SilInstruction[] {
+        let type = (place.type as! AddressType).pointee
+        if type == .string {
+            let text = StringLiteralInst("")
+            return [text, StoreInst(text, place, .Init)]
+        }
+
+        var parts: SilInstruction[] = []
+        if let structType = type as? StructType {
+            parts = (0..<structType.fields.count).map({ StructElementAddrInst(place, $0) })
+        } else if let tuple = type as? TupleType {
+            parts = (0..<tuple.elements.count).map({ TupleElementAddrInst(place, $0) })
+        }
+
+        var added: SilInstruction[] = []
+        for part in parts {
+            let filled = HeldStorage.emptying(part)
+            if !filled.isEmpty {
+                added.append(part)
+                added.append(contentsOf: filled)
+            }
+        }
+
+        return added
+    }
+
+    /// The instructions from 'hold' until its place is put back, on every path.
+    static fn between(_ hold: BuiltinInst, _ closing: String) -> SilInstruction[] {
+        var found: SilInstruction[] = []
+        var seen = Set<SilBlock>()
+        var pending = [hold.block!]
+        var from = SilEdit.indexOf(hold.block!.instructions, hold) + 1
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            var ended = false
+            for i in from..<block.instructions.count {
+                let instruction = block.instructions[i]
+                if let marker = instruction as? BuiltinInst, SharedStorage.isMarker(marker.name) {
+                    if marker.name == closing && marker.operands[0] === hold.operands[0] {
+                        ended = true
+                        break
+                    }
+
+                    continue
+                }
+
+                found.append(instruction)
+            }
+
+            from = 0
+            if !ended {
+                for successor in block.successors {
+                    if seen.insert(successor) {
+                        pending.append(successor)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the type is one 'asked' says yes to, or a value of it has one
+    /// in itself, not by a reference.
+    static fn holds(_ type: SilType, _ asked: (SilType) -> Bool) -> Bool {
+        if asked(type) {
+            return true
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.contains(where: { HeldStorage.holds($0, asked) })
+        }
+
+        if let structType = type as? StructType {
+            return structType.fields.contains(where: { HeldStorage.holds($0.type, asked) })
+        }
+
+        if let enumType = type as? EnumType {
+            return enumType.cases.contains(where: { $0.payload.map({ HeldStorage.holds($0, asked) }) ?? false })
+        }
+
+        if let fixedArray = type as? FixedArrayType {
+            return HeldStorage.holds(fixedArray.element, asked)
+        }
+
+        return false
+    }
+
+    /// The address where the value of 'place' is in 'slot', for one in
+    /// 'place'; none for any other.
+    static fn rebased(_ address: SilValue, _ place: SilValue, _ slot: SilValue, before: SilInstruction) -> SilValue? {
+        if address === place {
+            return slot
+        }
+
+        guard let around = HeldStorage.around(address), let within = HeldStorage.rebased(around, place, slot, before: before) else {
+            return none
+        }
+
+        let made = (address as! SilInstruction).clone({ $0 === around ? within : $0 }, { $0 })
+        HeldStorage.insert([made], before: before)
+        return made
+    }
+
+    /// The values 'lend' moved into a slot that are there at each place an
+    /// async function may suspend: a frame dropped there moves them back.
+    static fn lentAtSuspensions(_ function: SilFunction) -> Dictionary<SilInstruction, StoreInst[]> {
+        var found: Dictionary<SilInstruction, StoreInst[]> = [:]
+        for lending in function.blocks {
+            for k in 0..<lending.instructions.count {
+                guard let store = lending.instructions[k] as? StoreInst, let held = store.value as? LoadInst, held.isHeld, store.address is AllocStackInst else {
+                    continue
+                }
+
+                var seen = Set<SilBlock>()
+                var pending = [lending]
+                var from = k + 1
+                while !pending.isEmpty {
+                    let block = pending.removeLast()
+                    var ended = false
+                    for i in from..<block.instructions.count {
+                        let instruction = block.instructions[i]
+                        if let taken = instruction as? LoadInst, taken.kind == .Take, taken.address === store.address {
+                            ended = true
+                            break
+                        }
+
+                        if AsyncLowering.isSuspension(instruction) {
+                            found[instruction, default: []].append(store)
+                        }
+                    }
+
+                    from = 0
+                    if !ended {
+                        for successor in block.successors {
+                            if seen.insert(successor) {
+                                pending.append(successor)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
     static fn insert(_ added: SilInstruction[], before: SilInstruction) {
         let block = before.block!
         var at = SilEdit.indexOf(block.instructions, before)
@@ -241,6 +472,10 @@ final class PlaceWrites {
     /// anything: a deinit run, a call of what is not known.
     var own: Dictionary<String, (fields: Set<ObjectField>, calls: Set<String>)?> = [:]
 
+    /// Whether the place asked of is lent whole, and not an array for what
+    /// is in it.
+    var wholeLent: Bool = false
+
     /// The same with all it calls.
     var whole: Dictionary<String, Set<ObjectField>?> = [:]
 
@@ -249,10 +484,12 @@ final class PlaceWrites {
     }
 
     /// Whether the instruction, run while the array at 'place' is lent, may
-    /// put another in that place, or change it there.
-    fn may(_ instruction: SilInstruction, reach place: SilValue) -> Bool {
+    /// put another in that place, or change it there; with 'whole', where
+    /// the place itself is lent.
+    fn may(_ instruction: SilInstruction, reach place: SilValue, whole: Bool = false) -> Bool {
         var fields = Set<ObjectField>()
         var calls = Set<String>()
+        wholeLent = whole
         if !add(instruction, lent: place, &fields, &calls) {
             return true
         }
@@ -384,6 +621,11 @@ final class PlaceWrites {
             return false
         }
 
+        // What moves addresses writes only those.
+        if LentAddresses.isMade(called.function) {
+            return true
+        }
+
         // A place it is given it may write.
         for operand in instruction.operands where operand.type is AddressType {
             if !write(operand, lent, &fields) {
@@ -398,6 +640,21 @@ final class PlaceWrites {
     fn write(_ address: SilValue, _ lent: SilValue?, _ fields: inout Set<ObjectField>) -> Bool {
         if let place = lent, let from = HeldStorage.lender(address), from === place {
             return true
+        }
+
+        if let place = lent, wholeLent {
+            var at = address
+            while true {
+                if at === place {
+                    return true
+                }
+
+                guard let around = HeldStorage.around(at) else {
+                    break
+                }
+
+                at = around
+            }
         }
 
         let (known, field) = PlaceWrites.root(address)

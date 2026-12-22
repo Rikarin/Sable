@@ -96,6 +96,53 @@ public struct SilVerifier {
         return errors
     }
 
+    /// That every value is made before it is used: what still holds of a
+    /// module that has begun to be lowered for what runs it
+    /// (AsyncLowering), which 'verify' no longer looks at.
+    public static fn verifyMade(_ silModule: SilModule) -> String[] {
+        var errors: String[] = []
+        for function in silModule.functions where !function.blocks.isEmpty {
+            SilVerifier.verifyMade(function, DominatorTree(function), { block, message in
+                errors.append("@\(function.name) bb\(SilVerifier.indexOf(function, block!)): \(message)")
+            })
+        }
+
+        return errors
+    }
+
+    /// SSA: each value a block the entry reaches uses is made before it: an
+    /// earlier instruction of the block, or in a block that dominates it.
+    static fn verifyMade(_ function: SilFunction, _ dominators: DominatorTree, _ error: (SilBlock?, String) -> ()) {
+        // Each value's block, by its place among the function's, and its
+        // place in the block, an argument's before every instruction's.
+        var defined: Dictionary<SilValue, (block: Int, index: Int)> = [:]
+        for (b, block) in function.blocks.enumerated() {
+            for argument in block.arguments {
+                defined[argument] = (block: b, index: -1)
+            }
+
+            for (i, instruction) in block.instructions.enumerated() {
+                defined[instruction] = (block: b, index: i)
+            }
+        }
+
+        for (b, block) in function.blocks.enumerated() where dominators.reaches(block) {
+            for (i, instruction) in block.instructions.enumerated() {
+                for operand in instruction.operands {
+                    guard let definition = defined[operand] else {
+                        error(block, "'\(instruction.opcode)' uses a value defined outside the function")
+                        continue
+                    }
+
+                    let dominates = definition.block == b ? definition.index < i : dominators.dominates(function.blocks[definition.block], block)
+                    if !dominates {
+                        error(block, "'\(instruction.opcode)' uses a value whose definition does not dominate it")
+                    }
+                }
+            }
+        }
+    }
+
     /// What every build is held to, one that verifies nothing else too: no
     /// two methods in one slot of a class's vtable, nor two requirements at
     /// one key of a witness table. A call of the one would run the other
@@ -207,35 +254,7 @@ public struct SilVerifier {
             return errors
         }
 
-        // ---- SSA: definitions dominate uses ---------------------------------
-        // Each value's block, by its place among the function's, and its
-        // place in the block, an argument's before every instruction's.
-        var defined: Dictionary<SilValue, (block: Int, index: Int)> = [:]
-        for (b, block) in function.blocks.enumerated() {
-            for argument in block.arguments {
-                defined[argument] = (block: b, index: -1)
-            }
-
-            for (i, instruction) in block.instructions.enumerated() {
-                defined[instruction] = (block: b, index: i)
-            }
-        }
-
-        for (b, block) in function.blocks.enumerated() {
-            for (i, instruction) in block.instructions.enumerated() {
-                for operand in instruction.operands {
-                    guard let definition = defined[operand] else {
-                        error(block, "'\(instruction.opcode)' uses a value defined outside the function")
-                        continue
-                    }
-
-                    let dominates = definition.block == b ? definition.index < i : dominators.dominates(function.blocks[definition.block], block)
-                    if !dominates {
-                        error(block, "'\(instruction.opcode)' uses a value whose definition does not dominate it")
-                    }
-                }
-            }
-        }
+        SilVerifier.verifyMade(function, dominators, error)
 
         // ---- Types ----------------------------------------------------------
         for block in function.blocks {

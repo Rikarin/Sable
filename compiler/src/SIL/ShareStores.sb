@@ -434,6 +434,9 @@ final class ShareStoresFunction {
     var atStart: Dictionary<SilBlock, SilInstruction[]> = [:]
     var uses: Dictionary<SilValue, SilInstruction[]>? = none
     var dominators: DominatorTree? = none
+
+    /// The blocks each block leads to, once asked after.
+    var led: Dictionary<SilBlock, Set<SilBlock>> = [:]
     var entered: Dictionary<SilBlock, Int>? = none
     let owners: [String: ShareStoresOwner]
 
@@ -714,9 +717,15 @@ final class ShareStoresFunction {
 
         // 'var r = &a.node; if c { r = &b.node }; r = node': 'b.node' may not
         // have been made. Its address is made again, of what the slot keeps,
-        // if it does by then, or of the global.
+        // if it does by then, or of the global. Where no path leads from the
+        // address to the instruction, as to a call that comes before it, it
+        // never has been.
         var made: SilInstruction? = none
         if !dominates(root.address, instruction) {
+            if !leads(root.address, instruction) {
+                return
+            }
+
             made = ShareStoresFunction.remade(root.address)
             if made == none {
                 fatalError("in \(function.name), the address a \(root.address.opcode) gives is used where it may not have been made")
@@ -809,9 +818,10 @@ final class ShareStoresFunction {
         return edge
     }
 
+    /// Whether the one is surely done before the other is.
     fn dominates(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
         if first.block === then.block {
-            return true
+            return first !== then && isBefore(first, then)
         }
 
         if dominators == none {
@@ -820,5 +830,39 @@ final class ShareStoresFunction {
 
         // Code that nothing reaches is not run.
         return !dominators!.reaches(then.block!) || dominators!.dominates(first.block!, then.block!)
+    }
+
+    /// Whether the one comes before the other in the block both are in.
+    fn isBefore(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
+        for instruction in first.block!.instructions {
+            if instruction === first {
+                return true
+            }
+
+            if instruction === then {
+                return false
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the one may be done after the other was, where it is not
+    /// surely: by a way from the other's block to its own.
+    fn leads(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
+        let from = first.block!
+        if led[from] == none {
+            var found = Set<SilBlock>()
+            var pending = [from]
+            while let block = pending.popLast() {
+                for next in block.successors where found.insert(next) {
+                    pending.append(next)
+                }
+            }
+
+            led[from] = found
+        }
+
+        return led[from]!.contains(then.block!)
     }
 }

@@ -305,6 +305,86 @@ fn aCancelledCallEndsCancelled() async throws {
     await served.stop()
 }
 
+/// A server that answers no request: it says when one has come, by its
+/// connection's number, and when the client reset its stream.
+@immutable
+final class Unanswering: HttpServerHandler {
+    let came: Channel<Int> = Channel()
+    let reset: Channel<Bool> = Channel()
+
+    async fn handle(_ request: HttpServerRequest) throws -> HttpResponse {
+        came.trySend(request.connection.id)
+        _ = await request.aborted.cancellationRequested()
+        reset.trySend(true)
+        throw CancellationError()
+    }
+}
+
+/// How a call the server does not answer is given up.
+enum GivenUp {
+    Cancelled,
+    PastItsDeadline,
+    ItsTaskCancelled,
+}
+
+/// A call given up so once the server has it: its connection's number, once
+/// the server has seen its stream reset.
+fn giveUp(_ client: Demo.CalculatorClient, _ server: Unanswering, _ how: GivenUp) async throws -> Int? {
+    var connection: Int? = none
+    match how {
+        case .Cancelled => {
+            let call = try await client.count(number(1))
+            connection = await server.came.receive()
+            call.cancel()
+        }
+        case .PastItsDeadline => {
+            // Longer each time, should the deadline pass before the request
+            // has been sent, and the server never see it.
+            for milliseconds in [50, 1000, 10000] {
+                let thrown = await expectThrows(GrpcStatus.self) { _ = try await client.echo(number(1), options: GrpcCallOptions(timeout: .milliseconds(milliseconds))) }
+                expect(thrown?.code == .deadlineExceeded)
+                connection = server.came.tryReceive()
+                if connection != none {
+                    break
+                }
+            }
+        }
+        case .ItsTaskCancelled => {
+            let calling = Task.spawn {
+                let thrown = await expectThrows(GrpcStatus.self) { _ = try await client.echo(number(1)) }
+                return thrown?.code
+            }
+
+            connection = await server.came.receive()
+            calling.cancel()
+            expect(await calling.value == GrpcStatusCode.cancelled)
+        }
+    }
+
+    expect(await server.reset.receive() == true)
+    return connection
+}
+
+@test(arguments: [GivenUp.Cancelled, .PastItsDeadline, .ItsTaskCancelled])
+fn aCallGivenUpUnansweredResetsItsStream(_ how: GivenUp) async throws {
+    let unanswering = Unanswering()
+    var options = HttpServerOptions()
+    options.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: options, app: unanswering, clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let served = Served(server, source, Task.spawn { try! await server.run(cancellation: token) })
+    let channel = channel(served)
+    let client = Demo.CalculatorClient(channel)
+    let first = try await giveUp(client, unanswering, how)
+    // Its stream alone was: the connection takes the next call.
+    let second = try await giveUp(client, unanswering, how)
+    expect(first != none && first == second)
+    channel.close()
+    await served.stop()
+}
+
 @test
 fn messagesAreCompressedBothWays() async throws {
     var options = GrpcServiceOptions()

@@ -9,6 +9,7 @@ module GrpcClientTests
 // tests/lib/Sable.Web.Grpc. Tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Net.Grpc
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Net.Grpc
@@ -497,6 +498,165 @@ fn aCancelledCallFailsWhatFollows() async throws {
     expect(call.status!.code == .cancelled)
     await expectThrows(GrpcStatus(.cancelled, "the call was cancelled")) { try await call.send(GrpcHealthCheckRequest()) }
     await expectThrows(GrpcStatus(.cancelled, "the call was cancelled")) { _ = try await call.receive() }
+}
+
+/// A server that has each request and answers when it is told to, or never:
+/// it says when a request has come and when one was cancelled.
+@immutable
+final class Unanswering: HttpHandler {
+    let came: Channel<Bool> = Channel()
+    let cancelled: Channel<Bool> = Channel()
+    let answer: Oneshot<Bool> = Oneshot()
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        came.trySend(true)
+        _ = await answer.receive()
+        if Task.isCancelled {
+            cancelled.trySend(true)
+            throw .Cancelled
+        }
+
+        return HttpResponse(.ok, headers: grpcFields(), body: HttpBody(bytes: framed([GrpcHealthCheckResponse(status: .Serving)])))
+    }
+}
+
+@test
+fn aCallCancelledBeforeItsHeadCancelsItsRequest() async throws {
+    let server = Unanswering()
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: server)
+    let call = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())
+    expect(await server.came.receive() == true)
+    call.cancel()
+    expect(await server.cancelled.receive() == true)
+    await expectThrows(GrpcStatus(.cancelled, "the call was cancelled")) { _ = try await call.receive() }
+}
+
+@test
+fn aDeadlineBeforeTheHeadCancelsTheRequest() async throws {
+    let server = Unanswering()
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: server)
+    let thrown = await expectThrows(GrpcStatus.self) {
+        _ = try await Health.unary(channel, method, GrpcHealthCheckRequest(), options: GrpcCallOptions(timeout: .milliseconds(10)))
+    }
+
+    expect(thrown?.code == .deadlineExceeded)
+    expect(await server.cancelled.receive() == true)
+}
+
+@test(arguments: [false, true])
+fn aUnaryCallOfACancelledTaskCancelsItsRequest(_ retries: Bool) async throws {
+    let server = Unanswering()
+    let options = retries ? retrying(FakeHttpHandler()).options : GrpcChannelOptions()
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: server, options: options)
+    let calling = Task.spawn {
+        do {
+            _ = try await Health.unary(channel, method, GrpcHealthCheckRequest())
+        } catch {
+            return error.code
+        }
+
+        return .ok
+    }
+
+    expect(await server.came.receive() == true)
+    calling.cancel()
+    expect(await server.cancelled.receive() == true)
+    expect(await calling.value == .cancelled)
+}
+
+@test
+fn aWaitCutShortLeavesTheCall() async throws {
+    let server = Unanswering()
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: server)
+    let call = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())
+    for headers in [true, false] {
+        let waiting = Task.spawn {
+            do {
+                if headers {
+                    _ = try await call.headers()
+                } else {
+                    _ = try await call.receive()
+                }
+            } catch {
+                return error
+            }
+
+            return GrpcStatus(.ok)
+        }
+
+        waiting.cancel()
+        expect(await waiting.value == GrpcStatus(.cancelled, "the task was cancelled while it waited"))
+    }
+
+    expect(call.status == none)
+    server.answer.send(true)
+    expect(try await call.receive()!.status == .Serving)
+}
+
+@test
+fn aWaitCutShortInsideAMessageLosesNoneOfIt() async throws {
+    let pipe = Pipe()
+    let fake = FakeHttpHandler()
+    fake.respond({ _ in HttpResponse(.ok, headers: grpcFields(), body: HttpBody(stream: Gated(pipe.reader))) })
+    let channel = try GrpcChannel("http://127.0.0.1:1", over: fake)
+    let call = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())
+    let bytes = framed([GrpcHealthCheckResponse(status: .NotServing)])
+    try await pipe.writer.write(bytes[0..<6])
+    let waiting = Task.spawn {
+        do {
+            _ = try await call.receive()
+        } catch {
+            return error.code
+        }
+
+        return .ok
+    }
+
+    // Until it has taken the part there is, or a little longer.
+    await Task.settle()
+    waiting.cancel()
+    expect(await waiting.value == .cancelled)
+    expect(call.status == none)
+    try await pipe.writer.write(bytes[6...])
+    expect(try await call.receive()!.status == .NotServing)
+}
+
+/// A pipe's reader whose read, as a connection's does, throws `Cancelled`
+/// where its task is cancelled.
+@immutable
+final class Gated: AsyncReader {
+    let bytes: Channel<U8[]> = Channel()
+
+    init(_ reader: PipeReader) {
+        let bytes = self.bytes
+        unsafe {
+            _ = Task.detached {
+                while let got = try? await reader.read(upTo: 64), !got.isEmpty {
+                    bytes.trySend(got)
+                }
+
+                bytes.close()
+            }
+        }
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        guard let got = await bytes.receive() else {
+            if Task.isCancelled {
+                throw .Cancelled
+            }
+
+            return []
+        }
+
+        return got
+    }
+
+    fn read(into buffer: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: buffer.count)
+        buffer[0..<got.count] = got[0...]
+        return got.count
+    }
 }
 
 @test

@@ -1,9 +1,9 @@
 module QuicLimitTests
 
 // Numbers at the ends of what a variable-length integer holds, 0 and
-// 2^62 - 1 (RFC 9000 §16), in every frame a QuicEngine (Sable.Net.Quic)
-// reads: each is taken, or closes the connection with an error of the
-// transport's, and none ends the program.
+// 2^62 - 1 (RFC 9000 §16), in every frame and every transport parameter a
+// QuicEngine (Sable.Net.Quic) reads: each is taken, or closes the
+// connection with an error of the transport's, and none ends the program.
 // Run with
 //     tools/stdlib-coverage.sh Sable.Net.Quic
 
@@ -28,7 +28,8 @@ fn serverGiven(_ frames: U8[]) -> QuicEngine {
     return QuicEngine.accepting(datagram, from: clientAddress, options: QuicTestIdentity().serverOptions(), now: .origin)!
 }
 
-/// Whether an engine goes on, or closed for a fault of its peer's.
+/// Whether an engine goes on, or ended for a fault of its peer's or for
+/// its idleness.
 fn isAnswered(_ engine: QuicEngine) -> Bool {
     guard let error = engine.error else {
         return !engine.isClosing
@@ -36,6 +37,10 @@ fn isAnswered(_ engine: QuicEngine) -> Bool {
 
     if case .Transport(_, _, let byPeer) = error {
         return !byPeer
+    }
+
+    if case .IdleTimeout = error {
+        return true
     }
 
     return false
@@ -143,9 +148,10 @@ fn everyFrameOfNumbersAtTheirLimitsIsTakenOrClosesTheConnection() {
             var peer = established
             peer.send(joined(varints([type], chosen), rest))
             let closed = type == 0x1C || type == 0x1D
-            expect(closed || isAnswered(peer.server), "\(type:x) \(chosen): \(peer.server.error:?)")
+            let answered = closed || isAnswered(peer.server)
+            expect(answered, "\(type:x) \(chosen): \(peer.server.error:?)")
             // What is reckoned of them later: what may be sent, and when.
-            if let id = try? peer.server.openStream(bidirectional: false), let stream = id {
+            if let stream = try? peer.server.openStream(bidirectional: false) {
                 _ = try? peer.server.write(stream, pattern(3000))
             }
 
@@ -170,7 +176,8 @@ fn everyAckOfNumbersAtTheirLimitsIsTakenOrClosesTheConnection() {
         var peer = established
         peer.drain()
         peer.send(varints([0x02], numbers))
-        expect(isAnswered(peer.server), "\(numbers): \(peer.server.error:?)")
+        let answered = isAnswered(peer.server)
+        expect(answered, "\(numbers): \(peer.server.error:?)")
         peer.turn()
     }
 
@@ -183,7 +190,8 @@ fn everyAckOfNumbersAtTheirLimitsIsTakenOrClosesTheConnection() {
         peer.server.sendSomething()
         peer.drain()
         peer.send(varints([0x03], [1, 0, 0, 0, chosen[3], chosen[4], chosen[5]]))
-        expect(isAnswered(peer.server), "\(chosen): \(peer.server.error:?)")
+        let answered = isAnswered(peer.server)
+        expect(answered, "\(chosen): \(peer.server.error:?)")
         peer.turn()
     }
 }
@@ -192,8 +200,140 @@ extension QuicEngine {
     /// Something to acknowledge: a byte on a new stream, if it may open
     /// one.
     mutating fn sendSomething() {
-        if let id = try? openStream(bidirectional: false), let stream = id {
+        if let stream = try? openStream(bidirectional: false) {
             _ = try? write(stream, [1])
         }
     }
+}
+
+// ---- Transport parameters, and what is reckoned of them --------------------------------
+
+/// The bytes of a client's transport parameters: the one of the id with
+/// the number, after what every client must send.
+fn parameters(_ id: Int, _ number: Int) -> U8[] {
+    var bytes = joined([0x0F, 8], pattern(8))
+    // Streams, for the server to open one of.
+    if id != 0x09 {
+        bytes.append(contentsOf: [0x09, 1, 3])
+    }
+
+    return varints(bytes, [id, QuicVarint.length(of: number), number])
+}
+
+@test
+fn everyTransportParameterAtItsLimitsIsTakenOrClosesTheConnection() {
+    // The parameters of RFC 9000 §18.2 that are numbers, and RFC 9221 §3's,
+    // with the least and the most each may be; one out of its range is a
+    // TRANSPORT_PARAMETER_ERROR (§7.4).
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.maxDatagramFrameSize = 1200
+    let ranges = [
+        (0x01, 0, most), (0x03, 1200, most), (0x04, 0, most), (0x05, 0, most), (0x06, 0, most),
+        (0x07, 0, most), (0x08, 0, 1 << 60), (0x09, 0, 1 << 60), (0x0A, 0, 20), (0x0B, 0, (1 << 14) - 1),
+        (0x0E, 2, most), (0x20, 0, most),
+    ]
+    for (id, low, high) in ranges {
+        var numbers = varintLimits
+        numbers.append(low)
+        numbers.append(high)
+        for number in numbers {
+            var peer = RogueClient(identity, encoded: parameters(id, number), serverOptions: options)
+            if number < low || number > high {
+                expect(peer.server.error?.code == QuicTransportError.transportParameterError.code, "\(id:x) \(number): \(peer.server.error:?)")
+                continue
+            }
+
+            expect(peer.server.isEstablished, "\(id:x) \(number): \(peer.server.error:?)")
+            if let stream = try? peer.server.openStream(bidirectional: false) {
+                _ = try? peer.server.write(stream, pattern(3000))
+            }
+
+            if let count = peer.server.maxDatagramPayload {
+                expect(count >= 0)
+                try! peer.server.sendDatagram(pattern(count))
+            }
+
+            peer.turn()
+            // An ACK of what it sent, its delay the largest.
+            peer.acknowledge(delay: most)
+            peer.server.sendSomething()
+            peer.turn()
+            let answered = isAnswered(peer.server)
+            expect(answered, "\(id:x) \(number): \(peer.server.error:?)")
+        }
+    }
+}
+
+@test(arguments: [(0, 30), (30, 30), (60, 60)])
+fn aPeerWithTheLongestIdleTimeoutTimesOutAtThisEndsOwn(own: Int, seconds: Int) {
+    // The shorter of the two holds (RFC 9000 §10.1), and a peer's may be any
+    // number of milliseconds (§18.2): with none of this end's, the
+    // connection stays as long as anyone can say.
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.idleTimeout = .seconds(own)
+    var given = QuicTransportParameters()
+    given.maxIdleTimeout = most
+    var peer = RogueClient(identity, parameters: given, serverOptions: options)
+    require(peer.server.isEstablished)
+    // What the handshake left to say acknowledged: only the idle timer is
+    // left.
+    peer.drain()
+    peer.acknowledge()
+    let timeout = require(peer.server.nextTimeout) - peer.now
+    if own == 0 {
+        expect(timeout > Duration.days(36500))
+    } else {
+        expect(timeout == .seconds(seconds))
+    }
+}
+
+@test
+fn anIdleTimeoutOfThisEndsAsLongAsADurationIsTaken() {
+    let identity = QuicTestIdentity()
+    var options = identity.clientOptions()
+    options.connection.idleTimeout = .max
+    let later = Instant.origin + Duration.days(1)
+    let client = QuicEngine(host: "localhost", address: serverAddress, options: options, now: later)
+    expect(require(client.nextTimeout) > later)
+}
+
+@test(arguments: [0, 1, 3, 20])
+fn anAckOfTheLongestDelayDoesNotChangeTheRoundTrip(exponent: Int) {
+    // The delay is a number of microseconds shifted by ack_delay_exponent
+    // (RFC 9000 §19.3), and is held to max_ack_delay once the handshake is
+    // confirmed (RFC 9002 §5.3).
+    var given = QuicTransportParameters()
+    given.ackDelayExponent = exponent
+    given.initialMaxStreamsUni = 3
+    given.initialMaxStreamDataUni = 100
+    given.initialMaxData = 100
+    var peer = RogueClient(QuicTestIdentity(), parameters: given)
+    require(peer.server.isEstablished)
+    for _ in 0..<2 {
+        peer.server.sendSomething()
+        expect(peer.drain() > 0)
+        peer.now = peer.now + Duration.milliseconds(40)
+        peer.acknowledge(delay: most)
+        expect(peer.server.error == none, "\(peer.server.error:?)")
+    }
+
+    // Two samples of 40 ms, no delay taken off either: it is more than
+    // there is over the least.
+    expect(peer.server.smoothedRtt == .milliseconds(40), "\(peer.server.smoothedRtt)")
+}
+
+@test(arguments: [0, 1, 2])
+fn aPeerWhoseLargestDatagramFrameHoldsNothingTakesNone(size: Int) {
+    // RFC 9221 §3: 0 says that DATAGRAM frames are not supported.
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.maxDatagramFrameSize = 1200
+    var given = QuicTransportParameters()
+    given.maxDatagramFrameSize = size
+    var peer = RogueClient(identity, parameters: given, serverOptions: options)
+    require(peer.server.isEstablished)
+    expect(peer.server.maxDatagramPayload == none)
+    expect(same(expectThrows(QuicError.self) { try peer.server.sendDatagram([]) }, .Closed))
 }

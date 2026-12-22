@@ -204,9 +204,9 @@ public final class CookieJar {
                     }
                 }
                 case "expires" => {
-                    if let date = try? OffsetDateTime.parseRfc2822(argument.replacing("-", with: " ")) {
+                    if let date = CookieJar.date(argument) {
                         let last = now.adding(CookieJar.longestAge)
-                        cookie.expires = date.instant < last ? date.instant : last
+                        cookie.expires = date < last ? date : last
                     }
                 }
                 case "secure" => {
@@ -247,6 +247,122 @@ public final class CookieJar {
     /// The longest a cookie is kept for, whatever its server asks: what
     /// RFC 6265bis §5.5 has a client do.
     static var longestAge: Duration => .days(400)
+
+    /// The date of an Expires, read as RFC 6265 §5.1.1 says: a time, a day,
+    /// a month and a year, the first word that is each, whatever is around
+    /// and between them; none where one is missing or there is no such
+    /// date.
+    static fn date(_ text: String) -> UtcDateTime? {
+        let bytes = text.utf8Bytes()
+        var time: (Int, Int, Int)? = none
+        var day: Int? = none
+        var month: Int? = none
+        var year: Int? = none
+        var at = 0
+        while at < bytes.count {
+            if CookieJar.isDateDelimiter(bytes[at]) {
+                at += 1
+                continue
+            }
+
+            var end = at
+            while end < bytes.count && !CookieJar.isDateDelimiter(bytes[end]) {
+                end += 1
+            }
+
+            let word = bytes[at..<end]
+            at = end
+            if time == none {
+                time = CookieJar.timeOfDay(word)
+                if time != none {
+                    continue
+                }
+            }
+
+            if day == none {
+                day = CookieJar.number(word, digits: 1...2)
+                if day != none {
+                    continue
+                }
+            }
+
+            if month == none {
+                month = CookieJar.month(word)
+                if month != none {
+                    continue
+                }
+            }
+
+            if year == none {
+                year = CookieJar.number(word, digits: 2...4)
+            }
+        }
+
+        guard let (hour, minute, second) = time, let d = day, let m = month, var y = year else {
+            return none
+        }
+
+        if y < 100 {
+            y += y < 70 ? 2000 : 1900
+        }
+
+        if y < 1601 || hour > 23 || minute > 59 || second > 59 {
+            return none
+        }
+
+        return UtcDateTime.of(year: y, month: m, day: d, hour: hour, minute: minute, second: second)
+    }
+
+    static fn isDateDelimiter(_ byte: U8) -> Bool {
+        return byte == 0x09 || byte >= 0x20 && byte <= 0x2F || byte >= 0x3B && byte <= 0x40 || byte >= 0x5B && byte <= 0x60 || byte >= 0x7B && byte <= 0x7E
+    }
+
+    /// The number a word begins with, of so many digits and no more.
+    static fn number(_ word: U8[:], digits: ClosedRange<Int>) -> Int? {
+        var count = 0
+        var value = 0
+        while count < word.count && word[count] >= 0x30 && word[count] <= 0x39 {
+            if count == digits.upperBound {
+                return none
+            }
+
+            value = value * 10 + Int(word[count] - 0x30)
+            count += 1
+        }
+
+        return count >= digits.lowerBound ? value : none
+    }
+
+    /// The hours, minutes and seconds a word begins with: three numbers of
+    /// one or two digits, a ':' between them.
+    static fn timeOfDay(_ word: U8[:]) -> (Int, Int, Int)? {
+        let parts = word.split(0x3A, maxSplits: 2)
+        if parts.count != 3 || !CookieJar.areDigits(parts[0]) || !CookieJar.areDigits(parts[1]) {
+            return none
+        }
+
+        guard let hour = CookieJar.number(parts[0], digits: 1...2), let minute = CookieJar.number(parts[1], digits: 1...2),
+            let second = CookieJar.number(parts[2], digits: 1...2) else {
+            return none
+        }
+
+        return (hour, minute, second)
+    }
+
+    static fn areDigits(_ bytes: U8[:]) -> Bool {
+        return bytes.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+    }
+
+    /// The month whose first three letters a word begins with, from 1.
+    static fn month(_ word: U8[:]) -> Int? {
+        if word.count < 3 {
+            return none
+        }
+
+        let start = String.fromUtf8Lossy(word[0..<3]).asciiLowercased()
+        let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        return months.firstIndex(of: start).map { $0 + 1 }
+    }
 
     /// Whether the URL's host is an IP address, which no domain is above.
     static fn isAddress(_ url: Url) -> Bool {

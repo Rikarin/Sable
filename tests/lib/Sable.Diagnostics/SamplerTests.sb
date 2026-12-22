@@ -174,6 +174,34 @@ fn spansAreExportedEverySoOften() async {
     expect(exporter.spans.map { $0.name } == ["queued"])
 }
 
+// An interval of nothing, or backwards, is a millisecond: the task sleeps
+// between exports, where it went round without a pause (#1575).
+@test(arguments: [Duration.zero, .seconds(-1), .nanoseconds(1)])
+fn periodicExportsPauseForAMillisecondAtLeast(_ interval: Duration) async {
+    let clock = TestClock()
+    let exporter = InMemorySpanExporter()
+    let processor = BatchSpanProcessor(exporter)
+    processor.ended(record("queued"))
+    let task = processor.exportPeriodically(every: interval, clock: clock)
+    try! await clock.waitForSleepers()
+    expect(clock.nextDeadline == clock.now() + Duration.milliseconds(1))
+    expect(exporter.spans.isEmpty)
+    await clock.advance(by: .milliseconds(1))
+    try! await clock.waitForSleepers()
+    expect(exporter.spans.count == 1 && clock.nextDeadline == clock.now() + Duration.milliseconds(1))
+    task.cancel()
+    await task.value
+
+    let reader = MetricReader()
+    let lines = Atomic(0)
+    let periodic = reader.exportPeriodically(to: ConsoleExporter { _ in lines.add(1) }, every: interval, clock: clock)
+    try! await clock.waitForSleepers()
+    expect(clock.nextDeadline == clock.now() + Duration.milliseconds(1) && lines.load() == 0)
+    periodic.cancel()
+    await periodic.value
+    reader.shutdown()
+}
+
 @test
 fn aViewsBucketsAreTheHistogramsMadeAfter() {
     Metrics.setBuckets(.Explicit(boundaries: [3.0]), for: "sampler.tests.size")

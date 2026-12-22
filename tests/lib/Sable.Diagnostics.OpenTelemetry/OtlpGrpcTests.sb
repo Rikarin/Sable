@@ -113,10 +113,11 @@ fn retriesEnd() async {
     expect(exporter.failed == 1)
 }
 
-@test
-fn exhaustedResourcesAreRetriedOnlyWhenTheServerSaysWhen() async {
+// A status whose google.rpc.RetryInfo asks for the delay.
+fn exhausted(_ seconds: Int, _ nanos: I32) -> GrpcStatus {
     var delay = ProtoWriter()
-    delay.writeInt32(2, 1000)
+    delay.writeInt64(1, seconds)
+    delay.writeInt32(2, nanos)
     var info = ProtoWriter()
     info.writeBytes(1, delay.bytes)
     var anyDetail = ProtoWriter()
@@ -125,7 +126,22 @@ fn exhaustedResourcesAreRetriedOnlyWhenTheServerSaysWhen() async {
     var details = ProtoWriter()
     details.writeInt32(1, 8)
     details.writeBytes(3, anyDetail.bytes)
-    let collector = await GrpcCollector.start(statuses: [GrpcStatus(.resourceExhausted, "slow down", details: details.bytes), GrpcStatus(.resourceExhausted)])
+    return GrpcStatus(.resourceExhausted, "slow down", details: details.bytes)
+}
+
+// Any numbers a collector sends are a delay: limited to what a Duration
+// holds, and never backwards (#1491).
+@test(arguments: [
+    (3, 5, Duration.nanoseconds(3_000_000_005)), (.max, 999_999_999, .max), (9_223_372_037, 0, .max), (9_223_372_036, 999_999_999, .max),
+    (.min, 0, .zero), (-1, -5, .zero), (0, -5, .zero),
+])
+fn aRetryDelayIsLimitedToADuration(_ seconds: Int, _ nanos: I32, _ delay: Duration) {
+    expect(OtlpExporter.retryInfo(exhausted(seconds, nanos)) == delay)
+}
+
+@test
+fn exhaustedResourcesAreRetriedOnlyWhenTheServerSaysWhen() async {
+    let collector = await GrpcCollector.start(statuses: [exhausted(0, 1000), GrpcStatus(.resourceExhausted)])
     let exporter = OtlpExporter(endpoint: collector.endpoint, exportProtocol: .Grpc, resource: resource, pipeline: directHandler())
     exporter.export([span("a")])
     exporter.export([span("b")])

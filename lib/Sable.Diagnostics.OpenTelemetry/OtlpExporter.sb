@@ -217,7 +217,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     }
 
     /// The delay a status's google.rpc.RetryInfo detail asks for: its
-    /// retry_delay, a google.protobuf.Duration; none where it has none.
+    /// retry_delay, a google.protobuf.Duration; none where it has none. One
+    /// longer than a Duration holds is the longest there is, and one
+    /// backwards is none at all, `Duration.zero`.
     ///
     /// ```sable
     /// var delay = ProtoWriter()
@@ -266,7 +268,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                 return none
             }
 
-            return .nanoseconds(seconds * 1_000_000_000 + nanos)
+            // The collector's numbers: any there are.
+            let delay = Duration.seconds(1).saturatingMul(seconds).saturatingAdd(.nanoseconds(nanos))
+            return delay < .zero ? .zero : delay
         }
 
         return none
@@ -392,17 +396,16 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                 return
             }
 
-            let rejected = OtlpExporter.rejected(reply, as: exportProtocol)
-            counts.failed.add(rejected)
-            counts.exported.add(items - rejected)
+            counts.answered(items, rejected: OtlpExporter.rejected(reply, as: exportProtocol))
         } catch {
             counts.failed.add(items)
         }
     }
 
     /// How many of a request's items an Export*ServiceResponse says were
-    /// refused: its partial_success's count; 0 where it has none. In JSON,
-    /// the count of its "partialSuccess".
+    /// refused: its partial_success's count; 0 where it has none, or it is
+    /// less than nought. In JSON, the count of its "partialSuccess", 0 where
+    /// that is no whole number an Int holds.
     ///
     /// ```sable
     /// var w = ProtoWriter()
@@ -426,7 +429,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                     var partial = try reader.readMessage()
                     while let inner = try partial.next() {
                         if inner.field == 1 {
-                            return try partial.readInt64()
+                            let count = try partial.readInt64()
+                            return count < 0 ? 0 : count
                         }
 
                         try partial.skip()
@@ -457,11 +461,13 @@ extension OtlpExporter {
 
         for member in membersOf(partial) {
             if member.key.hasPrefix("rejected") {
+                // Protobuf's JSON writes an int64 as a text, and takes either.
+                var count = asInteger(member.value, as: Int.self) ?? 0
                 if let text = asText(member.value) {
-                    return (try? Int.parse(text)) ?? 0
+                    count = (try? Int.parse(text)) ?? 0
                 }
 
-                return Int(asNumber(member.value) ?? 0.0)
+                return count < 0 ? 0 : count
             }
         }
 
@@ -513,9 +519,7 @@ final class OtlpGrpcCalls: Sendable {
         var attempt = 1
         while true {
             do {
-                let rejected = try await call(signal, body)
-                counts.failed.add(rejected)
-                counts.exported.add(items - rejected)
+                counts.answered(items, rejected: try await call(signal, body))
                 return
             } catch {
                 match retry(attempt, error) {
@@ -566,4 +570,12 @@ final class OtlpCounts: Sendable {
     let exported: Atomic<Int> = Atomic(0)
     let dropped: Atomic<Int> = Atomic(0)
     let failed: Atomic<Int> = Atomic(0)
+
+    // A request of so many items answered: the collector's count of those
+    // rejected is at most all of them.
+    fn answered(_ items: Int, rejected: Int) {
+        let refused = rejected < 0 ? 0 : (rejected > items ? items : rejected)
+        failed.add(refused)
+        exported.add(items - refused)
+    }
 }

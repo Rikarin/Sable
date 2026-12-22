@@ -1620,8 +1620,15 @@ it gives a `Bool`, and a generic operator meets a protocol's requirement as a
 generic method does, one with as many type parameters. A `<` is written apart
 from its type parameters, `operator < <N>(…)`: `<<` is the shift.
 
-A compound assignment evaluates what its target is made of once, before the
-right side: `xs[next()] += f()` calls `next` once, then reads the element,
+An assignment goes from left to right: what its target is made of — the
+object it is in, a subscript's receiver and its indices — is evaluated once,
+before the right side, and the store comes last. `xs[next()] = f()` calls
+`next`, then `f`; `make().count = f()` calls `make`, then `f`; and in
+`xs[i] = advance(&i)` the element is the one `i` named before the call. (A
+tuple of places, below, has its right side evaluated first.)
+
+A compound assignment does the same, and reads the place between the two:
+`xs[next()] += f()` calls `next` once, then reads the element,
 calls `f`, and stores where it read. A target that is part of a place with
 accessors — a computed property, a subscript's `get` and `set`, a property
 an existential requires — is changed where that place is opened, once,

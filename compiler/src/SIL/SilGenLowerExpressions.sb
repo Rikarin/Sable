@@ -1198,14 +1198,17 @@ extension FunctionLowering {
         return emit(LoadInst(slot, type.isTrivial ? .Trivial : .Take))
     }
 
-    /// 'xs[next()] += 1' reads the target, then stores to it, and
-    /// evaluates it once: an index that does more than read a variable, or
-    /// whose variable the right side may change, and an object a call
-    /// gives ('make().count += 1'), are evaluated first, and held, and both
-    /// the read and the store take them from there. False when one could
-    /// not be.
-    fn evaluateTargetOnce(_ assigning: BoundAssignment, _ heldNodes: inout BoundExpression[]) -> Bool {
-        guard let written = AssignmentExpressionSyntax.cast(assigning.syntax), written.operatorToken.kind != SableKind.EqualsToken.raw else {
+    /// What an assignment's place is made of — an object it is in, the
+    /// indices along it — is evaluated before the right side, in the order
+    /// written, and once: 'a[i()] = v()' and 'xs[next()] += 1' call 'i' and
+    /// 'next' first (#1396). Each that does more than read a variable, or
+    /// whose variable the right side may change, is evaluated here and
+    /// held, and both the store and a compound assignment's read take it
+    /// from there. With 'inCall', a plain store's place is about to be a
+    /// setter's call, which evaluates its receiver and indices ahead of the
+    /// value itself. False when one could not be evaluated.
+    fn evaluateTargetOnce(_ assigning: BoundAssignment, _ heldNodes: inout BoundExpression[], inCall: Bool = false) -> Bool {
+        guard let written = AssignmentExpressionSyntax.cast(assigning.syntax) else {
             return true
         }
 
@@ -1215,12 +1218,23 @@ extension FunctionLowering {
             return true
         }
 
-        var changes: Bool? = none
-        return visitTarget(assigning.target, assigning, &heldNodes, &changes)
+        if written.operatorToken.kind == SableKind.EqualsToken.raw {
+            // A constant neither changes what the place is made of nor can
+            // tell when it was.
+            if FunctionLowering.isConstant(assigning.value) {
+                return true
+            }
+
+            if inCall, let subscripted = assigning.target as? BoundIndexAccess, subscripted.subscriptFunction != none, standIn(subscripted) == none, asArrayIndexing(subscripted) == none {
+                return subscripted.receiver.type.isReferenceType || visitTarget(subscripted.receiver, assigning, &heldNodes)
+            }
+        }
+
+        return visitTarget(assigning.target, assigning, &heldNodes)
     }
 
     /// EvaluateTargetOnce's Visit.
-    fn visitTarget(_ place: BoundExpression?, _ assigning: BoundAssignment, _ heldNodes: inout BoundExpression[], _ changes: inout Bool?) -> Bool {
+    fn visitTarget(_ place: BoundExpression?, _ assigning: BoundAssignment, _ heldNodes: inout BoundExpression[]) -> Bool {
         guard let node = place else {
             return true
         }
@@ -1230,24 +1244,20 @@ extension FunctionLowering {
             return true
         }
 
+        // An object the place is in: the place is found from it, however it
+        // was reached.
+        let kind = sub(node.type).typeKind
+        if node !== assigning.target && (kind == .Class || kind == .Actor) {
+            return isSettled(node, assigning) || evaluateOnce(node, &heldNodes)
+        }
+
         if let index = node as? BoundIndexAccess {
-            if !visitTarget(index.receiver, assigning, &heldNodes, &changes) {
+            if !visitTarget(index.receiver, assigning, &heldNodes) {
                 return false
             }
 
             for i in index.indices {
-                var readAgain = FunctionLowering.isRead(i, assigning.target)
-                if readAgain && !(i is BoundLiteral) {
-                    // RightSideChanges: whether the right side may change
-                    // what is read, asked once.
-                    if changes == none {
-                        changes = !FunctionLowering.isRead(assigning.value, assigning.target)
-                    }
-
-                    readAgain = !(changes ?? false)
-                }
-
-                if !readAgain && !evaluateOnce(i, &heldNodes) {
+                if !isSettled(i, assigning) && !evaluateOnce(i, &heldNodes) {
                     return false
                 }
             }
@@ -1256,28 +1266,103 @@ extension FunctionLowering {
         }
 
         if let access = node as? BoundFieldAccess {
-            return visitTarget(access.receiver, assigning, &heldNodes, &changes)
+            return visitTarget(access.receiver, assigning, &heldNodes)
         }
 
-        if let conversion = node as? BoundConversion, conversion.conversionKind == .Identity {
-            return visitTarget(conversion.operand, assigning, &heldNodes, &changes)
+        if let element = node as? BoundTupleElementAccess {
+            return visitTarget(element.receiver, assigning, &heldNodes)
         }
 
-        if let forced = node as? BoundConversion, forced.isForceUnwrap {
-            return visitTarget(forced.operand, assigning, &heldNodes, &changes)
-        }
-
-        var made = node is BoundCall || node is BoundIndirectCall
-        if let unaryNode = node as? BoundUnaryOperator {
-            made = unaryNode.operand is BoundCall || unaryNode.operand is BoundIndirectCall
-        }
-
-        let kind = sub(node.type).typeKind
-        if made && (kind == .Class || kind == .Actor) {
-            return evaluateOnce(node, &heldNodes)
+        if let conversion = node as? BoundConversion, conversion.conversionKind == .Identity || conversion.isForceUnwrap {
+            return visitTarget(conversion.operand, assigning, &heldNodes)
         }
 
         return true
+    }
+
+    /// Whether part of an assignment's place gives the same evaluated after
+    /// the right side as before it: it only reads, and what it reads the
+    /// right side leaves as it is.
+    fn isSettled(_ node: BoundExpression, _ assigning: BoundAssignment) -> Bool {
+        if evaluated[node] != none || node is BoundSuperAccess {
+            return true
+        }
+
+        return FunctionLowering.isRead(node, assigning.target) && (FunctionLowering.isRead(assigning.value, assigning.target) || readsWhatStays(node, assigning.value))
+    }
+
+    /// Whether what a node reads (isRead) is out of 'value''s reach: a
+    /// constant, a 'let', or a variable that only its name reaches and that
+    /// 'value' does not change by it.
+    fn readsWhatStays(_ node: BoundExpression, _ value: BoundExpression) -> Bool {
+        if let local = node as? BoundLocalAccess {
+            if !local.local.isMutable {
+                return true
+            }
+
+            if let info = closure, info.captures[.Of(local.local)] != none {
+                return false
+            }
+
+            return !boxed.contains(local.local) && !FunctionLowering.changes(value, local.local)
+        }
+
+        if let parameter = node as? BoundParameterAccess {
+            return parameter.parameter.modifier != .InOut && parameter.parameter.modifier != .Out || !FunctionLowering.changes(value, parameter.parameter)
+        }
+
+        if let access = node as? BoundFieldAccess {
+            // A global or a static is any code's to change.
+            guard let receiver = access.receiver, !access.field.isStatic, !SilGen.isGlobal(access.field) else {
+                return !access.field.isMutable
+            }
+
+            // A variable of a value is part of what holds the value; one of
+            // an object, any code may reach.
+            if access.field.isMutable && (receiver.type.isReferenceType || receiver is BoundSelfAccess) {
+                return false
+            }
+
+            return readsWhatStays(receiver, value)
+        }
+
+        if let index = node as? BoundIndexAccess {
+            return readsWhatStays(index.receiver, value) && index.indices.allSatisfy({ self.readsWhatStays($0, value) })
+        }
+
+        return node.children.allSatisfy({ child in
+            (child as? BoundExpression).map({ self.readsWhatStays($0, value) }) ?? true
+        })
+    }
+
+    /// Whether evaluating a node changes a local or a parameter by its name:
+    /// stores to it, refers to it, or calls a mutating member of it.
+    static fn changes(_ node: BoundNode, _ variable: Symbol) -> Bool {
+        var changing: BoundNode? = none
+        if let assigned = node as? BoundAssignment {
+            changing = assigned.target
+        } else if let unary = node as? BoundUnaryOperator, unary.operatorKind == .AddressOf || unary.operatorKind == .Move {
+            changing = unary.operand
+        } else if let call = node as? BoundCall {
+            if call.function.isMutating {
+                changing = call.receiver
+            }
+
+            for (i, parameter) in call.function.parameters.enumerated() {
+                if parameter.modifier == .InOut || parameter.modifier == .Out, i < call.arguments.count, FunctionLowering.names(call.arguments[i], variable) {
+                    return true
+                }
+            }
+        } else if let indirect = node as? BoundIndirectCall {
+            // A function value's 'inout' parameters are in its type.
+            changing = indirect.arguments.isEmpty ? none : indirect
+        }
+
+        if let place = changing, FunctionLowering.names(place, variable) {
+            return true
+        }
+
+        return node.children.contains(where: { FunctionLowering.changes($0, variable) })
     }
 
     /// EvaluateTargetOnce's Once.
@@ -1335,7 +1420,7 @@ extension FunctionLowering {
 
     fn assignment(_ assigning: BoundAssignment) -> SilValue? {
         var heldNodes: BoundExpression[] = []
-        let once = evaluateTargetOnce(assigning, &heldNodes)
+        let once = evaluateTargetOnce(assigning, &heldNodes, inCall: true)
         return endEvaluated(heldNodes, once ? assignmentHere(assigning) : none)
     }
 

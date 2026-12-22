@@ -2398,7 +2398,9 @@ value!                    // force-unwrap; traps on None
 
 A `.` or a `[...]` after a link of a chain goes on the chain: `c?.items[0]`
 indexes the array `c` holds, when it holds one, as `c?.items.count` counts
-it, and `xs?[0].count` and `grid?[0][1]` go on from the element. A link
+it, and `xs?[0].count` and `grid?[0][1]` go on from the element. A method
+taken without a call is optional too: `let save = doc?.save` is a
+`(() -> Void)?`, none where `doc` is, and is unwrapped before it is called. A link
 that is optional of its own, a field of type `T?` or a dictionary's
 element, is reached through with `?` again: `c?.next?.items[0]`,
 `c?.table["k"]?.count`.

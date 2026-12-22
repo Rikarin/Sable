@@ -107,6 +107,41 @@ The escape hatch for the third-party case is a wrapper struct:
 struct JsonWrapper<T>: Serializable { let inner: T }
 ```
 
+### Which member meets a requirement
+
+A type's member meets a requirement of a protocol, is its *witness*, where a
+call of the requirement can be a call of the member for every value the
+conformance is of. The checker and the code generator ask one rule
+(`ConformanceRoute.sb`). A member is one where:
+
+- it is of the requirement's kind: a method, a property, a subscript, an
+  initialiser or an operator, `static` where the requirement is and not where
+  it is not;
+- it takes and gives the requirement's types, `Self` being the type and each
+  associated type the one the type has;
+- its arguments have the requirement's labels: `fn f(y: Int)` does not meet
+  `fn f(x: Int)`. A subscript's index has only the label it declares, so
+  `subscript(index: Int)` meets `subscript(position: Int)`;
+- a parameter is `inout` or `out` where the requirement's is, and not where it
+  is not;
+- it does nothing the requirement does not say: it is not `mutating`, `async`
+  or `throws` for one that is none of these. The other way round is fine: a
+  member that does not change the value meets a `mutating` requirement;
+- every type the conformance covers has it. A member of `extension W where T:
+  Sized` meets no requirement of `extension W: Named`, which is of a `W` of
+  anything, though some have it. It does meet one of `extension W: Named where
+  T: Sized`. The same goes for the defaults a protocol's extension gives:
+  one of `extension Named where Self: Sized` is there only for the types that
+  are known to be `Sized`.
+
+Where no member of the type does, the protocol's own default is the witness,
+for a generic and for an `any P` alike, and a member of the same name that
+differs is an overload beside it: with `extension P { fn f() -> Int { return 1
+} }` and `struct S: P { fn f() -> String }`, `f` of an `any P` that holds an
+`S` is 1. A property is no overload: a type's own of another type is an error
+beside a default too. Where there is no default either, the conformance is an error that
+says what differs (S3027), or what the member asks (S3023).
+
 ### Representation
 
 A **witness table** is a static, read-only record:

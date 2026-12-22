@@ -24,10 +24,11 @@ extension SilGen {
     /// a superclass's.
     static fn findField(_ concrete: NamedTypeSymbol, meeting requirement: FieldSymbol) -> FieldSymbol? {
         var sight = ConformanceSight(concrete, meeting: requirement)
+        let rule = WitnessRule(concrete, requirement)
         var type: NamedTypeSymbol? = concrete.originalDefinition
         while let at = type {
             for member in at.members {
-                if let found = member as? FieldSymbol, found.name == requirement.name && !found.isStatic && sight.counts(found) {
+                if let found = member as? FieldSymbol, found.name == requirement.name && !found.isStatic && sight.counts(found) && rule.allows(found) {
                     return found
                 }
             }
@@ -279,9 +280,10 @@ extension SilGen {
         }
 
         // An operator is static wherever it is written; a requirement's says nothing.
+        let rule = compilation.arrayRule(array, requirement, SilGen.owner(requirement))
         var own: FunctionSymbol[] = []
         for member in compilation.arrayMembersMeeting(array, requirement, SilGen.owner(requirement)) {
-            if let f = member as? FunctionSymbol, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, SilGen.sameLabels(f, requirement) {
+            if let f = member as? FunctionSymbol, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, SilGen.sameLabels(f, requirement), rule?.allows(f) ?? true {
                 own.append(f)
             }
         }
@@ -294,14 +296,14 @@ extension SilGen {
             var defaults: FunctionSymbol[] = []
             for member in protocolType.originalDefinition.members {
                 if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
-                    f.parameters.count == requirement.parameters.count, compilation.arraySees(array, f, protocolType) {
+                    f.parameters.count == requirement.parameters.count, compilation.arraySees(array, f, protocolType), rule?.allows(f) ?? true {
                     defaults.append(f)
                 }
             }
 
             let wanted = protocolType.originalDefinition
             let supertypes = compilation.arraySupertypes(array, conformingTo: wanted)
-            let sees = { (f: Symbol) in self.compilation.arraySees(array, f, wanted) }
+            let sees = { (f: Symbol) in self.compilation.arraySees(array, f, wanted) && (rule?.allows(f) ?? true) }
             return SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: true, sees) ?? SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] })
                 ?? SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: false, sees)
         }
@@ -371,14 +373,18 @@ extension SilGen {
             return none
         }
 
-        return SilGen.defaultProperty(of: array, compilation.arraySupertypes(array, conformingTo: proto), proto, requirement, { f in self.compilation.arraySees(array, f, proto) })
+        let rule = compilation.arrayRule(array, requirement, proto)
+        return SilGen.defaultProperty(
+            of: array, compilation.arraySupertypes(array, conformingTo: proto), proto, requirement, { f in self.compilation.arraySees(array, f, proto) && (rule?.allows(f) ?? true) }
+        )
     }
 
     /// The instance property an array extension gives arrays of this kind
     /// that meets a protocol's.
     public fn arrayProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
+        let rule = compilation.arrayRule(array, requirement, ConformanceSight.protocolOf(requirement))
         for member in compilation.arrayMembersMeeting(array, requirement, ConformanceSight.protocolOf(requirement)) {
-            if let f = member as? FieldSymbol, !f.isStatic {
+            if let f = member as? FieldSymbol, !f.isStatic, rule?.allows(f) ?? true {
                 return f
             }
         }
@@ -389,8 +395,9 @@ extension SilGen {
     /// The static property an array extension gives arrays of this kind that
     /// meets a protocol's.
     public fn arrayStaticProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
+        let rule = compilation.arrayRule(array, requirement, ConformanceSight.protocolOf(requirement))
         for member in compilation.arrayMembersMeeting(array, requirement, ConformanceSight.protocolOf(requirement)) {
-            if let f = member as? FieldSymbol, f.isStatic {
+            if let f = member as? FieldSymbol, f.isStatic, rule?.allows(f) ?? true {
                 return f
             }
         }
@@ -464,6 +471,7 @@ extension SilGen {
 
         let requiredProtocol = SilGen.owner(requirement)?.originalDefinition
         var sight = ConformanceSight(concrete, requiredProtocol, asking: requirement)
+        let rule = WitnessRule(concrete, requirement)
         var type: NamedTypeSymbol? = concrete.originalDefinition
         while let at = type {
             // An operator is static wherever it is written; a requirement's
@@ -489,7 +497,7 @@ extension SilGen {
                     }
                 }
 
-                if SilGen.implementsOverload(f, requirement, requiredProtocol) || !sight.counts(f) {
+                if SilGen.implementsOverload(f, requirement, requiredProtocol) || !sight.counts(f) || !rule.allows(f) {
                     continue
                 }
 
@@ -524,7 +532,7 @@ extension SilGen {
             var defaults: FunctionSymbol[] = []
             for member in protocolType.originalDefinition.members {
                 if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
-                    f.parameters.count == requirement.parameters.count, sight.counts(f) {
+                    f.parameters.count == requirement.parameters.count, sight.counts(f), rule.allows(f) {
                     defaults.append(f)
                 }
             }
@@ -559,7 +567,8 @@ extension SilGen {
         }
 
         var sight = ConformanceSight(concrete, requiredProtocol)
-        return SilGen.defaultProperty(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, { sight.counts($0) })
+        let rule = WitnessRule(concrete, requirement)
+        return SilGen.defaultProperty(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, { sight.counts($0) && rule.allows($0) })
     }
 
     /// The same for a type that has these supertypes, of the defaults that
@@ -620,7 +629,8 @@ extension SilGen {
     /// '+' from AdditiveArithmetic's extension, the built-in one.
     static fn refinedDefault(_ concrete: NamedTypeSymbol, _ requiredProtocol: NamedTypeSymbol, _ requirement: FunctionSymbol, relatedOnly: Bool = false) -> FunctionSymbol? {
         var sight = ConformanceSight(concrete, requiredProtocol, asking: requirement)
-        return SilGen.refinedDefault(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, relatedOnly: relatedOnly, { sight.counts($0) })
+        let rule = WitnessRule(concrete, requirement)
+        return SilGen.refinedDefault(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, relatedOnly: relatedOnly, { sight.counts($0) && rule.allows($0) })
     }
 
     /// The same for a type that has these supertypes, of the defaults that

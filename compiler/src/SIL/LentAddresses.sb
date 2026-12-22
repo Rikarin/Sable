@@ -16,40 +16,35 @@ import Sable.Collections
 /// that is given the place and gives back an address in it, which is what the
 /// call it follows was before the slot (ShareStores follows it so).
 ///
-/// What a closure has captured, 'let r = &pair.a' in '{ r }', cannot be looked
-/// through, nor what an object holds: 'plan' says none for a call that may leave an address there, whose
-/// place is then lent as it is.
+/// A closure that has captured such an address, 'let r = &pair.a' in '{ r }',
+/// does not leave the call, and no object is given one: the callee is refused
+/// where it is compiled (S3061, RootChecker), so that its caller need not
+/// know it. Nor does a value whose type does not say what it holds have one:
+/// what an existential's box holds, and a value of a type parameter's type in
+/// code compiled once for any type (S3061, too).
 final class LentAddresses {
-    // What a value may hold of the lent one's addresses, the most of it last:
-    // nothing; addresses, where the type says they are; a closure, too, whose
-    // context may have one; something of which the type does not say.
-    static let nothing: Int = 0
-    static let known: Int = 1
-    static let closures: Int = 2
-    static let unknown: Int = 3
-
     /// What is to be done after a call: its result's addresses moved, and
-    /// those in what it was given 'inout'.
+    /// those in what it was given 'inout' or 'out', of which the last hold
+    /// nothing where the call throws ('unset').
     struct Kept {
         let call: SilInstruction
         let result: Bool
         let arguments: SilValue[]
+        let unset: SilValue[]
     }
 
     static let marker: String = "$moved_back"
     static let builtin: String = "address_moved_back"
 
     let silModule: SilModule
-    let keeping: KeepingClosures
     let caller: SilFunction
     let lent: SilType
 
     /// The functions made, by the type of what they are given.
     var made: Dictionary<SilType, String> = [:]
 
-    init(_ keeping: KeepingClosures, _ caller: SilFunction, _ lent: SilType) {
-        silModule = keeping.silModule
-        self.keeping = keeping
+    init(_ silModule: SilModule, _ caller: SilFunction, _ lent: SilType) {
+        self.silModule = silModule
         self.caller = caller
         self.lent = lent
     }
@@ -59,21 +54,22 @@ final class LentAddresses {
 
     // ---- What a call may keep -----------------------------------------------
 
-    /// What is to be done for the calls the value at a place is lent to;
-    /// none where one may keep an address that cannot be found again.
-    fn plan(_ instructions: SilInstruction[], _ place: SilValue) -> Kept[]? {
-        let itself = carried(by: lent)
+    /// What is to be done for the calls the value at a place is lent to.
+    fn plan(_ instructions: SilInstruction[], _ place: SilValue) -> Kept[] {
         var kept: Kept[] = []
         for instruction in instructions {
             var callee: SilValue? = none
             var reads: Int[] = []
+            var outs: Int[] = []
             var given = instruction.type
             if let apply = instruction as? ApplyInst {
                 callee = apply.callee
                 reads = apply.reads
+                outs = apply.outs
             } else if let tryApply = instruction as? TryApplyInst {
                 callee = tryApply.callee
                 reads = tryApply.reads
+                outs = tryApply.outs
                 given = tryApply.resultType
             }
 
@@ -85,39 +81,23 @@ final class LentAddresses {
                 continue
             }
 
-            // A frame dropped while the call waits puts the value back as it is.
-            if itself != LentAddresses.nothing && AsyncLowering.isSuspension(instruction) {
-                return none
-            }
-
-            let result = carried(by: given)
-            var most = itself.max(other: result)
+            let result = carries(given)
             var arguments: SilValue[] = []
+            var unset: SilValue[] = []
             for i in 1..<instruction.operands.count {
-                guard let pointer = instruction.operands[i].type as? AddressType, !reads.contains(i - 1), !LentAddresses.isPart(instruction.operands[i], of: place) else {
+                guard let pointer = instruction.operands[i].type as? AddressType, !reads.contains(i - 1), !LentAddresses.isPart(instruction.operands[i], of: place),
+                    carries(pointer.pointee) else {
                     continue
                 }
 
-                let holds = carried(by: pointer.pointee)
-                if holds == LentAddresses.nothing {
-                    continue
-                }
-
-                most = most.max(other: holds)
                 arguments.append(instruction.operands[i])
+                if outs.contains(i - 1) {
+                    unset.append(instruction.operands[i])
+                }
             }
 
-            if most == LentAddresses.unknown || most == LentAddresses.closures && captures(called) {
-                return none
-            }
-
-            // Left by an error, what it was given 'out' holds nothing yet.
-            if instruction is TryApplyInst && !arguments.allSatisfy({ isSet($0, before: instruction) }) {
-                return none
-            }
-
-            if result != LentAddresses.nothing || !arguments.isEmpty {
-                kept.append(Kept(call: instruction, result: result != LentAddresses.nothing, arguments: arguments))
+            if result || !arguments.isEmpty {
+                kept.append(Kept(call: instruction, result: result, arguments: arguments, unset: unset))
             }
         }
 
@@ -137,64 +117,24 @@ final class LentAddresses {
         return true
     }
 
-    /// Whether what is at an address surely was before the instruction: a
-    /// variable of this function's is known to be only by a store in the
-    /// same block.
-    fn isSet(_ address: SilValue, before: SilInstruction) -> Bool {
-        var at = address
-        while let inner = HeldStorage.around(at) {
-            at = inner
-        }
-
-        if at is RefElementAddrInst || at is GlobalAddrInst || at is BuiltinInst {
-            return true
-        }
-
-        for instruction in before.block!.instructions {
-            if instruction === before {
-                return false
-            }
-
-            if let store = instruction as? StoreInst, store.address === at {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    fn carried(by type: SilType) -> Int {
+    /// Whether a value of the type may hold an address into the lent one.
+    fn carries(_ type: SilType) -> Bool {
         var seen = Set<SilType>()
-        return most(type, inObject: false, &seen)
+        return carries(type, &seen)
     }
 
-    fn most(_ type: SilType, inObject: Bool, _ seen: inout Set<SilType>) -> Int {
+    fn carries(_ type: SilType, _ seen: inout Set<SilType>) -> Bool {
         if let address = type as? AddressType {
-            if !SilType.mentionsOpaque(address.pointee) && !HeldStorage.holds(lent, { $0 == address.pointee }) {
-                return LentAddresses.nothing
-            }
-
-            return inObject ? LentAddresses.unknown : LentAddresses.known
-        }
-
-        // An object keeps no closure that has a reference to what is lent (S3061).
-        if type is FunctionType || type is ThickFunctionType {
-            return inObject ? LentAddresses.nothing : LentAddresses.closures
-        }
-
-        if type is OpaqueType {
-            return LentAddresses.unknown
+            return SilType.mentionsOpaque(address.pointee) || HeldStorage.holds(lent, { $0 == address.pointee })
         }
 
         if type is NominalType && !seen.insert(type) {
-            return LentAddresses.nothing
+            return false
         }
 
         var parts: SilType[] = []
         if let structType = type as? StructType {
             parts = structType.fields.map({ $0.type })
-        } else if let classType = type as? ClassType {
-            parts = classType.fields.map({ $0.type })
         } else if let tuple = type as? TupleType {
             parts = tuple.elements
         } else if let enumType = type as? EnumType {
@@ -203,74 +143,13 @@ final class LentAddresses {
             parts = [element]
         }
 
-        var found = LentAddresses.nothing
         for part in parts {
-            found = found.max(other: most(part, inObject: inObject || type is ClassType, &seen))
-        }
-
-        return found
-    }
-
-    /// Whether a call of the function may leave a closure that has captured
-    /// an address: it, or one it calls, makes one that it does not only call
-    /// or lend. So may one that is not known, if any in the program does.
-    fn captures(_ callee: SilValue) -> Bool {
-        guard keeping.any else {
-            return false
-        }
-
-        guard let first = callee as? FunctionRefInst else {
-            return true
-        }
-
-        var seen = Set<String>()
-        var pending = [first.function]
-        while !pending.isEmpty {
-            let name = pending.removeLast()
-            if !seen.insert(name) {
-                continue
-            }
-
-            guard let function = silModule.find(name), !function.blocks.isEmpty else {
+            if carries(part, &seen) {
                 return true
-            }
-
-            for block in function.blocks {
-                for instruction in block.instructions {
-                    if let closure = instruction as? PartialApplyInst {
-                        if KeepingClosures.keeps(closure, function) {
-                            return true
-                        }
-
-                        continue
-                    }
-
-                    guard let called = (instruction as? ApplyInst)?.callee ?? (instruction as? TryApplyInst)?.callee else {
-                        continue
-                    }
-
-                    if let known = called as? FunctionRefInst {
-                        pending.append(known.function)
-                    } else if mayGiveClosure(instruction) {
-                        return true
-                    }
-                }
             }
         }
 
         return false
-    }
-
-    /// Whether a call can give its caller a closure: as its result, or in
-    /// what it is given 'inout'.
-    fn mayGiveClosure(_ call: SilInstruction) -> Bool {
-        if carried(by: (call as? TryApplyInst)?.resultType ?? call.type) >= LentAddresses.closures {
-            return true
-        }
-
-        return call.operands.contains(where: { operand in
-            (operand.type as? AddressType).map({ self.carried(by: $0.pointee) >= LentAddresses.closures }) ?? false
-        })
     }
 
     // ---- Moving them ----------------------------------------------------------
@@ -293,12 +172,17 @@ final class LentAddresses {
         }
 
         moveArguments(kept, before: throwing.normal.instructions[0], from: slot, to: place)
-        moveArguments(kept, before: throwing.error.instructions[0], from: slot, to: place)
+        moveArguments(kept, thrown: true, before: throwing.error.instructions[0], from: slot, to: place)
     }
 
-    fn moveArguments(_ kept: Kept, before: SilInstruction, from slot: SilValue, to place: SilValue) {
-        for argument in kept.arguments {
-            HeldStorage.insert(moving(at: argument, from: slot, to: place), before: before)
+    fn moveArguments(_ kept: Kept, thrown: Bool = false, before: SilInstruction, from slot: SilValue, to place: SilValue) {
+        for argument in kept.arguments where !thrown || !kept.unset.contains(where: { $0 === argument }) {
+            let added = moving(at: argument, from: slot, to: place)
+            if kept.unset.contains(where: { $0 === argument }) {
+                (added.last as? ApplyInst)?.outs = [0]
+            }
+
+            HeldStorage.insert(added, before: before)
         }
     }
 
@@ -324,6 +208,25 @@ final class LentAddresses {
     fn moving(at address: SilValue, from slot: SilValue, to place: SilValue) -> SilInstruction[] {
         let callee = FunctionRefInst(walking((address.type as! AddressType).pointee), FunctionType([address.type, slot.type, place.type], .unit))
         return [callee, ApplyInst(callee, .unit, [address, slot, place])]
+    }
+
+    /// The calls that move addresses in a slot to the value's place, one for
+    /// each thing they are in: what a frame dropped while the value is lent
+    /// does too (#1651), but for its own variables, which go with it. What
+    /// the call sets has nothing in it then.
+    static fn moving(from slot: SilValue, in function: SilFunction) -> ApplyInst[] {
+        var found: ApplyInst[] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let apply = instruction as? ApplyInst, let callee = apply.callee as? FunctionRefInst, LentAddresses.isMade(callee.function),
+                    apply.type == .unit && apply.outs.isEmpty && apply.operands[2] === slot && (apply.operands[1] === slot || !HeldStorage.isOwn(apply.operands[1]))
+                    && !found.contains(where: { $0.operands[1] === apply.operands[1] }) {
+                    found.append(apply)
+                }
+            }
+        }
+
+        return found
     }
 
     /// The function that gives back where an address is once the value is back.
@@ -376,8 +279,7 @@ final class LentAddresses {
     /// Moves the addresses in the value at 'at', from the end of a block on;
     /// where that ends.
     fn walk(_ type: SilType, _ at: SilValue, _ block: SilBlock) -> SilBlock {
-        let carries = carried(by: type)
-        if carries == LentAddresses.nothing {
+        if !carries(type) {
             return block
         }
 
@@ -390,11 +292,11 @@ final class LentAddresses {
 
         var end = block
         if let structType = type as? StructType {
-            for i in 0..<structType.fields.count where carried(by: structType.fields[i].type) != LentAddresses.nothing {
+            for i in 0..<structType.fields.count where carries(structType.fields[i].type) {
                 end = walk(structType.fields[i].type, end.append(StructElementAddrInst(at, i)), end)
             }
         } else if let tuple = type as? TupleType {
-            for i in 0..<tuple.elements.count where carried(by: tuple.elements[i]) != LentAddresses.nothing {
+            for i in 0..<tuple.elements.count where carries(tuple.elements[i]) {
                 end = walk(tuple.elements[i], end.append(TupleElementAddrInst(at, i)), end)
             }
         } else if let enumType = type as? EnumType {
@@ -413,7 +315,7 @@ final class LentAddresses {
         let others = function.addBlock()
         var cases: (caseIndex: Int, target: SilBlock)[] = []
         for i in 0..<type.cases.count {
-            guard let payload = type.cases[i].payload, carried(by: payload) != LentAddresses.nothing else {
+            guard let payload = type.cases[i].payload, carries(payload) else {
                 continue
             }
 
@@ -468,66 +370,5 @@ final class LentAddresses {
         let next = body.append(BuiltinInst("add_Int", .int, [index, body.append(IntegerLiteralInst(.int, 1))]))
         _ = body.append(BranchInst(header, [next]))
         return done
-    }
-}
-
-/// Which closures keep an address: those that have captured one, a 'T&' and
-/// not an 'inout' parameter, which is moved into a box that they share, and
-/// that something may call later.
-final class KeepingClosures {
-    let silModule: SilModule
-    var found: Bool? = none
-
-    init(_ silModule: SilModule) {
-        self.silModule = silModule
-    }
-
-    /// Whether any in the program does. One of the units of a program does
-    /// not know of the others'.
-    var any: Bool {
-        get {
-            if let known = found {
-                return known
-            }
-
-            let one = silModule.unit != none || silModule.functions.contains(where: { function in
-                function.blocks.contains(where: { block in
-                    block.instructions.contains(where: { ($0 as? PartialApplyInst).map({ KeepingClosures.keeps($0, function) }) ?? false })
-                })
-            })
-
-            found = one
-            return one
-        }
-    }
-
-    static fn keeps(_ closure: PartialApplyInst, _ function: SilFunction) -> Bool {
-        return closure.operands.contains(where: { !($0 === closure.operands[0]) && ShareStores.mayHold($0.type) }) && !KeepingClosures.isLent(closure, function)
-    }
-
-    /// Whether a closure is only called, or lent to calls that do not keep it.
-    static fn isLent(_ closure: PartialApplyInst, _ function: SilFunction) -> Bool {
-        for block in function.blocks {
-            for user in block.instructions {
-                for i in 0..<user.operands.count where user.operands[i] === closure {
-                    if user is DestroyValueInst || user is EndBorrowInst {
-                        continue
-                    }
-
-                    var lentTo: Int[]? = none
-                    if let apply = user as? ApplyInst {
-                        lentTo = apply.lent
-                    } else if let tryApply = user as? TryApplyInst {
-                        lentTo = tryApply.lent
-                    }
-
-                    guard let kept = lentTo, i == 0 || kept.contains(i - 1) else {
-                        return false
-                    }
-                }
-            }
-        }
-
-        return true
     }
 }

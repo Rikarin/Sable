@@ -1979,3 +1979,94 @@ public struct Table { public static const Names: [Int: String] = [1: "one", 2: "
 //@ source: a-library-s-constant-dictionary-finds-its-keys-1
 //@ run: run -q --release
 //@ env: SABLE_HOME={case}/home SABLE_DETERMINISTIC_HASHING=
+//=== a-place-lent-to-another-package-is-held-in-a-release-build
+//@ run: run -q --release
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_LEAKS=1
+// A release build has no exclusivity checks and is compiled in units: what is
+// lent to code of another, which replaces it in its place, is the callee's
+// until it returns all the same, whatever closures it is given or gives back
+// (#1651).
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.path("parts", "parts")],
+}
+//--- src/main.sb
+module App
+
+import Parts
+
+final class Replaces: Handler {
+    let owner: Owner
+
+    init(_ owner: Owner) {
+        self.owner = owner
+        super.init()
+    }
+
+    override fn handle(_ state: inout State) -> () -> Int {
+        let r = &state.items[0]
+        owner.state = State(items: [], name: "another", done: { 0 })
+        let n = r.n
+        return { n }
+    }
+}
+
+fn main() {
+    let o = Owner()
+    print("overridden \(Replaces(o).handle(&o.state)()) \(o.state.items.count) \(o.state.done())")
+    print("library \(replaced(&o.state, o)()) \(o.state.items.count) \(o.state.done())")
+    print("value \(o.replace(&o.state, o)()) \(o.state.items.count)")
+    print("reference \(named(&o.state, o)) \(o.state.name)")
+}
+//--- parts/package.sb
+import Sable.Build
+
+let manifest = Package { name: "parts", version: "0.1.0" }
+//--- parts/src/lib.sb
+module Parts
+
+/// Counts its number down as it goes, so that one freed reads -1.
+public final class Item {
+    public var n: Int
+    public init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+public struct State {
+    public var items: Item[]
+    public var name: String
+    public var done: () -> Int
+
+    public init(items: Item[], name: String, done: @escaping () -> Int) {
+        self.items = items
+        self.name = name
+        self.done = done
+    }
+}
+
+public final class Owner {
+    public var state: State = State(items: [Item(7)], name: "its own", done: { 1 })
+    public let replace: (inout State, Owner) -> (() -> Int) = { state, o in replaced(&state, o) }
+    public init() { }
+}
+
+public open class Handler {
+    public init() { }
+    public open fn handle(_ state: inout State) -> () -> Int => state.done
+}
+
+public fn replaced(_ state: inout State, _ o: Owner) -> () -> Int {
+    let r = &state.items[0]
+    o.state = State(items: [], name: "another", done: { 0 })
+    let n = r.n + 1
+    return { n }
+}
+
+public fn named(_ state: inout State, _ o: Owner) -> String& {
+    o.state = State(items: [], name: "another", done: { 0 })
+    return state.name
+}

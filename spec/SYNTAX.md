@@ -2875,7 +2875,9 @@ closure that may escape may read either but not change it (S3205): after the
 call a change would reach no caller, and what the closure reads then is the
 value the call ended with. A local function is held to the same where it is
 used as a value that may escape, or from a closure that may, and is not
-where it is only called. The
+where it is only called. A closure
+that captured a reference into a parameter (`let r = &p.name`, then `{ r }`)
+does not leave the call at all (S3061). The
 closure's accesses to `self` are made during the call, so a call that changes
 what the closure uses overlaps it (S3062): `inner.with { inner.x = 1 }` is
 refused, and `inner.with { count += 1 }`, another field, is not. An `@autoclosure` argument

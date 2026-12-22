@@ -370,16 +370,14 @@ such a build does with it is limited as follows:
   is written and read where it is. A reference into the value that the callee
   gives back, or leaves in the value itself or in another `inout` argument,
   refers to the place once the value is back in it.
-- **A closure over the value** is the exception. Where the callee may give back,
-  or leave in one of those, a closure that has captured a reference into it
-  (`let name = &item.name`, then `return { name }`; one that names the `inout`
-  parameter itself has captured no reference), the place is lent as it is. This
-  is **not memory safe**: what is in the place is freed if something replaces it
-  before the callee is done with it. It is lent so too where a closure is part of
-  what the callee is lent or gives back and the callee's code is not known where
-  the call is compiled: a method that may be overridden, a function value, a
-  function of another part of the program. Programs that cannot rule that out
-  are built with `--exclusivity=checked`.
+- **A closure** that has captured a reference into the value (`let name =
+  &item.name`, then `{ name }`) does not leave the call, whoever the callee is:
+  that is refused where the callee is compiled (§2.4, rule 6), so no caller has
+  to know of one. A closure that names the `inout` parameter itself has captured
+  no reference.
+- **An existential, and code compiled once for any type** (docs/06 §6.2), have
+  no such reference to leave either: a value that holds one is not made an
+  `any P` of, nor given to such code (§2.4, rule 7).
 
 The move is no copy and no retain, and is made only where the call may reach the
 place: one that calls nothing unknown, runs no unknown `deinit` and writes no
@@ -431,6 +429,18 @@ compiler and displayed by `sable doc`, but not written by hand.
    (#1088).
 5. A function is **specialised per root shape** when that matters for codegen
    (Goose does this; it is monomorphisation on lifetimes rather than on types).
+6. A closure that captured a reference the function was given, or one into a
+   parameter's own storage, ends with the call: it may be called, and passed to
+   what does not keep it, but not returned, nor stored in what the caller lent
+   or in an object (S3061). A closure's type does not say what it captured, so a
+   caller could not hold it to the reference's root. A `T&` parameter itself no
+   closure captures (S3205), and a closure that was *given* may be returned: its
+   roots are the caller's to know.
+7. A value that holds a reference is not made an existential of, whatever it is
+   rooted in, nor given to a generic function that is compiled once for any type
+   (S3061). `any P` does not say what is in it: a requirement that changes the
+   value may leave a reference to another argument there, and its caller could
+   not know.
 
 ### What this rejects that Rust accepts
 

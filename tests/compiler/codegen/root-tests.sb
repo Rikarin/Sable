@@ -1315,3 +1315,209 @@ fn main() {
     run.action?.update?(1)
     run.other?.update?(2)
 }
+//=== a-closure-that-captured-a-reference-a-function-was-given-ends-with-the-call
+//@ run: check
+//@ view: claims
+// A closure's type does not say what it captured, so whoever is given one
+// could not hold it to where that is (#1651): it is refused where it is made.
+module Test
+
+struct Pair {
+    var a: String
+    var b: String
+    var read: () -> String = { "none" }
+}
+
+struct Holder {
+    let read: () -> String
+}
+
+struct Ref {
+    let to: String&
+}
+
+final class Kept {
+    var read: () -> String = { "none" }
+}
+
+fn direct(_ p: inout Pair) -> () -> String {
+    let r = &p.b
+    return { r }  //! S3061 cannot return a closure that captured a reference rooted in parameter 'p'
+}
+
+fn read(_ p: Pair&) -> () -> String {
+    let r = &p.b
+    return { r }  //! S3061 cannot return a closure that captured a reference rooted in parameter 'p'
+}
+
+fn held(_ v: Ref) -> () -> String {
+    return { v.to }  //! S3061 cannot return a closure that captured a reference rooted in parameter 'v'
+}
+
+fn inStruct(_ p: inout Pair) -> Holder {
+    let r = &p.b
+    return Holder(read: { r })  //! S3061 cannot return a closure
+}
+
+fn local(_ p: inout Pair) -> () -> String {
+    let r = &p.b
+    fn read() -> String => r
+    return read  //! S3061 cannot return a closure
+}
+
+fn nested(_ p: inout Pair) -> () -> (() -> String) {
+    let r = &p.b
+    return {  //! S3061 cannot return a closure
+        return { r }
+    }
+}
+
+fn called(_ p: inout Pair) -> () -> String {
+    let r = &p.b
+    let make = { () -> (() -> String) in return { r } }
+    return make()  //! S3061 cannot return a closure
+}
+
+fn given(_ f: @escaping () -> String) -> () -> String => f
+
+fn passedOn(_ p: inout Pair) -> () -> String {
+    let r = &p.b
+    return given({ r })  //! S3061 cannot return a closure
+}
+
+fn intoItself(_ p: inout Pair) {
+    let r = &p.b
+    p.read = { r }  //! S3061 cannot store a closure that captured a reference rooted in parameter 'p' into the caller's storage, given as parameter 'p'
+}
+
+fn intoAnother(_ p: inout Pair, _ into: inout () -> String) {
+    let r = &p.b
+    into = { r }  //! S3061 cannot store a closure that captured a reference rooted in parameter 'p' into the caller's storage, given as parameter 'into'
+}
+
+fn intoArray(_ p: inout Pair, _ into: inout (() -> String)[]) {
+    let r = &p.b
+    into.append({ r })  //! S3061 cannot store a closure
+}
+
+fn intoObject(_ p: inout Pair, _ kept: Kept) {
+    let r = &p.b
+    kept.read = { r }  //! S3061 cannot store a closure that captured a reference rooted in parameter 'p' into an object's field
+}
+
+extension Pair {
+    mutating fn own() -> () -> String {
+        let r = &b
+        return { r }  //! S3061 cannot return a closure that captured a reference rooted in parameter 'self'
+    }
+}
+
+fn main() {
+    let closure = { (p: inout Pair) -> (() -> String) in
+        let r = &p.b
+        return { r }  //! S3061 cannot return a closure that captured a reference rooted in parameter 'p'
+    }
+
+    var pair = Pair(a: "a", b: "b")
+    print(closure(&pair)())
+}
+//=== a-closure-that-captured-a-reference-is-used-during-the-call
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// What it may still do, and a closure over the parameter itself, a copy, or
+// one that was given, which leave the call.
+module Test
+
+struct Pair {
+    var a: String
+    var b: String
+    var read: () -> String = { "none" }
+}
+
+fn used(_ p: inout Pair, _ xs: inout Int[]) -> Int {
+    let r = &p.b
+    let count = { r.count }
+    xs.sort(by: { x, y in (x - r.count).magnitude < (y - r.count).magnitude })
+    return count() + xs.map({ $0 + r.count }).count
+}
+
+fn over(_ p: inout Pair) -> () -> String {
+    return { p.b }
+}
+
+fn copied(_ p: Pair&) -> () -> String {
+    let b = p.b
+    return { b }
+}
+
+fn put(_ f: @escaping () -> String, _ p: inout Pair) -> () -> String {
+    let before = p.read
+    p.read = f
+    return before
+}
+
+@main
+fn main() {
+    var pair = Pair(a: "a of it", b: "b of it")
+    var xs = [1, 9, 7]
+    print("\(used(&pair, &xs)) \(xs)")
+    print(over(&pair)())
+    print(copied(pair)())
+    print(put({ "given" }, &pair)())
+    print(pair.read())
+}
+//=== a-value-that-holds-a-reference-is-not-made-an-existential-of
+//@ run: check
+//@ view: claims
+// Neither an existential nor a type parameter that is not known says what is
+// in its value: 'keep' would leave a reference to 'item' in 'any Keeps', whose
+// holder could not know (#1651).
+module Test
+
+private let start: String = "start"
+
+protocol Keeps {
+    fn show() -> String
+    mutating fn keep(_ text: inout String)
+}
+
+struct Ref: Keeps {
+    var to: String&
+
+    fn show() -> String => "\(to)"
+
+    mutating fn keep(_ text: inout String) {
+        to = text
+    }
+}
+
+struct Two<T: Keeps>: Keeps {
+    var of: T
+
+    fn show() -> String => of.show()
+
+    mutating fn keep(_ text: inout String) {
+        of.keep(&text)
+    }
+}
+
+fn deeper<T: Keeps>(_ value: T, _ n: Int) -> String {
+    return n == 0 ? value.show() : deeper(Two(of: value), n - 1)  //! S3061 cannot give this value to code that is compiled once for any type: a 'Test.Two<Test.Ref>' holds a reference
+}
+
+fn known<T: Keeps>(_ value: inout T, _ text: inout String) {
+    value.keep(&text)
+}
+
+fn main() {
+    var text = "text"
+    var seen = Ref(to: start)
+    known(&seen, &text)
+    print(seen.show())
+
+    var hidden: any Keeps = Ref(to: start)  //! S3061 cannot make an existential of this value: a 'Test.Ref' holds a reference
+    hidden.keep(&text)
+    print(deeper(Ref(to: start), 2))
+    let boxed = [Ref(to: start)] as any Any  //! S3061 cannot make an existential of this value
+    print("\(boxed)")
+}

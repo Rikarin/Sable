@@ -582,6 +582,7 @@ extension FunctionLowering {
 
         let firstArgument = arguments.count
         var readArguments: Int[] = []
+        var outArguments: Int[] = []
         for i in 0..<passed {
             // A value of a type parameter's type, to unspecialised code: borrowed where it is.
             // So is an optional or a tuple of them, laid out at run time.
@@ -713,6 +714,10 @@ extension FunctionLowering {
 
                 guard let inoutAddress = inoutArgument(call.arguments[i], &borrows, others) else {
                     return none
+                }
+
+                if callee.parameters[i].modifier == .Out {
+                    outArguments.append(arguments.count)
                 }
 
                 arguments.append(inoutAddress)
@@ -901,7 +906,7 @@ extension FunctionLowering {
             }
         }
 
-        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments)
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments, outs: outArguments)
         if let written = genericOutPlace {
             return shareWritten(takeOut(invoked, written.slot), back)
         }
@@ -996,10 +1001,11 @@ extension FunctionLowering {
     /// hop back to on either way out. 'lent': the arguments the callee's type
     /// says it does not keep, closures given to parameters not '@escaping'
     /// (ApplyInst.lent). 'reads': those it only reads through (ApplyInst.reads).
+    /// 'outs': those it sets (ApplyInst.outs).
     fn invoke(
         _ reference: SilValue, _ type: FunctionType, _ arguments: SilValue[], _ borrows: inout SilValue[], _ at: SyntaxNode, cannotThrow: Bool = false,
         hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[] = [],
-        reads readOnly: Int[] = []
+        reads readOnly: Int[] = [], outs: Int[] = []
     ) -> SilValue? {
         beginAccesses(borrows)
 
@@ -1013,6 +1019,7 @@ extension FunctionLowering {
             let apply = ApplyInst(reference, type.result, arguments)
             apply.lent = lentGiven
             apply.reads = reads
+            apply.outs = outs
             _ = emit(apply)
             if let hop = back {
                 var applied: SilValue? = none
@@ -1056,6 +1063,7 @@ extension FunctionLowering {
         let tryApply = TryApplyInst(reference, type.result, arguments, normal, errorBlock)
         tryApply.lent = lentGiven
         tryApply.reads = reads
+        tryApply.outs = outs
         jump(tryApply)
 
         current = errorBlock
@@ -1512,7 +1520,7 @@ extension FunctionLowering {
         for i in 0..<argumentExpressions.count {
             // An 'inout' one is where it is; a 'T&' one is a reference already.
             let refers = lowerType(argumentExpressions[i].type) is AddressType
-            let argument = type.parameters[i + 1] is AddressType && !refers ? address(argumentExpressions[i], &borrows) : lentArgument(argumentExpressions[i], type, &borrows)
+            let argument = type.parameters[i + 1] is AddressType && !refers ? inoutArgument(argumentExpressions[i], &borrows) : lentArgument(argumentExpressions[i], type, &borrows)
             guard let given = argument else {
                 endAll(borrows)
                 return none
@@ -1545,9 +1553,14 @@ extension FunctionLowering {
         passed.append(contentsOf: arguments)
         passed.append(metadata)
         var lentIndices: Int[] = []
+        var outIndices: Int[] = []
         if let called = requirement, called.parameters.count == arguments.count {
             var indices: Int[] = []
             for i in 0..<arguments.count {
+                if called.parameters[i].modifier == .Out {
+                    outIndices.append(i + 1)
+                }
+
                 if FunctionLowering.lendsClosure(called.parameters[i]) {
                     indices.append(i + 1)
                 }
@@ -1556,7 +1569,7 @@ extension FunctionLowering {
             lentIndices = FunctionLowering.lentOf(passed, indices)
         }
 
-        return invoke(code, type, passed, &borrows, at.syntax, lent: lentIndices)
+        return invoke(code, type, passed, &borrows, at.syntax, lent: lentIndices, outs: outIndices)
     }
 
     /// A call to a variadic C function: the fixed arguments as any C call

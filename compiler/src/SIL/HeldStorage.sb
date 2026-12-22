@@ -111,7 +111,6 @@ struct HeldStorage {
     /// of them where the accesses are checked.
     static fn prune(_ silModule: SilModule) {
         var reach: PlaceWrites? = none
-        let keeping = KeepingClosures(silModule)
         for function in silModule.functions {
             let holds = HeldStorage.holds(function)
             if holds.isEmpty {
@@ -132,7 +131,7 @@ struct HeldStorage {
                         continue
                     }
 
-                    HeldStorage.lend(keeping, hold, ends)
+                    HeldStorage.lend(silModule, hold, ends)
                 }
 
                 var markers = ends
@@ -254,18 +253,15 @@ struct HeldStorage {
 
     /// What is in the place at 'hold' moved into a slot, which what uses the
     /// place until 'ends' is given instead, and back at each of those; an
-    /// address in it that is kept is moved with it (LentAddresses). Left
-    /// where it is if one may be kept that cannot be found again.
-    static fn lend(_ keeping: KeepingClosures, _ hold: BuiltinInst, _ ends: BuiltinInst[]) {
+    /// address in it that is kept is moved with it (LentAddresses).
+    static fn lend(_ silModule: SilModule, _ hold: BuiltinInst, _ ends: BuiltinInst[]) {
         let place = hold.operands[0]
         guard let pointer = place.type as? AddressType else {
             return
         }
 
-        let addresses = LentAddresses(keeping, hold.block!.function, pointer.pointee)
-        guard let kept = addresses.plan(HeldStorage.between(hold, HeldStorage.putBackWhole), place) else {
-            return
-        }
+        let addresses = LentAddresses(silModule, hold.block!.function, pointer.pointee)
+        let kept = addresses.plan(HeldStorage.between(hold, HeldStorage.putBackWhole), place)
 
         let slot = AllocStackInst(pointer.pointee)
         let held = LoadInst(place, .Take)
@@ -285,7 +281,7 @@ struct HeldStorage {
         }
 
         // The value's own, of what is in it: in the slot now, and in the place again.
-        let refersToItself = addresses.carried(by: pointer.pointee) != LentAddresses.nothing
+        let refersToItself = addresses.carries(pointer.pointee)
         if refersToItself {
             HeldStorage.insert(addresses.moving(at: slot, from: place, to: slot), before: hold)
         }
@@ -391,13 +387,19 @@ struct HeldStorage {
     }
 
     /// The address where the value of 'place' is in 'slot', for one in
-    /// 'place'; none for any other.
+    /// 'place', or in the box of an existential there; none for any other.
     static fn rebased(_ address: SilValue, _ place: SilValue, _ slot: SilValue, before: SilInstruction) -> SilValue? {
         if address === place {
             return slot
         }
 
-        guard let around = HeldStorage.around(address), let within = HeldStorage.rebased(around, place, slot, before: before) else {
+        // The box is the same: what is shared as the call returns looks at the one in the slot (ShareStores).
+        var outer = HeldStorage.around(address)
+        if let projected = address as? BuiltinInst, projected.name == "box_project_unique" {
+            outer = projected.operands[0]
+        }
+
+        guard let around = outer, let within = HeldStorage.rebased(around, place, slot, before: before) else {
             return none
         }
 

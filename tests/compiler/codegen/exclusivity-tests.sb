@@ -1534,3 +1534,342 @@ fn main() async {
     let named = Named()
     print("waits \(await wait(&named.name, named)) \(named.name)")
 }
+//=== a-whole-place-is-held-for-a-method-that-may-be-overridden-unoptimised
+//@ source: a-whole-place-is-held-for-a-method-that-may-be-overridden
+//@ run: run -O0 --exclusivity=unchecked
+// Compiled in units, one of which knows nothing of what another keeps.
+//=== a-place-given-to-code-that-is-not-known-is-held
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+// A function value, a requirement, and a call that throws with a list of
+// references beside it.
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+struct State {
+    var rs: R[]
+    var name: String
+    var done: () -> Int
+}
+
+final class Owner {
+    var state = State(rs: [R(4)], name: "its own name", done: { 3 })
+}
+
+struct Failed: Error { }
+
+protocol Handles {
+    fn handle(_ state: inout State, _ o: Owner) -> () -> Int
+}
+
+struct Replaces: Handles {
+    fn handle(_ state: inout State, _ o: Owner) -> () -> Int {
+        let r = &state.rs[0]
+        o.state = State(rs: [], name: "another", done: { 0 })
+        let n = r.n
+        return { n }
+    }
+}
+
+fn pick(_ handles: any Handles, _ f: (inout State, Owner) -> () -> Int, _ o: Owner) {
+    print("value \(f(&o.state, o)()) \(o.state.rs.count)")
+    print("requirement \(handles.handle(&o.state, o)()) \(o.state.rs.count)")
+}
+
+@inline(never)
+fn fails(_ state: inout State, _ o: Owner, _ to: inout (String&)[]) throws(Failed) {
+    to.append(state.name)
+    o.state = State(rs: [], name: "another", done: { 0 })
+    if to.count > 1 {
+        throw Failed()
+    }
+}
+
+@inline(never)
+fn twice(_ o: Owner, _ to: inout (String&)[]) {
+    try? fails(&o.state, o, &to)
+    try? fails(&o.state, o, &to)
+}
+
+fn main() {
+    let o = Owner()
+    let replace = { (state: inout State, o: Owner) -> (() -> Int) in Replaces().handle(&state, o) }
+    pick(Replaces(), replace, o)
+    var names: (String&)[] = []
+    twice(o, &names)
+    print("throws \(names) \(o.state.name)")
+}
+//=== what-refers-to-itself-is-in-its-place-once-a-task-is-dropped
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+// The program ends while the value is lent to a call that waits.
+module Test
+
+import Sable.Concurrency
+
+struct Refers {
+    var name: String
+    var to: String&?
+}
+
+@MainActor
+final class Owner {
+    var refers: Refers = Refers(name: "refers to itself", to: none)
+    deinit {
+        if let to = refers.to {
+            print("dropped \(refers.name), \(to)")
+        }
+    }
+}
+
+@inline(never) @MainActor
+fn waits(_ refers: inout Refers, _ o: Owner, _ ready: Channel<Int>, _ never: Channel<Int>) async {
+    refers.to = refers.name
+    o.refers = Refers(name: "another", to: none)
+    await ready.send(1)
+    _ = await never.receive()
+    print("never")
+}
+
+@MainActor
+fn begin(_ ready: Channel<Int>) async {
+    let o = Owner()
+    let never = Channel<Int>()
+    await waits(&o.refers, o, ready, never)
+}
+
+@main @MainActor
+fn main() async {
+    let ready = Channel<Int>(capacity: 1)
+    Task.spawn { await begin(ready) }
+    _ = await ready.receive()
+}
+//=== what-refers-to-itself-is-in-its-place-once-a-task-is-dropped-unoptimised
+//@ source: what-refers-to-itself-is-in-its-place-once-a-task-is-dropped
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+//=== what-an-existential-holds-is-lent-as-the-existential-is
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// A requirement that changes its value, and what it is given 'inout'; and the
+// existential opened for a generic function. A second thread shares them.
+module Test
+
+import Sable.Concurrency
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+protocol Changes {
+    fn count() -> Int
+    mutating fn change(_ o: O, _ given: inout R[])
+}
+
+struct Items: Changes {
+    var items: R[]
+
+    fn count() -> Int => items.count
+
+    mutating fn change(_ o: O, _ given: inout R[]) {
+        let item = &items[0]
+        let other = &given[0]
+        o.held = Items(items: [])
+        o.items = []
+        let n = item.n
+        print("\(n) \(other.n)")
+        items.append(R(n + 1))
+    }
+}
+
+final class O {
+    var held: any Changes = Items(items: [R(5)])
+    var items: R[] = [R(6)]
+}
+
+fn generic<T: Changes>(_ item: inout T, _ o: O, _ given: inout R[]) {
+    item.change(o, &given)
+}
+
+unsafe var kept: O? = O()
+
+fn main() {
+    _ = Thread.spawn { 1 }.join()
+    let o = unsafe { kept! }
+    o.held.change(o, &o.items)
+    print("\(o.held.count()) \(o.items.count)")
+    o.items.append(R(8))
+    generic(&o.held, o, &o.items)
+    print("\(o.held.count()) \(o.items.count)")
+    unsafe { kept = none }
+}
+//=== what-an-existential-holds-is-lent-as-the-existential-is-unoptimised
+//@ source: what-an-existential-holds-is-lent-as-the-existential-is
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+//=== a-requirement-s-inout-argument-is-an-access
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+protocol Changes {
+    fn count() -> Int
+    mutating fn change(_ o: O, _ given: inout R[])
+}
+
+struct Items: Changes {
+    var items: R[]
+
+    fn count() -> Int => items.count
+
+    mutating fn change(_ o: O, _ given: inout R[]) {
+        let item = &items[0]
+        let other = &given[0]
+        o.held = Items(items: [])
+        o.items = []
+        let n = item.n
+        print("\(n) \(other.n)")
+        items.append(R(n + 1))
+    }
+}
+
+final class O {
+    var held: any Changes = Items(items: [R(5)])
+    var items: R[] = [R(6)]
+}
+
+fn generic<T: Changes>(_ item: inout T, _ o: O, _ given: inout R[]) {
+    item.change(o, &given)
+}
+
+fn main() {
+    let o = O()
+    var held: any Changes = Items(items: [R(1)])
+    held.change(O(), &o.items)
+    print(held.count())
+    held.change(o, &o.items)
+}
+//=== an-existential-opened-for-an-inout-parameter-is-an-access
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+protocol Changes {
+    fn count() -> Int
+    mutating fn change(_ o: O, _ given: inout R[])
+}
+
+struct Items: Changes {
+    var items: R[]
+
+    fn count() -> Int => items.count
+
+    mutating fn change(_ o: O, _ given: inout R[]) {
+        let item = &items[0]
+        let other = &given[0]
+        o.held = Items(items: [])
+        o.items = []
+        let n = item.n
+        print("\(n) \(other.n)")
+        items.append(R(n + 1))
+    }
+}
+
+final class O {
+    var held: any Changes = Items(items: [R(5)])
+    var items: R[] = [R(6)]
+}
+
+fn generic<T: Changes>(_ item: inout T, _ o: O, _ given: inout R[]) {
+    item.change(o, &given)
+}
+
+fn main() {
+    let o = O()
+    var items = [R(1)]
+    generic(&o.held, O(), &items)
+    print(o.held.count())
+    generic(&o.held, o, &items)
+}
+//=== a-place-lent-to-code-compiled-once-for-any-type-is-held
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+// What such code gives back is of a type it does not know, and refers to
+// nothing it was lent.
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+struct State {
+    var rs: R[]
+}
+
+final class Owner {
+    var state = State(rs: [R(4)])
+}
+
+protocol Counts {
+    fn n() -> Int
+}
+
+struct One: Counts {
+    var a: Int
+    fn n() -> Int => a
+}
+
+struct Two<T: Counts>: Counts {
+    var x: T
+    fn n() -> Int => x.n() + 1
+}
+
+fn same<T: Counts>(_ x: T, _ state: inout State, _ o: Owner) -> T {
+    let r = &state.rs[0]
+    o.state = State(rs: [])
+    print("same \(r.n)")
+    return x
+}
+
+fn deep<T: Counts>(_ x: T, _ n: Int, _ o: Owner) {
+    if n > 0 {
+        deep(Two(x: x), n - 1, o)
+        return
+    }
+
+    let y = same(x, &o.state, o)
+    print("deep \(y.n()) \(o.state.rs.count)")
+}
+
+fn main() {
+    let o = Owner()
+    let x: any Counts = One(a: 1)
+    let y = same(x, &o.state, o)
+    print("\(y.n()) \(o.state.rs.count)")
+    deep(One(a: 2), 2, o)
+}
+//=== a-place-lent-to-code-compiled-once-for-any-type-is-held-unoptimised
+//@ source: a-place-lent-to-code-compiled-once-for-any-type-is-held
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1

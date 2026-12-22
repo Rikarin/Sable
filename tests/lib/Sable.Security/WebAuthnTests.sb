@@ -164,6 +164,44 @@ fn signature(_ bytes: U8[]) -> CborEntry => CborEntry { key: .Text(value: "sig")
 
 fn algorithm(_ cose: Int) -> CborEntry => CborEntry { key: .Text(value: "alg"), value: .integer(cose) }
 
+// WebAuthn Level 3 §8.2.1: the version is 3; the subject has a country, an
+// organization, the unit "Authenticator Attestation" and a common name; and
+// "the Basic Constraints extension MUST have the CA component set to false".
+@test
+fn aPackedAttestationsCertificateIsAnAuthenticators() {
+    let data = attestedData(p256Key(.generate()))
+    let attesting = EcdsaPrivateKey<P256>.generate()
+    let made = { (subject: DistinguishedName, isAuthority: Bool) in
+        return try! CertificateBuilder(subject: subject, isAuthority: isAuthority).selfSigned(with: attesting.anyKey).der
+    }
+
+    let check = { (der: U8[]) in
+        return attest("packed", data, [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: der)])])
+    }
+
+    let good = made(vendor("Batch"), false)
+    assertEqual(check(good), "accepted")
+    let subjects = [
+        vendor("Batch", country: none), vendor("Batch", country: "Atlantis"), vendor("Batch", organization: none), vendor("Batch", unit: none), vendor("Batch", unit: "Authenticators"), vendor(""),
+        DistinguishedName([]),
+    ]
+    for subject in subjects {
+        assertEqual(check(made(subject, false)), "the attestation certificate's subject is not an authenticator's vendor", "\(subject)")
+    }
+
+    assertEqual(check(made(vendor("Batch"), true)), "the attestation certificate is an authority's")
+    // Its Basic Constraints (2.5.29.19) made an extension of no meaning.
+    var bare = good
+    for i in 0..<bare.count - 5 {
+        if bare[i..<i + 5] == [0x06, 0x03, 0x55, 0x1D, 0x13] {
+            bare[i + 4] = 0x7F
+        }
+    }
+
+    expect(bare != good)
+    assertEqual(check(bare), "the attestation certificate does not say it is no authority's")
+}
+
 @test
 fn aFidoU2fAttestationIsCheckedAsItsFormatSays() {
     let credential = EcdsaPrivateKey<P256>.generate()
@@ -675,6 +713,41 @@ fn userVerificationIsCheckedWhereRequired() throws {
     data[32] = 0x01
     let changed = PasskeyAssertion(credentialId: good.credentialId, clientDataJson: good.clientDataJson, authenticatorData: data, signature: good.signature)
     assertEqual(rejection { _ = try site().verifyAssertion(changed, of: passkey, challenge: hex(v.assertionChallenge), at: start) }, "the authenticator says otherwise than it did of whether the credential may be backed up")
+}
+
+// WebAuthn Level 3 §7.1 and §7.2: "If the BE bit of the flags in authData is
+// not set, verify that the BS bit is not set."
+@test
+fn aCredentialBackedUpThatMayNotBeIsRefused() throws {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let register = { (flags: U8) in
+        let object = attestationObject("none", attestedData(p256Key(credential), flags: flags))
+        return PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: object)
+    }
+
+    let refused = "the authenticator says the credential is backed up, and that it may not be"
+    assertEqual(rejection { _ = try site().verifyRegistration(register(0x55), challenge: [7], at: start) }, refused)
+    let eligible = try site().verifyRegistration(register(0x4D), challenge: [7], at: start)
+    expect(eligible.isBackupEligible && !eligible.isBackedUp)
+    let synced = try site().verifyRegistration(register(0x5D), challenge: [7], at: start)
+    expect(synced.isBackupEligible && synced.isBackedUp)
+    let bound = try site().verifyRegistration(register(0x45), challenge: [7], at: start)
+    expect(!bound.isBackupEligible && !bound.isBackedUp)
+
+    // An assertion, signed by the credential, of the flags.
+    let assert = { (flags: U8) in
+        var data = Sha256.hash(utf8: "example.org").bytes
+        data.append(contentsOf: [flags, 0, 0, 0, 1])
+        let client = clientData("webauthn.get", [8])
+        var signed = data
+        signed.append(contentsOf: Sha256.hash(client).bytes)
+        return PasskeyAssertion(credentialId: [9, 9], clientDataJson: client, authenticatorData: data, signature: credential.sign(signed).der)
+    }
+
+    assertEqual(rejection { _ = try site().verifyAssertion(assert(0x15), of: bound, challenge: [8], at: start) }, refused)
+    assertEqual(rejection { _ = try site().verifyAssertion(assert(0x15), of: synced, challenge: [8], at: start) }, refused)
+    expect(!(try site().verifyAssertion(assert(0x05), of: bound, challenge: [8], at: start)).isBackedUp)
+    expect((try site().verifyAssertion(assert(0x1D), of: eligible, challenge: [8], at: start)).isBackedUp)
 }
 
 // ---- What is malformed --------------------------------------------------------------------

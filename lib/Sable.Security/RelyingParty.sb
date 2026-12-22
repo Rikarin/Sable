@@ -243,7 +243,8 @@ public struct RelyingParty: Sendable {
     }
 
     // The authenticator's data: of this relying party's id, of a user
-    // present, and verified if that is required.
+    // present, and verified if that is required, and of a credential backed
+    // up only if it may be.
     fn check(_ data: AuthenticatorData) throws(IdentityError) {
         if !constantTimeEquals(data.rpIdHash, Sha256.hash(utf8: id).bytes) {
             throw rejected("the authenticator data is of another relying party")
@@ -255,6 +256,12 @@ public struct RelyingParty: Sendable {
 
         if userVerification == .Required && (data.flags & 0x04) == 0 {
             throw rejected("the user was not verified")
+        }
+
+        // §7.1 and §7.2: "If the BE bit of the flags in authData is not set,
+        // verify that the BS bit is not set."
+        if (data.flags & 0x18) == 0x10 {
+            throw rejected("the authenticator says the credential is backed up, and that it may not be")
         }
     }
 
@@ -412,14 +419,36 @@ public struct RelyingParty: Sendable {
             throw rejected("the packed attestation's signature is not its certificate's")
         }
 
-        // §8.2.1: version 3, no authority, and of the authenticator's AAGUID
-        // where it says one.
-        if leaf.version != 3 || leaf.basicConstraints?.isAuthority == true {
-            throw rejected("the attestation certificate is not an authenticator's")
+        // §8.2.1: version 3, of a vendor's subject, said to be no
+        // authority's, and of the authenticator's AAGUID where it says one.
+        if leaf.version != 3 {
+            throw rejected("the attestation certificate is not of version 3")
+        }
+
+        if !namesAuthenticator(leaf.subject) {
+            throw rejected("the attestation certificate's subject is not an authenticator's vendor")
+        }
+
+        guard let constraints = leaf.basicConstraints else {
+            throw rejected("the attestation certificate does not say it is no authority's")
+        }
+
+        if constraints.isAuthority {
+            throw rejected("the attestation certificate is an authority's")
         }
 
         try checkAaguid(leaf, aaguid)
         return Attested { kind: .Basic, certificates: certificates }
+    }
+
+    // §8.2.1's subject: the vendor's country (ISO 3166's two letters, as
+    // X.520 has it), its name, the unit "Authenticator Attestation" and a
+    // common name of its choosing.
+    fn namesAuthenticator(_ subject: DistinguishedName) -> Bool {
+        let country = subject.first(.countryName) ?? ""
+        let organization = subject.first(.organizationName) ?? ""
+        let name = subject.first(.commonName) ?? ""
+        return country.utf8Count == 2 && !organization.isEmpty && !name.isEmpty && subject.all(.organizationalUnitName).contains("Authenticator Attestation")
     }
 
     // §8.3: a TPM's attestation, of version 2.0. The public area is of the

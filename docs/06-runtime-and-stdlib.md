@@ -371,7 +371,7 @@ any P  =  [ box* | metadata* | witnessTable_P* ]      (+ one table pointer per e
 
 T is the type its metadata is of, not what it is lowered to: a `@flags` enum's
 value is its integer, but its box is `any$box$of$` the enum (`FlagsType`), as
-is that of an array, an optional or a union of one, so that it is written out,
+is that of an array, an optional, a tuple, a union or a generic type of one, so that it is written out,
 asked and cast as the enum and never as an `Int` (#1652).
 
 Its size does not grow with the protocol: three words for `any P`, four

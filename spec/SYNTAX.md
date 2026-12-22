@@ -1225,8 +1225,9 @@ Outside `@flags` no two cases share a value (S3142).
   argument is set. Interpolated, a value is the name of the case it is
   exactly, or else the names of the cases it is made of, least value first,
   between ", " (`Read, Write`), with the integer its other bits are last
-  (`Read, 8`), or its integer when it has no case's bits. A `match` on one
-  needs a `default`.
+  (`Read, 8`), or its integer when it has no case's bits; so is one in an
+  array, an optional, a tuple or a struct that is written out: `[Read]`. A
+  `match` on one needs a `default`.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the

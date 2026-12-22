@@ -1,0 +1,85 @@
+module QuicCongestionTests
+
+// The congestion window (RFC 9002 §7, RFC 9438) over long times of the
+// test's own clock: idle, sending little, and sending all it may.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// Both ends of a connection whose client's window follows the algorithm,
+/// a round trip of 50 ms between them, whose client has lost a packet.
+fn pairAfterALoss(_ control: QuicCongestionControl) throws -> QuicPair {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.congestionControl = control
+    clientOptions.connection.idleTimeout = .hours(3)
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.idleTimeout = .hours(3)
+    serverOptions.connection.maxInboundUnidirectionalStreams = 1000
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    pair.step = .milliseconds(50)
+    pair.exchange()
+    pair.advance(.seconds(5))
+    let sent = pair.clientSent
+    pair.lose = { fromClient, index in fromClient && index == sent + 20 }
+    try transfer(&pair, 200_000)
+    require(pair.client.packetsLost == 1, "\(pair.client.packetsLost) lost")
+    return pair
+}
+
+/// So many bytes on a stream of their own, which the server reads.
+fn transfer(_ pair: inout QuicPair, _ count: Int) throws {
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(count))
+    try pair.client.finish(id)
+    var got = 0
+    let done = pair.run { pair in
+        while let bytes = try? pair.server.read(id, upTo: 65536), !bytes.isEmpty {
+            got += bytes.count
+        }
+
+        return pair.server.isFinished(id) && got == count
+    }
+
+    require(done, "\(got) of \(count) bytes came")
+    expect(pair.server.acceptStream() == id)
+}
+
+@test(arguments: [QuicCongestionControl.NewReno, .Cubic])
+fn aConnectionGoesOnForAWeekAfterALoss(control: QuicCongestionControl) throws {
+    // RFC 9438 §4.2: the target is held to one and a half windows, however
+    // long the epoch. A hundred bytes a minute.
+    var pair = try pairAfterALoss(control)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    for _ in 0..<7 * 24 * 60 {
+        try pair.client.write(id, pattern(100))
+        pair.advance(.minutes(1))
+        expect(try pair.server.read(id, upTo: 1000).count == 100)
+    }
+
+    expect(pair.now > Instant.origin + Duration.days(7))
+    expect(pair.client.error == none && pair.server.error == none)
+    expect(pair.server.acceptStream() == id)
+    try transfer(&pair, 300_000)
+}
+
+@test
+fn cubicsWindowDoesNotGrowForTheTimeNothingWasSent() throws {
+    // RFC 9438 §5.8: the same transfers with an hour between them and with
+    // none leave the same window, but for the sizes of a few numbers.
+    var windows: Int[] = []
+    for pause in [0, 1] {
+        var pair = try pairAfterALoss(.Cubic)
+        try transfer(&pair, 100_000)
+        pair.advance(.hours(pause))
+        try transfer(&pair, 300_000)
+        windows.append(pair.client.congestionWindow)
+    }
+
+    expect(windows[1] < windows[0] * 11 / 10 && windows[1] > windows[0] * 9 / 10, "\(windows)")
+}

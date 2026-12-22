@@ -427,6 +427,58 @@ fn aClosedConnectionTellsThePeerItsCodeAndReason() {
     expect(pair.client.nextTimeout == none)
 }
 
+@test(arguments: [10, 1000, 1150, 1160, 1170, 1500, 3000, 70_000], ["x", "é", "語", "😀"])
+fn aCloseOfALongReasonTellsThePeerItsCodeAndTheReasonsStart(length: Int, character: String) {
+    // RFC 9000 §19.19, over paths that carry 1,500 bytes, and no more than
+    // the 1,200 every path does (§14).
+    let identity = QuicTestIdentity()
+    for path in [1500, 1200] {
+        var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+        pair.pathMtu = path
+        pair.advance(.seconds(1))
+        let reason = "." + character.repeated(length / character.utf8Count)
+        pair.client.close(errorCode: 7, reason: reason, now: pair.now)
+        let datagram = require(pair.client.poll(now: pair.now))
+        expect(datagram.count <= pair.client.maxDatagramSize && datagram.count <= path, "\(datagram.count) bytes")
+        pair.server.receive(datagram, from: clientAddress, now: pair.now)
+        guard case .Application(let code, let told, let byPeer) = require(pair.server.error) else {
+            expect(false, "the server has \(pair.server.error:?)")
+            continue
+        }
+
+        expect(code == 7 && byPeer && reason.hasPrefix(told))
+        // Whole if it fits, and else as much as does, but for part of a
+        // character.
+        expect(told == reason || datagram.count > pair.client.maxDatagramSize - 4, "\(told.utf8Count) of \(reason.utf8Count) in \(datagram.count)")
+        expect(told == reason || reason.utf8Count > 1100)
+        // This end has it whole.
+        expect(same(pair.client.error, .Application(7, reason: reason, byPeer: false)))
+    }
+}
+
+@test
+fn aCloseOfALongReasonInTheHandshakeFitsADatagram() {
+    // RFC 9000 §10.2.3: the application's code and reason are not told
+    // before 1-RTT; the packets of each level there are keys for are one
+    // datagram's.
+    let identity = QuicTestIdentity()
+    for datagrams in 0..<4 {
+        var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+        for _ in 0..<datagrams {
+            if let datagram = pair.client.poll(now: pair.now) {
+                pair.server.receive(datagram, from: clientAddress, now: pair.now)
+            }
+        }
+
+        let reason = "x".repeated(5000)
+        pair.server.close(errorCode: 7, reason: reason, now: pair.now)
+        let datagram = require(pair.server.poll(now: pair.now))
+        expect(datagram.count <= 1200, "\(datagram.count) bytes")
+        pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        expect(pair.client.isClosing)
+    }
+}
+
 @test
 fn aCloseSentLateStillTellsThePeer() {
     // The connection's task came to the engine only after the closing

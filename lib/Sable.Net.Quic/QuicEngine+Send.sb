@@ -80,9 +80,10 @@ extension QuicEngine {
             closePending = false
             closesSent += 1
             packetsWhileClosing = 0
-            if datagramRoom < 128 {
+            if datagramRoom < 192 {
                 // As if lost: a client's address not validated, that is owed
-                // no more (RFC 9000 §10.2.1).
+                // less than a close in a packet of each level may take (RFC
+                // 9000 §10.2.1).
                 return none
             }
 
@@ -630,19 +631,32 @@ extension QuicEngine {
 
     /// The datagram that closes the connection, appended: CONNECTION_CLOSE
     /// in a packet of each space there are keys for, an application's code
-    /// given as APPLICATION_ERROR before 1-RTT (RFC 9000 §10.2.3).
+    /// given as APPLICATION_ERROR before 1-RTT (RFC 9000 §10.2.3). Its
+    /// reason is cut to what a datagram has room for (§19.19): one the path
+    /// does not carry would leave the peer untold.
     mutating fn closeDatagram(_ datagram: inout U8[]) {
         guard let frame = closeFrame else {
             return
         }
 
         let first = datagram.count
+        let room = datagramRoom
         var packets: PlainPacket[] = []
+        var owed = 0
+        for space in spaces {
+            if !space.isDiscarded && space.writeKeys != none {
+                owed += 1
+            }
+        }
+
         for index in 0..<3 {
             if spaces[index].isDiscarded || spaces[index].writeKeys == none {
                 continue
             }
 
+            // An even part of what is left, for each packet still owed.
+            let share = (room - (datagram.count - first)) / owed
+            owed -= 1
             let number = spaces[index].nextPacketNumber
             spaces[index].nextPacketNumber += 1
             let start = datagram.count
@@ -651,7 +665,7 @@ extension QuicEngine {
             if index < 2, case .ConnectionClose(_, _, _, let application) = frame, application {
                 QuicFrame.ConnectionClose(QuicTransportError.applicationError.code, frameType: 0, reason: "", application: false).encode(into: &datagram)
             } else {
-                frame.encode(into: &datagram)
+                frame.closing(within: share - headerCount - 16).encode(into: &datagram)
             }
 
             let payloadCount = QuicEngine.endPayload(&datagram, start + headerCount, 4)

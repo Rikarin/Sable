@@ -196,6 +196,11 @@ public final class WebSocket {
     /// end's no_context_takeover.
     let resetInflater: Bool
 
+    /// The longest message compressed: the window the other end keeps, as no
+    /// distance in a message goes back further than it is long. A longer one
+    /// is sent as it is, as RFC 7692 §6 lets any message be.
+    let deflateWindow: Int
+
     /// What changes as it is read and written.
     let state: Mutex<WebSocketState> = Mutex(WebSocketState())
 
@@ -248,7 +253,7 @@ public final class WebSocket {
         }
     }
 
-    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, maxMessageSize: Int) {
+    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int) {
         self.reader = reader
         self.writer = writer
         self.ending = ending
@@ -256,6 +261,7 @@ public final class WebSocket {
         self.subprotocol = subprotocol
         isCompressed = compressed
         self.resetInflater = resetInflater
+        self.deflateWindow = deflateWindow
         self.maxMessageSize = maxMessageSize
     }
 
@@ -270,36 +276,6 @@ public final class WebSocket {
     /// ```
     public static fn acceptKey(_ key: String) -> String {
         return Base64.encode(Insecure.Sha1.hash((key + WebSocket.guid).utf8Bytes()).bytes)
-    }
-
-    /// Whether the extension list offers or agrees to permessage-deflate,
-    /// and whether it has the parameter.
-    static fn deflate(_ headers: HttpHeaders) -> (Bool, Bool, Bool) {
-        for value in headers.values(for: "Sec-WebSocket-Extensions") {
-            for offer in value.split(',') {
-                let parts = offer.split(';')
-                if parts.isEmpty || parts[0].trimmed().toString().asciiLowercased() != "permessage-deflate" {
-                    continue
-                }
-
-                var client = false
-                var server = false
-                for part in parts {
-                    let name = part.trimmed().toString().asciiLowercased()
-                    if name == "client_no_context_takeover" {
-                        client = true
-                    }
-
-                    if name == "server_no_context_takeover" {
-                        server = true
-                    }
-                }
-
-                return (true, client, server)
-            }
-        }
-
-        return (false, false, false)
     }
 
     /// A WebSocket to the ws or wss URL, its handshake done: `Status` if the
@@ -395,7 +371,10 @@ public final class WebSocket {
 
     /// What a server agrees to of the offer in a request's fields: the first
     /// of the subprotocols the client offers, in its order of preference,
-    /// that the server has; permessage-deflate if it is offered and allowed.
+    /// that the server has; permessage-deflate if it is allowed, by the
+    /// first offer of it whose parameters are all ones RFC 7692 has, each
+    /// once and with a value it may have. A window it asks the server to
+    /// keep to (`server_max_window_bits`) is answered, and kept to.
     ///
     /// ```sable
     /// var headers = HttpHeaders()
@@ -420,23 +399,43 @@ public final class WebSocket {
             }
         }
 
-        let (deflateOffered, clientReset, _) = WebSocket.deflate(headers)
-        let deflate = deflateOffered && compression
+        var offer: DeflateParameters? = none
+        if compression {
+            for value in headers.values(for: "Sec-WebSocket-Extensions") {
+                for element in HttpHeaders.listElements(value) where offer == none && DeflateParameters.isDeflate(element) {
+                    offer = .parse(element, answering: false)
+                }
+            }
+        }
+
         var answer = HttpHeaders()
         if let name = chosen {
             answer.add("Sec-WebSocket-Protocol", name)
         }
 
-        if deflate {
-            answer.add("Sec-WebSocket-Extensions", clientReset ? "permessage-deflate; server_no_context_takeover; client_no_context_takeover" : "permessage-deflate; server_no_context_takeover")
+        if let agreed = offer {
+            var text = "permessage-deflate; server_no_context_takeover"
+            if agreed.clientResets {
+                text += "; client_no_context_takeover"
+            }
+
+            if let bits = agreed.serverWindowBits {
+                text += "; server_max_window_bits=\(bits)"
+            }
+
+            answer.add("Sec-WebSocket-Extensions", text)
         }
 
-        return WebSocketAgreement(subprotocol: chosen, compressed: deflate, clientResets: clientReset, headers: answer)
+        return WebSocketAgreement(
+            subprotocol: chosen, compressed: offer != none, clientResets: offer?.clientResets ?? false, deflateWindow: offer?.serverWindow ?? Int.max,
+            headers: answer)
     }
 
     /// What the server's answer agreed to: the subprotocol it chose, which
     /// must be one offered, and permessage-deflate, which must have been,
-    /// with whether its decompressor starts afresh with each message.
+    /// with whether its decompressor starts afresh with each message. Any
+    /// other extension, or a parameter that is not an answer to the offer,
+    /// fails the connection (RFC 6455 §4.1, RFC 7692 §7.1).
     static fn agreed(_ headers: HttpHeaders, _ options: WebSocketOptions) throws(HttpError) -> (String?, Bool, Bool) {
         let chosen = headers["Sec-WebSocket-Protocol"]
         if let name = chosen {
@@ -445,12 +444,22 @@ public final class WebSocket {
             }
         }
 
-        let (deflate, _, serverReset) = WebSocket.deflate(headers)
-        if deflate && !options.compression {
-            throw .WebSocket(.protocolError, "the server agreed to an extension that was not offered")
+        var answer: DeflateParameters? = none
+        for value in headers.values(for: "Sec-WebSocket-Extensions") {
+            for element in HttpHeaders.listElements(value) {
+                if !options.compression || answer != none || !DeflateParameters.isDeflate(element) {
+                    throw .WebSocket(.protocolError, "the server agreed to an extension that was not offered")
+                }
+
+                guard let agreed = DeflateParameters.parse(element, answering: true) else {
+                    throw .WebSocket(.protocolError, "the server's permessage-deflate is not an answer to the client's: '\(element)'")
+                }
+
+                answer = agreed
+            }
         }
 
-        return (chosen, deflate, serverReset)
+        return (chosen, answer != none, answer?.serverResets ?? false)
     }
 
     /// A WebSocket over HTTP/2 (RFC 8441): an extended CONNECT of
@@ -603,7 +612,7 @@ public final class WebSocket {
 
         return WebSocket(
             reader, writer, ending, masks: false, subprotocol: agreed.subprotocol, compressed: agreed.compressed, resetInflater: agreed.clientResets,
-            maxMessageSize: maxMessageSize)
+            deflateWindow: agreed.deflateWindow, maxMessageSize: maxMessageSize)
     }
 
     /// The server's end of a WebSocket over a stream of HTTP/2 or HTTP/3
@@ -622,7 +631,7 @@ public final class WebSocket {
     public static fn over(_ reader: any AsyncReader, writer: any AsyncWriter, _ agreed: WebSocketAgreement, maxMessageSize: Int = 16 << 20, ending: @escaping () -> () = { }) -> WebSocket {
         return WebSocket(
             Http1Reader(reader), writer, ending, masks: false, subprotocol: agreed.subprotocol, compressed: agreed.compressed,
-            resetInflater: agreed.clientResets, maxMessageSize: maxMessageSize)
+            resetInflater: agreed.clientResets, deflateWindow: agreed.deflateWindow, maxMessageSize: maxMessageSize)
     }
 
     /// The messages as they come, until the other end closes: what
@@ -666,14 +675,14 @@ public final class WebSocket {
         try await send(opcode: type == .text ? 1 : 2, bytes)
     }
 
-    /// A message of the opcode sent, compressed if that was agreed, in
-    /// fragments if they were asked for.
+    /// A message of the opcode sent, compressed if that was agreed and the
+    /// other end's window holds it, in fragments if they were asked for.
     fn send(opcode: Int, _ payload: U8[:]) async throws(HttpError) {
         if closeSent {
             throw .WebSocket(.normalClosure, "the WebSocket is closed")
         }
 
-        if isCompressed && !payload.isEmpty {
+        if isCompressed && !payload.isEmpty && payload.count <= deflateWindow {
             try await sendFrames(opcode, WebSocket.deflated(payload), compressed: true)
         } else {
             try await sendFrames(opcode, payload, compressed: false)
@@ -1216,4 +1225,113 @@ struct WebSocketState {
 
     /// The bytes a frame's head is read into, by the task that reads.
     var head: U8[] = []
+}
+
+/// The parameters of a permessage-deflate offered or agreed to (RFC 7692
+/// §7.1).
+struct DeflateParameters {
+    /// `client_no_context_takeover`, `server_no_context_takeover`.
+    var clientResets: Bool = false
+    var serverResets: Bool = false
+
+    /// `server_max_window_bits`.
+    var serverWindowBits: Int? = none
+
+    /// The bytes of the window the server is to keep to; none where it is
+    /// deflate's own 32 KiB.
+    var serverWindow: Int? {
+        get {
+            guard let bits = serverWindowBits, bits < 15 else {
+                return none
+            }
+
+            return 1 << bits
+        }
+    }
+
+    /// Whether the element of `Sec-WebSocket-Extensions` is
+    /// permessage-deflate's.
+    static fn isDeflate(_ element: String) -> Bool {
+        return HttpHeaders.sameName(element.split(';')[0].trimmed(where: HttpHeaders.isBlank).toString(), "permessage-deflate")
+    }
+
+    /// The parameters of the element, a client's offer or a server's answer
+    /// to one that offers `client_no_context_takeover` alone; none if one
+    /// of them is unknown, given twice, or has a value it may not have, for
+    /// which an offer is declined and an answer fails (RFC 7692 §7.1).
+    static fn parse(_ element: String, answering: Bool) -> DeflateParameters? {
+        var given = DeflateParameters()
+        var clientBits = false
+        var first = true
+        for part in element.split(';') {
+            // The extension's own name.
+            if first {
+                first = false
+                continue
+            }
+
+            var name = part.trimmed(where: HttpHeaders.isBlank).toString()
+            var value: String? = none
+            if let at = name.firstIndex(of: '=') {
+                value = DeflateParameters.unquoted(name[name.index(after: at)...].trimmed(where: HttpHeaders.isBlank).toString())
+                name = name[..<at].trimmed(where: HttpHeaders.isBlank).toString()
+            }
+
+            match name.asciiLowercased() {
+                case "client_no_context_takeover" => {
+                    if given.clientResets || value != none {
+                        return none
+                    }
+
+                    given.clientResets = true
+                }
+                case "server_no_context_takeover" => {
+                    if given.serverResets || value != none {
+                        return none
+                    }
+
+                    given.serverResets = true
+                }
+                case "server_max_window_bits" => {
+                    guard given.serverWindowBits == none, let bits = DeflateParameters.windowBits(value) else {
+                        return none
+                    }
+
+                    given.serverWindowBits = bits
+                }
+                case "client_max_window_bits" => {
+                    // With no value, a hint that the client can keep to one
+                    // (§7.1.2.2): none is asked for, as what it sends is read
+                    // with the whole window. An answer has it only where it
+                    // was offered, which it never is.
+                    if answering || clientBits || value != none && DeflateParameters.windowBits(value) == none {
+                        return none
+                    }
+
+                    clientBits = true
+                }
+                default => {
+                    return none
+                }
+            }
+        }
+
+        return given
+    }
+
+    /// A window's bits: 8 to 15, in decimal with no zero before it.
+    static fn windowBits(_ value: String?) -> Int? {
+        for bits in 8...15 {
+            if value == "\(bits)" {
+                return bits
+            }
+        }
+
+        return none
+    }
+
+    /// The value without the quotes it may be in (RFC 6455 §9.1).
+    static fn unquoted(_ value: String) -> String {
+        return value.utf8Count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"") ? value.dropFirst(1).dropLast(1).toString() : value
+    }
 }

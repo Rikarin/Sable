@@ -749,3 +749,89 @@ fn aLongReasonIsCutBetweenCharacters(_ character: String, _ count: Int, _ sent: 
     require(frame.count >= 4 && frame[0] == 0x88 && Int(frame[1]) == frame.count - 2 && frame[1] <= 125)
     expect(try String.fromUtf8(frame[4...]) == character.repeated(sent))
 }
+
+fn offering(_ extensions: String[]) -> HttpHeaders {
+    var headers = HttpHeaders()
+    for value in extensions {
+        headers.add("Sec-WebSocket-Extensions", value)
+    }
+
+    return headers
+}
+
+// RFC 7692 §7.1: the first offer a server can keep to is accepted, its
+// window answered; one of an unknown, repeated or invalid parameter is
+// declined.
+@test(arguments: [
+    (["permessage-deflate"], "permessage-deflate; server_no_context_takeover"),
+    (["permessage-deflate; client_max_window_bits"], "permessage-deflate; server_no_context_takeover"),
+    (["permessage-deflate; client_max_window_bits=9; server_no_context_takeover"], "permessage-deflate; server_no_context_takeover"),
+    (["permessage-deflate; client_no_context_takeover"], "permessage-deflate; server_no_context_takeover; client_no_context_takeover"),
+    (["permessage-deflate; server_max_window_bits=10"], "permessage-deflate; server_no_context_takeover; server_max_window_bits=10"),
+    (["Permessage-Deflate ; Server_Max_Window_Bits = \"15\""], "permessage-deflate; server_no_context_takeover; server_max_window_bits=15"),
+    (["permessage-deflate; server_max_window_bits=99, permessage-deflate"], "permessage-deflate; server_no_context_takeover"),
+    (["x-webkit-deflate-frame", "permessage-deflate; server_max_window_bits=8"], "permessage-deflate; server_no_context_takeover; server_max_window_bits=8"),
+    (["permessage-deflate; server_max_window_bits=99; nonsense=1"], ""),
+    (["permessage-deflate; nonsense"], ""),
+    (["permessage-deflate; server_max_window_bits"], ""),
+    (["permessage-deflate; server_max_window_bits=7"], ""),
+    (["permessage-deflate; server_max_window_bits=16"], ""),
+    (["permessage-deflate; server_max_window_bits=010"], ""),
+    (["permessage-deflate; server_max_window_bits=+9"], ""),
+    (["permessage-deflate; server_max_window_bits=10; server_max_window_bits=10"], ""),
+    (["permessage-deflate; client_max_window_bits=1"], ""),
+    (["permessage-deflate; client_max_window_bits; client_max_window_bits"], ""),
+    (["permessage-deflate; client_no_context_takeover=1"], ""),
+    (["permessage-deflate; client_no_context_takeover; client_no_context_takeover"], ""),
+    (["permessage-deflate; server_no_context_takeover; server_no_context_takeover"], ""),
+    (["permessage-deflate;"], ""),
+    (["permessage-bzip2"], ""),
+])
+fn anOfferOfCompressionIsKeptToOrDeclined(_ offers: String[], _ answer: String) {
+    let agreed = WebSocket.agree(offering(offers), compression: true)
+    expect((agreed.headers["Sec-WebSocket-Extensions"] ?? "") == answer, agreed.headers["Sec-WebSocket-Extensions"] ?? "none")
+    expect(agreed.compressed == (answer != ""))
+    expect(!WebSocket.agree(offering(offers)).compressed)
+}
+
+// A distance in a compressed message goes back no further than the message
+// is long: one longer than the window is sent as it is (RFC 7692 §6).
+@test(arguments: [(1024, true), (1025, false)])
+fn aMessagePastTheClientsWindowIsNotCompressed(_ length: Int, _ compressed: Bool) async throws {
+    let output = Pipe(pauseWriterThreshold: 1 << 20)
+    let agreed = WebSocket.agree(offering(["permessage-deflate; server_max_window_bits=10"]), compression: true)
+    let socket = WebSocket.over(Pipe().reader, writer: output.writer, agreed)
+    try await socket.send(binary: U8[](repeating: 7, count: length))
+    let frame = try await output.reader.read(upTo: 1 << 16)
+    expect(frame[0] == (compressed ? 0xC2 : 0x82) && (frame.count < 100) == compressed)
+}
+
+// RFC 6455 §4.1, RFC 7692 §7.1: an answer that is none to the offer fails.
+@test(arguments: [
+    ("permessage-deflate", true),
+    ("permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=12", true),
+    ("permessage-deflate; client_max_window_bits=10", false),
+    ("permessage-deflate; nonsense", false),
+    ("permessage-deflate, permessage-deflate", false),
+    ("permessage-bzip2", false),
+])
+fn anAnswerOfCompressionIsOneToTheOffer(_ answer: String, _ taken: Bool) async throws {
+    let (requests, responses) = (Pipe(), Pipe())
+    let server = Task.spawn {
+        guard let head = try! await Http1Reader(requests.reader).readRequestHead() else {
+            return
+        }
+
+        var headers = HttpHeaders([HttpField("Upgrade", "websocket"), HttpField("Connection", "Upgrade")])
+        headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(head.headers["Sec-WebSocket-Key"]!))
+        headers.add("Sec-WebSocket-Extensions", answer)
+        try! await responses.writer.write(try! Http1.responseHead(Http1ResponseHead(.switchingProtocols, headers: headers)))
+    }
+
+    var options = plain()
+    options.compression = true
+    let socket = try? await WebSocket.connect(try! Url.parse("ws://a/"), reader: Http1Reader(responses.reader), writer: requests.writer, options: options)
+    await server.value
+    expect((socket != none) == taken)
+    expect(!taken || socket!.isCompressed)
+}

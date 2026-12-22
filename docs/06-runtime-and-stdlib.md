@@ -5332,7 +5332,16 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   "%2E", before the request is routed, as ASP.NET Core's servers do; a
   request is not refused for them, and `target` keeps what was sent. A
   route's value, a catch-all's too, so has none; an encoded separator stays
-  encoded in it ("..%2Fx").
+  encoded in it ("..%2Fx"). A plain `\` in a path is refused, 400 over
+  HTTP/1.1 and the stream reset over HTTP/2 and HTTP/3: no URI has one
+  (RFC 3986), and WHATWG's URLs read it as '/', so that a proxy and the
+  server could take the request for different ones. An escaped one, "%5C",
+  is data of its segment, separates none, and stays escaped in a route's
+  value. So a `:path` too is an absolute path, or "*" of OPTIONS
+  (RFC 9113 §8.3.1), without a space or a control character. Static files
+  serve no name with a separator, a ':' (a drive, a stream of a file) or a
+  control character in it, nor one Windows takes for a device or another
+  file ("NUL.txt", "a.txt."), on every system.
 - **Time.** All the server knows of time is the clock it is given (a test's
   `TestClock`). A heartbeat each second of it closes connections past their
   deadline — a keep-alive's wait, a head's coming, a TLS handshake — and

@@ -731,6 +731,36 @@ fn aBodyIsHeldToItsLengthOverHttp3(_ length: Int, _ count: Int) async throws {
     await running.stop()
 }
 
+// A '\' is in no URI's path, and a path begins with '/' (RFC 9113 §8.3.1).
+@test(arguments: ["/files/..\\x", "\\x", "/a\\", "/a b", "x", "", "*", "?a", "http:/x"])
+fn aTargetThatIsNoPathIsRefusedOverEveryVersion(_ target: String) async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki)) { request in text(request.path) }
+    let quic = try await rawHttp3(running.port, pki)
+    let control = try await openControl(quic, Http3Settings().frame().encoded())
+    expect(await isReset(quic, http3Head("GET", target), .messageError))
+    _ = control.id
+    await quic.close(errorCode: 0)
+    await running.stop()
+    let cleartext = await start { request in text(request.path) }
+    let raw = await RawClient.connect(cleartext.port)
+    await raw.send("GET \(target) HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())?.0.status.code == 400)
+    expect(await raw.isClosed())
+    raw.close()
+    let raw2 = await RawHttp2.connect(cleartext.port)
+    await raw2.send(raw2.get(1, target))
+    let (stream, code) = (await raw2.reset())!
+    expect(stream == 1 && code == .protocolError)
+    // In a query it may be, escaped anywhere, and "*" is OPTIONS'.
+    await raw2.send(raw2.get(3, "/a%5C..%5Cb?c\\d"))
+    expect((await raw2.response(3))?.1 == "/a%5C..%5Cb")
+    await raw2.send(raw2.headers(5, [":method", "OPTIONS", ":scheme", "http", ":path", "*", ":authority", "a"]))
+    expect((await raw2.response(5))?.1 == "*")
+    raw2.close()
+    await cleartext.stop()
+}
+
 @test(arguments: ["/files/../x", "/files/%2E%2E/x", "/files/a/../../x"])
 fn dotSegmentsAreRemovedOverEveryVersion(_ target: String) async throws {
     let pki = TestPki()

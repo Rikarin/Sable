@@ -74,7 +74,9 @@ public struct MediaTypes {
 /// served (it could be a program's own data), nor one whose name, or a
 /// directory's on its path, begins with '.' (".git", ".env"), and a
 /// directory's files are not listed. A path that leaves the root (".."),
-/// or that holds a NUL, a '\' or a ':', is refused.
+/// or that holds a control character, a '\' or a ':', is refused, and so
+/// on every system is a name Windows takes for another's: a device's
+/// ("NUL", "com1.txt"), or one that ends in '.' or a space.
 ///
 /// ```sable
 /// let options = StaticFileOptions()
@@ -340,7 +342,8 @@ struct FileResponder {
 }
 
 /// The path's segments, percent-decoded; none for one that is not a
-/// file's (empty or dot segments, NUL, '\', ':', bad escapes).
+/// file's (empty or dot segments, control characters, '\', ':', names of
+/// Windows' devices, bad escapes).
 fn fileSegments(_ path: String, hidden: Bool) -> String[]? {
     var segments: String[] = []
     for part in path.split('/') {
@@ -353,7 +356,12 @@ fn fileSegments(_ path: String, hidden: Bool) -> String[]? {
             return none
         }
 
-        if name == "." || name == ".." || name.contains("\0") || name.contains("\\") || name.contains(":") || name.contains("/") {
+        if name.contains("\\") || name.contains(":") || name.contains("/") || !HttpHeaders.isFieldValue(name) || name.contains("\t") {
+            return none
+        }
+
+        // "." and ".." among them.
+        if name.hasSuffix(".") || name.hasSuffix(" ") || isDeviceName(name) {
             return none
         }
 
@@ -365,6 +373,34 @@ fn fileSegments(_ path: String, hidden: Bool) -> String[]? {
     }
 
     return segments
+}
+
+/// Whether Windows opens a device for a file of the name, in whatever
+/// directory: "NUL", "com1", and "aux.css" too, as an extension does not
+/// make it a file's.
+fn isDeviceName(_ name: String) -> Bool {
+    let bytes = name.utf8Bytes()
+    var end = 0
+    while end < bytes.count && bytes[end] != 0x2E {
+        end += 1
+    }
+
+    while end > 0 && bytes[end - 1] == 0x20 {
+        end -= 1
+    }
+
+    let stem = String.fromUtf8Lossy(bytes[0..<end]).asciiLowercased()
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" {
+        return true
+    }
+
+    // A superscript 1, 2 or 3 is a digit there.
+    if stem.hasPrefix("com") || stem.hasPrefix("lpt") {
+        let number = stem.dropFirst(3)
+        return number.utf8Count == 1 && number >= "0" && number <= "9" || number == "\u{B9}" || number == "\u{B2}" || number == "\u{B3}"
+    }
+
+    return false
 }
 
 /// The text with its %XX escapes decoded as UTF-8; none for a bad escape.

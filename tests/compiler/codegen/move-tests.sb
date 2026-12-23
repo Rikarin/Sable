@@ -5407,3 +5407,194 @@ fn main() {
     let keptFiles = keep(File(n: 6))
     print(keptFiles.count)
 }
+//=== a-mutating-method-lends-self-wherever-it-calls-a-reading-one
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=once SABLE_CHECK_LEAKS=1
+// A @noncopy struct's 'self' lent to a method called on it with no receiver
+// written is lent for the call alone: lent until the whole 'if', loop or
+// 'match' ended, it was let go of on paths that never lent it (#1711).
+sable run lends.sb
+sable run -O2 lends.sb
+sable interpret lends.sb
+//--- lends.sb
+module Main
+enum Bad: Error { Low }
+@noncopy
+struct Part {
+    var n: Int = 0
+    fn ok() -> Bool => n >= 0
+}
+@noncopy
+struct W {
+    var n: Int = 0
+    var part: Part = Part()
+    var seen: Int => n + 1
+    subscript(i: Int) -> Int => n + i
+    fn look() { }
+    fn ok() -> Bool => n >= 0
+    fn see() -> Int => n
+    fn risky(_ i: Int) throws(Bad) -> Int {
+        if i > 5 { throw .Low }
+        return n
+    }
+    fn later() async -> Int => n
+    mutating fn inIf(_ i: Int) {
+        if i > 2 { look() }
+        n += 1
+    }
+    mutating fn explicit(_ i: Int) {
+        if i > 2 { self.look() }
+        n += 1
+    }
+    mutating fn getter(_ i: Int) {
+        if i > 2 { n = seen }
+        n += 1
+    }
+    mutating fn index(_ i: Int) {
+        if i > 2 { n = self[i] }
+        n += 1
+    }
+    mutating fn inElse(_ i: Int) {
+        if i > 2 { n += 1 } else { look() }
+        n += 1
+    }
+    mutating fn nested(_ i: Int) {
+        if i > 2 {
+            if i > 3 { look() } else if ok() { n += see() }
+        }
+        n += 1
+    }
+    mutating fn inWhile(_ i: Int) {
+        var k = 0
+        while k < i {
+            look()
+            if k == 3 { break }
+            if see() > 40 {
+                k += 2
+                continue
+            }
+            k += 1
+        }
+        n += 1
+    }
+    mutating fn condition(_ i: Int) {
+        var k = i
+        while ok() && k > 0 { k -= 1 }
+        n += 1
+    }
+    mutating fn inFor(_ i: Int) {
+        for k in 0..<i { if k == 1 { continue }; n += see() }
+    }
+    mutating fn inGuard(_ i: Int) {
+        guard i > 2 else {
+            look()
+            return
+        }
+        guard i > 3, ok() else { return }
+        n += 1
+    }
+    mutating fn inMatch(_ i: Int) {
+        match i {
+            case 1 => look()
+            case 2 => { n += see() }
+            case _ where ok() => { n += 2 }
+            default => { }
+        }
+        n += 1
+    }
+    mutating fn short(_ i: Int) -> Bool {
+        let both = i > 2 && ok()
+        let either = i > 2 || ok()
+        n += 1
+        return both || either && ok()
+    }
+    mutating fn ternary(_ i: Int) {
+        let x = i > 2 ? see() : 0
+        let o: Int? = i > 2 ? 1 : none
+        n += x + (o ?? see())
+    }
+    mutating fn field(_ i: Int) {
+        if i > 2 && part.ok() { part.n += 1 }
+        n += 1
+    }
+    mutating fn throwing(_ i: Int) throws(Bad) {
+        if i > 2 { n += try risky(i) }
+        n += 1
+    }
+    mutating fn caught(_ i: Int) {
+        if i > 2 {
+            do { n += try risky(i) } catch { n += 10 }
+        }
+        n += (try? risky(i)) ?? 3
+    }
+    mutating fn awaits(_ i: Int) async {
+        if i > 2 { n += await later() }
+        n += 1
+    }
+    mutating fn deferred(_ i: Int) {
+        if i > 2 {
+            defer { look() }
+            n += 1
+        }
+        n += 1
+    }
+    mutating fn closure(_ i: Int) {
+        let f = { (k: Int) -> Int in k + 1 }
+        if i > 2 { n = f(see()) }
+        n += 1
+    }
+    mutating fn text(_ i: Int) -> String {
+        if i > 2 { return "\(see()) \(seen)" }
+        n += 1
+        return "-"
+    }
+}
+fn main() async {
+    var w = W()
+    for i in 0...7 {
+        w.inIf(i); w.explicit(i); w.getter(i); w.index(i); w.inElse(i); w.nested(i); w.inWhile(i); w.condition(i)
+        w.inFor(i); w.inGuard(i); w.inMatch(i)
+        print(w.short(i))
+        w.ternary(i); w.field(i)
+        do { try w.throwing(i) } catch { print("low") }
+        w.caught(i)
+        await w.awaits(i)
+        w.deferred(i); w.closure(i)
+        print("\(w.text(i)) \(w.n) \(w.part.n)")
+        w.n %= 50
+    }
+}
+//=== a-protocol-s-default-method-lends-a-noncopy-self-for-the-call
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=once SABLE_CHECK_LEAKS=1
+// The same where Self is a type parameter's (#1711).
+sable run lends.sb
+sable run -O2 lends.sb
+sable interpret lends.sb
+//--- lends.sb
+module Main
+protocol Kept where Self: ~Copyable {
+    fn look() -> Int
+    mutating fn grow()
+}
+extension Kept where Self: ~Copyable {
+    fn twice(_ i: Int) -> Int {
+        if i > 2 { return look() * 2 }
+        return 0
+    }
+    mutating fn both(_ i: Int) -> Int {
+        if i > 2 && look() > 0 { grow() }
+        return look()
+    }
+}
+@noncopy
+struct W: Kept {
+    var words: String[] = ["a"]
+    fn look() -> Int => words.count
+    mutating fn grow() { words.append("b") }
+    deinit { print("gone \(words.count)") }
+}
+fn main() {
+    var w = W()
+    print(w.twice(3)); print(w.both(1)); print(w.both(3))
+}

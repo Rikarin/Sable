@@ -4,6 +4,7 @@ module Compiler.CodeGen
 // is there whole or not at all. The C#'s Guid in a temporary name is a
 // UUID here.
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Text
@@ -37,7 +38,8 @@ public struct AtomicDirectory {
     /// new, empty temporary directory and renamed into place when it
     /// succeeds. When another build put the same directory there first, its
     /// is kept and this one thrown away: what names the directory is
-    /// everything it is made from, so theirs is as good.
+    /// everything it is made from, so theirs is as good. A failure where it
+    /// was made and could not be put in place: nothing is there to use.
     public static fn getOrCreate(_ directory: String, _ make: (String) -> NativeBuildResult) -> NativeBuildResult {
         if Directory.exists(directory) {
             return NativeBuildResult(true, "")
@@ -50,9 +52,9 @@ public struct AtomicDirectory {
             return NativeBuildResult(false, "could not make '\(temporary)': \(error)")
         }
 
-        let made = make(temporary)
-        if made.succeeded {
-            _ = AtomicDirectory.publish(temporary, directory)
+        var made = make(temporary)
+        if made.succeeded, !AtomicDirectory.publish(temporary, directory), !Directory.exists(directory) {
+            made = NativeBuildResult(false, "could not put '\(directory)' in place: '\(temporary)' was made and could not be renamed to it")
         }
 
         if Directory.exists(temporary) {
@@ -103,16 +105,26 @@ public struct AtomicDirectory {
 
     /// Renames 'temporary' to 'directory' — one step, which a reader sees
     /// before or after and never during — unless another build put it there
-    /// first. True when this one did.
+    /// first. True when this one did. Windows refuses the rename while
+    /// anything has a file of it open, as a virus scanner has for a moment
+    /// after one is written: it is tried again for up to two seconds.
     public static fn publish(_ temporary: String, _ directory: String) -> Bool {
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(directory)), recursive: true)
-        do {
-            try File.rename(from: temporary, to: directory, overwrite: false)
-            return true
-        } catch {
-            // Another build's got there first (on Windows, theirs may be in
-            // use); or the rename failed, and the build is made again next time.
-            return false
+        var wait = 10
+        while true {
+            do {
+                try File.rename(from: temporary, to: directory, overwrite: false)
+                return true
+            } catch {
+                // Another build's got there first (on Windows, theirs may be
+                // in use); or there is nothing to rename; or it cannot be.
+                if Directory.exists(directory) || !Directory.exists(temporary) || wait > 640 {
+                    return false
+                }
+            }
+
+            Thread.sleep(.milliseconds(wait))
+            wait *= 2
         }
     }
 }

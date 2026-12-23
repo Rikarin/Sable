@@ -1,0 +1,203 @@
+//@ run: run
+// The order a compound assignment evaluates in (spec/SYNTAX.md §13, #1758):
+// the object and the indices, the right side, and then the place is read,
+// changed and stored, whatever the place and the type. Each right side here
+// changes the place itself, so that a place read before it shows.
+
+//=== the-right-side-comes-before-the-place-is-read
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+protocol Counted {
+    var n: Int { get set }
+}
+final class Box: Counted {
+    var n: Int = 1
+    var text: String = "a"
+    var items: Int[] = [1, 2]
+    var watched: Int = 1 {
+        didSet { print("watched \(oldValue) -> \(watched)") }
+    }
+    var computed: Int {
+        get { print("get"); return n }
+        set { print("set"); n = newValue }
+    }
+    @MainActor static var shared: Int = 1
+    init() { }
+}
+struct S: Counted {
+    var n: Int = 1
+    var pair: (Int, F64) = (1, 1.0)
+    var three: Int[3] = [1, 2, 3]
+}
+@MainActor var global = 1
+@MainActor var globalText = "a"
+
+fn viaGeneric<T: Counted>(_ x: inout T, _ f: (inout T) -> Int) -> Int {
+    x.n += f(&x)
+    return x.n
+}
+
+@main
+fn main() {
+    // A local, a local's field, a tuple's and an inline array's element.
+    var n = 1
+    n += { () -> Int in n += 10; return 1 }()
+    print("local \(n)")
+    var s = S()
+    s.n += { () -> Int in s.n += 10; return 1 }()
+    s.pair.0 += { () -> Int in s.pair.0 += 10; return 1 }()
+    s.pair.1 *= { () -> F64 in s.pair.1 += 10.0; return 2.0 }()
+    s.three[1] += { () -> Int in s.three[1] += 10; return 1 }()
+    print("fields \(s.n) \(s.pair) \(s.three[1])")
+    var small: U8 = 200
+    small &+= { () -> U8 in small = 250; return 10 }()
+    print("wrapping \(small)")
+
+    // An object's, a static and a global.
+    let box = Box()
+    box.n += { () -> Int in box.n += 10; return 1 }()
+    Box.shared += { () -> Int in Box.shared += 10; return 1 }()
+    global += { () -> Int in global += 10; return 1 }()
+    print("objects \(box.n) \(Box.shared) \(global)")
+    box.watched += { () -> Int in box.watched = 11; return 1 }()
+    box.computed += { () -> Int in print("right"); box.n = 11; return 1 }()
+    print("accessors \(box.n)")
+
+    // Text, as numbers.
+    var text = "a"
+    text += { () -> String in text += "b"; return "c" }()
+    box.text += { () -> String in box.text += "b"; return "c" }()
+    globalText += { () -> String in globalText += "b"; return "c" }()
+    print("texts \(text) \(box.text) \(globalText)")
+
+    // Through a protocol, a generic parameter and an optional.
+    var e: any Counted = box
+    box.n = 1
+    e.n += { () -> Int in box.n += 10; return 1 }()
+    var g = S()
+    let generic = viaGeneric(&g, { x in x.n += 10; return 1 })
+    var o: Box? = box
+    box.n = 1
+    o?.n += { () -> Int in box.n += 10; return 1 }()
+    print("through \(e.n) \(generic) \(box.n)")
+    o = none
+    o?.n += { () -> Int in print("not called"); return 1 }()
+    var many: S? = S()
+    many!.n += { () -> Int in many!.n += 10; return 1 }()
+    print("unwrapped \(many!.n)")
+
+    // The value of an assignment that is one.
+    var v = 1
+    let shown = (v += { () -> Int in v += 10; return 1 }())
+    print("value \(v) \(shown)")
+}
+//=== the-index-is-asked-before-and-the-element-read-after
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Holder {
+    var xs: Int[] = [1, 2, 3]
+}
+fn next(_ at: Int) -> Int {
+    print("next")
+    return at
+}
+fn right(_ n: Int) -> Int {
+    print("right")
+    return n
+}
+fn grow(_ xs: inout Int[]) -> Int {
+    xs = [100, 200]
+    for i in 0..<100 {
+        xs.append(i)
+    }
+
+    return 1
+}
+
+@main
+fn main() {
+    // The index is asked once and before the right side; the element is the
+    // one it named, in the array the right side leaves.
+    var xs = [1, 2, 3]
+    xs[next(1)] += right(10)
+    print("\(xs)")
+    var i = 0
+    xs[i] += { () -> Int in i = 2; return 5 }()
+    print("\(xs) \(i)")
+    xs[0] += grow(&xs)
+    print("\(xs[0]) \(xs.count)")
+
+    // A buffer shared before the call is not written after it.
+    var ys = [1, 2]
+    var kept: Int[] = []
+    ys[0] += { () -> Int in kept = ys; return 10 }()
+    print("\(ys) \(kept)")
+    var grid = [[1, 2], [3, 4]]
+    grid[next(1)][next(0)] += { () -> Int in grid = [[5, 6], [7, 8]]; return right(1) }()
+    print("\(grid)")
+    let holder = Holder()
+    holder.xs[next(2)] += { () -> Int in holder.xs = [7, 8, 9]; return right(1) }()
+    print("\(holder.xs)")
+
+    var counts: Dictionary<String, Int> = ["a": 1]
+    counts["a"]! += { () -> Int in counts["a"] = 20; return right(1) }()
+    counts["b", default: 5] += { () -> Int in counts["b"] = 20; return 1 }()
+    print("\(counts["a"]!) \(counts["b"]!)")
+    var words = ["a", "b"]
+    words[next(1)] += { () -> String in words = ["x", "y"]; return "z" }()
+    print("\(words)")
+
+    // The bounds are the array's after the call.
+    var short = [1]
+    short[3] += { () -> Int in short = [1, 2, 3, 4]; return right(1) }()
+    print("\(short)")
+}
+//=== the-bounds-are-the-arrays-after-the-right-side
+//@ run: run
+//@ agree: interpret
+module Test
+
+fn emptied(_ xs: inout Int[]) -> Int {
+    xs = []
+    print("called")
+    return 1
+}
+
+@main
+fn main() {
+    var xs = [1, 2]
+    xs[1] += emptied(&xs)
+    print("not reached \(xs)")
+}
+//=== an-awaited-right-side-comes-before-the-place-is-read
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Total {
+    var n: Int = 1
+}
+async fn slow(_ total: Total) -> Int {
+    total.n += 10
+    await Task.yield()
+    total.n += 100
+    return 1
+}
+
+@main
+async fn main() {
+    let total = Total()
+    total.n += await slow(total)
+    var n = 1
+    n += await slow(total)
+    var xs = [1, 2]
+    xs[1] += await slow(total)
+    print("\(total.n) \(n) \(xs)")
+}

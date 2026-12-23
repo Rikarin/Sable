@@ -1226,6 +1226,11 @@ extension FunctionLowering {
             return chainedAssignment(assigning, root, asValue: true)
         }
 
+        return afterRightSide(assigning, { self.assignmentValueStored(assigning) })
+    }
+
+    /// The value of an assignment through no chain, its right side evaluated.
+    fn assignmentValueStored(_ assigning: BoundAssignment) -> SilValue? {
         guard let type = lowerType(assigning.value.type) else {
             return missing(assigning, "an assignment of '\(assigning.value.type.toDisplayString())' used as a value")
         }
@@ -1505,13 +1510,48 @@ extension FunctionLowering {
     /// operators and conversions between it and the target. None for a
     /// plain assignment, or one whose right side is evaluated only
     /// sometimes ('??=').
-    fn compoundOperands(_ assigning: BoundAssignment) -> BoundExpression[]? {
+    fn compoundOperands(_ assigning: BoundAssignment, reading target: BoundExpression? = none) -> BoundExpression[]? {
         guard let written = AssignmentExpressionSyntax.cast(assigning.syntax), written.operatorToken.kind != SableKind.EqualsToken.raw else {
             return none
         }
 
         var operands: BoundExpression[] = []
-        return spine(assigning.value, assigning.target, &operands) ? operands : none
+        return spine(assigning.value, target ?? assigning.target, &operands) ? operands : none
+    }
+
+    /// Stores with 'store' once the right side of a compound assignment has
+    /// been evaluated, held in 'evaluated': its place is read after it,
+    /// whatever the place and the type (spec/SYNTAX.md §13, #1758), so that
+    /// what the right side changes there is not lost. One that only reads
+    /// gives the same after the place is read, and is left where it is.
+    fn afterRightSide(_ assigning: BoundAssignment, _ store: () -> SilValue?) -> SilValue? {
+        // Through a chain, the value reads the place by what stands for it.
+        let read = standIns?.first(where: { $0.1 === assigning.target })?.0
+        guard let operands = compoundOperands(assigning, reading: read) else {
+            return store()
+        }
+
+        // A place read by code of the program's, an accessor or an index,
+        // may change what the right side reads.
+        let readsOnly = FunctionLowering.isRead(assigning.target, assigning.value)
+        var heldNodes: BoundExpression[] = []
+        for operand in operands {
+            if readsOnly ? FunctionLowering.isRead(operand, assigning.target) : keepsStill(operand) {
+                continue
+            }
+
+            guard evaluateOnce(operand, &heldNodes) else {
+                return endEvaluated(heldNodes, none)
+            }
+        }
+
+        return endEvaluated(heldNodes, store())
+    }
+
+    /// Whether no accessor can change what an operand reads: a literal, or a
+    /// variable that no closure holds.
+    fn keepsStill(_ operand: BoundExpression) -> Bool {
+        return FunctionLowering.leavesAlone(operand) && readsWhatStays(operand, operand)
     }
 
     /// CompoundOperands' Spine: true when the node is the target, or
@@ -1682,32 +1722,34 @@ extension FunctionLowering {
         }
 
         if isInlineMember(assigning.target) {
-            return inlineAssign(assigning.target, assigning.value)
+            return afterRightSide(assigning, { self.inlineAssign(assigning.target, assigning.value) })
         }
 
         if let indexed = assigning.target as? BoundIndexAccess, isInlineArray(indexed.receiver) {
-            return inlineAssign(assigning.target, assigning.value)
+            return afterRightSide(assigning, { self.inlineAssign(assigning.target, assigning.value) })
         }
 
         // 'x.name = v' for x: T, T: Named: the property of the type T
         // stands for, now that it is known — stored or with a setter.
         if let requirement = assigning.target as? BoundFieldAccess, let holder = requirement.receiver, let own = propertyWitness(requirement.field, holder) {
-            return assignment(BoundAssignment(
-                assigning.syntax,
-                BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type),
-                assigning.value
-            ))
+            return afterRightSide(assigning, {
+                self.assignment(BoundAssignment(
+                    assigning.syntax,
+                    BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type),
+                    assigning.value
+                ))
+            })
         }
 
         // 'count = v' in a protocol's extension, 'T.count = v': the static
         // property of the type Self or T stands for, now that it is known.
         if let requirement = assigning.target as? BoundFieldAccess, let own = staticRequirementWitness(requirement) {
-            return assignment(BoundAssignment(assigning.syntax, own, assigning.value))
+            return afterRightSide(assigning, { self.assignment(BoundAssignment(assigning.syntax, own, assigning.value)) })
         }
 
         // 'c[i] = v' for C: MutableCollection, C an array: the array's own element.
         if let indexTarget = assigning.target as? BoundIndexAccess, let arrayTarget = asArrayIndexing(indexTarget) {
-            return assignment(BoundAssignment(assigning.syntax, arrayTarget, assigning.value))
+            return afterRightSide(assigning, { self.assignment(BoundAssignment(assigning.syntax, arrayTarget, assigning.value)) })
         }
 
         // 'counts[word, default: 0] += 1' through the subscript's 'modify':
@@ -1727,25 +1769,36 @@ extension FunctionLowering {
         // once, its getter run once, after the right side — and the place
         // handed to the setter. The whole of one, 'p.count += f()', is read
         // by its getter and stored by its setter below, each once, after
-        // the right side, evaluated here (#869); a literal or a variable's
-        // read, which the getter cannot change, where it is.
+        // the right side (#869).
         if let container = FunctionLowering.container(assigning.target), writesBack(container), let operands = compoundOperands(assigning) {
             return compoundInPlace(assigning, operands, assigning.target)
         }
 
-        if writesBack(assigning.target), let operands = compoundOperands(assigning) {
-            var heldNodes: BoundExpression[] = []
-            for operand in operands {
-                if !FunctionLowering.leavesAlone(operand) && !evaluateOnce(operand, &heldNodes) {
-                    return endEvaluated(heldNodes, none)
-                }
-            }
-
-            if !heldNodes.isEmpty {
-                return endEvaluated(heldNodes, assignmentHere(assigning))
-            }
+        // 'text += piece': added where the text is, once the pieces are made.
+        if addedText(assigning) != none && !storesByCall(assigning.target) {
+            return assignmentStored(assigning)
         }
 
+        return afterRightSide(assigning, { self.assignmentStored(assigning) })
+    }
+
+    /// Whether a place is stored to by a call: a subscript's setter, a
+    /// property's, or the slot of one that an existential requires.
+    fn storesByCall(_ place: BoundExpression) -> Bool {
+        if let subscripted = place as? BoundIndexAccess {
+            return subscripted.subscriptFunction != none && standIn(subscripted) == none
+        }
+
+        if let member = place as? BoundFieldAccess {
+            return member.field.isComputed || (member.receiver.map({ self.sub($0.type) is ExistentialTypeSymbol }) ?? false)
+        }
+
+        return false
+    }
+
+    /// Stores an assignment's value whole: the right side is evaluated, but
+    /// for what only reads.
+    fn assignmentStored(_ assigning: BoundAssignment) -> SilValue? {
         // 'grid[x, y] = v': a call to the subscript's setter, which takes
         // the receiver where it is, as any mutating method does.
         if let subscripted = assigning.target as? BoundIndexAccess, let written = subscripted.subscriptFunction, standIn(subscripted) == none {

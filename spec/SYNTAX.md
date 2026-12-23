@@ -1870,15 +1870,23 @@ before the right side, and the store comes last. `xs[next()] = f()` calls
 `xs[i] = advance(&i)` the element is the one `i` named before the call. (A
 tuple of places, below, has its right side evaluated first.)
 
-A compound assignment does the same, and reads the place between the two:
-`xs[next()] += f()` calls `next` once, then reads the element,
-calls `f`, and stores where it read. A target that is part of a place with
+A compound assignment does the same, and there is one rule for every place
+and every type: the object the target is in and its indices are evaluated
+once, in the order written; then the right side; then the place is read,
+changed and stored, as one access. `n += f()` adds what `f` gives to what
+`n` holds once `f` is done, `f`'s own changes to `n` among it, be `n` a
+local, a field, an element, a global or a property with accessors, and a
+number or a text. `xs[next()] += f()` calls `next` once, then `f`, and the
+element is the one `next` named, found in `xs` as `f` leaves it: `xs[0] +=
+grow(&xs)` adds to the element of the array `grow` made, and an index out of
+its range traps then, after the call. A target that is part of a place with
 accessors — a computed property, a subscript's `get` and `set`, a property
-an existential requires — is changed where that place is opened, once,
-after the right side, as an `inout` argument's access begins:
+an existential requires — is changed where that place is opened, once:
 `p.box.label += f()` calls `f`, then `box`'s getter, then its setter with
-the changed value. A whole one is the same: `p.count += f()` calls `f`, then
-the getter, then the setter.
+the changed value, and `p.count += f()` calls `f`, then the getter, then the
+setter. `f` is called only where the place is there and wanted: `o?.n +=
+f()` calls it where `o` has a value, and `a ??= f()`, which reads `a` first,
+where that is none.
 
 `_ = f()` drops what `f` gives: the value is made and destroyed, and the
 expression gives nothing. It is how the result of a function that is not

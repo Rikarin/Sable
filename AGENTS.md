@@ -169,6 +169,9 @@ others. Mistakes that have broken CI before:
 ## Commits and issues
 
 - No `Co-Authored-By` lines in commit messages.
+- An attribute (`@flags`, `@test`) is written in backticks wherever GitHub
+  shows the text: commits, pull requests, issues, releases. Bare, or in single
+  quotes, it mentions the person of that name.
 - `Fixes #N` only when every "Done when" item of the issue is truly met;
   otherwise `Part of #N`.
 - A report or issue says what was not run or not verified, plainly.

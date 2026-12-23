@@ -12,7 +12,8 @@ but the link to the comparison.
 
 GitHub refuses notes of more than 125,000 characters: where they would be
 longer, the longest subjects are cut, each to the same length, the issues
-kept.
+kept. An attribute a subject names ('@flags') is written as code: bare, it
+would mention whoever has that name on GitHub.
 
 Python's standard library and git only.
 """
@@ -24,6 +25,9 @@ import sys
 
 REFERENCE = re.compile(r"\b(Fixes|Part of)\s+((?:#\d+(?:,\s*|\s+and\s+|\s*))+)", re.IGNORECASE)
 VERSION_COMMIT = re.compile(r"^Version \d+\.\d+\.\d+$")
+
+# '@name', in single quotes or bare; not an address's or a path's.
+MENTION = re.compile(r"(?<![\w`./@])('?)(@[A-Za-z][\w-]*)\1(?!\w)")
 
 # GitHub's limit is 125,000 characters.
 LONGEST = 120_000
@@ -46,6 +50,12 @@ def issues_of(message):
             if f"#{number}" not in target:
                 target.append(f"#{number}")
     return fixes, parts
+
+
+def unmentioned(subject):
+    """The subject with each '@name' outside code written as code."""
+    parts = re.split(r"(`[^`]*`)", subject)
+    return "".join(part if i % 2 else MENTION.sub(lambda m: f"`{m[2]}`", part) for i, part in enumerate(parts))
 
 
 def cut(subject, length):
@@ -92,7 +102,7 @@ def main():
             references.append("fixes " + ", ".join(fixes))
         if parts:
             references.append("part of " + ", ".join(parts))
-        changes.append((subject, f" ({'; '.join(references)})" if references else ""))
+        changes.append((unmentioned(subject), f" ({'; '.join(references)})" if references else ""))
 
     end = []
     if since:

@@ -123,16 +123,25 @@ Windows; set `SABLE_HOME` to move it), points `~/.sable/bin/sable` at it
 sable --version
 ```
 
-Sable compiles through `clang`, which it does not install: on macOS run
-`xcode-select --install`; on Linux install `clang` and `lld` with your package
-manager; on Windows install LLVM (`winget install LLVM.LLVM`) and Visual
-Studio's C++ build tools, whose Windows SDK and C runtime clang links with. You need `lldb` (or `gdb`, on Linux) only for `sable debug`. `sable
-toolchain install <version>` installs other versions beside it, `sable
+The compiler, LLVM and the linker come with it: Sable needs no C compiler.
+What it takes from your system is the C library a program links with:
+
+- **macOS**: Apple's SDK, `xcode-select --install`
+- **Linux**: the C library's development files, such as
+  `sudo apt-get install libc6-dev libgcc-13-dev`
+- **Windows**: Visual Studio's C++ build tools, with the Windows SDK
+
+You need `clang` only for a package with C sources of its own, `sable
+bindgen`, `sable fuzz`, or a target whose runtime the release does not have
+compiled; and `lldb` (or `gdb`, on Linux) only for `sable debug`.
+
+`sable toolchain install <version>` installs other versions beside it, `sable
 toolchain default <version>` makes one the default (the one
 `~/.sable/bin/sable` runs), and `sable toolchain pin` picks one for a
 workspace.
 
-The release is also a container image with clang included:
+The release is also a container image, with clang for packages that have C
+sources:
 
 ```bash
 docker run --rm -v "$PWD":/work ghcr.io/rikarin/sable:latest build
@@ -149,7 +158,7 @@ workspace pins (or the latest), puts `sable` on the path and caches builds:
 Elsewhere (Intel Macs, or a commit no release has), build from source. The
 compiler is written in Sable (`compiler/`), so it is built by a released
 `sable`: one you have, or the one the repository pins, which Python fetches
-and checks, and clang:
+and checks:
 
 ```bash
 git clone https://github.com/Rikarin/Sable.git
@@ -267,6 +276,26 @@ highlighting, diagnostics as you type, completion, go to definition, find
 references, rename, hover, inlay hints, formatting, code actions, tasks and
 debugging. [editors/](editors/) also has setups for Vim and Neovim, Helix, Emacs
 and Sublime Text, and any other editor with LSP support can run `sable lsp`.
+
+For an IDE made for Sable there is [Den](https://github.com/SableLang/Den),
+laid out like Xcode and written in Sable itself.
+
+## Made with Sable
+
+[SableLang](https://github.com/SableLang) has the projects built on the
+language. Like Sable they are young, and change often:
+
+| | |
+|---|---|
+| [Den](https://github.com/SableLang/Den) | An IDE for Sable: edit, build, test, debug and commit, laid out like Xcode |
+| [Anbu](https://github.com/SableLang/Anbu) | A UI toolkit: text, layout, styling, markup, reactive state and controls |
+| [Platform](https://github.com/SableLang/Platform) | Windows, input, graphics, audio and XR, a package for each backend |
+| [Engine](https://github.com/SableLang/Engine) | The Vixen game engine, being ported from C# |
+| [Raven](https://github.com/SableLang/Raven) | A shading language and its compiler, to GLSL, SPIR-V and GLSL ES |
+| [Geometry](https://github.com/SableLang/Geometry) | Meshes: operations on them, UV unwrapping, remeshing and baking |
+| [DataFrame](https://github.com/SableLang/DataFrame) | Tabular data, as pandas and Polars are to Python |
+| [Clients](https://github.com/SableLang/Clients) | Clients for databases, caches, message brokers and Kubernetes |
+| [PDF](https://github.com/SableLang/PDF) | PDF documents composed in code |
 
 ## Learning the language
 

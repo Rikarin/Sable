@@ -6,7 +6,8 @@ tools. For using Sable, start with the [README](README.md).
 ## Building and testing
 
 The compiler is written in Sable, in [compiler/](compiler/) (#496), and is
-built by a released `sable`. You need Python 3 and `clang` (`$CC` if set);
+built by a released `sable`. You need Python 3, and `clang` (`$CC` if set)
+once `runtime/` differs from the release's and for the tests with C sources;
 the debugger tests need `lldb`. No .NET.
 
 ```bash

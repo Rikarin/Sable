@@ -3620,14 +3620,25 @@ walking the variable-size ones' bytes as `runtime/inline_layout.c` does
 a pointer into the bytes is a pointer to the fields. The standard library's files are in the compiler, not
 on disk: their text is carried in the DWARF 5 line table
 (`DW_LNCT_LLVM_source`, `Pipeline.EmbeddedSources`), so stepping into the
-library shows its lines. An optimised build's unit says `isOptimized`.
+library shows its lines. That text reaches an lldb and not what is in front of
+it: a debug adapter gives its client a path (#1188). So each file is also
+written out once to `$SABLE_HOME/sources/<hash of name and text>/`
+(`LibrarySourceFiles`), by the build that describes it, and all of them by
+`sable debug`, `--write-plugin` and `--lldbinit`; the DWARF names that
+directory `/sable-library/<hash>/`, the same on every machine; and the
+plugins map the one to the other as they are loaded (lldb's
+`target.source-map`, gdb's `substitute-path`), with `$SABLE_HOME` or
+`~/.sable` of the machine that debugs. A client of lldb-dap with the plugin
+in its `initCommands` so gets the path of a file that is there in every
+library frame's `source`. One whose launch configuration has a `sourceMap`,
+which replaces lldb's setting, adds `["/sable-library",
+"<$SABLE_HOME>/sources"]` to it. An optimised build's unit says `isOptimized`.
 For Windows the same nodes are written as CodeView (the
 `"CodeView"` module flag), which lld gathers into the PDB beside the
 executable, and which Windows' debuggers read (`AWindowsTargetIsDescribedInCodeView`
 compiles a Windows object and finds `.debug$S` in it, no DWARF). CodeView
-has no place for a file's text: the library's files are written out once to
-`$SABLE_HOME/sources/<hash of name and text>/` (`LibrarySourceFiles`), and
-the PDB names them there. lldb reads the PDB (lldb 23 on Windows, with its
+has no place for a file's text: the PDB names the library's files where they
+are written out. lldb reads the PDB (lldb 23 on Windows, with its
 Python), and the debugger tests run there too, but CodeView keeps no typedef
 of a variable's type, the Sable name: lldb names a scalar by C (`Int` is
 `long long`, `Char` `char32_t`), an optional class is the class, and it names

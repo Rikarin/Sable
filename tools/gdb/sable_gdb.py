@@ -45,6 +45,7 @@ is used, every count and name bounded, and what does not hold up is shown
 as a marker in angle brackets: '<invalid list at 0x10>'.
 """
 
+import os
 import re
 import struct
 
@@ -1305,6 +1306,18 @@ class SableThrown(gdb.Function):
         return value
 
 
+# What the DWARF names the directory the library's files are written out in,
+# on every machine (#1188).
+LIBRARY_ROOT = "/sable-library"
+
+
+def map_library():
+    """Has gdb look for the library's files where 'sable' writes them out."""
+    home = os.environ.get("SABLE_HOME") or os.path.join(os.path.expanduser("~"), ".sable")
+    if LIBRARY_ROOT not in gdb.execute("show substitute-path", to_string=True):
+        gdb.execute('set substitute-path %s "%s"' % (LIBRARY_ROOT, os.path.join(home, "sources").replace("\\", "\\\\").replace('"', '\\"')), to_string=True)
+
+
 def register(objfile=None):
     """Adds the printers: to the program's objfile, when gdb loads this from it, else to gdb's own list."""
     holder = objfile if objfile is not None else gdb
@@ -1313,6 +1326,7 @@ def register(objfile=None):
     if not getattr(gdb, "_sable_break", False):
         SableBreak()
         SableThrown()
+        map_library()
         gdb._sable_break = True
 
 

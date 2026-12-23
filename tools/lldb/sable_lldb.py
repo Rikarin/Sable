@@ -43,7 +43,8 @@ a generic function ('Demo.describe<Int>', 'Demo.describe<T>'), and 'p' reads
 an expression in Sable's syntax (variables, fields, subscripts, arithmetic),
 handing what it cannot read to lldb's own. At a breakpoint on
 'sable_will_throw', where each 'throw' of a build with debug information
-stops, 'error' is what is thrown.
+stops, 'error' is what is thrown. The standard library's files are found where
+'sable' writes them out.
 
 The formatters match those names by regular expression, so they work with
 any lldb that runs Python (no recognizer functions needed), and they read
@@ -62,6 +63,7 @@ name is bounded, and what does not hold up is shown as a marker in angle
 brackets: '<invalid list at 0x10>'.
 """
 
+import os
 import re
 import struct
 import sys
@@ -1905,6 +1907,7 @@ def _register(debugger, module):
 
     # 'b sable_will_throw' stops at every 'throw', where 'error' is what it throws.
     run("frame recognizer add -l %s.ThrowRecognizer -f false -x -s .* -n ^sable_will_throw$" % module)
+    _map_library(debugger, run)
 
     # A function is found by its Sable name, 'b Demo.Point.length', which is
     # its whole DWARF name. With no language given, an lldb may read the name
@@ -2387,6 +2390,24 @@ def thrown_error(frame):
     # 'any Error': what it holds.
     held = _existential_value(value)[1] if info.kind == EXISTENTIAL else None
     return held.Clone("error") if held is not None and not _is_dynamic(held) else value
+
+
+# ---------------------------------------------------------------------------
+# The standard library's files (#1188)
+# ---------------------------------------------------------------------------
+
+# What the DWARF names the directory the library's files are written out in, on every machine.
+LIBRARY_ROOT = "/sable-library"
+
+
+def _map_library(debugger, run):
+    """Has lldb look for the library's files, which the DWARF names by a directory no machine has, where 'sable' writes them out."""
+    home = os.environ.get("SABLE_HOME") or os.path.join(os.path.expanduser("~"), ".sable")
+    sources = os.path.join(home, "sources")
+    shown = debugger.GetInternalVariableValue("target.source-map", debugger.GetInstanceName())
+    mapped = [shown.GetStringAtIndex(i) or "" for i in range(shown.GetSize())] if shown is not None else []
+    if not any(LIBRARY_ROOT[1:] in text for text in mapped):
+        run('settings append target.source-map "%s" "%s"' % (LIBRARY_ROOT, sources.replace("\\", "\\\\").replace('"', '\\"')))
 
 
 def __lldb_init_module(debugger, internal_dict):

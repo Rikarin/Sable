@@ -3591,12 +3591,43 @@ runtime function that does nothing, `sable_will_throw`, at each `throw`, with
 where the error is and its type's metadata: a breakpoint by that name (`b
 sable_will_throw`, a debug adapter's function breakpoint) stops at every
 one, the line that throws the frame above. There the plugin gives the
-runtime's frame an argument, `error`, what is thrown (`frame variable error`,), and gdb's plugin has
+runtime's frame an argument, `error`, what is thrown (`frame variable error`,
+`p error.code`, and `sable-eval error` for an editor), and gdb's plugin has
 `p $_sable_thrown()`. An error a `try` passes on is not thrown again, so it
 stops once. A `throw` in the standard library stops where that code was
 compiled with debug information too. A build with none has no such call: SilGen
 lowers it (`will_throw`) only where the module is `debugged`. It costs a
 throw a call and a few instructions, and no allocation.
+
+*For an editor's debugger.* lldb-dap answers an `evaluate` whose expression
+starts with a backtick, in the context `repl`, with what an lldb command
+prints (lldb 18's with the command itself on a line before, so the answer is
+the last line). The plugin has a command that prints one line of JSON, runs nothing
+in the program and writes nothing to it (#1174):
+
+- `sable-eval [--start N] [--count N] <expression>`: an expression
+  in Sable's syntax, in the frame the request names. `sable-eval
+  table["one"]` is `{"expression": "table[\"one\"]", "type": "Int?",
+  "value": "1", "count": 0, "children": []}`; a value with children (`"count"`
+  of them) lists those from `--start` on, at most 100 or `--count`, each with
+  its `"name"` and the `"expression"` that is it, to ask for its own by. An
+  expression is made of variables, stored fields (`self`'s by name alone too),
+  subscripts of arrays, slices and dictionaries, `count` and `isEmpty`,
+  `?.`, `!`, `??`, literals, and arithmetic, comparison and logic, which do as
+  Sable's do: two types do not mix, and what would trap is an error. What
+  would need the program's code (a call, a computed property, an `==` of its
+  own), and what is not there to read (a local before its declaration, `none`
+  unwrapped, a key past a dictionary's first 4,096 entries), is
+  `{"expression", "error"}`, which says why. `p` reads the same expressions,
+  for a person, and hands on to lldb's C what it cannot read.
+
+A breakpoint's condition is read as Sable where lldb, which reads it as C,
+cannot (`box.items.count > 2`): a stop hook of the plugin's has the program
+run on where it does not hold. lldb says once that it could not read it. An
+editor that sends the condition as `1 // sable: box.items.count > 2` has it
+read as Sable alone and nothing said, and should send each so: one that C
+reads too may be another one there (C's `name == "ann"` compares two
+addresses, and never holds; a `U8` that would overflow does not). A condition that cannot be evaluated stops the program, saying why.
 
 A union case whose payload fields are named (`EnumType.PayloadLabels`) has a
 payload described as a struct of them, `U.Case$case`, laid out as the tuple

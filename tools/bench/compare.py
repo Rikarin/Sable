@@ -76,7 +76,9 @@ compiler, two checkouts).
   alternated over three launches each, five samples a launch, 200 ms of
   warm-up, processor time: the ratio of the medians, branch over base, and
   its spread, the lower quartiles' ratio to the upper's. Flagged only when
-  the two sides' middle halves do not overlap; a time never fails.
+  the two sides' middle halves do not overlap, and then as 'placement' where
+  both execute the same instructions (within 0.1%) and count the same: the
+  same work, at other addresses (benchmarks/README.md); a time never fails.
 - --cachegrind (folder or benchmark names, or 'all'): the instructions of the
   same brief run under valgrind's cachegrind, the whole process with its
   start-up, the same on any machine; held to the tolerance too.
@@ -421,6 +423,7 @@ GATED = ("allocations", "bytes", "retains", "releases")
 # A run as brief as the harness allows: an iteration that sizes a sample (at
 # one), no warm-up, one sample, then one counted and one with counters.
 BRIEF = ["--samples", "1", "--sample-ms", "0.000001", "--warm-up-ms", "0"]
+SAME_WORK = 0.1  # percent the instructions of two sides that do the same may differ by
 AB_LAUNCHES, AB_SAMPLES, AB_WARM_UP_MS = 3, 5, 200
 ALLOWED_FORM = "benchmark<TAB>counter<TAB>reason"
 
@@ -545,12 +548,26 @@ def quartiles(values):
     return tuple(statistics.quantiles(ordered, n=4))
 
 
+def same_work(pair):
+    """Whether both sides did the same: every count alike, the instructions
+    within SAME_WORK percent. What then differs in time is where the code
+    lies: a loop's header is a multiple of 32, so what else is in the program
+    decides whether it is one of 64, and how many 64-byte lines the loop
+    takes (#1153). Not where the machine gives no instructions."""
+    base, branch = pair.counts["base"][0], pair.counts["branch"][0]
+    if any(base[c] != branch[c] for c in GATED) or not base["instructions"] or not branch["instructions"]:
+        return False
+    return abs(branch["instructions"] / base["instructions"] - 1) * 100 <= SAME_WORK
+
+
 def time_both(pair, scratch):
     options = ["--launches", str(AB_LAUNCHES), "--samples", str(AB_SAMPLES), "--warm-up-ms", str(AB_WARM_UP_MS), "--metric", "processor"]
     results = run_both(pair, scratch, options)
     pair.times = {side: results[side]["processor"] for side in ("base", "branch")}
     (b1, _, b3), (n1, _, n3) = quartiles(pair.times["base"]), quartiles(pair.times["branch"])
     pair.flag = "slower" if n1 > b3 else "faster" if n3 < b1 else ""
+    if pair.flag and same_work(pair):
+        pair.flag = f"placement ({pair.flag})"
 
 
 def time_cell(pair):
@@ -693,7 +710,8 @@ def against_base(arguments, folders, shard, shards):
         f"fails, '(allowed)' one `benchmarks/allowed-increases.tsv` lists, '(unsteady)' a count a side's own runs disagree on, not held to. "
         f"Time, of {timed} of {len(pairs)}, {why_timed}: processor time, the sides alternated over {AB_LAUNCHES} launches of {AB_SAMPLES} "
         "samples each; the ratio of the medians, branch over base, and in brackets the lower quartiles' ratio to the upper's. "
-        "Flagged when the two middle halves do not overlap; a time never fails."
+        "Flagged when the two middle halves do not overlap, as 'placement' where the counts are the same and the instructions within "
+        f"{SAME_WORK:g}%: the same code at other addresses, not a change of it; a time never fails."
     )
     columns = [("allocations", count), ("bytes", size), ("retains", count), ("releases", count), ("instructions", count)]
     if cachegrinding:

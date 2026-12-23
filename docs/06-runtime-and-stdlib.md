@@ -115,7 +115,12 @@ than LLVM does. Measured on Windows x86-64 (`.text` of the linked
 harness): 32 bytes add 2.0–2.4% to `sequence-reader`, `time-zone`,
 `frozen-int`, `map-int`, `regex`, `json-read` and `sort`, and 1.0% to the
 compiler's own (46.3 MB; 0.7% of its file); 64 bytes would add 6–7%, and
-the innermost loops alone at 32 bytes 1.3–1.5%.
+the innermost loops alone at 32 bytes 1.3–1.5%. So a loop's header may still
+be at 0 or at 32 of a 64-byte line, as what lies before its function has it,
+and the loop take a line more (#1153): `tools/bench/compare.py --base` says
+`placement` where a benchmark's time moved and its instructions and counts
+did not (benchmarks/README.md). To hold it still, functions with a loop would
+start on multiples of 64, for 1.25% more code.
 
 ## 6.2 Object header and metadata
 

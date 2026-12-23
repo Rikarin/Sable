@@ -157,10 +157,33 @@ of a package.)
 | column | |
 |:--|:--|
 | time | the branch's median over the base's, and in brackets the lower quartiles' ratio to the upper's (the spread); `—` where not timed |
-| (flag) | `slower` or `faster` where the two middle halves do not overlap; nothing else is a change |
+| (flag) | `slower` or `faster` where the two middle halves do not overlap; `placement (slower)` or `placement (faster)` where they do not and yet both sides count the same and execute the same instructions, within 0.1% (below); nothing else is a change |
 | allocations, bytes, retains, releases | the branch's, an operation; `base → branch` where they differ, **bold** where that fails, `(allowed)` where listed, `(unsteady)` where not held to |
 | instructions | the branch's, and its ratio to the base's; `—` where the machine gives none |
 | instructions (cachegrind) | the same, under cachegrind, when asked for |
+
+`placement` is the same code at another address, not a change of it (#1153).
+Functions start on multiples of 16 bytes and loops' headers on multiples of
+32 (docs/06 §6.2, *Code alignment*), while a processor caches instructions by
+64: what lies before a function, a longer `crypto.c` or another benchmark,
+decides whether its loops start at 0 or 32 in a line. Linked alone and beside
+another benchmark, each of these is the same length, with its loops at the
+same offsets in it, 32 bytes further along a line (Windows x86-64):
+
+| | the hot function at, mod 64 | loops of it | 64-byte lines each takes |
+|:--|--:|--:|--:|
+| `frozen-int`, `look` | 0 → 32 | 37 bytes | 1 → 2 |
+| `locale-of`, the timed closure | 0 → 32 | 34 and 26 bytes | 2 → 1, 2 → 1 |
+| `snappy-decompress`, the timed closure | 0 → 32 | 124 and 49 bytes | 2 → 3, 1 → 2 |
+
+What that costs depends on the processor: CI's gave 1.07–1.17× on these
+three, a Core i7-13700K nothing that could be told from its noise on
+`frozen-int`. Aligning every function that has a loop to 64 bytes would hold
+it still, and add 1.25% to the code of every program (3% where all functions
+are), so the comparison says what it is instead: do not look for its cause in
+the change, nor take a `placement (faster)` for a gain. Where the machine
+counts no instructions the two cannot be told apart, and the flag is `slower`
+or `faster`.
 
 and then *Counts that rose*, *Increases allowed* and *Not compared* (new, or
 not built by the base). The nightly run on master has no base and none of

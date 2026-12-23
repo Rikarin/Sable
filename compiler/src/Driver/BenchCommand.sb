@@ -37,6 +37,9 @@ struct BenchOptions {
     /// The workspace member '-p' names (Commands.onePackage: once).
     var packageNames: String[] = []
 
+    /// '--apart': each benchmark in a program of its own.
+    var apart: Bool = false
+
     /// '--profile-use': the profile calls' callees are guessed from.
     var profileUse: String? = none
 
@@ -266,6 +269,12 @@ struct BenchCommand {
         }
 
         options.debug = parsed.flag("debug")
+        options.apart = parsed.flag("apart")
+        // A harness has its programs beside it to run, not to print.
+        if options.apart && (!BenchCommand.keepsHarness || options.vectorizeReport) {
+            return none
+        }
+
         options.packageNames = parsed.values("package")
         if let kept = parsed.value("exclusivity") {
             options.exclusivity = kept == "checked"
@@ -353,7 +362,17 @@ struct BenchCommand {
             }
         }
 
+        // Those of a harness that was here before, were it built apart.
+        let programs = executable + BenchCommand.apartSuffix
+        if Directory.exists(programs) {
+            HarnessPrograms.removeTemporary(programs)
+        }
+
         if let failed = BenchCommand.build(options, program, executable) {
+            return failed
+        }
+
+        if options.apart, let failed = BenchCommand.buildApart(options, program, executable, programs) {
             return failed
         }
 
@@ -364,21 +383,96 @@ struct BenchCommand {
         return BenchCommand.execute(executable, options.harnessArguments)
     }
 
-    /// Builds the harness; none when built, else the exit code to fail
+    /// What the directory of a harness's programs of one benchmark each is
+    /// called, after the harness's own path ('--apart'): Sable.Testing's
+    /// BenchRunner runs a benchmark's from there where it is.
+    static let apartSuffix: String = ".apart"
+
+    /// Builds each benchmark the harness's arguments choose in a program
+    /// that has no other, 'programs/<its name>' (#1157): the inliner takes a
+    /// function's only call and weighs one of several, so what a benchmark
+    /// is compiled to depends on every other caller its program has of the
+    /// library's functions. The whole harness says which there are, and
+    /// runs them.
+    static fn buildApart(_ options: BenchOptions, _ program: HarnessProgram, _ executable: String, _ programs: String) -> Int? {
+        guard let (chosen, code) = BenchCommand.describe(executable, options.harnessArguments) else {
+            return 1
+        }
+
+        if code != 0 {
+            return code
+        }
+
+        do {
+            try Directory.create(programs, recursive: true)
+        } catch {
+            BuildCommand.fail("sable: cannot make '\(programs)': \(error)")
+            return 1
+        }
+
+        for name in chosen {
+            if let failed = BenchCommand.build(options, program, Path.join(programs, name), only: name) {
+                return failed
+            }
+        }
+
+        return none
+    }
+
+    /// The functions of the benchmarks a harness run with 'arguments' would
+    /// run, each once, in order, and its exit code; none when it cannot be
+    /// run, which was said.
+    static fn describe(_ executable: String, _ arguments: String[]) -> (String[], Int)? {
+        var described = ""
+        var code = 0
+        do {
+            var adding = arguments
+            adding.append("--describe")
+            let asked = adding
+            let done = try Thread.blockOn {
+                try await Interrupts.endingWithThis(Command(executable), tree: true).arguments(asked).stderr(.Inherit).output()
+            }
+
+            described = done.output
+            code = done.status.shellStatus
+        } catch {
+            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+            return none
+        }
+
+        // A name is 'Module.function' or 'Module.function(arguments)'.
+        var chosen: String[] = []
+        for line in described.split(separator: '\n') {
+            if line.isEmpty {
+                continue
+            }
+
+            let first = String(line).split("\t", maxSplits: .max, omittingEmpty: false)[0]
+            let name = String(first.split("(", maxSplits: .max, omittingEmpty: false)[0])
+            if name != "filtered out" && !chosen.contains(name) {
+                chosen.append(name)
+            }
+        }
+
+        return (chosen, code)
+    }
+
+    /// Builds the harness, of the one benchmark 'only' names where given;
+    /// none when built, else the exit code to fail
     /// with. A package's harness is kept, with the key of what it was built
     /// from: run again on unchanged sources with the same options, it is
     /// copied from there rather than compiled again. HarnessCommand.Build.
-    static fn build(_ options: BenchOptions, _ program: HarnessProgram, _ executable: String) -> Int? {
+    static fn build(_ options: BenchOptions, _ program: HarnessProgram, _ executable: String, only: String? = none) -> Int? {
         var kept: String? = none
         var record = ""
         var key = ""
         BenchCommand.built = none
         if let cache = program.cache, !options.debug && !options.vectorizeReport && options.profileUse == none && BenchCommand.keepsHarness {
-            let file = Path.join(cache, "bench")
+            let file = only == none ? Path.join(cache, "bench") : Path.join(Path.join(cache, "bench" + BenchCommand.apartSuffix), only!)
             kept = file
             record = file + ".json"
             let exclusivity = options.exclusivity == none ? "" : (options.exclusivity! ? "True" : "False")
-            key = ResultCache.key(program.trees, "bench|Bench|doc=False|opt=\(options.optimise ? "True" : "False")\(options.optLevel ?? "")|exclusivity=\(exclusivity)|link=\(program.link.joined(separator: " "))|\(options.optimise && SilPassManager.verificationAsked != none ? "verified|" : "")")
+            key = ResultCache.key(program.trees, "bench|Bench|\(only == none ? "" : "only=\(only!)|")doc=False|opt=\(options.optimise ? "True" : "False")\(options.optLevel ?? "")|exclusivity=\(exclusivity)|link=\(program.link.joined(separator: " "))|\(options.optimise && SilPassManager.verificationAsked != none ? "verified|" : "")")
             if File.exists(file), let hit = ResultCache.read(record, key) {
                 for warning in hit.warnings {
                     Lines.error(warning)
@@ -424,7 +518,7 @@ struct BenchCommand {
         }
 
         let own = program.own
-        var result = TestHarness.compile(program.trees, kind: .Bench, documented: { file in own.contains(file) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug || options.vectorizeReport ? program.directory : none, optLevel: options.optLevel, apart: !BenchCommand.keepsHarness, profile: profile)
+        var result = TestHarness.compile(program.trees, kind: .Bench, documented: { file in own.contains(file) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug || options.vectorizeReport ? program.directory : none, optLevel: options.optLevel, apart: !BenchCommand.keepsHarness, only: only, profile: profile)
         plan.step()
         plan.step()
         for warning in result.warnings {
@@ -501,20 +595,7 @@ struct BenchCommand {
             return BenchCommand.emits.write(built, BenchCommand.native, Set())
         }
 
-        var described = ""
-        var code = 0
-        do {
-            var adding = arguments
-            adding.append("--describe")
-            let asked = adding
-            let done = try Thread.blockOn {
-                try await Interrupts.endingWithThis(Command(executable), tree: true).arguments(asked).stderr(.Inherit).output()
-            }
-
-            described = done.output
-            code = done.status.shellStatus
-        } catch {
-            BuildCommand.fail("sable: cannot run '\(executable)': \(error)")
+        guard let (described, code) = BenchCommand.describe(executable, arguments) else {
             return 1
         }
 
@@ -522,19 +603,11 @@ struct BenchCommand {
             return code
         }
 
-        // A name is 'Module.function' or 'Module.function(arguments)': the
-        // function's symbol, and those of its closures, 'Module.function$…'.
+        // A name is its function's symbol, and its closures' begin with it,
+        // 'Module.function$…'.
         var chosen = Set<String>()
-        for line in described.split(separator: '\n') {
-            if line.isEmpty {
-                continue
-            }
-
-            let first = String(line).split("\t", maxSplits: .max, omittingEmpty: false)[0]
-            let name = String(first.split("(", maxSplits: .max, omittingEmpty: false)[0])
-            if name != "filtered out" {
-                chosen.insert(name)
-            }
+        for name in described {
+            chosen.insert(name)
         }
 
         return BenchCommand.emits.write(built, BenchCommand.native, chosen)
@@ -620,6 +693,10 @@ struct BenchCommand {
 
         if options.debug {
             arguments.append("-g")
+        }
+
+        if options.apart {
+            arguments.append("--apart")
         }
 
         if let kept = options.exclusivity {

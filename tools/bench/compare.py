@@ -55,11 +55,9 @@ Branch over base
 
 compares Sable's benchmarks as this checkout's compiler (SABLE's) builds them
 with what another compiler, the base's, makes of the same sources, on this
-machine, and nothing else (no ports, no absolute tables). Each side's
-benchmarks of the shard are built as one program, the same set on both sides;
-a folder changed since the base, which the base may not build, is built as
-one of its own on both; all of them are when the base cannot build them
-together. The base compiler runs without SABLE_LIBRARY_SOURCE, so with the
+machine, and nothing else (no ports, no absolute tables). Each folder is built
+as a program of its own on each side, as for the tables: in a program of
+several, a benchmark's code depends on the others. The base compiler runs without SABLE_LIBRARY_SOURCE, so with the
 library it embeds, unless --base-env gives it one (a lib/ change alone: one
 compiler, two checkouts).
 
@@ -594,21 +592,20 @@ def cachegrind_both(pair, scratch):
         pair.cachegrind[side] = float(refs.group(1).replace(",", ""))
 
 
-def build_side(sable, scratch, side, folders, environment):
-    """The folders' benchmarks as one harness, by one side's compiler; None when they do not build."""
-    harness = scratch / (f"{side}-harness" if len(folders) > 1 else f"{side}-{folders[0].parent.name}-{folders[0].name}-harness")
+def build_side(sable, scratch, side, folder, environment):
+    """The folder's benchmarks as one harness, by one side's compiler; None when they do not build."""
+    harness = scratch / f"{side}-{folder.parent.name}-{folder.name}-harness"
     try:
-        subprocess.run([str(sable), "bench", *map(str, folders), "--harness-out", str(harness)], cwd=ROOT, env=environment,
+        subprocess.run([str(sable), "bench", str(folder), "--harness-out", str(harness)], cwd=ROOT, env=environment,
                        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.CalledProcessError as error:
-        what = "its benchmarks together" if len(folders) > 1 else f"{folders[0].parent.name}/{folders[0].name}"
-        print(f"the {side}'s compiler does not build {what}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
+        print(f"the {side}'s compiler does not build {folder.parent.name}/{folder.name}:\n{error.stdout or ''}{error.stderr or ''}", file=sys.stderr)
         return None
     return harness
 
 
 def listing(folder, harness):
-    """The folder's benchmarks in a harness, perhaps one of several folders': those of its module."""
+    """The folder's benchmarks in its harness: those of its module."""
     module = re.search(r"^module\s+([A-Za-z0-9_.]+)", (folder / f"{folder.name}.sb").read_text(encoding="utf-8"), re.M)
     benchmarks = []
     for line in run_command([harness, "--describe"]).stdout.splitlines():
@@ -637,25 +634,19 @@ def against_base(arguments, folders, shard, shards):
     base_ref = arguments.base_ref or affected.default_base()
     changed = affected.changed_files(base_ref)
     reach = affected.benchmarks_for(changed, affected.Index())
-    # A folder the change touched may not build with the base: one of its own.
-    apart = [f for f in folders if any(c.startswith(f"benchmarks/{f.parent.name}/{f.name}/") for c in changed)]
-    together = [f for f in folders if f not in apart]
 
     pairs, broken = [], []
     with tempfile.TemporaryDirectory(prefix="sable-base-") as scratch:
         scratch = pathlib.Path(scratch)
-        print(f"building {len(together)} folders' benchmarks together on each side, {len(apart)} apart", file=sys.stderr, flush=True)
+        # Each folder a program of its own, as the tables' are: in one of
+        # several, what a benchmark is compiled to depends on the others (the
+        # inliner takes a function's only call and weighs one of several), so
+        # that a change to one, or one more, would move the rest (#1157).
+        print(f"building {len(folders)} folders' benchmarks on each side, each a program", file=sys.stderr, flush=True)
         harnesses = {}  # folder -> (base's, branch's)
-        if together:
-            base_harness = build_side(base_sable, scratch, "base", together, base_environment)
-            branch_harness = base_harness and build_side(branch_sable, scratch, "branch", together, branch_environment)
-            if base_harness and branch_harness:
-                harnesses.update({f: (base_harness, branch_harness) for f in together})
-            else:
-                apart += together
         with concurrent.futures.ThreadPoolExecutor(arguments.jobs) as pool:
-            building = [(f, pool.submit(build_side, base_sable, scratch, "base", [f], base_environment),
-                         pool.submit(build_side, branch_sable, scratch, "branch", [f], branch_environment)) for f in apart]
+            building = [(f, pool.submit(build_side, base_sable, scratch, "base", f, base_environment),
+                         pool.submit(build_side, branch_sable, scratch, "branch", f, branch_environment)) for f in folders]
             for folder, base_harness, branch_harness in building:
                 base_harness, branch_harness = base_harness.result(), branch_harness.result()
                 if branch_harness is None:

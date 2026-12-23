@@ -641,6 +641,18 @@ difference may be certain and mean nothing. Only `--fail-on-regression` makes
 the command exit 1 for one. What a benchmark computed (`Bencher.check`) must be
 the same in every process and job; if not, the run fails.
 
+`--apart` builds each benchmark chosen as a program that has no other
+(#1157). In one program they move each other: LLVM's inliner takes the only
+call of a function whatever its size, and weighs each of several, so one
+benchmark more that calls `Dictionary.grow` changes what every other is
+compiled to, and its instructions with it. Apart, a benchmark's instructions
+change only with its own code and what it calls: a `--history` or a baseline of
+a package's benchmarks is best kept so. It costs one more build for each
+benchmark; the harness that lists and runs them is built as before, its
+programs beside it (`<harness>.apart/<name>`, with `--harness-out` too), and a
+job or a commit compared with is built the same way. `--emit`, which prints
+what is in one program, is not given with it.
+
 `--markdown`, `--csv` and `--json` write the results; `--history <path>` adds
 a row for each to a tab-separated file: the date and time of the run (UTC,
 ISO 8601: `2026-12-18T09:05:03Z`), the commit (with `+` for uncommitted

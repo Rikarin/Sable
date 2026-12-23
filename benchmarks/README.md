@@ -124,8 +124,12 @@ tools/bench/compare.py --base "$SABLE" --base-env SABLE_LIBRARY_SOURCE=$MASTER_C
 The base's compiler is a release where the base is the tag of one, else
 `ci.yml`'s artifact of that commit where it is still kept, else built beside
 the branch's. Each of four shards (`against-base`, beside `compare`) builds
-its benchmarks with both compilers, the same sources as one program on each
-side (a folder the change touched, as one of its own on both), and runs them:
+its benchmarks with both compilers, each folder a program of its own on each
+side, as the tables' are, and runs them. (In one program, what a benchmark is
+compiled to depends on the others: the inliner takes a function's only call,
+and weighs one of several, so a benchmark more, or one changed, moved others'
+instructions, #1157. `sable bench --apart` does the same for each benchmark
+of a package.)
 
 - **Counts, every benchmark**: one brief run of each side, an iteration
   counted. Allocations, bytes, retains and releases are exact, so any rise
@@ -163,8 +167,8 @@ not built by the base). The nightly run on master has no base and none of
 this. What it costs, estimated (not yet measured on CI): the base's
 compiler, built beside the branch's (12 minutes of a runner, none of the
 run's time) unless reused; and on each of four runners beside `compare`'s
-(whose shards took 14–19 minutes in the batch-5 run), the shard's two
-programs (about 5–8 minutes each on four cores), the counts (one to two
+(whose shards took 14–19 minutes in the batch-5 run), the shard's
+programs (some 65 folders, two of each, four built at a time), the counts (one to two
 seconds a benchmark, some 70 a shard) and the times of what the change
 reaches (two to three seconds each): 12–20 minutes, so the run ends about
 when it did.

@@ -1171,3 +1171,155 @@ fn aTimeoutOfTheLongestDurationIsNever(_ version: HttpVersion) async throws {
     connections.closeConnections()
     await running.stop()
 }
+
+// ---- Kept past QUIC's idle timeout (#1690) --------------------------------------
+
+/// A server of HTTP/3 alone on loopback, its connections going by the time.
+fn timedOptions(_ pki: TestPki, _ time: QuicTime) -> HttpServerOptions {
+    var options = http3Options(pki, .http3Only)
+    options.endpoints[0].quic = time.options(client: false)
+    return options
+}
+
+/// A client of the CA's, its connections going by the time.
+fn timedClient(_ pki: TestPki, _ time: QuicTime) -> HttpConnectionOptions {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    options.tls = pki.clientOptions()
+    options.quic = time.options(client: true)
+    return options
+}
+
+@test
+fn aRequestAnsweredLongAfterTheIdleTimeoutIsAnsweredAndTheConnectionThenEnds() async throws {
+    let pki = TestPki()
+    let time = QuicTime()
+    let gate = Gate()
+    let running = await start(timedOptions(pki, time)) { request in
+        await gate.pass()
+        return text("late")
+    }
+
+    let connections = HttpClientHandler(options: timedClient(pki, time))
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)/"
+    let asked = Task.spawn { await textOf(client, http3Request(.get, url)) }
+    _ = await time.value(Task.spawn { await gate.waitedAt() })
+    await time.passHalves(6)
+    expect(running.server.connectionCount == 1)
+    gate.open()
+    expect(await time.value(asked) == "late")
+
+    // Nothing is open: nothing is said for it, and it ends.
+    await time.clock.advance(by: .seconds(31))
+    await time.flow(until: { running.server.connectionCount == 0 })
+    connections.closeConnections()
+    await time.value(Task.spawn { await running.stop() })
+    await time.end()
+}
+
+@test
+fn aStreamOfEventsWithNoneToSendForLongGoesOnOverHttp3() async throws {
+    let pki = TestPki()
+    let time = QuicTime()
+    let pipe = Pipe()
+    let writer = pipe.writer
+    let reader = pipe.reader
+    let running = await start(timedOptions(pki, time)) { request in
+        HttpResponse(.ok, headers: HttpHeaders([HttpField("Content-Type", "text/event-stream")]), body: HttpBody(stream: reader))
+    }
+
+    let connections = HttpClientHandler(options: timedClient(pki, time))
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(running.port)/"
+    try await writer.write(ServerSentEvent.comment("begun").utf8Bytes())
+    let events = Task.spawn { await textOf(client, http3Request(.get, url)) }
+    await time.flow(until: { running.server.connectionCount == 1 })
+    await time.passHalves(6)
+    try await writer.write("data: late\n\n".utf8Bytes())
+    await writer.complete()
+    expect(await time.value(events) == ": begun\n\ndata: late\n\n")
+    connections.closeConnections()
+    await time.value(Task.spawn { await running.stop() })
+    await time.end()
+}
+
+@test
+fn aQuietWebSocketGoesOnOverHttp3() async throws {
+    let pki = TestPki()
+    let time = QuicTime()
+    let running = await start(timedOptions(pki, time)) { request in
+        let agreed = WebSocket.agree(request.headers)
+        let pipe = Pipe()
+        let writer = pipe.writer
+        let socket = WebSocket.over(request.body, writer: writer, agreed, ending: { })
+        unsafe {
+            _ = Task.detached {
+                while let message = try? await socket.receive(), case .Text(let said) = message {
+                    _ = try? await socket.send(text: said)
+                }
+
+                await writer.complete()
+            }
+        }
+
+        return HttpResponse(.ok, headers: agreed.headers, body: HttpBody(stream: pipe.reader))
+    }
+
+    var options = WebSocketOptions()
+    options.version = .Http3
+    options.connection = timedClient(pki, time)
+    let given = options
+    let url = "wss://localhost:\(running.port)/chat"
+    let socket = require(await time.value(Task.spawn { try? await WebSocket.connect(url, options: given) }))
+    await time.passHalves(6)
+    let echoed = Task.spawn {
+        try? await socket.send(text: "still here")
+        return try? await socket.receive()
+    }
+
+    expect(await time.value(echoed) == .Text("still here"))
+    await time.value(Task.spawn { try? await socket.close() })
+    await time.value(Task.spawn { await running.stop() })
+    await time.end()
+}
+
+@test
+fn aServerKeepsAConnectionWhoseClientDoesNot() async throws {
+    // A client of QUIC alone, which asks for nothing to be kept.
+    let pki = TestPki()
+    let time = QuicTime()
+    let gate = Gate()
+    let running = await start(timedOptions(pki, time)) { request in
+        await gate.pass()
+        return text("late")
+    }
+
+    var options = QuicClientOptions(tls: pki.clientOptions(["h3"]))
+    options.connection = time.options(client: true)
+    let quic = try await QuicConnection.connect(to: SocketAddress(.v4Loopback, port: running.port), host: "localhost", options: options)
+    // The connection is not in use.
+    let request = try await quic.openStream(bidirectional: true)
+    var fields = HttpHeaders()
+    fields.add(":method", "GET")
+    fields.add(":scheme", "https")
+    fields.add(":authority", "localhost")
+    fields.add(":path", "/")
+    var encoder = QpackEncoder()
+    try await request.write(Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
+    request.finishWriting()
+    await time.value(Task.spawn { await gate.waitedAt() })
+    await time.passHalves(4)
+    expect(quic.error == none)
+    gate.open()
+    let answer = await time.value(Task.spawn { try? await request.readAll() })
+    expect(answer != none)
+    await time.clock.advance(by: .seconds(31))
+    await time.flow(until: { quic.error != none })
+    if case .IdleTimeout = quic.error! { } else {
+        expect(false, "\(quic.error:?)")
+    }
+
+    await time.value(Task.spawn { await running.stop() })
+    await time.end()
+}

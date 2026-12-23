@@ -245,7 +245,7 @@ public final class QuicConnection {
             throw .Io(error)
         }
 
-        let engine = QuicEngine(host: host, address: address, options: options, now: .now())
+        let engine = QuicEngine(host: host, address: address, options: options, now: options.connection.now)
         // Datagrams are not broken up on the way, so that a probe of the
         // path's MTU too large is lost, as it must be.
         _ = try? socket!.setDontFragment(true)
@@ -417,7 +417,7 @@ public final class QuicConnection {
         let moved = fresh!
         _ = try? moved.setDontFragment(true)
         use(moved)
-        let started = shared.withLock { state in state.engine.migrate(now: .now()) }
+        let started = shared.withLock { state in state.engine.migrate(now: now) }
         if !started {
             use(old)
             moved.close()
@@ -491,7 +491,7 @@ public final class QuicConnection {
                 return none
             }
 
-            state.engine.close(errorCode: errorCode, reason: reason, now: .now())
+            state.engine.close(errorCode: errorCode, reason: reason, now: now)
             let waiter = Oneshot<Bool>()
             state.waiters.append(waiter)
             return waiter
@@ -506,11 +506,50 @@ public final class QuicConnection {
     /// The connection given up without a word to the peer: its task ends,
     /// at once unless its socket goes on without it (`drainsSocket`).
     fn abandon() {
-        shared.withLock { $0.engine.drain(.Closed, .now()) }
+        shared.withLock { $0.engine.drain(.Closed, now) }
         kick()
     }
 
     // ---- What its calls share ------------------------------------------------------
+
+    /// The time, on the clock the options give.
+    var now: Instant => options.now
+
+    /// The connection is in use, once more: until `endUse` is called as many
+    /// times, it is kept past the idle timeout, by a PING once half of that
+    /// has gone by with nothing from the peer. What an application protocol
+    /// asks for while something is under way that may be quiet for long (RFC
+    /// 9000 §10.1.2), as HTTP/3 does for each request (RFC 9114 §5.1). A
+    /// peer that answers no PING is found gone by the timeout all the same.
+    ///
+    /// ```sable
+    /// // The answer to a question the peer may think about for long.
+    /// fn answer(_ connection: QuicConnection, _ question: U8[]) async throws -> U8[] {
+    ///     let stream = try await connection.openStream(bidirectional: true)
+    ///     connection.beginUse()
+    ///     defer {
+    ///         connection.endUse()
+    ///     }
+    ///
+    ///     try await stream.write(question)
+    ///     stream.finishWriting()
+    ///     return try await stream.readAll()
+    /// }
+    /// ```
+    public fn beginUse() {
+        // A PING may now be due before what the connection's task waits for.
+        if shared.withLock({ (state: inout QuicShared) in
+            state.engine.useCount += 1
+            return state.engine.useCount == 1
+        }) {
+            kick()
+        }
+    }
+
+    /// One use of the connection over (`beginUse`).
+    public fn endUse() {
+        shared.withLock { $0.engine.useCount -= 1 }
+    }
 
     /// The connection's task woken: something changed that it may have to
     /// send.
@@ -629,7 +668,7 @@ public final class QuicConnection {
         // The buffers whose datagrams were taken, to be handed back.
         var spent: U8[][] = []
         while true {
-            let now = Instant.now()
+            let now = self.now
             var deadline: Instant? = none
             var closed = false
             var more = true
@@ -693,15 +732,19 @@ public final class QuicConnection {
             // timer fired is kept.
             var item = inbox.tryReceive()
             if item != none { } else if let at = deadline {
-                let wait = (at - Instant.now()).totalNanoseconds
+                let wait = (at - self.now).totalNanoseconds
                 if wait > 0 {
-                    item = await Task.limited(nanoseconds: wait, { await self.inbox.receive() })
+                    if let clock = options.clock {
+                        item = await clock.receive(inbox, within: .nanoseconds(wait))
+                    } else {
+                        item = await Task.limited(nanoseconds: wait, { await self.inbox.receive() })
+                    }
                 }
             } else {
                 item = await inbox.receive()
             }
 
-            let later = Instant.now()
+            let later = self.now
             shared.withLock { state in
                 if let first = item {
                     QuicConnection.take(first, &state.engine, later, &spent)

@@ -1710,7 +1710,9 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     peer that moves followed once its path answers, a
                     server's preferred address used once it has answered,
                     path MTU discovery (RFC 8899's DPLPMTUD, black holes
-                    found), ECN where the system marks datagrams, 0-RTT
+                    found), ECN where the system marks datagrams, an idle
+                    timeout a connection in use outlives by its PINGs
+                    (beginUse; HTTP/3's have one of 30 s), 0-RTT
                     (early data of a resumed session, off unless asked for;
                     the server's TlsReplayCache takes none twice, and
                     Sable.Net.Http sends only requests of a safe method in it).

@@ -539,6 +539,87 @@ fn aConnectionWithNothingSentForItsIdleTimeoutEnds() {
     expect(pair.server.isClosed && same(pair.server.error, .IdleTimeout))
 }
 
+@test(arguments: [(true, false), (false, true), (true, true)])
+fn aConnectionInUseAtEitherEndOutlivesItsIdleTimeout(client: Bool, server: Bool) {
+    var pair = QuicPair(QuicTestIdentity())
+    // What the handshake leaves to say is said before.
+    pair.advance(.seconds(1))
+    pair.client.useCount = client ? 1 : 0
+    pair.server.useCount = server ? 2 : 0
+    let before = pair.clientSent + pair.serverSent
+    pair.advance(.minutes(10))
+    require(!pair.client.isClosing && !pair.server.isClosing)
+
+    // A PING and its ACK each half of the 30 s; two of each where both ends
+    // send one at once.
+    let sent = pair.clientSent + pair.serverSent - before
+    expect(sent >= 78 && sent <= (client && server ? 164 : 82), "\(sent)")
+
+    // One use over is not all of them.
+    pair.client.useCount = 0
+    pair.server.useCount = server ? 1 : 0
+    pair.advance(.minutes(1))
+    expect(pair.client.isClosed != server)
+    pair.server.useCount = 0
+    pair.advance(.seconds(31))
+    expect(pair.client.isClosed && same(pair.client.error, .IdleTimeout))
+    expect(pair.server.isClosed && same(pair.server.error, .IdleTimeout))
+}
+
+@test
+fn aConnectionInUseSendsItsPingByTheShorterIdleTimeoutAndAgainWhereItIsLost() {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.idleTimeout = .seconds(8)
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.exchange()
+    pair.advance(.seconds(1))
+    pair.client.useCount = 1
+    var lost = 0
+    pair.lose = { fromClient, _ in
+        if fromClient && lost < 2 {
+            lost += 1
+            return true
+        }
+
+        return false
+    }
+
+    pair.advance(.seconds(60))
+    expect(lost == 2)
+    expect(!pair.client.isClosing && !pair.server.isClosing)
+}
+
+@test
+fn aPeerThatHasGoneIsFoundByTheIdleTimeoutOfAConnectionInUse() {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(1))
+    pair.client.useCount = 1
+    pair.server.useCount = 1
+    pair.lose = { _, _ in true }
+    // The timeout begins again with the first PING, and with no other.
+    pair.advance(.seconds(40))
+    expect(!pair.client.isClosing && !pair.server.isClosing)
+    pair.advance(.seconds(6))
+    expect(pair.client.isClosed && same(pair.client.error, .IdleTimeout))
+    expect(pair.server.isClosed && same(pair.server.error, .IdleTimeout))
+}
+
+@test
+fn aConnectionInUseWithNoIdleTimeoutSendsNoPing() {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.idleTimeout = .zero
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.idleTimeout = .zero
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    pair.exchange()
+    pair.advance(.minutes(1))
+    pair.client.useCount = 1
+    pair.exchange()
+    expect(pair.client.nextTimeout == none)
+}
+
 @test
 fn theRoundTripIsMeasured() throws {
     var pair = QuicPair(QuicTestIdentity())

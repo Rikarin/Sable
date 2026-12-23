@@ -14,6 +14,7 @@ import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Testing
 import Sable.Text
+import Sable.Time
 
 // ---- QPACK --------------------------------------------------------------------
 
@@ -566,6 +567,18 @@ fn listenHttp3(_ pki: TestPki) -> QuicListener {
     var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
     options.connection.maxInboundUnidirectionalStreams = 3
     return try! .bind(SocketAddress(.v4Loopback, port: 0), options: options)
+}
+
+/// How many packets a connection has received.
+@immutable
+final class ReceivedPackets: QuicQlogSink {
+    let count: Atomic<Int> = Atomic(0)
+
+    fn write(_ record: String, connection id: String) {
+        if record.contains("transport:packet_received") {
+            count.add(1)
+        }
+    }
 }
 
 /// A handler that trusts the PKI.
@@ -1148,6 +1161,92 @@ fn whatRequestsAtOncePutInTheTableComesInOrder() async throws {
     connections.closeConnections()
     expect(await server.value == 192)
     listener.close()
+}
+
+@test(arguments: [false, true])
+fn aConnectionIsKeptPastItsIdleTimeoutWhileARequestIsOpen(fails: Bool) async throws {
+    // The server's QUIC keeps nothing: it is the client that sends PINGs.
+    let pki = TestPki()
+    let clock = TestClock()
+    let packets = ReceivedPackets()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: {
+        var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
+        options.connection = QuicConnectionOptions(clock: clock)
+        return options
+    }())
+
+    let connections = directHandler { options in
+        options.tls = pki.clientOptions()
+        options.quic = QuicConnectionOptions(clock: clock)
+        options.quic!.qlog = packets
+    }
+
+    // Time goes by as slowly as the clock on the wall at most, till the
+    // condition holds: what is lost is sent again, and what comes
+    // acknowledged.
+    let flow = { (done: () -> Bool) async in
+        while !done() {
+            await clock.advance(by: .milliseconds(1))
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let asked = Task.spawn {
+        do {
+            return try await client.send(http3Request(.get, url)).body.text()
+        } catch {
+            return "failed"
+        }
+    }
+
+    let connection = try await listener.accept()
+    let control = try await connection.openStream(bidirectional: false)
+    var opening: U8[] = [0x00]
+    opening.append(contentsOf: Http3Settings().frame().encoded())
+    try await control.write(opening)
+    var request: QuicStream? = none
+    while request == none {
+        let stream = try await connection.acceptStream()
+        if stream.isBidirectional {
+            request = stream
+        }
+    }
+
+    for _ in 0..<5 {
+        let before = packets.count.load()
+        await clock.advance(by: .seconds(16))
+        await flow { packets.count.load() > before }
+    }
+
+    expect(connection.error == none)
+    if fails {
+        request!.abortWrite(errorCode: Http3ErrorCode.internalError.code)
+    } else {
+        var answer = Http3Frame(Http3Frame.headers, payload: statusSection("200")).encoded()
+        answer.append(contentsOf: Http3Frame(Http3Frame.data, payload: "late".utf8Bytes()).encoded())
+        try await request!.write(answer)
+        request!.finishWriting()
+    }
+
+    await flow { asked.isFinished }
+    expect(await asked.value == (fails ? "failed" : "late"))
+
+    // Nothing is open, however the request ended: nothing keeps it.
+    await clock.advance(by: .seconds(31))
+    await flow { connection.error != none }
+    if case .IdleTimeout = connection.error! { } else {
+        expect(false, "\(connection.error:?)")
+    }
+
+    connections.closeConnections()
+    listener.close()
+
+    // What closing waits for goes by, so that no task stays.
+    for _ in 0..<3 {
+        await clock.advance(by: .seconds(31))
+    }
 }
 
 /// WebSocket options of HTTP/3 that trust the PKI.

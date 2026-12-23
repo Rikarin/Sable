@@ -1,5 +1,6 @@
 module Sable.Net.Quic
 
+import Sable.Concurrency
 import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Net
@@ -26,6 +27,9 @@ public struct QuicConnectionOptions: Sendable {
 
     /// How long the connection may go with nothing from the peer before it
     /// is closed; zero for no limit of this end's (the peer may have one).
+    /// The shorter of both ends' holds. A connection in use
+    /// (`QuicConnection.beginUse`), as one of HTTP/3 with a request open is,
+    /// is kept past it by a PING once half of it has gone by.
     public var idleTimeout: Duration = .seconds(30)
 
     /// How many bytes of a stream the peer may send ahead of what is read.
@@ -77,7 +81,70 @@ public struct QuicConnectionOptions: Sendable {
     /// supported are passed over.
     public var versions: QuicVersion[] = [.v1, .v2]
 
+    /// The clock connections go by; none for the monotonic one.
+    var clock: QuicClock? = none
+
+    /// The time on that clock.
+    var now: Instant {
+        get {
+            if let clock {
+                return clock.time()
+            }
+
+            return .now()
+        }
+    }
+
     public init() { }
+
+    /// Options of connections whose time goes by the clock: a test gives a
+    /// `TestClock`, on which the idle timeout is over at once. So do their
+    /// other timers, those of acknowledgements and of packets lost, so the
+    /// clock is to be moved on a little for what the network brings, too.
+    ///
+    /// ```sable
+    /// import Sable.Concurrency
+    ///
+    /// let clock = TestClock()
+    /// var options = QuicListenerOptions(tls: TlsServerOptions(certificateChain: [], privateKey: EcdsaPrivateKey<P256>.generate().anyKey))
+    /// options.connection = QuicConnectionOptions(clock: clock)
+    /// assert(options.connection.idleTimeout == .seconds(30))
+    /// ```
+    public init<C: Clock>(clock: C) {
+        self.clock = QuicClock(clock)
+    }
+}
+
+/// A clock that QUIC's connections go by instead of the monotonic one, its
+/// instants counted from when this was made of it. An object, as the options
+/// that have it are copied, and next to none have one.
+@immutable
+final class QuicClock: Sendable {
+    let time: @Sendable () -> Instant
+    let sleep: @Sendable async (Duration) throws(CancellationError) -> ()
+
+    init<C: Clock>(_ clock: C) {
+        let (start, origin) = (Instant.now(), clock.now())
+        time = { start + clock.now().durationSince(origin) }
+        sleep = { duration in try await clock.sleep(for: duration) }
+    }
+
+    /// The next of the inbox, if one comes within so long on the clock. One
+    /// taken as the time runs out is given.
+    fn receive(_ inbox: Channel<QuicInbound>, within duration: Duration) async -> QuicInbound? {
+        return await withTaskGroup(of: QuicInbound?.self) { group in
+            group.spawn { await inbox.receive() }
+            group.spawn {
+                try? await self.sleep(duration)
+                return none
+            }
+
+            let first = (await group.next()) ?? none
+            group.cancelAll()
+            let second = (await group.next()) ?? none
+            return first ?? second
+        }
+    }
 }
 
 /// How a QUIC connection's sender backs off when packets are lost.

@@ -225,6 +225,12 @@ public struct QuicEngine: Sendable {
     var lastActivity: Instant
     var elicitingSentSinceReceive: Bool = false
 
+    /// How many times over the application has the connection in use: while
+    /// it is not 0, a PING is sent once half the idle timeout has gone by
+    /// with nothing from the peer, which keeps the connection from ending by
+    /// it as long as the peer answers (RFC 9000 §10.1.2).
+    public var useCount: Int = 0
+
     // ---- Flow control ------------------------------------------------------------
 
     var sendLimit: Int = 0
@@ -296,7 +302,7 @@ public struct QuicEngine: Sendable {
     var pathValidated: Bool? = none
 
     /// Whether a PING is owed: a client that moved sends one, so that the
-    /// server moves too.
+    /// server moves too, and either end one that keeps the connection.
     var pingPending: Bool = false
 
     /// Whether the path in use is to the server's preferred address (RFC
@@ -652,6 +658,7 @@ public struct QuicEngine: Sendable {
 
             QuicEngine.earliest(&earliest, lossTimer)
             QuicEngine.earliest(&earliest, idleDeadline)
+            QuicEngine.earliest(&earliest, keepAliveDeadline)
             QuicEngine.earliest(&earliest, pathDeadline)
             QuicEngine.earliest(&earliest, pathChallengeAgain)
             if let probe = pathProbe {
@@ -676,8 +683,9 @@ public struct QuicEngine: Sendable {
         }
     }
 
-    /// When the connection times out for idleness, if it can.
-    var idleDeadline: Instant? {
+    /// The idle timeout in nanoseconds, the shorter of both ends'; 0 if
+    /// neither has one.
+    var idleNanoseconds: Int {
         get {
             var timeout = idleTimeout
             if let parameters = peerParameters, parameters.maxIdleTimeout > 0 {
@@ -689,14 +697,18 @@ public struct QuicEngine: Sendable {
                 }
             }
 
-            if timeout == 0 {
-                return none
-            }
-
             // 146 years, so that the time it is added to stays an Instant.
             let longest = 1 << 62
-            if timeout > longest {
-                timeout = longest
+            return timeout > longest ? longest : timeout
+        }
+    }
+
+    /// When the connection times out for idleness, if it can.
+    var idleDeadline: Instant? {
+        get {
+            let timeout = idleNanoseconds
+            if timeout == 0 {
+                return none
             }
 
             let least = 3 * rtt.probeBase
@@ -704,8 +716,26 @@ public struct QuicEngine: Sendable {
         }
     }
 
+    /// When a PING is sent to keep the connection from timing out: once half
+    /// the idle timeout has gone by with nothing from the peer, while the
+    /// connection is in use. None while something the peer must acknowledge
+    /// is on its way: it answers that, or has gone, and the idle timeout,
+    /// which one unanswered PING puts off once and no more, ends the
+    /// connection.
+    var keepAliveDeadline: Instant? {
+        get {
+            if useCount == 0 || phase != .Established || elicitingSentSinceReceive || pingPending {
+                return none
+            }
+
+            let timeout = idleNanoseconds
+            return timeout == 0 ? none : lastActivity + Duration.nanoseconds(timeout / 2)
+        }
+    }
+
     /// What is done when the time has come: a probe, a loss found, an
-    /// acknowledgement owed, a path given up, or the connection ended.
+    /// acknowledgement owed, a path given up, a PING owed to keep the
+    /// connection, or the connection ended.
     public mutating fn handleTimeout(now: Instant) {
         if phase == .Closed {
             return
@@ -745,6 +775,10 @@ public struct QuicEngine: Sendable {
 
         if let deadline = lossTimer, !(now < deadline) {
             lossTimeout(now)
+        }
+
+        if let deadline = keepAliveDeadline, !(now < deadline) {
+            pingPending = true
         }
     }
 

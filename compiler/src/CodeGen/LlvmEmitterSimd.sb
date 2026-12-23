@@ -749,11 +749,42 @@ extension FunctionEmitter {
         if let toInfo = toInteger {
             // A half is widened first, exactly, for the saturating conversion.
             let source = a == .f16 ? builder.convert(.FloatExtend, value, to: .vector(from.count, .float)) : value
+            if emitter.arch == "x86_64" && (toInfo.signed ? toInfo.bits <= 32 : toInfo.bits <= 16) {
+                return saturatedLanes(source, type, toInfo.bits, signed: toInfo.signed, as: name)
+            }
+
             let intrinsic = "llvm.\(toInfo.signed ? "fptosi" : "fptoui").sat.\(FunctionEmitter.suffix(type)).\(FunctionEmitter.suffix(builder.type(of: source)))"
             return builder.callIntrinsic(intrinsic, type, [source], as: name)
         }
 
         return builder.convert(SilType.floatBits(b)! > SilType.floatBits(a)! ? .FloatExtend : .FloatTruncate, value, to: type, as: name)
+    }
+
+    /// Floats or doubles converted toward zero to integers of at most 32
+    /// bits, saturated, NaN to zero, for x86-64: LLVM has no instruction for
+    /// 'llvm.fptosi.sat' there and takes the vector apart, a clamp, a
+    /// conversion and a test a lane (#1146). The lanes in range are
+    /// converted at once, 0 standing for the others, and the least or
+    /// greatest value put where a lane is outside. Both bounds are powers of
+    /// two, exact in either float.
+    fn saturatedLanes(_ source: LlvmValue, _ type: LlvmType, _ bits: Int, signed: Bool, as name: LlvmName) -> LlvmValue {
+        let builder = self.builder
+        let floats = builder.type(of: source)
+        let above = 1 << (signed ? bits - 1 : bits)
+        let least = signed ? -above : 0
+        let bound = { (value: Int) in builder.vector(floats, every: builder.float(floats.element, F64(value))) }
+        let isAbove = builder.compareFloats(.GreaterOrEqual, source, bound(above))
+        let isInside = builder.binary(.And, builder.compareFloats(.Less, source, bound(above)), builder.compareFloats(.GreaterOrEqual, source, bound(least)))
+        let inside = builder.select(isInside, source, builder.zero(floats))
+        let converted = builder.convert(signed ? .FloatToSigned : .FloatToUnsigned, inside, to: type)
+        let greatest = builder.vector(type, every: builder.integer(type.element, above - 1))
+        if !signed {
+            return builder.select(isAbove, greatest, converted, as: name)
+        }
+
+        let isBelow = builder.compareFloats(.Less, source, bound(least))
+        let raised = builder.select(isBelow, builder.vector(type, every: builder.integer(type.element, least)), converted)
+        return builder.select(isAbove, greatest, raised, as: name)
     }
 
     /// F16 lanes on wasm32, their bits (LlvmEmitter.halfBits), widened

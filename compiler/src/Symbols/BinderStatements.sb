@@ -83,14 +83,37 @@ extension Binder {
     /// value, of the type the context asks for or else its own, and what the
     /// block calls is vouched for as in the statement.
     fn bindUnsafeExpression(_ syntax: UnsafeExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+        return bindUnsafeValue(syntax.statement, syntax.node, expectedType)
+    }
+
+    /// The value of an 'unsafe' block, 'node' being what gives it: the
+    /// expression, or the block itself where it is written as the last
+    /// statement of a block that gives a value.
+    fn bindUnsafeValue(_ statement: UnsafeStatementSyntax, _ node: SyntaxNode, _ expectedType: TypeSymbol?) -> BoundExpression {
         var given = GivenValues(expectedType)
         unsafeDepth += 1
-        let block = bindValueBlock(syntax.statement.body, &given, "an 'unsafe' block")
+        let block = bindValueBlock(statement.body, &given, "an 'unsafe' block")
         unsafeDepth -= 1
 
-        let body = BoundScopedBlock(syntax.statement.node, .Unsafe, none, none, block)
-        record(syntax.statement.node, body)
-        return BoundUnsafeExpression(syntax.node, given.type ?? core.never, body)
+        let body = BoundScopedBlock(statement.node, .Unsafe, none, none, block)
+        record(statement.node, body)
+        return BoundUnsafeExpression(node, given.type ?? core.never, body)
+    }
+
+    /// An 'unsafe' block that ends a block which gives a value, and has a
+    /// last line to give: it gives the block's, as 'unsafe { e }' is 'e'
+    /// vouched for. An assignment gives nothing, and a 'match' written as a
+    /// statement is one, as they are in a closure.
+    static fn unsafeValue(_ statement: StatementSyntax) -> UnsafeStatementSyntax? {
+        guard let vouched = UnsafeStatementSyntax.cast(statement.node), let last = Binder.saying(vouched.body.statements).last else {
+            return none
+        }
+
+        if let line = ExpressionStatementSyntax.cast(last.node) {
+            return MatchExpressionSyntax.cast(line.expression.node) == none && AssignmentExpressionSyntax.cast(line.expression.node) == none ? vouched : none
+        }
+
+        return Binder.unsafeValue(last) != none ? vouched : none
     }
 
     fn bindIfValue(_ statement: IfStatementSyntax, _ given: inout GivenValues) -> BoundIf {
@@ -136,18 +159,25 @@ extension Binder {
             captureScopeInGap(block, gapStart, statement.node.span.start)
             gapStart = statement.node.span.end
             let last = ExpressionStatementSyntax.cast(statement.node)
-            if i < all.count - 1 || last == none {
+            let vouched = Binder.unsafeValue(statement)
+            if i < all.count - 1 || last == none && vouched == none {
                 statements.append(bindStatement(statement))
                 continue
             }
 
-            let line = last
-
             // A branch that never comes back, 'fatal("…")', gives no type.
-            var value = bindGivenValue(line.expression, &given)
+            var value: BoundExpression
+            if let block = vouched {
+                value = bindUnsafeValue(block, block.node, given.type)
+                given.values.append(value)
+            } else {
+                value = bindGivenValue(last!.expression, &given)
+            }
+
+            let line = last?.expression.node ?? statement.node
             if value.type.equals(core.never) {
-                let dropped = BoundExpressionStatement(line.node, value)
-                record(line.node, dropped)
+                let dropped = BoundExpressionStatement(statement.node, value)
+                recordEnding(statement, dropped, vouched != none)
                 statements.append(dropped)
                 continue
             }
@@ -155,9 +185,9 @@ extension Binder {
             if let known = given.type {
                 if !value.type.equals(known) && !value.hasError && !known.isError {
                     if conversions.hasImplicitConversion(value.type, known, sourceIsLiteral: Binder.isLiteral(value)) {
-                        value = convert(value, known, line.expression.node)
+                        value = convert(value, known, line)
                     } else {
-                        error(.ERR_BranchTypesDiffer, line.expression.node.span, "this branch gives '\(value.type.toDisplayString())' but the one before gave '\(known.toDisplayString())'")
+                        error(.ERR_BranchTypesDiffer, line.span, "this branch gives '\(value.type.toDisplayString())' but the one before gave '\(known.toDisplayString())'")
                         given.type = ErrorTypeSymbol.instance
                     }
                 }
@@ -165,8 +195,8 @@ extension Binder {
                 given.type = value.type
             }
 
-            let ending = BoundExpressionStatement(line.node, value)
-            record(line.node, ending)
+            let ending = BoundExpressionStatement(statement.node, value)
+            recordEnding(statement, ending, vouched != none)
             statements.append(ending)
         }
 
@@ -190,6 +220,14 @@ extension Binder {
         }
 
         return result
+    }
+
+    /// Notes what a value block's last statement is bound to: an 'unsafe'
+    /// block's own node is noted as the block already.
+    fn recordEnding(_ statement: StatementSyntax, _ ending: BoundStatement, _ isBlock: Bool) {
+        if !isBlock {
+            record(statement.node, ending)
+        }
     }
 
     fn bindGuard(_ statement: GuardStatementSyntax) -> BoundStatement {

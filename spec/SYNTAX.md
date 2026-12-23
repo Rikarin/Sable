@@ -3665,7 +3665,9 @@ unsafe {
 ```
 
 Where a value is wanted, an `unsafe` block gives its last line, as an `if`'s
-branch does: `let first = unsafe { p.load(as: U8.self) }`.
+branch does: `let first = unsafe { p.load(as: U8.self) }`. So does one that
+is the whole body of a closure, `{ unsafe { $0.load() } }`, or the last
+statement of a block that gives a value.
 
 Sable.Core's raw memory: `RawPtr<T>`, an address and the type of what is
 there (`RawPtr<Opaque>` for C's `void *`), and `NonNull<T>`, one that is not

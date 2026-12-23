@@ -1438,11 +1438,18 @@ extension<Element: Equatable> Element[:] {
 
 // one element type alone
 extension U8[:] { fn toString() -> String { } }
+
+// every array of a fixed count, whatever the count
+extension<Element, N: Int> Element[N] {
+    mutating fn replaceAll(with e: Element) { for i in 0..<N { self[i] = e } }
+}
 ```
 
-- Each kind is extended on its own: `T[]` (the heap's array), `T[..]` (every
-  inline capacity), `T[:]` (every array). No size or capacity is written; a
-  `T[k]` has what `T[:]` declares. `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
+- Each kind is extended on its own: `T[]` (the heap's array), `T[N]` (every
+  fixed count), `T[..]` (every inline capacity), `T[:]` (every array). No
+  number is written, as the members are every size's: `N` of a `T[N]` is a
+  value parameter of the extension's own, `N: Int`, whose value the members
+  may read. A `T[k]` has what `T[:]` declares too. `T[k]` and `T[..k]` hold their elements inline (docs/02 §2.5): a member of
   `T[:]` called on one is lent the elements where they are, and one that
   changes them changes the array in place.
   What `T[:]` declares, every kind has; a kind's own member of the same name

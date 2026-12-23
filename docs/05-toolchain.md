@@ -231,7 +231,9 @@ which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,
 ends a program, so that a shell is told so (on Windows with
 `STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
 signal is the program's, which may catch it: `sable run` waits for it, and
-ends by the signal if the program did, else with the program's exit code. A
+ends by the signal if the program did, else with the program's exit code, also
+where the program was quicker to end than `sable run` to hear the signal
+(#1662). A
 command that is killed can end nothing itself: what it had started does so
 (#1691). A harness of `sable test` or `sable bench`, and a program of `sable
 run`, is started with `SABLE_ENDS_WITH` set to the command's process, which

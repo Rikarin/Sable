@@ -1,30 +1,211 @@
 module Sable.Core
 
-// What Sable.Text's transcoding between UTF-8 and UTF-16 has the runtime do
-// (runtime/codecs.c).
+// Runs of UTF-8 and UTF-16 put in each other, for Sable.Text's transcoding,
+// which gives the room (TranscodingKernels.sb): sixteen units at a time while
+// they are ASCII, and then a scalar at a time, at the elements' addresses. The
+// room is checked once, before.
 
 extension U8[:] {
     /// The UTF-8 of the UTF-16 units written over these bytes from an index
-    /// that is in them, where there is room for three bytes a unit and
-    /// sixteen more, as far as it is well-formed: how many units that is,
-    /// times 2^32, and how many bytes it came to. Sable.Text's transcoding
-    /// is written over it; none is done in the interpreter.
-    public mutating fn writeUtf8(of units: U16[:], at index: Int) -> Int {
-        return self.fromUtf16(units, index)
-    }
+    /// that is in them, where there must be room for three bytes a unit and
+    /// sixteen more, as far as it is well-formed: how many units that is, and
+    /// how many bytes it came to.
+    public mutating fn writeUtf8(of units: U16[:], at index: Int) -> (units: Int, bytes: Int) {
+        if units.isEmpty {
+            return (units: 0, bytes: 0)
+        }
 
-    @builtin("utf16_to_utf8")
-    mutating fn fromUtf16(_ units: U16[:], _ index: Int) -> Int
+        precondition(units.count < Int.max / 8 && index >= 0 && index <= self.count && self.count &- index >= 3 &* units.count &+ 16, "no room for the text")
+        return unsafe {
+            let to = RawMemory.arrayAddress(&self) &+ index
+            let from = RawMemory.sliceAddress(units)
+            let (read, written) = utf8(ofUtf16: from, units.count, to: to)
+            RawMemory.sliceEnd(units)
+            RawMemory.addressEnd(&self)
+            return (units: read, bytes: written)
+        }
+    }
 }
 
 extension U16[:] {
     /// The UTF-16 of the bytes, which must be well-formed UTF-8, written over
-    /// these units from an index that is in them, where there is room for a
-    /// unit a byte: how many units, or none in the interpreter.
+    /// these units from an index that is in them, where there must be room
+    /// for a unit a byte: how many units.
     public unsafe mutating fn writeUtf16(ofValid bytes: U8[:], at index: Int) -> Int {
-        return self.fromUtf8(bytes, index)
+        if bytes.isEmpty {
+            return 0
+        }
+
+        precondition(index >= 0 && index <= self.count && self.count &- index >= bytes.count, "no room for the text")
+        return unsafe {
+            let to = RawMemory.arrayAddress(&self) &+ 2 &* index
+            let from = RawMemory.sliceAddress(bytes)
+            let written = utf16(ofValidUtf8: from, bytes.count, to: to)
+            RawMemory.sliceEnd(bytes)
+            RawMemory.addressEnd(&self)
+            return written
+        }
+    }
+}
+
+/// The byte at an address.
+@inline(always)
+unsafe fn byte(at address: Int) -> U32 {
+    let byte: U8 = unsafe { RawMemory.load(address) }
+    return U32(byte)
+}
+
+/// The UTF-16 unit at an address.
+@inline(always)
+unsafe fn unit(at address: Int) -> U32 {
+    let unit: U16 = unsafe { RawMemory.load(address) }
+    return U32(unit)
+}
+
+/// The UTF-16 of so many bytes of well-formed UTF-8 from one address, written
+/// to another: how many units.
+unsafe fn utf16(ofValidUtf8 start: Int, _ count: Int, to room: Int) -> Int {
+    let end = start &+ count
+    var from = start
+    var to = room
+    unsafe {
+        while from < end {
+            var until = end
+            if end &- from >= 16 {
+                let low: U64 = RawMemory.loadUnaligned(from)
+                let high: U64 = RawMemory.loadUnaligned(from &+ 8)
+                if ((low | high) & 0x8080_8080_8080_8080) == 0 {
+                    let block: SIMD<U8, 16> = RawMemory.loadUnaligned(from)
+                    RawMemory.initializeUnaligned(to, SIMD<U16, 16>.converting(block))
+                    from = from &+ 16
+                    to = to &+ 32
+                    continue
+                }
+
+                until = from &+ 16
+                if (low & 0x8080_8080_8080_8080) == 0 {
+                    let half: SIMD<U8, 8> = RawMemory.loadUnaligned(from)
+                    RawMemory.initializeUnaligned(to, SIMD<U16, 8>.converting(half))
+                    from = from &+ 8
+                    to = to &+ 16
+                }
+            }
+
+            // The scalars that start in the block. Each is a branch, and not
+            // the length of a run of them: text alternates, in ways a
+            // processor foresees, and what it must wait for a length it
+            // cannot.
+            while from < until {
+                let lead = byte(at: from)
+                if lead < 0x80 {
+                    RawMemory.initialize(to, U16.truncating(lead))
+                    from = from &+ 1
+                    to = to &+ 2
+                    continue
+                }
+
+                // The bits that say what each byte of a sequence is are
+                // taken off all at once. The last unit is written in one
+                // place, which keeps the loop's end one too.
+                var last: U32 = 0
+                if lead < 0xE0 {
+                    last = (lead << 6) &+ byte(at: from &+ 1) &- 0x3080
+                    from = from &+ 2
+                } else if lead < 0xF0 {
+                    last = (lead << 12) &+ (byte(at: from &+ 1) << 6) &+ byte(at: from &+ 2) &- 0xE_2080
+                    from = from &+ 3
+                } else {
+                    // The pair is of the scalar less 0x10000: 0xD800 less 0x40.
+                    let code = (lead << 18) &+ (byte(at: from &+ 1) << 12) &+ (byte(at: from &+ 2) << 6) &+ byte(at: from &+ 3) &- 0x3C8_2080
+                    RawMemory.initialize(to, U16.truncating((code >> 10) &+ 0xD7C0))
+                    last = 0xDC00 | (code & 0x3FF)
+                    from = from &+ 4
+                    to = to &+ 2
+                }
+
+                RawMemory.initialize(to, U16.truncating(last))
+                to = to &+ 2
+            }
+        }
     }
 
-    @builtin("utf8_to_utf16")
-    mutating fn fromUtf8(_ bytes: U8[:], _ index: Int) -> Int
+    return (to &- room) >> 1
+}
+
+/// The UTF-8 of so many units from one address, written to another, as far as
+/// they are well-formed: how many of them, and how many bytes.
+unsafe fn utf8(ofUtf16 start: Int, _ count: Int, to room: Int) -> (Int, Int) {
+    let end = start &+ 2 &* count
+    var from = start
+    var to = room
+    unsafe {
+        while from < end {
+            var until = end
+            if end &- from >= 16 {
+                let low: U64 = RawMemory.loadUnaligned(from)
+                let high: U64 = RawMemory.loadUnaligned(from &+ 8)
+                if ((low | high) & 0xFF80_FF80_FF80_FF80) == 0 {
+                    let block: SIMD<U16, 8> = RawMemory.loadUnaligned(from)
+                    RawMemory.initializeUnaligned(to, SIMD<U8, 8>.converting(block))
+                    from = from &+ 16
+                    to = to &+ 8
+                    continue
+                }
+
+                until = from &+ 16
+                if (low & 0xFF80_FF80_FF80_FF80) == 0 {
+                    let half: SIMD<U16, 4> = RawMemory.loadUnaligned(from)
+                    RawMemory.initializeUnaligned(to, SIMD<U8, 4>.converting(half))
+                    from = from &+ 8
+                    to = to &+ 4
+                }
+            }
+
+            while from < until {
+                let first = unit(at: from)
+                if first < 0x80 {
+                    RawMemory.initialize(to, U8.truncating(first))
+                    from = from &+ 2
+                    to = to &+ 1
+                    continue
+                }
+
+                // The last two bytes, which every scalar past ASCII has, are
+                // written alike; those before them first.
+                var next = 0xC0 | first >> 6
+                var last = first
+                if first >= 0x800 {
+                    if first &- 0xD800 >= 0x800 {
+                        RawMemory.initialize(to, U8.truncating(0xE0 | first >> 12))
+                        next = 0x80 | (first >> 6 & 0x3F)
+                        to = to &+ 1
+                    } else {
+                        // A pair, or a surrogate that is half of none.
+                        if first >= 0xDC00 || end &- from < 4 {
+                            return ((from &- start) >> 1, to &- room)
+                        }
+
+                        last = unit(at: from &+ 2) &- 0xDC00
+                        if last >= 0x400 {
+                            return ((from &- start) >> 1, to &- room)
+                        }
+
+                        let code = (first << 10) &+ last &- 0x35F_0000
+                        RawMemory.initialize(to, U8.truncating(0xF0 | code >> 18))
+                        RawMemory.initialize(to &+ 1, U8.truncating(0x80 | (code >> 12 & 0x3F)))
+                        next = 0x80 | (code >> 6 & 0x3F)
+                        from = from &+ 2
+                        to = to &+ 2
+                    }
+                }
+
+                RawMemory.initialize(to, U8.truncating(next))
+                RawMemory.initialize(to &+ 1, U8.truncating(0x80 | (last & 0x3F)))
+                from = from &+ 2
+                to = to &+ 2
+            }
+        }
+    }
+
+    return (count, to &- room)
 }

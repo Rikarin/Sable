@@ -34,7 +34,7 @@ runtime that is not C, written beside every module built for it (docs/05
 | Profile | Contents |
 |---|---|
 | `minimal` | the core: the platform layer, objects, memory, references and regions, exclusivity, traps, numbers, strings, hashing, random numbers, arrays, metadata, inline layout, the leak check, the standard streams, arguments and the environment (`io.c`) |
-| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (DLPack, crypto, ciphers, codecs, validation) |
+| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (DLPack, crypto, ciphers, validation) |
 | `full` | + the tools: backtraces named by the source's lines (`lines.c`), coverage, call profiles |
 
 **Choosing one.** `--runtime minimal|standard|full` (`sable build` and

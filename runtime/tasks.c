@@ -714,6 +714,16 @@ static int64_t queued_off_workers(void) {
     return __atomic_load_n(&hot.injected, __ATOMIC_RELAXED) + main_spawned_count();
 }
 
+// The system started no thread, and the program cannot go on without: said
+// with the system's reason.
+_Noreturn static void trap_no_thread(const char *what) {
+    char *reason;
+    int error = thread_start_error(&reason);
+    char message[400];
+    snprintf(message, sizeof message, "%s: %s (error %d)", what, reason != NULL ? reason : "out of memory", error);
+    sable_trap(message);
+}
+
 static PlatformMutex park_lock;
 static PlatformCondition main_condition;  // the main thread waiting
 
@@ -991,6 +1001,15 @@ static bool must_look(void) {
     return lone && __atomic_load_n(&hot.watched, __ATOMIC_SEQ_CST) == 0;
 }
 
+// And whether the main thread, about to wait in the reactor as the thread
+// that runs every task, must not: a task of its own is queued, the pool has
+// been started, or what it waits for is done. Whoever does one of them then
+// wakes the reactor.
+static bool main_must_look(const int32_t *done) {
+    return __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL || __atomic_load_n(&worker_count, __ATOMIC_SEQ_CST) > 0
+           || (done != NULL && __atomic_load_n(done, __ATOMIC_SEQ_CST));
+}
+
 // Tasks that are left to the workers that run, while one watches — sleeps for
 // a moment, and then looks, and takes what is there still (worker_main). So
 // no other is woken for the only task a worker sees, made ready by the one it
@@ -1253,8 +1272,10 @@ static void inject(SableTask *task, bool counted) {
 }
 
 static void main_push(SableTask *task, bool counted) {
-    // With no pool the main thread runs everything in one order.
-    if (worker_count <= 0) {
+    // With a pool of no workers the main thread runs everything in one order.
+    // Before the pool is started (-1) the main task is the only one, and goes
+    // where no worker finds it, should another thread start the pool now.
+    if (__atomic_load_n(&worker_count, __ATOMIC_SEQ_CST) == 0) {
         inject(task, counted);
         wake_main();
         return;
@@ -2030,8 +2051,9 @@ static void io_event_reset(int64_t handle) {
 // the earliest sleeper's deadline; or, not blocking, only looks — if no
 // other thread is in it, and wakes the tasks it says may go on. Whether it
 // was this thread's turn. The sleepers due are served by whoever looks for
-// work next.
-static bool poll_reactor(bool block) {
+// work next. The main thread waits here only while it runs every task, and
+// says what else it waits for ('done', as main_loop's).
+static bool poll_reactor(bool block, const int32_t *done) {
     if (!__atomic_load_n(&reactor_on, __ATOMIC_ACQUIRE) || __atomic_load_n(&hot.polling, __ATOMIC_RELAXED)) {
         return false;
     }
@@ -2043,7 +2065,7 @@ static bool poll_reactor(bool block) {
 
     // Looked at after 'polling' is set: a task queued after this sees it
     // set, and wakes the reactor.
-    if (block && must_look()) {
+    if (block && (must_look() || (current_worker == NULL && main_must_look(done)))) {
         if (current_worker != NULL) {
             active_begin();
         }
@@ -2244,7 +2266,7 @@ static void blocking_grow(bool more) {
     }
 
     if (more && !thread_start(blocking_main, NULL)) {
-        sable_trap("cannot start a thread for blocking work");
+        trap_no_thread("cannot start a thread for blocking work");
     }
 }
 
@@ -3029,7 +3051,7 @@ static const int64_t WATCH = 100000;
 // meanwhile, and is when this returns.
 static bool park(Worker *self, bool watches) {
     // One parked worker waits in the reactor instead, for sockets and timers.
-    if (!watches && poll_reactor(true)) {
+    if (!watches && poll_reactor(true, NULL)) {
         return false;
     }
 
@@ -3195,7 +3217,7 @@ static void worker_main(void *argument) {
         // A worker kept busy looks at the reactor now and then, so
         // that sockets ready are heard of while no worker parks.
         if ((++self->polls & 63) == 0 && __atomic_load_n(&waits.io_waiting, __ATOMIC_RELAXED) > 0) {
-            poll_reactor(false);
+            poll_reactor(false, NULL);
         }
 
         leave_time();
@@ -3237,9 +3259,16 @@ static void pool_start(void) {
 
     reactor_start();
     __atomic_store_n(&worker_count, count, __ATOMIC_SEQ_CST);
+    // The main thread may wait as the one that runs every task, in the
+    // reactor even: a worker's place from now on (main_loop).
+    if (!on_main_thread) {
+        wake_reactor();
+        wake_main();
+    }
+
     for (int i = 0; i < count; i++) {
         if (!thread_start(worker_main, &workers[i])) {
-            sable_trap("cannot start the executor's threads");
+            trap_no_thread("cannot start the executor's threads");
         }
     }
 }
@@ -3909,6 +3938,10 @@ void sable_waitlist_wake_one(void *pointer) {
 // main actor, and, with no pool, every task — until the main task can go
 // on ('until'), or it is 'done' that it waits for (Thread.blockOn); with
 // neither, until nothing more will happen.
+//
+// Another thread may start the pool meanwhile, by spawning the first task:
+// it is asked for each time round, and again once 'main_waiting' or 'polling'
+// says that this thread waits, as pool_start wakes it after.
 static void main_loop(SableTask *until, const int32_t *done) {
 #ifdef SABLE_BROWSER
     main_away = false;
@@ -3921,12 +3954,14 @@ static void main_loop(SableTask *until, const int32_t *done) {
             return;
         }
 
-        SableTask *task = NULL;
-        if (worker_count <= 0) {
+        int pool = __atomic_load_n(&worker_count, __ATOMIC_SEQ_CST);
+        if (pool <= 0) {
             wake_sleepers();
+        }
+
+        SableTask *task = pool > 0 || __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL ? main_take() : NULL;
+        if (task == NULL && pool <= 0) {
             task = find_work(NULL, true);
-        } else {
-            task = main_take();
         }
 
         if (task != NULL) {
@@ -3951,7 +3986,7 @@ static void main_loop(SableTask *until, const int32_t *done) {
             continue;
         }
 
-        if (worker_count > 0 && !quiescent() && spin_for_main()) {
+        if (pool > 0 && !quiescent() && spin_for_main()) {
             continue;
         }
 
@@ -3963,9 +3998,10 @@ static void main_loop(SableTask *until, const int32_t *done) {
             continue;
         }
 
+        pool = __atomic_load_n(&worker_count, __ATOMIC_SEQ_CST);
         int64_t changes = __atomic_load_n(&waits.background_changes, __ATOMIC_SEQ_CST);
         bool background = __atomic_load_n(&waits.background_waiting, __ATOMIC_SEQ_CST) != 0;
-        bool idle = worker_count <= 0 ? !any_queued() : __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) == NULL;
+        bool idle = __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) == NULL && (pool > 0 || !any_queued());
 #ifdef SABLE_BROWSER
         // Nothing to run until the page settles a call or a sleeper is due:
         // back to the page, which calls again then. Thread.blockOn ('done')
@@ -4006,17 +4042,17 @@ static void main_loop(SableTask *until, const int32_t *done) {
             }
         }
 
-        if (idle && worker_count <= 0 && __atomic_load_n(&reactor_on, __ATOMIC_ACQUIRE)) {
+        if (idle && pool <= 0 && __atomic_load_n(&reactor_on, __ATOMIC_ACQUIRE)) {
             // With no pool, the main thread is the one that waits in the reactor.
             __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
             mutex_unlock(&park_lock);
-            poll_reactor(true);
+            poll_reactor(true, done);
             continue;
         }
 
         if (idle) {
             int64_t deadline = __atomic_load_n(&timers.earliest, __ATOMIC_SEQ_CST);
-            condition_wait(&main_condition, &park_lock, worker_count <= 0 && deadline != INT64_MAX ? deadline : -1);
+            condition_wait(&main_condition, &park_lock, pool <= 0 && deadline != INT64_MAX ? deadline : -1);
         }
 
         __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);

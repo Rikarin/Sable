@@ -1151,9 +1151,17 @@ static void *thread_main(void *pointer) {
     return NULL;
 }
 
+static _Thread_local int thread_start_failure;
+
+static int thread_start_error(char **text) {
+    *text = strdup(strerror(thread_start_failure));
+    return thread_start_failure;
+}
+
 static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
     ThreadStart *start = malloc(sizeof *start);
     if (start == NULL) {
+        thread_start_failure = ENOMEM;
         return false;
     }
 
@@ -1168,13 +1176,13 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
     pthread_attr_setstacksize(&attributes, stack);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
-    bool started = pthread_create(&thread, &attributes, thread_main, start) == 0;
+    thread_start_failure = pthread_create(&thread, &attributes, thread_main, start);
     pthread_attr_destroy(&attributes);
-    if (!started) {
+    if (thread_start_failure != 0) {
         free(start);
     }
 
-    return started;
+    return thread_start_failure == 0;
 }
 
 // As large as the main thread's usually is: a task's calls run here.

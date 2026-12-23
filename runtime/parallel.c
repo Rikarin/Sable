@@ -318,7 +318,7 @@ void sable_thread_start(void (*run)(void *), void *holder, int64_t handle) {
     __atomic_fetch_add(&waits.blocking_running, 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&thread->references, 1, __ATOMIC_RELAXED);
     if (!thread_start_sized(os_thread_main, thread, thread->stack_size > 0 ? (size_t)thread->stack_size : THREAD_STACK)) {
-        sable_trap("the system cannot start another thread");
+        trap_no_thread("the system cannot start another thread");
     }
 }
 

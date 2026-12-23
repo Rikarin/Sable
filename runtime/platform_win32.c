@@ -623,9 +623,34 @@ static DWORD WINAPI thread_main(void *pointer) {
     return 0;
 }
 
+// Whether another thread is ending this process (ExitProcess, which ends
+// every thread but its own before it goes on): Windows starts no thread in it
+// from then on, and says ERROR_ACCESS_DENIED, while a thread it has yet to end
+// may run a little further (#1710). IsProcessDeleting, bit 2 of the flags of
+// PROCESS_EXTENDED_BASIC_INFORMATION, says so. The thread that is ending it
+// is told by RtlDllShutdownInProgress: it alone still runs by then.
+static bool process_ending_elsewhere(void) {
+    typedef struct ExtendedBasicInformation {
+        SIZE_T size;
+        void *basic[6]; // PROCESS_BASIC_INFORMATION
+        ULONG flags;
+    } ExtendedBasicInformation;
+    typedef LONG(WINAPI *Query)(HANDLE, int, void *, ULONG, ULONG *);
+    typedef BOOLEAN(WINAPI *InShutdown)(void);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    Query query = (Query)(void *)GetProcAddress(ntdll, "NtQueryInformationProcess");
+    InShutdown in_shutdown = (InShutdown)(void *)GetProcAddress(ntdll, "RtlDllShutdownInProgress");
+    ExtendedBasicInformation information = { .size = sizeof information };
+    return query != NULL && query(GetCurrentProcess(), 0, &information, sizeof information, NULL) >= 0
+           && (information.flags & 4) != 0 && (in_shutdown == NULL || !in_shutdown());
+}
+
+static _Thread_local DWORD thread_start_failure;
+
 static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack) {
     ThreadStart *start = malloc(sizeof *start);
     if (start == NULL) {
+        thread_start_failure = ERROR_NOT_ENOUGH_MEMORY;
         return false;
     }
 
@@ -635,12 +660,25 @@ static bool thread_start_sized(void (*run)(void *argument), void *argument, size
     enum { LEAST = 256 * 1024 };
     HANDLE thread = CreateThread(NULL, stack < LEAST ? LEAST : stack, thread_main, start, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (thread == NULL) {
+        thread_start_failure = GetLastError();
+        // Nothing this thread could still do is waited for: it is ended here.
+        while (thread_start_failure == ERROR_ACCESS_DENIED && process_ending_elsewhere()) {
+            Sleep(INFINITE);
+        }
+
         free(start);
         return false;
     }
 
     CloseHandle(thread);
     return true;
+}
+
+static char *windows_error(DWORD code);
+
+static int thread_start_error(char **text) {
+    *text = windows_error(thread_start_failure);
+    return (int)thread_start_failure;
 }
 
 // 8 MiB, as the main thread is linked with (PlatformLinkFlags).

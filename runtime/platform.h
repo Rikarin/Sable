@@ -241,12 +241,17 @@ static void condition_destroy(PlatformCondition *condition);
 
 // A thread of its own running 'run(argument)', never joined, with a stack
 // as large as the main thread's and watched for overflow as it is; false
-// when the system will not make one.
+// when the system will not make one, and thread_start_error says why. In a
+// process that another thread is ending, which the system gives no more
+// threads (Windows), it never returns: the calling thread ends with it.
 static bool thread_start(void (*run)(void *argument), void *argument);
 // The same, with a stack of about so many bytes: no fewer than the system's
 // least.
 static bool thread_start_sized(void (*run)(void *argument), void *argument, size_t stack);
 enum { THREAD_STACK = 8 * 1024 * 1024 };
+// The system's error for the calling thread's last start that was false: its
+// number, and what the system says of it, in memory the caller frees.
+static int thread_start_error(char **text);
 // The calling thread's, for a debugger to show, as much of it as there is room
 // for; and how soon it runs, from -2 to 2, where the system allows it: whether
 // it did (Linux lets only a privileged thread be less nice than it was).

@@ -4,6 +4,7 @@ module Main
 // entry of the build cache.
 
 import Compiler.CodeGen
+import Sable.Concurrency
 import Sable.IO
 
 /// A library's unit compiled (docs/05 §5.4): an entry of the 'BuildCache'
@@ -71,13 +72,76 @@ final class LibraryUnit {
 
     var exists: Bool => Directory.exists(directory)
 
+    /// The object of a part of the unit, by its place, from 1: the shared
+    /// one's is 'objectPath'.
+    fn partPath(_ place: Int) -> String => "\(Path.withoutExtension(objectPath)).\(place)\(objectPath.hasSuffix(".obj") ? ".obj" : ".o")"
+
+    /// The unit's objects, all that its archive holds.
+    var objects: String[] {
+        get {
+            var found = [objectPath]
+            while File.exists(partPath(found.count)) {
+                found.append(partPath(found.count))
+            }
+
+            return found
+        }
+    }
+
+    /// Compiles the unit on 'pool' and writes it: whole where it is one
+    /// module, or each part ('irs') to an object of its own in 'staging', side
+    /// by side, and the last done writes the entry ('write').
+    fn compile(_ irs: EmittedIr[], _ native: NativeOptions, _ abiText: String, _ asks: String[], _ roots: String, _ target: NativeTarget, _ files: LibraryUnitFiles?, unit: String, _ staging: String, _ pool: CodegenPool) {
+        let making = pool.unit(key.packageName, unit, objects: irs.count)
+        if irs.count == 1 {
+            pool.start(unit, making, library: true, waitsForTasks: true) {
+                write(abiText, asks, roots, { temporary in LlvmCompile.compile(irs[0], temporary, native, unit: unit) }, target, files)
+            }
+
+            return
+        }
+
+        let left = Atomic(irs.count)
+        let failed = Atomic(false)
+        var objects: String[] = []
+        for i in 0..<irs.count {
+            objects.append(Path.join(staging, Path.fileName(i == 0 ? objectPath : partPath(i))))
+        }
+
+        let made = objects
+        for i in 0..<irs.count {
+            let ir = irs[i]
+            let partName = i == 0 ? unit : "\(unit) \(i)"
+            pool.start(partName, making, library: true, waitsForTasks: true) {
+                let compiled = LlvmCompile.compile(ir, made[i], native, unit: partName)
+                if !compiled.succeeded {
+                    failed.store(true)
+                }
+
+                guard left.subtract(1) == 1 && !failed.load() else {
+                    return compiled
+                }
+
+                return write(abiText, asks, roots, { temporary in
+                    do {
+                        try File.copy(from: made[0], to: temporary)
+                        return compiled
+                    } catch {
+                        return NativeBuildResult(false, "'\(made[0])' cannot be copied to '\(temporary)': \(error)")
+                    }
+                }, target, files, parts: made[1...].toArray())
+            }
+        }
+    }
+
     /// Writes the unit, unless another build has: its 'abi' record, what it
     /// 'asks' of a program's types, what root inference said of its
     /// functions ('roots'), its object as 'compile' makes it at the
     /// path it is given, the archive of that object, and 'files', its
     /// interface and its library's
-    /// declarations, where it has them.
-    fn write(_ abiText: String, _ asks: String[], _ roots: String, _ compile: (String) -> NativeBuildResult, _ target: NativeTarget, _ files: LibraryUnitFiles? = none) -> NativeBuildResult {
+    /// declarations, where it has them. 'parts': the objects of a unit
+    /// compiled in parts (UnitParts.emitLibrary) after the first, copied in.
+    fn write(_ abiText: String, _ asks: String[], _ roots: String, _ compile: (String) -> NativeBuildResult, _ target: NativeTarget, _ files: LibraryUnitFiles? = none, parts: String[] = []) -> NativeBuildResult {
         let (_, result) = cache.getOrCreate(key, profile, { temporary in
             _ = writeRecords(abiText, asks, roots, files, in: temporary)
             let objectFile = Path.join(temporary, Path.fileName(objectPath))
@@ -86,12 +150,24 @@ final class LibraryUnit {
                 return compiled
             }
 
+            var members = [objectFile]
+            for part in parts {
+                let member = Path.join(temporary, Path.fileName(partPath(members.count)))
+                do {
+                    try File.copy(from: part, to: member)
+                } catch {
+                    return NativeBuildResult(false, "'\(part)' cannot be copied to '\(member)': \(error)")
+                }
+
+                members.append(member)
+            }
+
             let archiving = BuildSteps.current.begin(.Archive, of: key.packageName, unit: name == "std" ? name : "lib \(key.packageName)-\(key.version)")
             defer {
                 archiving.end()
             }
 
-            let archived = NativeBuild.archive([objectFile], Path.join(temporary, Path.fileName(archive)), target)
+            let archived = NativeBuild.archive(members, Path.join(temporary, Path.fileName(archive)), target)
             return archived.succeeded ? compiled : archived
         })
 

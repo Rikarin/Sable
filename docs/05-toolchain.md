@@ -3497,6 +3497,24 @@ with the same checks and debug information share one entry. (The release
 profile's library — `-O3`, ThinLTO bitcode, no debug information, no
 `DEBUG` — is compiled differently, so has its own.)
 
+*In parts* (#1192). LLVM has all of such a library to generate, where a
+release build leaves its code generation to the link, which does it for what
+the program uses alone, and on every thread. So a large one is split after
+its SIL passes (`UnitParts.emitLibrary`), as an optimised unit compiled again
+is (`UnitParts.groups`, above): at most 8 parts of 60,000 SIL instructions or
+more, each a run of its files, compiled side by side to objects of the one
+archive (`std.o`, `std.1.o`, …). How it is split hangs on its code alone,
+not on `-j`. A linker takes from an archive the objects something names, and
+the shared part registers what the library has for the whole of it, so each
+other part names it (`EmitPart.anchor`) and it is never left out. The SIL
+passes inline across the parts; LLVM does not. On a loaded 24-thread Windows
+machine, a program whose package has a table of 1,200 C functions, from an
+empty cache: 243 s before and 116 s in parts, its release build 129 s to
+148 s (processor cycles 765 and 750 thousand million, the release build's
+480 to 530: the parts are a gain of time, not of work). With the standard
+library's entries there, as a release of the compiler has them, 5.7 s and
+its release build 11.4 s.
+
 *What a dev program gets from it.* Every check the profile asks for: the
 library is parsed with the program's `DEBUG`/`RELEASE` and lowered from the
 same compilation, so `assert`, `assertionFailure` and `#if DEBUG` in it

@@ -15,14 +15,38 @@ module Sable.DependencyInjection
 /// ```
 @immutable
 public final class SingletonCell<Service> {
-    let cell: OnceCell<Singleton<Service>> = OnceCell()
+    // Where the singleton is, once made: memory of this cell's own, whose
+    // address says nothing of whether what is there is Sendable.
+    let cell: OnceCell<Int> = OnceCell()
 
     /// A cell of nothing yet.
     public init() { }
 
+    deinit {
+        if let at = cell.get() {
+            let held = RawPtr<Service>(address: at)
+            unsafe {
+                held.deinitialize()
+                held.deallocate()
+            }
+        }
+    }
+
+    // Where the singleton is, for as long as this cell is; 0 before it is made.
+    var address: Int {
+        get {
+            return cell.get() ?? 0
+        }
+    }
+
     /// The singleton, once it has been made; none before.
     public fn get() -> Service? {
-        return cell.get()?.service
+        guard let at = cell.get() else {
+            return none
+        }
+
+        // Safe: the memory is only read once the singleton is in it.
+        return unsafe { RawPtr<Service>(address: at).load() }
     }
 
     /// The singleton: made by 'make' if no task has made it yet, which this
@@ -30,39 +54,15 @@ public final class SingletonCell<Service> {
     public fn getOrInit(_ make: () -> Service) -> Service {
         // Safe: whoever registered the service as a singleton said so.
         return unsafe {
-            cell.getOrInit({ Singleton(make()) }).service
-        }
-    }
-}
-
-// A singleton in memory of its own, whose address says nothing of whether it
-// is Sendable.
-@immutable
-final class Singleton<Service> {
-    let held: RawPtr<Service>
-
-    init(_ service: Service) {
-        Runtime.share(service)
-        // Safe: this object's own memory, set here and let go in 'deinit'.
-        unsafe {
-            held = .allocate(count: 1)
-            held.initialize(to: service)
-        }
-    }
-
-    deinit {
-        unsafe {
-            held.deinitialize()
-            held.deallocate()
-        }
-    }
-
-    // The memory is only read once the object is made.
-    var service: Service {
-        get {
-            unsafe {
-                return held.load()
-            }
+            RawPtr<Service>(address: cell.getOrInit({
+                let service = make()
+                // Every task that asks reaches it: its objects are counted
+                // atomically.
+                Runtime.share(service)
+                let held = RawPtr<Service>.allocate(count: 1)
+                held.initialize(to: service)
+                return held.address
+            })).load()
         }
     }
 }

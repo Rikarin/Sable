@@ -20,36 +20,93 @@ struct HandlerKeys {
     }
 }
 
+// Calls a request's handler; the subclass says which, and calls it with nothing
+// copied out of a closure.
 @immutable
-final class RequestHandling<R: Request> {
-    let call: @Sendable async (ServiceScope, R) throws -> R.Response
+class RequestHandling<R: Request> {
+    // The pipeline's behaviours in the provider whose this is, which has the
+    // same ones for as long as it is: a scope with registrations of its own is
+    // another provider's, and may have more.
+    let provider: Int
+    let behaviors: Registration<any PipelineBehavior>[]
 
-    init(_ call: @escaping @Sendable async (ServiceScope, R) throws -> R.Response) {
-        self.call = call
+    init(_ scope: ServiceScope) throws {
+        provider = scope.providerIdentity
+        behaviors = try scope.registered((any PipelineBehavior).self)
     }
 
-    static fn of<H: RequestHandler>(_ type: H.Type, _ handler: ServiceEntry) -> RequestHandling<H.Handled> {
-        return RequestHandling({ scope, request in try await scope.give(type, handler).handle(request) })
+    // The behaviours of the scope.
+    fn behaviors(in scope: ServiceScope) throws -> Registration<any PipelineBehavior>[] {
+        return scope.providerIdentity == provider ? behaviors : try scope.registered((any PipelineBehavior).self)
+    }
+
+    // The one behaviour there is, made; none, where there is not just one, or
+    // the scope's are not these.
+    fn only(in scope: ServiceScope) throws -> (any PipelineBehavior)? {
+        return behaviors.count == 1 && scope.providerIdentity == provider ? try scope.give(behaviors[0]) : none
+    }
+
+    async fn call(_ _scope: ServiceScope, _ _request: R) throws -> R.Response {
+        fatalError("a RequestHandling of no handler")
     }
 }
 
 @immutable
-final class NotificationHandling<N: Notification> {
-    let call: @Sendable async (ServiceScope, N) throws -> Void
+final class RequestHandledBy<H: RequestHandler>: RequestHandling<H.Handled> {
+    let registration: Registration<H>
 
-    // The handler, of the scope, ready to be called in another task.
-    let bind: @Sendable (ServiceScope) throws -> BoundHandler<N>
-
-    init(_ call: @escaping @Sendable async (ServiceScope, N) throws -> Void, _ bind: @escaping @Sendable (ServiceScope) throws -> BoundHandler<N>) {
-        self.call = call
-        self.bind = bind
+    init(_ registration: Registration<H>, _ scope: ServiceScope) throws {
+        self.registration = registration
+        try super.init(scope)
     }
 
-    static fn of<H: NotificationHandler>(_ type: H.Type, _ handler: ServiceEntry) -> NotificationHandling<H.Handled> {
-        return NotificationHandling({ scope, notification in try await scope.give(type, handler).handle(notification) }, { scope in
-            let made = try scope.give(type, handler)
-            return BoundHandler({ notification in try await made.handle(notification) })
-        })
+    // The scope's handler: apart from 'call', whose frame would hold what this
+    // only reads.
+    fn resolved(in scope: ServiceScope) throws -> H {
+        return try scope.give(registration)
+    }
+
+    override async fn call(_ scope: ServiceScope, _ request: H.Handled) throws -> H.Handled.Response {
+        return try await resolved(in: scope).handle(request)
+    }
+}
+
+@immutable
+class NotificationHandling<N: Notification> {
+    init() { }
+
+    async fn call(_ _scope: ServiceScope, _ _notification: N) throws {
+        fatalError("a NotificationHandling of no handler")
+    }
+
+    // The handler, of the scope, ready to be called in another task.
+    fn bind(_ _scope: ServiceScope) throws -> BoundHandler<N> {
+        fatalError("a NotificationHandling of no handler")
+    }
+}
+
+@immutable
+final class NotificationHandledBy<H: NotificationHandler>: NotificationHandling<H.Handled> {
+    let registration: Registration<H>
+
+    init(_ registration: Registration<H>) {
+        self.registration = registration
+        super.init()
+    }
+
+    // The scope's handler: apart from 'call', whose frame would hold what this
+    // only reads.
+    fn resolved(in scope: ServiceScope) throws -> H {
+        return try scope.give(registration)
+    }
+
+    override async fn call(_ scope: ServiceScope, _ notification: H.Handled) throws {
+        try await resolved(in: scope).handle(notification)
+    }
+
+    override fn bind(_ scope: ServiceScope) throws -> BoundHandler<H.Handled> {
+        let made = try resolved(in: scope)
+        return BoundHandler({ notification in try await made.handle(notification) })
     }
 }
 
@@ -64,14 +121,24 @@ final class BoundHandler<N: Notification> {
 }
 
 @immutable
-final class StreamHandling<R: StreamRequest> {
-    let call: @Sendable (ServiceScope, R) throws -> AsyncThrowingStream<R.Element, any Error>
+class StreamHandling<R: StreamRequest> {
+    init() { }
 
-    init(_ call: @escaping @Sendable (ServiceScope, R) throws -> AsyncThrowingStream<R.Element, any Error>) {
-        self.call = call
+    fn call(_ _scope: ServiceScope, _ _request: R) throws -> AsyncThrowingStream<R.Element, any Error> {
+        fatalError("a StreamHandling of no handler")
+    }
+}
+
+@immutable
+final class StreamHandledBy<H: StreamRequestHandler>: StreamHandling<H.Handled> {
+    let registration: Registration<H>
+
+    init(_ registration: Registration<H>) {
+        self.registration = registration
+        super.init()
     }
 
-    static fn of<H: StreamRequestHandler>(_ type: H.Type, _ handler: ServiceEntry) -> StreamHandling<H.Handled> {
-        return StreamHandling({ scope, request in try scope.give(type, handler).handle(request) })
+    override fn call(_ scope: ServiceScope, _ request: H.Handled) throws -> AsyncThrowingStream<H.Handled.Element, any Error> {
+        return try scope.give(registration).handle(request)
     }
 }

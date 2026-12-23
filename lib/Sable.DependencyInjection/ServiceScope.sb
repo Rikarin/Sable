@@ -437,15 +437,43 @@ public final class ServiceScope {
     /// time: Sable.Mediator's, which so makes no array of what it calls.
     package fn registrations(_ type: Type) throws(ServiceError) -> ServiceEntry[] => try provider.entries(of: type)
 
+    /// What is registered of a type with no key, to keep and give services of
+    /// without looking it up again.
+    package fn registered<T>(_ type: T.Type) throws(ServiceError) -> Registration<T>[] {
+        var all: Registration<T>[] = []
+        for entry in try registrations(type) {
+            all.append(Registration(entry))
+        }
+
+        return all
+    }
+
+    /// Which provider the scope's is, among those there are.
+    package var providerIdentity: Int {
+        get {
+            return Unmanaged.passUnretained(provider).toOpaque().address
+        }
+    }
+
     /// The registration of a type and a key, to keep and give services of
     /// without looking it up again.
-    package fn registration(_ type: Type, key: any Hashable & Sendable) throws(ServiceError) -> ServiceEntry {
+    package fn registration<T>(_ type: T.Type, key: any Hashable & Sendable) throws(ServiceError) -> Registration<T> {
         let wanted = ServiceKey(type, key: key)
         guard let entry = try provider.entry(wanted) else {
             throw missing(wanted)
         }
 
-        return entry
+        return Registration(entry)
+    }
+
+    /// The registration's service.
+    package fn give<T>(_ registration: Registration<T>) throws(ServiceError) -> T {
+        if registration.isMade {
+            try check(registration.entry)
+            return try registration.entry.build(registration.maker, self)
+        }
+
+        return try give(T.self, registration.entry)
     }
 
     /// The registration's service, as one of the type.
@@ -456,9 +484,11 @@ public final class ServiceScope {
                 return try entry.build(maker, self)
             }
         } else if entry.lifetime == .Singleton {
-            if let cell = entry.cell.typed as? SingletonCell<T> {
-                if let made = cell.get() {
-                    return made
+            if entry.kept == T.self {
+                let made = Int.atomicLoad(entry.singletonPlace, MemoryOrdering.Acquire.code)
+                if made != 0 {
+                    // Safe: a 'T' that the entry's cell keeps there.
+                    return unsafe { RawPtr<T>(address: made).load() }
                 }
             }
         }
@@ -538,7 +568,7 @@ public final class ServiceScope {
             throw .Circular(path: round(entry))
         }
 
-        making.append(Making { entry: entry, next: next, end: end })
+        making.append(Making { of: .passUnretained(entry), next: next, end: end })
         next = entry.firstLink
         end = next + entry.linkCount
     }

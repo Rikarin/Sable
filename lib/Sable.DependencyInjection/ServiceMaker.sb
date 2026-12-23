@@ -32,7 +32,7 @@ final class ServiceMaker {
         self.make = make
         start = none
         typed = TypedMaker(make)
-        cell = { KeptSingleton(SingletonCell<T>()) }
+        cell = { KeptSingleton(of: T.self) }
     }
 }
 
@@ -55,31 +55,58 @@ struct Untyped: Sendable { }
 final class KeptSingleton {
     let whole: SingletonCell<any Any>
 
-    // The SingletonCell<T> of one whose maker says what it makes, else
-    // nothing, and what keeps the singleton there too.
-    let typed: any Sendable
-    let keepTyped: @Sendable (any Any) -> Void
+    // The type its maker says it makes, else Untyped, and the address of
+    // memory of this object's own that holds where the singleton of that type
+    // is: 0 until it is made.
+    let type: Type
+    let place: Int
+
+    // Keeps the singleton as that type too, for as long as this is, and says
+    // where.
+    let keepTyped: @Sendable (any Any) -> Int
 
     init() {
         whole = SingletonCell()
-        typed = Untyped()
-        keepTyped = { _made in }
+        type = Untyped.self
+        place = KeptSingleton.nowhere()
+        keepTyped = { _made in 0 }
     }
 
-    init<T>(_ cell: SingletonCell<T>) {
+    init<T>(of type: T.Type) {
         whole = SingletonCell()
-        typed = cell
+        self.type = type
+        place = KeptSingleton.nowhere()
+        let cell = SingletonCell<T>()
         keepTyped = { made in
-            if let made = made as? T {
-                _ = cell.getOrInit { made }
+            guard let made = made as? T else {
+                return 0
             }
+
+            _ = cell.getOrInit { made }
+            return cell.address
+        }
+    }
+
+    deinit {
+        // Safe: no one else has it, and what is there is an integer.
+        unsafe {
+            RawPtr<Int>(address: place).deallocate()
+        }
+    }
+
+    static fn nowhere() -> Int {
+        // Safe: let go in 'deinit'.
+        return unsafe {
+            let place = RawPtr<Int>.allocate(count: 1)
+            place.initialize(to: 0)
+            return place.address
         }
     }
 
     // Keeps it, and gives the one kept.
     fn keep(_ made: any Any) -> any Any {
         let kept = whole.getOrInit { made }
-        keepTyped(kept)
+        Int.atomicStore(place, keepTyped(kept), MemoryOrdering.Release.code)
         return kept
     }
 }

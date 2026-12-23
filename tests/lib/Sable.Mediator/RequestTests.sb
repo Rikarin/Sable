@@ -4,6 +4,7 @@ module RequestTests
 // run with
 //     tools/stdlib-coverage.sh Sable.Mediator
 
+import Sable.Concurrency
 import Sable.DependencyInjection
 import Sable.Mediator
 import Sable.Testing
@@ -191,6 +192,37 @@ fn behavioursWrapTheHandlerTheFirstOutermost() async throws {
 
     expect(answer == "pong hi")
     expect(trace.all == ["outer in MediatorSupport.Ping", "inner in MediatorSupport.Ping", "ping hi", "inner out", "outer out"])
+}
+
+fn ping(_ provider: ServiceProvider, _ text: String) throws -> String {
+    return try Thread.blockOn {
+        try await provider.withAsyncScope { scope in try await scope.resolve(Mediator.self).send(Ping(text)) }
+    }
+}
+
+@test
+fn aScopesOwnBehavioursAreItsOwn() throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Pinger.self)
+    services.addPipelineBehavior(Tracing.self) { scope in Tracing("app", trace: try scope.resolve(Trace.self)) }
+    let provider = try services.build()
+
+    // The handler is asked for by the provider first, and then by a scope
+    // with a behaviour more, and by the provider again.
+    expect(try ping(provider, "one") == "pong one")
+    try provider.withScope(adding: { added in
+        added.addPipelineBehavior(Tracing.self) { scope in Tracing("own", trace: try scope.resolve(Trace.self)) }
+    }) { scope in
+        expect(try ping(scope.provider, "two") == "pong two")
+    }
+
+    expect(try ping(provider, "three") == "pong three")
+    expect(trace.all == [
+        "app in MediatorSupport.Ping", "ping one", "app out",
+        "app in MediatorSupport.Ping", "own in MediatorSupport.Ping", "ping two", "own out", "app out",
+        "app in MediatorSupport.Ping", "ping three", "app out",
+    ])
 }
 
 @test

@@ -120,7 +120,7 @@ extension Binder {
         if sourceClass is NamedTypeSymbol && sourceClass.typeKind == .Class && target is NamedTypeSymbol && target.typeKind == .Class {
             let isUpcast = conversions.classify(sourceClass, target, false) != none
             if !isUpcast && conversions.classify(target, sourceClass, false) == none {
-                return invalidCast(syntax, operand, "'\(sourceClass.toDisplayString())' and '\(target.toDisplayString())' are unrelated classes, so no object is both and the cast can never succeed")
+                return invalidCast(syntax, operand, Binder.unrelatedClasses(sourceClass, target))
             }
 
             // Up the line, nothing needs checking: 'dog as Animal' is an
@@ -444,6 +444,47 @@ extension Binder {
                 ))
             }
         }
+    }
+
+    /// A pattern that no value of its type can match, 'let d as Dog' of a
+    /// Cat: said as 'as?' says it of the same types, and 'is Dog' as 'is'
+    /// does (#1744).
+    fn checkPatternCast(_ syntax: SyntaxNode, _ input: TypeSymbol, _ asked: TypeSyntax, _ target: TypeSymbol, isTest: Bool) {
+        if input.isError || target.isError {
+            return
+        }
+
+        if canBeOneAnother(input, target) {
+            let condition = unmetCondition(input, target)
+            if !condition.isEmpty {
+                diagnosticBag.add(.warning(.WRN_CastAlwaysFails, syntax.span, "'\(input.toDisplayString())' is not \("'\(target.toDisplayString())'".withArticle()), so this pattern never matches\(condition)"))
+            }
+
+            return
+        }
+
+        var source = input
+        if let optional = input as? OptionalTypeSymbol {
+            source = optional.underlyingType
+        }
+
+        if isTest || Binder.isDynamicallyTyped(source) || Binder.isDynamicallyTyped(target) {
+            if !compilation.targetTypes.named(in: asked.node) {
+                diagnosticBag.add(.warning(.WRN_CastAlwaysFails, syntax.span, "no '\(input.toDisplayString())' is ever \("'\(target.toDisplayString())'".withArticle()), so this pattern never matches"))
+            }
+        } else if source.typeKind == .Class && target.typeKind == .Class {
+            error(.ERR_InvalidCast, syntax.span, Binder.unrelatedClasses(source, target))
+        } else if core.isNumeric(source) && core.isNumeric(target) {
+            error(.ERR_InvalidCast, syntax.span, "a pattern's 'as' tests what a value is, and '\(source.toDisplayString())' is always one: match it as it is, and convert it with 'as' or 'unchecked as'")
+        } else if core.isInteger(source) && target.typeKind == .Enum {
+            error(.ERR_InvalidCast, syntax.span, "a pattern's 'as' tests what a value is, and '\(source.toDisplayString())' is never a case of '\(target.toDisplayString())': match what 'as? \(target.toDisplayString())' makes of it")
+        } else {
+            error(.ERR_InvalidCast, syntax.span, "'\(source.toDisplayString())' cannot be cast to '\(target.toDisplayString())', so this pattern never matches")
+        }
+    }
+
+    static fn unrelatedClasses(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
+        return "'\(source.toDisplayString())' and '\(target.toDisplayString())' are unrelated classes, so no object is both and the cast can never succeed"
     }
 
     /// Whether the type of a value, or the one it is asked to be, is another

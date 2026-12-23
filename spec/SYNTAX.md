@@ -2048,6 +2048,10 @@ fits several members (`5` of an `Int | F64`), or none, is an error (S6000): say
 which with a type test, `case let n as Int where n == 5`. A match on a
 `Bool | String` that has `true`, `false` and `is String` is exhaustive.
 
+A type test says what `as?` and `is` say of the same types. `case let d as Dog`
+of a `Cat`, or `case let n as Int` of a `U8`, which no value can match, is
+S3066; `case is Dog` of the `Cat`, S3241.
+
 ### Alternatives that bind
 
 The alternatives of one case, with `|` anywhere a pattern goes or with `,`

@@ -20,10 +20,19 @@ union Http2BodyEvent: Sendable {
     Trailers(HttpHeaders)
 }
 
+/// The events of a request's body, in the order they came.
+@immutable
+final class Http2BodyEvents {
+    let channel = ThrowingChannel<Http2BodyEvent, HttpError>()
+
+    /// Whether the stream was let go of, and what is queued with it.
+    let gone = Atomic<Bool>(false)
+}
+
 /// A stream as the connection keeps it, from its request's HEADERS until
 /// both ends have closed it.
 struct ServerStream {
-    let events: ThrowingChannel<Http2BodyEvent, HttpError>
+    let events: Http2BodyEvents
     let abort: CancellationTokenSource
 
     /// How many more bytes of DATA may be sent on it.
@@ -187,7 +196,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         for (_, stream) in streams {
-            stream.events.close(error: error)
+            stream.events.channel.close(error: error)
             stream.abort.cancel()
         }
 
@@ -446,7 +455,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if let live = stream {
-            live.events.close(error: .Protocol(code, "the stream was reset"))
+            live.events.channel.close(error: .Protocol(code, "the stream was reset"))
             live.abort.cancel()
             await creditUnread(live)
         }
@@ -519,11 +528,11 @@ final class Http2ServerConnection: ServerConnection {
             // of the windows for long: there may be any number, and none is
             // kept.
             if end || !data.isEmpty {
-                stream.events.trySend(.Data(data, end))
+                stream.events.channel.trySend(.Data(data, end))
             }
 
             if end {
-                stream.events.close()
+                stream.events.channel.close()
             }
 
             return none
@@ -602,10 +611,13 @@ final class Http2ServerConnection: ServerConnection {
     /// connection, whose window it took: a request's body need not be read,
     /// and what is left of it would shut the window for every other stream
     /// (RFC 9113 §6.9). Once the stream is forgotten nothing more is queued,
-    /// and each frame is taken once, by this or by the body's reader.
+    /// and each frame is taken once, by this or by the body's reader, whose
+    /// next read fails: what this took is missing from the body, though its
+    /// end had come.
     fn creditUnread(_ stream: ServerStream) async {
+        stream.events.gone.store(true)
         var count = 0
-        while let event = stream.events.tryReceive() {
+        while let event = stream.events.channel.tryReceive() {
             if case .Data(let bytes, _) = event {
                 count += bytes.count
             }
@@ -688,9 +700,9 @@ final class Http2ServerConnection: ServerConnection {
             return
         }
 
-        let events = ThrowingChannel<Http2BodyEvent, HttpError>()
+        let events = Http2BodyEvents()
         if end {
-            events.close()
+            events.channel.close()
         }
 
         let abort = CancellationTokenSource()
@@ -749,8 +761,8 @@ final class Http2ServerConnection: ServerConnection {
             return
         }
 
-        stream.events.trySend(.Trailers(fields))
-        stream.events.close()
+        stream.events.channel.trySend(.Trailers(fields))
+        stream.events.channel.close()
     }
 
     /// A request's pseudo-fields and fields, if they are well formed
@@ -834,7 +846,7 @@ final class Http2ServerConnection: ServerConnection {
     }
 
     /// The request answered on its stream, by a task of its own.
-    fn answer(_ id: Int, _ fields: Http2RequestFields, _ events: ThrowingChannel<Http2BodyEvent, HttpError>, _ abort: CancellationTokenSource, _ declared: Int?, _ ended: Bool) async {
+    fn answer(_ id: Int, _ fields: Http2RequestFields, _ events: Http2BodyEvents, _ abort: CancellationTokenSource, _ declared: Int?, _ ended: Bool) async {
         // A tunnel's bytes (an extended CONNECT's: a WebSocket's) are no
         // body of a size, and come when they come.
         let tunnel = fields.connectProtocol != none
@@ -1229,7 +1241,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if let live = stream {
-            live.events.close(error: .Protocol(frame.errorCode, "the client reset the stream"))
+            live.events.channel.close(error: .Protocol(frame.errorCode, "the client reset the stream"))
             live.abort.cancel()
             await creditUnread(live)
         }
@@ -1343,13 +1355,13 @@ struct Http2RequestFields {
 final class Http2RequestStream: AsyncReader {
     let connection: Http2ServerConnection
     let id: Int
-    let events: ThrowingChannel<Http2BodyEvent, HttpError>
+    let events: Http2BodyEvents
     var pending: U8[] = []
     var at: Int = 0
     var ended: Bool
     weak var trailersTo: HttpBody? = none
 
-    init(_ connection: Http2ServerConnection, _ id: Int, _ events: ThrowingChannel<Http2BodyEvent, HttpError>, ended: Bool) {
+    init(_ connection: Http2ServerConnection, _ id: Int, _ events: Http2BodyEvents, ended: Bool) {
         self.connection = connection
         self.id = id
         self.events = events
@@ -1397,7 +1409,7 @@ final class Http2RequestStream: AsyncReader {
 
             var event: Http2BodyEvent? = none
             do {
-                event = try await events.receive()
+                event = try await events.channel.receive()
             } catch {
                 ended = true
                 throw error.asIoError
@@ -1410,7 +1422,19 @@ final class Http2RequestStream: AsyncReader {
                 }
 
                 ended = true
+                if events.gone.load() {
+                    throw .Disconnected
+                }
+
                 return false
+            }
+
+            if events.gone.load() {
+                if case .Data(let bytes, _) = got {
+                    await connection.credit(none, connectionCount: bytes.count, streamCount: 0)
+                }
+
+                continue
             }
 
             match got {

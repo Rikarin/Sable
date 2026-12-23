@@ -579,6 +579,40 @@ fn aStreamLetGoGivesItsUnreadDataBack(_ how: String) async {
     await running.stop()
 }
 
+// A reset lets go of what is queued of a body, whose end may have come: a
+// handler that reads on is told so, and does not take the part it has for
+// the whole.
+@test
+fn aBodyResetAfterItsEndIsNoWholeOne() async {
+    let gate = Gate()
+    let told = Promise<String, Never>()
+    let running = await start { request in
+        do {
+            let first = try await request.body.read(upTo: 5)
+            await gate.pass()
+            let rest = try await request.body.read(upTo: 100)
+            told.succeed("read \(first.count) and \(rest.count)")
+        } catch {
+            told.succeed("failed")
+        }
+
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "first".utf8Bytes()))
+    await gate.waitedAt()
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: "second".utf8Bytes()))
+    await raw.send(.rstStream(1, .cancel))
+    await raw.send(Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0]))
+    expect(await raw.next(.ping) != none)
+    gate.open()
+    expect(await told.value() == "failed")
+    raw.close()
+    await running.stop()
+}
+
 // RFC 9113 §8.1.1: END_STREAM after fewer bytes than its content-length
 // says would call the body whole.
 @test(arguments: [(100, 5, false), (100_000, 5, false), (100_000, 70_000, false), (100, 5, true), (100_000, 70_000, true)])

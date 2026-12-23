@@ -1,0 +1,321 @@
+module Main
+
+// 'sable refactor' (#1236): a rename and the refactorings the language
+// server offers at a place (#1201), from a command line. What one would
+// change is shown as a diff; it is changed with '--apply'. The edits are
+// the server's own, with its checks: one that would leave the program wrong
+// is refused, with the reason.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.CommandLine
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// What a workspace edit does to one file.
+struct FileEdit {
+    /// Where it is before and after; none for a file made, or deleted.
+    var before: String?
+    var after: String?
+    var old: String
+    var new: String
+}
+
+struct RefactorCommand {
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let what = parsed.value("refactoring") ?? ""
+        let place = parsed.value("place") ?? ""
+        let json = QueryCommand.isJson(parsed)
+        let given = parsed.values("new-name")
+        if what.isEmpty || place.isEmpty || (what == "rename") != (given.count == 1) || (parsed.flag("dry-run") && parsed.flag("apply")) {
+            return ToolCommands.badUsage("refactor")
+        }
+
+        return QueryCommand.asking {
+            let session = try ServerSession(".")
+            let asked = try session.place(place)
+            if what == "list" {
+                return try RefactorCommand.list(session, asked, json)
+            }
+
+            var edit = null()
+            if what == "rename" {
+                edit = try session.ask("textDocument/rename", ServerSession.parameters(asked, [member("newName", text(given[0]))]))
+            } else {
+                let options = try RefactorCommand.options(parsed)
+                edit = try session.ask("sable/refactor", object([
+                    member("uri", text(asked.document.uri)),
+                    member("range", Lsp.range(asked.document.lines.rangeOf(asked.span))),
+                    member("id", text(what)),
+                    member("options", options),
+                ]))
+            }
+
+            let files = try RefactorCommand.files(session, edit)
+            for file in files {
+                RefactorCommand.show(session, file, json)
+            }
+
+            if !parsed.flag("apply") {
+                if !json {
+                    Lines.error("note: nothing is changed yet: '--apply' changes \(files.count == 1 ? "this file" : "these \(files.count) files")")
+                }
+
+                return 0
+            }
+
+            try RefactorCommand.apply(session, files)
+            return 0
+        }
+    }
+
+    /// What a refactoring is told, as 'sable/refactor' takes it.
+    static fn options(_ parsed: ParsedArguments) throws(AskError) -> JsonValue {
+        var members: Member[] = []
+        for name in ["name", "to", "module", "parameters"] {
+            if let value = parsed.value(name) {
+                members.append(member(name, text(name == "to" ? LspWorkspace.fullPath(value) : value)))
+            }
+        }
+
+        // 'new=old' and 'parameter=expression'.
+        for (option, key) in [("renamed", "renames"), ("value", "values")] {
+            var pairs: Member[] = []
+            for each in parsed.values(option) {
+                guard let at = each.firstIndex(of: "=") else {
+                    throw AskError("'--\(option) \(each)' is not '<name>=<\(option == "value" ? "expression" : "old name")>'")
+                }
+
+                pairs.append(member(String(each[each.startIndex..<at]), text(String(each[each.index(after: at)..<each.endIndex]))))
+            }
+
+            if !pairs.isEmpty {
+                members.append(member(key, object(pairs)))
+            }
+        }
+
+        if !parsed.values("method").isEmpty {
+            members.append(member("names", array(parsed.values("method").map { text($0) })))
+        }
+
+        return object(members)
+    }
+
+    /// 'list': the refactorings offered at a place, each by the name the
+    /// command takes, with why one that is for that place cannot be done.
+    static fn list(_ session: ServerSession, _ place: AskedPlace, _ json: Bool) throws(AskError) -> Int {
+        let actions = try session.ask { snapshot in
+            try session.server.refactoringActions(snapshot, place.document, place.span, { _ in true })
+        }
+
+        for action in actions {
+            let data = Lsp.get(action, "data") ?? Lsp.items(Lsp.get(Lsp.get(action, "command"), "arguments")).first
+            let id = Lsp.string(data, "id") ?? Refactoring.idOf(Lsp.string(action, "kind") ?? "")
+            let title = Lsp.string(action, "title") ?? ""
+            let reason = Lsp.string(Lsp.get(action, "disabled"), "reason")
+            if json {
+                let line = JsonLine()
+                line.string("type", "refactoring")
+                line.string("id", id)
+                line.string("title", title)
+                line.string("kind", Lsp.string(action, "kind") ?? "")
+                if let known = reason {
+                    line.string("refused", known)
+                } else {
+                    line.null("refused")
+                }
+
+                Lines.out(line.build())
+            } else {
+                Lines.out("\(BuildTimings.pad(id, 22)) \(title)" + (reason.map { ": refused, as \($0)" } ?? ""))
+            }
+        }
+
+        return 0
+    }
+
+    /// A workspace edit as what it does to each file, in the order it names
+    /// them.
+    static fn files(_ session: ServerSession, _ edit: JsonValue) throws(AskError) -> FileEdit[] {
+        var files: FileEdit[] = []
+        let at = { (uri: String) in
+            let path = LspWorkspace.fullPath(LspWorkspace.pathOf(uri) ?? uri)
+            if let known = files.firstIndex(where: { $0.after == path }) {
+                return known
+            }
+
+            let text = session.snapshot.find(uri)?.text ?? ""
+            files.append(FileEdit(before: path, after: path, old: text, new: text))
+            return files.count - 1
+        }
+
+        for (uri, edits) in membersOf(Lsp.get(edit, "changes") ?? object([])).map({ (uri: $0.key, edits: $0.value) }) {
+            let index = at(uri)
+            files[index].new = RefactorCommand.edited(files[index].new, Lsp.items(edits))
+        }
+
+        for step in Lsp.items(Lsp.get(edit, "documentChanges")) {
+            let kind = Lsp.string(step, "kind")
+            if kind == "create" {
+                files.append(FileEdit(before: none, after: LspWorkspace.fullPath(LspWorkspace.pathOf(Lsp.string(step, "uri") ?? "") ?? ""), old: "", new: ""))
+            } else if kind == "rename" {
+                let index = at(Lsp.string(step, "oldUri") ?? "")
+                files[index].after = LspWorkspace.fullPath(LspWorkspace.pathOf(Lsp.string(step, "newUri") ?? "") ?? "")
+            } else if kind == "delete" {
+                let index = at(Lsp.string(step, "uri") ?? "")
+                files[index].after = none
+                files[index].new = ""
+            } else {
+                let index = at(Lsp.string(Lsp.get(step, "textDocument"), "uri") ?? "")
+                files[index].new = RefactorCommand.edited(files[index].new, Lsp.items(Lsp.get(step, "edits")))
+            }
+        }
+
+        return files.filter { $0.before != $0.after || $0.old != $0.new }
+    }
+
+    /// A text with the protocol's edits of it made.
+    static fn edited(_ text: String, _ edits: JsonValue[]) -> String {
+        let lines = LineIndex(text)
+        var changes: TextChange[] = []
+        for edit in edits {
+            let range = Lsp.readRange(Lsp.get(edit, "range"))
+            changes.append(TextChange(TextSpan(from: lines.offsetOf(range.start), to: lines.offsetOf(range.end)), Lsp.string(edit, "newText") ?? ""))
+        }
+
+        changes.sort(by: { $0.span.start < $1.span.start })
+        return TextChange.apply(changes, to: text)
+    }
+
+    /// Shows what a file becomes: a unified diff, its files named from the
+    /// workspace's directory, as 'git apply' takes it there.
+    static fn show(_ session: ServerSession, _ file: FileEdit, _ json: Bool) {
+        let before = file.before.map { json ? session.shown($0) : session.named($0) }
+        let after = file.after.map { json ? session.shown($0) : session.named($0) }
+        let hunks = RefactorCommand.diff(file.old, file.new)
+        if json {
+            let line = JsonLine()
+            line.string("type", "edit")
+            for (key, value) in [("file", before), ("newFile", after)] {
+                if let known = value {
+                    line.string(key, known)
+                } else {
+                    line.null(key)
+                }
+            }
+
+            line.string("diff", hunks.map { $0 + "\n" }.joined(separator: ""))
+            Lines.out(line.build())
+            return
+        }
+
+        if let from = before, let to = after, from != to {
+            Lines.out("rename from \(from)")
+            Lines.out("rename to \(to)")
+        }
+
+        if hunks.isEmpty {
+            return
+        }
+
+        Lines.out("--- \(before.map { "a/" + $0 } ?? "/dev/null")")
+        Lines.out("+++ \(after.map { "b/" + $0 } ?? "/dev/null")")
+        for line in hunks {
+            Lines.out(line)
+        }
+    }
+
+    /// The hunks of a unified diff, three lines around each change.
+    static fn diff(_ old: String, _ new: String) -> String[] {
+        let a = LineDifference.lines(old)
+        let b = LineDifference.lines(new)
+        let runs = LineDifference.between(a, b)
+        var written: String[] = []
+        let line = { (mark: String, text: String) in
+            if text.hasSuffix("\n") {
+                written.append(mark + String(text.dropLast(1)))
+            } else {
+                written.append(mark + text)
+                written.append("\\ No newline at end of file")
+            }
+        }
+
+        var i = 0
+        while i < runs.count {
+            // Runs whose lines around them touch are one hunk.
+            var last = i
+            while last + 1 < runs.count && runs[last + 1].old.lowerBound - runs[last].old.upperBound <= 6 {
+                last += 1
+            }
+
+            let from = (runs[i].old.lowerBound - 3).max(other: 0)
+            let to = (runs[last].old.upperBound + 3).min(other: a.count)
+            let newFrom = runs[i].new.lowerBound - (runs[i].old.lowerBound - from)
+            let newTo = runs[last].new.upperBound + (to - runs[last].old.upperBound)
+            let oldCount = to - from
+            let newCount = newTo - newFrom
+            written.append("@@ -\(oldCount == 0 ? from : from + 1),\(oldCount) +\(newCount == 0 ? newFrom : newFrom + 1),\(newCount) @@")
+            var at = from
+            for run in runs[i...last] {
+                for each in a[at..<run.old.lowerBound] {
+                    line(" ", each)
+                }
+
+                for each in a[run.old] {
+                    line("-", each)
+                }
+
+                for each in b[run.new] {
+                    line("+", each)
+                }
+
+                at = run.old.upperBound
+            }
+
+            for each in a[at..<to] {
+                line(" ", each)
+            }
+
+            i = last + 1
+        }
+
+        return written
+    }
+
+    /// Writes the files: those that are made first, so that nothing is gone
+    /// before what it goes to is there.
+    static fn apply(_ session: ServerSession, _ files: FileEdit[]) throws(AskError) {
+        for file in files {
+            // What is on disk is still what was read.
+            if let path = file.before, (try? File.read(path)) != file.old {
+                throw AskError("\(session.shown(path)) has changed since it was read; nothing is changed")
+            }
+
+            if let path = file.after, path != file.before, File.exists(path) {
+                throw AskError("there is a \(session.shown(path)) already; nothing is changed")
+            }
+        }
+
+        do {
+            for file in files {
+                if let path = file.after {
+                    if path != file.before {
+                        try Directory.create(Path.directory(path), recursive: true)
+                    }
+
+                    try File.write(path, file.new)
+                }
+            }
+
+            for file in files {
+                if let path = file.before, path != file.after {
+                    try File.remove(path)
+                }
+            }
+        } catch {
+            throw AskError("cannot write the files: \(error)")
+        }
+    }
+}

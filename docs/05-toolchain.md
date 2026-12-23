@@ -17,7 +17,7 @@ sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  r
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise, --status, --clean
-sable check [--deny-warnings]      type-check and lint, no codegen (fast)
+sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
@@ -37,6 +37,8 @@ sable cache <list|prune|clean|warm> the package and build cache: list, collect, 
 sable registry <serve|token>       run a network registry, issue its tokens
 sable clean                        remove the target directory
 sable bindgen <header.h>           generate .sbi from a C header
+sable query <what> <place>         where a name is declared, used, called; what is there (below)
+sable refactor <what> <place>      rename, or refactor, across the workspace; a diff, or --apply (below)
 sable repl                         interactive, backed by the const evaluator
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
@@ -84,6 +86,75 @@ to the program. Any program may be run so: `SABLE_LINE_BUFFERED` (set to
 anything but `0`) is the runtime's, and `Console.flush()` writes what is
 held back where it is not set.
 
+**Asking about code** (#1236). `sable query` and `sable refactor` are the
+language server's answers (docs/04) from a command line, for scripts and
+coding agents: each loads the package, or the whole workspace, that the
+current directory is in, asks the handlers an editor's requests reach, and
+ends. Nothing need be built, nothing is left running, and the same code gives
+the same answer.
+
+```
+sable query definition src/main.sb:7:17     where what is named there is declared
+sable query usages Shapes.Shape.area        every use, in dependent members too
+sable query symbols [pattern] [--file f]    declarations, by the letters of their names
+sable query type src/main.sb:7:17           its type or signature, and its documentation
+sable query callers total                   each call, and the function it is in
+sable query implementations Shape           what conforms to it, or derives from it
+sable query overrides Shape.area            what overrides it, or meets it
+sable refactor rename Shape.area surface    a diff of every edit; --apply makes them
+sable refactor list src/main.sb:7:17        the refactorings there, and why one cannot be
+sable refactor extract-local src/main.sb:7:11-7:30 --apply
+sable check --json                          diagnostics, with the edits that fix them
+```
+
+A place is `file:line:column` as a diagnostic gives it (from 1, columns in
+UTF-16 units), a selection `file:line:column-line:column`, or a declaration's
+name with as much before it as tells it apart. A query of a name that
+overloads share is of all of them; a refactoring's has to be of one, and says
+the places there are. An answer is a line `file:line:column: <source line>`,
+the file from the current directory, in the order of files and lines; with
+`--json` (or `--message-format json`) an object to a line. A question with no
+answer says so on standard error and exits 0; one that cannot be asked (no
+such name, file or place) exits 1. The uses and callers of a method are also
+those of what it is bound to by name: a protocol's requirement, what meets
+it, an override.
+
+`sable refactor` changes nothing without `--apply`: it shows a unified diff,
+as `git apply` takes it. The edits are checked before they are shown, as the
+server's are (the diff names files from the workspace's directory), and one that would leave the program wrong, or meaning something
+else, is refused with the reason. Files that changed on disk meanwhile are not
+written over.
+
+*For a coding agent*, in place of what it would do with text:
+
+| To | Instead of | Call |
+|---|---|---|
+| find where a name is declared | `grep "fn area"` | `sable query definition <file:line:column>`, or `sable query symbols area` |
+| find what uses it | `grep area`, which finds other `area`s and comments | `sable query usages Shape.area` |
+| see what a file or a package has | reading the file | `sable query symbols --file src/shapes.sb` |
+| know an expression's type | guessing, or a build with an error in it | `sable query type <file:line:column>` |
+| see what a change reaches | `grep "area("` | `sable query callers`, `implementations`, `overrides` |
+| rename, move, change a signature | an edit of each file, then a build | `sable refactor <what> … --apply` |
+| find and fix errors | reading a build's text | `sable check --json`, whose `fixes` are edits |
+
+The snippet for a project's `AGENTS.md`:
+
+```markdown
+## Finding and changing Sable code
+
+- `sable query usages Type.member` lists every use of a declaration, and
+  `definition`, `type`, `callers`, `implementations` and `overrides` answer
+  the same way, by a name or by `file:line:column`. Use them rather than
+  grep: they tell apart things of one name, and see through imports.
+- `sable query symbols --file <file>` outlines a file; `sable query symbols
+  <letters>` finds a declaration.
+- Rename with `sable refactor rename <name> <new name>` (a diff), then the
+  same with `--apply`. `sable refactor list <file:line:column>` says what
+  else there is at a place. A refusal says why: do not make the edit by hand.
+- After a change, `sable check --json`: each diagnostic has its range and,
+  under `fixes`, the edits that answer it.
+```
+
 **JSON messages** (#1176). With `--message-format json`, every line a
 command writes on standard output is one JSON object (or, for a command
 given `--json` whose answer is one document, that document on one line:
@@ -113,6 +184,11 @@ given another meaning is, and is said in the release's notes. The types:
 | `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `llvmAr`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
 | `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `directory` |
+| `location` | `query` | `caller` (of `callers`: the function's qualified name), `file`, `line`, `column`, `endLine`, `endColumn`, `text` (the source line) |
+| `symbol` | `query symbols` | `kind` (`function`, `struct`…), `name` (qualified), the place as `location`'s, `text` (the declaration's head) |
+| `description` | `query type` | `file`, `line`, `column` (what was asked), `signature`, `in` (the type or module that has it), `documentation` |
+| `refactoring` | `refactor list` | `id` (what `sable refactor` takes), `title`, `kind` (the protocol's), `refused` (why it cannot be done here, or null) |
+| `edit` | `refactor` | `file` (null for one made), `newFile` (null for one deleted), `diff` (its hunks) |
 | `lint` | `lint --list` | `name`, `level` (the default), `code`, `description` |
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |

@@ -98,6 +98,9 @@ struct CTypes {
 
     /// A struct as the address of a copy the caller makes.
     static let copy: CType = CType(.Indirect, .pointer, [.NoUndefined])
+
+    /// How clang returns an '__int128' on Windows' x64: in xmm0.
+    static let wideResult: CType = CType(.Direct, .vector(2, .i64))
     static let zeroExtended: LlvmAttribute[] = [.ZeroExtended]
     static let signExtended: LlvmAttribute[] = [.SignExtended]
 
@@ -172,7 +175,7 @@ extension LlvmEmitter {
                 // Where one register is left of the two an I128 needs, it goes
                 // whole on the stack, as LLVM places it, and the one stays
                 // free for what comes after (#1311).
-                let wanted = SilType.integerInfo(parameters[i])?.bits == 128 ? 2 : 1
+                let wanted = LlvmEmitter.isWide(parameters[i]) ? 2 : 1
                 if wanted <= integers {
                     integers -= wanted
                 }
@@ -189,6 +192,10 @@ extension LlvmEmitter {
         guard let structure = type as? StructType else {
             if let bits = LlvmEmitter.maskBits(type) {
                 return CType(.Direct, .integer(bits), LlvmEmitter.extensionOf(type))
+            }
+
+            if isWin64 && LlvmEmitter.isWide(type) {
+                return CTypes.copy
             }
 
             return CType(.Direct, LlvmEmitter.llvmType(type), LlvmEmitter.extensionOf(type))
@@ -232,6 +239,10 @@ extension LlvmEmitter {
     /// How C returns a value of the type: none when through memory the caller gives ('sret').
     fn cResult(_ type: SilType) -> CType? {
         guard let structure = type as? StructType else {
+            if isWin64 && LlvmEmitter.isWide(type) {
+                return CTypes.wideResult
+            }
+
             return CType(.Direct, LlvmEmitter.llvmType(type), LlvmEmitter.extensionOf(type))
         }
 
@@ -298,6 +309,12 @@ extension LlvmEmitter {
             attributes: LlvmAttributes(result: given?.attributes ?? [], parameters: attributes)
         )
     }
+
+    /// C's '__int128', an I128 or a U128. It takes a register pair, or two
+    /// words of the stack, everywhere but in Microsoft's x64 convention: there
+    /// it is through a pointer to a copy, as a struct of its size is, and
+    /// returned in xmm0, as clang has it.
+    static fn isWide(_ type: SilType) -> Bool => SilType.integerInfo(type)?.bits == 128
 
     /// A C pointer: a 'RawPtr', or a struct of one field that is one.
     static fn isPointer(_ structure: StructType) -> Bool {
@@ -662,6 +679,8 @@ extension LlvmEmitter {
             }
 
             made = body.load(resultType, slot, as: .Given(unfrozen))
+        } else if isWin64 && LlvmEmitter.isWide(type.result) {
+            made = body.convert(.Bits, made, to: resultType, as: .Given("r.wide"))
         }
 
         body.returns(freezes ? body.freeze(made, as: .Given("r")) : made)
@@ -852,7 +871,7 @@ extension LlvmEmitter {
             let slot = placed ? passed[0] : LlvmEmitter.spill(body, "r.s", type.result, made)
             body.returns(body.load(c.returned, slot, as: .Given("c")))
         } else {
-            body.returns(made)
+            body.returns(isWin64 && LlvmEmitter.isWide(type.result) ? body.convert(.Bits, made, to: c.returned, as: .Given("c")) : made)
         }
     }
 

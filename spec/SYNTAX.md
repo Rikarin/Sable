@@ -3624,7 +3624,8 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
 body (S3223). What crosses is passed by value and must be something C has the
-same way — an integer type, `F32`, `F64`, `Bool`, a `RawPtr`, a `@flags`
+same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,
+`F64`, `Bool`, a `RawPtr`, a `@flags`
 enum (the integer it is), or a struct of those, which is passed as the
 platform's C passes the struct of the same fields (S3224). An inline array
 in a struct (C's `float color[4]`, `CFloat[4]`) is C's array there, and is

@@ -1,0 +1,99 @@
+// What an editor's debugger asks of the lldb plugin (docs/04 "Debugging, as
+// implemented", "For an editor's debugger"): where an error is thrown (#1186),
+// the standard library's files (#1188), the callers of an async function
+// (#1187), and expressions and breakpoints' conditions in Sable (#1174).
+// Through lldb's command line, and at the end through lldb-dap.
+//=== a-breakpoint-on-one-name-stops-at-every-throw
+//@ run: debug {file} --batch -o "b sable_will_throw" -o run -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c' -o 'frame variable' -o 'bt 2' -o 'c'
+//@ requires: lldb:python
+//@ stderr: grep -o Traceback.*
+//@ view: grep -o \(Thrown\.\w+(?: \*)?\) error = [^{\n]*?(?= \{|\n|0x)|(?<=`)Thrown\.[^\n]*?\.sb:\d+|exited with status = 0|Traceback
+// Each 'throw' of a build with debug information first calls a runtime
+// function that does nothing, with the error: a typed throw, one of 'any
+// Error', of a value of no bytes (a pointer to it), in a generic function, in
+// an async one. The frame above is the line that throws, and 'error' what it
+// throws. An error a 'try' passes on ('typed' through 'untyped') stops once.
+module Thrown
+
+struct Refused: Error {
+    var code: Int
+    var why: String
+}
+
+enum Broken: Error { Cable, Plug }
+
+@immutable
+final class Lost: Error {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+}
+
+struct Nothing: Error {}
+
+fn typed(_ n: Int) throws(Refused) -> Int {
+    if n > 1 {
+        throw Refused { code: n, why: "too many" }
+    }
+    return n
+}
+
+fn plug() throws(Broken) {
+    throw Broken.Plug
+}
+
+fn untyped(_ n: Int) throws -> Int {
+    if n == 0 {
+        throw Lost("ring")
+    }
+    if n == 1 {
+        throw Nothing {}
+    }
+    return try typed(n)
+}
+
+fn over<T: Error>(_ error: T) throws {
+    throw error
+}
+
+fn waits() async throws {
+    await Task.yield()
+    throw Refused { code: 7, why: "async" }
+}
+
+@main
+fn main() async {
+    do {
+        try plug()
+    } catch {
+        print("plug \(error)")
+    }
+    for i in 0..<3 {
+        do {
+            _ = try untyped(i)
+        } catch {
+            print(i)
+        }
+    }
+    do {
+        try over(Broken.Cable)
+    } catch {
+        print("over")
+    }
+    do {
+        try await waits()
+    } catch {
+        print("waits")
+    }
+}
+//=== only-a-build-with-debug-information-calls-it
+//@ steps
+//@ source: a-breakpoint-on-one-name-stops-at-every-throw
+// Another build's code has no call of 'sable_will_throw'.
+sable build a-breakpoint-on-one-name-stops-at-every-throw.sb --emit llvm-ir -o plain.ll | -
+file plain.ll | grep -o call void @sable_will_throw
+sable build a-breakpoint-on-one-name-stops-at-every-throw.sb -O2 --emit llvm-ir -o release.ll | -
+file release.ll | grep -o call void @sable_will_throw
+sable build a-breakpoint-on-one-name-stops-at-every-throw.sb -g --emit llvm-ir -o debug.ll | -
+file debug.ll | grep -o call void @sable_will_throw

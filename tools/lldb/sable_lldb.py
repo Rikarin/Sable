@@ -41,7 +41,9 @@ in a suffix saying what kind of thing it is:
 It also replaces two commands: 'b Demo.describe' stops in every instance of
 a generic function ('Demo.describe<Int>', 'Demo.describe<T>'), and 'p' reads
 an expression in Sable's syntax (variables, fields, subscripts, arithmetic),
-handing what it cannot read to lldb's own.
+handing what it cannot read to lldb's own. At a breakpoint on
+'sable_will_throw', where each 'throw' of a build with debug information
+stops, 'error' is what is thrown.
 
 The formatters match those names by regular expression, so they work with
 any lldb that runs Python (no recognizer functions needed), and they read
@@ -1901,6 +1903,9 @@ def _register(debugger, module):
     run("command script add -o -f %s.expression_command sable-expr" % module)
     run("command alias p sable-expr")
 
+    # 'b sable_will_throw' stops at every 'throw', where 'error' is what it throws.
+    run("frame recognizer add -l %s.ThrowRecognizer -f false -x -s .* -n ^sable_will_throw$" % module)
+
     # A function is found by its Sable name, 'b Demo.Point.length', which is
     # its whole DWARF name. With no language given, an lldb may read the name
     # as Swift's or C++'s would be and look up only what follows the last dot
@@ -2339,6 +2344,49 @@ def expression_command(debugger, command, result, internal_dict):
         result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
     except SableExpressionError as error:
         result.SetError("error: %s" % error)
+
+
+# ---------------------------------------------------------------------------
+# Thrown errors (#1186)
+# ---------------------------------------------------------------------------
+
+class ThrowRecognizer(object):
+    """The error a 'throw' is about to throw, as the argument 'error' of the runtime function each calls first, sable_will_throw(address, metadata)."""
+
+    # The registers of the first two arguments, by the target.
+    REGISTERS = {("x86_64", True): ("rcx", "rdx"), ("x86_64", False): ("rdi", "rsi"), ("aarch64", True): ("x0", "x1"), ("aarch64", False): ("x0", "x1")}
+
+    def get_recognized_arguments(self, frame):
+        value = thrown_error(frame)
+        return [value] if value is not None else []
+
+
+def thrown_error(frame):
+    """What is thrown, in a frame of sable_will_throw's: a value named 'error'; None where it is not known."""
+    triple = frame.GetThread().GetProcess().GetTarget().GetTriple() or ""
+    machine = triple.split("-")[0].replace("arm64", "aarch64")
+    registers = ThrowRecognizer.REGISTERS.get((machine, "windows" in triple))
+    if registers is None:
+        return None
+    # Past the scalar's provider, through which lldb 23 gives a register another number.
+    address, metadata = [_raw(frame.FindRegister(name)) for name in registers]
+    info = _type_info(address.GetProcess(), metadata.GetValueAsUnsigned(0))
+    if info is None or not _readable(address.GetProcess(), address.GetValueAsUnsigned(0), info.size):
+        return None
+    target = address.GetTarget()
+    sbtype = _find_type(target, info.name)
+    # lldb keeps of a recognizer's value what is in the program's memory
+    # alone, and so nothing of a $dynamic, which this would make.
+    if sbtype is None or sbtype.GetByteSize() != info.size:
+        return None
+    if info.size == 0:
+        # It makes no value of no bytes: where one would be.
+        data = lldb.SBData.CreateDataFromUInt64Array(target.GetByteOrder(), target.GetAddressByteSize(), [address.GetValueAsUnsigned(0)])
+        return address.CreateValueFromData("error", data, sbtype.GetPointerType())
+    value = address.CreateValueFromAddress("error", address.GetValueAsUnsigned(0), sbtype)
+    # 'any Error': what it holds.
+    held = _existential_value(value)[1] if info.kind == EXISTENTIAL else None
+    return held.Clone("error") if held is not None and not _is_dynamic(held) else value
 
 
 def __lldb_init_module(debugger, internal_dict):

@@ -3586,6 +3586,18 @@ x64 container on an arm64 Mac, where lldb 21 launches the program but it
 stops at once with SIGILL. There only the DWARF check runs, with
 `llvm-dwarfdump-21 --verify`; the formatters are verified on macOS.
 
+*Where an error is thrown* (#1186). A build with debug information calls a
+runtime function that does nothing, `sable_will_throw`, at each `throw`, with
+where the error is and its type's metadata: a breakpoint by that name (`b
+sable_will_throw`, a debug adapter's function breakpoint) stops at every
+one, the line that throws the frame above. There the plugin gives the
+runtime's frame an argument, `error`, what is thrown (`frame variable error`,), and gdb's plugin has
+`p $_sable_thrown()`. An error a `try` passes on is not thrown again, so it
+stops once. A `throw` in the standard library stops where that code was
+compiled with debug information too. A build with none has no such call: SilGen
+lowers it (`will_throw`) only where the module is `debugged`. It costs a
+throw a call and a few instructions, and no allocation.
+
 A union case whose payload fields are named (`EnumType.PayloadLabels`) has a
 payload described as a struct of them, `U.Case$case`, laid out as the tuple
 is, which the plugin shows as the case's fields.

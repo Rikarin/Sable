@@ -122,6 +122,8 @@ internal  // visible within the module  — DEFAULT
 private   // visible within the enclosing declaration (and its extensions in-module)
 ```
 
+One before `extension` is what each member that has none of its own is (§11).
+
 Inheritance/override control, Swift-style:
 
 ```sable
@@ -1285,6 +1287,20 @@ does (S3028); a class's may add a `convenience init`, which hands the work to
 one of the class's by `self.init(…)` (S3141), is not inherited, and no other
 (S3030). An extension of every growable array of a kind may add initialisers
 too (below). A protocol's may not: a static function does what one would.
+
+An access modifier before `extension` is the access level of its members that
+write none, nested types among them, and says nothing else: `public extension`
+gives public members, `private extension` ones for the type and its extensions
+in the module alone. A member's own modifier is the member's, wider or
+narrower. Without one a member is `internal`, as any declaration is; a
+conformance the extension gives has no access level of its own.
+
+```sable
+public extension Shape {
+    fn hand() -> Int => 1            // public
+    private fn finger() -> Int => 2  // private
+}
+```
 
 An extension of a class **in the class's own module, without a `where`
 clause** or type arguments (below), is as the class's body: its methods,

@@ -1195,9 +1195,10 @@ allocations stay as they are; reuse across frames would be its own change.
       `benchmarks/programs/orders` builds a million of them with 2,000
       allocations, all in the thousand that go out as bytes and back
 - [x] Round-trip `Bytes.of` / `fromBytes` survives a 10M-case fuzzer with no
-      memory-safety failure on corrupt input — `tools/fuzz/run.sh` builds
+      memory-safety failure on corrupt input — `tools/fuzz/run.sh`, whose
+      place `sable fuzz` has taken (`Fuzz.fromBytes`, nightly), built
       `tools/fuzz/inline_layout.sb` with AddressSanitizer and
-      UndefinedBehaviorSanitizer over the runtime and feeds `fromBytes`
+      UndefinedBehaviorSanitizer over the runtime and fed `fromBytes`
       ten million mutations of valid orders and trees (with relative links,
       cycles among them): about 990,000 are accepted, each walked entirely,
       every reference followed, and written back byte for byte; the rest

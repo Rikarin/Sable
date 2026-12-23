@@ -1370,7 +1370,8 @@ The last C# release is 0.9.3. Then:
      libFuzzer on the C# assemblies), `tools/fuzz/overnight.sh` (the
      C# fuzz tests) and `tools/fuzz/common.sh` (what the two shared): dropped until the compiler's fuzzers are `@fuzz`
      targets (below); `tools/fuzz/run.sh` (the runtime's `fromBytes` under
-     sanitizers, built by `sable`) stays.
+     sanitizers, built by `sable`) stayed until `sable fuzz` did
+     all it did.
    - [x] `tools/ci/codegen-shard.sh`, `codegen-weights.txt` and
      `codegen-weights.py` (the CodeGen project's shards): replaced by
      `tools/compiler-tests.py --shard` and `compiler-test-weights.txt`.

@@ -341,6 +341,25 @@ static void library_close(void *library);
 // (a symbol of its own). False where that cannot be said (#243).
 static bool library_bounds(void *library, const void *inside, uintptr_t *low, uintptr_t *high);
 
+// ---- A session's process (session.c); not on WASI -------------------------------
+
+// Standard input kept as a descriptor of its own, which is what is asked of
+// the session, and standard input itself made the terminal, or empty; an
+// interrupt from the terminal, which is for the session's compiler to answer,
+// does nothing from now on. Below 0 where it cannot be.
+static int session_input(bool terminal);
+// What there is to read of it, at least a byte; 0 at its end or a failure.
+static int64_t session_read(int input, char *bytes, size_t size);
+// An entry's function that an address is in: its name and where it starts.
+// False where it is in none.
+#if !defined(__wasi__)
+static bool session_symbol(const void *at, const char **symbol, const void **start);
+// Where the program or library an address is in begins, or NULL.
+static const void *image_of(const void *at);
+#endif
+// The lowest address of the stack this thread may use, or 0.
+static uintptr_t stack_floor(void);
+
 // ---- The I/O reactor -------------------------------------------------------
 
 // Where the executor's parked thread waits (tasks.c): for a socket to be

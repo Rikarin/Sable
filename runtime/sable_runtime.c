@@ -127,6 +127,7 @@ static void coverage_write(void) {}
 #include "foreign.c"
 #include "plugins.c"
 #include "parallel.c"
+#include "session.c"
 #include "audio.c"
 #endif
 #include "diagnostics.c"
@@ -208,6 +209,12 @@ static void reactor_ready(void *key, int events) {
 
 static void io_event(int64_t handle) {
     (void)handle;
+}
+
+// No session loads an image whose functions a trap would name.
+static bool session_symbol(const void *at, const char **symbol, const void **start) {
+    (void)at, (void)symbol, (void)start;
+    return false;
 }
 #endif
 

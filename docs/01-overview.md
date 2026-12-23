@@ -14,7 +14,7 @@ It is explicitly *not* trying to be:
 - A Rust replacement. Rust's affine-by-default model buys guarantees Sable
   trades away in exchange for ergonomics.
 - A scripting language. No interpreter in the shipping story (though the
-  compiler hosts one for `const` evaluation and the REPL).
+  compiler hosts one for `const` evaluation).
 
 ## 1.2 The six pillars
 

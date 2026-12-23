@@ -471,9 +471,17 @@ void sable_thread_block_done(int64_t handle) {
     block_release(block);
 }
 
+// The wait of a session's entry, which can be ended (session.c).
+static void session_blocks(TaskBlock *block);
+static void session_unblocked(void);
+
 void sable_thread_block_wait(int64_t handle) {
     TaskBlock *block = (TaskBlock *)(intptr_t)handle;
-    if (block->main) {
+    if (block->main && session_serving) {
+        session_blocks(block);
+        main_loop(NULL, &block->done);
+        session_unblocked();
+    } else if (block->main) {
         main_loop(NULL, &block->done);
     } else {
         mutex_lock(&block->lock);

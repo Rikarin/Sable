@@ -129,6 +129,12 @@ struct BuildSettings {
     /// of a hot program, a plugin or a patch (#726).
     var printsIr: Bool = false
 
+    /// The program a session's entries run in ('sable repl',
+    /// Repl/SessionBuild.sb): built as any other is, of the same units,
+    /// then linked with a table of their symbols, and what an entry is
+    /// compiled against left here.
+    var session: SessionParts? = none
+
     /// Built without reflection (docs/06 §6.1).
     var denyReflection: Bool = false
 
@@ -874,7 +880,7 @@ struct IncrementalBuild {
             return fields
         }
 
-        if let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
+        if settings.session == none, let kept = IncrementalBuild.isFresh(record, buildKey, executable) {
             if steps.isShown {
                 steps.looked(CacheLookup(packageName: programName, unit: "", described: described, hit: true, key: buildKey))
             }
@@ -2269,6 +2275,16 @@ struct IncrementalBuild {
             linked.append(object)
         }
 
+        if let parts = settings.session {
+            let (made, object) = parts.symbolsObject(units, settings, cache, objects)
+            if !made.succeeded {
+                linking.end(timings, "link")
+                return .failed(["internal error: the table of the session's symbols did not compile:\n\(made.output)"])
+            }
+
+            linked.append(object)
+        }
+
         // What registers the units' describers, where a unit may ask for one.
         let describers = IncrementalBuild.describersObject(units, settings, objects)
         if let (made, object) = describers {
@@ -2331,7 +2347,14 @@ struct IncrementalBuild {
 
         timings?.count("kept dependencies' files parsed", by: keptParsed)
         started = BuildTimings.start(timings)
-        IncrementalBuild.collect(objects, units)
+        // A session's program is not the package's, whose build's objects stay.
+        if let parts = settings.session {
+            standard.cached = true
+            parts.take(own, standard, sources, library, settings)
+        } else {
+            IncrementalBuild.collect(objects, units)
+        }
+
         IncrementalBuild.collectInterfaces(interfaces, interfaceFiles)
         if let context = partsContext {
             var partsUsed: String[] = []
@@ -2405,9 +2428,9 @@ struct IncrementalBuild {
     /// outcome of a build that has no whole program to compile.
     static fn fallBack(_ reason: String, _ said: String, _ sources: ProgramSources, _ settings: BuildSettings, _ executable: String, _ cache: BuildCache, _ timings: BuildTimings?, _ progress: ProgramPlan) -> BuildOutcome {
         let detail = said.isEmpty ? reason : "\(reason):\n\(said.trimmedEnd())"
-        // A plugin is made of units, or not at all; and so is the IR of
-        // the unit asked for.
-        if settings.plugin {
+        // A plugin is made of units, or not at all, and so are a session's
+        // program and the IR of the unit asked for.
+        if settings.plugin || settings.session != none {
             return .failed([detail])
         }
 
@@ -2943,7 +2966,7 @@ struct IncrementalBuild {
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[], _ library: Bool, _ settings: BuildSettings,
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[] = [], named: NamedInstances[] = [],
         written: ProgramSources? = none,
-        leads: Bool = false, libraries: LibraryInterface[] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false,
+        leads: Bool = false, libraries: LibraryInterface[] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false, session: Bool = false,
         promised: Dictionary<String, String> = [:], parts: UnitPartsContext? = none, split: UnitPartsContext? = none, kept: KeptPlan? = none,
         settles: ((KeptPlan, SilUnitInfo) -> ReachedBody[])? = none
     ) -> LoweredUnit {
@@ -3034,6 +3057,7 @@ struct IncrementalBuild {
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
+        silModule.sessionEntry = session
         // What the next build keeps of an optimised unit's bodies.
         var said = whole?.said ?? LoweredUnit(none, "", [])
         if let context = split, settings.keepsBodies, whole == none, lowering.isEmpty, silModule.profileSites == none {
@@ -3487,7 +3511,7 @@ struct IncrementalBuild {
     /// it whichever it is.
     static fn describersObject(_ units: BuildUnit[], _ settings: BuildSettings, _ objects: String) -> (result: NativeBuildResult, path: String)? {
         var registrations: String[] = []
-        var describes = settings.native.pluginHostManifest != none || settings.hotManifest != none
+        var describes = settings.native.pluginHostManifest != none || settings.hotManifest != none || settings.session != none
         for unit in units {
             for line in (try? File.readLines(unit.abiPath)) ?? [] {
                 if line.hasPrefix(IncrementalBuild.describesLine) {

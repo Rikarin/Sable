@@ -48,8 +48,8 @@ void sable_plugin_host(const SablePluginSymbol *symbols, int64_t count, const ch
     host_manifest = manifest;
 }
 
-// A runtime function or variable, for a plugin's slot.
-void *sable_plugin_lookup(const char *name) {
+// What the program's table has of a name, or null.
+static void *host_symbol(const char *name) {
     int64_t low = 0, high = host_symbol_count - 1;
     while (low <= high) {
         int64_t middle = low + (high - low) / 2;
@@ -63,6 +63,16 @@ void *sable_plugin_lookup(const char *name) {
         } else {
             high = middle - 1;
         }
+    }
+
+    return NULL;
+}
+
+// A runtime function or variable, for a plugin's slot.
+void *sable_plugin_lookup(const char *name) {
+    void *found = host_symbol(name);
+    if (found != NULL) {
+        return found;
     }
 
     static char message[256];

@@ -181,6 +181,7 @@ typedef struct SableTask {
     int64_t sleeper;                 // its place among the sleepers, or -1
     bool timed;                      // it sleeps until its deadline or a child's word (sable_task_timed_end), and
     bool timed_woken;                // has had it: set under timers.lock
+    int32_t entry;                   // the session's entry it was spawned in, or by a task of (session.c); below 0 once that is to end
     int64_t base_priority;           // as given: Task.currentPriority
     int64_t priority;                // as escalated: its band
     int64_t live;                    // its children not yet finished, and its body
@@ -2864,6 +2865,11 @@ static void after_suspend(SableTask *task) {
     }
 }
 
+// Whether this is a process a session's entries run in, and a task resumed
+// there: false where it trapped (session.c).
+static bool session_serving;
+static bool session_resume(SableTask *task, bool *finished);
+
 // Resumes a task until it finishes or waits: its root frame made the first time.
 static void step(SableTask *task) {
     // One dropped as the program ends (drain) is not begun again, nor
@@ -2889,7 +2895,27 @@ static void step(SableTask *task) {
     }
 
     __atomic_store_n(&task->suspended, PENDING_NONE, __ATOMIC_RELEASE);
-    bool finished = task->resume(task->frame);
+    bool finished = false;
+    if (__builtin_expect(!session_serving, 1)) {
+        finished = task->resume(task->frame);
+    } else if (!session_resume(task, &finished)) {
+        // It trapped, which ends its entry and not the process: it never
+        // finishes, and holds its actor no longer.
+        panic_barrier_leave();
+        if (apart || sable_access_state.count > 0) {
+            accesses_swap(&task->accesses);
+        }
+
+        switch_to(previous);
+        void *held = task->held;
+        task->held = NULL;
+        if (held != NULL) {
+            executor_release(held);
+        }
+
+        return;
+    }
+
     panic_barrier_leave();
     if (apart || sable_access_state.count > 0) {
         accesses_swap(&task->accesses);
@@ -3236,6 +3262,7 @@ static SableTask *task_make(void *(*start)(void *), bool (*resume)(void *), void
     spawn_cancelled = false;
     task->live = 1; // its body
     task->references = parent != NULL ? 3 : 2; // the program's, the executor's, and its parent's list's
+    task->entry = current_task != NULL ? __atomic_load_n(&current_task->entry, __ATOMIC_RELAXED) : 0;
     task->serial = task_serial();
     thread_count(&current_thread()->tasks_spawned, 1);
     task->alive_list = (uint8_t)(current_thread()->index % ALIVE_LISTS);
@@ -3881,6 +3908,11 @@ static void main_loop(SableTask *until, const int32_t *done) {
                              && __atomic_load_n(&waits.background_changes, __ATOMIC_SEQ_CST) == changes;
                 __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
                 mutex_unlock(&park_lock);
+                if (still && session_serving) {
+                    // A session's entry waits so: it ends, and not the session.
+                    sable_trap_at("every task is waiting: the entry cannot go on", "");
+                }
+
                 if (still) {
                     sable_trap("every task is waiting: the program cannot go on");
                 }

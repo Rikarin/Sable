@@ -246,6 +246,12 @@ static void name_frame(void *frame, char *text, size_t size) {
     }
 #endif
 
+    // An image a session loaded keeps its functions to itself; the session
+    // knows them (session.c).
+    if (symbol == NULL) {
+        session_symbol(at, &symbol, &start);
+    }
+
     // A program whose local symbols are stripped (#300) has none of its own
     // functions': dladdr's nearest left before it is not taken
     // (symbol_holds). The debug information names the function.
@@ -3500,3 +3506,51 @@ static bool random_bytes(void *buffer, size_t length) {
 
 #include "platform_terminal_posix.c"
 #include "platform_ipc_posix.c"
+
+// ---- A session's process -----------------------------------------------------
+
+static void session_interrupted(int number) {
+    (void)number;
+}
+
+static int session_input(bool terminal) {
+    int kept = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+    int instead = terminal ? open("/dev/tty", O_RDONLY) : -1;
+    if (instead < 0) {
+        instead = open("/dev/null", O_RDONLY);
+    }
+
+    if (kept < 0 || instead < 0 || dup2(instead, STDIN_FILENO) < 0) {
+        return -1;
+    }
+
+    if (instead != STDIN_FILENO) {
+        close(instead);
+    }
+
+    // A handler, not SIG_IGN: a program an entry starts has the default again.
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = session_interrupted;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &action, NULL);
+    return kept;
+}
+
+static int64_t session_read(int input, char *bytes, size_t size) {
+    ssize_t got;
+    do {
+        got = read(input, bytes, size);
+    } while (got < 0 && errno == EINTR);
+
+    return got < 0 ? 0 : (int64_t)got;
+}
+
+static const void *image_of(const void *at) {
+    Dl_info info;
+    return dladdr(at, &info) != 0 ? info.dli_fbase : NULL;
+}
+
+static uintptr_t stack_floor(void) {
+    return (uintptr_t)thread_stack_low();
+}

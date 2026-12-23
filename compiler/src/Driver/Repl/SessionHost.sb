@@ -1,0 +1,363 @@
+module Main
+
+// The process a session's entries run in (runtime/session.c), as 'sable
+// repl' has it: started, told what to run, listened to and stopped.
+//
+// What the process writes is passed on as it comes, whichever entry wrote
+// it; its answers are found among it by the word it was given, which no
+// entry knows.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Text
+import Sable.Time
+
+/// How an entry ended, or that the process did.
+union HostAnswer {
+    Done
+    Failed(String)
+    Trapped(message: String, place: String, frames: String[])
+
+    /// The process ended: how, as a person is told.
+    Gone(String)
+
+    /// What is wrong, where it did not load what it was given: none where it
+    /// did.
+    var problem: String? {
+        get {
+            match self {
+                case .Done                       => return none
+                case .Failed(let why)            => return why
+                case .Trapped(let message, _, _) => return message
+                case .Gone(let why)              => return "it \(why)"
+            }
+        }
+    }
+}
+
+/// Finds a process's answers among what it writes on one stream.
+struct HostReader {
+    let word: U8[]
+
+    /// Bytes not yet passed on: the start of an answer, or of a character.
+    var held: U8[] = []
+
+    init(_ word: String) {
+        self.word = "\u{1}\(word) ".utf8Bytes()
+    }
+
+    union Piece {
+        Text(String)
+        Said(what: String, bytes: U8[])
+    }
+
+    /// What has come whole with these bytes, in order.
+    mutating fn read(_ bytes: U8[]) -> Piece[] {
+        held.append(contentsOf: bytes)
+        var pieces: Piece[] = []
+        var from = 0
+        while true {
+            var at = from
+            while at < held.count && !begins(at) {
+                at += 1
+            }
+
+            // What may be the start of an answer, or of a character, waits.
+            let end = at < held.count ? at : HostReader.whole(held, from)
+            if end > from {
+                pieces.append(.Text(.fromUtf8Lossy(held[from..<end])))
+                from = end
+            }
+
+            guard at < held.count, let (what, start, count) = header(at), start + count <= held.count else {
+                break
+            }
+
+            pieces.append(.Said(what: what, bytes: held[start..<(start + count)].toArray()))
+            from = start + count
+        }
+
+        held = held[from..<held.count].toArray()
+        return pieces
+    }
+
+    /// What was held back, once no more comes.
+    mutating fn rest() -> String {
+        let text = String.fromUtf8Lossy(held)
+        held = []
+        return text
+    }
+
+    /// Whether an answer, or as much of one as there is, begins at 'at'.
+    fn begins(_ at: Int) -> Bool {
+        if held[at] != 1 {
+            return false
+        }
+
+        for i in 0..<word.count {
+            if at + i == held.count {
+                return true
+            }
+
+            if held[at + i] != word[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// An answer's line, once it is there: what it says, and where its bytes
+    /// are.
+    fn header(_ at: Int) -> (what: String, start: Int, count: Int)? {
+        var end = at
+        while end < held.count && held[end] != 0x0A {
+            end += 1
+        }
+
+        if end == held.count {
+            return none
+        }
+
+        let from = at + word.count
+        if from > end {
+            return none
+        }
+
+        let parts = String.fromUtf8Lossy(held[from..<end]).split(separator: ' ')
+        guard parts.count == 2, let count = try? Int.parse(String(parts[1])) else {
+            return none
+        }
+
+        return (what: String(parts[0]), start: end + 1, count: count)
+    }
+
+    /// Where the last whole character ends.
+    static fn whole(_ bytes: U8[], _ from: Int) -> Int {
+        var at = bytes.count
+        while at > from && bytes.count - at < 3 && (bytes[at - 1] & 0xC0) == 0x80 {
+            at -= 1
+        }
+
+        if at == from {
+            return bytes.count
+        }
+
+        let lead = bytes[at - 1]
+        let length = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1
+        return at - 1 + length > bytes.count ? at - 1 : bytes.count
+    }
+}
+
+/// What a session's process wrote, and what an entry said of its value.
+@immutable
+final class HostSink {
+    /// Text an entry wrote, on standard error or not.
+    let printed: @Sendable (String, Bool) -> ()
+
+    /// The value of the entry's expression, written out.
+    let value: @Sendable (String) -> ()
+
+    init(printed: @escaping @Sendable (String, Bool) -> (), value: @escaping @Sendable (String) -> ()) {
+        self.printed = printed
+        self.value = value
+    }
+}
+
+/// The process: started once, and used by the session's thread but for
+/// 'stop', which any may ask for.
+@immutable
+final class SessionHost {
+    struct State {
+        /// An entry was asked for and has not answered: which, from 1.
+        var running: Int = 0
+        var asked: Int = 0
+
+        /// The process was ended as an entry did not stop.
+        var killed: Bool = false
+
+        init() { }
+    }
+
+    let child: Child
+    let word: String
+    let answers: BlockingQueue<HostAnswer> = BlockingQueue()
+    let state: Mutex<State> = Mutex(State())
+
+    /// How long an entry asked to stop has before the process is ended.
+    static let grace: Duration = .seconds(2)
+
+    init(_ executable: String, _ sink: HostSink) throws(ProcessError) {
+        word = "\(UUID.random())"
+        var command = Interrupts.endingWithThis(Command(executable))
+            .environment("SABLE_SESSION", word)
+            .environment("SABLE_LINE_BUFFERED", "1")
+            .stdin(.Piped).stdout(.Piped).stderr(.Piped)
+        for (name, value) in LlvmLibrary.forPrograms {
+            command = command.environment(name, value)
+        }
+
+        if Console.isInputTerminal {
+            command = command.environment("SABLE_SESSION_TERMINAL", "1")
+        }
+
+        child = try command.spawn()
+        let (child, word, answers) = (self.child, self.word, self.answers)
+
+        // An entry has ended once both streams say so: what it wrote on
+        // either is passed on by then.
+        let heard = BlockingQueue<Bool>()
+        let errors = Task.detached {
+            await SessionHost.listen(child.stderr!, word, sink, errors: true) { _, _ in heard.add(true) }
+            heard.completeAdding()
+        }
+
+        let output = Task.detached {
+            await SessionHost.listen(child.stdout!, word, sink, errors: false) { what, bytes in
+                if what == "value" {
+                    sink.value(.fromUtf8Lossy(bytes))
+                    return
+                }
+
+                if what != "ready" {
+                    _ = heard.take()
+                }
+
+                answers.add(SessionHost.answer(what, bytes))
+            }
+        }
+
+        // Once it has ended and what it wrote is passed on: all of it, but
+        // where a program it started still holds the streams.
+        _ = Task.detached {
+            let status = try? await child.wait()
+            await Task.limited(nanoseconds: SessionHost.grace.totalNanoseconds) {
+                await errors.value
+                await output.value
+                return true
+            }
+
+            answers.add(.Gone(status == none ? "ended" : SessionHost.described(status!)))
+            answers.completeAdding()
+        }
+    }
+
+    static fn listen(_ stream: ChildOutput, _ word: String, _ sink: HostSink, errors: Bool, _ said: @Sendable (String, U8[]) -> ()) async {
+        var reader = HostReader(word)
+        while let bytes = try? await stream.read(upTo: 65536), !bytes.isEmpty {
+            for piece in reader.read(bytes) {
+                match piece {
+                    case .Text(let text)            => sink.printed(text, errors)
+                    case .Said(let what, let given) => said(what, given)
+                }
+            }
+        }
+
+        let rest = reader.rest()
+        if !rest.isEmpty {
+            sink.printed(rest, errors)
+        }
+    }
+
+    static fn answer(_ what: String, _ bytes: U8[]) -> HostAnswer {
+        if what == "failed" {
+            return .Failed(.fromUtf8Lossy(bytes))
+        }
+
+        if what != "trap" {
+            return .Done
+        }
+
+        let parts = String.fromUtf8Lossy(bytes).split("\0", maxSplits: 2, omittingEmpty: false)
+        let frames = parts.count > 2 ? parts[2].split(separator: '\n').map({ String($0) }) : []
+        return .Trapped(message: String(parts[0]), place: parts.count > 1 ? String(parts[1]) : "", frames: frames)
+    }
+
+    static fn described(_ status: ExitStatus) -> String {
+        if let signal = status.signal {
+            return "was ended by \(signal)"
+        }
+
+        return "exited with status \(status.code ?? 0)"
+    }
+
+    /// Waits until the process is ready: none once it is, or how it ended.
+    fn start() -> String? => (answers.take() ?? .Gone("ended")).problem
+
+    /// Loads an image and, where 'symbol' names a function of it, runs that:
+    /// how it ended. 'wanted' is asked once more, as the process has been
+    /// told, whether the entry was stopped before.
+    fn run(_ symbol: String?, _ image: String, stopped wanted: () -> Bool = { false }) -> HostAnswer {
+        let entry = state.withLock { (state: inout State) in
+            state.asked += 1
+            return state.asked
+        }
+
+        let line = symbol == none ? "load \(image)\n" : "run \(symbol!) \(image)\n"
+        let child = self.child
+        if (try? Thread.blockOn { try await child.stdin!.write(line) }) == none {
+            return gone(answers.take())
+        }
+
+        state.withLock { (state: inout State) in state.running = entry }
+        if wanted() {
+            stop()
+        }
+
+        let answer = answers.take()
+        state.withLock { (state: inout State) in state.running = 0 }
+        return gone(answer)
+    }
+
+    fn gone(_ answer: HostAnswer?) -> HostAnswer {
+        if case .Gone(_) = answer ?? .Gone("ended"), state.withLock({ (state: inout State) in state.killed }) {
+            return .Gone("killed")
+        }
+
+        return answer ?? .Gone("ended")
+    }
+
+    /// Asks the entry that runs to end, and ends the process where it has
+    /// not once the grace is over. Any thread may ask, and any task.
+    fn stop() {
+        let entry = state.withLock { (state: inout State) in state.running }
+        if entry == 0 {
+            return
+        }
+
+        let (child, state) = (self.child, self.state)
+        _ = Task.detached {
+            try? await child.stdin!.write("stop \(entry)\n")
+            try? await Task.sleep(for: SessionHost.grace)
+            let ends = state.withLock { (state: inout State) in
+                if state.running != entry {
+                    return false
+                }
+
+                state.killed = true
+                return true
+            }
+
+            if ends {
+                child.kill()
+            }
+        }
+    }
+
+    /// Ends the process, whatever it does, and waits until it has.
+    fn end() async {
+        child.stdin!.close()
+        let child = self.child
+        await Task.limited(nanoseconds: SessionHost.grace.totalNanoseconds) { try? await child.wait() }
+        child.kill()
+        _ = try? await child.wait()
+    }
+
+    fn close() {
+        let host = self
+        Thread.blockOn { await host.end() }
+    }
+}

@@ -1,9 +1,9 @@
 module Main
 
-// src/Sable.Driver/Commands/ReplCommand.cs: 'sable repl', an interactive
-// session, run by the interpreter. The console loop only; ReplSession.sb
-// holds the logic. In a package the session has the package's library, so
-// its modules can be imported.
+// 'sable repl', an interactive session whose entries are compiled and run in
+// a process of its own. The console loop only; ReplSession.sb holds the logic.
+// In a package the session has the package's library, so its modules can be
+// imported.
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -13,6 +13,84 @@ import Sable.CommandLine
 import Sable.Concurrency
 import Sable.IO
 import Sable.Process
+import Sable.Text
+
+/// What a session on a console or a pipe shows: what the entries print, as
+/// they do, and each one's result on a line of its own.
+@immutable
+final class ReplScreen {
+    /// Whether standard output is at a line's start.
+    let atStart: Mutex<Bool> = Mutex(true)
+
+    fn printed(_ text: String, _ errors: Bool) {
+        atStart.withLock { (start: inout Bool) in
+            if errors {
+                var stream = StandardError()
+                stream.write(text)
+                return
+            }
+
+            var stream = StandardOutput()
+            stream.write(text)
+            Console.flush()
+            start = text.hasSuffix("\n")
+        }
+    }
+
+    /// Ends the line an entry left open.
+    fn endLine() {
+        if !atStart.withLock({ (start: inout Bool) in start }) {
+            printed("\n", false)
+        }
+    }
+
+    fn show(_ result: ReplResult, of entry: String) {
+        endLine()
+        if !result.errors.isEmpty {
+            Lines.error(ReplScreen.describe(result.errors, entry))
+        }
+
+        if let trap = result.trap {
+            Lines.error("trap: \(trap)")
+        }
+
+        if !result.message.isEmpty {
+            if result.status == .Ok {
+                Lines.out(result.message)
+            } else {
+                Lines.error(result.message)
+            }
+        }
+
+        if result.status == .Ok && result.declares && !result.names.isEmpty {
+            Lines.out("defined \(result.names.joined(separator: ", "))")
+        }
+
+        if let name = result.name {
+            Lines.out("\(name): \(result.type ?? "") = \(result.value ?? "")")
+        }
+
+        Console.flush()
+    }
+
+    /// The errors, each with the line of the entry it is on and a caret under
+    /// where it starts.
+    static fn describe(_ errors: ReplError[], _ entry: String) -> String {
+        let lines = SourceLines(entry)
+        var texts: String[] = []
+        for error in errors {
+            var text = "error[\(error.id)]: \(error.message)"
+            if error.start >= 0 {
+                let (line, column) = lines.linePosition(error.start)
+                text += "\n  \(lines.lineText(line))\n  \(" ".repeated(column > 1 ? column - 1 : 0))^"
+            }
+
+            texts.append(text)
+        }
+
+        return texts.joined(separator: "\n")
+    }
+}
 
 struct ReplCommand {
     static fn run(_ parsed: ParsedArguments) -> Int {
@@ -21,57 +99,41 @@ struct ReplCommand {
             return ToolCommands.badUsage("repl")
         }
 
-        var packageFiles: SourceFile[] = []
+        let screen = ReplScreen()
+        var made: ReplSession? = none
         var memberName: String? = none
         if !noPackage && Workspace.findManifestDirectory(".") != none {
-            var loaded: SourceFile[]? = none
             let status = PackageCommand.guard {
-                let (trees, name) = try ReplCommand.packageTrees(request)
-                loaded = trees
+                let (session, name) = try ReplCommand.packageSession(request, screen)
+                made = session
                 memberName = name
-                return trees == none ? 1 : 0
+                return session == none ? 1 : 0
             }
 
             if status != 0 {
                 return status
             }
-
-            packageFiles = loaded ?? []
         } else if PackageCommand.gives(parsed, PackageCommand.requestOptions) {
             Lines.error("sable repl: -p and --features name a package, and there is no package here")
             return 2
         }
 
+        let session = made ?? ReplSession([], ReplCommand.settings(), none, none, { text, errors in screen.printed(text, errors) })
         let interactive = Console.isInputTerminal
         if interactive {
             Lines.out("Sable repl. ':help' for help, ':quit' to leave.")
-            if let member = memberName {
-                var modules: String[] = []
-                for tree in packageFiles {
-                    if let name = tree.moduleName, !modules.contains(name) {
-                        modules.append(name)
-                    }
-                }
-
-                modules.sort()
-                Lines.out("In \(member): 'import' any of \(modules.joined(separator: ", ")).")
+            if let member = memberName, !session.packageModules.isEmpty {
+                Lines.out("In \(member): 'import' any of \(session.packageModules.joined(separator: ", ")).")
             }
         }
-
-        let session = ReplSession(packageFiles)
 
         // Ctrl-C stops the entry that is running, not the session; at the
         // prompt the line editor reads it as a key, and drops the line.
         // With no entry running, it ends the program, as it would have.
-        let running = session.running
-        let registration = try? Console.onInterrupt {
-            if !ReplSession.interrupt(running) {
-                Process.exit(130)
-            }
-        }
-
+        let registration = ReplCommand.interruptible(session.running)
         defer {
             registration?.cancel()
+            session.close()
         }
 
         let editor = interactive && Console.isOutputTerminal ? ReplCommand.editor(session) : none
@@ -111,45 +173,69 @@ struct ReplCommand {
                 continue
             }
 
-            let result = session.submit(pending)
+            let entry = pending
             pending = ""
+            let result = session.submit(entry)
             if result.quit {
                 break
             }
 
-            if !result.output.isEmpty {
-                if result.failed {
-                    Lines.error(result.output)
-                } else {
-                    Lines.out(result.output)
-                }
-            }
+            screen.show(result, of: entry)
         }
 
         return 0
     }
 
-    /// The package's library and its dependencies' as a debug build parses
-    /// them; none, having printed why, when they do not compile.
-    static fn packageTrees(_ request: BuildRequest) throws(PackageError) -> (SourceFile[]?, String) {
+    /// Has Ctrl-C stop the entry that is evaluated, and end the session where
+    /// none is.
+    static fn interruptible(_ running: Mutex<ReplSession.Running>) -> SignalRegistration? {
+        return try? Console.onInterrupt {
+            if ReplSession.interrupt(running) {
+                return
+            }
+
+            await running.withLock({ (state: inout ReplSession.Running) in state.host })?.end()
+            Scratch.remove()
+            LlvmCompile.finish()
+            Process.exit(130)
+        }
+    }
+
+    /// How a session's program is built where there is no package: as 'sable
+    /// build' builds a file.
+    static fn settings() -> BuildSettings {
+        return BuildSettings("dev", false, none, true)
+    }
+
+    /// The session of a package, whose library and dependencies its program
+    /// has, built as a debug build builds them; none, having printed why, when
+    /// they do not compile.
+    static fn packageSession(_ request: BuildRequest, _ screen: ReplScreen) throws(PackageError) -> (ReplSession?, String) {
         let workspace = try PackageCommand.loadWorkspace()
         let member = try PackageOperations.member(workspace, request.packageNames.first)
         var resolving = request
         resolving.packageNames = [member.name]
         let graph = try PackageBuilder.resolve(workspace, resolving)
-        let trees = try PackageBuilder.program(graph, member.name, none, .nothing)
-        let errors = trees.isEmpty ? [] : Pipeline.check(trees)
-        if !errors.isEmpty {
-            var standardError = StandardError()
-            for error in errors {
-                standardError.write(error + Platform.newline + Platform.newline)
-            }
+        let profile = try workspace.rootManifest.profileNamed(request.profile)
+        let generated = PackageGenerators.run(graph, member.name, optimise: !profile.debugAssertions)
+        PackageBuilder.report(generated.warnings)
+        let settings = PackageUnits.settingsFor(graph, member.name, profile, resolving, profile.debug ? workspace.root : none)
+        let units = try PackageUnits.libraryUnits(graph, member.name, generated)
+        let cache = Path.join(Path.join(workspace.targetDirectory, profile.name), "cache")
+        let session = ReplSession(units, settings, member.name, cache, { text, errors in screen.printed(text, errors) })
+        var errors = generated.errors
+        if errors.isEmpty, let problem = session.prepare() {
+            errors = [problem.message]
+        }
 
+        if !errors.isEmpty {
+            session.close()
+            PackageBuilder.report(errors)
             Lines.error("error: \(member.name) does not compile, so the session cannot have it; fix it, or start one with --no-package")
             return (none, member.name)
         }
 
-        return (trees, member.name)
+        return (session, member.name)
     }
 
     /// The line editor on the console, with the lines of earlier sessions

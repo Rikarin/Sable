@@ -348,11 +348,35 @@ extension SilGen {
     /// makes a value (startShows), which waits to be reached as the standard
     /// library's do.
     fn setUpOnFirstUse(_ field: FieldSymbol) -> Bool {
-        if lazyGlobals || evaluation != none || !field.hasInitializer || field.isConstant || field.exportName != none {
+        if evaluation != none || !field.hasInitializer || field.exportName != none {
+            return false
+        }
+
+        // An entry of a session: nothing sets its globals up but reaching them.
+        if SilGen.isSessions(field) {
+            return true
+        }
+
+        if field.isConstant {
             return false
         }
 
         return SilGen.isStandardLibraryMember(field) || ofAnotherPackage(field) || SilGen.isEmbedded(field)
+    }
+
+    /// Whether a global is one of a session's entry (ModuleSymbol.sessionEntry).
+    static fn isSessions(_ field: FieldSymbol) -> Bool {
+        var at: Symbol? = field
+        while let here = at {
+            let unit = here as? ModuleSymbol ?? (here as? ExtensionSymbol)?.declaringModule
+            if let declaring = unit {
+                return declaring.sessionEntry > 0
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
     }
 
     /// Whether a global's initial value is an '#embed' and nothing else:
@@ -419,6 +443,12 @@ extension SilGen {
         let target = BoundFieldAccess(initial.syntax, none, global.field)
         let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
         let own = SilFunction(SilGen.globalInitPrefix + global.name, unitType)
+        if SilGen.isSessions(global.field) {
+            // An entry's value is what this makes: a trap in it, or in a
+            // closure of it, is said with its place, and can be caught.
+            own.sourceFile = global.model.tree.path
+        }
+
         FunctionLowering(self, .synthesized(SilGen.globalInitPrefix + global.name, container), own, textOf(global.model.tree), .empty)
             .lower(BoundBlock(initial.syntax, [], [assignment]))
         own.removeUnreachableBlocks()
@@ -483,9 +513,7 @@ extension SilGen {
         }
 
         let ordered = orderGlobals()
-        if lazyGlobals {
-            cyclicGlobals = Set()
-        } else if unit != none, let first = ordered.first(where: { cyclicGlobals.contains($0.field) }) {
+        if unit != none, let first = ordered.first(where: { cyclicGlobals.contains($0.field) }) {
             // Each unit reads the program's own without a check, and only
             // this one knows that one of these is checked: the whole does.
             unsupported(first.field.declarations[0], "'\(SilGen.globalName(first.field))', whose initial value may need itself, compiled separately")
@@ -525,26 +553,6 @@ extension SilGen {
 
                 statements.append(BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial)))
             }
-        }
-
-        // A session's globals are set up one at a time, as each is reached,
-        // and outlive the program: nothing destroys them at its end.
-        if lazyGlobals {
-            for global in globalFields {
-                guard let initial = global.model.getFieldInitializer(global.field) else {
-                    continue
-                }
-
-                let target = BoundFieldAccess(initial.syntax, none, global.field)
-                let assignment = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
-                let own = SilFunction(SilGen.globalInitPrefix + global.name, unit)
-                FunctionLowering(self, initFor, own, textOf(global.model.tree), .empty).lower(BoundBlock(initial.syntax, [], [assignment]))
-                own.removeUnreachableBlocks()
-                makeImmortal(own, [global.field])
-                _ = silModule.add(own)
-            }
-
-            return
         }
 
         let source = textOf(globalFields[0].model.tree)

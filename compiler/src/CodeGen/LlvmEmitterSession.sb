@@ -1,0 +1,87 @@
+module Compiler.CodeGen
+
+// An entry of a session ('sable repl', docs/05 §5.2): an image a running
+// process loads, whose code stays there for the entries after it
+// (runtime/session.c).
+//
+// It is compiled as a hot-reload patch is (LlvmEmitterHot.sb,
+// LlvmEmitterPlugins.sb): the functions of other units it calls, and their
+// globals, are found by name in the process. But what it declares itself is
+// new: its globals are its own, each set up as it is first reached, and all
+// of its functions and globals another unit could name are in a table, by
+// their symbols, for the process to give the entries after it.
+
+import Compiler.SIL
+import Sable.Collections
+
+extension LlvmEmitter {
+    /// What the runtime knows a function or a global by: its symbol.
+    public static fn sessionName(_ name: String) -> String {
+        if !name.hasPrefix(LlvmEmitter.symbolPrefix) {
+            return name
+        }
+
+        return LlvmEmitter.symbolPrefix + SymbolNames.mangle(name.slice(from: LlvmEmitter.symbolPrefix.count, to: name.count))
+    }
+
+    /// Whether a global, by its storage's name or its token's, is one the
+    /// entry declares: it has the initialiser that sets it up.
+    static fn isOwnGlobal(_ name: String, _ silModule: SilModule) -> Bool {
+        var global = name.trimmingPrefix("sable.global.")
+        global = global.trimmingSuffix("$once")
+        return silModule.unit?.owned.contains(SilGen.globalInitPrefix + global) ?? false
+    }
+
+    /// Whether a function asks, as it begins and as its loops go round,
+    /// whether the entry is to stop: any the entry has but the library's,
+    /// which may hold what no other thread can then take.
+    static fn asksToStop(_ silModule: SilModule, _ function: SilFunction) -> Bool {
+        return silModule.sessionEntry && !function.name.hasPrefix("Sable.")
+    }
+
+    /// The entry's functions and globals, by their symbols, exported for the
+    /// process to keep: 'sable_session_symbols', and how many.
+    fn sessionExports(_ silModule: SilModule, _ made: LlvmNative) {
+        let info = silModule.unit!
+        var names: String[] = []
+        for function in silModule.functions {
+            if !function.blocks.isEmpty && info.owned.contains(function.name) && made.globals[made.key(LlvmEmitter.global(function.name))] != none {
+                names.append(function.name)
+            }
+        }
+
+        var globals: String[] = []
+        for (global, _) in silModule.globals {
+            if LlvmEmitter.isOwnGlobal(global, silModule) {
+                globals.append(globalStorageName(global))
+                if silModule.lazyGlobals.contains(global) {
+                    globals.append(globalTokenName(global))
+                }
+            }
+        }
+
+        var texts = names.map({ LlvmEmitter.sessionName(LlvmEmitter.symbolPrefix + $0) })
+        texts.append(contentsOf: globals.map({ LlvmEmitter.sessionName(LlvmNative.unquoted($0)) }))
+        for (i, text) in texts.enumerated() {
+            LlvmEmitter.hotText(llvm, "\"sable.session.name.\(i)\"", text)
+        }
+
+        let linkage = windows ? LlvmLinkage.Exported : .External
+        let table = llvm.constant("sable_session_symbols", .array(texts.count, .structure([.pointer, .pointer])), linkage: linkage)
+        table.open()
+        for i in 0..<texts.count {
+            table.open()
+            table.address("\"sable.session.name.\(i)\"")
+            if i < names.count {
+                table.function(names[i])
+            } else {
+                table.address(globals[i - names.count])
+            }
+
+            table.close()
+        }
+
+        table.close()
+        llvm.constant("sable_session_symbol_count", .i64, linkage: linkage).integer(texts.count)
+    }
+}

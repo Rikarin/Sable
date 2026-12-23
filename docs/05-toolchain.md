@@ -39,7 +39,7 @@ sable clean                        remove the target directory
 sable bindgen <header.h>           generate .sbi from a C header
 sable query <what> <place>         where a name is declared, used, called; what is there (below)
 sable refactor <what> <place>      rename, or refactor, across the workspace; a diff, or --apply (below)
-sable repl                         interactive, backed by the const evaluator
+sable repl                         interactive: each entry compiled and run at once
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
 sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
@@ -85,6 +85,44 @@ a pipe shows each line as it is made, with no pseudoterminal and no change
 to the program. Any program may be run so: `SABLE_LINE_BUFFERED` (set to
 anything but `0`) is the runtime's, and `Console.flush()` writes what is
 held back where it is not set.
+
+**An interactive session** (#1185). `sable repl` compiles each entry — a
+declaration, a statement or an expression — as a build compiles a file,
+unoptimised, and loads it into a process that runs, where what it made stays
+for the entries after it: nothing is run or compiled again. In a package the
+process has the package's library and its dependencies, built once, by the
+build's own steps and into its cache (§5.2.17), as the session starts;
+`--no-package` is a session without. A module of the standard library that is
+imported later is built then, and given to the same process.
+
+- *An expression's* value is bound to `res0`, `res1`…, and shown with its
+  type. A binding at an entry's top level, `let x = …`, is the session's; one
+  whose value needs a name bound in a `guard`, say, is the entry's alone.
+- *A name declared again* means the new declaration in the entries after it.
+  What was compiled before goes on using the old one: a function that called
+  it still calls the old. An `extension`, which has no name, stays.
+- *A type declared again is another type* of the same name. A value made
+  before keeps the type it was made with, whose members and conformances it
+  still has, and is of no use where the new one is wanted (S3004): make it
+  again. Nothing converts one to the other.
+- *An entry that fails to compile or traps* declares nothing; the values made
+  before stay. What it had already changed in one of them stays changed, and
+  what it held as it trapped is not freed (as with `Task.catchingPanic`).
+- *Async code* is waited for where an entry's own statements `await`; a task
+  that an entry starts and does not wait for runs on beside the entries after
+  it. A trap in a task ends the entry that started it, as the entry's own
+  would, or, where that has ended, is said and ends the task alone.
+- *Ctrl-C* stops the entry that runs, where its own code next calls one of
+  its functions or goes round a loop, or where it waits for async code; its
+  tasks are cancelled. What cannot be stopped so is a call into code that was
+  not entered: a loop in the standard library or the package, a system call,
+  C. After two seconds the process is ended instead.
+- *Where the process ends* — that, `Runtime.exit`, an error C makes — the
+  values are gone, which the session says, and it goes on in a new process
+  with its imports and its declarations, but for those that used a value.
+  Recursion without end in an entry's functions is a trap, and does not end it.
+
+The parts are docs/04's "`sable repl`".
 
 **Asking about code** (#1236). `sable query` and `sable refactor` are the
 language server's answers (docs/04) from a command line, for scripts and
@@ -1249,7 +1287,7 @@ edited, and the error says what to write.
 ### 5.2.4 What the manifest may do
 
 The manifest is checked as ordinary Sable, then evaluated by the SIL
-interpreter (the same one `sable repl` and the compile-time evaluator use)
+interpreter (the same one the compile-time evaluator uses)
 under these rules. Each is an error at the line that breaks it, not a
 surprise later:
 
@@ -4203,7 +4241,7 @@ the program's. Since #923 an optimised build does not run it unless asked:
 | an optimised one (`--release`, a file at `-O1` and above, which is its default, `sable bench`), its libraries' units included | not at all |
 | `sable test` and `sable fuzz`, at any level | as lowered and after the last pass |
 | SIL that is to be read (`--emit sil`, `sable dump sil`), at any level | as lowered and after the last pass |
-| what the compiler interprets itself: a manifest, a build script, source generators, the REPL | as lowered, whatever the build's profile; the REPL's after its passes too |
+| what the compiler interprets itself: a manifest, a build script, source generators | as lowered, whatever the build's profile |
 | anything, by a debug build of the compiler | as lowered and after every pass |
 | what the compiler's own fuzz targets `Main.frontEnd` and `Main.differentialRun` compile, though a fuzzer is a debug build (#934) | as lowered and after the last pass; after every pass for one input in sixteen, chosen by its text, and again for one that fails, to name the pass |
 

@@ -174,16 +174,8 @@ public final class SilInterpreter {
         AsyncLowering.run(silModule)
     }
 
-    /// What one program leaves for the next of a session to go on from: the
-    /// heap and the globals. Values are the same across modules — a
-    /// function, a type, a method are found by name — so a program compiled
-    /// after another, with the same declarations, can use what the other
-    /// made.
-    ///
-    /// In a session, a global is set up the first time it is reached, by its
-    /// own initialiser (SilGen.LowerForSession), and never again: a later
-    /// program finds it holding what it held.
-    public final class Session {
+    /// A program's heap and globals, which are reached at every step.
+    final class State {
         var live: Set<Counted> = Set()
 
         /// The objects '@immortal' globals hold: never released, and what
@@ -191,71 +183,25 @@ public final class SilInterpreter {
         var immortal: (type: SilType, object: Counted)[] = []
 
         /// The last address given to an object, 0 before the first
-        /// (SilInterpreterBytes.sb): an object keeps its own from one
-        /// program of a session to the next.
+        /// (SilInterpreterBytes.sb).
         var lastIdentity: Int = 0
 
         /// The globals' storage, made as each is first reached.
         var globals: Dictionary<String, Slot> = [:]
 
-        /// The globals given their initial value, and those being given it.
+        /// The globals set up on first use that are, or are being, and those
+        /// whose initialiser is running.
         var initialised: Set<String> = Set()
-
-        /// The globals set up on first use whose initialiser is running.
         var settingUp: Set<String> = Set()
 
-        /// The types of the programs so far: its objects are of them.
-        let types: SilTypeOwner = SilTypeOwner()
-
-        public init() { }
-
-        /// The globals set up so far, by name.
-        public var globalNames: Set<String> => initialised
-
-        /// Forgets the globals not among 'kept': those a program set up whose
-        /// declarations are not kept, as a REPL's failed entry's are not. A
-        /// later program declaring one again sets it up again.
-        public fn forget(_ kept: Set<String>) {
-            var dropped: String[] = []
-            for global in initialised {
-                if !kept.contains(global) {
-                    dropped.append(global)
-                }
-            }
-
-            for global in dropped {
-                globals.remove(global)
-                initialised.remove(global)
-            }
-        }
+        init() { }
     }
 
-    /// The session this program goes on from, and leaves its heap and
-    /// globals to; none for a program of its own.
-    public var carried: Session? = none
+    let state: State = State()
 
     /// The deinits of the globals set up on first use, in the order they
     /// were set up: run as the program ends, the last first.
     var globalsAtExit: String[] = []
-
-    var stateMade: Session? = none
-
-    var state: Session {
-        get {
-            if let made = stateMade {
-                return made
-            }
-
-            let made = carried ?? Session()
-            if carried != none {
-                made.types.keep(silModule.ownedTypes)
-                made.types.keep(ownedTypes)
-            }
-
-            stateMade = made
-            return made
-        }
-    }
 
     /// Where 'print' writes: one line per call, as the native runtime does.
     public let output: TextBuilder = TextBuilder()
@@ -304,10 +250,6 @@ public final class SilInterpreter {
 
     /// Whether the last runtime call that can fail did.
     var ioFailed: Bool = false
-
-    /// Stops the program, as a trap, once it is cancelled: for a REPL, whose
-    /// step limit is too high to wait for.
-    public var interrupt: CancellationToken = .never
 
     /// Heap objects allocated and not yet freed: after a whole program, a
     /// leak — unless an immortal object keeps it alive, as the runtime's
@@ -2184,11 +2126,6 @@ extension SilInterpreter {
                     try checkCarried(instruction, frame)
                 }
 
-                // Asked every so many steps, not every one: a REPL's Ctrl-C.
-                if (steps & 0xFFFF) == 0 && interrupt.isCancellationRequested {
-                    throw SilTrap("interrupted")
-                }
-
                 if let switchEnum = instruction as? SwitchEnumInst {
                     // Storage that was never written reads as the first case,
                     // as zeroed memory does natively.
@@ -2558,9 +2495,8 @@ extension SilInterpreter {
                 state.globals[global.global] = globalSlot
             }
 
-            // A session's global is set up as it is first reached, and so
-            // is one set up on first use (SilModule.lazyGlobals).
-            if carried != none || silModule.lazyGlobals.contains(global.global) {
+            // One set up on first use is as it is first reached.
+            if silModule.lazyGlobals.contains(global.global) {
                 let name = SilGen.globalInitPrefix + global.global
                 if state.initialised.insert(global.global), let setUp = silModule.find(name) {
                     state.settingUp.insert(global.global)

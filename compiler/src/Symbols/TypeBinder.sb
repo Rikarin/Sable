@@ -782,6 +782,10 @@ public final class TypeBinder {
                 return inferred
             }
 
+            if let initializer = declaration.declarator.initializer, let file = scope, let bound = self.inferForSession(field, initializer.value, file) {
+                return bound
+            }
+
             return self.errorIn(
                 declaration.node,
                 .ERR_TypeNotFound,
@@ -791,11 +795,41 @@ public final class TypeBinder {
             )
         }
 
-        self.`defer`(about: field, { _ = field.type })
+        // A session's binding takes its type from its value, which may be a
+        // call only the extensions' conformances allow.
+        if declaration.declarator.typeAnnotation == none, let owner = field.containingSymbol as? ModuleSymbol, owner.sessionEntry > 0 {
+            deferLate(about: field, { _ = field.type })
+        } else {
+            self.`defer`(about: field, { _ = field.type })
+        }
 
         if let written = declaration.declarator.typeAnnotation {
             deferLate(about: field, { self.checkExposure(field, field.type, written.type.node.span, "its type") })
         }
+    }
+
+    /// The type of a binding of an interactive session, 'let x = f()' as an
+    /// entry of its own: the initial value's, whatever its form, as a local's
+    /// is. The value is bound for it alone here, and again, with what is
+    /// wrong in it said, as every global's is (SemanticModel.bindInitializer).
+    /// None where this is no session's, or the value alone does not say.
+    fn inferForSession(_ field: FieldSymbol, _ value: ExpressionSyntax, _ scope: FileScope) -> TypeSymbol? {
+        guard let owner = field.containingSymbol as? ModuleSymbol, owner.sessionEntry > 0 else {
+            return none
+        }
+
+        // Asked for by its own value: 'let x = x + 1'.
+        field.typeResolver = {
+            self.errorIn(value.node, .ERR_CannotInferType, value.node.span, "'\(field.name)' is in its own initial value: an earlier entry's '\(field.name)' is out of reach in the entry that declares it again")
+        }
+
+        let binder = Binder(compilation, scope, field)
+        let bound = binder.bindInitializer(value, ErrorTypeSymbol.instance)
+        if Binder.givesNoneOnly(bound) || Binder.givesNone(bound) {
+            return none
+        }
+
+        return bound.type
     }
 
     /// A stored property's type, from the form of its initial value: '0' is

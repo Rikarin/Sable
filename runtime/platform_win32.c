@@ -237,7 +237,15 @@ static void name_frame(void *frame, char *text, size_t size) {
             snprintf(text, size, "%s + %lld", name, (long long)offset + 1);
         }
     } else {
-        name_frame_unnamed(frame, text, size);
+        // DbgHelp was told of the images there were as it started: one a
+        // session loaded since is named by the session (session.c).
+        const char *name = NULL;
+        const void *start = NULL;
+        if (session_symbol(at, &name, &start)) {
+            snprintf(text, size, "%s + %lld", name, (long long)(at + 1 - (const char *)start));
+        } else {
+            name_frame_unnamed(frame, text, size);
+        }
     }
 
     ReleaseSRWLockExclusive(&lock);
@@ -2792,3 +2800,49 @@ static int64_t physical_memory(void) {
 
 #include "platform_terminal_win32.c"
 #include "platform_ipc_win32.c"
+
+// ---- A session's process -----------------------------------------------------
+
+static BOOL WINAPI session_interrupted(DWORD event) {
+    return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+}
+
+static int session_input(bool terminal) {
+    int kept = _dup(0);
+    if (kept < 0) {
+        return -1;
+    }
+
+    SetHandleInformation((HANDLE)_get_osfhandle(kept), HANDLE_FLAG_INHERIT, 0);
+    int instead = terminal ? _open("CONIN$", _O_RDONLY | _O_BINARY) : -1;
+    if (instead < 0) {
+        instead = _open("NUL", _O_RDONLY | _O_BINARY);
+    }
+
+    if (instead < 0 || _dup2(instead, 0) != 0) {
+        return -1;
+    }
+
+    _close(instead);
+    _setmode(kept, _O_BINARY);
+    SetStdHandle(STD_INPUT_HANDLE, (HANDLE)_get_osfhandle(0));
+    SetConsoleCtrlHandler(session_interrupted, TRUE);
+    return kept;
+}
+
+static int64_t session_read(int input, char *bytes, size_t size) {
+    int got = _read(input, bytes, (unsigned)size);
+    return got < 0 ? 0 : got;
+}
+
+static const void *image_of(const void *at) {
+    HMODULE module = NULL;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)at, &module);
+    return module;
+}
+
+static uintptr_t stack_floor(void) {
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return (uintptr_t)low;
+}

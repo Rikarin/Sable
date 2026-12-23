@@ -1,0 +1,454 @@
+module Compiler.SIL
+
+// What the interpreter does for the other builtins, of regions, objects,
+// traps, files, the environment and the process, each a function that
+// 'SilInterpreter.perform' calls: written out in its 'match', they made it
+// a function too large to optimise in a fuzz build.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+extension SilInterpreter {
+    /// 'function_is'.
+    fn functionIsBuiltin(_ operands: AnyValue[]) -> AnyValue {
+        var function: String? = operands[0] as? String
+        if let closure = operands[0] as? ClosureValue {
+            function = closure.function
+        }
+
+        return function == (operands[1] as? String)
+    }
+
+    /// 'region_reset' and 'region_pop'.
+    fn regionResetBuiltin(_ name: String, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
+        var keep = regionObject.cells.count
+        if name == "region_reset" {
+            keep = 0
+        } else if !regionObject.marks.isEmpty {
+            keep = regionObject.marks.removeLast()
+        }
+
+        if name == "region_reset" {
+            regionObject.marks = []
+        }
+
+        var i = regionObject.cells.count - 1
+        while i >= keep {
+            try release(regionObject.cells[i].type, regionObject.cells[i].take(), depth)
+            regionObject.cells[i].released = true
+            i -= 1
+        }
+
+        while regionObject.cells.count > keep {
+            regionObject.cells.removeLast()
+        }
+
+        return none
+    }
+
+    /// 'region_alloc'.
+    fn regionAllocBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let regionObject = try SilInterpreter.alive(operands[0]! as! RegionObject)
+        let cell = RegionCell(regionObject, (builtin.type as! AddressType).pointee)
+        regionObject.cells.append(cell)
+        return cell
+    }
+
+    /// 'ref_is_unique'.
+    fn refIsUniqueBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        // The empty array has no buffer for another to share.
+        let place = try SilInterpreter.reference(operands[0]).peek()
+        if let address = builtin.operands[0].type as? AddressType, address.pointee is ArrayType {
+            guard let soleBuffer = place as? Counted else {
+                return true
+            }
+
+            return soleBuffer.strong == 1
+        }
+
+        // An empty array holds no buffer, and is as unique as one can be.
+        var held = place
+        if let holder = place as? AnyValue[], holder.count == 1 {
+            held = holder[0]
+        }
+
+        if let counted = held as? Counted {
+            return counted.strong == 1
+        }
+
+        if held == none {
+            if let address = builtin.operands[0].type as? AddressType, let structType = address.pointee as? StructType,
+                structType.fields.count == 1, structType.fields[0].type is ArrayType {
+                return true
+            }
+
+            return false
+        }
+
+        return false
+    }
+
+    /// 'object_moved_out'.
+    fn objectMovedOutBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let object = try SilInterpreter.alive(operands[0]! as! HeapObject)
+        if object.onStack {
+            object.strong = 0
+            object.freed = true
+            state.live.remove(object)
+        }
+
+        return none
+    }
+
+    /// The place is the caller's, which the trap says rather than its own.
+    fn trapBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        // An empty site is left out, as the native trap leaves it:
+        // not the place of this instruction, which is the library's.
+        let site = (try text(operands[1])).value
+        if site.isEmpty {
+            throw SilTrap((try text(operands[0])).value, located: false)
+        }
+
+        let trap = SilTrap((try text(operands[0])).value)
+        trap.site = site
+        throw trap
+    }
+
+    /// An error main threw: a trap, but the program ends with status 1.
+    fn trapUncaughtBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let site = (try text(operands[1])).value
+        let trap = SilTrap((try text(operands[0])).value)
+        trap.site = site.isEmpty ? none : site
+        trap.exitStatus = 1
+        throw trap
+    }
+
+    /// The panic hook, held as the runtime holds it: retained until
+    /// replaced, taken, or the program ends.
+    fn trapHookSetBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let hook = operands[0]! as! ClosureValue
+        try retain(builtin.operands[0].type, hook)
+        let replaced = trapHook
+        trapHook = hook
+        if let old = replaced {
+            try release(builtin.operands[0].type, old, depth)
+        }
+
+        return none
+    }
+
+    /// 'trap_hook_take'.
+    fn trapHookTakeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        var taken = trapHook
+        trapHook = none
+        if taken == none {
+            let usual = operands[0]! as! ClosureValue
+            try retain(builtin.operands[0].type, usual)
+            taken = usual
+        }
+
+        return SilInterpreter.boxed(taken)
+    }
+
+    /// Task.catchingPanic: the closure run, borrowed, and a trap in it
+    /// with a place in the source caught, as the runtime's
+    /// sable_panic_catch does — none past a task's step, a thread or a
+    /// parallel loop it ran (panicBarrier) — and given as its message,
+    /// its place and no frames. What the frames dropped held is
+    /// leaked; the accesses they began end.
+    fn panicCatchBuiltin(_ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let accessCount = accesses.count
+        let barrier = panicBarrier
+        do {
+            let (body, passed) = try callee(operands[0]! as! ClosureValue, [])
+            _ = try call(body, passed, depth + 1)
+            return allocate(HeapArray(ArrayType(.string), []))
+        } catch {
+            if !error.located || error.exits || error.exitStatus != 134 || panicBarrier != barrier {
+                throw error
+            }
+
+            while accesses.count > accessCount {
+                accesses.removeLast()
+            }
+
+            panicsCaught += 1
+            return allocate(HeapArray(ArrayType(.string), [allocate(HeapString(error.message)), allocate(HeapString(error.site ?? ""))]))
+        }
+    }
+
+    /// 'io_read_file'.
+    fn ioReadFileBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        // Bytes, decoded as the runtime decodes them: no byte-order
+        // mark taken as a request for UTF-16, and ill-formed UTF-8
+        // as U+FFFD.
+        let path = try pathFor(operands[0], .Read)
+        var contents: String? = none
+        if let bytes = try? File.readBytes(path) {
+            contents = .fromUtf8Lossy(bytes)
+        }
+
+        ioFailed = contents == none
+        return allocate(HeapString(contents ?? ""))
+    }
+
+    /// 'io_write_file'.
+    fn ioWriteFileBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let path = try pathFor(operands[0], .Write)
+        let contents = (try text(operands[1])).value
+        do {
+            if SilInterpreter.flag(operands[2]) {
+                try File.append(path, contents)
+            } else {
+                try File.write(path, contents)
+            }
+
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 'io_remove_file'.
+    fn ioRemoveFileBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let path = try pathFor(operands[0], .Write)
+        let metadata = Runtime.pathMetadata(path, true)
+        if metadata.count > 1 {
+            // A file, or an empty directory.
+            return Runtime.removePath(path, metadata[1] == 1)
+        }
+
+        return false
+    }
+
+    /// 'io_make_directory'.
+    fn ioMakeDirectoryBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let path = try pathFor(operands[0], .Write)
+        let parent = Path.directory(SilInterpreter.fullPath(path, Runtime.currentDirectory()))
+        if File.exists(path) || Directory.exists(path) || !parent.isEmpty && !Directory.exists(parent) {
+            return false
+        }
+
+        return Runtime.createDirectory(path, 0o777)
+    }
+
+    /// 'io_list_directory'.
+    fn ioListDirectoryBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let path = try pathFor(operands[0], .Read)
+        guard let listed = try? Directory.list(path) else {
+            ioFailed = true
+            return allocate(HeapArray(ArrayType(.string), []))
+        }
+
+        // Byte by byte, as the native runtime sorts them.
+        var names = listed
+        names.sort()
+        ioFailed = false
+        var elements: AnyValue[] = []
+        for listedName in names {
+            elements.append(allocate(HeapString(listedName)))
+        }
+
+        return allocate(HeapArray(ArrayType(.string), elements))
+    }
+
+    /// 'env_all' and 'env_bytes'.
+    fn envAllBuiltin(_ name: String) -> AnyValue {
+        var all: Dictionary<String, String> = [:]
+        if let within = sandbox {
+            for variable in within.environmentNames {
+                if let value = within.environment(variable) {
+                    all[variable] = value
+                }
+            }
+        } else {
+            for entry in Runtime.environmentEntries() {
+                if let (variable, value) = SilInterpreter.variableIn(entry) {
+                    all[variable] = value
+                }
+            }
+        }
+
+        for (variable, setting) in environment {
+            if let value = setting {
+                all[variable] = value
+            } else {
+                all.remove(variable)
+            }
+        }
+
+        var keys: String[] = []
+        for (variable, _) in all {
+            keys.append(variable)
+        }
+
+        keys.sort()
+        if name == "env_bytes" {
+            var bytes: AnyValue[] = []
+            for variable in keys {
+                for b in "\(variable)=\(all[variable]!)\0".utf8Bytes() {
+                    bytes.append(Int(b))
+                }
+            }
+
+            return allocate(HeapArray(ArrayType(.u8), bytes))
+        }
+
+        var entries: AnyValue[] = []
+        for variable in keys {
+            entries.append(allocate(HeapString("\(variable)=\(all[variable]!)")))
+        }
+
+        return allocate(HeapArray(ArrayType(.string), entries))
+    }
+
+    /// What the system says of itself, as the runtime asks it: the
+    /// home directory as the program's environment has it first.
+    fn systemTextBuiltin(_ operands: AnyValue[]) -> AnyValue {
+        let which = SilInterpreter.integer(operands[0])
+        if which == 2 {
+            #if os(windows)
+            let home = variableOf("USERPROFILE")
+            #else
+            let home = variableOf("HOME")
+            #endif
+            return allocate(HeapString(home ?? Runtime.systemText(2)))
+        }
+
+        return allocate(HeapString(which >= 0 && which <= 8 ? Runtime.systemText(which) : ""))
+    }
+
+    /// Nothing is counted but what the machine itself does, and its
+    /// time is this process's.
+    fn measurementBuiltin(_ operands: AnyValue[]) -> AnyValue {
+        match SilInterpreter.integer(operands[0]) {
+            case 0  => return Runtime.measurement(0)
+            case 1  => return 0
+            default => return -1
+        }
+    }
+
+    /// 'time_sleep'.
+    fn timeSleepBuiltin(_ operands: AnyValue[]) -> AnyValue {
+        let nanoseconds = SilInterpreter.integer(operands[0])
+        if nanoseconds > 0 {
+            Runtime.sleep(nanoseconds: nanoseconds)
+        }
+
+        return none
+    }
+
+    /// 'process_service'.
+    fn processServiceBuiltin() -> AnyValue {
+        // A program the interpreter runs is no Windows service: there
+        // is none such but on Windows.
+        #if os(windows)
+        return 1
+        #else
+        return 3
+        #endif
+    }
+
+    /// 'process_notify'.
+    fn processNotifyBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        if sandbox != none {
+            return 1
+        }
+
+        return Runtime.notifyService((try text(operands[0])).value, (try text(operands[1])).value)
+    }
+
+    /// 'process_change_directory'.
+    fn processChangeDirectoryBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        // A sandboxed program's working directory is its own: the
+        // process's stays where it is, for the rest of the build.
+        if let within = sandbox {
+            let directory = try within.check((try text(operands[0])).value, .Read)
+            if !Runtime.isDirectory(path: directory) {
+                return false
+            }
+
+            within.currentDirectory = directory
+            return true
+        }
+
+        return Runtime.changeDirectory(path: (try text(operands[0])).value)
+    }
+
+    /// 'io_argument_bytes'.
+    fn ioArgumentBytesBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let index = SilInterpreter.integer(operands[0])
+        if index < 0 || index >= arguments.count {
+            throw SilTrap("argument index out of range")
+        }
+
+        var bytes: AnyValue[] = []
+        for b in arguments[index].utf8Bytes() {
+            bytes.append(Int(b))
+        }
+
+        return allocate(HeapArray(ArrayType(.u8), bytes))
+    }
+
+    /// 'env_set' and 'env_remove'.
+    fn envSetBuiltin(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        // The program's own: written over what it reads, and what the
+        // programs it runs are given, never the process's, which may
+        // be the compiler's.
+        let variable = (try text(operands[0])).value
+        if variable.isEmpty || variable.contains("=") || variable.contains("\0") {
+            return false
+        }
+
+        if name == "env_set" {
+            environment[variable] = (try text(operands[1])).value
+        } else {
+            environment[variable] = .Some(none)
+        }
+
+        return true
+    }
+
+    /// The process's memory is the interpreter's.
+    fn memoryStatisticBuiltin(_ operands: AnyValue[]) -> AnyValue {
+        match SilInterpreter.integer(operands[0]) {
+            case 0 => return allocations
+            case 1 => {
+                var count = 0
+                for counted in state.live {
+                    if !counted.freed {
+                        count += 1
+                    }
+                }
+
+                return count
+            }
+            case 10     => return blocksRetired
+            case 11     => return blocksReclaimed
+            case 12, 13 => return Runtime.memoryStatistic(SilInterpreter.integer(operands[0]))
+            default     => return 0
+        }
+    }
+
+    /// 'io_argument'.
+    fn ioArgumentBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let index = SilInterpreter.integer(operands[0])
+        if index < 0 || index >= arguments.count {
+            throw SilTrap("argument index out of range")
+        }
+
+        return allocate(HeapString(arguments[index]))
+    }
+
+    /// 'char_from_Int'.
+    fn charFromIntBuiltin(_ operands: AnyValue[]) -> AnyValue {
+        let code = SilInterpreter.integer(operands[0])
+        if code >= 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF) {
+            return SilInterpreter.pair(true, Char.fromCodePoint(value: code)!)
+        }
+
+        return SilInterpreter.pair(false, Char.fromCodePoint(value: 0)!)
+    }
+}

@@ -1,0 +1,243 @@
+module Compiler.SIL
+
+// What the interpreter does for the builtins of text and bytes ('string_',
+// 'bytes_'), each a function that 'SilInterpreter.perform' calls: written
+// out in its 'match', they made it a function too large to optimise in a
+// fuzz build.
+
+import Sable.Collections
+import Sable.Text
+
+extension SilInterpreter {
+    /// 'string_concat_many'.
+    fn stringConcatManyBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let joined = TextBuilder()
+        for operand in operands {
+            joined.append((try text(operand)).value)
+        }
+
+        return allocate(HeapString(joined.build()))
+    }
+
+    /// Where the string is, when nothing else holds it; a new one
+    /// otherwise, as natively.
+    fn stringAppendBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let place = SilInterpreter.reference(operands[0])
+        let held = try text(try place.peek())
+        let added = TextBuilder()
+        for piece in operands[1...] {
+            added.append((try text(piece)).value)
+        }
+
+        if held.strong == 1 && !held.onStack {
+            held.append(added.build())
+            return none
+        }
+
+        let longer = allocate(HeapString(held.value + added.build()))
+        letGo(held)
+        try place.set(longer)
+        return none
+    }
+
+    /// 'string_count_range'.
+    fn stringCountRangeBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        var count = 0
+        for b in try byteRange(operands, 0) {
+            if !SilInterpreter.isContinuation(b) {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    /// 'string_at'.
+    fn stringAtBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let scalars = (try text(operands[0])).scalars
+        let index = SilInterpreter.integer(operands[1])
+        if index >= 0 && index < scalars.count {
+            return scalars[index]
+        }
+
+        throw SilTrap("string index out of range")
+    }
+
+    /// 'string_slice'.
+    fn stringSliceBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let scalars = (try text(operands[0])).scalars
+        let from = SilInterpreter.integer(operands[1])
+        let to = SilInterpreter.integer(operands[2])
+        if from < 0 || to > scalars.count || from > to {
+            throw SilTrap("string slice out of range")
+        }
+
+        return allocate(HeapString(SilInterpreter.join(scalars, from, to)))
+    }
+
+    /// 'string_utf8_at'.
+    fn stringUtf8AtBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let bytes = (try text(operands[0])).utf8
+        let at = SilInterpreter.integer(operands[1])
+        if at >= 0 && at < bytes.count {
+            return Int(bytes[at])
+        }
+
+        throw SilTrap("string index out of range")
+    }
+
+    /// 'string_utf8_load_U64'.
+    fn stringUtf8LoadU64Builtin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let bytes = (try text(operands[0])).utf8
+        let at = SilInterpreter.integer(operands[1])
+        if at >= 0 && at <= bytes.count - 8 {
+            return SilInterpreter.readU64(bytes, at)
+        }
+
+        throw SilTrap("string index out of range")
+    }
+
+    /// The bytes as a slice: a buffer of their own, or, lent, one of
+    /// the frame's that nothing releases, as a lent inline array's.
+    fn stringUtf8BytesBuiltin(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let bytes = (try text(operands[0])).utf8
+        if bytes.isEmpty {
+            return SliceValue.empty
+        }
+
+        var elements: AnyValue[] = []
+        elements.reserveCapacity(bytes.count)
+        for byte in bytes {
+            elements.append(Int(byte))
+        }
+
+        let buffer = HeapArray(ArrayType(.u8), elements)
+        if name == "string_utf8_lend" {
+            buffer.makeImmortal()
+            buffer.onStack = true
+            return SliceValue(buffer, 0, bytes.count)
+        }
+
+        return SliceValue(allocate(buffer), 0, bytes.count)
+    }
+
+    /// 'string_utf8_last_U64'.
+    fn stringUtf8LastU64Builtin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let bytes = (try text(operands[0])).utf8
+        var last = U8[](repeating: 0, count: 8)
+        var from = bytes.count - 8
+        if from < 0 {
+            from = 0
+        }
+
+        for i in from..<bytes.count {
+            last[i - from] = bytes[i]
+        }
+
+        return SilInterpreter.readU64(last, 0)
+    }
+
+    /// 'string_utf8_slice'.
+    fn stringUtf8SliceBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let bytes = (try text(operands[0])).utf8
+        let from = SilInterpreter.integer(operands[1])
+        let to = SilInterpreter.integer(operands[2])
+        if from < 0 || to > bytes.count || from > to {
+            throw SilTrap("string slice out of range")
+        }
+
+        if !SilInterpreter.isBoundary(bytes, from) || !SilInterpreter.isBoundary(bytes, to) {
+            throw SilTrap("string index not on a character boundary")
+        }
+
+        return allocate(HeapString(.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, from, to))))
+    }
+
+    /// 'bytes_find_any'.
+    fn bytesFindAnyBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let bytes = try SilInterpreter.bytesOf(operands[0])
+        let anyBytes = try SilInterpreter.bytesOf(operands[1])
+        for i in 0..<bytes.count {
+            if anyBytes.contains(bytes[i]) {
+                return i
+            }
+        }
+
+        return -1
+    }
+
+    /// 'bytes_count'.
+    fn bytesCountBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let wanted = U8.truncating(SilInterpreter.integer(operands[1]))
+        var count = 0
+        for b in try SilInterpreter.bytesOf(operands[0]) {
+            if b == wanted {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    /// 'string_from_ascii_words'.
+    fn stringFromAsciiWordsBuiltin(_ operands: AnyValue[]) -> AnyValue {
+        var bytes: U8[] = []
+        for word in 0..<5 {
+            let value = operands[word]! as! U64
+            for i in 0..<8 {
+                bytes.append(.truncating(value >> U64(8 * i)))
+            }
+        }
+
+        return allocate(HeapString(.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, 0, SilInterpreter.integer(operands[5])))))
+    }
+
+    /// 'string_split'.
+    fn stringSplitBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let separator = SilInterpreter.scalar(operands[1])
+        let scalars = (try text(operands[0])).scalars
+        var parts: AnyValue[] = []
+        var from = 0
+        for i in 0..<scalars.count {
+            if scalars[i] == separator {
+                parts.append(allocate(HeapString(SilInterpreter.join(scalars, from, i))))
+                from = i + 1
+            }
+        }
+
+        parts.append(allocate(HeapString(SilInterpreter.join(scalars, from, scalars.count))))
+        return allocate(HeapArray(ArrayType(.string), parts))
+    }
+
+    /// 'string_to_Int'.
+    fn stringToIntBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let text = (try self.text(operands[0])).value
+        if SilInterpreter.isInteger(text), let value = SilInterpreter.parseInteger(text) {
+            return SilInterpreter.pair(true, value)
+        }
+
+        return SilInterpreter.pair(false, 0)
+    }
+
+    /// 'string_to_F64'.
+    fn stringToF64Builtin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let text = String.fromUtf8Lossy(try byteRange(operands, 0))
+        // Too large for an F64 does not fit, as for toInt.
+        if SilInterpreter.isDecimal(text), let value = try? F64.parse(text), value.isFinite {
+            return SilInterpreter.pair(true, value)
+        }
+
+        return SilInterpreter.pair(false, F64(0))
+    }
+
+    /// To the nearest float in one rounding, as strtof does, not
+    /// through a double.
+    fn stringToF32Builtin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let text = String.fromUtf8Lossy(try byteRange(operands, 0))
+        if SilInterpreter.isDecimal(text), let value = try? F32.parse(text), value.isFinite {
+            return SilInterpreter.pair(true, value)
+        }
+
+        return SilInterpreter.pair(false, F32(0))
+    }
+}

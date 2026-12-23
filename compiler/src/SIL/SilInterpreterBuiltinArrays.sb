@@ -1,0 +1,510 @@
+module Compiler.SIL
+
+// What the interpreter does for the builtins of arrays and slices
+// ('array_', 'slice_'), each a function that 'SilInterpreter.perform'
+// calls: written out in its 'match', they made it a function too large to
+// optimise in a fuzz build.
+
+import Sable.Collections
+import Sable.Text
+
+extension SilInterpreter {
+    /// The whole of an array, viewed: the buffer shared, not copied.
+    /// The array moved into the view, which holds its buffer, empty or
+    /// not.
+    fn sliceOfTakeBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        if let wholeArray = operands[0] as? HeapArray {
+            return SliceValue(try SilInterpreter.alive(wholeArray), 0, wholeArray.elements.count)
+        }
+
+        return SliceValue.empty
+    }
+
+    /// 'slice_of' and 'slice_of_borrowed'.
+    fn sliceOfBuiltin(_ builtin: BuiltinInst, _ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        guard let array = operands[0] as? HeapArray else {
+            return SliceValue.empty
+        }
+
+        if (try SilInterpreter.alive(array)).elements.isEmpty {
+            return SliceValue.empty
+        }
+
+        if name == "slice_of" {
+            try retain(builtin.operands[0].type, array)
+        }
+
+        return SliceValue(array, 0, array.elements.count)
+    }
+
+    /// An array's element, or a slice's — checked against the slice's
+    /// count, not its buffer's.
+    fn arrayGetBuiltin(_ builtin: BuiltinInst, _ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let run = try SilInterpreter.elementsOf(operands[0])
+        let index = SilInterpreter.integer(operands[1])
+        guard let array = run.buffer, index >= 0 && index < run.count else {
+            throw SilTrap("array index out of range")
+        }
+
+        let element = array.elements[run.start + index]
+        if name == "array_get" {
+            try retain(builtin.type, element)
+        }
+
+        return element
+    }
+
+    /// 'array_init_once'.
+    fn arrayInitOnceBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let once = try SilInterpreter.elementsOf(operands[0])
+        let place = SilInterpreter.integer(operands[1])
+        guard let array = once.buffer, place >= 0 && place < once.count else {
+            throw SilTrap("array index out of range")
+        }
+
+        array.elements[once.start + place] = operands[2]
+        return none
+    }
+
+    /// 'array_make_unique'.
+    fn arrayMakeUniqueBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        let held = try address.peek()
+        if held is HeapArray {
+            _ = try unique(builtin.operands[0], address)
+        } else if held is SliceValue {
+            _ = try uniqueSlice(builtin.operands[0], address)
+        }
+
+        return none
+    }
+
+    /// 'array_set' and 'array_set_unique'.
+    fn arraySetBuiltin(_ builtin: BuiltinInst, _ name: String, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        if name == "array_set_unique" {
+            let held = try address.peek()
+            if let shared = held as? HeapArray, shared.strong > 1 {
+                throw SilTrap("array_set_unique on a shared array")
+            }
+
+            if let view = held as? SliceValue, let buffer = view.buffer, buffer.strong > 1 {
+                throw SilTrap("array_set_unique on a shared array")
+            }
+        }
+
+        let (array, at) = try writable(builtin.operands[0], address, SilInterpreter.integer(operands[1]))
+        let old = array.elements[at]
+        array.elements[at] = operands[2]
+        try release(array.type.element, old, depth)
+        return none
+    }
+
+    /// Only read: the buffer is not made the only reference's.
+    fn arrayElementRefBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let run = try SilInterpreter.elementsOf(try SilInterpreter.reference(operands[0]).peek())
+        let at = SilInterpreter.integer(operands[1])
+        guard let buffer = run.buffer, at >= 0 && at < run.count else {
+            throw SilTrap("array index out of range")
+        }
+
+        return ArrayElement(buffer, run.start + at)
+    }
+
+    /// 'array_remove_last'.
+    fn arrayRemoveLastBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+        if array.elements.isEmpty {
+            throw SilTrap("removeLast of an empty array")
+        }
+
+        return array.elements.removeLast()
+    }
+
+    /// Elements [from, to) of an array or a slice: a view of the same
+    /// buffer, which it holds a count of; nothing is copied.
+    fn arraySliceBuiltin(_ name: String, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let run = try SilInterpreter.elementsOf(operands[0])
+        let from = SilInterpreter.integer(operands[1])
+        let to = SilInterpreter.integer(operands[2])
+        if from < 0 || to > run.count || from > to {
+            throw SilTrap("array slice out of range")
+        }
+
+        guard let buffer = run.buffer, from != to else {
+            return SliceValue.empty
+        }
+
+        if name == "array_slice" {
+            try retain(buffer.type, buffer)
+        }
+
+        return SliceValue(buffer, run.start + from, to - from)
+    }
+
+    /// The view moved back into the array: its buffer as it is when it
+    /// is the whole of it, else a copy of its run, the view let go.
+    fn arrayOfSliceTakeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let run = try SilInterpreter.elementsOf(operands[0])
+        guard let buffer = run.buffer else {
+            return none
+        }
+
+        if run.start == 0 && run.count == buffer.elements.count {
+            return buffer
+        }
+
+        var copy: HeapArray? = none
+        if run.count != 0 {
+            let made = allocate(HeapArray(buffer.type, SilInterpreter.range(buffer.elements, run.start, run.count)))
+            for element in made.elements {
+                try retain(buffer.type.element, element)
+            }
+
+            copy = made
+        }
+
+        try release(builtin.operands[0].type, operands[0], depth)
+        return SilInterpreter.boxed(copy)
+    }
+
+    /// A slice as an array again: the buffer itself when the slice is
+    /// the whole of it, else a copy of its run.
+    fn arrayOfSliceBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let run = try SilInterpreter.elementsOf(operands[0])
+        guard let buffer = run.buffer, run.count != 0 else {
+            return none
+        }
+
+        if run.start == 0 && run.count == buffer.elements.count {
+            try retain(buffer.type, buffer)
+            return buffer
+        }
+
+        let copy = allocate(HeapArray(buffer.type, SilInterpreter.range(buffer.elements, run.start, run.count)))
+        for element in copy.elements {
+            try retain(buffer.type.element, element)
+        }
+
+        return copy
+    }
+
+    /// 'f(&xs[1..<3])': the array made unique and lent as the range's
+    /// view, whose reference to the buffer is the array's own for the
+    /// call. Should the callee let it go, the buffer is kept, not
+    /// freed, for the array to take back (runtime/arrays.c).
+    fn arrayLendRangeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        let from = SilInterpreter.integer(operands[1])
+        let to = SilInterpreter.integer(operands[2])
+        let count = (try SilInterpreter.elementsOf(try address.peek())).count
+        if from < 0 || to > count || from > to {
+            throw SilTrap("array slice out of range")
+        }
+
+        if !(try address.peek() is HeapArray) {
+            return SliceValue.empty
+        }
+
+        let lent = try unique(builtin.operands[0], address)
+        lent.lenders += 1
+        return SliceValue(lent, from, to - from)
+    }
+
+    /// The slice the call gave back: the array's reference again while
+    /// it is still the view, else stored over the range and let go.
+    fn arrayReturnRangeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        let from = SilInterpreter.integer(operands[1])
+        let to = SilInterpreter.integer(operands[2])
+        let back = operands[3]! as! SliceValue
+        if let lent = try address.peek() as? HeapArray {
+            lent.lenders -= 1
+            if back.buffer === lent && back.start == from && back.count == to - from {
+                return none
+            }
+
+            if lent.orphaned {
+                lent.orphaned = false
+                lent.strong = 1
+            } else {
+                lent.strong += 1
+            }
+        }
+
+        try storeSlice(builtin.operands[0], address, from, to, back, depth)
+        try release(builtin.operands[3].type, back, depth)
+        return none
+    }
+
+    /// 'f(&slice[1..<3])': the same, of a slice in a place, made the
+    /// only reference to its buffer first; the lenders before it are
+    /// kept for the return, as the runtime keeps them.
+    fn sliceLendRangeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        let marks = SilInterpreter.reference(operands[3])
+        let from = SilInterpreter.integer(operands[1])
+        let to = SilInterpreter.integer(operands[2])
+        let whole = try address.peek()! as! SliceValue
+        if from < 0 || to > whole.count || from > to {
+            throw SilTrap("array slice out of range")
+        }
+
+        try marks.set(0)
+        if whole.buffer == none {
+            return SliceValue.empty
+        }
+
+        let unique = try uniqueSlice(builtin.operands[0], address)
+        try marks.set(unique.buffer!.lenders)
+        unique.buffer!.lenders += 1
+        return SliceValue(unique.buffer, unique.start + from, to - from)
+    }
+
+    /// 'slice_return_range'.
+    fn sliceReturnRangeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        let from = SilInterpreter.integer(operands[1])
+        let to = SilInterpreter.integer(operands[2])
+        let back = operands[4]! as! SliceValue
+        if let whole = try address.peek() as? SliceValue, let lent = whole.buffer {
+            lent.lenders -= 1
+            if back.buffer === lent && back.start == whole.start + from && back.count == to - from {
+                return none
+            }
+
+            if lent.orphaned {
+                lent.orphaned = false
+                lent.strong = 1
+            } else {
+                lent.strong += 1
+            }
+        }
+
+        try storeSlice(builtin.operands[0], address, from, to, back, depth)
+        try release(builtin.operands[4].type, back, depth)
+        return none
+    }
+
+    /// A range lent for a call that will not return (an async
+    /// frame's drop, #1248): the view in its slot given back with
+    /// nothing stored, and the slot emptied; nothing where nothing
+    /// is lent.
+    fn arrayEndLendBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let ofSlice = builtin.name == "slice_end_lend"
+        let viewAddress = SilInterpreter.reference(operands[ofSlice ? 2 : 1])
+        guard let view = try viewAddress.peek() as? SliceValue, let buffer = view.buffer else {
+            return none
+        }
+
+        try viewAddress.set(none)
+        let place = try SilInterpreter.reference(operands[0]).peek()
+        let lent = ofSlice ? (place as? SliceValue)?.buffer : place as? HeapArray
+        if let lent = lent {
+            lent.lenders -= 1
+            if buffer === lent {
+                return none
+            }
+
+            if lent.orphaned {
+                lent.orphaned = false
+                lent.strong = 1
+            } else {
+                lent.strong += 1
+            }
+        }
+
+        try release((builtin.operands[ofSlice ? 2 : 1].type as! AddressType).pointee, view, depth)
+        return none
+    }
+
+    /// 'array_capacity'.
+    fn arrayCapacityBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        if let held = operands[0] as? HeapArray {
+            return (try SilInterpreter.alive(held)).capacity
+        }
+
+        return 0
+    }
+
+    /// 'array_reserve'.
+    fn arrayReserveBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let minimum = SilInterpreter.integer(operands[1])
+        if minimum > 0 {
+            (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).ensureCapacity(minimum)
+        }
+
+        return none
+    }
+
+    /// 'array_append_all'.
+    fn arrayAppendAllBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let run = try SilInterpreter.elementsOf(operands[1])
+        if run.count > 0 {
+            let element = (builtin.operands[1].type as! SliceType).element
+            let added = SilInterpreter.range(run.buffer!.elements, run.start, run.count)
+            let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+            array.ensureCapacity(array.elements.count + run.count)
+            for value in added {
+                try retain(element, value)
+                array.add(value)
+            }
+        }
+
+        return none
+    }
+
+    /// 'array_append_repeating'.
+    fn arrayAppendRepeatingBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let count = SilInterpreter.integer(operands[2])
+        if count < 0 {
+            throw SilTrap("cannot append a negative number of elements")
+        }
+
+        if count > 2_147_483_647 {
+            throw SilTrap("cannot append so many elements")
+        }
+
+        if count > 0 {
+            let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+            let element = builtin.operands[1].type
+            array.ensureCapacity(array.elements.count + count)
+            for _ in 0..<count {
+                try retain(element, operands[1])
+                array.add(operands[1])
+            }
+        }
+
+        return none
+    }
+
+    /// A hole is a none, which a release or a copy passes over.
+    fn arrayAppendHolesBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let count = SilInterpreter.integer(operands[1])
+        if count < 0 {
+            throw SilTrap("cannot append a negative number of elements")
+        }
+
+        if count > 2_147_483_647 {
+            throw SilTrap("cannot append so many elements")
+        }
+
+        if count > 0 {
+            (try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))).addRange(AnyValue[](repeating: none, count: count))
+        }
+
+        return none
+    }
+
+    /// 'array_take'.
+    fn arrayTakeBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let (array, at) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), SilInterpreter.integer(operands[1]))
+        let taken = array.elements[at]
+        if !array.type.element.isTrivial {
+            array.elements[at] = none
+        }
+
+        return taken
+    }
+
+    /// 'array_take_or_copy'.
+    fn arrayTakeOrCopyBuiltin(_ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let buffer = try SilInterpreter.alive(try SilInterpreter.reference(operands[0]).peek() as! HeapArray)
+        let at = try SilInterpreter.checkedIndex(SilInterpreter.integer(operands[1]), buffer.elements.count)
+        let taken = buffer.elements[at]
+        if operands[2] as! Bool {
+            buffer.elements[at] = none
+        } else {
+            try retain(buffer.type.element, taken)
+        }
+
+        return taken
+    }
+
+    /// Moved: the buffer is left with none, and then let go of.
+    fn arrayAppendTakenBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let view = operands[1]! as! SliceValue
+        if let buffer = view.buffer {
+            let source = try SilInterpreter.alive(buffer)
+            let element = source.type.element
+            let moved = source.strong == 1 && !source.immortal && view.count == source.elements.count
+            if view.count > 0 {
+                let added = SilInterpreter.range(source.elements, view.start, view.count)
+                let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+                array.ensureCapacity(array.elements.count + view.count)
+                for value in added {
+                    if !moved {
+                        try retain(element, value)
+                    }
+
+                    array.add(value)
+                }
+
+                if moved {
+                    source.elements = []
+                }
+            }
+
+            try release(builtin.operands[1].type, view, depth)
+        }
+
+        return none
+    }
+
+    /// 'array_append_utf8'.
+    fn arrayAppendUtf8Builtin(_ builtin: BuiltinInst, _ operands: AnyValue[]) throws(SilTrap) -> AnyValue {
+        let all = (try text(operands[1])).value.utf8Bytes()
+        let from = SilInterpreter.integer(operands[2])
+        let to = SilInterpreter.integer(operands[3])
+        if from < 0 || to < from || to > all.count {
+            throw SilTrap("UTF-8 offsets out of range")
+        }
+
+        if to > from {
+            let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+            var bytes: AnyValue[] = []
+            for i in from..<to {
+                bytes.append(Int(all[i]))
+            }
+
+            array.addRange(bytes)
+        }
+
+        return none
+    }
+
+    /// 'array_truncate'.
+    fn arrayTruncateBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let count = SilInterpreter.integer(operands[1])
+        let address = SilInterpreter.reference(operands[0])
+        if try address.peek() == none {
+            if count == 0 {
+                return none
+            }
+
+            throw SilTrap("array index out of range")
+        }
+
+        let array = try unique(builtin.operands[0], address)
+        if count < 0 || count > array.elements.count {
+            throw SilTrap("array index out of range")
+        }
+
+        // The first of them first, as the runtime ends them.
+        for i in count..<array.elements.count {
+            try release(array.type.element, array.elements[i], depth)
+        }
+
+        array.removeRange(count, array.elements.count - count)
+        return none
+    }
+
+    /// 'array_clear'.
+    fn arrayClearBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let address = SilInterpreter.reference(operands[0])
+        let old = try address.peek()
+        try address.set(none)
+        try release((builtin.operands[0].type as! AddressType).pointee, old, depth)
+        return none
+    }
+}

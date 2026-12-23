@@ -1,0 +1,70 @@
+module Main
+
+// Requests that may take long (LanguageServer/LongWork.sb), which are given
+// up when the client cancels them, and the words a plan of edits looks for
+// (EditPlan.sb).
+
+import Sable.Collections
+import Sable.Testing
+
+/// A server handling the request 7, which may take long.
+fn working() -> LanguageServer {
+    let server = LanguageServer()
+    server.answering = "7"
+    server.begins("Moving a.sb")
+    return server
+}
+
+fn arrives(_ server: LanguageServer, _ body: String) {
+    server.inbox.withLock { $0.append(.Body(body)) }
+}
+
+@test
+fn aRequestGoesOnUntilItIsCancelled() throws {
+    let server = working()
+    try server.goOn()
+    arrives(server, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{}}")
+    arrives(server, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":8}}")
+    try server.goOn()
+    arrives(server, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":7}}")
+    let failure = expectThrows(LspError.self) { try server.goOn() }
+    expect(failure?.code == LspError.requestCancelled)
+
+    // What else came is handled after, and the cancel is not again.
+    expect(server.backlog.count == 2)
+}
+
+@test
+fn aRequestIsCancelledByItsProgress() throws {
+    let server = working()
+    server.works["7"]!.token = "sable-progress-1"
+    arrives(server, "{\"jsonrpc\":\"2.0\",\"method\":\"window/workDoneProgress/cancel\",\"params\":{\"token\":\"sable-progress-2\"}}")
+    try server.goOn()
+    arrives(server, "{\"jsonrpc\":\"2.0\",\"method\":\"window/workDoneProgress/cancel\",\"params\":{\"token\":\"sable-progress-1\"}}")
+    expectThrows(LspError.self) { try server.goOn() }
+}
+
+@test
+fn anotherRequestIsNotCancelled() throws {
+    // One that does not say it may take long takes nothing from the inbox.
+    let server = LanguageServer()
+    server.answering = "7"
+    arrives(server, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":7}}")
+    try server.goOn()
+    expect(server.backlog.isEmpty)
+}
+
+@test
+fn wordsAreFoundWhole() {
+    let search = WordSearch(Set(["count", "größe", "x"]))
+    expect(search.isIn("a.count"))
+    expect(search.isIn("count"))
+    expect(search.isIn("let größe = 1"))
+    expect(search.isIn("(x)"))
+    expect(!search.isIn("recount counts count2 _count xx"))
+    expect(!search.isIn(""))
+    expect(!WordSearch(Set()).isIn("count"))
+    let long = "a".repeated(100)
+    expect(WordSearch(Set([long])).isIn("b \(long)"))
+    expect(!WordSearch(Set([long])).isIn("b \(long)a"))
+}

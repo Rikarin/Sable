@@ -3244,6 +3244,13 @@ member at a time.
   together see each other as they did. Where the folder has no module, more
   than one, or the file's own, there is no edit. The `public`s are annotated,
   to be confirmed, for a client that takes annotations.
+  What is looked into is the files that can have a value of a type that
+  moves, by the names that give one, and in them the bodies that write a
+  name of what moves (#1706).
+- What may take seconds, a refactoring or files moved, shows progress once
+  it has taken one (`window/workDoneProgress/create`), which can be
+  cancelled there or with `$/cancelRequest`: the request is answered
+  `RequestCancelled` (-32800) between two files.
 - Refactorings (`EditPlan.sb`, #1201). Of functions: inline a call, or a
   function at every call; change a signature; a parameter or a constant from
   an expression; a computed property to a function, a closure to a local

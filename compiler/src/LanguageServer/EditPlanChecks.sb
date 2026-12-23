@@ -113,8 +113,9 @@ extension LanguageServer {
 
         for key in reached {
             let input = analysisInput(made.snapshot, key)
+            try goOn()
             let after = Analysis.build(made.snapshot, key, input.dependencies, input.generate, input.lints, input.machine)
-            if let found = LanguageServer.difference(plan, made, before[key]!, after, before) {
+            if let found = try difference(plan, made, before[key]!, after, before) {
                 return found
             }
 
@@ -155,7 +156,7 @@ extension LanguageServer {
                 continue
             }
 
-            for (_, document) in made.snapshot.documents where made.snapshot.keyOf(document) == project.directory && plan.names.contains(where: { document.text.contains($0) }) {
+            for (_, document) in made.snapshot.documents where made.snapshot.keyOf(document) == project.directory && !plan.names(in: document).isEmpty {
                 keys.append(project.directory)
                 break
             }
@@ -184,38 +185,52 @@ extension LanguageServer {
     }
 
     /// What is different, for the worse, in a package after a plan's edits.
-    static fn difference(_ plan: EditPlan, _ made: PlannedFiles, _ before: Analysis, _ after: Analysis, _ analyses: Dictionary<String, Analysis>) -> String? {
-        // The files to look into: those the plan touches, and those with a
-        // name it may change.
-        let mentions = { (document: LspDocument) in
-            plan.names.contains(where: { document.text.contains($0) && Analysis.containsWord(document.text, $0) })
-        }
+    fn difference(_ plan: EditPlan, _ made: PlannedFiles, _ before: Analysis, _ after: Analysis, _ analyses: Dictionary<String, Analysis>) throws(LspError) -> String? {
+        // What to look into: the files the plan touches, and the members
+        // elsewhere with a name it may change. To bind those files whole
+        // took ten times as long, for a name many files have (#1706).
+        let every = plan.everyName
 
         var had: Dictionary<String, Int> = [:]
         var examplesHad: Dictionary<String, Int> = [:]
         var held: LspDocument[] = []
         let touchedBefore = plan.sources.map { LspWorkspace.keyOf($0.uri) }
-        for document in before.documents where touchedBefore.contains(LspWorkspace.keyOf(document.uri)) || mentions(document) {
-            for diagnostic in before.diagnosticsOf(document.file) where diagnostic.severity == .Error {
+        for document in before.documents {
+            let isTouched = touchedBefore.contains(LspWorkspace.keyOf(document.uri))
+            let names = isTouched ? every : plan.names(in: document)
+            if !isTouched && names.isEmpty {
+                continue
+            }
+
+            try goOn()
+            for diagnostic in isTouched ? before.diagnosticsOf(document.file) : before.diagnosticsOf(document.file, naming: WordSearch(names)) where diagnostic.severity == .Error {
                 had[diagnostic.id, default: 0] += 1
             }
 
             held.append(document)
         }
 
-        for (_, _, error) in LanguageServer.exampleErrors(before, held, plan.names) {
+        for (_, _, error) in LanguageServer.exampleErrors(before, held, every) {
             examplesHad[error.id, default: 0] += 1
         }
 
-        var looked = Set<SourceFile>()
+        // The files looked into whole, and each looked into with the names.
+        var whole = Set<SourceFile>()
+        var looked: (document: LspDocument, names: Set<String>)[] = []
         for document in after.documents {
-            let key = LspWorkspace.keyOf(document.uri)
-            if made.texts[key] == none && !mentions(document) {
+            let isTouched = made.texts[LspWorkspace.keyOf(document.uri)] != none
+            let names = isTouched ? every : plan.names(in: document)
+            if !isTouched && names.isEmpty {
                 continue
             }
 
-            looked.insert(document.file)
-            for diagnostic in after.diagnosticsOf(document.file) where diagnostic.severity == .Error {
+            try goOn()
+            looked.append((document: document, names: names))
+            if isTouched {
+                whole.insert(document.file)
+            }
+
+            for diagnostic in isTouched ? after.diagnosticsOf(document.file) : after.diagnosticsOf(document.file, naming: WordSearch(names)) where diagnostic.severity == .Error {
                 let left = had[diagnostic.id] ?? 0
                 had[diagnostic.id] = left - 1
                 if left <= 0 {
@@ -224,7 +239,7 @@ extension LanguageServer {
             }
         }
 
-        for (document, offset, error) in LanguageServer.exampleErrors(after, after.documents.filter({ looked.contains($0.file) }), plan.names) {
+        for (document, offset, error) in LanguageServer.exampleErrors(after, looked.map { $0.document }, every) {
             let left = examplesHad[error.id] ?? 0
             examplesHad[error.id] = left - 1
             if left <= 0 {
@@ -232,14 +247,14 @@ extension LanguageServer {
             }
         }
 
-        // A declaration's error in a file that has none of the names.
+        // A declaration's error in a file not looked into whole.
         var elsewhere: Dictionary<String, Int> = [:]
         for (diagnostic, _) in before.unplaced where diagnostic.severity == .Error {
             elsewhere[diagnostic.id, default: 0] += 1
         }
 
         for (diagnostic, tree) in after.unplaced where diagnostic.severity == .Error {
-            guard let file = tree, !looked.contains(file) else {
+            guard let file = tree, !whole.contains(file) else {
                 continue
             }
 
@@ -288,7 +303,8 @@ extension LanguageServer {
             return false
         }
 
-        for document in after.documents where looked.contains(document.file) {
+        for (document, names) in looked {
+            try goOn()
             let key = LspWorkspace.keyOf(document.uri)
             let text = made.texts[key]
             let model = after.model(document.file)
@@ -321,7 +337,7 @@ extension LanguageServer {
                     continue
                 }
 
-                if !plan.names.contains(token.text) && !changedMembers.contains(where: { $0.contains(start) }) {
+                if !names.contains(token.text) && !changedMembers.contains(where: { $0.contains(start) }) {
                     continue
                 }
 

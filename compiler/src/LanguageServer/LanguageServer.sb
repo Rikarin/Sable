@@ -172,6 +172,11 @@ final class LanguageServer {
     /// The progress begun for requests not answered yet, by their tokens.
     var progressShown = Set<String>()
 
+    /// The requests that may take long, handled or put aside, by their
+    /// keys; and the key of the one being handled (LongWork.sb).
+    var works: Dictionary<String, LongWork> = [:]
+    var answering: String = ""
+
     /// The requests the client cancelled before they were handled.
     var cancelled = Set<String>()
 
@@ -335,10 +340,8 @@ final class LanguageServer {
 
             // A cancel for a request that came with it, not handled yet.
             for frame in taken {
-                if case .Body(let text) = frame, text.contains("$/cancelRequest") {
-                    if let message = try? parse(text), Lsp.string(message, "method") == "$/cancelRequest", let id = Lsp.get(Lsp.get(message, "params"), "id") {
-                        cancelled.insert(Lsp.keyOf(id))
-                    }
+                if let key = cancels(frame) {
+                    cancelled.insert(key)
                 }
             }
 
@@ -467,14 +470,19 @@ final class LanguageServer {
     /// it needs is made on another thread.
     fn answer(_ id: JsonValue, _ method: String, _ parameters: JsonValue?, _ snapshot: LspSnapshot) {
         do {
+            answering = Lsp.keyOf(id)
             let result = try guarded(method, { () throws(LspError) in try dispatch(method, snapshot, parameters) })
+            endWork(answering)
             respond(id, result)
         } catch {
             if error.code == LspError.pending {
+                // What it waits for takes seconds.
+                showWork(answering)
                 parked.append((id: id, method: method, parameters: parameters, snapshot: snapshot))
                 return
             }
 
+            endWork(answering)
             sendError(id, error.code, error.message)
         }
     }
@@ -489,6 +497,7 @@ final class LanguageServer {
             let key = Lsp.keyOf(request.id)
             if cancelled.contains(key) {
                 cancelled.remove(key)
+                endWork(key)
                 sendError(request.id, LspError.requestCancelled, "cancelled")
                 continue
             }
@@ -958,7 +967,7 @@ final class LanguageServer {
                 let taken = held
                 held = none
                 return taken
-            })
+            })!
 
             var made: Analysis? = none
             var panic: PanicInfo? = none

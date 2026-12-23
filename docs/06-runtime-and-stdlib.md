@@ -1446,11 +1446,6 @@ Sable.Collections   Dictionary Set Deque OrderedDictionary
                     SortedDictionary SortedSet (B-trees, range queries),
                     OrderedSet, FrozenDictionary FrozenSet,
                     WeakKeyDictionary (below)
-Sable.Collections.Archetypes
-                    an entity component system's storage (below):
-                    ColumnLayout (columns of run-time types in 16 KB
-                    blocks), ColumnBlock (typed columns, versions, rows
-                    moved between layouts), ColumnStore, CommandBuffer
 Sable.Audio         audio (below): WavFile, FlacFile (RFC 9639, checked
                     by its CRCs and MD5), OpusDecoder (RFC 6716 and
                     8251), OggOpusFile (RFC 7845), VorbisDecoder and
@@ -2222,9 +2217,9 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
-Web.Server, Web, Collections.Archetypes, Audio, Web.Grpc and Mediator. A core module never imports an extension, directly or
-through another (S3239), so a conformance joining the two lives in the
-extension:
+Web.Server, Web, Audio, Web.Grpc and Mediator. A core module never imports
+an extension, directly or through another (S3239), so a conformance joining
+the two lives in the extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
 
 ### Naming a type at a call
@@ -2651,51 +2646,6 @@ made in the compiler's interpreter, and its arrays are written as constant
 arrays are (`array_literal`). A constant with more than 256 elements in it is
 kept in a global, stored once as the program starts, and any other is written
 wherever it is read. A `static let` is made as the program starts, as ever.
-
-### Archetype storage
-
-`Sable.Collections.Archetypes` keeps an entity component system's
-components (issue #313): the rows of one archetype, a set of component
-types, in blocks of typed columns, as Vixen, Unity's DOTS and Arch do. What
-an entity, a query, a system or a schedule is stays the engine's; the
-module has the bytes.
-
-- **Layouts from metadata.** `ColumnLayout` is made of `Type`s, the run-time
-  metadata of #297, so an engine adds a component to an archetype without a
-  generic of every combination: a column a type, `capacity` rows in a block
-  of 16 KB (`budget`). A type with references, of no bytes (a tag, which is
-  the engine's signature's) or aligned to more than 16 has no column.
-- **Typed columns.** A `ColumnBlock` keeps a `U8` array a column, so that a
-  loop can change one column while it reads others. `withColumn` lends a
-  column as `T[:]` of the block's own bytes (`reinterpreted(as:)`), for a
-  loop of the program's own; `column` reads one; `forEach(A, B) { (inout A,
-  B) in }` (and of one and three columns) goes through a block over slices
-  of its columns, allocating nothing, the body inlined into a loop the
-  optimiser vectorises where the columns are plain numbers. Each value is
-  copied out to the body and back: an element of a slice lent to a closure
-  where it is keeps the loop from vectorising, as raw pointers' loads do
-  (`RawPtr` is an address, which LLVM's alias analysis cannot follow).
-  `ColumnStore.parallelForEach` gives blocks to the pool's threads (#57).
-- **Versions.** Each column of a block carries the version of the last
-  access that could change it (`ColumnStore.version`, which the engine moves
-  on), and `hasChanged(_:since:)` is a system's change filter.
-- **Rows move by the last.** A row taken out is filled by the last, of the
-  block or of the store's last block, so blocks stay packed; `remove` and
-  `move(at:to:)` say which row moved, for the engine to note where its
-  entity is. `move` copies the columns two layouts share — how an entity's
-  components follow it as one is added or removed.
-- **Commands.** `CommandBuffer` records creating and destroying entities
-  and adding, setting and removing components while blocks are gone
-  through, values as their bytes, and plays them back in order once nothing
-  is; entities a buffer creates are named before they exist, and threads'
-  buffers are joined in order.
-- **As fast as Vixen's.** `benchmarks/library/archetype-iterate` moves a
-  million entities' positions by their velocities, `(inout Position,
-  Velocity)`, in the time of Vixen's span loop over its chunks in .NET,
-  and in C and Rust ports of the same layout. `tools/bench/vixen-ecs/run.py`
-  holds a small ECS over this module to Vixen's own `World`, built from a
-  checkout of it, on the same machine: a pass over a million entities is to
-  take at most 1.2 of Vixen's time (#313).
 
 ### Audio
 

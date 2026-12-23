@@ -1347,7 +1347,7 @@ The last C# release is 0.9.3. Then:
    - [x] `Directory.Build.props`: `benchmarks/support/dotnet/Benchmarks.csproj`
      takes its `TargetFramework`, `LangVersion`, `Nullable` and
      `ImplicitUsings` from it, so they move into that project (the
-     concurrency and vixen-ecs projects set their own). `.editorconfig`'s
+     concurrency project sets its own). `.editorconfig`'s
      C# rules stay, for the .NET ports of the benchmarks. (The rest of it,
      `TreatWarningsAsErrors`, `InvariantGlobalization` and the analysers,
      was the compiler's, and goes.)

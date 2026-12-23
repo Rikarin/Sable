@@ -336,3 +336,364 @@ fn main() {
 
     print("\(o.name) \(o.own.one)")
 }
+//=== what-is-put-in-an-element-lent-out-of-a-shared-objects-array-is-shared
+//@ run: run -O2
+// The array is out of its place for each call in a build without the
+// exclusivity checks: what the calls store is shared once it is back.
+module Test
+
+import Sable.Concurrency
+
+let gone: Atomic<Int> = Atomic(0)
+
+@immutable
+final class Held {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+
+    // What it may do is not known where one is let go of: the arrays are held for the calls.
+    deinit { gone.add(1) }
+}
+
+struct Pair {
+    var list: Held[] = []
+
+    @inline(never)
+    mutating fn put(_ held: Held) { list = [held] }
+}
+
+final class Box {
+    var lists: Held[][] = [[], []]
+    var pairs: Pair[] = [Pair(), Pair()]
+}
+
+@inline(never)
+fn append(_ slot: inout Held[], _ held: Held) { slot.append(held) }
+
+@inline(never)
+fn exchange(_ a: inout Held[], _ b: inout Held[]) {
+    let t = a
+    a = b
+    b = t
+}
+
+@inline(never)
+fn fill(_ box: Box, _ i: Int) {
+    append(&box.lists[i % 2], Held(i))
+    box.pairs[i % 2].put(Held(i))
+    var other = [Held(i), Held(i)]
+    exchange(&box.lists[(i + 1) % 2], &other)
+}
+
+fn main() async {
+    let box = Mutex(Box())
+    await withTaskGroup(of: Int.self) { group in
+        for _ in 0..<4 {
+            group.spawn {
+                var seen = 0
+                for i in 0..<100 {
+                    let read = box.withLock { b in
+                        fill(b, i)
+                        return (b.lists[0], b.pairs[0].list)
+                    }
+
+                    seen += read.0.count > 0 && read.1.count == 1 ? 1 : 0
+                }
+
+                return seen
+            }
+        }
+
+        var all = 0
+        for await seen in group {
+            all += seen
+        }
+
+        print(all)
+    }
+}
+//=== what-is-put-in-an-element-lent-out-of-a-shared-objects-array-is-shared-size
+//@ source: what-is-put-in-an-element-lent-out-of-a-shared-objects-array-is-shared
+//@ run: run -Os
+//=== what-is-put-in-an-element-lent-out-of-a-shared-objects-array-is-shared-unoptimised
+//@ source: what-is-put-in-an-element-lent-out-of-a-shared-objects-array-is-shared
+//@ run: run -O0 --exclusivity=unchecked
+//=== what-an-async-call-puts-in-an-element-lent-is-shared-once-it-is-done
+//@ run: run -O2
+module Test
+
+import Sable.Concurrency
+
+final class Held {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+struct Pair {
+    var list: Held[] = []
+}
+
+final class Owner {
+    var lists: Held[][] = [[], []]
+    var pair: Pair = Pair()
+    deinit { print("owner gone") }
+}
+
+@inline(never)
+async fn element(_ list: inout Held[], _ n: Int, _ ready: Channel<Int>, _ go: Channel<Int>) {
+    list.append(Held(n))
+    await ready.send(1)
+    _ = await go.receive()
+    list.append(Held(n + 1))
+}
+
+@inline(never)
+async fn whole(_ pair: inout Pair, _ n: Int, _ o: Owner, _ ready: Channel<Int>, _ go: Channel<Int>) {
+    pair.list = [Held(n)]
+    await ready.send(1)
+    _ = await go.receive()
+    pair = Pair(list: [Held(n + 1)])
+}
+
+fn total(_ o: Owner) -> Int {
+    var sum = 0
+    for list in o.lists {
+        for held in list {
+            sum += held.n
+        }
+    }
+
+    return sum + (o.pair.list.first?.n ?? 0)
+}
+
+fn main() async {
+    let o = Owner()
+    let ready = Channel<Int>(capacity: 1)
+    let go = Channel<Int>(capacity: 1)
+    unsafe {
+        let first = Task.spawn {
+            await element(&o.lists[0], 1, ready, go)
+            await whole(&o.pair, 10, o, ready, go)
+        }
+        _ = await ready.receive()
+        await go.send(1)
+        _ = await ready.receive()
+        await go.send(1)
+        await first.value
+        print("finished \(total(o))")
+        print("again \(await Task.spawn { total(o) }.value)")
+    }
+}
+//=== what-an-async-call-puts-in-an-element-lent-is-shared-once-it-is-done-size
+//@ source: what-an-async-call-puts-in-an-element-lent-is-shared-once-it-is-done
+//@ run: run -Os
+//=== what-an-async-call-puts-in-an-element-lent-is-shared-once-it-is-done-unoptimised
+//@ source: what-an-async-call-puts-in-an-element-lent-is-shared-once-it-is-done
+//@ run: run -O0 --exclusivity=unchecked
+//=== what-an-async-call-put-in-an-element-lent-is-shared-as-its-task-is-dropped
+//@ run: run -O2
+// The program ends while an element and a whole field are lent to calls that wait.
+module Test
+
+import Sable.Concurrency
+
+final class Held {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+struct Pair {
+    var list: Held[] = []
+}
+
+final class Owner {
+    var lists: Held[][] = [[], []]
+    var pair: Pair = Pair()
+    deinit { print("owner gone") }
+}
+
+@inline(never)
+async fn element(_ list: inout Held[], _ n: Int, _ ready: Channel<Int>, _ go: Channel<Int>) {
+    list.append(Held(n))
+    await ready.send(1)
+    _ = await go.receive()
+    list.append(Held(n + 1))
+}
+
+@inline(never)
+async fn whole(_ pair: inout Pair, _ n: Int, _ o: Owner, _ ready: Channel<Int>, _ go: Channel<Int>) {
+    pair.list = [Held(n)]
+    await ready.send(1)
+    _ = await go.receive()
+    pair = Pair(list: [Held(n + 1)])
+}
+
+@inline(never)
+async fn begin(_ o: Owner, _ inElement: Channel<Int>, _ inWhole: Channel<Int>) {
+    let never = Channel<Int>()
+    unsafe {
+        Task.spawn { await element(&o.lists[0], 1, inElement, never) }
+        Task.spawn { await whole(&o.pair, 10, o, inWhole, never) }
+    }
+}
+
+fn main() async {
+    let inElement = Channel<Int>(capacity: 1)
+    let inWhole = Channel<Int>(capacity: 1)
+    await begin(Owner(), inElement, inWhole)
+    _ = await inElement.receive()
+    _ = await inWhole.receive()
+    print("ends")
+}
+//=== what-an-async-call-put-in-an-element-lent-is-shared-as-its-task-is-dropped-size
+//@ source: what-an-async-call-put-in-an-element-lent-is-shared-as-its-task-is-dropped
+//@ run: run -Os
+//=== what-an-async-call-put-in-an-element-lent-is-shared-as-its-task-is-dropped-unoptimised
+//@ source: what-an-async-call-put-in-an-element-lent-is-shared-as-its-task-is-dropped
+//@ run: run -O0 --exclusivity=unchecked
+//=== what-is-put-where-an-accessor-of-a-lent-dictionary-says-is-shared
+//@ run: run -O2
+// The dictionary is in a slot for the accessor, which gives back the address of a
+// value: what is appended there after it is in the dictionary the object holds.
+module Test
+
+import Sable.Concurrency
+
+class Symbol {
+    let name: String
+    var called: String => name
+
+    init(_ name: String) { self.name = name }
+    deinit { gone.add(1) }
+}
+
+final class Sub: Symbol {
+    override var called: String => "\(name)!"
+}
+
+let gone: Atomic<Int> = Atomic(0)
+
+final class Module {
+    var list: Symbol[] = []
+    var byName: Dictionary<String, Symbol[]>? = none
+    var plain: Dictionary<String, Symbol[]> = [:]
+
+    @inline(never)
+    fn add(_ member: Symbol) {
+        list.append(member)
+        if byName != none {
+            byName![member.called, default: []].append(member)
+        }
+    }
+
+    @inline(never)
+    fn addPlain(_ member: Symbol) {
+        plain[member.called, default: []].append(member)
+    }
+
+    @inline(never)
+    fn named(_ name: String) -> Int {
+        if byName == none {
+            byName = Module.index(list)
+        }
+
+        return (byName![name] ?? []).count
+    }
+
+    static fn index(_ members: Symbol[]) -> Dictionary<String, Symbol[]> {
+        var index: Dictionary<String, Symbol[]> = [:]
+        for member in members {
+            index[member.called, default: []].append(member)
+        }
+
+        return index
+    }
+}
+
+fn main() async {
+    let shared = Mutex(Module())
+    let one = Task.spawn {
+        shared.withLock { m in
+            m.add(Sub("a"))
+            print(m.named("a!"))
+            for i in 0..<20 {
+                m.add(i % 2 == 0 ? Symbol("n\(i % 5)") : Sub("a"))
+                m.addPlain(Symbol("p\(i % 5)"))
+            }
+        }
+    }
+    await one.value
+    print(shared.withLock { "\($0.named("a!")) \($0.plain.count)" })
+}
+//=== what-is-put-where-an-accessor-of-a-lent-dictionary-says-is-shared-size
+//@ source: what-is-put-where-an-accessor-of-a-lent-dictionary-says-is-shared
+//@ run: run -Os
+//=== what-is-put-where-an-accessor-of-a-lent-dictionary-says-is-shared-unoptimised
+//@ source: what-is-put-where-an-accessor-of-a-lent-dictionary-says-is-shared
+//@ run: run -O0 --exclusivity=unchecked
+//=== what-is-put-where-an-inlined-accessor-of-a-lent-dictionary-says-is-shared
+//@ run: run -O2
+// The accessor called in one place alone is inlined there: the address is made of the
+// slot the dictionary is lent in, and used once the dictionary is back.
+module Test
+
+import Sable.Concurrency
+
+class Symbol {
+    let name: String
+    var called: String => name
+
+    init(_ name: String) { self.name = name }
+    deinit { gone.add(1) }
+}
+
+final class Sub: Symbol {
+    override var called: String => "\(name)!"
+}
+
+let gone: Atomic<Int> = Atomic(0)
+
+final class Module {
+    var list: Symbol[] = []
+    var byName: Dictionary<String, Symbol[]>? = none
+
+    @inline(never)
+    fn add(_ member: Symbol) {
+        list.append(member)
+        if byName != none {
+            byName![member.called, default: []].append(member)
+        }
+    }
+
+    @inline(never)
+    fn named(_ name: String) -> Int {
+        if byName == none {
+            byName = [name: list]
+        }
+
+        return (byName![name] ?? []).count
+    }
+}
+
+fn main() async {
+    let shared = Mutex(Module())
+    let one = Task.spawn {
+        shared.withLock { m in
+            m.add(Sub("a"))
+            print(m.named("a!"))
+            for i in 0..<20 {
+                m.add(i % 2 == 0 ? Symbol("n\(i % 5)") : Sub("a"))
+            }
+        }
+    }
+    await one.value
+    print(shared.withLock { "\($0.named("a!"))" })
+}
+//=== what-is-put-where-an-inlined-accessor-of-a-lent-dictionary-says-is-shared-size
+//@ source: what-is-put-where-an-inlined-accessor-of-a-lent-dictionary-says-is-shared
+//@ run: run -Os
+//=== what-is-put-where-an-inlined-accessor-of-a-lent-dictionary-says-is-shared-unoptimised
+//@ source: what-is-put-where-an-inlined-accessor-of-a-lent-dictionary-says-is-shared
+//@ run: run -O0 --exclusivity=unchecked

@@ -111,6 +111,60 @@ fn aModuleBeingLoweredMakesItsValuesBeforeItUsesThem(_ body: String, _ isRefused
     expect(problems.allSatisfy({ $0.hasPrefix("@f bb") && $0.contains("does not dominate") }))
 }
 
+/// What is stored in an array that is out of its place for a call is shared
+/// once it is back: before, the place has no array to ask whether it is shared.
+@test(arguments: [("", true), ("  builtin \"share_into_at\"(%0, %2) : $()\n", false)])
+fn whatAnArrayOutOfItsPlaceIsGivenIsSharedOnceItIsBack(_ after: String, _ isRefused: Bool) throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil @f : $(*[[Int]]) -> () {
+        bb0(%0 : $*[[Int]]):
+          %1 = integer_literal $Int, 0
+          %2 = builtin "array_element_addr"(%0, %1) : $*[Int]
+          %3 = load [take] %0
+          builtin "share_into_at"(%0, %2) : $()
+          store %3 to [assign] %0
+        \(after)  return
+        }
+        """)
+    for instruction in silModule.functions[0].blocks[0].instructions {
+        if let held = instruction as? LoadInst {
+            held.isHeld = true
+        }
+    }
+
+    let problems = SilVerifier.verifyShared(silModule)
+    expect(problems.isEmpty == !isRefused)
+    expect(problems.allSatisfy({ $0.contains("is not shared once it is back") }))
+}
+
+/// What an address made in a slot a value was lent in is in is held by the
+/// place again after that, which is what is asked then.
+@test(arguments: [("%2", true), ("%0", false)])
+fn aSlotAValueWasLentInIsNotAskedOnceItIsBack(_ asked: String, _ isRefused: Bool) throws(SilParseError) {
+    let silModule = try SilParser.parse("""
+        sil @f : $(*[[Int]], *[Int]) -> () {
+        bb0(%0 : $*[[Int]], %1 : $*[Int]):
+          %2 = alloc_stack $[[Int]]
+          %3 = load [take] %0
+          store %3 to [init] %2
+          builtin "share_into_at"(%2, %1) : $()
+          br bb1
+        bb1:
+          %4 = load [take] %2
+          store %4 to [assign] %0
+          br bb2
+        bb2:
+          builtin "share_into_at"(\(asked), %1) : $()
+          return
+        }
+        """)
+    let first = silModule.functions[0].blocks[0].instructions.compactMap({ $0 as? LoadInst })[0]
+    first.isHeld = true
+    let problems = SilVerifier.verifyShared(silModule)
+    expect(problems.isEmpty == !isRefused)
+    expect(problems.allSatisfy({ $0.hasPrefix("@f bb2") && $0.contains("which is back in its place") }))
+}
+
 @test
 fn aBuiltinChecksItsOperands() throws(SilParseError) {
     try expectRejected("""

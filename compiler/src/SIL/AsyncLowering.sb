@@ -123,6 +123,9 @@ public struct AsyncLowering {
         silModule.asyncLowered = true
         ShareStores.run(silModule)
         AsyncLowering.verify(silModule, after: "ShareStores")
+        if silModule.verification != .Never, let problem = SilVerifier.verifyShared(silModule).first {
+            fatalError("internal error: SIL verification failed after ShareStores: \(problem)")
+        }
 
         AsyncLowerer(silModule).run()
         AsyncLowering.verify(silModule, after: "AsyncLowering")
@@ -176,6 +179,10 @@ final class AsyncLowerer {
     /// The calls that move the addresses in what is lent in a slot, by the
     /// store that lends it (LentAddresses.moving).
     var lentMoving: Dictionary<SilInstruction, ApplyInst[]> = [:]
+
+    /// The elements shared once an array held for a call is back in its
+    /// place, by the load that took it out (HeldStorage.move).
+    var heldElements: Dictionary<SilInstruction, SilValue[]> = [:]
 
     /// For the function being split, its places it may suspend so far (the C#'s list Suspend is given).
     var suspensions: AsyncSuspension[] = []
@@ -704,6 +711,7 @@ final class AsyncLowerer {
             }
         }
 
+        heldElements = AsyncLowerer.elementsOfHeld(function)
         let name = function.name
         let original = function.type
         let frameHead = head(original.result, original.thrown)
@@ -1072,7 +1080,15 @@ final class AsyncLowerer {
             for value in suspension.owned.reversed() {
                 if let held = value as? LoadInst, held.isHeld, let index = spilled[held], let place = reached(block, held.address, suspension.owned) {
                     let back = block.append(LoadInst(block.append(RefElementAddrInst(frameSelf, index)), .Take))
+                    // Another thread may reach the place, which nothing here asks of what holds it.
+                    _ = block.append(BuiltinInst("share", .unit, [back]))
                     _ = block.append(StoreInst(back, place, .Assign))
+                    for element in heldElements[held] ?? [] {
+                        if let at = reached(block, element, suspension.owned) {
+                            _ = block.append(BuiltinInst("share_into_at", .unit, [place, at]))
+                        }
+                    }
+
                     givenBack.append(held)
                 }
             }
@@ -1087,7 +1103,9 @@ final class AsyncLowerer {
                         }
                     }
 
-                    _ = block.append(StoreInst(block.append(LoadInst(slot, .Take)), place, .Assign))
+                    let back = block.append(LoadInst(slot, .Take))
+                    _ = block.append(BuiltinInst("share", .unit, [back]))
+                    _ = block.append(StoreInst(back, place, .Assign))
                 }
             }
 
@@ -1145,6 +1163,31 @@ final class AsyncLowerer {
 
         _ = slots.append(ReturnInst(none))
         _ = silModule.add(dropFunction)
+    }
+
+    /// What is shared as each array held for a call is put back.
+    static fn elementsOfHeld(_ function: SilFunction) -> Dictionary<SilInstruction, SilValue[]> {
+        var found: Dictionary<SilInstruction, SilValue[]> = [:]
+        for block in function.blocks {
+            for (i, instruction) in block.instructions.enumerated() {
+                guard let store = instruction as? StoreInst, let held = store.value as? LoadInst, held.isHeld, held.address === store.address, found[held] == none else {
+                    continue
+                }
+
+                var elements: SilValue[] = []
+                for following in block.instructions[(i + 1)...] {
+                    guard let share = following as? BuiltinInst, share.name == "share_into_at" else {
+                        break
+                    }
+
+                    elements.append(share.operands[1])
+                }
+
+                found[held] = elements
+            }
+        }
+
+        return found
     }
 
     /// The owned values live — made and not yet consumed — at each place the

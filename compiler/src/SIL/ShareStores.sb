@@ -440,12 +440,16 @@ final class ShareStoresFunction {
     var entered: Dictionary<SilBlock, Int>? = none
     let owners: [String: ShareStoresOwner]
 
+    /// The slots a place's value is in while it is lent, found once.
+    let lentSlots: Dictionary<SilValue, (place: SilValue, within: Set<SilInstruction>)>
+
     /// The calls whose address is followed as a part of a root's.
     var projectedCalls = Set<SilValue>()
 
     init(_ function: SilFunction, _ owners: [String: ShareStoresOwner]) {
         self.function = function
         self.owners = owners
+        lentSlots = HeldStorage.lentSlots(function)
     }
 
     fn run() {
@@ -549,6 +553,30 @@ final class ShareStoresFunction {
         seen.insert(root.address)
         var projected: SilInstruction[] = []
 
+        /// What is in the place moved into a slot for a call that is lent it
+        /// (HeldStorage.lend): shared as it is put back. An address the call
+        /// gives back is in what the owner holds from then on, and the slot,
+        /// which has no owner, is gone.
+        fn lentOut(_ held: LoadInst) {
+            var inside: SilValue[] = []
+            for use in usesOf(held) {
+                if let store = use as? StoreInst, store.value === held, store.address is AllocStackInst {
+                    inside.append(store.address)
+                }
+            }
+
+            while let address = inside.popLast() {
+                for use in usesOf(address) {
+                    if HeldStorage.around(use) != none || ((use as? BuiltinInst)?.name ?? "") == "box_project_unique" {
+                        inside.append(use)
+                    } else if use is ApplyInst, let given = use.type as? AddressType, !given.pointee.isTrivial, seen.insert(use) {
+                        projected.append(use)
+                        projectedCalls.insert(use)
+                    }
+                }
+            }
+        }
+
         fn holds(_ value: SilValue) {
             if ShareStores.mayHold(value.type) && seen.insert(value) {
                 pending.append((value: value, direct: false))
@@ -570,6 +598,10 @@ final class ShareStoresFunction {
 
             for use in usesOf(value) {
                 let builtin = use as? BuiltinInst
+                if direct, let held = use as? LoadInst, held.isHeld {
+                    lentOut(held)
+                }
+
                 if direct && (use is LoadInst || use is LoadBorrowInst || use is LoadWeakInst || use is LoadUnownedInst) {
                     continue
                 }
@@ -705,7 +737,41 @@ final class ShareStoresFunction {
     }
 
     fn shareBefore(_ store: SilInstruction, _ root: ShareStoresRoot, _ value: SilValue) {
-        before[store, default: []].append(root.owner.map { BuiltinInst("share_into", .unit, [$0, value]) } ?? BuiltinInst("share_global", .unit, [value]))
+        let (here, steps) = asked(root, at: store)
+        before[store, default: []].append(contentsOf: steps)
+        before[store, default: []].append(here.owner.map { BuiltinInst("share_into", .unit, [$0, value]) } ?? BuiltinInst("share_global", .unit, [value]))
+    }
+
+    /// The root with the owner to ask at the instruction. One in a slot a
+    /// place's value was lent in is there only while it is lent: an element's
+    /// address made then, as an accessor inlined there makes one, is of an
+    /// array the place itself holds after that. With what makes its address there.
+    fn asked(_ root: ShareStoresRoot, at instruction: SilInstruction) -> (root: ShareStoresRoot, steps: SilInstruction[]) {
+        guard let owner = root.owner, owner.type is AddressType else {
+            return (root: root, steps: [])
+        }
+
+        var base = owner
+        var parts: SilInstruction[] = []
+        while let around = HeldStorage.around(base) {
+            parts.append(base as! SilInstruction)
+            base = around
+        }
+
+        guard let lent = lentSlots[base], !lent.within.contains(instruction) else {
+            return (root: root, steps: [])
+        }
+
+        var steps: SilInstruction[] = []
+        var at = lent.place
+        for part in parts.reversed() {
+            let inner = part.operands[0]
+            let made = part.clone({ $0 === inner ? at : $0 }, { $0 })
+            steps.append(made)
+            at = made
+        }
+
+        return (root: ShareStoresRoot(address: root.address, owner: at, isLet: root.isLet), steps: steps)
     }
 
     /// What the root's storage holds, shared once the instruction is done.
@@ -735,12 +801,12 @@ final class ShareStoresFunction {
         if let call = instruction as? TryApplyInst {
             call.normal = ownEdge(call.normal)
             call.error = ownEdge(call.error)
-            atStart[call.normal] = ShareStoresFunction.adding(atStart[call.normal] ?? [], root, made)
-            atStart[call.error] = ShareStoresFunction.adding(atStart[call.error] ?? [], root, made.flatMap({ ShareStoresFunction.remade($0) }))
+            atStart[call.normal] = ShareStoresFunction.adding(atStart[call.normal] ?? [], asked(root, at: call), made)
+            atStart[call.error] = ShareStoresFunction.adding(atStart[call.error] ?? [], asked(root, at: call), made.flatMap({ ShareStoresFunction.remade($0) }))
         } else if instruction.isTerminator {
             fatalError("in \(function.name), the address a \(root.address.opcode) gives is used by a \(instruction.opcode)")
         } else {
-            after[instruction] = ShareStoresFunction.adding(after[instruction] ?? [], root, made)
+            after[instruction] = ShareStoresFunction.adding(after[instruction] ?? [], asked(root, at: instruction), made)
         }
     }
 
@@ -760,17 +826,18 @@ final class ShareStoresFunction {
 
     /// The list of a place, with the root's storage shared there if it is
     /// not yet: at 'made', where the root's address is made again for it.
-    static fn adding(_ list: SilInstruction[], _ of: ShareStoresRoot, _ made: SilInstruction?) -> SilInstruction[] {
+    static fn adding(_ list: SilInstruction[], _ of: (root: ShareStoresRoot, steps: SilInstruction[]), _ made: SilInstruction?) -> SilInstruction[] {
         var added = list
-        var root = of
+        var root = of.root
         if let again = made {
             added.append(again)
-            root = ShareStoresRoot(address: again, owner: of.owner, isLet: of.isLet)
+            root = ShareStoresRoot(address: again, owner: root.owner, isLet: root.isLet)
         }
 
         if !added.contains(where: { i in
             i.operands.contains(where: { $0 === root.address })
         }) {
+            added.append(contentsOf: of.steps)
             if let owner = root.owner {
                 // The type of what a box holds is known there by its metadata.
                 if let box = root.address as? BuiltinInst, box.name == "box_project_unique", box.operands.count == 2 {

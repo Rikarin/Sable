@@ -143,6 +143,55 @@ public struct SilVerifier {
         }
     }
 
+    /// That what is stored in an array while it is out of its place
+    /// (HeldStorage) is shared once it is back: what ShareStores puts before
+    /// that asks the place, which has no array then, and shares nothing. Of
+    /// each block that both takes it out and puts it back. And that none asks
+    /// a slot a value was lent in once it is back in its place.
+    public static fn verifyShared(_ silModule: SilModule) -> String[] {
+        var errors: String[] = []
+        for function in silModule.functions {
+            let lentSlots = HeldStorage.lentSlots(function)
+            for block in function.blocks {
+                for (i, instruction) in block.instructions.enumerated() {
+                    if !lentSlots.isEmpty, let share = instruction as? BuiltinInst, share.name == "share_into_at", let slot = SilVerifier.slotOf(share.operands[0]), let lent = lentSlots[slot],
+                        !lent.within.contains(share) {
+                        errors.append("@\(function.name) bb\(SilVerifier.indexOf(function, block)): 'share_into_at' asks a slot a value was lent in, which is back in its place")
+                    }
+
+                    guard let held = instruction as? LoadInst, held.isHeld else {
+                        continue
+                    }
+
+                    var asked: BuiltinInst[] = []
+                    var isBack = false
+                    for following in block.instructions[(i + 1)...] {
+                        if let store = following as? StoreInst, store.value === held {
+                            // A whole place's value goes into a slot, whose own address is given (HeldStorage.lend).
+                            if !(store.address === held.address) {
+                                break
+                            }
+
+                            isBack = true
+                        } else if let share = following as? BuiltinInst, share.name == "share_into_at", share.operands[0] === held.address {
+                            if isBack {
+                                asked.removeAll(where: { $0.operands[1] === share.operands[1] })
+                            } else {
+                                asked.append(share)
+                            }
+                        }
+                    }
+
+                    if isBack && !asked.isEmpty {
+                        errors.append("@\(function.name) bb\(SilVerifier.indexOf(function, block)): what is stored in an array that is out of its place is not shared once it is back")
+                    }
+                }
+            }
+        }
+
+        return errors
+    }
+
     /// What every build is held to, one that verifies nothing else too: no
     /// two methods in one slot of a class's vtable, nor two requirements at
     /// one key of a witness table. A call of the one would run the other

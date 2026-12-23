@@ -86,7 +86,7 @@ _Noreturn static void stop_with(int status) {
 
     fflush(stdout);
     fflush(stderr);
-    _Exit(status);
+    stop_at_once(status);
 }
 
 // ---- Catching ---------------------------------------------------------------

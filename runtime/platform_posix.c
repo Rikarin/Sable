@@ -589,6 +589,10 @@ static bool program_symbol(const void *at, const char **symbol, const void **sta
 // crash to tell the system of.
 static bool trap_expected;
 
+_Noreturn static void stop_at_once(int status) {
+    _exit(status);
+}
+
 // abort() has the system hear of the crash: macOS's ReportCrash writes a
 // report, and shows a dialog where the process has a window; Linux's
 // systemd-coredump or apport keeps a core. A trap the program expects ends

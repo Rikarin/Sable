@@ -339,6 +339,15 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
     CloseHandle(threads);
 }
 
+// Not _exit, which is ExitProcess: it ends every other thread and then runs
+// the destructors of the libraries loaded, and one that waits for a thread of
+// its own, as a GPU driver's does, never returns (#1763).
+_Noreturn static void stop_at_once(int status) {
+    TerminateProcess(GetCurrentProcess(), (UINT)status);
+    // Not reached: a process that ends itself so does not go on.
+    _exit(status);
+}
+
 // abort() would end the program with status 3, after offering it to
 // Windows Error Reporting; a trap ends it as POSIX reports an abort. But a
 // handler of SIGABRT, as libFuzzer's is ('sable fuzz', #909), hears of it
@@ -356,7 +365,7 @@ _Noreturn static void stop_trapped(void) {
         handler(SIGABRT);
     }
 
-    _exit(134);
+    stop_at_once(134);
 }
 
 // An exception nothing handles, in a program that expects to trap: ended

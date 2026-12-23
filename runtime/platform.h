@@ -99,6 +99,10 @@ static bool line_sections(LineSections *sections);
 // a shell, on every platform.
 _Noreturn static void stop_trapped(void);
 
+// Ends the program with the status at once: nothing is done at exit, and no
+// loaded library's destructors are run.
+_Noreturn static void stop_at_once(int status);
+
 // Has a trap from now on, and whatever else ends the process, not be told
 // to the system as a crash — no crash report, core or error-reporting
 // dialog — as a test that expects one asks (Runtime.expectTrap).

@@ -872,3 +872,54 @@ fn main() {
     print(pair(Element { n: 1 }, Element { n: 1 }, Element { n: 1 }))
     print(pair(Element { n: 1 }, Element { n: 1 }, Element { n: 5 }))
 }
+//=== a-panic-does-not-wait-for-what-a-library-does-as-it-is-unloaded
+//@ steps
+//@ requires: os:windows clang
+//@ timeout: 120
+// #1763: a library's destructor that waits for a thread of its own, as a GPU
+// driver's does. ExitProcess has ended the thread by then, so a program ended
+// by it stood there for ever: a trap, and an error that leaves main, end the
+// process and run no library's code.
+$ clang -shared waits.c -o waits.dll | -
+sable build main.sb -o main | -
+$ ./main
+$ ./main throw
+//--- main.sb
+module Test
+
+import Sable.IO
+import Sable.Interop
+
+enum Wrong: Error {
+    Asked
+}
+
+@main
+fn main() throws {
+    let library = unsafe { try DynamicLibrary.open("waits.dll", staysLoaded: true) }
+    print("loaded")
+    if Environment.arguments().contains("throw") {
+        throw Wrong.Asked
+    }
+
+    fatalError("stopped")
+}
+//--- waits.c
+#include <windows.h>
+static HANDLE stop, stopped;
+static DWORD WINAPI work(void *unused) {
+    WaitForSingleObject(stop, INFINITE);
+    SetEvent(stopped);
+    return 0;
+}
+BOOL WINAPI DllMain(HINSTANCE self, DWORD why, void *ending) {
+    if (why == DLL_PROCESS_ATTACH) {
+        stop = CreateEventA(0, TRUE, FALSE, 0);
+        stopped = CreateEventA(0, TRUE, FALSE, 0);
+        CreateThread(0, 0, work, 0, 0, 0);
+    } else if (why == DLL_PROCESS_DETACH) {
+        SetEvent(stop);
+        WaitForSingleObject(stopped, INFINITE);
+    }
+    return TRUE;
+}

@@ -2368,6 +2368,14 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
       names: ["Ada", "Grace"]
   ```
 
+  A value is shown as `:?` writes it, but an object met again in it is not
+  written out again, `Node(...)`: objects that link back to one another (a
+  node, its parent, the graph both are in) would otherwise grow by all the
+  ways between them, to megabytes for a few dozen. `print` and `:?` write an
+  object wherever they meet it, eight levels deep. One longer than 2,000
+  characters is cut, and says of how many; of two long ones that differ, what
+  is around the first difference is shown (#1721).
+
   That is a parameter's doing whose default is `#expression` (SYNTAX.md §18):
   the argument is worked out once, as it would be, and may throw and await.
   Where the sides are made of parts, the parts that differ are said by their

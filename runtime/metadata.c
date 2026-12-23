@@ -492,6 +492,90 @@ static SableString *described_as_made(void *value, const SableTypeMetadata *type
 static _Thread_local int64_t describing_depth;
 #define SABLE_DESCRIBING_DEPTH 8
 
+// The objects written out so far on this thread, while a description writes
+// each once ('sable_describe_once_begin'): a hash table by address, half
+// empty at least, each object kept so that no other has its address before
+// the end. Objects that lead back to one another are otherwise written again
+// wherever they are met, which grows with the paths between them (#1721).
+typedef struct {
+    int64_t scopes;
+    int64_t count;
+    int64_t capacity;
+    void **objects;
+} DescribedOnce;
+
+static _Thread_local DescribedOnce described_once;
+
+static void described_once_put(void **objects, int64_t capacity, void *object) {
+    uint64_t at = ((uint64_t)(uintptr_t)object >> 4) * 0x9E3779B97F4A7C15u;
+    at ^= at >> 32;
+    while (objects[at & (uint64_t)(capacity - 1)] != NULL) {
+        if (objects[at & (uint64_t)(capacity - 1)] == object) {
+            return;
+        }
+
+        at++;
+    }
+
+    sable_retain(object);
+    objects[at & (uint64_t)(capacity - 1)] = object;
+    described_once.count++;
+}
+
+// Sable.Testing's, around a description for a report: until as many ends,
+// an object met again is not written out again.
+void sable_describe_once_begin(void) {
+    described_once.scopes++;
+}
+
+void sable_describe_once_end(void) {
+    if (--described_once.scopes > 0) {
+        return;
+    }
+
+    // A deinit run here may describe something itself.
+    DescribedOnce done = described_once;
+    described_once = (DescribedOnce){0};
+    for (int64_t i = 0; i < done.capacity; i++) {
+        sable_release(done.objects[i]);
+    }
+
+    free(done.objects);
+}
+
+// Asked by a class's describer: whether the object has been written out in
+// this description, which it then has.
+bool sable_describe_again(void *object) {
+    DescribedOnce *once = &described_once;
+    if (once->scopes == 0) {
+        return false;
+    }
+
+    if (once->count * 2 >= once->capacity) {
+        int64_t capacity = once->capacity == 0 ? 64 : once->capacity * 2;
+        void **objects = calloc((size_t)capacity, sizeof(void *));
+        if (objects == NULL) {
+            sable_trap("out of memory");
+        }
+
+        once->count = 0;
+        for (int64_t i = 0; i < once->capacity; i++) {
+            if (once->objects[i] != NULL) {
+                described_once_put(objects, capacity, once->objects[i]);
+                sable_release(once->objects[i]);
+            }
+        }
+
+        free(once->objects);
+        once->objects = objects;
+        once->capacity = capacity;
+    }
+
+    int64_t before = once->count;
+    described_once_put(once->objects, once->capacity, object);
+    return once->count == before;
+}
+
 static SableString *registered_describe(void *value, const SableTypeMetadata *type);
 static SableString *registered_debug_describe(void *value, const SableTypeMetadata *type);
 

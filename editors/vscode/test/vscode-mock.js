@@ -326,9 +326,11 @@ function create(world = {}) {
         },
       };
     },
+    asRelativePath: (uri) => path.basename(uri.fsPath ?? uri),
     async findFiles(glob, exclude) {
-      // Only the globs the extension uses: every package manifest, and with workspace.sb.
-      const names = { "**/package.sb": ["package.sb"], "**/{package.sb,workspace.sb}": ["package.sb", "workspace.sb"] }[glob];
+      // Only the globs the extension uses: every package manifest, and with workspace.sb; every source.
+      const all = glob === "**/*.sb";
+      const names = all ? [] : { "**/package.sb": ["package.sb"], "**/{package.sb,workspace.sb}": ["package.sb", "workspace.sb"] }[glob];
       if (!names || !exclude.includes("target")) {
         throw new Error(`the mock does not know the glob ${glob}`);
       }
@@ -341,7 +343,7 @@ function create(world = {}) {
             if (!["target", "vendor", "node_modules", ".git"].includes(entry.name)) {
               walk(full);
             }
-          } else if (names.includes(entry.name)) {
+          } else if (names.includes(entry.name) || (all && entry.name.endsWith(".sb"))) {
             found.push(Uri.file(full));
           }
         }
@@ -605,7 +607,7 @@ function load(world) {
   };
 
   const modules = {};
-  for (const name of ["sable", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "status", "logs", "packages", "extension"]) {
+  for (const name of ["sable", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "refactor", "build", "status", "logs", "packages", "extension"]) {
     modules[name] = require(path.join(source, name));
   }
 

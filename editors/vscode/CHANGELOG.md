@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Refactorings: a call or a function inlined, a parameter or a constant extracted, a signature
+  changed with every call, a declaration moved to another file or module, a protocol, an extension
+  or a superclass extracted, members generated, and conversions between the forms of a function,
+  a closure, an `if` and a `match`. One that cannot be done says why.
 - A file moved to another module's folder has its `module` line, the imports and the access its
   package then needs changed with it, after asking where something is made `public`.
 - A package's manifest is `package.sb` (and `workspace.sb`) alone: the extension no longer

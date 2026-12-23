@@ -138,7 +138,7 @@ test("the language server is started as 'sable lsp' with the editor's settings",
   const client = recorded.clients[0];
   assert.equal(client.serverOptions.run.command, "/opt/sable/bin/sable");
   assert.deepEqual(client.serverOptions.run.args, ["lsp"]);
-  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true, types: true, closureTypes: true, parameterNames: true, roots: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {} });
+  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true, types: true, closureTypes: true, parameterNames: true, roots: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {}, prompts: true });
   assert.equal(client.clientOptions.synchronize.configurationSection, "sable");
   assert.ok(client.isRunning());
 });
@@ -154,11 +154,58 @@ test("inlay hints and lints can be turned off, and the server turned off", async
     lints: { enable: false },
     diagnostics: { workspace: false },
     targets: {},
+    prompts: true,
   });
 
   const none = load({ folders: [tree({})], settings: { "sable.server.enable": false } });
   await none.modules.extension.activate(context(os.tmpdir()));
   assert.equal(none.recorded.clients.length, 0);
+});
+
+test("a new signature is asked for, with what a new name was or is given, and sent to the server", async () => {
+  /** @type {any} */
+  const world = { folders: [tree({})] };
+  const { modules, recorded } = load(world);
+  await modules.extension.activate(context(os.tmpdir()));
+  const range = { start: { line: 3, character: 4 }, end: { line: 3, character: 4 } };
+  const asked = { uri: "file:///w/a.sb", range, id: "change-signature", parameters: "_ a: Int, by b: Dictionary<String, Int>, c: Int = 1" };
+  const answers = ["_ a: Int, by d: Dictionary<String, Int>, e: String, f: Int = 2", ' "x, y" ', ""];
+  world.input = async () => answers.shift();
+  world.pick = async (items) => items.find((i) => i === "d was b" || i === "e is a new parameter" || i === "f is a new parameter");
+  await recorded.commands.get("sable.changeSignature")(asked);
+  const sent = recorded.executed.find((e) => e.id === "sable.refactor");
+  assert.deepEqual(sent.args, [{ uri: "file:///w/a.sb", range, id: "change-signature", options: {
+    parameters: "_ a: Int, by d: Dictionary<String, Int>, e: String, f: Int = 2", renames: { d: "b" }, values: { e: '"x, y"' },
+  } }]);
+
+  // Left as it was, or put away: nothing is sent.
+  recorded.executed.length = 0;
+  world.input = async (options) => options.value;
+  await recorded.commands.get("sable.changeSignature")(asked);
+  world.input = async () => undefined;
+  await recorded.commands.get("sable.changeSignature")(asked);
+  assert.equal(recorded.executed.filter((e) => e.id === "sable.refactor").length, 0);
+
+  assert.deepEqual(modules.refactor.parametersOf('f: (Int, Int) -> Int = { $0 + $1 }, _ s: String = "a,\\"b", t: inout [Int]'), [
+    { name: "f", hasDefault: true }, { name: "s", hasDefault: true }, { name: "t", hasDefault: false },
+  ]);
+});
+
+test("where a declaration is moved to is asked for: a file there is, or a new one", async () => {
+  const folder = tree({ "src/a.sb": "module A", "src/b.sb": "module A" });
+  /** @type {any} */
+  const world = { folders: [folder] };
+  const { modules, recorded } = load(world);
+  await modules.extension.activate(context(os.tmpdir()));
+  const a = path.join(folder, "src", "a.sb");
+  const asked = { uri: require("url").pathToFileURL(a).toString(), range: {}, id: "move" };
+  world.pick = async (items) => items.find((i) => i.label.endsWith("b.sb"));
+  await recorded.commands.get("sable.moveDeclaration")(asked);
+  world.pick = async (items) => items.find((i) => i.file === "");
+  world.input = async () => "c.sb";
+  await recorded.commands.get("sable.moveDeclaration")(asked);
+  const sent = recorded.executed.filter((e) => e.id === "sable.refactor").map((e) => path.basename(e.args[0].options.to));
+  assert.deepEqual(sent, ["b.sb", "c.sb"]);
 });
 
 test("changing the binary offers a restart; changing a server setting does not", async () => {

@@ -10,6 +10,7 @@ const tasks = require("./tasks");
 const testing = require("./testing");
 const debug = require("./debug");
 const autoInsert = require("./autoInsert");
+const refactor = require("./refactor");
 const targets = require("./targets");
 const build = require("./build");
 const logs = require("./logs");
@@ -22,6 +23,7 @@ async function activate(context) {
   testing.register(context);
   debug.register(context);
   autoInsert.register(context);
+  refactor.register(context);
   targets.register(context);
   build.register(context);
   logs.register(context);

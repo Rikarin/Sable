@@ -3244,9 +3244,30 @@ member at a time.
   together see each other as they did. Where the folder has no module, more
   than one, or the file's own, there is no edit. The `public`s are annotated,
   to be confirmed, for a client that takes annotations.
-  The edit is tried first (`EditPlan.sb`): the packages it reaches are
-  compiled with it, and it is not given where there is a new error or a name
-  would name another declaration than it did.
+- Refactorings (`EditPlan.sb`, #1201). Of functions: inline a call, or a
+  function at every call; change a signature; a parameter or a constant from
+  an expression; a computed property to a function, a closure to a local
+  function, `if` to `guard`, an `if` chain to `match`, a closure after the
+  parentheses into them, and each back. Of types: move a type to a file of its
+  own, or a declaration to another file or module; extract a protocol, an
+  extension or a superclass from members; generate an initialiser, equality,
+  a hash, a description and overrides; let only the type set a property, or
+  put a computed one in its place. A code action is offered by what is at the
+  caret, with no edit made; one that is for that place and cannot be done is
+  offered disabled, with the reason, to a client that shows it. The edit is
+  made by `codeAction/resolve`, by the command `sable.refactor`, or by the
+  request `sable/refactor` (`{ uri, range, id, options }`), which answers with
+  it. Two need to be told something: `change-signature` (`parameters`, the new
+  list; `renames`, the old name of each renamed; `values`, what calls pass for
+  each new one) and `move` (`to`, a file; `module`), offered with the client's
+  commands `sable.changeSignature` and `sable.moveDeclaration` where its
+  `initializationOptions` say `prompts`.
+
+  No edit is given untried: the plan is made into new texts, the packages it
+  reaches are compiled with them, and it is refused where there is a new
+  error, where a name in what it changed or moved would name another
+  declaration than it did, where a literal would be of another type, or where
+  a doc example that mentions what changed no longer compiles.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred

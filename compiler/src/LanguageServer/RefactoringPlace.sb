@@ -1,0 +1,298 @@
+module Main
+
+// The refactorings that are worked out as plans (EditPlan, #1201): which
+// there are, how each is offered at a selection, and how one is asked for.
+// Offering one costs no compilation: it looks at the tree and at what the
+// analysis has bound already. The plan is made, and tried (EditPlanChecks),
+// when it is chosen: by 'codeAction/resolve', by the command
+// 'sable.refactor', which has the editor apply it, or by the request
+// 'sable/refactor', which answers with the edit.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// Where a refactoring is asked for, and what it is told.
+final class RefactoringPlace {
+    let snapshot: LspSnapshot
+    let source: CodeSource
+    let selection: TextSpan
+
+    /// What it is told: a name, the parameters a function is to have.
+    let options: JsonValue?
+
+    /// Whether it is only to be said if it applies: a plan that needs a
+    /// search of the workspace is not made then.
+    let offering: Bool
+
+    /// What it is called, set as soon as it is known that it is one for
+    /// this place, so that a refusal can say of what.
+    var title: String = ""
+
+    /// The innermost member with a body around the selection, and its model.
+    let member: SyntaxNode?
+    let model: SemanticModel
+
+    /// The token at the selection's start.
+    let token: SyntaxToken?
+
+    init(_ snapshot: LspSnapshot, _ analysis: Analysis, _ document: LspDocument, _ selection: TextSpan, _ options: JsonValue?, offering: Bool) {
+        self.snapshot = snapshot
+        source = CodeSource(analysis, document, document.file, analysis.compilation)
+        self.selection = selection
+        self.options = options
+        self.offering = offering
+        let around = LanguageServer.memberAround(document.file.root, selection)
+        member = around
+        model = around.map { analysis.model(document.file).getMemberModel($0) } ?? analysis.model(document.file)
+
+        // Not the next one, for a caret in a comment or on a blank line.
+        let found = SemanticModel.findToken(document.file.root, selection.start)
+        let touches = found.map { each in
+            let until = selection.start.max(other: each.span.start)
+            return each.span.start < selection.end || !TextSpan(from: selection.start, to: until).of(document.text).contains(where: { $0 != ' ' })
+        }
+
+        token = touches ?? false ? found : none
+    }
+
+    var analysis: Analysis => source.analysis
+    var document: LspDocument => source.document
+    var root: SyntaxNode => source.tree.root
+
+    /// Refuses, with the reason.
+    fn no(_ reason: String) -> LspError => LspError(LspError.requestFailed, reason)
+
+    /// A name it is told, or one of its own.
+    fn name(_ key: String, _ otherwise: String) throws(LspError) -> String {
+        guard let given = Lsp.string(options, key) else {
+            return otherwise
+        }
+
+        if !LanguageServer.isIdentifier(given) || !SyntaxFacts.canName(SyntaxFacts.keywordKind(given)) {
+            throw LspError(LspError.invalidParams, "'\(given)' is not a name")
+        }
+
+        return given
+    }
+
+    /// The innermost node of a kind the token is in.
+    fn around<T>(_ cast: (SyntaxNode) -> T?) -> T? {
+        var at = token?.parent
+        while let node = at {
+            if let found = cast(node) {
+                return found
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    /// The declaration whose name the token is, with its symbol.
+    fn declared() -> (node: SyntaxNode, symbol: Symbol)? {
+        guard let name = token, let parent = name.parent, let symbol = source.model.getSymbolAt(name.span.start), let declaration = symbol.declarations.first,
+            declaration.root == root, Symbol.nameTokenOf(symbol, declaration)?.span == name.span else {
+            return none
+        }
+
+        return parent.root == root ? (node: declaration, symbol: symbol) : none
+    }
+}
+
+extension LanguageServer {
+    /// The refactorings that are plans, each with its kind, in the order
+    /// they are offered.
+    static var plannedRefactorings: (id: String, kind: String)[] => [
+        ("inline-call", "refactor.inline.call"),
+        ("inline-function", "refactor.inline.function"),
+        ("extract-parameter", "refactor.extract.parameter"),
+        ("extract-constant", "refactor.extract.constant"),
+        ("change-signature", "refactor.rewrite.signature"),
+        ("property-to-function", "refactor.rewrite.function"),
+        ("function-to-property", "refactor.rewrite.property"),
+        ("closure-to-function", "refactor.rewrite.function"),
+        ("function-to-closure", "refactor.rewrite.closure"),
+        ("if-to-guard", "refactor.rewrite.guard"),
+        ("guard-to-if", "refactor.rewrite.if"),
+        ("if-to-match", "refactor.rewrite.match"),
+        ("match-to-if", "refactor.rewrite.if"),
+        ("trailing-to-argument", "refactor.rewrite.argument"),
+        ("argument-to-trailing", "refactor.rewrite.argument"),
+        ("move-to-own-file", "refactor.move.file"),
+        ("move", "refactor.move.declaration"),
+        ("extract-protocol", "refactor.extract.protocol"),
+        ("extract-extension", "refactor.extract.extension"),
+        ("extract-superclass", "refactor.extract.superclass"),
+        ("generate-initializer", "refactor.rewrite.initializer"),
+        ("generate-equatable", "refactor.rewrite.conformance"),
+        ("generate-hashable", "refactor.rewrite.conformance"),
+        ("generate-description", "refactor.rewrite.conformance"),
+        ("generate-overrides", "refactor.rewrite.overrides"),
+        ("private-setter", "refactor.rewrite.encapsulate"),
+        ("encapsulate-field", "refactor.rewrite.encapsulate"),
+    ]
+
+    /// Those that need to be told something no place says, and the client's
+    /// command that asks its user for it.
+    static fn promptOf(_ id: String) -> String? {
+        return match id {
+            case "change-signature" => "sable.changeSignature"
+            case "move"             => "sable.moveDeclaration"
+            case _                  => none
+        }
+    }
+
+    /// The command that makes a refactoring's plan and has the editor apply it.
+    static var refactorCommand: String => "sable.refactor"
+
+    /// A refactoring's plan at a place; none where it is not one for that
+    /// place, and an error with the reason, its title set, where it is and
+    /// cannot be done.
+    fn plan(_ id: String, _ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        return match id {
+            case "inline-call"          => try inlineCall(place)
+            case "inline-function"      => try inlineFunction(place)
+            case "extract-parameter"    => try extractParameter(place)
+            case "extract-constant"     => try extractConstant(place)
+            case "change-signature"     => try changeSignature(place)
+            case "property-to-function" => try propertyToFunction(place)
+            case "function-to-property" => try functionToProperty(place)
+            case "closure-to-function"  => try closureToFunction(place)
+            case "function-to-closure"  => try functionToClosure(place)
+            case "if-to-guard"          => try ifToGuard(place)
+            case "guard-to-if"          => try guardToIf(place)
+            case "if-to-match"          => try ifToMatch(place)
+            case "match-to-if"          => try matchToIf(place)
+            case "trailing-to-argument" => try trailingToArgument(place)
+            case "argument-to-trailing" => try argumentToTrailing(place)
+            case "move-to-own-file"     => try moveToOwnFile(place)
+            case "move"                 => try moveDeclaration(place)
+            case "extract-protocol"     => try extractProtocol(place)
+            case "extract-extension"    => try extractExtension(place)
+            case "extract-superclass"   => try extractSuperclass(place)
+            case "generate-initializer" => try generateInitializer(place)
+            case "generate-equatable"   => try generateEquatable(place)
+            case "generate-hashable"    => try generateHashable(place)
+            case "generate-description" => try generateDescription(place)
+            case "generate-overrides"   => try generateOverrides(place)
+            case "private-setter"       => try privateSetter(place)
+            case "encapsulate-field"    => try encapsulateField(place)
+            case _                      => none
+        }
+    }
+
+    /// The plans offered at a selection, as code actions: each to be asked
+    /// for by its id, and one that cannot be done with why, where the
+    /// client shows that.
+    fn plannedActions(_ snapshot: LspSnapshot, _ analysis: Analysis, _ document: LspDocument, _ selection: TextSpan, _ wanted: (String) -> Bool) throws(LspError) -> JsonValue[] {
+        var actions: JsonValue[] = []
+        let place = RefactoringPlace(snapshot, analysis, document, selection, none, offering: true)
+        for (id, kind) in LanguageServer.plannedRefactorings where wanted(kind) {
+            place.title = ""
+            var refusal: String? = none
+            do {
+                if try plan(id, place) == none {
+                    continue
+                }
+            } catch {
+                if error.code == LspError.pending {
+                    throw error
+                }
+
+                refusal = error.message
+            }
+
+            if place.title.isEmpty {
+                continue
+            }
+
+            var action = [member("title", text(place.title)), member("kind", text(kind))]
+            let asked = [
+                member("uri", text(document.uri)), member("range", Lsp.range(document.lines.rangeOf(selection))), member("id", text(id)),
+            ]
+            if let reason = refusal {
+                if !disabledActions {
+                    continue
+                }
+
+                action.append(member("disabled", object([member("reason", text(reason))])))
+                action.append(member("data", object(asked)))
+            } else if let prompt = LanguageServer.promptOf(id) {
+                if !prompts {
+                    continue
+                }
+
+                var told = asked
+                if id == "change-signature" {
+                    told.append(member("parameters", signatureOf(place)))
+                }
+
+                action.append(member("command", object([member("title", text(place.title)), member("command", text(prompt)), member("arguments", array([object(told)]))])))
+            } else if resolveActions {
+                action.append(member("data", object(asked)))
+            } else {
+                action.append(member("command", object([
+                    member("title", text(place.title)), member("command", text(LanguageServer.refactorCommand)), member("arguments", array([object(asked)])),
+                ])))
+            }
+
+            actions.append(object(action))
+        }
+
+        return actions
+    }
+
+    /// The edit of a plan asked for: '{ uri, range, id, options }'.
+    fn plannedEdit(_ snapshot: LspSnapshot, _ asked: JsonValue?) throws(LspError) -> (title: String, edit: JsonValue) {
+        let uri = Lsp.string(asked, "uri") ?? Lsp.string(Lsp.get(asked, "textDocument"), "uri") ?? ""
+        guard let document = snapshot.find(uri) else {
+            throw LspError(LspError.invalidParams, "'\(uri)' is not open")
+        }
+
+        guard let id = Lsp.string(asked, "id") else {
+            throw LspError(LspError.invalidParams, "no 'id' of a refactoring")
+        }
+
+        if !Refactoring.ids.contains(id) && !LanguageServer.plannedRefactorings.contains(where: { $0.id == id }) {
+            throw LspError(LspError.invalidParams, "there is no refactoring '\(id)'")
+        }
+
+        if LanguageServer.hasSyntaxErrors(document) {
+            throw LspError(LspError.requestFailed, "\(Path.fileName(document.file.path)) has a syntax error")
+        }
+
+        let range = Lsp.readRange(Lsp.get(asked, "range"))
+        let selection = TextSpan(from: document.lines.offsetOf(range.start), to: document.lines.offsetOf(range.end))
+        let analysis = try analysisOf(snapshot, document)
+        guard let known = analysis.snapshot.find(document.uri), known.file === document.file else {
+            throw LspError(LspError.requestFailed, "\(Path.fileName(document.file.path)) is compiled in no package")
+        }
+
+        // Those that are one file's edit, found by their ids too.
+        if let simple = LanguageServer.refactorings(analysis, document, selection).first(where: { $0.id == id }) {
+            return (title: simple.title, edit: object([member("changes", object([member(document.uri, array(LanguageServer.refactoredEdits(document, simple.changes)))]))]))
+        }
+
+        let place = RefactoringPlace(snapshot, analysis, document, selection, Lsp.get(asked, "options"), offering: false)
+        guard let plan = try plan(id, place) else {
+            throw LspError(LspError.requestFailed, "there is nothing here for '\(id)'")
+        }
+
+        if let problem = try problem(with: plan, snapshot) {
+            throw LspError(LspError.requestFailed, "\(place.title): it would leave the program wrong: \(problem)")
+        }
+
+        return (title: place.title, edit: try workspaceEdit(plan))
+    }
+
+    /// 'sable/refactor': a refactoring's workspace edit, asked for by its id.
+    fn refactor(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        return try plannedEdit(snapshot, parameters).edit
+    }
+}

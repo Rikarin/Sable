@@ -161,6 +161,11 @@ extension FunctionLowering {
             if boxed.contains(local) || captured {
                 root = none
             }
+        } else if let parameter = root as? ParameterSymbol {
+            // One an inout parameter's box is shared for, as a local's is.
+            if parameterBoxes[parameter] != none || (closure?.captures[.Of(parameter)]?.boxed ?? false) {
+                root = none
+            }
         }
 
         // What is evaluated already, before the reference is made, is only read.
@@ -232,6 +237,223 @@ extension FunctionLowering {
         return true
     }
 
+    /// A call that is lent a place whose address, or whose value, is not
+    /// known until the call begins, for what is evaluated after it may
+    /// change that: an existential, whose box is opened for the call,
+    /// 'take(&o.p, next(o))'; an element of an array, whose buffer another
+    /// may take the place of; what an optional holds; and a property a
+    /// getter reads (#1715). What the call evaluates after it comes first:
+    /// all the call is given, and the objects and the indices along the
+    /// places it is lent, are evaluated in the order they are written, and
+    /// held in 'evaluated'. False when one of them failed.
+    fn evaluateBeforeLending(_ call: BoundCall, _ heldNodes: inout BoundExpression[]) -> Bool {
+        let parameters = call.function.parameters
+        var given: (node: BoundExpression, isPlace: Bool, isLent: Bool)[] = []
+        if let receiver = call.receiver, !(receiver is BoundSuperAccess || receiver is BoundSelfAccess || receiver is BoundTypeExpression) {
+            let changes = call.function.isMutating
+            given.append((node: receiver, isPlace: changes || isMoveOnly(receiver) && FunctionLowering.pathOf(receiver) != none, isLent: changes))
+        }
+
+        for (i, argument) in call.arguments.enumerated() {
+            let parameter = i < parameters.count ? parameters[i] : none
+            let changes = parameter?.modifier == .InOut || parameter?.modifier == .Out
+            let isPlace = changes || (parameter?.isByReference ?? false) || isMoveOnly(argument) && FunctionLowering.pathOf(argument) != none
+            given.append((node: argument, isPlace: isPlace, isLent: changes))
+        }
+
+        return evaluateBeforeLending(given, &heldNodes)
+    }
+
+    /// The same for a call of a closure, which is evaluated before all of it.
+    fn evaluateBeforeLending(_ call: BoundIndirectCall, _ declared: FunctionTypeSymbol, _ heldNodes: inout BoundExpression[]) -> Bool {
+        var given = [(node: call.callee, isPlace: false, isLent: false)]
+        for (i, argument) in call.arguments.enumerated() {
+            let changes = declared.isInOut(i)
+            let isReference = i < declared.parameterTypes.count && declared.parameterTypes[i] is ReferenceTypeSymbol
+            let isPlace = changes || isReference || isMoveOnly(argument) && FunctionLowering.pathOf(argument) != none
+            given.append((node: argument, isPlace: isPlace, isLent: changes))
+        }
+
+        return evaluateBeforeLending(given, &heldNodes)
+    }
+
+    fn evaluateBeforeLending(_ given: (node: BoundExpression, isPlace: Bool, isLent: Bool)[], _ heldNodes: inout BoundExpression[]) -> Bool {
+        var opens = false
+        for (i, each) in given.enumerated() where each.isLent && isSettledLate(each.node) && !isYielded(each.node) {
+            var inside: BoundExpression[] = []
+            let after = given[(i + 1)...].map({ $0.node }).filter({ !self.onlyReads($0) })
+            if !leavesAlone(each.node, after), evaluatedWithin(FunctionLowering.placeWithin(each.node), &inside) {
+                opens = true
+                break
+            }
+        }
+
+        if !opens {
+            return true
+        }
+
+        var parts: BoundExpression[] = []
+        for each in given {
+            let node = FunctionLowering.placeWithin(each.node)
+            if each.isPlace {
+                var inside: BoundExpression[] = []
+                if evaluatedWithin(node, &inside) {
+                    parts.append(contentsOf: inside)
+                    continue
+                }
+            }
+
+            if let pack = node as? BoundArray, pack.isVariadicPack {
+                parts.append(contentsOf: pack.elements)
+            } else {
+                parts.append(node)
+            }
+        }
+
+        for part in parts {
+            // A closure runs inside the call, and is made where it is given.
+            if FunctionLowering.leavesAlone(part) && !isShared(FunctionLowering.unconverted(part)) || FunctionLowering.unconverted(part) is BoundClosure {
+                continue
+            }
+
+            guard let type = lowerType(sub(part.type)), !SilType.isIndirect(type), !(type is AddressType) else {
+                continue
+            }
+
+            if !evaluateOnce(part, &heldNodes) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What 'formallyEvaluated' says of a place, but not that it is an object
+    /// itself: one lent, '&holder.object', is where the reference is.
+    fn evaluatedWithin(_ place: BoundExpression, _ parts: inout BoundExpression[]) -> Bool {
+        if let access = place as? BoundFieldAccess, let receiver = access.receiver {
+            return formallyEvaluated(receiver, &parts)
+        }
+
+        if let index = place as? BoundIndexAccess {
+            if !formallyEvaluated(index.receiver, &parts) {
+                return false
+            }
+
+            parts.append(contentsOf: index.indices)
+            return true
+        }
+
+        return place.children.isEmpty || !place.type.isReferenceType && formallyEvaluated(place, &parts)
+    }
+
+    /// Whether a change of what a place is in, while it is lent, would leave
+    /// the address, or the value read, that of something else: a place that
+    /// is an existential, or is reached through one, through an array's
+    /// buffer or a subscript, through what an optional holds, or through a
+    /// getter. Not through an object, which is held for the call.
+    fn isSettledLate(_ place: BoundExpression) -> Bool {
+        let at = FunctionLowering.placeWithin(place)
+        if sub(at.type) is ExistentialTypeSymbol {
+            return true
+        }
+
+        if let index = at as? BoundIndexAccess {
+            if index.subscriptFunction == none, let array = sub(index.receiver.type) as? ArrayTypeSymbol, array.arrayKind == .Fixed {
+                return isSettledLate(index.receiver)
+            }
+
+            return true
+        }
+
+        if let access = at as? BoundFieldAccess {
+            if access.field.isComputed || access.field.isAbstract || access.field.isLazy {
+                return true
+            }
+
+            guard let receiver = access.receiver, !sub(receiver.type).isReferenceType else {
+                return false
+            }
+
+            return isSettledLate(receiver)
+        }
+
+        if let conversion = at as? BoundConversion {
+            return conversion.isForceUnwrap
+        }
+
+        return (at as? BoundTupleElementAccess).map({ self.isSettledLate($0.receiver) }) ?? false
+    }
+
+    /// Whether a place is what a yielding 'modify' gave, or part of it: there
+    /// already, as is all the call is given.
+    fn isYielded(_ place: BoundExpression) -> Bool {
+        let at = FunctionLowering.placeWithin(place)
+        if standIn(at) != none {
+            return true
+        }
+
+        if let index = at as? BoundIndexAccess {
+            return isYielded(index.receiver)
+        }
+
+        if let access = at as? BoundFieldAccess, let receiver = access.receiver {
+            return isYielded(receiver)
+        }
+
+        if let conversion = at as? BoundConversion {
+            return isYielded(conversion.operand)
+        }
+
+        return (at as? BoundTupleElementAccess).map({ self.isYielded($0.receiver) }) ?? false
+    }
+
+    /// Whether an argument only reads what is stored: evaluating it runs no
+    /// code that could change a place, whatever that is.
+    fn onlyReads(_ argument: BoundNode) -> Bool {
+        if let binary = argument as? BoundBinaryOperator, binary.method != none || binary.structural != none {
+            return false
+        }
+
+        if let unary = argument as? BoundUnaryOperator, unary.method != none || unary.operatorKind == .Await {
+            return false
+        }
+
+        if let access = argument as? BoundFieldAccess, access.field.isComputed || access.field.isAbstract || access.field.isLazy || access.field.isStatic || SilGen.isGlobal(access.field) {
+            return false
+        }
+
+        if let index = argument as? BoundIndexAccess, index.subscriptFunction != none {
+            return false
+        }
+
+        if let conversion = argument as? BoundConversion {
+            let kind = conversion.conversionKind
+            if !(kind == .Identity || kind == .LiteralTyping || kind == .OptionalWrap || kind == .Reference || conversion.isForceUnwrap) {
+                return false
+            }
+        }
+
+        let reads = argument is BoundLiteral || argument is BoundLocalAccess || argument is BoundParameterAccess || argument is BoundSelfAccess || argument is BoundFieldAccess
+            || argument is BoundIndexAccess || argument is BoundTupleElementAccess || argument is BoundUnaryOperator || argument is BoundBinaryOperator || argument is BoundConversion
+            || argument is BoundClosure
+        // A closure is made here, and runs inside the call.
+        return reads && (argument is BoundClosure || argument.children.allSatisfy({ self.onlyReads($0) }))
+    }
+
+    /// The place an argument lends, without the '&' and the conversions around it.
+    static fn placeWithin(_ argument: BoundExpression) -> BoundExpression {
+        if let unary = argument as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return FunctionLowering.placeWithin(unary.operand)
+        }
+
+        if let conversion = argument as? BoundConversion, conversion.conversionKind == .Identity || conversion.conversionKind == .Reference {
+            return FunctionLowering.placeWithin(conversion.operand)
+        }
+
+        return argument
+    }
+
     /// Whether a mutating call's argument, passed by value, can be
     /// evaluated before the access to its receiver begins, as any argument
     /// is before an inout one's: anything but a closure, which runs inside
@@ -268,7 +490,7 @@ extension FunctionLowering {
     /// variable, in the order they are evaluated. False when its root is
     /// more than a variable, and could not be evaluated ahead.
     fn formallyEvaluated(_ place: BoundExpression, _ parts: inout BoundExpression[]) -> Bool {
-        if place.type.isReferenceType && !place.children.isEmpty {
+        if place.type.isReferenceType && (!place.children.isEmpty || isShared(place)) {
             parts.append(place)
             return true
         }

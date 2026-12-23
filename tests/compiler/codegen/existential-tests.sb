@@ -3295,6 +3295,7 @@ fn main() {
     let tree: Tree = [X.q, [two]]
     let leaf: Tree = two
     let numbers: Numbers = [1, [2]]
+    print("\([[.p, .q] as X]) \([.p, .q] as X[]) \([[.p, 8 as X] as X]:?)")
     print("\([X.q]) \(present) \(["k": X.q]) \((two, 1)) \([two, nothing]) \([two]:?)")
     all(two)
     all([two, .r])
@@ -3551,3 +3552,249 @@ fn main() {
 //@ source: a-struct-held-in-memory-is-cast-to-1
 //@ run: run -O2
 //@ env: SABLE_CHECK_LEAKS=1
+//=== an-existential-lent-is-opened-once-the-arguments-after-it-are-evaluated
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// What is evaluated after 'any P' given 'inout' may put another value in it:
+// the call has that one's box, not the one replaced (#1715).
+module Test
+
+protocol P {
+    fn n() -> Int
+    mutating fn add(_ x: Int)
+    mutating fn size<T>(_ x: T) -> Int
+}
+
+extension P {
+    mutating fn ext(_ x: Int) {
+        add(x)
+        print("ext \(n()) \(x)")
+    }
+
+    mutating fn many(_ xs: Int...) {
+        print("many \(n()) \(xs)")
+    }
+}
+
+struct S: P {
+    var xs: Int[]
+
+    fn n() -> Int => xs.count
+
+    mutating fn add(_ x: Int) {
+        xs.append(x)
+    }
+
+    mutating fn size<T>(_ x: T) -> Int {
+        return xs.count
+    }
+}
+
+protocol C {
+    var count: Int { get set }
+
+    subscript(_ i: Int) -> Int { get set }
+}
+
+struct CS: C {
+    var count: Int
+
+    subscript(_ i: Int) -> Int {
+        get {
+            return count + i
+        }
+        set {
+            count = newValue
+        }
+    }
+}
+
+@noncopy
+struct N {
+    var v: Int
+}
+
+final class O {
+    var p: any P = S(xs: [5])
+    var c: any C = CS(count: 1)
+    var list: (any P)[] = [S(xs: [5]), S(xs: [6])]
+
+    var q: any P {
+        get {
+            return p
+        }
+        set {
+            p = newValue
+        }
+    }
+
+    subscript(_ i: Int) -> any P {
+        get {
+            return list[i]
+        }
+        set {
+            list[i] = newValue
+        }
+    }
+}
+
+enum Bad: Error {
+    Worse
+}
+
+fn next(_ o: O) -> Int {
+    o.p = S(xs: [1, 2, 3])
+    o.c = CS(count: 10)
+    o.list = [S(xs: [1, 2, 3]), S(xs: [1, 2, 3, 4])]
+    return 1
+}
+
+fn tried(_ o: O, _ fails: Bool) throws(Bad) -> Int {
+    if fails {
+        throw .Worse
+    }
+
+    return next(o)
+}
+
+fn made(_ o: O) -> N {
+    return N(v: next(o))
+}
+
+fn take<T: P>(_ p: inout T, _ n: Int) {
+    p.add(0)
+    print("take \(p.n()) \(n)")
+}
+
+fn takeMany<T: P>(_ p: inout T, _ n: Int...) {
+    print("many \(p.n()) \(n)")
+}
+
+fn both<T: P>(_ a: Int, _ p: inout T, _ n: inout Int, _ k: Int) {
+    print("both \(a) \(p.n()) \(n) \(k)")
+}
+
+fn two<T: P, U: P>(_ a: inout T, _ b: U, _ c: inout U, _ n: Int) {
+    print("two \(a.n()) \(b.n()) \(c.n()) \(n)")
+}
+
+fn lent<T: P>(_ p: inout T, _ n: N) {
+    print("lent \(p.n()) \(n.v)")
+}
+
+fn given<T: P>(_ p: inout T, _ n: consuming N) {
+    print("given \(p.n()) \(n.v)")
+}
+
+fn plus(_ n: inout Int, _ k: Int) {
+    n += k
+}
+
+fn main() {
+    let a = O()
+    take(&a.p, next(a))
+    print(a.p.n())
+    let b = O()
+    b.p.ext(next(b))
+    b.p.add(next(b))
+    print(b.p.n())
+    let c = O()
+    print(c.p.size(next(c)))
+    let d = O()
+    d.p.many(4, next(d))
+    let e = O()
+    takeMany(&e.p, 4, next(e), 6)
+    let f = O()
+    var numbers = [7, 8]
+    both(numbers.count, &f.p, &numbers[next(f)], 3)
+    let g = O()
+    take(&g.list[1], next(g))
+    g.list[0].ext(next(g))
+    print(g.list[0].n())
+    let h = O()
+    take(&h.q, next(h))
+    h.q.ext(next(h))
+    let i = O()
+    take(&i[0], next(i))
+    i[1].ext(next(i))
+    print("\(i[0].n()) \(i[1].n())")
+    let j = O()
+    plus(&j.c.count, next(j))
+    print(j.c.count)
+    plus(&j.c[1], next(j))
+    print(j.c.count)
+    let k = O()
+    lent(&k.p, made(k))
+    let l = O()
+    given(&l.p, made(l))
+    let m = O()
+    do {
+        take(&m.p, try tried(m, false))
+        m.p.ext(try tried(m, false))
+        take(&m.p, try tried(m, true))
+    } catch {
+        print("caught \(m.p.n())")
+    }
+
+    var z: any P = S(xs: [])
+    let change = {
+        z = S(xs: [1, 2])
+        return 5
+    }
+    take(&z, change())
+    var x = 1
+    let bump = {
+        x += 5
+        return x
+    }
+    let o = O()
+    both(x, &o.p, &numbers[0], bump())
+    print(x)
+}
+//=== an-existential-lent-is-opened-once-the-arguments-after-it-are-evaluated-unchecked
+//@ source: an-existential-lent-is-opened-once-the-arguments-after-it-are-evaluated
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-existential-lent-is-opened-once-the-arguments-after-it-are-evaluated-optimised
+//@ source: an-existential-lent-is-opened-once-the-arguments-after-it-are-evaluated
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-existential-lent-is-opened-once-an-awaited-argument-is-there
+//@ agree: interpret
+module Test
+
+protocol P {
+    fn n() -> Int
+}
+
+struct S: P {
+    var xs: Int[]
+
+    fn n() -> Int => xs.count
+}
+
+extension P {
+    mutating fn ext(_ x: Int) async {
+        print("ext \(n()) \(x)")
+    }
+}
+
+final class O {
+    var p: any P = S(xs: [5])
+}
+
+fn next(_ o: O) async -> Int {
+    o.p = S(xs: [1, 2, 3])
+    return 7
+}
+
+fn take<T: P>(_ p: inout T, _ n: Int) async {
+    print("take \(p.n()) \(n)")
+}
+
+fn main() async {
+    let o = O()
+    await take(&o.p, await next(o))
+    let q = O()
+    await q.p.ext(await next(q))
+}

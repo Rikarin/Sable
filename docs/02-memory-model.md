@@ -448,6 +448,15 @@ compiler and displayed by `sable doc`, but not written by hand.
    (S3061). `any P` does not say what is in it: a requirement that changes the
    value may leave a reference to another argument there, and its caller could
    not know.
+8. A place in an object, lent to a call (`put(&o.item, &refs)`, a mutating
+   method of `o.item`), is kept for the call alone: the object may be let go
+   after it, or the field's array changed. So a reference into it that the call
+   may leave in an object, in what the caller lent or in its own result returned
+   is refused (S3061), and one it may give back or leave in a variable is used
+   only where it is made (S3067). An element of an array in a variable
+   (`put(&items[0], &refs)`) is a reference into that array, which nothing
+   changes until the last use of what may hold it (S3062). As in rule 4, the
+   types say what a call may keep.
 
 ### What this rejects that Rust accepts
 
@@ -576,7 +585,8 @@ The checker sees this in SIL, where every use of a variable is an
 operand: it is the liveness of the reference's holders, and the uses of the
 root between. Rooted in an object, or a global, the access cannot be proved
 statically — another reference to the object, or any function, may reach
-the same array — so such a reference is used only where it is made, never
+the same array — so such a reference, as one a call may give or keep into a
+field it was lent `inout` (rule 8), is used only where it is made, never
 kept in a variable, passed on or returned (S3067); writing an element of an
 object's array in place, `obj.items[i].v = 1`, is the dynamic exclusivity
 check's (§2.3) as before. A reference only writes where it was made of a

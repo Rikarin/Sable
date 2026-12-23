@@ -1225,8 +1225,8 @@ Outside `@flags` no two cases share a value (S3142).
   `==` compares them, and `p.contains(.Write)` is true when every flag of the
   argument is set. Interpolated, a value is the name of the case it is
   exactly, or else the names of the cases it is made of, least value first,
-  between ", " (`Read, Write`), with the integer its other bits are last
-  (`Read, 8`), or its integer when it has no case's bits; so is one in an
+  between " | " (`Read | Write`), with the integer its other bits are last
+  (`Read | 8`), or its integer when it has no case's bits; so is one in an
   array, an optional, a tuple or a struct that is written out: `[Read]`. A
   `match` on one needs a `default`.
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
@@ -1237,7 +1237,7 @@ Outside `@flags` no two cases share a value (S3142).
 - `@derive(CaseIterable)` lists an enum's cases: `Direction.cases()` is every
   case, in declaration order, a `@flags` enum's too. `@derive(Parsable)` reads
   a case back from its name, `try Direction.parse("East")`, and a `@flags`
-  value from what interpolation writes of it, `"Read, Write"` or `"Read, 8"`
+  value from what interpolation writes of it, `"Read | Write"` or `"Read | 8"`
   (a piece may be a number), throwing `ParseError` for anything else.
 
 ### Enum or union
@@ -1766,7 +1766,10 @@ assignment evaluates its right side before the access begins
 (`groups[key(x), default: []].append(f(x))`), which evaluates, in the order
 they are written, an object the place is in, the indices along it and its
 own arguments, and then begins the access, as an `inout` argument's begins
-once the call's other arguments are evaluated. Only an argument passed by
+once the call's other arguments are evaluated: `f(&o.items[0], replace(o))`
+is given the element of the array `replace` leaves there, as what an
+existential, an optional or a computed property there then holds, while the
+object and the indices are those found first. Only an argument passed by
 reference, or a closure, which runs inside the call, is not evaluated
 ahead: where one could reach the receiver — it names it, or it is `self`,
 an object's or a global's and the argument does more than read a local —

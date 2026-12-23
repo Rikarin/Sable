@@ -1743,6 +1743,11 @@ public struct RootChecker {
                 return add(element, of(element.operands[0]))
             }
 
+            // What the box of an existential holds: rooted where the existential is.
+            if let projected = instruction as? BuiltinInst, projected.name == "box_project_unique", projected.operands[0].type is AddressType {
+                return add(projected, of(projected.operands[0]))
+            }
+
             // A closure kept in a part of a variable: what was put there. A closure
             // does not refer to where it is kept, only to what it captured.
             if let intoPart = instruction as? StoreInst, !(intoPart.address is AllocStackInst), RootChecker.closuresOnly(intoPart.value.type),
@@ -2358,6 +2363,7 @@ public struct RootChecker {
 
             if RootChecker.mayReferTo(into, address.pointee) {
                 found.append(contentsOf: of(list[i]))
+                found.append(contentsOf: RootChecker.placeAnchors(list[i], of))
             }
 
             if let variable = from, RootChecker.mayTake(into, address.pointee) {
@@ -2730,6 +2736,45 @@ public struct RootChecker {
         return all
     }
 
+    /// What a reference to the place an address given to a call is of may not
+    /// outlive, where that is in no variable: the object the place is in, which
+    /// is kept for the call alone, or an array's buffer, which goes with the
+    /// array. What is in the place is the heap's still (rule 4), so this is
+    /// beside the anchors of the address, for a reference to it alone (#1715).
+    static fn placeAnchors(_ address: SilValue, _ of: (SilValue) -> Anchor[]) -> Anchor[] {
+        let (base, inBuffer) = RootChecker.placeBase(address)
+        if base is RefElementAddrInst, of(base).contains(.Heap) {
+            return [.Value(base, RootChecker.unkeptObject)]
+        }
+
+        return inBuffer && base is GlobalAddrInst ? [.Value(base, "an array's element, which a reference to it does not keep")] : []
+    }
+
+    static let unkeptObject: String = "an object, which a reference to a field of it does not keep"
+
+    /// Where the place an address is a part of begins, through fields,
+    /// elements and the box of an existential; and whether it is in a buffer
+    /// or such a box, which the place holds and may let go of.
+    static fn placeBase(_ address: SilValue) -> (base: SilValue, inBuffer: Bool) {
+        var at = address
+        var inBuffer = false
+        while true {
+            if let element = at as? StructElementAddrInst {
+                at = element.address
+            } else if let element = at as? TupleElementAddrInst {
+                at = element.address
+            } else if let element = at as? EnumPayloadAddrInst {
+                at = element.address
+            } else if let element = at as? BuiltinInst, RootChecker.isElementAddress(element.name) || element.name == "box_project_unique" || element.name == "opaque_cast",
+                !element.operands.isEmpty, element.operands[0].type is AddressType {
+                inBuffer = inBuffer || element.name != "opaque_cast"
+                at = element.operands[0]
+            } else {
+                return (base: at, inBuffer: inBuffer)
+            }
+        }
+    }
+
     /// Whether a result may refer to what is at an address given, not only to
     /// what is referred to there: an iterator's 'next' gives a 'Node&' it
     /// holds, and there is no Node in the iterator.
@@ -2752,6 +2797,7 @@ public struct RootChecker {
         if lent {
             var all = of(argument)
             all.append(contentsOf: contents(argument))
+            all.append(contentsOf: RootChecker.placeAnchors(argument, of))
             return all
         }
 
@@ -2803,7 +2849,7 @@ public struct RootChecker {
         }
 
         if name == SilBuiltins.keeperName {
-            return "an object, which a reference to a field of it does not keep"
+            return RootChecker.unkeptObject
         }
 
         if slot.elementType == .regionType {
@@ -4087,7 +4133,7 @@ public struct RootChecker {
     /// being changed: reading it meanwhile is nothing to the reference.
     static fn checkExclusive(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ summaries: Dictionary<String, Set<Int>>,
         _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
-        let given = RootChecker.givenElements(function)
+        let given = RootChecker.givenPlaces(function)
         if function.exclusiveReferences.isEmpty && function.sharedReferences.isEmpty && given.isEmpty {
             return
         }
@@ -4105,26 +4151,31 @@ public struct RootChecker {
 
         let uses = Uses(function)
         var reported = Set<SilInstruction>()
-        var checked: (reference: SilValue, exclusive: Bool, into: SilValue[])[] = []
+        var checked: (reference: SilValue, exclusive: Bool, into: SilValue[], by: SilInstruction?)[] = []
         for reference in function.exclusiveReferences where !RootChecker.isOnlyHeldByReceiver(reference, function) {
-            checked.append((reference: reference, exclusive: true, into: [reference]))
+            checked.append((reference: reference, exclusive: true, into: [reference], by: none))
         }
 
         for reference in function.sharedReferences {
-            checked.append((reference: reference, exclusive: false, into: [reference]))
+            checked.append((reference: reference, exclusive: false, into: [reference], by: none))
         }
 
-        for (reference, into) in given where !function.exclusiveReferences.contains(reference) {
-            checked.append((reference: reference, exclusive: false, into: into))
+        for (reference, into, by) in given where !function.exclusiveReferences.contains(reference) {
+            checked.append((reference: reference, exclusive: false, into: into, by: by))
         }
 
-        for (reference, exclusive, into) in checked {
-            guard present.contains(reference), let made = RootChecker.made(reference) else {
+        for (reference, exclusive, into, by) in checked {
+            guard present.contains(reference), let made = by ?? RootChecker.made(reference) else {
                 continue
             }
 
             var roots = Set<Anchor>()
             for place in into {
+                // An object's field, or an element of a global's array.
+                if !RootChecker.placeAnchors(place, { v in (anchors[v] ?? Set()).toArray() }).isEmpty {
+                    roots.insert(.Heap)
+                }
+
                 for anchor in anchors[place] ?? Set() {
                     roots.insert(anchor)
                     // The slot keeps the object, not the array in its field.
@@ -4146,13 +4197,13 @@ public struct RootChecker {
             }
 
             if owned.isEmpty || roots.contains(.Heap) {
-                if let keeper = held.kept, reported.insert(keeper) {
+                if let keeper = by ?? held.kept, reported.insert(keeper) {
                     let captured = roots.contains(.Captures) && !roots.contains(.Heap)
                     diagnostics.error(
                         .ERR_ElementReferenceKept,
                         RootChecker.spanOf(keeper, source),
-                        "a reference into an element of \(captured ? "a captured variable's array" : "an object's or a global's array") is used only where it is made: "
-                        + "\(captured ? "another closure that shares the variable" : "another reference to the object, or any code"), may change the array while it is kept. "
+                        "a reference into \(captured ? "an element of a captured variable's array" : "an object, or into an element of an object's or a global's array,") is used only where it is made: "
+                        + "\(captured ? "another closure that shares the variable" : "another reference to the object, or any code"), may change \(captured ? "the array" : "it") while it is kept. "
                         + "To fix it: change the element where it is ('obj.items[i].v = 1'), or copy it out and store it back"
                     )
                 }
@@ -4168,8 +4219,15 @@ public struct RootChecker {
                 }
             }
 
+            // What a variable a call put it in may hold references to.
+            var referred = RootChecker.referredTypes(reference.type)
+            if by != none, let variable = reference as? AllocStackInst {
+                var seen = Set<SilType>()
+                referred = RootChecker.references(variable.elementType, &seen).compactMap({ $0 })
+            }
+
             let capturers = shared.isEmpty ? (holders: Set<SilValue>(), escaped: false) : RootChecker.capturers(shared, uses)
-            for conflict in RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : RootChecker.referredTypes(reference.type), capturers) {
+            for conflict in RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : referred, capturers) {
                 if !reported.insert(conflict) {
                     continue
                 }
@@ -4252,38 +4310,68 @@ public struct RootChecker {
         return none
     }
 
-    /// The references calls give that may be to an element of an array an
-    /// argument lends, 'first(xs)', with the arguments: each holds what they
-    /// are rooted in to not being changed until its last use. Told by types
+    /// The references calls give, or put in a variable they are lent, that
+    /// may be to an element of an array an argument lends, 'first(xs)' and
+    /// 'keep(&xs, &refs)', or to a place it lends that is in an object or a
+    /// buffer, 'name(&o.item)'; with the arguments: each holds what they are
+    /// rooted in to not being changed until its last use. For one put in a
+    /// variable, the variable, and the call that puts it there. Told by types
     /// alone, not by what the callee does, so that it is the same for a
     /// closure, a requirement and a function of another package: an element
     /// of one of the arrays the argument's type holds may be, or hold, what
     /// the result refers to.
-    static fn givenElements(_ function: SilFunction) -> (reference: SilValue, into: SilValue[])[] {
-        var found: (reference: SilValue, into: SilValue[])[] = []
+    static fn givenPlaces(_ function: SilFunction) -> (reference: SilValue, into: SilValue[], by: SilInstruction?)[] {
+        var found: (reference: SilValue, into: SilValue[], by: SilInstruction?)[] = []
         for block in function.blocks {
             for instruction in block.instructions {
-                var arguments: SilValue[] = []
-                var result: SilValue
+                var result: SilValue? = none
+                var reads: Int[] = []
                 if let apply = instruction as? ApplyInst {
-                    arguments = apply.arguments
                     result = apply
-                } else if let tryApply = instruction as? TryApplyInst, tryApply.normal.arguments.count == 1 {
-                    arguments = tryApply.arguments
-                    result = tryApply.normal.arguments[0]
+                    reads = apply.reads
+                } else if let tryApply = instruction as? TryApplyInst {
+                    result = tryApply.normal.arguments.count == 1 ? tryApply.normal.arguments[0] : none
+                    reads = tryApply.reads
                 } else {
                     continue
                 }
 
-                let referred = RootChecker.referredTypes(result.type)
-                if referred.isEmpty {
-                    continue
+                let arguments = RootChecker.argumentsOf(instruction)
+                fn lending(_ referred: SilType[], _ holder: SilType, except: Int) -> SilValue[] {
+                    var into: SilValue[] = []
+                    for (i, argument) in arguments.enumerated() where i != except {
+                        if RootChecker.lendsElements(argument.type, referred) {
+                            into.append(argument)
+                        } else if argument.type is AddressType, !reads.contains(i), RootChecker.mayBeInto(argument, holder) {
+                            let (base, inBuffer) = RootChecker.placeBase(argument)
+                            if inBuffer || base is RefElementAddrInst {
+                                into.append(argument)
+                            }
+                        }
+                    }
+
+                    return into
                 }
 
-                let into = arguments.filter({ RootChecker.lendsElements($0.type, referred) })
+                if let given = result {
+                    let referred = RootChecker.referredTypes(given.type)
+                    let into = referred.isEmpty ? [] : lending(referred, given.type, except: -1)
+                    if !into.isEmpty {
+                        found.append((reference: given, into: into, by: none))
+                    }
+                }
 
-                if !into.isEmpty {
-                    found.append((reference: result, into: into))
+                for (i, argument) in arguments.enumerated() where RootChecker.mayPutReferences(instruction, arguments, i) {
+                    guard let slot = RootChecker.rootSlot(argument) else {
+                        continue
+                    }
+
+                    let holder = (argument.type as! AddressType).pointee
+                    var seen = Set<SilType>()
+                    let into = lending(RootChecker.references(holder, &seen).compactMap({ $0 }), holder, except: i)
+                    if !into.isEmpty {
+                        found.append((reference: slot, into: into, by: instruction))
+                    }
                 }
             }
         }
@@ -4459,8 +4547,16 @@ public struct RootChecker {
                 } else if let store = user as? StoreInst, store.value === holder {
                     // Kept in a variable: what is read out of it holds it too.
                     keep(store)
-                    if let slot = store.address as? AllocStackInst {
+                    if let slot = RootChecker.rootSlot(store.address) {
                         hold(slot)
+                    }
+                } else if let array = user as? BuiltinInst, RootChecker.isElementGiven(array, holder) {
+                    // Put in a variable's array as an element of it.
+                    keep(array)
+                    if let slot = SharedStorage.accessOf(array).flatMap({ RootChecker.rootSlot($0.address) }) {
+                        hold(slot)
+                    } else if RootChecker.holdsReference(array.type) {
+                        hold(array)
                     }
                 } else if (user is StructInst || user is TupleInst || user is EnumInst) && RootChecker.holdsReference(user.type) {
                     keep(user)

@@ -1521,3 +1521,178 @@ fn main() {
     let boxed = [Ref(to: start)] as any Any  //! S3061 cannot make an existential of this value
     print("\(boxed)")
 }
+//=== a-reference-into-an-object-does-not-outlive-what-keeps-it
+//@ run: check
+//@ view: claims
+// A field an object holds is kept for a call that is lent it, not for what
+// the call may leave a reference to it in (#1715).
+module Test
+
+struct S {
+    var a: String
+    var b: String
+
+    mutating fn mine() -> String& {
+        return &self.b
+    }
+
+    mutating fn give(_ to: inout (String&)[]) {
+        to.append(b)
+    }
+}
+
+struct Refs {
+    var all: (String&)[] = []
+
+    mutating fn keep(_ p: inout S) {
+        all.append(p.b)
+    }
+}
+
+protocol Keeps {
+    fn keep(_ p: inout S, _ to: inout (String&)[])
+}
+
+struct Keeper: Keeps {
+    fn keep(_ p: inout S, _ to: inout (String&)[]) {
+        to.append(p.b)
+    }
+}
+
+final class O {
+    var s: S = S(a: "a", b: "b")
+    var list: S[] = [S(a: "a", b: "b")]
+    var rs: (String&)[] = []
+
+    fn own() {
+        put(&s, &rs)  //! S3061 cannot store a reference rooted in an object, which a reference to a field of it does not keep into an object's field
+    }
+
+    fn name() -> String& {
+        return part(&s)  //! S3061 cannot return a reference rooted in an object, which a reference to a field of it does not keep  //! S3067 a reference into an object
+    }
+}
+
+struct Row {
+    var items: S[] = [S(a: "a", b: "b")]
+
+    subscript(_ i: Int) -> S {
+        get {
+            return items[i]
+        }
+        set {
+            items[i] = newValue
+        }
+        modify {
+            return &items[i]
+        }
+    }
+}
+
+final class Bag {
+    var row: Row = Row()
+
+    subscript(_ i: Int) -> S {
+        get {
+            return row[i]
+        }
+        set {
+            row[i] = newValue
+        }
+    }
+
+    subscript(at i: Int) -> String& => &row.items[i].b  //! S3067 a reference into an object
+}
+
+final class K {
+    var rs: (String&)[] = []
+    var refs: Refs = Refs()
+}
+
+fn put(_ p: inout S, _ to: inout (String&)[]) {
+    to.append(p.b)
+}
+
+fn part(_ p: inout S) -> String& => p.b
+
+fn any<T>(_ p: inout T, _ to: inout (T&)[]) {
+    to.append(p)
+}
+
+fn later(_ p: inout S, _ to: inout (String&)[]) async {
+    to.append(p.b)
+}
+
+fn known(_ k: K) async {
+    let o = O()
+    put(&o.s, &k.rs)  //! S3061 cannot store a reference rooted in an object, which a reference to a field of it does not keep into an object's field
+    put(&o.list[0], &k.rs)  //! S3061 cannot store a reference
+    any(&o.s.b, &k.rs)  //! S3061 cannot store a reference
+    k.refs.keep(&o.s)  //! S3061 cannot store a reference
+    o.s.give(&k.rs)  //! S3061 cannot store a reference
+    k.rs.append(part(&o.s))  //! S3061 cannot store a reference  //! S3067 a reference into an object
+    await later(&o.s, &k.rs)  //! S3061 cannot store a reference
+    let held: any Keeps = Keeper()
+    held.keep(&o.s, &k.rs)  //! S3061 cannot store a reference
+    let closure = { (p: inout S, to: inout (String&)[]) in to.append(p.b) }
+    closure(&o.s, &k.rs)  //! S3061 cannot store a reference
+}
+
+fn throughParameter(_ o: O, _ to: inout (String&)[]) {
+    put(&o.s, &to)  //! S3061 cannot store a reference rooted in an object, which a reference to a field of it does not keep into the caller's storage
+}
+
+fn throughSubscripts(_ k: K) {
+    let bag = Bag()
+    put(&bag.row[0], &k.rs)  //! S3061 cannot store a reference
+    put(&bag[0], &k.rs)  //! S3061 cannot store a reference
+    var rs: (String&)[] = []
+    put(&bag.row[0], &rs)  //! S3067 a reference into an object
+    bag.row = Row()
+    print(rs[0])
+}
+
+fn variables() {
+    var o = O()
+    var rs: (String&)[] = []
+    put(&o.s, &rs)  //! S3067 a reference into an object
+    o = O()
+    print(rs[0])
+
+    let r = part(&o.s)  //! S3067 a reference into an object
+    o = O()
+    print(r)
+
+    let element = part(&o.list[0])  //! S3067 a reference into an object
+    o.list = []
+    print(element)
+
+    // Used where it is made, it needs nothing kept.
+    print(part(&o.s))
+    print(o.s.mine().count)
+}
+
+fn elements() {
+    var list = [S(a: "a", b: "b")]
+    var rs: (String&)[] = []
+    put(&list[0], &rs)
+    list = []  //! S3062 'list' is changed while a reference into an array of it
+    print(rs[0])
+
+    var more = [S(a: "a", b: "b")]
+    var kept: (String&)[] = []
+    let first = &more[0]
+    kept.append(first.b)
+    more = []  //! S3062 'more' is
+    print(kept[0])
+}
+
+fn copies(_ k: K) -> Int {
+    // A copy, in a variable that outlives what refers to it, and a value kept.
+    let o = O()
+    var s = o.s
+    var rs: (String&)[] = []
+    put(&s, &rs)
+    o.s = S(a: "", b: "")
+    return rs[0].count + k.rs.count
+}

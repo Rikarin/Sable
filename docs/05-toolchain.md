@@ -2683,8 +2683,11 @@ finds it whatever changed. It holds:
   file and the names of the declarations around it, with its print (its
   declaration's tokens, body included, after its file's module and imports,
   without places: a body moved by a line is the same body) and the names it
-  uses: those it writes, and those of the named types its expressions have,
-  which it may use without writing them;
+  uses: those it writes, those of the named types its expressions have,
+  which it may use without writing them, and, of a unit whose parts are kept,
+  those of the program's types whose layout the code of its functions has
+  (`LayoutNames`, #1755): `init() {}` gives each property its initial value,
+  which may be made of types nothing of the type names;
 - each of those names' fingerprint as it was when the body was checked.
 
 A name's fingerprint is that of every declaration of the program under it,
@@ -2757,7 +2760,8 @@ summary of a function; each instance of a generic function whose code names
 a type of the program declared otherwise now, whose layout it has though the
 generic's body names no such type, with its part and what asks for it, and
 the shared part where its functions, or what it registers, name one
-(`KeptParts.mentionsOf`, #1424); where what it sees changed, the shared part and
+(`KeptParts.mentionsOf`, #1424), and so the part of a function no body has (a
+memberwise initialiser); where what it sees changed, the shared part and
 the parts of the functions of other units' files it has (their generic
 functions' instances, the functions always inlined it copies); every
 body of a file whose imports changed (what a name finds there may be
@@ -2782,7 +2786,8 @@ functions taken are parsed (`SilTexts`). A body kept
 keeps its warnings. Every file of the unit is parsed, for its
 declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
 of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
-what was kept, with what it says now over it. Only the parts reached are
+what was kept, with what it says now over it; but nothing of the layout of a
+type declared otherwise since, which no code kept has. Only the parts reached are
 emitted, each keyed by the hash of its IR; the others' objects are linked
 as they were. In a dev build the functions of a part are emitted by
 name, so that a part's IR is the same whichever of its bodies were kept.
@@ -3940,7 +3945,9 @@ into place, so builds running at once and the language server see it whole
 or not at all; two builds that need the same entry at once each make it,
 and the first to rename keeps it. A unit whose archive does not link, or
 whose `.abi` disagrees with the program's, makes the build compile the
-program whole, as with any unit.
+program whole, as with any unit: a note names the two units and the type, and
+with `-v` what each has of it. Only the units of the build are compared:
+another toolchain's in the same `target/` have other keys (#1755).
 
 `sable cache list` shows the fetched packages, and the entries summed up: a
 row for each kind of a package's, target and profile (the runtime's too) with

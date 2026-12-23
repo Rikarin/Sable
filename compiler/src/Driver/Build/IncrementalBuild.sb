@@ -2052,7 +2052,7 @@ struct IncrementalBuild {
                 }
 
                 let settles = { (plan: KeptPlan, info: SilUnitInfo) in
-                    fronts.add(unit.name, compilation, unit.trees, roots: info.roots, relied: info.relied, timings, keeping: plan)
+                    fronts.add(unit.name, compilation, unit.trees, roots: info.roots, relied: info.relied, layouts: info.layouts, timings, keeping: plan)
                 }
 
                 var lowered = IncrementalBuild.lower(
@@ -2222,7 +2222,7 @@ struct IncrementalBuild {
                 }
 
                 if unit !== standard && !recorded {
-                    fronts.add(unit.name, compilation, unit.trees, roots: lowered.unit?.roots, relied: lowered.unit?.relied, timings)
+                    fronts.add(unit.name, compilation, unit.trees, roots: lowered.unit?.roots, relied: lowered.unit?.relied, layouts: lowered.unit?.layouts ?? [], timings)
                 }
 
                 let ir = lowered.ir
@@ -2357,8 +2357,8 @@ struct IncrementalBuild {
         started = BuildTimings.start(timings)
         let disagreement = IncrementalBuild.disagreement(units)
         BuildTimings.end(timings, "abi check", started)
-        if let type = disagreement {
-            return IncrementalBuild.fallBack("the units disagree about \(type)", "", sources, settings, executable, cache, timings, progress)
+        if let found = disagreement {
+            return IncrementalBuild.fallBack("the units '\(found.first)' and '\(found.second)' disagree about \(found.type)", found.shapes, sources, settings, executable, cache, timings, progress)
         }
 
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(executable)), recursive: true)
@@ -3211,6 +3211,10 @@ struct IncrementalBuild {
         silModule.hotManifest = hot
         silModule.hotPatch = patch
         silModule.sessionEntry = session
+        if settings.keepsBodies && !library && whole == none, let info = silModule.unit {
+            info.layouts = KeptParts.layoutsOf(silModule)
+        }
+
         // What the next build keeps of an optimised unit's bodies.
         var said = whole?.said ?? LoweredUnit(none, "", [])
         if let context = split, settings.keepsBodies, whole == none, lowering.isEmpty, silModule.profileSites == none {
@@ -3723,9 +3727,10 @@ struct IncrementalBuild {
         return (result: LlvmCompile.compile(ir.ir, path, native, unit: "describers"), path: path)
     }
 
-    /// A type two units laid out differently, or none when they all agree.
-    static fn disagreement(_ units: BuildUnit[]) -> String? {
-        var seen: Dictionary<String, String> = [:]
+    /// A type two units laid out differently, the units, and what each took
+    /// it to be; or none when they all agree.
+    static fn disagreement(_ units: BuildUnit[]) -> (type: String, first: String, second: String, shapes: String)? {
+        var seen: Dictionary<String, (unit: String, shape: String)> = [:]
         for unit in units {
             guard let lines = try? File.readLines(unit.abiPath) else {
                 continue
@@ -3738,11 +3743,15 @@ struct IncrementalBuild {
 
                 let (type, shape) = pair
 
-                if let other = seen[type], other != shape {
-                    return type
+                if let other = seen[type] {
+                    if other.shape != shape {
+                        return (type: type, first: other.unit, second: unit.name, shapes: "'\(other.unit)': \(other.shape)\n'\(unit.name)': \(shape)")
+                    }
+
+                    continue
                 }
 
-                seen[type] = shape
+                seen[type] = (unit: unit.name, shape: shape)
             }
         }
 

@@ -66,7 +66,7 @@ struct KeptInstance {
 /// What a unit compiled in parts left for the next build to keep of it,
 /// 'cache/fronts/<unit>.kept', under the unit's name.
 final class KeptUnit {
-    static let header = "sable-kept 8"
+    static let header = "sable-kept 9"
 
     /// What the unit was compiled with: its key but for its own files and
     /// the declarations of other units it sees; and the hash of those.
@@ -123,9 +123,10 @@ final class KeptUnit {
     var registered: String[] = []
 
     /// The program's types the code of each instance of a generic function
-    /// names, by the instance, and of the shared part's functions, by "":
-    /// the generic's body does not name them, whose layout its code has;
-    /// and what each of them was as that code was written (KeptParts.mentionsOf).
+    /// names, by the instance, of each function no body has, and of the
+    /// shared part's functions, by "": no body names them, whose layout that
+    /// code has; and what each of them, and of those laid out ('laidOut'),
+    /// was as that code was written (KeptParts.mentionsOf).
     var mentions: Dictionary<String, String[]> = [:]
     var types: Dictionary<String, String> = [:]
 
@@ -353,6 +354,9 @@ final class KeptPlan {
     /// again, their SIL kept is not theirs.
     var stale = Set<String>()
 
+    /// The types declared otherwise now, or that hold one that is.
+    var otherwise = Set<String>()
+
     /// The instances to lower that something kept asks for, whose generic
     /// is reached or which are stale (SilUnit.wanted): what asks for them
     /// stays kept.
@@ -540,6 +544,135 @@ final class KeptPlan {
             if body.key == key {
                 keptNodes.remove(node)
             }
+        }
+    }
+}
+
+/// The names of the types whose layout code has, by the types it names in
+/// its signature and instructions: each one's, and those of what is held in
+/// it by value, whose size and places are in the code too. Not of what a
+/// class in it holds: that is behind a reference, and the code reaches it
+/// through an instruction whose type names it.
+final class LayoutNames {
+    /// Of each named type met, by its serial, the words found of it.
+    var known: Dictionary<Int, Set<String>> = [:]
+
+    /// The words of a type's name, its module's and its type arguments'
+    /// among them.
+    static fn words(_ name: String) -> String[] {
+        var found: String[] = []
+        for part in name.split(separator: '$') {
+            for word in part.split(separator: '.') {
+                if !word.isEmpty {
+                    found.append(word)
+                }
+            }
+        }
+
+        return found
+    }
+
+    fn names(of function: SilFunction) -> String[] {
+        var seen = Set<Int>()
+        var found = Set<String>()
+        for parameter in function.type.parameters {
+            add(parameter, &seen, &found)
+        }
+
+        add(function.type.result, &seen, &found)
+        for block in function.blocks {
+            for argument in block.arguments {
+                add(argument.type, &seen, &found)
+            }
+
+            for instruction in block.instructions {
+                add(instruction.type, &seen, &found)
+            }
+        }
+
+        return found.sorted()
+    }
+
+    /// A type the code has a value or an address of.
+    fn add(_ type: SilType, _ seen: inout Set<Int>, _ found: inout Set<String>) {
+        if !seen.insert(type.serial) {
+            return
+        }
+
+        if let nominal = type as? NominalType {
+            if known[type.serial] == none {
+                var inside = Set<Int>()
+                var words = Set<String>()
+                LayoutNames.hold(nominal, whole: true, &inside, &words)
+                known[type.serial] = words
+            }
+
+            found.formUnion(known[type.serial]!)
+            return
+        }
+
+        LayoutNames.parts(type, { part in add(part, &seen, &found) })
+    }
+
+    /// A named type's words and those of what it holds by value; of a class,
+    /// only where the code has the object itself ('whole').
+    static fn hold(_ type: SilType, whole: Bool, _ seen: inout Set<Int>, _ words: inout Set<String>) {
+        guard let nominal = type as? NominalType else {
+            if seen.insert(type.serial) {
+                LayoutNames.parts(type, { part in LayoutNames.hold(part, whole: false, &seen, &words) })
+            }
+
+            return
+        }
+
+        if nominal is ClassType && !whole || !seen.insert(type.serial) {
+            return
+        }
+
+        words.formUnion(Set(LayoutNames.words(nominal.name)))
+        if let classType = nominal as? ClassType {
+            if let superclass = classType.superclass {
+                LayoutNames.hold(superclass, whole: true, &seen, &words)
+            }
+
+            for field in classType.fields {
+                LayoutNames.hold(field.type, whole: false, &seen, &words)
+            }
+        } else if let structType = nominal as? StructType {
+            for field in structType.fields {
+                LayoutNames.hold(field.type, whole: false, &seen, &words)
+            }
+        } else if let enumType = nominal as? EnumType {
+            for enumCase in enumType.cases {
+                if let payload = enumCase.payload {
+                    LayoutNames.hold(payload, whole: false, &seen, &words)
+                }
+            }
+        }
+    }
+
+    /// What a type of no name is made of.
+    static fn parts(_ type: SilType, _ visit: (SilType) -> ()) {
+        if let tuple = type as? TupleType {
+            for element in tuple.elements {
+                visit(element)
+            }
+        } else if let array = type as? ArrayType {
+            visit(array.element)
+        } else if let slice = type as? SliceType {
+            visit(slice.element)
+        } else if let inline = type as? InlineArrayType {
+            visit(inline.element)
+        } else if let fixed = type as? FixedArrayType {
+            visit(fixed.element)
+        } else if let address = type as? AddressType {
+            visit(address.pointee)
+        } else if let pointer = type as? InlinePointerType {
+            visit(pointer.pointee)
+        } else if let weakStorage = type as? WeakStorageType {
+            visit(weakStorage.optional)
+        } else if let unownedStorage = type as? UnownedStorageType {
+            visit(unownedStorage.referent)
         }
     }
 }
@@ -748,6 +881,7 @@ struct KeptParts {
             }
         }
 
+        plan.otherwise = otherwise
         if !otherwise.isEmpty {
             for (function, names) in kept.mentions {
                 guard let name = names.first(where: { otherwise.contains($0) }), let file = function.isEmpty ? "" : home[function] else {
@@ -955,6 +1089,20 @@ struct KeptParts {
         return laid
     }
 
+    /// Of each function lowered with code, the types whose layout its code
+    /// has (SilUnitInfo.layouts). A body need not write their names: an
+    /// 'init() {}' sets every property of its type that has an initial
+    /// value, which may be made of types its type does not hold.
+    static fn layoutsOf(_ silModule: SilModule) -> FunctionLayout[] {
+        let walk = LayoutNames()
+        var found: FunctionLayout[] = []
+        for function in silModule.functions where !function.blocks.isEmpty {
+            found.append(FunctionLayout(function.name, KeptParts.partOf(function), function.line, walk.names(of: function)))
+        }
+
+        return found
+    }
+
     /// The functions with a body that no other part can link with, each
     /// that calls one having its own copy (UnitParts.copies): those always
     /// inlined, and the unit's copies of other units'. Of 'plan', those of
@@ -1031,7 +1179,10 @@ struct KeptParts {
     /// The words of the names that the code of each instance writes, and by
     /// "" those of the shared part's functions and of what it registers: the
     /// types whose layout that code has are among them (KeptUnit.mentions).
-    /// Of 'plan', what the last build's says of the parts kept.
+    /// Of any other function, those types alone: what no body of the unit's
+    /// has (a memberwise initialiser, a closure in an initial value) is
+    /// reached by them (writeKept leaves the rest out, a body's names have
+    /// theirs). Of 'plan', what the last build's says of the parts kept.
     static fn mentionsOf(_ silModule: SilModule, _ plan: KeptPlan?) -> Dictionary<String, String[]> {
         fn words(_ texts: String[]) -> String[] {
             var names = Set<String>()
@@ -1053,8 +1204,15 @@ struct KeptParts {
             return found.sorted()
         }
 
+        var laidOut: Dictionary<String, String[]> = [:]
+        for layout in silModule.unit?.layouts ?? [] {
+            laidOut[layout.function] = layout.names
+        }
+
+        let walk = LayoutNames()
         var mentions: Dictionary<String, String[]> = [:]
         var shared = LlvmEmitter.registered(silModule)
+        var sharedTypes = Set<String>()
         for function in silModule.functions {
             if function.blocks.isEmpty {
                 continue
@@ -1065,19 +1223,25 @@ struct KeptParts {
                 continue
             }
 
+            let types = laidOut[function.name] ?? walk.names(of: function)
             if KeptParts.partOf(function).isEmpty {
                 shared.append(UnitParts.functionPrint(function))
+                sharedTypes.formUnion(Set(types))
             } else if function.name.contains("$of$") {
-                mentions[function.name] = words([UnitParts.functionPrint(function)])
+                mentions[function.name] = Set(words([UnitParts.functionPrint(function)])).union(Set(types)).sorted()
+            } else {
+                mentions[function.name] = types
             }
         }
 
+        let sharedWords = Set(words(shared)).union(sharedTypes).sorted()
+
         guard let last = plan else {
-            mentions[""] = words(shared)
+            mentions[""] = sharedWords
             return mentions
         }
 
-        mentions[""] = last.reached.contains("") ? words(shared) : last.record.mentions[""] ?? []
+        mentions[""] = last.reached.contains("") ? sharedWords : last.record.mentions[""] ?? []
         for file in last.record.order {
             if !last.reached.contains(file) {
                 for function in last.record.functions[file] ?? [] {
@@ -2112,7 +2276,15 @@ struct KeptParts {
             if line.hasPrefix(IncrementalBuild.describesLine) {
                 describes = true
             } else if !line.hasPrefix(IncrementalBuild.describersLine), let (type, shape) = IncrementalBuild.splitAtTab(line, last: false), info.abi[type] == none {
-                if let (_, name) = type.splitOnce(" "), silModule.findType(name) == none && !laid.contains(name) {
+                guard let (_, name) = type.splitOnce(" "), silModule.findType(name) != none || laid.contains(name) else {
+                    continue
+                }
+
+                // One declared otherwise now, or that holds one that is, is
+                // not as the last build had it. No code kept has its layout,
+                // or it would have been reached: the unit says nothing of it,
+                // where it would have disagreed with those lowered now.
+                if LayoutNames.words(name).contains(where: { plan.otherwise.contains($0) }) {
                     continue
                 }
 
@@ -2697,6 +2869,7 @@ extension IncrementalBuild {
             silModule.fieldDescriptors = true
         }
 
+        silModule.unit!.layouts = KeptParts.layoutsOf(silModule)
         return (silModule: silModule, unit: unit, why: "")
     }
 
@@ -2902,16 +3075,39 @@ extension IncrementalBuild {
         record.calls = lowered.calls
         record.laidOut = lowered.laidOut
         record.instances = lowered.instances
+        let printed = { (name: String) in
+            if types.contains(name) && record.types[name] == none {
+                record.types[name] = fronts.namesNow().of(name, [:])
+            }
+        }
+
+        // A function in a body is reached with it, by the body's names
+        // (FrontRecords.add).
+        var inBody = Set<String>()
+        for layout in lowered.unit?.layouts ?? [] {
+            if !layout.function.contains("$of$"), (record.bodies[layout.file] ?? []).contains(where: { $0.line <= layout.line && layout.line <= $0.end }) {
+                inBody.insert(layout.function)
+            }
+        }
+
         for (function, words) in lowered.mentions {
-            let named = words.filter({ types.contains($0) })
+            let named = inBody.contains(function) ? [] : words.filter({ types.contains($0) })
             if named.isEmpty {
                 continue
             }
 
             record.mentions[function] = named
             for name in named {
-                if record.types[name] == none {
-                    record.types[name] = fronts.namesNow().of(name, [:])
+                printed(name)
+            }
+        }
+
+        // What each type laid out is, for the next build to know whether
+        // the layout this one recorded is still its own (settle).
+        for (_, laid) in record.laidOut {
+            for type in laid {
+                for word in LayoutNames.words(type) {
+                    printed(word)
                 }
             }
         }

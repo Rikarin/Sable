@@ -579,11 +579,71 @@ public abstract class SilType: Hashable, Formattable {
 
     /// True for a type whose values are held in memory rather than as SSA
     /// values natively: an inline array (FixedArrayType), or a struct, a
-    /// tuple or an enum holding one by value. A value of one is the address
-    /// of storage of its size, as an opaque value is.
+    /// tuple or an enum holding one by value; or an aggregate of more than
+    /// 'mostWords', which LLVM is given a part at a time wherever it is
+    /// loaded, passed or returned (#1192, #1417). A value of one is the
+    /// address of storage of its size, as an opaque value is.
     public static fn isInMemory(_ type: SilType) -> Bool {
+        if SilType.words(type) > SilType.mostWords {
+            return true
+        }
+
         var seen = Set<SilType>()
         return SilType.holdsFixedArray(type, &seen)
+    }
+
+    /// The most words of an aggregate held as an SSA value natively.
+    /// Few of the library's types have more (Sable.Audio's OpusDecoder); a C
+    /// library's table of functions, each an optional closure of three
+    /// words, does from 43 on.
+    static let mostWords: Int = 128
+
+    /// How many words a value of the type is, or one more than 'mostWords'
+    /// where it is more: a scalar one, whatever its size, and an enum its
+    /// tag and its largest payload. The same for every target, as passes ask.
+    static fn words(_ type: SilType) -> Int {
+        let most = SilType.mostWords + 1
+        if let structType = type as? StructType, !structType.isInline {
+            var sum = 0
+            for f in structType.fields where sum < most {
+                sum += SilType.words(f.type)
+            }
+
+            return sum.min(other: most)
+        }
+
+        if let tuple = type as? TupleType {
+            var sum = 0
+            for e in tuple.elements where sum < most {
+                sum += SilType.words(e)
+            }
+
+            return sum.min(other: most)
+        }
+
+        guard let enumType = type as? EnumType else {
+            return type is ThickFunctionType ? 2 : 1
+        }
+
+        // Kept, as a layout is: each of an enum's cases asks its payload's.
+        let known = TypeLayout.keeping.withLock({ _ in enumType.wordsKept })
+        if known > 0 {
+            return known
+        }
+
+        var largest = 0
+        for c in enumType.cases {
+            if let payload = c.payload {
+                largest = largest.max(other: SilType.words(payload))
+            }
+        }
+
+        let sum = (largest + 1).min(other: most)
+        if !enumType.cases.isEmpty {
+            TypeLayout.keeping.withLock({ _ in enumType.wordsKept = sum })
+        }
+
+        return sum
     }
 
     /// True for a type whose values are copied by copying their bits and
@@ -1301,6 +1361,9 @@ public final class EnumType: NominalType {
 
     /// What LLVM is given it as, kept as a struct's layout is (StructType.writtenKept).
     public var llvmKept: LlvmType? = none
+
+    /// How many words a value of it is (SilType.words), or 0: not asked yet.
+    var wordsKept: Int = 0
 
     public override init(_ name: String) {
         super.init(name)

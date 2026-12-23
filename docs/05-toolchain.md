@@ -1405,6 +1405,14 @@ from taking a time that grows with the square of their size, or worse:
   seconds; they take 5. The build says which function it is (`note: 'M.f'
   is too large to optimise, …`; not with `-q`). No function of the compiler
   or the standard library is one.
+- A struct, a tuple or an enum of more than 128 words (`SilType.mostWords`),
+  as a C library's table of a thousand optional functions is, is held in
+  memory natively, as an inline array is: passed, returned and borrowed by
+  its address, and copied and destroyed by a function its users share. As one
+  value it was a load, a store, a count and a piece of debug information for
+  each field at each use, and LLVM's time grew with the square of them. A
+  `let` of an object that is one is lent to a method where it stands, at `-O0`
+  too, so `library.api.call(x)` copies nothing.
 
 An optimised program compiled package by package (`lto = "thin"`, the
 default, or off) runs the opt-level's passes on each unit: the inliner

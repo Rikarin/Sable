@@ -4586,7 +4586,11 @@ directory it listed changed —
 the sandbox records those, so they need not be declared; what a program it ran
 read, it names with `rerun-if-changed`. Its `buildDependencies` are resolved
 and locked with the rest, and the script is compiled with their libraries (and
-theirs) — but they are not part of the package's program. Not built yet:
+theirs) — but they are not part of the package's program. What those
+libraries' source generators write (docs/08), and the standard library's
+(`@syntax`), is part of them, under `target/generated-for-build-scripts/`; the
+script may use its build-dependencies' generators itself, but not its own
+package's, which are compiled after it. Not built yet:
 `allowNet` allows nothing, as there is no network library to reach.
 A build script is for code that comes from outside the program, such as a
 schema file, a C header or a shader. Code that comes from the program's own

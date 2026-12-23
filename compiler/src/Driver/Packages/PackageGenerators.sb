@@ -294,6 +294,11 @@ struct PackageGenerators {
             }
         }
 
+        return PackageGenerators.attributesOf(graph, names)
+    }
+
+    /// The attributes the generators of those packages answer to.
+    static fn attributesOf(_ graph: PackageGraph, _ names: String[]) -> (types: String[], members: String[]) {
         var distinctTypes: String[] = []
         var distinctMembers: String[] = []
         for name in names {
@@ -356,7 +361,86 @@ struct PackageGenerators {
     }
 
     /// Where a package's generated files go: 'target/generated/<package>/'.
-    static fn generatedDirectory(_ workspace: Workspace, _ packageName: String) -> String => Path.join(Path.join(workspace.targetDirectory, "generated"), packageName)
+    static fn generatedDirectory(_ workspace: Workspace, _ packageName: String) -> String => Path.join(Path.join(workspace.targetDirectory, PackageGenerators.generatedName), packageName)
+
+    static let generatedName: String = "generated"
+
+    /// The same for what is written for the libraries of build scripts.
+    static let scriptsGeneratedName: String = "generated-for-build-scripts"
+
+    /// The libraries a package's build script is compiled with (its
+    /// build-dependencies' and theirs), as a debug build parses them, with
+    /// what their generators write for them; and what the generators the
+    /// script can see, its build-dependencies' and the standard library's,
+    /// write for the script itself (docs/08 §8.2).
+    static fn forBuildScript(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ script: SourceFile, quietly: Bool) throws(PackageError) -> (libraries: SourceFile[], written: SourceFile[]) {
+        let closure = graph.buildClosure(pkg.name)
+        let engine = GeneratorEngine(graph, pkg.name, dev: false, { pkg in
+            // Not what its own script wrote, over which no generator runs.
+            pkg.pkg.librarySources().map({ GeneratorPackageFile(tree: PackageGenerators.deferred(graph, pkg, $0, false), path: $0, isLibrary: true) })
+        }, { _ in false })
+
+        // Without generators, nothing is asked of its runs: no key is made.
+        if closure.contains(where: { each in
+            PackageGenerators.setOf(graph, each) != none || each.pkg.librarySources().contains(where: { LibraryGenerators.mayImport(Library.source($0)) })
+        }) {
+            engine.keeps = "optimise=False"
+        }
+
+        engine.place = PackageGenerators.scriptsGeneratedName
+        var libraries: SourceFile[] = []
+        var errors: String[] = []
+        var warnings: String[] = []
+        for each in closure {
+            let outcome = engine.ensure(each.name)
+            libraries.append(contentsOf: outcome.library)
+            for file in graph.buildOutputs[each.name]?.sources ?? [] {
+                libraries.append(try PackageBuilder.parse(graph, each, file, false))
+            }
+
+            errors.append(contentsOf: outcome.problems)
+            errors.append(contentsOf: LibraryGenerators.formatted(outcome.result.diagnostics, .Error))
+            warnings.append(contentsOf: LibraryGenerators.formatted(outcome.result.diagnostics, .Warning))
+            var written = Set<String>()
+            for (_, path) in outcome.written {
+                written.insert(NativeBuild.fullPath(path))
+            }
+
+            PackageGenerators.removeStale(Path.join(Path.join(graph.workspace.targetDirectory, engine.place), each.name), written)
+        }
+
+        var visible: GeneratorSet[] = []
+        for name in pkg.buildDependencies {
+            if let generatorSet = PackageGenerators.setOf(graph, graph.packages[name]!) {
+                visible.append(generatorSet)
+            }
+        }
+
+        visible.append(contentsOf: LibraryGenerators.visibleTo([script]))
+        var trees: SourceFile[] = []
+        if !visible.isEmpty && errors.isEmpty {
+            var input = GenerationInput(pkg.name, visible, [script])
+            input.references = libraries
+            input.stepLimit = pkg.pkg.manifest.generatorStepLimit ?? SourceGenerators.stepLimit
+            input.keep = true
+            let result = SourceGenerators.run(input)
+            errors.append(contentsOf: LibraryGenerators.formatted(result.diagnostics, .Error))
+            warnings.append(contentsOf: LibraryGenerators.formatted(result.diagnostics, .Warning))
+            for file in result.files {
+                trees.append(SourceFile(LibraryGenerators.nameOf(file), .parse(file.text, file.origin.options)))
+            }
+        }
+
+        if !quietly {
+            PackageBuilder.report(warnings)
+        }
+
+        if !errors.isEmpty {
+            throw PackageError("the build script of \(pkg.name) does not compile:\n\n\(errors.joined(separator: "\n\n"))")
+        }
+
+        return (libraries: libraries, written: trees)
+    }
 
     /// Writes the file only when its text changed, so that what reads its
     /// time sees a change only when there is one.
@@ -465,6 +549,11 @@ final class GeneratorEngine {
 
     /// Where a build's '--timings' records the parts of "generate".
     var timings: BuildTimings? = none
+
+    /// Where what its runs write goes, in the target directory: a build
+    /// script's libraries have a place of their own, as they are parsed for
+    /// a debug build whatever the build is.
+    var place: String = PackageGenerators.generatedName
 
     /// Whether any package the member compiles with has generators: if
     /// none does, there is nothing to run.
@@ -637,7 +726,7 @@ final class GeneratorEngine {
             }
         }
 
-        let directory = PackageGenerators.generatedDirectory(graph.workspace, name)
+        let directory = Path.join(Path.join(graph.workspace.targetDirectory, place), name)
         for file in result.files {
             let path = Path.join(Path.join(directory, file.generator), file.fileName)
             PackageGenerators.write(path, file.text)

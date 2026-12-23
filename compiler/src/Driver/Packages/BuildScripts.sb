@@ -89,14 +89,14 @@ struct BuildScripts {
         let features = pkg.features
         let text = Library.source(script)
 
-        // Its build-dependencies' libraries, as a debug build parses them:
+        // Its build-dependencies' libraries, as a debug build parses them,
+        // with what their generators write, and what those write for it:
         // part of what it is.
-        var libraries: SourceFile[] = []
-        for dependency in graph.buildClosure(pkg.name) {
-            for file in graph.librarySources(dependency) {
-                libraries.append(try PackageBuilder.parse(graph, dependency, file, false))
-            }
-        }
+        let name = "\(pkg.name)/\(spec.script)"
+        let tree = BuildScripts.parse(graph, pkg, text, name)
+        let (built, writtenFor) = try PackageGenerators.forBuildScript(graph, pkg, tree, quietly: quietly)
+        var libraries = built
+        libraries.append(contentsOf: writtenFor)
 
         // The tools its allowExec names, built for this machine first: each
         // runs as exactly the executable the lock file's version built, and
@@ -161,9 +161,8 @@ struct BuildScripts {
             "SABLE_TARGET_OS": target.os,
             "SABLE_TARGET_ARCH": target.arch,
         ]
-        let name = "\(pkg.name)/\(spec.script)"
         let sandbox = BuildSandbox(name, directory, outDirectory, spec, variables, tools: tools, withheld: withheld)
-        let printed = try BuildScripts.interpret(script, text, name, features, libraries, sandbox, pkg.name)
+        let printed = try BuildScripts.interpret(script, tree, libraries, sandbox, pkg.name)
 
         // What it printed for the build, a line each.
         var link: String[] = []
@@ -220,17 +219,25 @@ struct BuildScripts {
         return BuildScripts.output(outDirectory, link, output)
     }
 
+    /// The script, parsed for this machine, with the attributes of its
+    /// build-dependencies' generators.
+    static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ text: String, _ name: String) -> SourceFile {
+        let host = NativeTarget.host
+        var options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]), features: Set(pkg.features))
+        let (types, members) = PackageGenerators.attributesOf(graph, pkg.buildDependencies)
+        options.generatorAttributes = Set(types)
+        options.generatorMemberAttributes = Set(members)
+        return SourceFile(name, .parse(text, options))
+    }
+
     /// Compiles and interprets the script; what it printed. A failure is
     /// the package's error, with the script's own output.
-    static fn interpret(_ path: String, _ text: String, _ name: String, _ features: String[], _ libraries: SourceFile[], _ sandbox: BuildSandbox, _ pkg: String) throws(PackageError) -> String {
-        let host = NativeTarget.host
-        let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]), features: Set(features))
-        let tree = SourceFile(name, .parse(text, options))
+    static fn interpret(_ path: String, _ tree: SourceFile, _ libraries: SourceFile[], _ sandbox: BuildSandbox, _ pkg: String) throws(PackageError) -> String {
         var program = [tree]
         program.append(contentsOf: libraries)
         var files = program
-        files.append(contentsOf: Library.forProgram(program, options))
-        let compilation = Compilation(files, options)
+        files.append(contentsOf: Library.forProgram(program, tree.options))
+        let compilation = Compilation(files, tree.options)
         var errors: String[] = []
         for (diagnostic, placed) in compilation.getAllDiagnosticsByFile() {
             if diagnostic.severity != .Error {

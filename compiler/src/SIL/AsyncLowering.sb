@@ -160,6 +160,9 @@ final class AsyncLowerer {
     /// For the function being split, its places it may suspend so far (the C#'s list Suspend is given).
     var suspensions: AsyncSuspension[] = []
 
+    /// And the instruction each is made of: a wait, or a call.
+    var awaited: SilInstruction[] = []
+
     init(_ silModule: SilModule) {
         self.silModule = silModule
     }
@@ -673,6 +676,7 @@ final class AsyncLowerer {
 
         ownedAt = AsyncLowerer.ownedAtSuspensions(function)
         lentAt = HeldStorage.lentAtSuspensions(function)
+        let shown = silModule.debugged ? AsyncLowerer.shownAtSuspensions(function) : [:]
         let name = function.name
         let original = function.type
         let frameHead = head(original.result, original.thrown)
@@ -815,6 +819,7 @@ final class AsyncLowerer {
 
         // Each place it may suspend, a state.
         suspensions = []
+        awaited = []
         let blocksAfterEntry = function.blocks
         for k in 1..<blocksAfterEntry.count {
             let block = blocksAfterEntry[k]
@@ -825,6 +830,22 @@ final class AsyncLowerer {
                     break
                 }
             }
+        }
+
+        // What a debugger shows of the frame while its task is suspended.
+        if silModule.debugged {
+            var places: SilLocation?[] = []
+            for k in 0..<awaited.count {
+                places.append(awaited[k].location)
+                for slot in shown[awaited[k]] ?? [] {
+                    if let field = fields[slot] {
+                        let address = (field as? RefElementAddrInst) ?? (field as! LoadInst).address as! RefElementAddrInst
+                        frame.shownAt[frame.fields[address.fieldIndex].name, default: []].append(k + 1)
+                    }
+                }
+            }
+
+            frame.awaits = places
         }
 
         // Leaving: the result or the error in the frame, and finished.
@@ -1185,6 +1206,111 @@ final class AsyncLowerer {
         return found
     }
 
+    /// For each place the function may suspend, the locals a debugger shows
+    /// there (#1187): those of the scopes the place is in that have been
+    /// given a value on every way to it, in the order they are made. One's
+    /// first use is what gives it its value, so one used is one that has it.
+    static fn shownAtSuspensions(_ function: SilFunction) -> Dictionary<SilInstruction, AllocStackInst[]> {
+        var found: Dictionary<SilInstruction, AllocStackInst[]> = [:]
+        let named = function.blocks.flatMap { $0.instructions.compactMap { $0 as? AllocStackInst } }.filter { $0.variableName != none }
+        if named.isEmpty {
+            return found
+        }
+
+        var index: Dictionary<SilValue, Int> = [:]
+        for i in 0..<named.count {
+            index[named[i]] = i
+        }
+
+        fn use(_ instruction: SilInstruction, _ given: inout Bool[]) {
+            if instruction is DeallocStackInst {
+                return
+            }
+
+            for operand in instruction.operands {
+                if let slot = index[operand] {
+                    given[slot] = true
+                }
+            }
+        }
+
+        // Those given a value on every way into each block, from all of
+        // them down until none is taken away.
+        let order = SilVerifier.reversePostorder(function)
+        var into: Dictionary<SilBlock, Bool[]> = [:]
+        into[function.entry] = Bool[](repeating: false, count: named.count)
+        var changed = true
+        while changed {
+            changed = false
+            for block in order {
+                guard var given = into[block] else {
+                    continue
+                }
+
+                for instruction in block.instructions {
+                    use(instruction, &given)
+                }
+
+                for successor in block.successors {
+                    guard var known = into[successor] else {
+                        into[successor] = given
+                        changed = true
+                        continue
+                    }
+
+                    var less = false
+                    for i in 0..<given.count {
+                        if known[i] && !given[i] {
+                            known[i] = false
+                            less = true
+                        }
+                    }
+
+                    if less {
+                        into[successor] = known
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        for block in order {
+            guard var given = into[block] else {
+                continue
+            }
+
+            for instruction in block.instructions {
+                use(instruction, &given)
+                if AsyncLowering.isSuspension(instruction) {
+                    var shown: AllocStackInst[] = []
+                    for i in 0..<named.count {
+                        if given[i] && AsyncLowerer.isInScope(function, instruction.location?.scope ?? 0, named[i].location?.scope ?? 0) {
+                            shown.append(named[i])
+                        }
+                    }
+
+                    found[instruction] = shown
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// Whether what is declared in the lexical scope 'declared' can be named in 'scope': the same one, or one around it.
+    static fn isInScope(_ function: SilFunction, _ scope: Int, _ declared: Int) -> Bool {
+        var at = scope
+        while at > 0 && at <= function.scopes.count {
+            if at == declared {
+                return true
+            }
+
+            at = function.scopes[at - 1].parent
+        }
+
+        return declared <= 0
+    }
+
     static fn isSuspendBlock(_ block: SilBlock, _ suspensions: AsyncSuspension[]) -> Bool => suspensions.contains(where: { $0.suspend === block })
 
     /// A return or a throw: what it gives, in the frame, the state finished, and 'true' returned.
@@ -1260,6 +1386,7 @@ final class AsyncLowerer {
             }
 
             suspensions.append(AsyncSuspension(suspend: suspendBlock, resume: resume, owned: ownedAt[instruction] ?? [], callee: callee, lent: lentAt[instruction] ?? []))
+            awaited.append(instruction)
             AsyncLowerer.setState(suspendBlock, frameSelf!, suspensions.count, location)
             let returned = ReturnInst(suspendBlock.append(IntegerLiteralInst(SilType.bool, 0)))
             returned.location = location

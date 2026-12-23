@@ -43,9 +43,10 @@ a generic function ('Demo.describe<Int>', 'Demo.describe<T>'), and 'p' reads
 an expression in Sable's syntax (variables, fields, subscripts, arithmetic),
 handing what it cannot read to lldb's own. A breakpoint's condition that lldb
 cannot read as C is read as Sable. For an editor's debugger, 'sable-eval' says
-an expression's value as JSON. At a breakpoint on 'sable_will_throw', where
-each 'throw' of a build with debug information stops, 'error' is what is
-thrown. The standard library's files are found where 'sable' writes them out.
+an expression's value and 'sable-async --json' the callers of an async
+function, as JSON; at a breakpoint on 'sable_will_throw', where each 'throw'
+of a build with debug information stops, 'error' is what is thrown; and the
+standard library's files are found where 'sable' writes them out.
 
 The formatters match those names by regular expression, so they work with
 any lldb that runs Python (no recognizer functions needed), and they read
@@ -1901,6 +1902,7 @@ def _register(debugger, module):
 
     # And a program that debugs, as JSON.
     run("command script add -o -f %s.eval_command sable-eval" % module)
+    run("command script add -o -f %s.async_command sable-async" % module)
     run("target stop-hook add -P %s.ConditionHook" % module)
 
     # 'b sable_will_throw' stops at every 'throw', where 'error' is what it throws.
@@ -2826,22 +2828,23 @@ def _options(command, flags):
 
 
 def eval_command(debugger, command, exe_ctx, result, internal_dict):
-    """sable-eval [--start N] [--count N] <expression>: an expression's value, in Sable's syntax, for a program to read.
+    """sable-eval [--start N] [--count N] [--call N] <expression>: an expression's value, in Sable's syntax, for a program to read.
 
     A line of JSON: {"expression", "type", "value", "count", "children"},
     where "count" is how many children the value has, and "children" those
     from N on, at most 100 or --count, each the same but for its own
     children, with its "name", and an "expression" that says it again (for
-    its own children); or {"error"}, saying why there is no value.
+    its own children); or {"error"}, saying why there is no value. With
+    --call, in that one of the calls 'sable-async --json' lists.
 
     It runs no code of the program's and changes nothing in it.
     """
-    options, text = _options(command, {"start": 0, "count": 100})
+    options, text = _options(command, {"start": 0, "count": 100, "call": -1})
     try:
         frame = exe_ctx.GetFrame()
         if not frame.IsValid():
             raise SableExpressionError("the program is not stopped in a frame")
-        scope = _FrameScope(frame)
+        scope = _FrameScope(frame) if options["call"] < 0 else _call_scope(frame, options["call"])
         tree = _parsed(text)
         value = _result(scope, tree)
         answer = _json_value(value, text)
@@ -2955,6 +2958,331 @@ def thrown_error(frame):
     # 'any Error': what it holds.
     held = _existential_value(value)[1] if info.kind == EXISTENTIAL else None
     return held.Clone("error") if held is not None and not _is_dynamic(held) else value
+
+
+# ---------------------------------------------------------------------------
+# The callers of an async function (#1187)
+# ---------------------------------------------------------------------------
+#
+# A call to an async function that is not finished has a frame in its task's
+# memory: the object header, then the function that goes on with it
+# ('Demo.work$resume'), one that drops it, and its state, the number of the
+# await it was last suspended at. A task's frames are one after another, the
+# outermost first (runtime/tasks.c, slab_frames); a running task's are on its
+# thread's stack too, each called by the one before, and a waiting one's on
+# none. sable_debug_tasks says where the program's tasks are and how each is
+# laid out, and what a frame holds is said by the debug information: a type
+# kept for each resume function by its symbol, '$frame.sable.Demo.work$resume',
+# whose '$state' is an enumeration of the awaits, '<number> <line>:<column>',
+# and whose other members are the parameters and the locals, 'total@2,3' for
+# one in scope at awaits 2 and 3 (LlvmEmitterDebug.sb, asyncFrame).
+
+TASK_LIMIT = 1 << 16
+FRAME_CHAIN_LIMIT = 64
+
+
+class Tasks(object):
+    """The program's tasks, as runtime/tasks.c's sable_debug_tasks says to read them."""
+
+    NAMES = ("version", "lists", "list_stride", "list_head", "next_alive", "parent", "waiters", "next_waiter", "group", "group_waiter", "serial",
+             "suspended", "slab_top", "slab_chunk", "first_frames", "chunk_previous", "chunk_previous_top", "chunk_frames")
+
+    def __init__(self, process):
+        self.process = process
+        self.target = process.GetTarget()
+        data = None
+        found = self.target.FindSymbols("sable_debug_tasks")
+        for i in range(found.GetSize()):
+            address = found.GetContextAtIndex(i).GetSymbol().GetStartAddress().GetLoadAddress(self.target)
+            if address != lldb.LLDB_INVALID_ADDRESS:
+                data = _read(process, address, 4 * len(self.NAMES) + 16)
+                break
+        if data is None:
+            raise SableExpressionError("the program has no Sable runtime with tasks")
+        for name, value in zip(self.NAMES, struct.unpack_from("<%di" % len(self.NAMES), data)):
+            setattr(self, name, value)
+        self.program_task, self.alive = struct.unpack_from("<2Q", data, 4 * len(self.NAMES))
+        if self.version != 1:
+            raise SableExpressionError("the program's runtime is of another version than this plugin: its tasks are laid out as %d says" % self.version)
+
+    def all(self):
+        """Each task not yet freed, the program's own first."""
+        yield self.program_task
+        seen = 0
+        for i in range(min(self.lists, 1024)):
+            task = _word(self.process, self.alive + i * self.list_stride + self.list_head)
+            while task != 0 and seen < TASK_LIMIT:
+                yield task
+                seen += 1
+                task = _word(self.process, task + self.next_alive)
+
+    def number(self, task):
+        """How many tasks were spawned before it; -1 for the program's own."""
+        return -1 if task == self.program_task else struct.unpack("<q", struct.pack("<Q", _word(self.process, task + self.serial)))[0]
+
+    def frames(self, task):
+        """The addresses of its calls' frames, the outermost first."""
+        chunks = []
+        chunk = _word(self.process, task + self.slab_chunk)
+        while chunk != 0 and len(chunks) < FRAME_CHAIN_LIMIT:
+            chunks.append(chunk)
+            chunk = _word(self.process, chunk + self.chunk_previous)
+        regions = [task + self.first_frames] + [chunk + self.chunk_frames for chunk in reversed(chunks)]
+        ends = [_word(self.process, chunk + self.chunk_previous_top) for chunk in reversed(chunks)] + [_word(self.process, task + self.slab_top)]
+        frames = []
+        for at, end in zip(regions, ends):
+            while at < end and len(frames) < TASK_LIMIT:
+                header = _read(self.process, at, 40)
+                size = struct.unpack_from("<I", header, 8)[0] if header is not None else 0
+                if size < 40:
+                    break
+                frames.append(at)
+                at += (size + 15) & ~15
+        return frames
+
+    def awaiting(self, task):
+        """The task that waits for this one, or for the group it is in, and True; else the one that spawned it, and False; 0 for none."""
+        waiter = _word(self.process, task + self.waiters)
+        if waiter > 1:
+            return waiter, True
+        group = _word(self.process, task + self.group)
+        if group > 1:
+            waiter = _word(self.process, group + self.group_waiter)
+            if waiter > 1:
+                return waiter, True
+        return _word(self.process, task + self.parent), False
+
+
+class AsyncCall(object):
+    """A call to an async function that is not finished: its function, where it is, and its variables."""
+
+    def __init__(self, target, address, native=None, suspended=True):
+        self.target = target
+        self.address = address
+        self.native = native      # its frame on a thread's stack; None for one that is on none
+        self.suspended = suspended  # whether its task waits; where one another thread runs is is not in its frame
+        self.innermost = False    # whether it runs, rather than waits for a call
+        process = target.GetProcess()
+        resume = target.ResolveLoadAddress(_word(process, address + 16))
+        self.function = resume.GetFunction()
+        symbol = _function_name_at(target, resume)
+        self.name = symbol.split("$resume")[0]
+        self.body = "$task.run" in symbol
+        sbtype = _find_type(target, "$frame." + (resume.GetSymbol().GetName() or ""))
+        self.value = target.CreateValueFromAddress("$frame", lldb.SBAddress(address, target), sbtype) if sbtype is not None else None
+        self.awaits = self._awaits()
+        self.state = struct.unpack("<q", struct.pack("<Q", _word(process, address + 32)))[0]
+        self.file = self.function.GetStartAddress().GetLineEntry().GetFileSpec() if self.function.IsValid() else None
+        self.line = self.column = 0
+        if native is not None:
+            at = native.GetLineEntry()
+            self.line, self.column = at.GetLine(), at.GetColumn()
+            if at.IsValid():
+                self.file = at.GetFileSpec()
+            # Calling, it is at an await, which its state may not say yet: it
+            # does once the call has not finished at once.
+            here = [k for k, place in self.awaits.items() if place[0] == self.line]
+            self.states = [k for k in here if self.column == 0 or self.awaits[k][1] == self.column] or here
+            if self.states and not self.column:
+                self.column = self.awaits[self.states[0]][1] if len(self.states) == 1 else 0
+        elif not suspended:
+            self.states = []
+        else:
+            self.line, self.column = self.awaits.get(self.state, (0, 0))
+            self.states = [self.state] if self.state in self.awaits else []
+
+    def _awaits(self):
+        """Where each await is, by its number: a line and a column."""
+        if self.value is None:
+            return {}
+        places = {}
+        for member in self.value.GetChildMemberWithName("$state").GetType().GetEnumMembers():
+            match = re.match(r"^(\d+) (\d+):(\d+)$", member.GetName() or "")
+            if match:
+                places[int(match.group(1))] = (int(match.group(2)), int(match.group(3)))
+        return places
+
+    def variables(self):
+        """Its parameters, and its locals in scope that have their value, the innermost of each name."""
+        if self.innermost and self.native is not None:
+            named, scope = {}, _FrameScope(self.native)
+            for variable in self.native.GetVariables(True, True, False, True):
+                name = variable.GetName() or ""
+                if name.startswith("$") or name in named:
+                    continue
+                try:
+                    named[name] = scope.lookup(name)
+                except SableExpressionError:
+                    pass
+            return list(named.values())
+        if self.value is None:
+            return []
+        named = {}
+        for i in range(self.value.GetNumChildren()):
+            child = self.value.GetChildAtIndex(i)
+            name, _, states = (child.GetName() or "").partition("@")
+            if name.startswith("$") or states and not (self.states and all(str(k) in states.split(",") for k in self.states)):
+                continue
+            # One a closure captures is in a box.
+            if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
+                child = _object_body(child).GetChildMemberWithName("value")
+            elif (child.GetType().GetCanonicalType().GetName() or "").endswith("$indirect"):
+                child = self._indirect(child)
+            if child is not None and child.IsValid():
+                named[name] = child.Clone(name)
+        return list(named.values())
+
+    def _indirect(self, child):
+        """A value whose type a type parameter is: at an address, its type's metadata in the frame too."""
+        name = child.GetType().GetName() or ""
+        metadata = self.value.GetChildMemberWithName("$metadata." + name)
+        info = _type_info(child.GetProcess(), metadata.GetValueAsUnsigned(0)) if metadata.IsValid() else None
+        address = child.GetChildMemberWithName("$address").GetValueAsUnsigned(0)
+        return _value_at(child, "value", address, info) if info is not None and address != 0 else None
+
+
+class _CallScope(object):
+    """The names in scope where a suspended call is."""
+
+    def __init__(self, call):
+        self.call = call
+        self.named = {v.GetName(): v for v in call.variables()}
+
+    def lookup(self, name):
+        found = self.named.get(name)
+        if found is None:
+            found = _field_of_self(self.named.get("self", lldb.SBValue()), name)
+        if found is None:
+            raise SableExpressionError("no variable named '%s' in %s where it is suspended" % (name, self.call.name))
+        return found
+
+
+def _function_name_at(target, address):
+    """The name of the function at an address, as Sable writes it."""
+    symbol = address.GetSymbol().GetName() or ""
+    written = _function_names(target).get(symbol)
+    name = written or address.GetFunction().GetName() or symbol
+    return _unprefixed(name)
+
+
+def async_calls(thread):
+    """The async calls the thread's code is in, the innermost first: those of the task it runs, then those of the task that waits for that one, and so on.
+
+    A list of tasks, each its number, how it comes to be here ("running",
+    "awaiting" the one before, or "spawned" it), and its calls. A task that
+    spawned it may run on another thread, or be about to: where its calls
+    are is then on that thread's stack, and not said here.
+    """
+    tasks = Tasks(thread.GetProcess())
+    target = tasks.target
+    task, native = _running_task(tasks, thread)
+    listed, seen, relation = [], set(), "running"
+    while task > 1 and task not in seen and len(listed) < FRAME_CHAIN_LIMIT:
+        seen.add(task)
+        waits = relation != "running" and (_read(tasks.process, task + tasks.suspended, 4) or b"") not in (b"", bytes(4))
+        calls = [AsyncCall(target, address, native.get(address), waits) for address in reversed(tasks.frames(task))]
+        if relation == "running" and calls:
+            calls[0].innermost = True
+        listed.append((tasks.number(task), relation, calls))
+        task, waits = tasks.awaiting(task)
+        relation = "awaiting" if waits else "spawned"
+    return listed
+
+
+def _running_task(tasks, thread):
+    """The task the thread runs, and its calls' frames on the thread's stack, by their frames' addresses.
+
+    The calls are on the stack in the order they are in the task's memory,
+    the outermost first, each a function that is given its frame's address
+    and has it on the stack or in a register: no other task that is not
+    suspended has these functions and those addresses.
+    """
+    # The function each frame on the stack is in, by where it starts: the resume functions', from the outermost.
+    stack = [f for f in thread if not f.IsInlined()]
+    stack.reverse()
+    native = [(f, f.GetSymbol().GetStartAddress().GetLoadAddress(tasks.target)) for f in stack if "$resume" in (f.GetSymbol().GetName() or "")]
+    if not native:
+        raise SableExpressionError("the thread runs no async function here")
+    process, held = tasks.process, set()
+    for i, frame in enumerate(stack):
+        if "$resume" not in (frame.GetSymbol().GetName() or ""):
+            continue
+        end = stack[i - 1].GetSP() if i > 0 else frame.GetSP() + 4096
+        data = _read(process, frame.GetSP(), min(end - frame.GetSP(), 1 << 20) & ~7) if end > frame.GetSP() else None
+        held.update(struct.unpack("<%dQ" % (len(data) // 8), data) if data else ())
+        for group in frame.GetRegisters():
+            if "general" in (group.GetName() or "").lower():
+                held.update(_raw(register).GetValueAsUnsigned(0) for register in group)
+    found = []
+    for task in tasks.all():
+        suspended = _read(process, task + tasks.suspended, 4)
+        if suspended is None or suspended != b"\0\0\0\0":
+            continue
+        frames = tasks.frames(task)
+        matched = {}
+        for address, (frame, start) in zip(frames, native):
+            if _word(process, address + 16) != start or address not in held:
+                break
+            matched[address] = frame
+        if len(matched) == len(native):
+            found.append((task, matched))
+    if len(found) != 1:
+        raise SableExpressionError("which task the thread runs is not known" if found else "the task the thread runs is not found")
+    return found[0]
+
+
+def _call_scope(frame, number):
+    """The scope of the call 'sable-async' gives the number."""
+    calls = [call for _, _, calls in async_calls(frame.GetThread()) for call in calls]
+    if number >= len(calls):
+        raise SableExpressionError("there is no async call %d" % number)
+    return _CallScope(calls[number])
+
+
+def async_command(debugger, command, exe_ctx, result, internal_dict):
+    """sable-async [--json]: the calls of async functions the selected thread is in, the innermost first, across tasks.
+
+    A thread's stack has the calls of the task it runs; whoever awaits that
+    task is suspended, on no stack. This lists both, each with the line it is
+    at. With --json, for a program to read, a line: {"tasks"}, each {"task":
+    its number, -1 for the program's own, "relation": "running", "awaiting"
+    the one before or "spawned" it, "calls"}, each {"call": its number, for
+    'sable-eval --call', "function", "file", "line", "column", "suspended",
+    "variables": as sable-eval says a value}; or {"error"}.
+
+    It runs no code of the program's and changes nothing in it.
+    """
+    as_json = command.strip() == "--json"
+    try:
+        thread = exe_ctx.GetThread()
+        if not thread.IsValid():
+            raise SableExpressionError("the program is not stopped in a thread")
+        listed = async_calls(thread)
+    except SableExpressionError as error:
+        if as_json:
+            result.AppendMessage(json.dumps({"error": str(error)}))
+        else:
+            result.SetError("error: %s" % error)
+        return
+    number, tasks, lines = 0, [], []
+    for task, relation, calls in listed:
+        name = "the program's own task" if task < 0 else "task %d" % task
+        lines.append(name + {"running": ", running:", "awaiting": ", which awaits it:", "spawned": ", which spawned it:"}[relation])
+        described = []
+        for call in calls:
+            suspended = not call.innermost and (call.native is not None or call.suspended)
+            path = call.file.fullpath if call.file is not None and call.file.IsValid() else None
+            if as_json:
+                described.append({
+                    "call": number, "function": call.name, "file": path, "line": call.line, "column": call.column, "suspended": suspended,
+                    "variables": [dict({"name": v.GetName()}, **_json_value(v, v.GetName())) for v in call.variables()]})
+            elif not call.body:
+                place = " at %s:%d" % (call.file.GetFilename(), call.line) if path and call.line else "" if suspended or call.innermost else ", which is not suspended"
+                lines.append("  %d: %s%s" % (number, call.name, place))
+            number += 1
+        tasks.append({"task": task, "relation": relation, "calls": described})
+    result.AppendMessage(json.dumps({"tasks": tasks}) if as_json else "\n".join(lines))
+    result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
 
 
 # ---------------------------------------------------------------------------

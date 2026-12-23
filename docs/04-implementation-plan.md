@@ -3602,10 +3602,10 @@ throw a call and a few instructions, and no allocation.
 *For an editor's debugger.* lldb-dap answers an `evaluate` whose expression
 starts with a backtick, in the context `repl`, with what an lldb command
 prints (lldb 18's with the command itself on a line before, so the answer is
-the last line). The plugin has a command that prints one line of JSON, runs nothing
-in the program and writes nothing to it (#1174):
+the last line). The plugin has two commands that print one line of JSON, run nothing
+in the program and write nothing to it (#1174, #1187):
 
-- `sable-eval [--start N] [--count N] <expression>`: an expression
+- `sable-eval [--start N] [--count N] [--call N] <expression>`: an expression
   in Sable's syntax, in the frame the request names. `sable-eval
   table["one"]` is `{"expression": "table[\"one\"]", "type": "Int?",
   "value": "1", "count": 0, "children": []}`; a value with children (`"count"`
@@ -3620,6 +3620,8 @@ in the program and writes nothing to it (#1174):
   unwrapped, a key past a dictionary's first 4,096 entries), is
   `{"expression", "error"}`, which says why. `p` reads the same expressions,
   for a person, and hands on to lldb's C what it cannot read.
+- `sable-async [--json]`: the calls of async functions the thread is in
+  (below).
 
 A breakpoint's condition is read as Sable where lldb, which reads it as C,
 cannot (`box.items.count > 2`): a stop hook of the plugin's has the program
@@ -3628,6 +3630,33 @@ editor that sends the condition as `1 // sable: box.items.count > 2` has it
 read as Sable alone and nothing said, and should send each so: one that C
 reads too may be another one there (C's `name == "ann"` compares two
 addresses, and never holds; a `U8` that would overflow does not). A condition that cannot be evaluated stops the program, saying why.
+
+*The callers of an async function* (#1187). While a task runs, its calls are
+on its thread's stack, each polled by the one before; a task that waits is on
+none, so neither is whoever awaits the task that runs. `sable-async` lists
+both: the running task's calls, the innermost first, then those of the task
+that awaits it (or its group), and so on, or where none does yet, of the one
+that spawned it, each with the line it is suspended at, or that it is not:
+
+```
+(lldb) sable-async
+task 0, running:
+  0: Chain.work at chain.sb:7
+  1: Chain.outer at chain.sb:16
+  2: Chain.main$closure0 at chain.sb:24
+the program's own task, which awaits it:
+  4: Chain.main at chain.sb:27
+```
+
+With `--json` each call has its `"variables"` too, as `sable-eval` says a
+value, those in scope at the await that have been given one; `sable-eval
+--call 1 name.count` evaluates in one. It reads the tasks by a constant of the
+runtime's that says how they are laid out (`sable_debug_tasks`, 88 bytes in
+every program with an executor; the program does nothing for it), each call's
+frame in its task's memory (`runtime/tasks.c`, `slab_frames`), and what is in
+the frame by the debug information: a type kept for each async function,
+whose `$state` is an enumeration of the places it may be suspended at
+(`DebugInfo.asyncFrame`).
 
 A union case whose payload fields are named (`EnumType.PayloadLabels`) has a
 payload described as a struct of them, `U.Case$case`, laid out as the tuple

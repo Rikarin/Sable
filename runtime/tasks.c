@@ -4178,7 +4178,42 @@ static int print_async_calls(void **frames, int count, int index, bool running) 
     return index;
 }
 
+// Where the program's tasks are, and how each is laid out: what a debugger's
+// formatters (tools/lldb/sable_lldb.py's 'sable-async') read the callers of an
+// async function by, running nothing (docs/04 "Debugging, as implemented").
+// They check 'version', which changes with what this says.
+const struct {
+    int32_t version, lists, list_stride, list_head;
+    int32_t next_alive, parent, waiters, next_waiter, group, group_waiter, serial, suspended;
+    int32_t slab_top, slab_chunk, first_frames, chunk_previous, chunk_previous_top, chunk_frames;
+    const void *program_task;
+    const void *alive_lists;
+} sable_debug_tasks = {
+    .version = 1,
+    .lists = ALIVE_LISTS,
+    .list_stride = sizeof(AliveList),
+    .list_head = offsetof(AliveList, head),
+    .next_alive = offsetof(SableTask, next_alive),
+    .parent = offsetof(SableTask, parent),
+    .waiters = offsetof(SableTask, waiters),
+    .next_waiter = offsetof(SableTask, next_waiter),
+    .group = offsetof(SableTask, group),
+    .group_waiter = offsetof(SableGroup, waiter),
+    .serial = offsetof(SableTask, serial),
+    .suspended = offsetof(SableTask, suspended),
+    .slab_top = offsetof(SableTask, frames) + offsetof(FrameSlab, top),
+    .slab_chunk = offsetof(SableTask, frames) + offsetof(FrameSlab, chunk),
+    .first_frames = offsetof(SableTask, first_frames),
+    .chunk_previous = offsetof(FrameChunk, previous),
+    .chunk_previous_top = offsetof(FrameChunk, previous_top),
+    .chunk_frames = (sizeof(FrameChunk) + FRAME_ALIGN - 1) & ~(size_t)(FRAME_ALIGN - 1),
+    .program_task = &main_task,
+    .alive_lists = alive_lists,
+};
+
 static void print_task_backtrace(void) {
+    // Named here, in code every program has, for no linker to drop it.
+    __asm__ volatile("" : : "r"(&sable_debug_tasks));
     SableTask *task = current_task;
     int index = 0;
     for (int depth = 0; task != NULL && depth < 16; depth++) {

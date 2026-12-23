@@ -108,7 +108,7 @@ public struct LlvmCompileSettings {
     public let globalIsel: Bool?
     public let fastIsel: Bool
 
-    /// What clang sets that only the shim's second machine takes
+    /// What clang sets that only the shim's machine takes
     /// (SableLlvmTargetMachine2): address-significance tables on ELF and
     /// COFF ('-faddrsig'), and the debugger the DWARF is tuned for: LLDB on
     /// every target (llvm::DebuggerKind's 2, clang's '-glldb'), as 'sable
@@ -316,7 +316,11 @@ public struct LlvmCompile {
     static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) => NativeTarget.processor(target)
 
     /// A target machine for the options' target, or what LLVM said.
-    /// 'objectName': the object's path, which CodeView names it by.
+    /// 'objectName': what CodeView names the object by: its unit's name, not
+    /// its path, so that a unit built in two folders is one object
+    /// (NativeBuild.reproducibleFlags does the same for C), nor its file's
+    /// name, a hash of what it was made from, which differs between a part
+    /// compiled beside kept ones and the same part of a clean build.
     static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String, objectName: String) -> (machine: LlvmRef, problem: String) {
         let (cpu, features) = LlvmCompile.processor(options.targetOrHost)
         var machine: LlvmRef = .null
@@ -324,38 +328,14 @@ public struct LlvmCompile {
         unsafe {
             let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
             said.store(.null, at: 0)
-            if let made = c.sableTargetMachine2 {
-                // Sections (1, 2), constructors in .init_array (4), address-significance tables (8), position-independent (16).
-                let flags = (settings.sections ? 3 : 0) | 4 | (settings.addressSignificance ? 8 : 0) | (settings.positionIndependent ? 16 : 0)
-                machine = triple.withCString { t in
-                    cpu.withCString { p in
-                        features.withCString { f in
-                            objectName.withCString { o in made(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), CInt(flags), CInt(settings.debuggerTuning), o.pointer, said) }
-                        }
+            // Sections (1, 2), constructors in .init_array (4), address-significance tables (8), position-independent (16).
+            let flags = (settings.sections ? 3 : 0) | 4 | (settings.addressSignificance ? 8 : 0) | (settings.positionIndependent ? 16 : 0)
+            machine = triple.withCString { t in
+                cpu.withCString { p in
+                    features.withCString { f in
+                        objectName.withCString { o in c.sableTargetMachine2(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), CInt(flags), CInt(settings.debuggerTuning), o.pointer, said) }
                     }
                 }
-            } else if settings.sections {
-                // LLVMTargetMachineOptions has no sections: the shim's machine, position-independent.
-                machine = triple.withCString { t in
-                    cpu.withCString { p in
-                        features.withCString { f in c.sableTargetMachine(t.pointer, p.pointer, f.pointer, CInt(settings.codeGen), 1, 1, said) }
-                    }
-                }
-            } else {
-                let found = RawPtr<LlvmRef>.allocate(count: 1)
-                found.store(.null, at: 0)
-                if triple.withCString({ c.getTargetFromTriple($0.pointer, found, said) }) == 0 {
-                    let given = c.createTargetMachineOptions()
-                    cpu.withCString { c.targetMachineOptionsSetCpu(given, $0.pointer) }
-                    features.withCString { c.targetMachineOptionsSetFeatures(given, $0.pointer) }
-                    c.targetMachineOptionsSetCodeGenOptLevel(given, CInt(settings.codeGen))
-                    // LLVMRelocPIC (2), LLVMRelocStatic (1).
-                    c.targetMachineOptionsSetRelocMode(given, settings.positionIndependent ? 2 : 1)
-                    machine = triple.withCString { c.createTargetMachineWithOptions(found.load(at: 0), $0.pointer, given) }
-                    c.disposeTargetMachineOptions(given)
-                }
-
-                found.deallocate()
             }
 
             let message = said.load(at: 0)
@@ -694,7 +674,7 @@ public struct LlvmCompile {
         let level = LlvmCompileSettings.of(options)
         let chosen = joined ? level.joining() : level
         let settings = wanted.map { chosen.writing($0) } ?? chosen
-        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.llvmTriple, objectName: path)
+        let (machine, problem) = LlvmCompile.targetMachine(c, options, settings, target.describe()?.triple ?? target.llvmTriple, objectName: unit)
         if machine.isNull {
             return NativeBuildResult(false, "error: \(problem)")
         }
@@ -769,20 +749,6 @@ public struct LlvmCompile {
 
         if (settings.output == .Object || settings.output == .Assembly) && NativeBuild.alignsLoops(options) {
             LlvmCompile.alignLoops(n)
-        }
-
-        if settings.output == .Object && target.family == .Linux && c.sableTargetMachine2 == none {
-            LlvmCompile.structorsInArrays(n, "llvm.global_ctors", ".init_array")
-            LlvmCompile.structorsInArrays(n, "llvm.global_dtors", ".fini_array")
-        }
-
-        if settings.output == .Object && target.platform == .Windows && c.sableTargetMachine2 == none {
-            LlvmCompile.constructorsReversed(n)
-        }
-
-        if (settings.output == .Object || settings.output == .Assembly) && target.family == .MacOS && c.sableTargetMachine2 == none {
-            LlvmCompile.structorsInOrder(n, "llvm.global_ctors")
-            LlvmCompile.structorsInOrder(n, "llvm.global_dtors")
         }
 
         let temporary = NativeObjects.temporaryFor(path)
@@ -899,7 +865,7 @@ public struct LlvmCompile {
 
     /// Each loop's header aligned to NativeBuild.loopAlignment, as clang's
     /// '-falign-loops' has LLVM align it (TargetOptions' LoopAlignment,
-    /// which no target machine the C API or sable-llvm 23.1.5-1's shim makes
+    /// which no target machine the C API or the shim makes
     /// can be given, and which LLVM's '-align-loops' sets only for what
     /// reads its code generation flags: lld's LTO): every branch back to a
     /// block at or before its own (a loop's latch) is given the loop's
@@ -988,160 +954,6 @@ public struct LlvmCompile {
         }
 
         return properties
-    }
-
-    /// An ELF object's constructors in '.init_array', as clang has LLVM
-    /// put them (TargetOptions.UseInitArray), not in '.ctors', where the
-    /// target machine the C API and the shim make puts them and which
-    /// neither glibc's start-up nor lld runs: each entry of
-    /// 'llvm.global_ctors' a pointer of its own in '.init_array', or
-    /// '.init_array.<priority>' for a priority other than the default, in
-    /// the comdat of what it is kept with, in the list's order, as LLVM's
-    /// printer of objects lays them out; the list goes. Done to the
-    /// optimised module, which no pass sees after. Its destructors the same,
-    /// in '.fini_array' for '.dtors' (the runtime's C has them: the coverage
-    /// counts, the terminal put back, written as a program ends), which
-    /// glibc ran no more than '.ctors'.
-    ///
-    /// A workaround for what sable-llvm 23.1.5-1's shim cannot set (#1199):
-    /// not done where the library has SableLlvmTargetMachine2, which sets
-    /// UseInitArray, and gone once every library has it.
-    /// A COFF object's constructors in the order LLVM writes them in reverse
-    /// where its target machine is not told 'UseInitArray' (the library's
-    /// first machine, SableLlvmTargetMachine, cannot be): it writes them as
-    /// for '.ctors', last first, and a library's start then ran before the
-    /// describers it reads were registered. Reversed here, they come out in
-    /// the module's order, as clang's do (its target machine is told). A
-    /// workaround until the library has SableLlvmTargetMachine2 (#1224).
-    static fn constructorsReversed(_ n: LlvmNative) {
-        let c = n.c
-        let list = "llvm.global_ctors".withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
-        if list.isNull {
-            return
-        }
-
-        let entries = c.getInitializer(list)
-        if entries.isNull || c.isNull(entries) != 0 {
-            return
-        }
-
-        let count = Int(c.getNumOperands(entries))
-        if count < 2 {
-            return
-        }
-
-        var reversed: LlvmRef[] = []
-        for i in 0..<count {
-            reversed.append(c.getOperand(entries, CUnsignedInt(count - 1 - i)))
-        }
-
-        c.setInitializer(list, c.constArray2(c.typeOf(reversed[0]), n.list(reversed), U64(count)))
-    }
-
-    /// A Mach-O object's constructors, or destructors ('named'
-    /// "llvm.global_dtors"), in the order clang's are: by priority, the
-    /// list's order among those of one. LLVM sorts them so and then, where
-    /// its target machine is not told 'UseInitArray' (as with COFF,
-    /// constructorsReversed), writes them in reverse into the one
-    /// '__mod_init_func' (or '__mod_term_func'), which has no place for a
-    /// priority: a macOS library's start ran before its describers were
-    /// registered ("a value with no description"), and a constructor of
-    /// priority 1 (AddressSanitizer's) after the rest. So each entry is
-    /// given the default priority, in the order wanted, and the list is
-    /// reversed for LLVM to reverse it back. A workaround until the library
-    /// has SableLlvmTargetMachine2.
-    static fn structorsInOrder(_ n: LlvmNative, _ named: String) {
-        let c = n.c
-        let list = named.withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
-        if list.isNull {
-            return
-        }
-
-        let entries = c.getInitializer(list)
-        if entries.isNull || c.isNull(entries) != 0 {
-            return
-        }
-
-        let count = Int(c.getNumOperands(entries))
-        if count < 2 {
-            return
-        }
-
-        var given: (priority: U64, entry: LlvmRef)[] = []
-        for i in 0..<count {
-            let entry = c.getOperand(entries, CUnsignedInt(i))
-            given.append((priority: c.constIntGetZExtValue(c.getOperand(entry, 0)), entry: entry))
-        }
-
-        // Stable by priority, as LLVM sorts them; then last first.
-        var ordered: LlvmRef[] = []
-        var placed = Set<Int>()
-        while ordered.count < count {
-            var first = -1
-            for i in 0..<count {
-                if !placed.contains(i) && (first < 0 || given[i].priority < given[first].priority) {
-                    first = i
-                }
-            }
-
-            placed.insert(first)
-            let entry = given[first].entry
-            let parts = [c.constInt(n.i32, 65535, 0), c.getOperand(entry, 1), c.getOperand(entry, 2)]
-            ordered.insert(c.constStructInContext(n.context, n.list(parts), 3, 0), at: 0)
-        }
-
-        c.setInitializer(list, c.constArray2(c.typeOf(ordered[0]), n.list(ordered), U64(count)))
-    }
-
-    static fn structorsInArrays(_ n: LlvmNative, _ name: String, _ stem: String) {
-        let c = n.c
-        let list = name.withCString { c.getNamedGlobal(n.llvmModule, $0.pointer) }
-        if list.isNull {
-            return
-        }
-
-        let entries = c.getInitializer(list)
-        var made: (priority: U64, function: LlvmRef, kept: LlvmRef)[] = []
-        if !entries.isNull && c.isNull(entries) == 0 {
-            for i in 0..<Int(c.getNumOperands(entries)) {
-                let entry = c.getOperand(entries, CUnsignedInt(i))
-                let function = c.getOperand(entry, 1)
-                if c.isNull(function) == 0 {
-                    made.append((priority: c.constIntGetZExtValue(c.getOperand(entry, 0)), function: function, kept: c.getOperand(entry, 2)))
-                }
-            }
-        }
-
-        c.deleteGlobal(list)
-        // Stable by priority, as LLVM's printer sorts them.
-        var ordered: (priority: U64, function: LlvmRef, kept: LlvmRef)[] = []
-        var placed = Set<Int>()
-        while ordered.count < made.count {
-            var first = -1
-            for i in 0..<made.count {
-                if !placed.contains(i) && (first < 0 || made[i].priority < made[first].priority) {
-                    first = i
-                }
-            }
-
-            placed.insert(first)
-            ordered.append(made[first])
-        }
-
-        for entry in ordered {
-            let section = entry.priority == 65535 ? stem : "\(stem).\(entry.priority)"
-            let global = "".withCString { c.addGlobal(n.llvmModule, n.pointer, $0.pointer) }
-            c.setInitializer(global, entry.function)
-            c.setLinkage(global, LlvmCompile.privateLinkage)
-            c.setAlignment(global, 8)
-            section.withCString { c.setSection(global, $0.pointer) }
-            if !entry.kept.isNull && c.isNull(entry.kept) == 0 {
-                let comdat = c.getComdat(entry.kept)
-                if !comdat.isNull {
-                    c.setComdat(global, comdat)
-                }
-            }
-        }
     }
 
     /// The loop vectoriser's remark as clang words it, from LLVM's

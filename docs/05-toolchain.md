@@ -5718,35 +5718,20 @@ compiler's error rather than an object with no debug information.
 | Code model | the target's default (small) | the same, unset |
 | Frame pointers | Apple's: `-mframe-pointer=non-leaf-no-reserve` on arm64, `all` on x86_64 | `"frame-pointer"` the same on macOS's and iOS's functions (`LlvmCompile.appleFramePointers`) |
 
-What neither the C API nor sable-llvm 23.1.5-1's shim sets, and so
-differs from clang's object: `UseInitArray`, `EmitAddrsig` (no
-`.llvm_addrsig`, which only identical-code folding reads), the debugger
-tuning, and on Windows the CodeView object name clang writes
-(`-object-file-name`; its command line clang leaves out,
-`-gno-codeview-command-line`): an object's `S_OBJNAME` is empty. Without
-`UseInitArray` an ELF object's constructors go in `.ctors`, which neither
-glibc's start-up nor lld runs: tried in Docker (below), a program's
-conformances were never registered and it stopped at its first open
-service. Its destructors went in `.dtors`, which glibc does not run
-either: CI's first Linux run of the runtime compiled in process lost every
-coverage count and left the terminal as a program had set it. So until the
-shim sets it, `LlvmCompile.structorsInArrays` does what LLVM's printer of
-objects would: each entry of `llvm.global_ctors` becomes a private pointer
-in `.init_array` (or `.init_array.<priority>`), each of
-`llvm.global_dtors` one in `.fini_array`, in the comdat of what it is kept
-with, in priority order, on the optimised module of an ELF object (a
-workaround, noted on #1199). ThinLTO's and LTO's links are lld's, whose own options set
-`UseInitArray`.
-
-`tools/llvm/shim.cpp` has `SableLlvmTargetMachine2` for the next
-sable-llvm: a target machine with sections, `UseInitArray`, `EmitAddrsig`,
-the relocation model, the debugger tuning (`llvm::DebuggerKind`: LLDB on
-every target, as clang's `-glldb`, where clang's driver would choose GDB
-off Apple's systems; CodeView is not tuned, and Windows is given the same) and
-`ObjectFilenameForDebug` (the object's path). The compiler looks it up
-without needing it (`LlvmApi.sableTargetMachine2`): where the library has
-it, every target machine is made by it, address-significance tables on ELF
-and COFF as clang's `-faddrsig`, and the workaround above is not done.
+What the C API has no setter for, the shim's `SableLlvmTargetMachine2`
+sets, and every target machine is made by it: sections, `UseInitArray`,
+`EmitAddrsig` (on ELF and COFF, as clang's `-faddrsig`), the relocation
+model, the debugger tuning (`llvm::DebuggerKind`: LLDB on every target, as
+clang's `-glldb`, where clang's driver would choose GDB off Apple's
+systems; CodeView is not tuned, and Windows is given the same) and
+`ObjectFilenameForDebug` (CodeView's `S_OBJNAME`: the unit's name, not the
+object's path, which would make the same unit another object in every folder,
+nor its file's name, which is a hash of how it was made). The command line clang leaves out of CodeView (`-gno-codeview-command-line`) is
+left out here. Without `UseInitArray` LLVM writes an ELF object's
+constructors to `.ctors` and its destructors to `.dtors`, which neither
+glibc's start-up nor lld runs, and COFF's and Mach-O's in reverse: the first
+sable-llvm (23.1.5-1) could not set it, and until 23.1.5-2 the compiler
+moved or reversed the lists itself (#1224).
 
 **The link.** A Windows program or DLL is linked by lld in the process
 (`SableLlvmLink`, `LlvmCompile.link`): the arguments clang's driver is given
@@ -5940,34 +5925,21 @@ and a build with `AR` set, keep the archiver.
 
 **The debugger's tuning.** The target machine tunes DWARF for LLDB on every
 target (where clang's driver tunes it for GDB off Apple's systems), as
-`sable debug` runs LLDB first; CodeView is not tuned. It takes effect with
-`SableLlvmTargetMachine2`, which 23.1.5-1 lacks. A build of the shim
+`sable debug` runs LLDB first; CodeView is not tuned. A build of the shim
 against Debian's LLVM 23.1.8 in a container passed the debugger tests
 with LLDB 18 and GDB 15 (`gdb-tests.sb` 7 of 7) as well tuned for LLDB as
-for GDB. That build found the shim setting each of `TargetOptions`'
-one-bit fields from its flag's bit (`flags & 4` keeps 0): fixed, so the
-next sable-llvm sets data sections, `.init_array` and address-significance
-tables as clang does.
+for GDB.
 
 **Files with their text.** `LLVMDIBuilderCreateFile` takes no source; a
 file whose text goes in the line table (the standard library's) is made by
 `LLVMDIBuilderCreateFileWithChecksum` with the text's MD5, as clang
 describes a C file, so a debugger shows a library frame's source.
 
-**What 23.1.5-1 still lacks, and how it is worked around.** Without
-`SableLlvmTargetMachine2` an ELF object's constructors are moved into
-`.init_array` by hand (#1224), and a COFF object's are reversed before
-LLVM writes them in reverse (`constructorsReversed`): its first machine
-cannot be told `UseInitArray`, so a library's start ran before the
-describers it reads were registered. Both go with the next library.
-A trampoline's `targetFuncName` (no C API) is still missing: the
-debugger test of it fails until the shim gives it. A fatal error of lld's
-(a damaged archive, a COFF link with no entry point) ends the compiler with
-exit code 1 and no message (#1646): `SableLlvmLink` runs lld without LLVM's
-`CrashRecoveryContext`, by which lld returns from one. The checkout's shim
-enables it for the link, so the next library gives back what lld said; the
-compiler then says the link failed, and leaves any later link of the process
-to clang, as lld cannot run again after one.
+**lld's fatal errors.** A fatal error of lld's (a damaged archive, a COFF
+link with no entry point) returns with what lld said (#1646):
+`SableLlvmLink` runs it under LLVM's `CrashRecoveryContext`, enabled for the
+link alone. The compiler says the link failed, and leaves any later link of
+the process to clang, as lld cannot run again after one.
 
 **The tests' IR.** The tests that read IR were written again for LLVM's
 printer (names quoted only where needed, attribute groups, `captures`,
@@ -6117,13 +6089,7 @@ one stopped with an abort. `ld64LldArguments` now gives no `-r`, which
 Apple's linker does through clang for objects, and a release library's
 bitcode is joined in process (`LlvmCompile.joinBitcode`:
 `LLVMLinkModules2`, the `lto<On>` pipeline, one object), as a relocatable
-link that optimises them would. LLVM writes a target's constructors in
-reverse where its machine is not told `UseInitArray`, Mach-O's as COFF's,
-after sorting them by priority, into the one `__mod_init_func`: a
-library's start ran before its describers were registered. An object's
-list is given LLVM in the order clang's run (by priority, then as listed),
-each of the default priority, reversed for LLVM to reverse back
-(`structorsInOrder`), its destructors the same. No target machine made through the C API is told clang's
+link that optimises them would. No target machine made through the C API is told clang's
 `-falign-loops` (`TargetOptions::LoopAlignment`; LLVM's `-align-loops`
 reaches only lld's LTO, which reads LLVM's code generation flags), so a
 module compiled in process gives each loop's latch `llvm.loop.align` 32
@@ -6143,17 +6109,8 @@ compare (`| -`, `stderr: none`).
 is `LLVMDIBuilderCreateFunction` with a trampoline's target
 (`targetFuncName`, `DW_AT_trampoline`), which no C API sets and which
 cannot be set after: a subprogram without one is made without the
-operand, and a definition's is distinct. The compiler loads it where the
-library has it, as `SableLlvmTargetMachine2`, and makes each witness
-thunk's subprogram with it; 23.1.5-1 has neither. A sable-llvm release
-built from this shim (`tools/llvm/shim.cpp`, exported by `link.sh` as
-every `SableLlvm*` is) for the four hosts, pinned in
-`tools/llvm/release.txt`, makes `a-witness-thunk-is-stepped-through-whatever-the-llvm`
-pass and lets #1224's workarounds go: built by `link.sh` against
-apt.llvm.org's LLVM 23.1.8 in an Ubuntu container, the shim exported it,
-and with that library the case and the rest of
-`debugger-formatter-tests.sb` passed (14 passed, 40 skipped for want of a
-debugger there).
+operand, and a definition's is distinct. Each witness thunk's subprogram
+is made with it, and a debugger steps through the thunk into the method.
 
 **Tried.** On Windows, a package made by `package.sh` built a program
 at every level, profile, `--plugin-host`, a static library and a DLL with

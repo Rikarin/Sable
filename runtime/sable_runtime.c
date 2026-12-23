@@ -106,6 +106,7 @@ static void coverage_write(void) {}
 #include "leaks.c"
 #include "metadata.c"
 #include "inline_layout.c"
+#include "parent.c"
 #if SABLE_RUNTIME_STANDARD
 #include "frames.c"
 #include "tasks.c"
@@ -237,6 +238,7 @@ void sable_runtime_start(void) {
 
     started = true;
     platform_start();
+    parent_start();
     standard_input_start();
     standard_output_start();
     leaks_start();

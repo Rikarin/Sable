@@ -971,6 +971,17 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
 static bool process_signal(const PlatformProcess *process, int signal);
 // A process not yet reaped killed, with every process it started and they did.
 static bool process_kill_tree(const PlatformProcess *process);
+
+// The process that started this one, or did so by another, watched from now
+// on, and with 'tree' what this one starts gathered to be ended with it
+// (parent.c): false where it cannot be.
+static bool parent_watch(int64_t id, bool tree);
+// Waits, on a thread that does nothing else, until that process has ended,
+// however it did.
+static void parent_wait(int64_t id);
+// This process ended as one that is killed: nothing of it runs any more. With
+// 'tree', every process it started and they did is first.
+_Noreturn static void process_end_killed(bool tree);
 // The process group it was started in sent a signal (on Windows 9 and 15
 // alone, which end its job): 0 sent, 1 none of it is left, 2 it may not be,
 // 3 the signal is not this system's.

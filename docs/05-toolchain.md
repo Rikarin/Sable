@@ -232,6 +232,17 @@ ends a program, so that a shell is told so (on Windows with
 `STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
 signal is the program's, which may catch it: `sable run` waits for it, and
 ends by the signal if the program did, else with the program's exit code. A
+command that is killed can end nothing itself: what it had started does so
+(#1691). A harness of `sable test` or `sable bench`, and a program of `sable
+run`, is started with `SABLE_ENDS_WITH` set to the command's process, which
+the runtime takes out of its environment as it starts, and watches: once
+that process has ended, however it did, within a quarter of a second (at
+once on Windows), it is killed too. So is all a harness has started, on
+Windows by a job object, on Linux and macOS as its children and theirs; one
+whose own parent had ended before is not found there. What the program of
+`sable run` started runs on, as where it is run, and killed, without
+`sable`. On Windows a process is made suspended, but in its job from the
+first, so that a program killed meanwhile leaves none that never runs. A
 command that is killed leaves its directory to a later one, which removes it
 when it makes its own: the process that made a directory holds a lock on the
 file `in-use` in it, which the system lets go with the process, and the

@@ -842,6 +842,49 @@ static bool process_kill_tree(const PlatformProcess *process) {
     return true;
 }
 
+static bool parent_watch(int64_t id, bool tree) {
+    (void)id, (void)tree;
+    return true;
+}
+
+// Looked for four times a second, the same way everywhere. Linux can have a
+// signal sent (PR_SET_PDEATHSIG), but as the thread that started this process
+// ends, which a pool's may at any time; macOS cannot.
+static void parent_wait(int64_t id) {
+    // The program's signals are for its other threads.
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, NULL);
+    // A child is given another parent the moment its own has ended. One that
+    // is no child of it, started by a shell in between or having lost it
+    // already, asks whether there is such a process.
+    bool child = getppid() == (pid_t)id;
+    while (child ? getppid() == (pid_t)id : kill((pid_t)id, 0) == 0 || errno == EPERM) {
+        struct timespec pause = { .tv_nsec = 250 * 1000 * 1000 };
+        nanosleep(&pause, NULL);
+    }
+}
+
+_Noreturn static void process_end_killed(bool tree) {
+    // Twice: this process cannot be stopped while it looks, so another of its
+    // threads may have started one more. (What is killed stays its child,
+    // unreaped, till this one has ended.)
+    for (int i = 0; tree && i < 2; i++) {
+        size_t count;
+        pid_t *children = children_of(getpid(), &count);
+        for (size_t j = 0; j < count; j++) {
+            kill_tree(children[j]);
+        }
+
+        free(children);
+    }
+
+    kill(getpid(), SIGKILL);
+    for (;;) {
+        pause();
+    }
+}
+
 static int process_signal_group(const PlatformProcess *process, int signal) {
     if (kill(-(pid_t)process->group, signal) == 0) {
         return 0;

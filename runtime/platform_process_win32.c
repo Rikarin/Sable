@@ -565,9 +565,21 @@ static bool create_process_logon(const ProcessSpec *spec, const wchar_t *program
     return started;
 }
 
+// Whether what is in the job ends as its last handle closes, as this
+// process's does when it is killed.
+static bool job_kills_on_close(HANDLE job, bool kills) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = { 0 };
+    limits.BasicLimitInformation.LimitFlags = kills ? JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE : 0;
+    return SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits) != FALSE;
+}
+
 // Suspended until it is in its job, which then has everything it starts.
+// Killed meanwhile, this process would leave it suspended for ever (#1691):
+// it begins in the job ('begins_in_job'), which ends it then. A system that
+// refuses that, as a job this process is in may have it do, has it put there
+// after.
 static bool create_process(const ProcessSpec *spec, const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory,
-    const HANDLE streams[3], PlatformProcess *process, ProcessError *error) {
+    const HANDLE streams[3], bool begins_in_job, PlatformProcess *process, ProcessError *error) {
     DWORD_PTR processors = spec->processors == NULL ? 0 : processor_mask(spec->processors);
     if (spec->processors != NULL && processors == 0) {
         return process_failed(error, PROCESS_ERROR_OTHER, ERROR_INVALID_PARAMETER);
@@ -587,7 +599,7 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
 #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
 #endif
     SIZE_T size = 0;
-    InitializeProcThreadAttributeList(NULL, 2, 0, &size);
+    InitializeProcThreadAttributeList(NULL, 3, 0, &size);
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = malloc(size);
     if (attributes == NULL) {
         sable_trap("out of memory");
@@ -599,7 +611,7 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
     startup.StartupInfo.hStdInput = streams[0];
     startup.StartupInfo.hStdOutput = streams[1];
     startup.StartupInfo.hStdError = streams[2];
-    bool listed = InitializeProcThreadAttributeList(attributes, 2, 0, &size) != FALSE;
+    bool listed = InitializeProcThreadAttributeList(attributes, 3, 0, &size) != FALSE;
     bool ready = listed;
     if (listed && count > 0) {
         ready = UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, count * sizeof(HANDLE), NULL, NULL) != FALSE;
@@ -612,6 +624,9 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
         ready = UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, (void *)spec->terminal, sizeof(void *), NULL, NULL) != FALSE;
     }
 
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    begins_in_job = begins_in_job && ready && job != NULL && spec->logon_user == NULL && job_kills_on_close(job, true)
+                    && UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof job, NULL, NULL) != FALSE;
     startup.lpAttributeList = attributes;
     // Detached, it has no console, and leaves a job this program is in
     // where the job lets it, so that it outlives this program.
@@ -642,6 +657,14 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
 
     free(attributes);
     if (!started) {
+        if (job != NULL) {
+            CloseHandle(job);
+        }
+
+        if (begins_in_job && (code == ERROR_ACCESS_DENIED || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_PARAMETER)) {
+            return create_process(spec, program, command, environment, directory, streams, false, process, error);
+        }
+
         if (spec->logon_user != NULL && is_logon_error(code)) {
             return process_failed(error, PROCESS_ERROR_LOGON, code);
         }
@@ -669,16 +692,24 @@ static bool create_process(const ProcessSpec *spec, const wchar_t *program, wcha
         TerminateProcess(child.hProcess, 1);
         CloseHandle(child.hThread);
         CloseHandle(child.hProcess);
+        if (job != NULL) {
+            CloseHandle(job);
+        }
+
         return process_failed(error, PROCESS_ERROR_OTHER, code);
     }
 
-    HANDLE job = CreateJobObjectW(NULL, NULL);
-    if (job != NULL && !AssignProcessToJobObject(job, child.hProcess)) {
+    if (job != NULL && !begins_in_job && !AssignProcessToJobObject(job, child.hProcess)) {
         CloseHandle(job);
         job = NULL;
     }
 
     ResumeThread(child.hThread);
+    // It runs on without this process from now on.
+    if (begins_in_job) {
+        job_kills_on_close(job, false);
+    }
+
     CloseHandle(child.hThread);
     process->id = (int64_t)child.dwProcessId;
     process->process = child.hProcess;
@@ -743,7 +774,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
 
     fflush(stdout);
     fflush(stderr);
-    started = started && create_process(spec, program, command, environment, directory, streams, process, error);
+    started = started && create_process(spec, program, command, environment, directory, streams, true, process, error);
     for (int i = 0; i < 3; i++) {
         if (streams[i] != NULL) {
             CloseHandle(streams[i]);
@@ -798,6 +829,58 @@ static bool process_kill_tree(const PlatformProcess *process) {
     }
 
     return process_signal(process, 9);
+}
+
+// The process that started this one; NULL where it had ended already. And the
+// job this process, and what it starts, are of.
+static HANDLE parent_process, own_job;
+
+static bool parent_watch(int64_t id, bool tree) {
+    parent_process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)id);
+    if (parent_process == NULL && GetLastError() != ERROR_INVALID_PARAMETER) {
+        return false;
+    }
+
+    // An identifier is given again: a process begun after this one is
+    // another.
+    FILETIME began, own, other;
+    if (parent_process != NULL
+        && GetProcessTimes(parent_process, &began, &other, &other, &other)
+        && GetProcessTimes(GetCurrentProcess(), &own, &other, &other, &other)
+        && CompareFileTime(&began, &own) > 0) {
+        CloseHandle(parent_process);
+        parent_process = NULL;
+    }
+
+    // With no limits: where this process ends in its own way, what it
+    // started and left runs on, as without the job.
+    if (tree) {
+        own_job = CreateJobObjectW(NULL, NULL);
+        if (own_job != NULL && !AssignProcessToJobObject(own_job, GetCurrentProcess())) {
+            CloseHandle(own_job);
+            own_job = NULL;
+        }
+    }
+
+    return true;
+}
+
+static void parent_wait(int64_t id) {
+    (void)id;
+    if (parent_process != NULL) {
+        WaitForSingleObject(parent_process, INFINITE);
+    }
+}
+
+_Noreturn static void process_end_killed(bool tree) {
+    if (tree && own_job != NULL) {
+        TerminateJobObject(own_job, 1);
+    }
+
+    TerminateProcess(GetCurrentProcess(), 1);
+    for (;;) {
+        Sleep(INFINITE);
+    }
 }
 
 // Its group is its job's: what it started, and they did. Once it has been

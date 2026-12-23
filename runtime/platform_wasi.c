@@ -1443,6 +1443,20 @@ static bool process_kill_tree(const PlatformProcess *process) {
     return false;
 }
 
+static bool parent_watch(int64_t id, bool tree) {
+    (void)id, (void)tree;
+    return false;
+}
+
+static void parent_wait(int64_t id) {
+    (void)id;
+}
+
+_Noreturn static void process_end_killed(bool tree) {
+    (void)tree;
+    __builtin_trap();
+}
+
 // Nor sees another process.
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     (void)id, (void)found, (void)context;

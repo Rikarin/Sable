@@ -1284,6 +1284,47 @@ public final class BorrowLoads: SilFunctionPass {
         return ending
     }
 
+    /// The addresses of the storage what an address is given for may be in:
+    /// its own, or, for an element's, or one in what a box holds, that of the
+    /// array or the existential, the outermost where one is in another, as
+    /// writing the element changes what a borrow of the array reads (#1692).
+    /// Of an address a call gives back, those it was given. None where the
+    /// address came by more than one way: it may be in any.
+    static fn holders(_ address: SilValue) -> SilValue[]? {
+        var at = address
+        while let inner = HeldStorage.around(at) {
+            at = inner
+        }
+
+        if let argument = at as? SilArgument {
+            return argument.block === argument.block.function.entry ? [address] : none
+        }
+
+        guard let made = at as? SilInstruction, made.type is AddressType, made is BuiltinInst || made is ApplyInst else {
+            return [address]
+        }
+
+        var found: SilValue[] = []
+        for operand in made.operands where operand.type is AddressType {
+            guard let outer = BorrowLoads.holders(operand) else {
+                return none
+            }
+
+            found.append(contentsOf: outer)
+        }
+
+        return found.isEmpty ? [address] : found
+    }
+
+    /// Whether what is done through an address may change exclusive storage.
+    static fn isIn(_ address: SilValue, _ exclusive: SilValue) -> Bool {
+        guard let holders = BorrowLoads.holders(address) else {
+            return true
+        }
+
+        return holders.contains(where: { BorrowLoads.sameStorage(BorrowLoads.exclusiveOf($0), exclusive) })
+    }
+
     /// The storage an address is in when only what is given its address can
     /// write it: a stack slot, or an 'inout' parameter, which exclusivity
     /// (docs/02 §2.3) keeps from any other access while the call lasts — a
@@ -1422,7 +1463,7 @@ public final class BorrowLoads: SilFunctionPass {
         if let exclusive = slot {
             // A stack slot, or an inout parameter, is written only by something given its address.
             for operand in instruction.operands {
-                if operand.type is AddressType && BorrowLoads.sameStorage(BorrowLoads.exclusiveOf(operand), exclusive) && !BorrowLoads.onlyReads(instruction) {
+                if operand.type is AddressType && !BorrowLoads.onlyReads(instruction) && BorrowLoads.isIn(operand, exclusive) {
                     return true
                 }
             }
@@ -2449,8 +2490,8 @@ public final class ForwardCopies: SilFunctionPass {
 
     /// Anything that could change the array an element is read from in
     /// place. An owned array is ours alone; one borrowed from a local slot
-    /// changes only through the slot's address — reading it again, by a
-    /// borrow, does not; one borrowed from any other storage, through
+    /// changes only through the slot's address, or an element's made of it
+    /// before (#1692) — reading it again, by a borrow, does not; one borrowed from any other storage, through
     /// anything that calls out or is given an address. One a parameter
     /// lends does not change: who lends it holds a reference to it, in
     /// nothing that is written while it is lent (BorrowLoads), and a change
@@ -2458,7 +2499,9 @@ public final class ForwardCopies: SilFunctionPass {
     /// as what it holds across a suspension its frame keeps.
     static fn mayChangeArray(_ instruction: SilInstruction, _ root: SilValue?) -> Bool {
         if let borrow = root as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst {
-            return !(instruction is LoadBorrowInst) && instruction.operands.contains(where: { $0 === slot })
+            return !(instruction is LoadBorrowInst) && instruction.operands.contains(where: {
+                $0 === slot || $0.type is AddressType && !BorrowLoads.onlyReads(instruction) && BorrowLoads.isIn($0, slot)
+            })
         }
 
         let ruled = root is LoadBorrowInst || (root == none && instruction.block!.function.type.isAsync)

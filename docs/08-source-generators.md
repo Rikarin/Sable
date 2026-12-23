@@ -170,7 +170,7 @@ not the compiler's symbols:
 | `properties` | Every property a type declares, not its extensions': stored and computed, static and not, each a `Member` with its `keyword` (`"var"`, `"let"` or `"const"`), `isStatic`, `isComputed`, `isSettable` (where it can be read: `private(set)` is not), its type as `returned`, and its attributes. A protocol's required properties (`"var"`, with their type as `returned` and `isSettable`) and associated types (`"associatedtype"`), those of the protocols it refines among them |
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
-| `fields` | A type's stored fields: name, type, `var` or `let`, whether it has a default, its attributes |
+| `fields` | A type's stored fields: name, type, `var` or `let`, `isPublic`, `isSettable` (where it can be read: `private(set)` is not), whether it has a default, its attributes |
 | `cases` | A union's cases and their payloads, or an enum's cases and their raw values |
 | `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure` and `isEscaping`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |

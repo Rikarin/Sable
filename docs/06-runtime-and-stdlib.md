@@ -498,7 +498,10 @@ A type that conforms to several instances of a generic protocol has a table
 for each, known by the protocol's name and the instance's arguments
 (`M.Handles$of$Int`). What an extension of a generic protocol adds, used on
 an existential of an instance of it, is the copy made for the existential as
-`Self`: code compiled once is given no tables of generic protocols.
+`Self`: code compiled once is given no tables of generic protocols. A
+requirement of the instance that gives a `Self`, a `Self?` or a `Self[]` opens
+the existential, whose own table is the instance's, and boxes what it gives
+with that table (#1746).
 
 An instance of a generic protocol, `any Producer<Animal>`, holds the table
 of the conformer's own instance, `Producer<Dog>`: its entries take and give

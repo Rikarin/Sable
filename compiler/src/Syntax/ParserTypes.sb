@@ -422,13 +422,13 @@ extension Parser {
                 case .GreaterToken => {
                     depth -= 1
                     if depth == 0 {
-                        return parens.isEmpty && Parser.isAfterTypeArgumentList(peekKind(1))
+                        return parens.isEmpty && isTypeArgumentListAhead()
                     }
                 }
                 case .GreaterGreaterToken => {
                     depth -= 2
                     if depth <= 0 {
-                        return parens.isEmpty && Parser.isAfterTypeArgumentList(peekKind(1))
+                        return parens.isEmpty && isTypeArgumentListAhead()
                     }
                 }
                 case .OpenParenToken => { parens.append(OpenParen(isType: peekKind(1) == .CloseParenToken, depth: depth)) }
@@ -509,6 +509,11 @@ extension Parser {
             parens[parens.count - 1].isType = true
         }
     }
+
+    /// Whether what follows the '>' here is what may follow a generic name:
+    /// a '[' right against it, 'Pair<Int>[5]', a static subscript's (#1384),
+    /// where 'a > [5]' is a comparison.
+    fn isTypeArgumentListAhead() -> Bool => Parser.isAfterTypeArgumentList(peekKind(1)) || peekKind(1) == .OpenBracketToken && isAgainstNext
 
     static fn isAfterTypeArgumentList(_ kind: SableKind) -> Bool {
         return match kind {
@@ -1099,11 +1104,12 @@ extension Parser {
     }
 
     /// An identifier starts a binding, a qualified union case or a record
-    /// pattern; the dots and the brace decide which.
+    /// pattern; the dots and the brace decide which. Its type is written as
+    /// any is, with its type arguments: 'Outer<String>.Way.Back' (#1665).
     fn parseNamedPattern() -> GreenNode {
-        let segments = countNameSegments()
-        if isRecordPatternBrace(segments * 2 - 1) {
-            return parseRecordPattern(parseTypeNameSegments(segments))
+        let (segments, tokens) = countNameSegments()
+        if isRecordPatternBrace(tokens) {
+            return parseRecordPattern(parseTypeNameSegments(segments, generic: true))
         }
 
         if segments == 1 {
@@ -1111,7 +1117,7 @@ extension Parser {
         }
 
         // The last segment is the case name; everything before it qualifies it.
-        let qualifier = parseTypeNameSegments(segments - 1)
+        let qualifier = parseTypeNameSegments(segments - 1, generic: true)
         let dot = eatToken(.DotToken)
         let name = eatMemberName()
         let arguments = at(.OpenParenToken) ? parsePatternArgumentList() : none
@@ -1159,33 +1165,102 @@ extension Parser {
         }
     }
 
-    /// The names in an 'ident ('.' ident)*' run; the last may be a reserved
-    /// keyword on its line ('Mode.default'), as a member's name may.
-    fn countNameSegments() -> Int {
+    /// The names in an 'ident ('.' ident)*' run, each with the type
+    /// arguments a '.' or a '{' follows, and the tokens they are; the last
+    /// may be a reserved keyword on its line ('Mode.default'), as a member's
+    /// name may.
+    fn countNameSegments() -> (names: Int, tokens: Int) {
         var count = 1
-        var offset = 1
+        var offset = pastTypeArguments(1)
         while peekKind(offset) == .DotToken {
             let name = peek(offset + 1)
             if !SyntaxFacts.canName(name.syntaxKind) {
                 let onLine = !GreenNode.hasNewLine(peek(offset).trailingTrivia) && !GreenNode.hasNewLine(name.leadingTrivia)
-                return name.isKeywordToken && onLine ? count + 1 : count
+                return name.isKeywordToken && onLine ? (names: count + 1, tokens: offset + 2) : (names: count, tokens: offset)
             }
 
             count += 1
-            offset += 2
+            offset = pastTypeArguments(offset + 2)
         }
 
-        return count
+        return (names: count, tokens: offset)
     }
 
-    fn parseTypeNameSegments(_ count: Int) -> GreenNode {
-        var type = SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none)
+    /// The offset past the type arguments a pattern's name has at 'offset':
+    /// a '<' whose '>' a '.' or a '{' follows. The offset itself for none.
+    fn pastTypeArguments(_ offset: Int) -> Int {
+        if peekKind(offset) != .LessToken {
+            return offset
+        }
+
+        let after = afterTypeArguments(offset)
+        return peekKind(after) == .DotToken || peekKind(after) == .OpenBraceToken ? after : offset
+    }
+
+    fn parseTypeNameSegments(_ count: Int, generic: Bool = false) -> GreenNode {
+        var type = parseTypeNameSegment(generic)
         for _ in 1..<count {
             let dot = eatToken(.DotToken)
-            type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: SimpleNameTypeSyntax.make(identifier: eatIdentifier(), typeArgumentList: none))
+            type = QualifiedNameSyntax.make(left: type, dotToken: dot, right: parseTypeNameSegment(generic))
         }
 
         return type
+    }
+
+    fn parseTypeNameSegment(_ generic: Bool) -> GreenNode {
+        let identifier = eatIdentifier()
+        let arguments = generic && at(.LessToken) ? parseTypeArgumentList() : none
+        return SimpleNameTypeSyntax.make(identifier: identifier, typeArgumentList: arguments)
+    }
+
+    /// How many names before a function's own name the protocol it
+    /// implements explicitly: 2 of 'fn Shapes.Store<Int>.put()', none of
+    /// 'fn put<T>()', whose '<T>' no '.' follows.
+    fn countProtocolSegments() -> Int {
+        if !at(.IdentifierToken) {
+            return 0
+        }
+
+        var count = 0
+        var offset = 0
+        while true {
+            var next = offset + 1
+            if peekKind(next) == .LessToken {
+                next = afterTypeArguments(next)
+            }
+
+            if peekKind(next) != .DotToken {
+                return count
+            }
+
+            count += 1
+            offset = next + 1
+            if !SyntaxFacts.canName(peekKind(offset)) {
+                // 'fn G<Int>.put' as it is typed: the '.' ends the protocol.
+                return count
+            }
+        }
+    }
+
+    /// The offset past the '>' that closes the '<' at the offset; the one
+    /// after the '<' where none closes it before the declaration goes on.
+    fn afterTypeArguments(_ open: Int) -> Int {
+        var depth = 0
+        var offset = open
+        while true {
+            match peekKind(offset) {
+                case .LessToken                                                                              => { depth += 1 }
+                case .GreaterToken                                                                           => { depth -= 1 }
+                case .GreaterGreaterToken                                                                    => { depth -= 2 }
+                case .OpenBraceToken, .CloseBraceToken, .EndOfFile, .FnKeyword, .EqualsToken, .FatArrowToken => return open + 1
+                default                                                                                      => { }
+            }
+
+            offset += 1
+            if depth <= 0 {
+                return offset
+            }
+        }
     }
 
     fn parseRecordPattern(_ type: GreenNode?) -> GreenNode {

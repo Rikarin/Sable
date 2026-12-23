@@ -53,7 +53,7 @@ extension Binder {
     /// '{ $0 == $1 }' for an '(R, R) -> Bool' before anything has said what
     /// R is. A parameter whose type is written waits for nothing.
     static fn closureWaits(_ syntax: ExpressionSyntax, _ expected: TypeSymbol?, _ unsettled: TypeParameterSymbol[]) -> Bool {
-        guard !unsettled.isEmpty, let function = Binder.expand(expected) as? FunctionTypeSymbol else {
+        guard !unsettled.isEmpty, let function = Binder.closureType(expected) else {
             return false
         }
 
@@ -248,7 +248,7 @@ extension Binder {
     /// where 'T' has a 'toOwned' of its own (Binder.cs:5150, OwnedCopy).
     fn ownedCopy(_ syntax: InvocationExpressionSyntax) -> BoundExpression? {
         guard let access = MemberAccessExpressionSyntax.cast(syntax.expression.node), access.operatorToken.kind == SableKind.DotToken.raw,
-            let name = IdentifierNameSyntax.cast(access.name.node), name.identifier.text == "toOwned",
+            let name = IdentifierNameSyntax.cast(access.name.node), name.identifier.name == "toOwned",
             syntax.trailingClosure == none, syntax.labeledClosures.isEmpty else {
             return none
         }
@@ -309,11 +309,11 @@ extension Binder {
     static fn calleeName(_ callee: ExpressionSyntax) -> String? {
         let node = callee.node
         if let name = IdentifierNameSyntax.cast(node) {
-            return name.identifier.text
+            return name.identifier.name
         }
 
         if let generic = GenericNameSyntax.cast(node) {
-            return generic.identifier.text
+            return generic.identifier.name
         }
 
         if let member = MemberAccessExpressionSyntax.cast(node) {
@@ -362,7 +362,7 @@ extension Binder {
         if let list = syntax.argumentList {
             for argument in list.arguments {
                 syntaxes.append(argument.expression)
-                labels.append(argument.nameToken?.text)
+                labels.append(argument.nameToken?.name)
             }
         }
 
@@ -375,7 +375,7 @@ extension Binder {
         // their labels.
         for labeled in syntax.labeledClosures {
             syntaxes.append(ExpressionSyntax.cast(labeled.closure.node)!)
-            labels.append(labeled.nameToken.text)
+            labels.append(labeled.nameToken.name)
         }
 
         for argument in syntaxes {
@@ -475,7 +475,10 @@ extension Binder {
         }
 
         if !callee.hasError && !reportUnseen(callee.type, "()", syntax.expression.node, { self.callOperator(callee.type) }) {
-            error(.ERR_NotCallable, syntax.expression.node.span, "'\(callee.type.toDisplayString())' is not callable")
+            // 'none' has no type of its own to name.
+            let written = (callee as? BoundLiteral).flatMap({ LiteralExpressionSyntax.cast($0.syntax) })
+            let named = written?.token.kind == SableKind.NoneKeyword.raw ? "none" : callee.type.toDisplayString()
+            error(.ERR_NotCallable, syntax.expression.node.span, "'\(named)' is not callable")
         }
 
         var children = [callee]
@@ -509,6 +512,8 @@ extension Binder {
             }
 
             if let literalArgument = converted as? BoundLiteral, conversions.hasImplicitConversion(literalArgument.type, namedType, sourceIsLiteral: true) {
+                uncheckedArguments.removeAll(where: { $0 === literalArgument })
+                checkLiteralFits(literalArgument, namedType)
                 return BoundConversion(node, namedType, literalArgument, .LiteralTyping)
             }
 
@@ -631,7 +636,7 @@ extension Binder {
         if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(syntax.node) {
             // '.init(repeating: 0)' where an array is wanted: the array's
             // initialiser, as 'Int[196](repeating: 0)' would call it.
-            if Binder.writtenName(implicitMember.name.node, raw: false) == "init", let array = Binder.expand(expectedType) as? ArrayTypeSymbol {
+            if Binder.writtenName(implicitMember.name.node) == "init", let array = Binder.expand(expectedType) as? ArrayTypeSymbol {
                 let result = BoundTypeExpression(syntax.node, array)
                 record(syntax.node, result)
                 return result
@@ -707,6 +712,13 @@ extension Binder {
             // '(inout Int) -> ()' called with '&n': n is changed where it is.
             if type.isInOut(i) {
                 checkWritableArgument(arguments[i], keyword: "inout")
+                if !lends(arguments[i], as: type.parameterTypes[i]) {
+                    error(.ERR_NoMatchingOverload, arguments[i].syntax.span, lentMisfit("argument \(i + 1)", arguments[i], type.parameterTypes[i], "the parameter"))
+                    converted.append(BoundError(arguments[i].syntax, [arguments[i]]))
+                    continue
+                }
+
+                arguments[i] = lentArgument(arguments[i], type.parameterTypes[i])
             }
 
             checkArgumentMarker(syntaxes[i], type.isInOut(i) ? .InOut : .None, "argument \(i + 1)")
@@ -726,6 +738,9 @@ extension Binder {
 
         if type.isAsync {
             markAsync(node.span, "this call")
+            for i in 0..<converted.count where i < type.parameterTypes.count && type.isInOut(i) {
+                checkLent(converted[i], "this call waits")
+            }
         }
 
         return BoundIndirectCall(node, type.returnType, callee, converted)
@@ -786,11 +801,16 @@ extension Binder {
             typeArguments.append(found)
         }
 
-        return compilation.typeBinder.applyAlias(aliasSymbol, typeArguments, containingSymbol, syntax.span)
+        return compilation.typeBinder.applyAlias(aliasSymbol, typeArguments, containingSymbol, syntax.span, syntax)
     }
 
     fn bindCallToGroup(_ syntax: SyntaxNode, _ group: BoundFunctionGroup, _ arguments: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?) -> BoundExpression {
-        let outer = group.substitution ?? TypeSubstitution.empty
+        // Of several instances of its protocol, the one called (#1665).
+        guard let outer = instanceCalled(group.candidates, arguments, labels, group.substitution ?? TypeSubstitution.empty, syntax, expectedType) else {
+            bindClosuresAnyway(syntaxes)
+
+            return BoundError(syntax, arguments)
+        }
 
         // 'Box.make(4)': a static member through the type named bare, whose
         // parameters the call infers.
@@ -819,12 +839,7 @@ extension Binder {
         var substitution = outer
         if let written = Binder.explicitTypeArguments(group) {
             guard let given = giveTypeArguments(group, written, outer) else {
-                for argumentSyntax in syntaxes {
-                    if Binder.isClosure(argumentSyntax) {
-                        _ = bindExpression(argumentSyntax)
-                    }
-                }
-
+                bindClosuresAnyway(syntaxes)
                 ownerTypeParameters = savedOwner
                 return BoundError(syntax, arguments)
             }
@@ -868,7 +883,7 @@ extension Binder {
     fn giveTypeArguments(_ group: BoundFunctionGroup, _ written: TypeArgumentListSyntax, _ outer: TypeSubstitution) -> (BoundFunctionGroup, TypeSubstitution)? {
         var types: TypeSymbol[] = []
         for argument in written.arguments {
-            types.append(sub(compilation.typeBinder.bindValueType(argument, containingSymbol, scope)))
+            types.append(writtenType(sub(compilation.typeBinder.bindValueType(argument, containingSymbol, scope)), argument.node.span))
         }
 
         var fitting: FunctionSymbol[] = []
@@ -946,13 +961,7 @@ extension Binder {
 
     fn bindResolvedCall(_ syntax: SyntaxNode, _ group: BoundFunctionGroup, _ given: BoundExpression[], _ labels: String?[], _ syntaxes: ExpressionSyntax[], _ expectedType: TypeSymbol?, _ outer: TypeSubstitution) -> BoundExpression {
         guard let resolved = resolveOverload(group.candidates, given, labels, syntax, outer) else {
-            // Bind the closures anyway, so the body is still checked.
-            for argumentSyntax in syntaxes {
-                if Binder.isClosure(argumentSyntax) {
-                    _ = bindExpression(argumentSyntax)
-                }
-            }
-
+            bindClosuresAnyway(syntaxes)
             return BoundError(syntax, given)
         }
 
@@ -991,11 +1000,11 @@ extension Binder {
 
                 let parameter = Binder.parameterFor(resolved, slots, i)
                 if let deferred = parameter, deferred.isAutoclosure, let lazyType = substitution.apply(deferred.type) as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
-                    arguments[i] = bindAutoclosure(syntaxes[i], lazyType)
+                    arguments[i] = asTaskBody(syntaxes[i].node, deferred.isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
                     continue
                 }
 
-                arguments[i] = bindExpression(syntaxes[i], expectedType: takesParameterType(syntaxes[i]) ? Binder.parameterTypeFor(parameter, substitution, resolved) : none)
+                arguments[i] = bindGiven(syntaxes[i], takesParameterType(syntaxes[i]) ? Binder.parameterTypeFor(parameter, substitution, resolved) : none, isSendable: parameter?.isSendable ?? false)
             }
         }
 
@@ -1042,11 +1051,13 @@ extension Binder {
                 // result decides if the literals convert to what it says,
                 // as '1.0' does to an F32 and '2.5' does not to the Int of
                 // '{ 1 }'.
+                let taking = Binder.parameterFor(resolved, slots, i)
+                let isSendable = taking?.isSendable ?? false
                 let deferred = slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure
                 if ready && !deferred && Binder.isFunctionSyntax(syntaxes[i]), let known = expected, let early = Binder.closureExpected(resolved, slots, i, strong), !early.equals(known) {
                     openTypeParameters = strongOpen
                     let before = diagnosticBag.suppressedErrors
-                    let trial = speculate(syntaxes[i], early)
+                    let trial = asTaskBody(syntaxes[i].node, isSendable, { self.speculate(syntaxes[i], early) })
                     var tried = arguments
                     tried[i] = trial
                     if diagnosticBag.suppressedErrors == before && !TypeSubstitution.containsError(trial.type)
@@ -1065,9 +1076,9 @@ extension Binder {
 
                 let reported = diagnosticBag.items.count + diagnosticBag.suppressedErrors
                 if slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure, let lazyType = expected as? FunctionTypeSymbol, lazyType.parameterTypes.isEmpty {
-                    arguments[i] = bindAutoclosure(syntaxes[i], lazyType)
+                    arguments[i] = asTaskBody(syntaxes[i].node, isSendable, { self.bindAutoclosure(syntaxes[i], lazyType) })
                 } else {
-                    arguments[i] = bindExpression(syntaxes[i], expectedType: expected)
+                    arguments[i] = bindGiven(syntaxes[i], expected, isSendable: isSendable)
                 }
 
                 if diagnosticBag.items.count + diagnosticBag.suppressedErrors == reported && (isLiteral || Binder.givesNone(arguments[i])) {
@@ -1105,7 +1116,7 @@ extension Binder {
                         continue
                     }
 
-                    if !Binder.mentionsUnsettled(constraint, resolved.typeParameters, substitution) && !Conversions.satisfies(became, constraint, conversions.equivalence) {
+                    if !Binder.mentionsUnsettled(constraint, resolved.typeParameters, substitution) && !Conversions.conforms(became, constraint, conversions.equivalence) {
                         error(
                             .ERR_NoMatchingOverload,
                             syntax.span,
@@ -1143,6 +1154,7 @@ extension Binder {
                 }
 
                 checkWritableArgument(arguments[i], taking)
+                arguments[i] = lentArgument(arguments[i], wanted)
             }
 
             if i < syntaxes.count {
@@ -1333,8 +1345,14 @@ extension Binder {
             checkUnions(resolved, substitution, syntax)
         }
 
-        if resolved.isMutating, let mutated = group.receiver, !isObject(mutated.type), !isChangeable(mutated) {
-            error(.ERR_NotMutable, syntax.span, "'\(resolved.name)' is mutating, so it needs a value it can change")
+        if resolved.isMutating, let mutated = group.receiver, !isObject(mutated.type) {
+            if reportWaitedWrite(mutated) {
+                // Said as what it is, not as a value that cannot be changed.
+            } else if !isChangeable(mutated) {
+                error(.ERR_NotMutable, syntax.span, "'\(resolved.name)' is mutating, so it needs a value it can change")
+            } else {
+                checkWriteAccess(mutated, mutated.syntax)
+            }
         }
 
         if resolved.isGenerator {
@@ -1376,11 +1394,12 @@ extension Binder {
 
         // An async generator's call only captures its arguments: what
         // waits is 'next()'.
+        let crosses = crossesIntoActor(resolved, group.receiver)
         if resolved.isAsync && !resolved.isGenerator {
             markAsync(syntax.span, "'\(resolved.name)'")
-        } else if crossesIntoActor(resolved) {
-            markAsync(syntax.span, "'\(resolved.name)', isolated to \(Binder.onMainActor(resolved) ? "the main actor" : "its actor"),")
-        } else if !resolved.isStatic && (resolved.functionKind == .Ordinary || resolved.functionKind == .Accessor) && hopsFromAsyncClosure(resolved) {
+        } else if crosses {
+            markIsolated(syntax.span, "'\(resolved.name)'", resolved)
+        } else if Binder.isIsolable(resolved) && (resolved.functionKind == .Ordinary || resolved.functionKind == .Accessor) && hopsFromAsyncClosure(resolved) {
             suspendedInAwait = true
         }
 
@@ -1394,12 +1413,19 @@ extension Binder {
             }
         }
 
-        // What goes into the actor, and what comes back out, crosses.
-        if crossesIntoActor(resolved) {
-            for i in 0..<converted.count {
-                checkSendable(converted[i].type, converted[i].syntax.span, "argument \(i + 1) of '\(resolved.name)'", resolved)
-            }
+        if crosses || resolved.isAsync && !resolved.isGenerator {
+            checkLentState(resolved, group.receiver, converted)
+        }
 
+        // What goes into the actor, and what comes back out, crosses. An
+        // actor's initialiser is given what the actor then has, while its
+        // caller has it still (#1601).
+        let makesActor = resolved.functionKind == .Initializer && Binder.initializedType(resolved)?.typeKind == .Actor
+        if crosses || makesActor {
+            checkSendableArguments(resolved, converted)
+        }
+
+        if crosses {
             checkSendable(substitution.apply(resolved.returnType), syntax.span, "the result of '\(resolved.name)'", resolved)
         }
 
@@ -1430,6 +1456,26 @@ extension Binder {
             }
         }
 
+        // 'self.init(…)' and 'super.init(…)' initialise what there is, and
+        // give nothing (#1582).
+        if resolved.functionKind == .Initializer && (group.receiver is BoundSelfAccess || group.receiver is BoundSuperAccess) {
+            result = core.void
+        }
+
+        // 'Self(…)', or 'T(…)' of a T that is a class: an object of the class
+        // it is, which has the initialiser where that is 'required'.
+        if resolved.functionKind == .Initializer, let written = group.receiver as? BoundTypeExpression, AssociatedTypes.isAbstract(written.referencedType),
+            let owner = Binder.initializedType(resolved), owner.typeKind == .Class {
+            result = written.referencedType
+            if !resolved.isRequired && !owner.isFinal {
+                error(
+                    .ERR_CannotInstantiate,
+                    group.syntax.span,
+                    "'\(result.toDisplayString())' may be a subclass of '\(owner.name)', which has this initialiser only where it is 'required': mark it so to make one here"
+                )
+            }
+        }
+
         var usedAt = group.syntax
         if let access = MemberAccessExpressionSyntax.cast(group.syntax) {
             usedAt = access.name.node
@@ -1441,6 +1487,7 @@ extension Binder {
 
         let call = BoundCall(syntax, group.receiver, resolved, converted, type: result)
         call.substitution = substitution
+        noteHandedOver(call)
 
         // A call given '#expression', or one that opens a Type: its result
         // erased.
@@ -1555,13 +1602,13 @@ extension Binder {
 
         // What the call's first argument is written as, and the values in
         // it: the call is bound around it (capturingExpression).
-        if let builtin = BuiltinExpressionSyntax.cast(clause.value.node), builtin.nameToken.text == "expression" {
+        if let builtin = BuiltinExpressionSyntax.cast(clause.value.node), builtin.nameToken.name == "expression" {
             return BoundBuiltin(call, substitution.apply(parameter.type), "expression")
         }
 
         // A default that is a place in the source alone is the call's place.
         if let builtin = BuiltinExpressionSyntax.cast(clause.value.node) {
-            let name = builtin.nameToken.text
+            let name = builtin.nameToken.name
             if name == "file" || name == "line" || name == "column" || name == "function" {
                 let type = name == "line" || name == "column" ? core.int : core.string
                 return convert(BoundBuiltin(call, type, name), substitution.apply(parameter.type), call)
@@ -1578,7 +1625,8 @@ extension Binder {
             inner.locals = local.declaredAmong
         }
 
-        return inner.bindDefaultValue(clause.value, parameter, substitution.apply(parameter.type))
+        inner.runsWhereCalled = true
+        return inner.asTaskBody(clause.value.node, parameter.isSendable, { inner.bindDefaultValue(clause.value, parameter, substitution.apply(parameter.type)) })
     }
 
     /// A field's initial value, as a memberwise initialiser left it to:

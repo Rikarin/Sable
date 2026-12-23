@@ -12,35 +12,48 @@ import Sable.Collections
 import Sable.Text
 
 /// A global an initial value reads: through which functions, the first way
-/// found, and whether only a call that may go elsewhere reads it.
+/// found, and whether only a call that may go elsewhere reads it, or a
+/// closure made that the initial value is not seen to call.
 struct GlobalNeed {
     let global: FieldSymbol
     let through: FunctionSymbol[]
     let maybe: Bool
+    let ofClosure: Bool
 
-    init(_ global: FieldSymbol, _ through: FunctionSymbol[], _ maybe: Bool) {
+    init(_ global: FieldSymbol, _ through: FunctionSymbol[], _ maybe: Bool, ofClosure: Bool = false) {
         self.global = global
         self.through = through
         self.maybe = maybe
+        self.ofClosure = ofClosure
     }
 }
 
 /// The globals some code names, and the functions it calls or names, in the
-/// order written; the members that may meet the protocol's properties read;
-/// and the closure literals it makes but does not call, whose bodies run
-/// only if what they are handed to calls them, maybe later.
+/// order written; the members a call of a requirement, or of a method
+/// subclasses override, may run in its place; the closure literals it runs,
+/// called where they are held by a global 'let', or given to a parameter not
+/// '@escaping'; those it makes but is not seen to call, whose bodies run
+/// only if what they are handed to calls them, maybe later; and whether it
+/// calls a function value that is not known, which may be one of those.
 struct GlobalReferences {
-    let globals: FieldSymbol[]
-    let functions: FunctionSymbol[]
-    let maybe: FunctionSymbol[]
-    let closures: BoundClosure[]
+    var globals: FieldSymbol[] = []
+    var functions: FunctionSymbol[] = []
+    var maybe: FunctionSymbol[] = []
+    var called: BoundClosure[] = []
+    var closures: BoundClosure[] = []
+    var callsUnknown: Bool = false
 
-    init(_ globals: FieldSymbol[], _ functions: FunctionSymbol[], _ maybe: FunctionSymbol[], _ closures: BoundClosure[]) {
-        self.globals = globals
-        self.functions = functions
-        self.maybe = maybe
-        self.closures = closures
-    }
+    init() { }
+}
+
+/// What the code calling a function value is seen to run.
+/// 'Given' is a parameter not '@escaping', which each call of the function
+/// says.
+union CalledValue {
+    Literal(BoundClosure)
+    Function(FunctionSymbol)
+    Given
+    Unknown
 }
 
 /// The state of ordering the globals: OrderGlobals' locals.
@@ -53,6 +66,10 @@ final class GlobalOrdering {
     var path: GlobalNeed[] = []
     var reported: Set<FieldSymbol> = Set()
     var needs: Dictionary<FieldSymbol, GlobalNeed[]> = [:]
+
+    /// The globals whose initial values call a function value that is not
+    /// known: maybe a closure a global they read holds.
+    var callingUnknown: Set<FieldSymbol> = Set()
 
     init() { }
 }
@@ -85,7 +102,86 @@ extension SilGen {
             }
         }
 
+        cyclicGlobals = maybeCyclic(ordering)
         return ordering.ordered
+    }
+
+    /// The globals that may need each other, where only running the program
+    /// says whether they do: by a call that may go elsewhere, or a closure
+    /// something may call. In the order found, one may be read before it is
+    /// set, so each of them is set up as it is first reached instead, which
+    /// traps where it needs itself (SilModule.lazyGlobals).
+    fn maybeCyclic(_ ordering: GlobalOrdering) -> Set<FieldSymbol> {
+        var edges: Dictionary<FieldSymbol, GlobalNeed[]> = [:]
+        var uncertain = false
+        for global in ordering.ordered {
+            var found: GlobalNeed[] = []
+            let runsAny = ordering.callingUnknown.contains(global.field)
+            for need in globalNeeds(global.field, ordering) where !need.ofClosure || runsAny {
+                found.append(need)
+            }
+
+            // The closures the globals it reads hold.
+            if runsAny {
+                var seen = Set<FieldSymbol>()
+                var pending = [global.field]
+                while let next = pending.popLast() {
+                    for need in globalNeeds(next, ordering) {
+                        if need.ofClosure {
+                            found.append(need)
+                        } else if seen.insert(need.global) {
+                            pending.append(need.global)
+                        }
+                    }
+                }
+            }
+
+            uncertain = uncertain || found.contains(where: { $0.maybe })
+            edges[global.field] = found
+        }
+
+        var cyclic = Set<FieldSymbol>()
+        if !uncertain {
+            return cyclic
+        }
+
+        let reached = { (from: FieldSymbol) in
+            var seen = Set<FieldSymbol>()
+            var pending = [from]
+            while let next = pending.popLast() {
+                for need in edges[next] ?? [] {
+                    if seen.insert(need.global) {
+                        pending.append(need.global)
+                    }
+                }
+            }
+
+            return seen
+        }
+
+        var reach: Dictionary<FieldSymbol, Set<FieldSymbol>> = [:]
+        for global in ordering.ordered {
+            for need in edges[global.field] ?? [] where need.maybe && !(cyclic.contains(global.field) && cyclic.contains(need.global)) {
+                let ahead = reach[need.global] ?? reached(need.global)
+                reach[need.global] = ahead
+                if need.global !== global.field && !ahead.contains(global.field) {
+                    continue
+                }
+
+                // All that is on a way from one back to the other.
+                cyclic.insert(global.field)
+                cyclic.insert(need.global)
+                for between in ahead where !cyclic.contains(between) {
+                    let on = reach[between] ?? reached(between)
+                    reach[between] = on
+                    if on.contains(global.field) {
+                        cyclic.insert(between)
+                    }
+                }
+            }
+        }
+
+        return cyclic
     }
 
     fn globalNeeds(_ field: FieldSymbol, _ ordering: GlobalOrdering) -> GlobalNeed[] {
@@ -93,7 +189,7 @@ extension SilGen {
             return known
         }
 
-        let found = globalsNeededBy(field, globalFields[ordering.declared[field]!].model)
+        let found = globalsNeededBy(field, globalFields[ordering.declared[field]!].model, ordering)
         var keyed: (need: GlobalNeed, maybe: Int, declared: Int, at: Int)[] = []
         for i in 0..<found.count {
             keyed.append((need: found[i], maybe: found[i].maybe ? 1 : 0, declared: ordering.declared[found[i].global]!, at: i))
@@ -186,8 +282,8 @@ extension SilGen {
 
     /// The globals a global's initial value reads, each with the functions
     /// it reads it through, the first way found, and whether only a call
-    /// that may go elsewhere reads it.
-    fn globalsNeededBy(_ field: FieldSymbol, _ model: SemanticModel) -> GlobalNeed[] {
+    /// that may go elsewhere, or a closure it makes, reads it.
+    fn globalsNeededBy(_ field: FieldSymbol, _ model: SemanticModel, _ ordering: GlobalOrdering) -> GlobalNeed[] {
         var needed: GlobalNeed[] = []
         // A library's constant whose value is written reads nothing.
         if isGivenConstant(field) {
@@ -210,8 +306,10 @@ extension SilGen {
         let direct: FunctionSymbol[] = []
         pending.append((references: referencesOf([initial]), through: direct))
         var certain = true
+        var inClosure = false
         while head < pending.count || !maybe.isEmpty || !later.isEmpty {
-            // What may be called, once all that is has been followed.
+            // What may be called, once all that is has been followed; and the
+            // closures only made, once all that may be has.
             for entry in maybe {
                 if seenFunctions.insert(entry.function) {
                     var through = entry.through
@@ -220,17 +318,31 @@ extension SilGen {
                 }
             }
 
-            for entry in later {
-                if seenClosures.insert(entry.closure) {
-                    pending.append((references: referencesOf([entry.closure.body]), through: entry.through))
+            if pending.count == head {
+                inClosure = inClosure || !later.isEmpty
+                for entry in later {
+                    if seenClosures.insert(entry.closure) {
+                        pending.append((references: referencesOf([entry.closure.body]), through: entry.through))
+                    }
                 }
+
+                later = []
             }
 
             maybe = []
-            later = []
             while head < pending.count {
                 let next = pending[head]
                 head += 1
+                if next.references.callsUnknown && !inClosure {
+                    ordering.callingUnknown.insert(field)
+                }
+
+                for closure in next.references.called {
+                    if seenClosures.insert(closure) {
+                        pending.append((references: referencesOf([closure.body]), through: next.through))
+                    }
+                }
+
                 for mayRun in next.references.maybe {
                     maybe.append((function: mayRun, through: next.through))
                 }
@@ -241,7 +353,7 @@ extension SilGen {
 
                 for global in next.references.globals {
                     if seenGlobals.insert(global) {
-                        needed.append(GlobalNeed(global, next.through, !certain))
+                        needed.append(GlobalNeed(global, next.through, !certain, ofClosure: inClosure))
                     }
                 }
 
@@ -250,9 +362,6 @@ extension SilGen {
                         var through = next.through
                         through.append(function)
                         pending.append((references: referencesOf(function), through: through))
-                        for mayRun in self.mayRun(function, function.name, function.parameters.count) {
-                            maybe.append((function: mayRun, through: next.through))
-                        }
                     }
                 }
             }
@@ -274,8 +383,9 @@ extension SilGen {
         }
 
         var overridden: NamedTypeSymbol? = none
-        if requirement == none, let function = member as? FunctionSymbol, function.isOpen || function.isAbstract {
-            overridden = SilGen.owner(function)?.originalDefinition
+        if requirement == none, let function = member as? FunctionSymbol, SilGen.isVirtual(function) && !function.isFinal, let owner = SilGen.owner(function)?.originalDefinition,
+            inherited.contains(owner) || owner.isAbstract {
+            overridden = owner
         }
 
         if requirement == none {
@@ -479,11 +589,114 @@ extension SilGen {
         }
     }
 
+    /// Adds a call, of a member named so, to what it runs: the function
+    /// itself; and, of a requirement or a method subclasses override, the
+    /// member of the receiver's type, where that is known or only one type
+    /// has one, else each that may be.
+    fn dispatch(_ member: Symbol, _ function: FunctionSymbol?, _ name: String, _ parameters: Int, _ receiver: BoundExpression?, _ found: inout GlobalReferences) {
+        let candidates = mayRun(member, name, parameters)
+        if let known = receiver.flatMap({ exactType($0, 0) }), !candidates.isEmpty {
+            // A class's own, or the nearest superclass's.
+            var at: NamedTypeSymbol? = known
+            while let type = at {
+                if let own = candidates.first(where: { SilGen.owner($0)?.originalDefinition === type }) {
+                    found.functions.append(own)
+                    return
+                }
+
+                if let called = function, SilGen.owner(called)?.originalDefinition === type {
+                    found.functions.append(called)
+                    return
+                }
+
+                at = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol)?.typeKind == .Class }).flatMap({ ($0 as? NamedTypeSymbol)?.originalDefinition })
+            }
+
+            // A protocol's default.
+            if let called = function, called.hasBody {
+                found.functions.append(called)
+                return
+            }
+        }
+
+        if let called = function {
+            found.functions.append(called)
+        }
+
+        // A requirement one type meets, with no default another may run.
+        var isRequirement = (member.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol
+        if let called = member as? FunctionSymbol {
+            isRequirement = SilGen.requirementProtocol(called) != none && !called.hasBody
+        }
+
+        if isRequirement && candidates.count == 1 {
+            found.functions.append(candidates[0])
+        } else {
+            found.maybe.append(contentsOf: candidates)
+        }
+    }
+
+    /// The initial value of a global 'let', which is what it holds.
+    fn heldBy(_ expression: BoundExpression) -> BoundExpression? {
+        guard let access = expression as? BoundFieldAccess, !access.field.isMutable, globalsByField[access.field] != none, !access.field.declarations.isEmpty,
+            let model = modelOf(access.field.declarations[0]) else {
+            return none
+        }
+
+        return asWritten(access.field.declarations[0], model).model.getFieldInitializer(access.field)
+    }
+
+    /// The type of the value an expression gives, where it is known: one no
+    /// class derives from, a class whose initialiser makes it here, or what
+    /// a global 'let' holds.
+    fn exactType(_ expression: BoundExpression, _ depth: Int) -> NamedTypeSymbol? {
+        if let conversion = expression as? BoundConversion {
+            let kind = conversion.conversionKind
+            return kind == .Identity || kind == .Existential || kind == .Upcast ? exactType(conversion.operand, depth) : none
+        }
+
+        if let named = expression.type as? NamedTypeSymbol {
+            let kind = named.typeKind
+            if kind == .Struct || kind == .Enum || kind == .Union || (kind == .Class || kind == .Actor) && named.originalDefinition.isFinal {
+                return named.originalDefinition
+            }
+        }
+
+        if let call = expression as? BoundCall, call.function.functionKind == .Initializer, !(call.receiver is BoundSelfAccess), !(call.receiver is BoundSuperAccess),
+            let made = call.type as? NamedTypeSymbol, made.typeKind == .Class {
+            return made.originalDefinition
+        }
+
+        return depth < 8 ? heldBy(expression).flatMap({ exactType($0, depth + 1) }) : none
+    }
+
+    /// What a call of the function value runs.
+    fn calledValue(_ expression: BoundExpression, _ depth: Int = 0) -> CalledValue {
+        if let conversion = expression as? BoundConversion {
+            return calledValue(conversion.operand, depth)
+        }
+
+        if let closure = expression as? BoundClosure {
+            return .Literal(closure)
+        }
+
+        if let reference = expression as? BoundFunctionReference {
+            return .Function(reference.function)
+        }
+
+        if let access = expression as? BoundParameterAccess, access.parameter.type is FunctionTypeSymbol, !access.parameter.isEscaping {
+            return .Given
+        }
+
+        if depth < 8, let held = heldBy(expression) {
+            return calledValue(held, depth + 1)
+        }
+
+        return .Unknown
+    }
+
     fn referencesOf(_ roots: BoundNode[]) -> GlobalReferences {
-        var globals: FieldSymbol[] = []
-        var functions: FunctionSymbol[] = []
-        var maybe: FunctionSymbol[] = []
-        var closures: BoundClosure[] = []
+        var found = GlobalReferences()
 
         // Called in place, a closure literal's body runs with the code around
         // it; so does an autoclosure's, as surely as the code reads it.
@@ -498,7 +711,7 @@ extension SilGen {
         while !walk.isEmpty {
             let node = walk.removeLast()
             if let made = node as? BoundClosure, !made.isAutoclosure, !calledInPlace.contains(made) {
-                closures.append(made)
+                found.closures.append(made)
                 for capture in made.captures {
                     if let captured = capture.initializer {
                         walk.append(captured)
@@ -516,6 +729,19 @@ extension SilGen {
 
                 if let inPlace = callee as? BoundClosure {
                     calledInPlace.insert(inPlace)
+                } else {
+                    runs(calledValue(callee), &found)
+                }
+            }
+
+            // A closure given to a parameter not '@escaping' is run, if ever,
+            // before the call returns.
+            if let call = node as? BoundCall {
+                for i in 0..<call.arguments.count where i < call.function.parameters.count {
+                    let parameter = call.function.parameters[i]
+                    if parameter.type is FunctionTypeSymbol && !parameter.isEscaping && !parameter.isAutoclosure && !parameter.isSynthesized {
+                        runs(calledValue(call.arguments[i]), &found)
+                    }
                 }
             }
 
@@ -530,36 +756,50 @@ extension SilGen {
                 if let declared = globalsByField[access.field] {
                     // One set up on first use needs no place in the order.
                     if !silModule.lazyGlobals.contains(declared.name) {
-                        globals.append(access.field)
+                        found.globals.append(access.field)
                     }
                 } else if access.field.isComputed {
                     // A computed property's getter runs where it is read.
-                    if let getter = getterOf(access.field) {
-                        functions.append(getter)
-                    }
-
+                    let getter = getterOf(access.field)
                     if let declaring = access.field.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
-                        maybe.append(contentsOf: mayRun(access.field, access.field.name, 0))
+                        dispatch(access.field, getter, access.field.name, 0, access.receiver, &found)
+                    } else if let function = getter {
+                        dispatch(function, function, function.name, function.parameters.count, access.receiver, &found)
                     }
                 }
             } else if let call = node as? BoundCall {
-                functions.append(call.function)
+                if call.receiver is BoundSuperAccess {
+                    found.functions.append(call.function)
+                } else {
+                    dispatch(call.function, call.function, call.function.name, call.function.parameters.count, call.receiver, &found)
+                }
             } else if let reference = node as? BoundFunctionReference {
-                functions.append(reference.function)
+                dispatch(reference.function, reference.function, reference.function.name, reference.function.parameters.count, reference.receiver, &found)
             } else if let binary = node as? BoundBinaryOperator {
                 if let method = binary.method {
-                    functions.append(method)
+                    dispatch(method, method, method.name, method.parameters.count, none, &found)
                 }
             } else if let unary = node as? BoundUnaryOperator {
                 if let method = unary.method {
-                    functions.append(method)
+                    dispatch(method, method, method.name, method.parameters.count, none, &found)
                 }
             } else if let index = node as? BoundIndexAccess, let subscriptFunction = index.subscriptFunction {
-                functions.append(subscriptGetter(subscriptFunction) ?? subscriptFunction)
+                let getter = subscriptGetter(subscriptFunction) ?? subscriptFunction
+                dispatch(getter, getter, getter.name, getter.parameters.count, index.receiver, &found)
             }
         }
 
-        return GlobalReferences(globals, functions, maybe, closures)
+        return found
+    }
+
+    /// Adds what a call of a function value runs.
+    fn runs(_ value: CalledValue, _ found: inout GlobalReferences) {
+        match value {
+            case .Literal(let closure)   => { found.called.append(closure) }
+            case .Function(let function) => { found.functions.append(function) }
+            case .Given                  => { }
+            case .Unknown                => { found.callsUnknown = true }
+        }
     }
 
     /// Reports globals whose initial values need each other, once, at the

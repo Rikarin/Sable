@@ -42,7 +42,7 @@ public struct StackHeaders {
             summaries[function.name] = summary
         }
 
-        var uses: Dictionary<SilFunction, Uses> = [:]
+        var known: Dictionary<SilFunction, StackHeadersFacts> = [:]
         var changed = true
         while changed {
             changed = false
@@ -59,16 +59,16 @@ public struct StackHeaders {
                         continue
                     }
 
-                    var functionUses: Uses
-                    if let known = uses[function] {
-                        functionUses = known
+                    var facts: StackHeadersFacts
+                    if let found = known[function] {
+                        facts = found
                     } else {
-                        functionUses = Uses(function)
-                        uses[function] = functionUses
+                        facts = StackHeadersFacts(function)
+                        known[function] = facts
                     }
 
                     let argument = function.entry.arguments[i]
-                    let reads = argument.type is ArrayType || argument.type is SliceType ? StackHeaders.followArray(argument, functionUses, summaries).reads : StackHeaders.follow(argument, functionUses, summaries).reads
+                    let reads = argument.type is ArrayType || argument.type is SliceType ? StackHeaders.followArray(argument, facts, summaries).reads : StackHeaders.follow(argument, facts, summaries).reads
                     if reads {
                         summary[i] = true
                         summaries[function.name] = summary
@@ -98,7 +98,7 @@ public struct StackHeaders {
             lookers[function.name] = looks
         }
 
-        var uses: Dictionary<SilFunction, Uses> = [:]
+        var known: Dictionary<SilFunction, StackHeadersFacts> = [:]
         var changed = true
         while changed {
             changed = false
@@ -116,15 +116,15 @@ public struct StackHeaders {
                         continue
                     }
 
-                    var functionUses: Uses
-                    if let known = uses[function] {
-                        functionUses = known
+                    var facts: StackHeadersFacts
+                    if let found = known[function] {
+                        facts = found
                     } else {
-                        functionUses = Uses(function)
-                        uses[function] = functionUses
+                        facts = StackHeadersFacts(function)
+                        known[function] = facts
                     }
 
-                    if StackHeaders.follow(argument, functionUses, summaries, lookers: lookers).looks {
+                    if StackHeaders.follow(argument, facts, summaries, lookers: lookers).looks {
                         looks[i] = true
                         lookers[function.name] = looks
                         changed = true
@@ -139,7 +139,8 @@ public struct StackHeaders {
     }
 
     /// The objects a function makes in its frame with no header, by what it knows of its callees.
-    public static fn find(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[]>, _ lookers: () -> Dictionary<String, Bool[]>) -> HeaderlessObjects {
+    public static fn find(_ facts: StackHeadersFacts, _ summarise: () -> Dictionary<String, Bool[]>, _ lookers: () -> Dictionary<String, Bool[]>) -> HeaderlessObjects {
+        let function = facts.function
         if function.owningModule == none {
             return .empty
         }
@@ -159,10 +160,9 @@ public struct StackHeaders {
 
         let summaries = summarise()
         let looking = lookers()
-        let uses = Uses(function)
         var flows: (alloc: AllocRefInst, flow: StackHeadersFlow)[] = []
         for alloc in allocs {
-            flows.append((alloc: alloc, flow: StackHeaders.follow(alloc, uses, summaries, lookers: looking)))
+            flows.append((alloc: alloc, flow: StackHeaders.follow(alloc, facts, summaries, lookers: looking)))
         }
 
         // A value or slot two objects may reach is left to the header.
@@ -210,16 +210,12 @@ public struct StackHeaders {
     /// within 'bytes' in all. Grown so, it appends where it is, with no call
     /// and nothing moved to the heap; grown past them, the runtime moves its
     /// elements as before.
-    public static fn room(_ literal: BuiltinInst, _ elementSize: Int, bytes: Int = 256) -> Int {
-        guard let function = literal.block?.function else {
-            return 0
-        }
-
+    public static fn room(_ literal: BuiltinInst, _ elementSize: Int, _ facts: StackHeadersFacts, bytes: Int = 256) -> Int {
         if elementSize <= 0 {
             return 0
         }
 
-        let uses = Uses(function)
+        let uses = facts.uses
         var appends = 0
         for user in uses.of(literal) {
             guard let store = user as? StoreInst, let slot = store.address as? AllocStackInst, store.value === literal else {
@@ -228,7 +224,7 @@ public struct StackHeaders {
 
             for use in uses.of(slot) {
                 if let append = use as? BuiltinInst, append.name == "array_append", append.operands[0] === slot {
-                    if StackHeaders.cycles(append.block!) {
+                    if facts.loops.contains(append.block!) {
                         return 0
                     }
 
@@ -243,60 +239,64 @@ public struct StackHeaders {
     /// Whether, after a store that empties a slot, anything but its destroy
     /// may use the slot before something is stored into it again. Of any
     /// other destroy, false.
-    static fn readAfterEmptied(_ destroy: SilInstruction) -> Bool {
-        guard let emptying = destroy as? StoreInst, let slot = emptying.address as? AllocStackInst, let start = emptying.block else {
+    ///
+    /// Looked for from each such use back to the stores before it, and no
+    /// further than the emptying reaches: over the slot's own part of the
+    /// function, not over all that follows the store.
+    static fn readAfterEmptied(_ destroy: SilInstruction, _ facts: StackHeadersFacts) -> Bool {
+        guard let emptying = destroy as? StoreInst, let slot = emptying.address as? AllocStackInst, emptying.block != none else {
             return false
         }
 
-        var seen = Set<SilBlock>()
-        var pending = [(block: start, from: start.instructions.firstIndex(where: { $0 === emptying })! + 1)]
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            var stored = false
-            var i = next.from
-            while i < next.block.instructions.count && !stored {
-                let instruction = next.block.instructions[i]
-                if instruction.operands.contains(where: { $0 === slot }) {
-                    if let store = instruction as? StoreInst, store.address === slot {
-                        stored = true
-                    } else if !(instruction is DestroyAddrInst) && !(instruction is DeallocStackInst) {
-                        return true
-                    }
-                }
-
-                i += 1
-            }
-
-            if !stored {
-                for successor in next.block.successors {
-                    if seen.insert(successor) {
-                        pending.append((block: successor, from: 0))
-                    }
-                }
-            }
-        }
-
-        return false
-    }
-
-    /// Whether a block can be reached again from itself.
-    static fn cycles(_ block: SilBlock) -> Bool {
+        let users = facts.users(slot)
+        let highest = facts.loops.rank(emptying.block!)
         var seen = Set<SilBlock>()
         var pending: SilBlock[] = []
-        for successor in block.successors {
-            pending.append(successor)
+
+        // The start of a block is reached: what leads to it is looked at.
+        fn above(_ block: SilBlock) {
+            facts.work += 1
+            for predecessor in facts.predecessors(block) {
+                if facts.loops.rank(predecessor) <= highest && seen.insert(predecessor) {
+                    pending.append(predecessor)
+                }
+            }
         }
 
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            if next === block {
-                return true
+        for (block, list) in users {
+            var stored: StoreInst? = none
+            var isFirst = true
+            for user in list {
+                facts.work += 1
+                if let store = user as? StoreInst, store.address === slot {
+                    stored = store
+                } else if !(user is DestroyAddrInst) && !(user is DeallocStackInst) {
+                    if let last = stored {
+                        if last === emptying {
+                            return true
+                        }
+                    } else if isFirst {
+                        isFirst = false
+                        above(block)
+                    }
+                }
+            }
+        }
+
+        while let block = pending.popLast() {
+            var stored: StoreInst? = none
+            for user in users[block] ?? [] {
+                if let store = user as? StoreInst, store.address === slot {
+                    stored = store
+                }
             }
 
-            if seen.insert(next) {
-                for successor in next.successors {
-                    pending.append(successor)
+            if let last = stored {
+                if last === emptying {
+                    return true
                 }
+            } else {
+                above(block)
             }
         }
 
@@ -326,7 +326,8 @@ public struct StackHeaders {
     /// sliced, appended to or grown, a header written in a block of the
     /// frame sized at run time, its elements past it. One emptied is not,
     /// when its slot may be read after: its count is the literal's.
-    public static fn findArrays(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[]>) -> HeaderlessArrays {
+    public static fn findArrays(_ facts: StackHeadersFacts, _ summarise: () -> Dictionary<String, Bool[]>) -> HeaderlessArrays {
+        let function = facts.function
         var literals: BuiltinInst[] = []
         for block in function.blocks {
             for instruction in block.instructions {
@@ -341,10 +342,9 @@ public struct StackHeaders {
         }
 
         let summaries = summarise()
-        let uses = Uses(function)
         var flows: (literal: BuiltinInst, flow: StackHeadersFlow)[] = []
         for literal in literals {
-            flows.append((literal: literal, flow: StackHeaders.followArray(literal, uses, summaries)))
+            flows.append((literal: literal, flow: StackHeaders.followArray(literal, facts, summaries)))
         }
 
         // A value or slot two arrays may reach is left to the header.
@@ -398,7 +398,7 @@ public struct StackHeaders {
             // One that grows is the frame's again, empty, its count 0;
             // held, its slices or copies may still hold the frame's, so it
             // keeps its header.
-            if !grows && flow.destroys.contains(where: { StackHeaders.readAfterEmptied($0) }) {
+            if !grows && flow.destroys.contains(where: { StackHeaders.readAfterEmptied($0, facts) }) {
                 continue
             }
 
@@ -474,13 +474,13 @@ public struct StackHeaders {
     /// size, never counted. Its header is never written, and its destroy
     /// and a store over it are nothing. Its bytes stay where a block's
     /// are, after the header's room, as every view of them expects.
-    public static fn findBlocks(_ function: SilFunction, _ made: Set<SilInstruction>, _ slots: Set<SilValue>, room: Int) -> HeaderlessBlocks {
+    public static fn findBlocks(_ facts: StackHeadersFacts, _ made: Set<SilInstruction>, _ slots: Set<SilValue>, room: Int) -> HeaderlessBlocks {
         let result = HeaderlessBlocks()
-        if made.isEmpty || function.owningModule == none {
+        if made.isEmpty || facts.function.owningModule == none {
             return result
         }
 
-        let uses = Uses(function)
+        let uses = facts.uses
         for instruction in made {
             guard let block = instruction as? BuiltinInst, let structType = block.type as? StructType, InlineLayout.of(structType).emptySize <= room else {
                 continue
@@ -607,7 +607,8 @@ public struct StackHeaders {
     /// may be lent it where it only counts and reads it: it reads the count
     /// and the elements' address of a header, and nothing else. A parameter
     /// is only read: nothing written, stored over or let go of.
-    static fn followArray(_ root: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>) -> StackHeadersFlow {
+    static fn followArray(_ root: SilValue, _ facts: StackHeadersFacts, _ summaries: Dictionary<String, Bool[]>) -> StackHeadersFlow {
+        let uses = facts.uses
         let parameter = root is SilArgument
         let flow = StackHeadersFlow()
         var pending: SilValue[] = []
@@ -672,7 +673,7 @@ public struct StackHeaders {
                     flow.destroys.append(destroy)
                 } else if let destroy = user as? DestroyAddrInst, !parameter {
                     flow.countedDestroys.append(destroy)
-                } else if user is DeallocStackInst { } else if let append = user as? BuiltinInst, append.name == "array_append", !parameter && first(append, slot) && !StackHeaders.cycles(append.block!) {
+                } else if user is DeallocStackInst { } else if let append = user as? BuiltinInst, append.name == "array_append", !parameter && first(append, slot) && !facts.loops.contains(append.block!) {
                     // Appended to, outside any loop: counted, so that the
                     // array is given room for them and grows where it is.
                     flow.appends += 1
@@ -956,7 +957,7 @@ public struct StackHeaders {
             }
         }
 
-        if flow.reads || mixed || !StackHeaders.joins(arguments, flow) {
+        if flow.reads || mixed || !StackHeaders.joins(arguments, flow, facts) {
             flow.reads = true
             return flow
         }
@@ -983,7 +984,7 @@ public struct StackHeaders {
                 return flow
             }
 
-            if store.kind == .Assign, let held = store.address as? AllocStackInst, !held.unmanaged, StackHeaders.mayHold(held, store) {
+            if store.kind == .Assign, let held = store.address as? AllocStackInst, !held.unmanaged, StackHeaders.mayHold(held, store, facts) {
                 flow.reads = true
                 return flow
             }
@@ -1016,14 +1017,10 @@ public struct StackHeaders {
     }
 
     /// A block argument is only such a value when every branch to it brings one.
-    static fn joins(_ arguments: SilArgument[], _ flow: StackHeadersFlow) -> Bool {
+    static fn joins(_ arguments: SilArgument[], _ flow: StackHeadersFlow, _ facts: StackHeadersFacts) -> Bool {
         for argument in arguments {
             let index = argument.block.arguments.firstIndex(where: { $0 === argument })!
-            for block in argument.block.function.blocks {
-                if block.instructions.isEmpty || !block.branchesTo(argument.block) {
-                    continue
-                }
-
+            for block in facts.predecessors(argument.block) {
                 let last = block.instructions[block.instructions.count - 1]
                 if let branch = last as? BranchInst {
                     if !flow.values.contains(branch.operands[index]) {
@@ -1050,7 +1047,8 @@ public struct StackHeaders {
     static fn isReference(_ type: SilType) -> Bool => type is ClassType || type === SilType.object
 
     /// Where an object — made here, or a parameter — goes in the function, and whether anything there may read its header.
-    static fn follow(_ root: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Bool[]>, lookers: Dictionary<String, Bool[]> = [:]) -> StackHeadersFlow {
+    static fn follow(_ root: SilValue, _ facts: StackHeadersFacts, _ summaries: Dictionary<String, Bool[]>, lookers: Dictionary<String, Bool[]> = [:]) -> StackHeadersFlow {
+        let uses = facts.uses
         let flow = StackHeadersFlow()
         var pending: SilValue[] = []
         var arguments: SilArgument[] = []
@@ -1261,7 +1259,7 @@ public struct StackHeaders {
             return flow
         }
 
-        if !StackHeaders.joins(arguments, flow) {
+        if !StackHeaders.joins(arguments, flow, facts) {
             flow.reads = true
             return flow
         }
@@ -1274,7 +1272,7 @@ public struct StackHeaders {
                 return flow
             }
 
-            if store.kind == .Assign, let slot = store.address as? AllocStackInst, !slot.unmanaged, StackHeaders.mayHold(slot, store) {
+            if store.kind == .Assign, let slot = store.address as? AllocStackInst, !slot.unmanaged, StackHeaders.mayHold(slot, store, facts) {
                 flow.reads = true
                 return flow
             }
@@ -1284,61 +1282,133 @@ public struct StackHeaders {
     }
 
     /// Whether the slot may hold one of the objects where the store is: on some path from the function's entry, stored and not yet emptied.
-    static fn mayHold(_ slot: AllocStackInst, _ at: StoreInst) -> Bool {
-        let function = at.block!.function
-        var holdingOut: Dictionary<SilBlock, Bool> = [:]
-        fn walk(_ block: SilBlock, _ holdingIn: Bool, _ stop: SilInstruction?) -> Bool {
-            var holding = holdingIn
-            for instruction in block.instructions {
-                if let stopAt = stop, instruction === stopAt {
-                    return holding
+    ///
+    /// Looked for from the store back to what the slot was last used for,
+    /// and no further than a store into it reaches.
+    static fn mayHold(_ slot: AllocStackInst, _ at: StoreInst, _ facts: StackHeadersFacts) -> Bool {
+        let users = facts.users(slot)
+
+        // What the slot's last use of 'count' in a block leaves it, or none where they do not say.
+        fn left(_ list: SilInstruction[], _ count: Int) -> Bool? {
+            var k = count - 1
+            while k >= 0 {
+                facts.work += 1
+                if let store = list[k] as? StoreInst, store.address === slot {
+                    return true
                 }
 
-                if let store = instruction as? StoreInst, store.address === slot {
-                    holding = true
-                } else if let destroy = instruction as? DestroyAddrInst, destroy.address === slot {
-                    holding = false
-                } else if let load = instruction as? LoadInst, load.kind == .Take, load.address === slot {
-                    holding = false
+                if let destroy = list[k] as? DestroyAddrInst, destroy.address === slot {
+                    return false
+                }
+
+                if let load = list[k] as? LoadInst, load.kind == .Take, load.address === slot {
+                    return false
+                }
+
+                k -= 1
+            }
+
+            return none
+        }
+
+        let start = at.block!
+        let own = users[start] ?? []
+        if let known = left(own, own.firstIndex(where: { $0 === at }) ?? 0) {
+            return known
+        }
+
+        var highest = 0
+        for (block, list) in users where list.contains(where: { $0 is StoreInst }) {
+            highest = highest.max(other: facts.loops.rank(block))
+        }
+
+        var seen = Set<SilBlock>()
+        var pending = [start]
+        while let block = pending.popLast() {
+            facts.work += 1
+            if block === facts.function.entry {
+                continue
+            }
+
+            for predecessor in facts.predecessors(block) {
+                if facts.loops.rank(predecessor) > highest || !seen.insert(predecessor) {
+                    continue
+                }
+
+                let list = users[predecessor] ?? []
+                guard let holds = left(list, list.count) else {
+                    pending.append(predecessor)
+                    continue
+                }
+
+                if holds {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+/// What following a function's values asks of it, each found once, when it
+/// is first asked for: a long function has many values to follow, and to
+/// find this again for each would make the time grow with the square of its
+/// length (#1119). The function is not changed while it is kept.
+public final class StackHeadersFacts {
+    let function: SilFunction
+    let loops: LoopBlocks
+
+    /// How many blocks and uses were looked at to answer 'readAfterEmptied'
+    /// and 'mayHold', for a test to count.
+    public internal(set) var work: Int = 0
+
+    var usesMade: Uses? = none
+    var predecessorsMade: Dictionary<SilBlock, SilBlock[]>? = none
+
+    public init(_ function: SilFunction) {
+        self.function = function
+        loops = LoopBlocks(function)
+    }
+
+    var uses: Uses {
+        get {
+            if let made = usesMade {
+                return made
+            }
+
+            let made = Uses(function)
+            usesMade = made
+            return made
+        }
+    }
+
+    /// The blocks that branch to the block, one that does so twice there twice.
+    fn predecessors(_ block: SilBlock) -> SilBlock[] {
+        if predecessorsMade == none {
+            var made: Dictionary<SilBlock, SilBlock[]> = [:]
+            for from in function.blocks {
+                for successor in from.successors {
+                    made[successor, default: []].append(from)
                 }
             }
 
-            return holding
+            predecessorsMade = made
         }
 
-        // To a fixed point: what each block ends with, from what may reach it.
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        for block in function.blocks {
-            predecessors[block] = []
-        }
+        return predecessorsMade![block] ?? []
+    }
 
-        for block in function.blocks {
-            for successor in block.successors {
-                predecessors[successor, default: []].append(block)
+    /// What uses the slot, by block, in the order of each.
+    fn users(_ slot: AllocStackInst) -> Dictionary<SilBlock, SilInstruction[]> {
+        var found: Dictionary<SilBlock, SilInstruction[]> = [:]
+        for user in uses.of(slot) {
+            if let block = user.block {
+                found[block, default: []].append(user)
             }
         }
 
-        fn into(_ block: SilBlock) -> Bool {
-            if block === function.entry {
-                return false
-            }
-
-            return (predecessors[block] ?? []).contains(where: { holdingOut[$0] ?? false })
-        }
-
-        var changed = true
-        while changed {
-            changed = false
-            for block in function.blocks {
-                let after = walk(block, into(block), none)
-                if after && !(holdingOut[block] ?? false) {
-                    holdingOut[block] = true
-                    changed = true
-                }
-            }
-        }
-
-        return walk(at.block!, into(at.block!), at)
+        return found
     }
 }
 

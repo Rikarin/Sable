@@ -265,6 +265,12 @@ public struct JsonWebEncryption {
     /// The plaintext, decrypted with the key by an algorithm and an
     /// encryption of those allowed: of the first recipient whose header
     /// names them and whose key it is. Throws if there is none.
+    ///
+    /// What the JWE asks for is held to a limit before it is done: a
+    /// recipient's PBES2 iterations to `JweAlgorithm.maximumIterations`,
+    /// those of its recipients together to four times that, and content
+    /// that is compressed to `maximumDecompressedByteCount`, once it is
+    /// known to be authentic.
     public fn decrypt(with key: JsonWebKey, algorithms: JweAlgorithm[:], encryptions: JweEncryption[:]) throws(JoseError) -> U8[] {
         return try decrypt(with: JsonWebKeySet([key]), algorithms: algorithms, encryptions: encryptions, choosing: false)
     }
@@ -276,6 +282,7 @@ public struct JsonWebEncryption {
     }
 
     fn decrypt(with keys: JsonWebKeySet, algorithms: JweAlgorithm[:], encryptions: JweEncryption[:], choosing: Bool) throws(JoseError) -> U8[] {
+        try checkIterations(keys, algorithms, choosing: choosing)
         var refused: JoseError? = none
         for recipient in recipients {
             let header = try self.header(of: recipient)
@@ -320,6 +327,28 @@ public struct JsonWebEncryption {
         }
 
         throw refused ?? .DecryptionFailed
+    }
+
+    /// Throws if the recipients there is a key for ask for more PBES2
+    /// iterations together than they may, before any is done.
+    fn checkIterations(_ keys: JsonWebKeySet, _ algorithms: JweAlgorithm[:], choosing: Bool) throws(JoseError) {
+        var iterations = 0
+        for recipient in recipients {
+            let header = try self.header(of: recipient)
+            guard let algorithm = JweAlgorithm.named(header.algorithm ?? ""), algorithm.isPbes2, algorithms.contains(algorithm), let given = header["p2c"] else {
+                continue
+            }
+
+            if choosing && keys.candidates(header).isEmpty {
+                continue
+            }
+
+            // A count that may not be is refused where it is used.
+            iterations += (try? algorithm.iterations(given)) ?? 0
+            if iterations > JweAlgorithm.maximumTotalIterations {
+                throw .Unsupported(reason: "a JWE whose recipients ask for more than \(JweAlgorithm.maximumTotalIterations) PBES2 iterations together")
+            }
+        }
     }
 
     static fn decompressed(_ plaintext: U8[], _ header: JoseHeader) throws(JoseError) -> U8[] {

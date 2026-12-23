@@ -67,8 +67,8 @@ struct Resuming {
 /// A stream of the client's, written whole, if it can open one.
 fn sendEarly(_ engine: inout QuicEngine, _ bytes: U8[:]) {
     if let id = try? engine.openStream(bidirectional: false) {
-        _ = try? engine.write(id ?? 0, bytes)
-        _ = try? engine.finish(id ?? 0)
+        _ = try? engine.write(id, bytes)
+        _ = try? engine.finish(id)
     }
 }
 
@@ -79,6 +79,66 @@ fn readFirst(_ server: inout QuicEngine) -> U8[]? {
     }
 
     return try? server.read(id, upTo: 100_000)
+}
+
+/// The bytes of each kind of packet the client's trace says it sent.
+@immutable
+final class SentBytes: QuicQlogSink {
+    let early: Mutex<Int> = Mutex(0)
+    let late: Mutex<Int> = Mutex(0)
+
+    init() { }
+
+    fn write(_ record: String, connection id: String) {
+        guard record.contains("packet_sent"), let part = record.split(separator: '}').first(where: { $0.contains("\"raw\":{\"length\":") }), let size = try? Int.parse(part.split(separator: ':').last!) else {
+            return
+        }
+
+        if record.contains("\"0RTT\"") {
+            early.withLock { $0 += size }
+        } else if record.contains("\"1RTT\"") {
+            late.withLock { $0 += size }
+        }
+    }
+}
+
+// The interop runner's zerortt case: 39 requests of 257 bytes, most of them
+// in 0-RTT packets, as many as the first congestion window lets go, and no
+// more than 5000 bytes in 1-RTT ones.
+@test
+fn requestsAsManyAsTheWindowHoldsGoEarly() throws {
+    let resuming = Resuming()
+    require(resuming.ticket())
+    let sent = SentBytes()
+    var options = resuming.client()
+    options.connection.qlog = sent
+    options.connection.maxUdpPayloadSize = 1200
+    var pair = QuicPair(clientOptions: options, serverOptions: resuming.server(), prepare: { client in
+        for _ in 0..<39 {
+            if let id = try? client.openStream(bidirectional: true) {
+                _ = try? client.write(id, pattern(257))
+                _ = try? client.finish(id)
+            }
+        }
+    })
+
+    var streams: Int[] = []
+    var taken = 0
+    require(pair.run { pair in
+        while let id = pair.server.acceptStream() {
+            streams.append(id)
+        }
+
+        for id in streams {
+            taken += (try? pair.server.read(id, upTo: 1000))?.count ?? 0
+        }
+
+        return taken == 39 * 257
+    })
+
+    pair.advance(.seconds(1))
+    let (early, late) = (sent.early.withLock { $0 }, sent.late.withLock { $0 })
+    expect(pair.client.isEarlyDataAccepted && early > 39 * 257 / 2 && late <= 5000, "\(early) and \(late)")
 }
 
 @test
@@ -250,6 +310,42 @@ fn overLoopbackAResumedConnectionSendsEarlyData() async throws {
 
     expect(await server.value == [false, true])
     listener.close()
+}
+
+// "localhost" is ::1 too on most systems, tried first, where nobody listens:
+// early data offered there must not be taken for a connection.
+@test
+fn overLoopbackAHostOfSeveralAddressesIsReachedWhereOneOfThemIsSilent() async throws {
+    let resuming = Resuming()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: resuming.server())
+    let server = Task.spawn {
+        while let connection = try? await listener.accept() {
+            let stream = try! await connection.acceptStream()
+            try! await stream.write(try! await stream.readAll())
+            stream.finishWriting()
+        }
+    }
+
+    for _ in 0..<2 {
+        let connection = try await QuicConnection.connect(host: "localhost", port: listener.localAddress.port, options: resuming.client())
+        let stream = try await connection.openStream(bidirectional: true)
+        try await stream.write(pattern(2000))
+        stream.finishWriting()
+        expect(try await stream.readAll() == pattern(2000))
+        // What may not go early waits for the handshake, which is over.
+        try await connection.waitForHandshake()
+        expect(connection.remoteAddress == listener.localAddress)
+        var turns = 0
+        while resuming.sessions.count(host: "localhost") == 0 && turns < 10_000 {
+            await Task.yield()
+            turns += 1
+        }
+
+        await connection.close(errorCode: 0)
+    }
+
+    listener.close()
+    await server.value
 }
 
 /// X25519MLKEM768's ClientHello, the default, takes two datagrams: the early

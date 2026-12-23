@@ -1,0 +1,141 @@
+module Compiler.Symbols
+
+import Compiler.Syntax
+import Sable.Concurrency
+import Sable.Syntax
+
+/// How far a step of the compiler's has got, for what shows it while it
+/// goes: how many of the things it goes through (files, bodies, functions)
+/// it is done with, and what it is on. Written by the threads that do the
+/// work and read by the one that shows it, so that work pays for a counter
+/// and no more.
+@immutable
+public final class WorkMeter {
+    let finished: Atomic<Int>
+    let doing: Mutex<String>
+
+    /// Told of each thing as it is begun ('sable build -vv').
+    let each: @Sendable (String) -> Void
+
+    public init(each: @escaping @Sendable (String) -> Void = { _ in }) {
+        finished = Atomic(0)
+        doing = Mutex("")
+        self.each = each
+    }
+
+    /// Something begun, by its name.
+    public fn begins(_ name: String) {
+        doing.withLock { $0 = name }
+        each(name)
+    }
+
+    /// So many more done with.
+    public fn ends(_ count: Int = 1) {
+        finished.add(count)
+    }
+
+    /// How many are done with.
+    public var done: Int => finished.load()
+
+    /// What was begun last: "" before anything was.
+    public var on: String => doing.withLock { $0 }
+}
+
+extension Compilation {
+    /// How many bodies checking the files binds, each once: a function's,
+    /// an initialiser's, an accessor's, an entry file's top-level code. What
+    /// 'meter' counts to; those kept ('keepsBody') are not among them. Reads
+    /// the files' members, not what is in their bodies.
+    public fn bodyCount(_ trees: SourceFile[]) -> Int {
+        var count = 0
+        for tree in trees {
+            guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+                continue
+            }
+
+            var topLevel = false
+            for member in unit.members {
+                if TopLevelStatementSyntax.cast(member.node) != none {
+                    topLevel = true
+                } else {
+                    count += bodyCount(member.node)
+                }
+            }
+
+            if topLevel && topLevelMain(of: unit.node) != none && keepsBody?(unit.node) != true {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    fn bodyCount(_ member: SyntaxNode) -> Int {
+        let (block, expression) = SemanticModel.bodiesOf(member)
+        if block != none || expression != none {
+            return keepsBody?(member) == true ? 0 : 1
+        }
+
+        if let field = FieldDeclarationSyntax.cast(member) {
+            return bodyCount(field.accessors)
+        }
+
+        if let declaration = SubscriptDeclarationSyntax.cast(member) {
+            return bodyCount(declaration.accessors)
+        }
+
+        if let type = StructDeclarationSyntax.cast(member) {
+            return bodyCount(all: type.members)
+        }
+
+        if let type = ClassDeclarationSyntax.cast(member) {
+            return bodyCount(all: type.members)
+        }
+
+        if let type = ActorDeclarationSyntax.cast(member) {
+            return bodyCount(all: type.members)
+        }
+
+        if let type = ProtocolDeclarationSyntax.cast(member) {
+            return bodyCount(all: type.members)
+        }
+
+        if let type = UnionDeclarationSyntax.cast(member) {
+            return bodyCount(all: type.members)
+        }
+
+        if let type = EnumDeclarationSyntax.cast(member) {
+            return bodyCount(all: type.members)
+        }
+
+        if let type = ExtensionDeclarationSyntax.cast(member) {
+            return bodyCount(all: type.members)
+        }
+
+        return 0
+    }
+
+    fn bodyCount<Member: SyntaxView>(all members: SyntaxList<Member>) -> Int {
+        var count = 0
+        for member in members {
+            count += bodyCount(member.node)
+        }
+
+        return count
+    }
+
+    fn bodyCount(_ list: AccessorListSyntax?) -> Int {
+        guard let list = list else {
+            return 0
+        }
+
+        var count = 0
+        for accessor in list.accessors {
+            if (accessor.body != none || accessor.expressionBody != none) && keepsBody?(accessor.node) != true {
+                count += 1
+            }
+        }
+
+        return count
+    }
+}

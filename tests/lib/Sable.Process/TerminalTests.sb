@@ -1,0 +1,284 @@
+module TerminalTests
+
+// A program started in a pseudoterminal (Command.terminal), from
+// Sable.Process, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Process
+// The program is this one, run again in a terminal the runtime made
+// (Runtime.ptyOpen), which the test types at and reads.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Interop
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+/// A pseudoterminal of the test's own, 80 columns by 24 rows.
+final class Pseudoterminal: Fixture {
+    let pty: Int
+    var bytes: U8[] = []
+
+    init() {
+        pty = Runtime.ptyOpen()
+        _ = Runtime.ptyCall(pty, 3, (80 << 32) | 24)
+    }
+
+    var handle: Int => Runtime.ptyCall(pty, 5, 0)
+
+    var output: String => .fromUtf8Lossy(bytes)
+
+    // Until the text is written there, however long the machine takes, in a
+    // bounded number of tries.
+    fn waitFor(_ text: String) -> Bool {
+        var quiet = 0
+        while !output.contains(text) {
+            let byte = Runtime.ptyCall(pty, 1, 100)
+            if byte >= 0 {
+                bytes.append(U8(byte))
+                // A console asks what terminal shows it, and waits to be told.
+                if output.hasSuffix("\u{1B}[c") {
+                    type("\u{1B}[?1;0c")
+                }
+            } else if byte == -1 || quiet == 200 {
+                return false
+            } else {
+                quiet += 1
+            }
+        }
+
+        return true
+    }
+
+    // How the program ended, all it writes read until then: on macOS it
+    // waits for that as it ends.
+    async fn ended(_ child: Child) throws -> ExitStatus {
+        while child.tryWait() == none {
+            let byte = Runtime.ptyCall(pty, 1, 100)
+            if byte >= 0 {
+                bytes.append(U8(byte))
+            } else if byte == -1 {
+                break
+            }
+        }
+
+        return try await child.wait()
+    }
+
+    fn type(_ text: String) {
+        for byte in text.utf8 {
+            _ = Runtime.ptyCall(pty, 2, Int(byte))
+        }
+    }
+
+    fn resize(columns: Int, rows: Int) {
+        _ = Runtime.ptyCall(pty, 3, (columns << 32) | rows)
+    }
+
+    async fn tearDown() {
+        _ = Runtime.ptyCall(pty, 0, 0)
+    }
+}
+
+fn noPseudoterminal() -> Bool {
+    if Runtime.executablePath().isEmpty {
+        return true
+    }
+
+    let pty = Runtime.ptyOpen()
+    if pty == 0 {
+        return true
+    }
+
+    _ = Runtime.ptyCall(pty, 0, 0)
+    return false
+}
+
+// Whether this is a test run again as the program in the terminal.
+fn isTheProgram() -> Bool {
+    return Runtime.environment("SABLE_TEST_IN_TERMINAL") != none
+}
+
+#if os(windows)
+@extern("c", "SetConsoleCtrlHandler")
+unsafe fn setCtrlHandler(_ routine: Int, _ add: CInt) -> CInt
+#endif
+
+// A program started in a process group of its own on Windows, as a runner
+// may be, is told of no Ctrl+C, and hands that on to those it starts.
+fn hearCtrlC() {
+    #if os(windows)
+    unsafe {
+        require(setCtrlHandler(0, 0) != 0)
+    }
+    #endif
+}
+
+fn again(_ test: String) -> Command {
+    return Command(Runtime.executablePath()).arguments(["--run-test", "TerminalTests." + test]).environment("SABLE_TEST_IN_TERMINAL", "1")
+}
+
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none on WASI, in the interpreter, or before Windows 10 1809"))
+fn aProgramReadsAndWritesTheTerminalItIsStartedIn(terminal: Pseudoterminal) async throws {
+    if isTheProgram() {
+        require(Console.isInputTerminal && Console.isOutputTerminal && Console.isErrorTerminal)
+        Console.write("name? ")
+        Console.flush()
+        let name = Console.readLine() ?? "none"
+        Console.writeErrorLine("hello \(name) of \(Console.size!.columns) columns")
+        Runtime.exit(7)
+    }
+
+    let child = try again("aProgramReadsAndWritesTheTerminalItIsStartedIn").terminal(terminal.handle).spawn()
+    expect(terminal.waitFor("name? "), terminal.output)
+    terminal.type("ada\r")
+    expect(terminal.waitFor("hello ada of 80 columns"), terminal.output)
+    expect((try await terminal.ended(child)).code == 7)
+    expect(child.stdin == none && child.stdout == none && child.stderr == none)
+}
+
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none on WASI, in the interpreter, or before Windows 10 1809"))
+fn aStreamSaidToBeSomethingElseIsThat(terminal: Pseudoterminal) async throws {
+    if isTheProgram() {
+        print("\(Console.isInputTerminal) \(Console.isOutputTerminal) \(Console.isErrorTerminal)")
+        Runtime.exit(0)
+    }
+
+    let command = again("aStreamSaidToBeSomethingElseIsThat")
+    let kept = try await command.terminal(terminal.handle).output()
+    expect(kept.output.trimmed() == "true false false", "\(kept)")
+    // Another terminal: macOS ends one with the program that led it.
+    let other = Pseudoterminal()
+    let given = try await command.terminal(other.handle).output(input: "")
+    await other.tearDown()
+    expect(given.output.trimmed() == "false false false", "\(given)")
+}
+
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none on WASI, in the interpreter, or before Windows 10 1809"))
+fn ctrlCTypedInterruptsIt(terminal: Pseudoterminal) async throws {
+    if isTheProgram() {
+        hearCtrlC()
+        // Caught once, and not again: the sequence is let go.
+        do {
+            let signals = try Console.interrupts()
+            Console.writeLine("waiting")
+            Console.flush()
+            var iterator = signals.makeAsyncIterator()
+            require(await iterator.next()! == Signal.Interrupt)
+        }
+
+        Console.writeLine("interrupted")
+        Console.flush()
+        try await Task.sleep(for: .seconds(60))
+        Runtime.exit(0)
+    }
+
+    let child = try again("ctrlCTypedInterruptsIt").terminal(terminal.handle).spawn()
+    expect(terminal.waitFor("waiting"), terminal.output)
+    terminal.type("\u{3}")
+    expect(terminal.waitFor("interrupted"), terminal.output)
+    terminal.type("\u{3}")
+    let status = try await terminal.ended(child)
+    expect(!status.success, status.description())
+    #if !os(windows)
+    expect(status.signal == Signal.Interrupt, status.description())
+    #endif
+}
+
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none on WASI, in the interpreter, or before Windows 10 1809"))
+fn aResizeReachesIt(terminal: Pseudoterminal) async throws {
+    if isTheProgram() {
+        #if os(windows)
+        // No signal says it here: the console's size does, soon.
+        Console.writeLine("waiting")
+        Console.flush()
+        var tries = 0
+        while Console.size!.columns == 80 && tries < 10_000 {
+            try await Task.sleep(for: .milliseconds(1))
+            tries += 1
+        }
+        #else
+        let resizes = try Console.resizes()
+        Console.writeLine("waiting")
+        Console.flush()
+        var iterator = resizes.makeAsyncIterator()
+        _ = await iterator.next()
+        #endif
+        Console.writeLine("now \(Console.size!.columns) by \(Console.size!.rows)")
+        Runtime.exit(0)
+    }
+
+    let child = try again("aResizeReachesIt").terminal(terminal.handle).spawn()
+    expect(terminal.waitFor("waiting"), terminal.output)
+    terminal.resize(columns: 100, rows: 30)
+    expect(terminal.waitFor("now 100 by 30"), terminal.output)
+    expect((try await terminal.ended(child)).success)
+}
+
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none on WASI, in the interpreter, or before Windows 10 1809"))
+fn itIsEndedAsAnyChildIs(terminal: Pseudoterminal) async throws {
+    if isTheProgram() {
+        Console.writeLine("waiting")
+        Console.flush()
+        try await Task.sleep(for: .seconds(60))
+        Runtime.exit(0)
+    }
+
+    let child = try again("itIsEndedAsAnyChildIs").terminal(terminal.handle).spawn()
+    expect(terminal.waitFor("waiting"), terminal.output)
+    expect(child.tryWait() == none)
+    // It leads a group, as the terminal's session.
+    expect(try child.signalGroup(.Terminate))
+    let status = try await terminal.ended(child)
+    expect(!status.success, status.description())
+    expect(child.tryWait() == status)
+}
+
+#if os(windows)
+
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none in the interpreter, or before Windows 10 1809"))
+fn aProgramInTheTerminalIsGivenItsCommandLineAsItIs(terminal: Pseudoterminal) async throws {
+    let child = try Command("cmd.exe").arguments(["/D", "/S", "/C"]).rawArgument("\"echo \"a b\"\"").terminal(terminal.handle).spawn()
+    expect(terminal.waitFor("\"a b\""), terminal.output)
+    expect(!terminal.output.contains("\\\""), terminal.output)
+    expect((try await child.wait()).success)
+}
+
+#endif
+
+@test
+fn whatSaysOtherwiseThanATerminalIsRefused() {
+    let command = Command("surely-no-such-program").terminal(5)
+    expectThrows(saying: "no program could be started in the terminal: it is to be detached, with no terminal") { _ = try command.detached().spawn() }
+    expectThrows(saying: "no program could be started in the terminal: it is to be in a process group, and leads the terminal's session") {
+        _ = try command.processGroup(0).spawn()
+    }
+    expectThrows(saying: "no program could be started in the terminal: it is to have no window, and the terminal is its") { _ = try command.noWindow().spawn() }
+    expectThrows(saying: "no program could be started in the terminal: it is to run as an account logged on by a password, which starts in no terminal") {
+        _ = try command.user("ada", password: "x").spawn()
+    }
+    expectThrows(saying: "no program could be started in the terminal: -1 is none") { _ = try command.terminal(-1).spawn() }
+}
+
+#if !os(windows) && !os(wasi)
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none in the interpreter"))
+fn whatIsNoTerminalOrAnotherSessionsIsRefused(terminal: Pseudoterminal) async throws {
+    let file = try File.open("/dev/null", options: .writing)
+    var open = 0
+    unsafe {
+        open = try file.systemHandle()
+    }
+
+    // No terminal, with streams of it and with none.
+    let refused = expectThrows(ProcessError.self) { _ = try Command("true").terminal(open).spawn() }
+    expect(refused!.description().hasSuffix("is no terminal this program has open"), refused!.description())
+    file.close()
+
+    let first = try Command("sleep").argument("60").terminal(terminal.handle).spawn()
+    expectThrows(saying: "no program could be started in the terminal: another session has it already") {
+        _ = try Command("true").terminal(terminal.handle).stdin(.Null).stdout(.Null).stderr(.Null).spawn()
+    }
+    first.kill()
+    _ = try await first.wait()
+}
+#endif

@@ -14,7 +14,9 @@ import Sable.Time
 /// (the SamplingManager's GetSamplingStrategy, `init(serviceName:channel:)`)
 /// — and samples as it says: a share of traces (probabilistic), so many
 /// traces a second (rate limiting), or each operation (span name) its own
-/// share, the rest the default's with a lower bound of traces a second.
+/// share, the rest the default's, each with a lower bound of so many
+/// traces a second of its own, those of its share counted, so that a busy operation takes nothing from a
+/// rare one (the first 2000 operations; those after them share one).
 /// Until it is first told, the initial sampler decides. OpenTelemetry's
 /// JaegerRemoteSampler (OTEL_TRACES_SAMPLER=jaeger_remote, whose endpoint
 /// is taken as the HTTP one).
@@ -37,12 +39,12 @@ public final class JaegerRemoteSampler: Sampler {
     /// http://localhost:5778/sampling unless given.
     public let endpoint: String
 
-    /// How often they are asked for.
+    /// How often they are asked for: a millisecond at least.
     public let pollingInterval: Duration
 
     let source: JaegerSource
     let strategy: Mutex<JaegerStrategy>
-    let now: () -> Int
+    let now: @Sendable () -> Int
 
     /// A sampler of the service, asking the endpoint every interval once
     /// `start`ed, through the pipeline; the initial sampler deciding until
@@ -55,7 +57,7 @@ public final class JaegerRemoteSampler: Sampler {
     ) {
         self.serviceName = serviceName
         self.endpoint = endpoint
-        self.pollingInterval = pollingInterval
+        self.pollingInterval = pollingInterval < .milliseconds(1) ? .milliseconds(1) : pollingInterval
         self.now = now
         source = .Http(HttpClient(pipeline, timeout: .seconds(10)))
         strategy = Mutex(.Initial(initialSampler))
@@ -77,7 +79,7 @@ public final class JaegerRemoteSampler: Sampler {
     ) {
         self.serviceName = serviceName
         endpoint = channel.address.href
-        self.pollingInterval = pollingInterval
+        self.pollingInterval = pollingInterval < .milliseconds(1) ? .milliseconds(1) : pollingInterval
         self.now = now
         source = .Grpc(OtlpProto.SamplingManagerClient(channel, options: GrpcCallOptions(timeout: .seconds(10))))
         strategy = Mutex(.Initial(initialSampler))
@@ -98,10 +100,13 @@ public final class JaegerRemoteSampler: Sampler {
             case .PerOperation(let operations, let fallback, let lowerBound) => {
                 let sampler = operations[name] ?? fallback
                 if sampler.shouldSample(traceId: traceId, parent: parent, name: name, kind: kind) == .RecordAndSample {
+                    // A credit of its bound with it, as Jaeger's samplers
+                    // take: the bound is a least, not one more.
+                    _ = lowerBound.take(name, now())
                     return .RecordAndSample
                 }
 
-                return lowerBound.take(now()) ? .RecordAndSample : .Drop
+                return lowerBound.take(name, now()) ? .RecordAndSample : .Drop
             }
         }
     }
@@ -157,7 +162,7 @@ public final class JaegerRemoteSampler: Sampler {
                     return false
                 }
 
-                strategy.withLock { $0 = parsed }
+                take(parsed)
                 return true
             }
         }
@@ -178,8 +183,25 @@ public final class JaegerRemoteSampler: Sampler {
             return false
         }
 
-        strategy.withLock { $0 = parsed }
+        take(parsed)
         return true
+    }
+
+    // The strategy in place of the last one. A lower bound that is as it was
+    // goes on: anew at each poll, every operation would have a trace more.
+    fn take(_ told: JaegerStrategy) {
+        strategy.withLock { held in
+            if case .PerOperation(let operations, let fallback, let lowerBound) = told {
+                if case .PerOperation(_, _, let last) = held {
+                    if last.perSecond == lowerBound.perSecond {
+                        held = .PerOperation(operations, fallback, last)
+                        return
+                    }
+                }
+            }
+
+            held = told
+        }
     }
 
     /// The task that polls every interval until cancelled.
@@ -222,7 +244,7 @@ public final class JaegerRemoteSampler: Sampler {
                 }
             }
 
-            return .PerOperation(each, fallback, JaegerRateLimiter(lowerBound, time))
+            return .PerOperation(each, fallback, JaegerLowerBound(lowerBound, time))
         }
 
         if let probabilistic = Sable.Serialize.Json.field(root, "probabilisticSampling") {
@@ -262,7 +284,7 @@ extension JaegerRemoteSampler {
                 }
             }
 
-            return .PerOperation(each, TraceIdRatioSampler(operations.defaultSamplingProbability), JaegerRateLimiter(operations.defaultLowerBoundTracesPerSecond, time))
+            return .PerOperation(each, TraceIdRatioSampler(operations.defaultSamplingProbability), JaegerLowerBound(operations.defaultLowerBoundTracesPerSecond, time))
         }
 
         if response.strategyType == .rateLimiting {
@@ -292,7 +314,46 @@ union JaegerStrategy: Sendable {
     Initial(any Sampler)
     Ratio(TraceIdRatioSampler)
     Limited(JaegerRateLimiter)
-    PerOperation([String: TraceIdRatioSampler], TraceIdRatioSampler, JaegerRateLimiter)
+    PerOperation([String: TraceIdRatioSampler], TraceIdRatioSampler, JaegerLowerBound)
+}
+
+// The lower bound of each operation, a limiter of its own made at its first
+// span. Names are the program's, and may be without end: those after the
+// first 2000 (Jaeger's own default) share one.
+@immutable
+final class JaegerLowerBound: Sendable {
+    static let maxOperations: Int = 2000
+
+    let perSecond: F64
+    let others: JaegerRateLimiter
+    let limiters: Mutex<[String: JaegerRateLimiter]> = Mutex([:])
+
+    init(_ perSecond: F64, _ time: Int) {
+        others = JaegerRateLimiter(perSecond, time)
+        self.perSecond = others.perSecond
+    }
+
+    fn take(_ operation: String, _ time: Int) -> Bool {
+        if perSecond <= 0.0 {
+            return false
+        }
+
+        let limiter = limiters.withLock { held in
+            if let own = held[operation] {
+                return own
+            }
+
+            if held.count >= JaegerLowerBound.maxOperations {
+                return others
+            }
+
+            let made = JaegerRateLimiter(perSecond, time)
+            held[operation] = made
+            return made
+        }
+
+        return limiter.take(time)
+    }
 }
 
 // So many a second, as a bucket of that many credits filled as time
@@ -302,7 +363,9 @@ final class JaegerRateLimiter: Sendable {
     let perSecond: F64
     let state: Mutex<(F64, Int)>
 
-    init(_ perSecond: F64, _ time: Int) {
+    init(_ given: F64, _ time: Int) {
+        // NaN, which protobuf's doubles may be, is not above 0: none.
+        let perSecond = given > 0.0 ? given : 0.0
         self.perSecond = perSecond
         let full = perSecond < 1.0 ? 1.0 : perSecond
         state = Mutex((perSecond > 0.0 ? full : 0.0, time))

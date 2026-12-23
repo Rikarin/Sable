@@ -11,6 +11,9 @@ import Sable.Text
 /// let name = DistinguishedName([NameAttribute(.countryName, "CH"), NameAttribute(.organizationName, "Example, Ltd")])
 /// assert("\(name)" == "O=Example\\, Ltd,C=CH")
 /// assert(name == DistinguishedName([NameAttribute(.countryName, "ch"), NameAttribute(.organizationName, "example,  ltd")]))
+///
+/// // From text, the narrowest part first, as it is written.
+/// assert(try! DistinguishedName.parse("O=Example\\, Ltd,C=CH") == name)
 /// ```
 public struct DistinguishedName: Hashable, Formattable, Debug, Sendable {
     /// The parts. Those of one set are nearly always alone in it.
@@ -29,18 +32,17 @@ public struct DistinguishedName: Hashable, Formattable, Debug, Sendable {
             parts.append([attribute])
         }
 
+        self.init(parts: parts)
+    }
+
+    /// The name of these sets of parts, the widest first; none is empty.
+    init(parts: NameAttribute[][]) {
         let writer = AsnWriter(rules: .Der)
         do {
             try writer.beginSequence()
             for part in parts {
                 try writer.beginSetOf()
-                for attribute in part {
-                    try writer.beginSequence()
-                    try writer.writeObjectIdentifier(attribute.type)
-                    try writer.writeEncoded(attribute.encoded)
-                    try writer.endSequence()
-                }
-
+                try DistinguishedName.writePart(part, writer)
                 try writer.endSetOf()
             }
 
@@ -71,26 +73,40 @@ public struct DistinguishedName: Hashable, Formattable, Debug, Sendable {
         var parts: NameAttribute[][] = []
         while !sets.isAtEnd {
             var group = try sets.readSetOf()
-            var part: NameAttribute[] = []
-            while !group.isAtEnd {
-                var pair = try group.readSequence()
-                let type = try pair.readObjectIdentifier()
-                let encoded = try pair.peekEncoded()
-                let text = try DistinguishedName.readText(&pair)
-                try pair.finish()
-                part.append(NameAttribute(type, encoded: encoded, text: text))
-            }
-
-            if part.isEmpty {
-                throw .Malformed(at: sets.position, reason: "a part of a name with nothing in it")
-            }
-
-            parts.append(part)
+            parts.append(try DistinguishedName.readPart(&group))
         }
 
         self.parts = parts
         self.der = der.toArray()
         key = DistinguishedName.key(parts)
+    }
+
+    /// What is in the set of one part: one attribute or more.
+    static fn readPart(_ group: inout AsnReader) throws(AsnError) -> NameAttribute[] {
+        var part: NameAttribute[] = []
+        while !group.isAtEnd {
+            var pair = try group.readSequence()
+            let type = try pair.readObjectIdentifier()
+            let encoded = try pair.peekEncoded()
+            let text = try DistinguishedName.readText(&pair)
+            try pair.finish()
+            part.append(NameAttribute(type, encoded: encoded, text: text))
+        }
+
+        if part.isEmpty {
+            throw .Malformed(at: group.position, reason: "a part of a name with nothing in it")
+        }
+
+        return part
+    }
+
+    static fn writePart(_ part: NameAttribute[:], _ writer: AsnWriter) throws(AsnError) {
+        for attribute in part {
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(attribute.type)
+            try writer.writeEncoded(attribute.encoded)
+            try writer.endSequence()
+        }
     }
 
     /// The kinds of string a name's text may be of.
@@ -228,28 +244,46 @@ public struct DistinguishedName: Hashable, Formattable, Debug, Sendable {
     static fn written(_ attribute: NameAttribute) -> String {
         var letters = "\(attribute.type)"
         var known = false
-        var i = 0
-        while i < nameTypes.count {
-            if nameTypes[i] == attribute.type {
-                letters = nameLetters[i]
+        var at = 0
+        while at < nameTypes.count {
+            if nameTypes[at] == attribute.type {
+                letters = nameLetters[at]
                 known = true
             }
 
-            i += 1
+            at += 1
         }
 
         guard let text = attribute.text, known else {
             return letters + "=#" + Hex.encode(attribute.encoded)
         }
 
-        var escaped = ""
-        var first = true
-        for c in text {
-            let special = c == ',' || c == '+' || c == '"' || c == '\\' || c == '<' || c == '>' || c == ';' || (first && (c == '#' || c == ' '))
-            escaped += special ? "\\\(c)" : "\(c)"
-            first = false
+        // By its bytes: a mark after a comma makes one character of the two,
+        // which is not a comma.
+        let bytes = text.utf8Bytes()
+        var escaped: U8[] = []
+        var i = 0
+        while i < bytes.count {
+            let c = bytes[i]
+            if c < 0x20 || c == 0x7F {
+                escaped.append(0x5C)
+                escaped.append(utf8: Hex.encode([c]))
+            } else {
+                let atEdge = i == 0 || i == bytes.count - 1
+                if DistinguishedName.special.contains(c) || (atEdge && c == 0x20) || (i == 0 && c == 0x23) {
+                    escaped.append(0x5C)
+                }
+
+                escaped.append(c)
+            }
+
+            i += 1
         }
 
-        return letters + "=" + escaped
+        return letters + "=" + String.fromUtf8Lossy(escaped)
     }
+
+    /// '"', '+', ',', ';', '<', '>' and '\', which a value has only after a
+    /// '\'.
+    static let special: U8[] = [0x22, 0x2B, 0x2C, 0x3B, 0x3C, 0x3E, 0x5C]
 }

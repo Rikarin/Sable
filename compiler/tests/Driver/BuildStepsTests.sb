@@ -1,0 +1,405 @@
+module Main
+
+// The record of what a build does (Driver/Build/BuildSteps.sb) and what it
+// is shown as (BuildStepText.sb): the counts, which never pass their total,
+// the lines of '-v', the objects of '--message-format json', which are those
+// docs/05 §5.1 has as its examples, and the bar. On a TestClock, 'tick'
+// called rather than by a thread. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.CommandLine
+import Sable.Concurrency
+import Sable.IO
+import Sable.Syntax
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+/// Steps that write into lists, on a clock of the test's.
+struct StepsHeard {
+    let clock: TestClock<Instant>
+    let steps: BuildSteps
+    let lines: Mutex<String[]>
+    let messages: Mutex<String[]>
+
+    init(detail: Bool = false) {
+        let clock = TestClock()
+        let lines: Mutex<String[]> = Mutex([])
+        let messages: Mutex<String[]> = Mutex([])
+        self.clock = clock
+        self.lines = lines
+        self.messages = messages
+        steps = BuildSteps(clock: clock, lines: true, detail: detail, messages: true, writeLine: { line in
+            lines.withLock { $0.append(line) }
+        }, writeMessage: { message in
+            messages.withLock { $0.append(message) }
+        })
+
+        steps.start()
+    }
+
+    /// The lines said since the last call.
+    fn takeLines() -> String[] {
+        return lines.withLock { held in
+            let taken = held
+            held = []
+            return taken
+        }
+    }
+
+    /// The messages said since the last call, of the type.
+    fn take(_ type: String) -> String[] {
+        return messages.withLock { held in
+            let taken = held
+            held = []
+            return taken.filter { $0.hasPrefix("{\"type\":\"\(type)\"") }
+        }
+    }
+}
+
+/// The member of a message, as a number; -1 for null.
+fn numberIn(_ message: String, _ name: String) -> Int {
+    guard let (_, rest) = message.splitOnce("\"\(name)\":") else {
+        fail("no '\(name)' in \(message)")
+        return -2
+    }
+
+    return rest.hasPrefix("null") ? -1 : String(rest.prefix(while: { $0.isAsciiDigit })).toInt() ?? -2
+}
+
+/// Whether docs/05 has the line as an example.
+fn isInTheDocs(_ line: String) throws -> Bool {
+    let text = try File.read("docs/05-toolchain.md")
+    return text.lines().contains { String($0) == line }
+}
+
+// ---- The counts (#1415) ----------------------------------------------------
+
+@test
+async fn doneNeverPassesTheTotalAndMeetsItOnce() {
+    let heard = StepsHeard()
+    heard.steps.expect(2)
+    let plan = heard.steps.program()
+    plan.add(3)
+    plan.step()
+
+    // Two units, one of many objects: each a step, done as its last object
+    // is.
+    let pool = CodegenPool(none, plan)
+    for (name, count) in [("lib a", 40), ("bin a", 3)] {
+        let step = heard.steps.begin(.Codegen, of: "a", unit: name, counts: "objects", total: count, threads: 2, jobs: 2)
+        let objects = UnitObjects(step, count, plan)
+        for i in 0..<count {
+            pool.start("\(name) \(i)", objects, library: false) { NativeBuildResult(true, "") }
+        }
+    }
+
+    expect(pool.finish() == none)
+    plan.step()
+    plan.close()
+    let second = heard.steps.program()
+    second.close()
+
+    var last = 0
+    var full = 0
+    for message in heard.take("progress") {
+        let done = numberIn(message, "done")
+        let total = numberIn(message, "total")
+        expect(done >= last, message)
+        if total >= 0 {
+            expect(done <= total, message)
+            full += done == total ? 1 : 0
+        }
+
+        last = done
+    }
+
+    // The checking, two units, the link, and the program with nothing to do.
+    expect(last == 5)
+    expect(full == 1)
+}
+
+@test
+fn aPlanCountsNoMoreThanItHas() {
+    let heard = StepsHeard()
+    let plan = heard.steps.program()
+    plan.add(1)
+    for _ in 0..<5 {
+        plan.step()
+    }
+
+    plan.close()
+    plan.close()
+    let said = heard.take("progress")
+    expect(numberIn(said[said.count - 1], "done") == 2)
+    expect(numberIn(said[said.count - 1], "total") == 2)
+}
+
+@test
+fn aBuildAfterAnotherCountsItsOwn() {
+    let heard = StepsHeard()
+    heard.steps.program().close()
+    heard.steps.finish()
+    _ = heard.take("progress")
+    // What a command does that is no build's says nothing.
+    heard.steps.begin(.Check, of: "app").end()
+    expect(heard.messages.withLock { $0.isEmpty })
+    heard.steps.start()
+    let plan = heard.steps.program()
+    plan.add(1)
+    plan.step()
+    let said = heard.take("progress")
+    expect(numberIn(said[said.count - 1], "done") == 1)
+    expect(numberIn(said[said.count - 1], "total") == 2)
+}
+
+// ---- The lines of '-v' (#1416) ---------------------------------------------
+
+@test
+async fn eachStepSaysAsItBeginsAndAsItEnds() {
+    let heard = StepsHeard()
+    heard.steps.of("app")
+    let parsing = heard.steps.begin(.Parse, counts: "files", total: 1)
+    await heard.clock.advance(by: .milliseconds(40))
+    parsing.end()
+    parsing.end()
+    let codegen = heard.steps.begin(.Codegen, of: "app", unit: "lib app-0.1.0", counts: "objects", total: 12, threads: 10, jobs: 10)
+    await heard.clock.advance(by: .milliseconds(4100))
+    codegen.work.ends(12)
+    codegen.end()
+    let archive = heard.steps.begin(.Archive, of: "sable-std", unit: "std")
+    await heard.clock.advance(by: .milliseconds(12_340))
+    archive.end()
+    let link = heard.steps.begin(.Link, unit: "bin app/app", counts: "objects", total: 1604)
+    link.end(bytes: 206 * 1024 * 1024)
+    expect(heard.takeLines() == [
+        "       parse app: 1 file …",
+        "       parse app: 1 file, 0.04 s",
+        "     codegen lib app-0.1.0: 12 objects on 10 of 10 threads …",
+        "     codegen lib app-0.1.0: 12 objects on 10 of 10 threads, 4.10 s",
+        "     archive sable-std library …",
+        "     archive sable-std library: 12.3 s",
+        "        link bin app/app: 1604 objects …",
+        "        link bin app/app: 1604 objects, 206.0 MB, 0.00 s",
+    ])
+}
+
+@test
+async fn aStepOfHalfAMinuteSaysWhatItIsStillOn() {
+    let heard = StepsHeard()
+    let step = heard.steps.begin(.Codegen, of: "app", unit: "lib app-0.1.0", counts: "objects", total: 64, threads: 1, jobs: 10)
+    step.work.begins("lib app-0.1.0 src/scene.sb")
+    step.work.ends(3)
+    _ = heard.takeLines()
+    await heard.clock.advance(by: .seconds(29))
+    heard.steps.tick()
+    expect(heard.takeLines().isEmpty)
+    await heard.clock.advance(by: .seconds(1))
+    heard.steps.tick()
+    heard.steps.tick()
+    expect(heard.takeLines() == ["             … still going after 30 s: codegen lib app-0.1.0, 3 of 64 objects, on lib app-0.1.0 src/scene.sb"])
+    await heard.clock.advance(by: .seconds(31))
+    heard.steps.tick()
+    expect(heard.takeLines().count == 1)
+}
+
+@test
+fn eachThingIsSaidWhereAskedFor() {
+    let heard = StepsHeard(detail: true)
+    let step = heard.steps.begin(.Check, of: "app", counts: "bodies", total: 2)
+    step.work.begins("Point.length")
+    expect(heard.takeLines() == ["       check app: 2 bodies …", "       check app: Point.length"])
+    expect(heard.take("step")[1] == "{\"type\":\"step\",\"step\":\"check\",\"id\":1,\"state\":\"on\",\"package\":\"app\",\"unit\":null,\"on\":\"Point.length\"}")
+}
+
+@test
+async fn aBuildThatStopsSaysWhatWasRunning() {
+    let heard = StepsHeard()
+    let step = heard.steps.begin(.Link, of: "app")
+    await heard.clock.advance(by: .seconds(2))
+    heard.steps.finish()
+    step.end()
+    expect(heard.takeLines() == ["        link app …", "        link app: stopped after 2.00 s"])
+}
+
+@test
+fn aLookIntoACacheSaysWhyItMissed() {
+    var lookup = CacheLookup(packageName: "sable-std", unit: "std", described: "sable-std 0.24.0 library dev", hit: true, key: "05d0691a05d0691a05d0691a05d0691a")
+    expect(BuildStepText.looked(lookup) == "       cache sable-std 0.24.0 library dev: hit")
+    lookup = CacheLookup(packageName: "sable-std", unit: "std", described: "sable-std 0.24.0 library dev", hit: false, key: "05d0691a05d0691a05d0691a05d0691a")
+    expect(BuildStepText.looked(lookup) == "       cache sable-std 0.24.0 library dev: miss (none like it is kept)")
+    lookup.against = "3494ec9b3494ec9b3494ec9b3494ec9b"
+    lookup.changed = [
+        KeyChange("conformances", was: "258e545a258e545a258e545a258e545a", now: "05d0691a05d0691a05d0691a05d0691a"),
+        KeyChange("dependency", name: "util", was: none, now: "3494ec9b3494ec9b3494ec9b3494ec9b"),
+        KeyChange("source", name: "src/old.sb", was: "3494ec9b3494ec9b3494ec9b3494ec9b", now: none),
+        KeyChange("optimise", was: "False", now: "True"),
+    ]
+    expect(BuildStepText.looked(lookup) == "       cache sable-std 0.24.0 library dev: miss (conformances 258e545a → 05d0691a, dependency util: new, source src/old.sb: gone, optimise False → True; against 3494ec9b)")
+    lookup.changed = []
+    lookup.reason = "what it made is no longer there"
+    expect(BuildStepText.looked(lookup) == "       cache sable-std 0.24.0 library dev: miss (what it made is no longer there; against 3494ec9b)")
+}
+
+// ---- The objects of '--message-format json' (#1418, #1416, #1354) ----------
+
+@test
+async fn theStepsObjectsAreTheDocsExamples() throws {
+    let heard = StepsHeard()
+    let step = heard.steps.begin(.Codegen, of: "app", unit: "lib app-0.1.0", counts: "objects", total: 12, threads: 10, jobs: 10)
+    step.work.begins("lib app-0.1.0 src/scene.sb")
+    step.work.ends(3)
+    await heard.clock.advance(by: .seconds(30))
+    heard.steps.tick()
+    step.work.ends(9)
+    await heard.clock.advance(by: .milliseconds(11_000))
+    step.end()
+    let said = heard.take("step")
+    expect(said.count == 3)
+    for line in said {
+        expect(try isInTheDocs(line), line)
+    }
+}
+
+@test
+fn theProgressIsTheDocsExample() throws {
+    let heard = StepsHeard()
+    heard.steps.of("app")
+    let plan = heard.steps.program()
+    plan.add(3)
+    let step = heard.steps.begin(.Check, counts: "bodies", total: 884)
+    let begun = heard.take("progress")
+    expect(numberIn(begun[begun.count - 1], "phaseDone") == 0)
+    step.work.ends(312)
+    heard.steps.tick()
+    let said = heard.take("progress")
+    expect(said.count == 1)
+    expect(try isInTheDocs(said[0]), said[0])
+}
+
+@test
+fn aCachesObjectsAreTheDocsExamples() throws {
+    let hit = CacheLookup(packageName: "app", unit: "lib app-0.1.0", described: "", hit: true, key: "05d0691a")
+    expect(try isInTheDocs(BuildStepText.message(hit)), BuildStepText.message(hit))
+    var miss = CacheLookup(packageName: "app", unit: "bin app/app", described: "", hit: false, key: "05d0691a")
+    miss.against = "3494ec9b"
+    miss.changed = [KeyChange("source", name: "src/main.sb", was: "258e545a", now: "582c18d3")]
+    expect(try isInTheDocs(BuildStepText.message(miss)), BuildStepText.message(miss))
+}
+
+@test
+fn theTimingsAreTheDocsExample() throws {
+    let timings = BuildTimings()
+    timings.add("parse", nanoseconds: 41_200_000, processor: 156_300_000, peak: 104_857_600)
+    timings.count("units compiled", by: 2)
+    var unit = UnitTimes(packageName: "app", unit: "lib app-0.1.0")
+    unit.steps = [(step: "sil", nanoseconds: 3_000_000), (step: "codegen", nanoseconds: 6_120_000)]
+    let message = timings.message([unit], peak: 209_715_200)
+    expect(try isInTheDocs(message), message)
+    let table = timings.table([unit], peak: 209_715_200)
+    expect(table[table.count - 1] == "                lib app-0.1.0                         9.1 ms  sil 3.0, codegen 6.1", table[table.count - 1])
+}
+
+// ---- The bar (#711) --------------------------------------------------------
+
+@test
+fn theBarSaysWhatIsDoneAndIsErasedAtTheEnd() {
+    let written = Mutex("")
+    let bars = Mutex(0)
+    let clock = TestClock()
+    let steps = BuildSteps(clock: clock, draws: true, startBar: { what in
+        bars.withLock { $0 += 1 }
+        let target = ProgressTarget(unicode: false, columns: { 80 }, write: { text in
+            written.withLock { $0 += text }
+        })
+
+        return ProgressBar(total: none, label: what, target: target, clock: clock)
+    })
+
+    steps.start()
+    let plan = steps.program()
+    // Nothing is drawn until there is something to do.
+    expect(bars.withLock { $0 } == 0)
+    plan.add(2)
+    let step = steps.begin(.Check, of: "app", counts: "bodies", total: 40)
+    step.work.ends(7)
+    steps.state.withLock { held in
+        expect(held.done == 0 && held.total == 3)
+        expect(BuildStepText.barMessage(held) == "checking 7/40")
+    }
+
+    step.end()
+    plan.step()
+    let codegen = steps.begin(.Codegen, of: "app", unit: "lib app-0.1.0", counts: "objects", total: 9, threads: 4, jobs: 4)
+    let lowering = steps.begin(.Sil, of: "app", unit: "bin app/app")
+    steps.state.withLock { held in
+        expect(BuildStepText.barMessage(held) == "bin app/app, codegen 4")
+    }
+
+    codegen.work.ends(7)
+    steps.state.withLock { held in
+        expect(BuildStepText.barMessage(held) == "bin app/app, codegen 2")
+    }
+
+    lowering.end()
+    codegen.end()
+    steps.finish()
+    expect(bars.withLock { $0 } == 1)
+    expect(steps.state.withLock { $0.bar == none })
+}
+
+// ---- What a check counts ---------------------------------------------------
+
+@test
+fn theBodiesCountedAreThoseChecked() {
+    let text = """
+        module App
+
+        struct Point {
+            var x: Int = 0
+            var twice: Int { get { return x * 2 } set { x = newValue / 2 } }
+            var half: Int => x / 2
+            init() { }
+            fn moved() -> Int => x + 1
+        }
+
+        protocol Shape {
+            fn area() -> Int
+        }
+
+        extension Point: Shape {
+            fn area() -> Int { return 0 }
+        }
+
+        fn helper() { }
+
+        fn main() { helper() }
+        """
+    let tree = SourceFile("app.sb", .parse(text, ParseOptions(targetOs: NativeTarget.host.os, targetArch: NativeTarget.host.arch)))
+    let compilation = Pipeline.compilationOf([tree])
+    let meter = WorkMeter()
+    compilation.meter = meter
+    _ = compilation.getAllDiagnosticsByFile(bodiesOf: { $0 === tree })
+    expect(meter.done == compilation.bodyCount([tree]), "\(meter.done) bound, \(compilation.bodyCount([tree])) counted")
+    expect(meter.done == 8, "\(meter.done)")
+}
+
+// ---- What a miss is explained by -------------------------------------------
+
+@test
+fn aKeysFieldsAreComparedByNameAndKeptInAFile() {
+    var before = KeyFields()
+    before.add("compiler", "0.24.0")
+    before.add("source", name: "a.sb", "1")
+    before.add("source", name: "b.sb", "2")
+    var now = KeyFields()
+    now.add("compiler", "0.24.0")
+    now.add("source", name: "a.sb", "3")
+    now.add("source", name: "c.sb", "4")
+    let changes = now.changes(from: .parse(before.text))
+    expect(changes.map { BuildStepText.change($0) } == ["source a.sb 1 → 3", "source c.sb: new", "source b.sb: gone"])
+}

@@ -6,6 +6,7 @@ module StaticFilesTests
 // written at the Unix epoch. Tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Web
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.IO.Compression
 import Sable.Net.Http
@@ -62,6 +63,24 @@ fn aFileIsServedWithItsTypeAndValidators() async throws {
 fn pathsThatAreNotServedGoOn(_ target: String) async {
     let app = files()
     expect((await get(app, target)).status == .notFound)
+}
+
+// What Windows opens a device or another file for is served nowhere, not
+// even where there is such a file.
+@test(arguments: ["NUL", "nul.css", "aux.css", "Com1.css", "lpt9.a.css", "COM\u{B9}.css", "con .css", "a.css.", "a.css ", "a\\b.css", "c:a.css", "a\tb.css", "a\u{1}.css"])
+fn aNameWindowsReadsOtherwiseIsNotServed(_ name: String) async {
+    var options = StaticFileOptions()
+    options.serveUnknownFileTypes = true
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(InMemoryFileSystem(["www/\(name)": "x", "www/com10.css": "x", "www/console.css": "x"]), root: "www", options: options))
+    var escaped = ""
+    for b in name.utf8 {
+        escaped += "%\(b:02x)"
+    }
+
+    expect((await get(app, "/" + escaped)).status == .notFound)
+    expect((await get(app, "/com10.css")).status == .ok)
+    expect((await get(app, "/console.css")).status == .ok)
 }
 
 @test
@@ -241,4 +260,167 @@ fn assetsTakeTheOptionsOfWhatIsServed() throws {
     expect(assets.url("LICENSE")!.hasPrefix("/LICENSE.") && assets.url(".well-known/a.txt")!.hasPrefix("/.well-known/a."))
     expect(assets.asset("noext/README")!.fingerprintedPath.hasPrefix("noext/README."))
     expect((try? StaticAssets.scan(files, root: "nowhere")) == none)
+}
+
+@test
+fn aDirectorysRedirectStaysOnThisHost() async throws {
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(InMemoryFileSystem(["root/evil.example/index.html": "x", "root/a b/č/index.html": "y"]), root: "root"))
+    for target in ["//evil.example", "///evil.example", "/evil.example"] {
+        expect((await get(app, target)).headers["Location"] == "/evil.example/", target)
+    }
+
+    expect((await get(app, "//evil.example?x=1")).headers["Location"] == "/evil.example/?x=1")
+    expect((await get(app, "/a%20b/č")).headers["Location"] == "/a%20b/%C4%8D/")
+}
+
+@test
+fn aListingsLinksGoToItsFiles() async throws {
+    let names = ["100%25.txt", "a#b.txt", "javascript:alert(1).txt", "what?.txt", "a&b \"c\".txt", "č.txt", "a+b.txt"]
+    let files = InMemoryFileSystem()
+    try files.createDirectory("root/d", recursive: true)
+    for name in names {
+        try files.write("root/d/" + name, name)
+    }
+
+    try files.createDirectory("root/d/e#f")
+    var options = StaticFileOptions()
+    options.directoryBrowsing = true
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: "root", options: options))
+    let page = try await (await get(app, "/d/")).body.text()
+    expect(page.contains("<a href=\"javascript%3Aalert(1).txt\">javascript:alert(1).txt</a>") && page.contains("<a href=\"e%23f/\">e#f/</a>"), page)
+    var links: String[] = []
+    for part in page.split("href=\"") {
+        links.append(part.split('"')[0].toString())
+    }
+
+    expect(links.count == names.count + 2)
+    for link in links[1...] {
+        expect(!link.contains(":") && !link.contains("#") && !link.contains("?") && !link.contains("&"), link)
+        if !link.hasSuffix("/") && !link.contains("%3A") {
+            let found = await get(app, "/d/" + link)
+            let text = try await found.body.text()
+            expect(found.status == .ok && names.contains(text), link)
+        }
+    }
+}
+
+@test
+fn anAssetsUrlIsPercentEncoded() async throws {
+    let assets = try StaticAssets.scan(InMemoryFileSystem(["www/a b/c#1%.css": "a{}"]), root: "www")
+    let url = assets.url("a b/c#1%.css")!
+    expect(url.hasPrefix("/a%20b/c%231%25.") && url.hasSuffix(".css"), url)
+    let app = WebApplication()
+    app.use(assets)
+    expect((await get(app, url)).status == .ok)
+}
+
+// The disk's files, counting those opened and those read whole.
+@immutable
+final class Counted: FileSystem {
+    let disk: DiskFileSystem = DiskFileSystem()
+    let opened: Atomic<Int> = Atomic(0)
+    let readWhole: Atomic<Int> = Atomic(0)
+
+    // What is done to the path before it is opened.
+    let before: @Sendable (FilePath) -> ()
+
+    init(before: @escaping @Sendable (FilePath) -> () = { _ in }) {
+        self.before = before
+    }
+
+    fn openFile(_ path: some PathLike) throws(IoError) -> FileHandle? {
+        opened.add(1)
+        before(path.filePath)
+        return try disk.openFile(path)
+    }
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] {
+        readWhole.add(1)
+        return try disk.readBytes(path)
+    }
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try disk.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try disk.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
+        return try disk.metadata(path, followLinks: followLinks)
+    }
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try disk.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] {
+        return try disk.list(path)
+    }
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try disk.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try disk.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try disk.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try disk.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        return try disk.watch(filter)
+    }
+}
+
+@test
+fn aFileOnDiskIsReadAsItIsSentAndOnlyWhereItIs() async throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("digits.txt"), "0123456789")
+    let files = Counted()
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: temp.path.string!))
+    let etag = (await get(app, "/digits.txt", method: .head)).headers["ETag"]!
+    let unread: (HttpField, HttpMethod, Int)[] = [
+        (HttpField("Accept", "*/*"), .head, 200), (HttpField("Range", "bytes=0-0"), .head, 206), (HttpField("If-None-Match", etag), .get, 304),
+        (HttpField("If-Modified-Since", "Fri, 31 Dec 2100 00:00:00 GMT"), .get, 304), (HttpField("If-Match", "\"other\""), .get, 412),
+        (HttpField("Range", "bytes=10-"), .get, 416),
+    ]
+    for (field, method, status) in unread {
+        let response = await get(app, "/digits.txt", [field], method: method)
+        expect(response.status.code == status && try await response.body.bytes().isEmpty, "\(status)")
+    }
+
+    expect(files.opened.load() == 0 && files.readWhole.load() == 0)
+    let part = await get(app, "/digits.txt", [HttpField("Range", "bytes=3-5")])
+    let (_, offset, count) = part.body.fileRegion!
+    expect(offset == 3 && count == 3 && part.status == .partialContent && part.contentType == "text/plain; charset=utf-8")
+    expect(try await part.body.text() == "345")
+    let whole = await get(app, "/digits.txt")
+    expect(whole.body.fileRegion != none && whole.body.length == 10 && whole.headers["ETag"] == etag && whole.headers["Content-Length"] == "10")
+    expect(try await whole.body.text() == "0123456789")
+    expect(files.opened.load() == 2 && files.readWhole.load() == 0)
+}
+
+// One replaced between its being looked for and opened is answered with the
+// validators and the length of what is sent.
+@test
+fn aFileReplacedMeanwhileIsAnsweredAsItIs() async throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("a.txt"), "old")
+    let files = Counted(before: { path in try! File.write(path, "newer text") })
+    let app = WebApplication()
+    app.use(StaticFileMiddleware(files, root: temp.path.string!))
+    let old = (await get(app, "/a.txt", method: .head)).headers["ETag"]!
+    let response = await get(app, "/a.txt")
+    expect(response.headers["Content-Length"] == "10" && response.headers["ETag"] != old && try await response.body.text() == "newer text")
 }

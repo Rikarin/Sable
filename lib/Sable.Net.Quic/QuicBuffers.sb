@@ -126,20 +126,26 @@ struct QuicSendBuffer: Sendable {
         }
     }
 
-    /// Bytes sent and acknowledged: those at the front let go.
+    /// Bytes sent and acknowledged: those at the front let go. Sent more
+    /// than once, they may be acknowledged as often, in any order: what is
+    /// let go already is left out, as a range under 'base' would stand
+    /// before those that move it.
     mutating fn acknowledged(offset: Int, count: Int, fin: Bool) {
         if fin {
             finAcked = true
+            finPending = false
         }
 
-        if count == 0 {
+        let end = offset + count
+        let from = offset < base ? base : offset
+        if end <= from {
             return
         }
 
-        acked.insert(from: offset, to: offset + count)
+        acked.insert(from: from, to: end)
         // Bytes queued again as lost that another copy brought are not
         // sent again.
-        pending.remove(from: offset, to: offset + count)
+        pending.remove(from: from, to: end)
         let front = acked.contiguousEnd(from: base)
         if front > base {
             bytes.dropFirst(front - base)
@@ -239,7 +245,19 @@ struct QuicReceiveBuffer: Sendable {
     /// The final size, once the end has come.
     var finalSize: Int? = none
 
+    /// Whether no one will read it: what came is let go, what comes is not
+    /// kept, and all of it counts as read.
+    var isDiscarding: Bool = false
+
     init() { }
+
+    /// No one will read it any more: the bytes that came are let go.
+    mutating fn discard() {
+        isDiscarding = true
+        bytes.dropFirst(bytes.count)
+        received = QuicRanges()
+        readOffset = highest
+    }
 
     /// The data that came at the offset, kept; FINAL_SIZE_ERROR if it
     /// goes past the final size, or ends the stream elsewhere.
@@ -261,6 +279,11 @@ struct QuicReceiveBuffer: Sendable {
 
         if end > highest {
             highest = end
+        }
+
+        if isDiscarding {
+            readOffset = highest
+            return
         }
 
         if end <= readOffset {

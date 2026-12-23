@@ -22,6 +22,7 @@ import Sable.Collections
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Generators
+import Sable.IO
 import Sable.Syntax
 import Sable.Text
 
@@ -66,6 +67,39 @@ struct GenerationResult {
 struct GeneratorInputFile {
     let path: String
     let text: String
+
+    /// The file's bytes, where they are no UTF-8 and so not what 'text' says.
+    var bytes: U8[]? = none
+
+    init(path: String, text: String) {
+        self.path = path
+        self.text = text
+    }
+
+    /// The input at 'path' with what 'file' holds.
+    init(path: String, reading file: String) {
+        self.path = path
+        let held = (try? File.readBytes(file)) ?? []
+        if let text = try? String.fromUtf8(held) {
+            self.text = text
+        } else {
+            self.text = .fromUtf8Lossy(held)
+            self.bytes = held
+        }
+    }
+
+    /// What a generator is given of it, on one line of its request: the
+    /// path, the text and, only where the text does not say them, the bytes.
+    var fields: String {
+        get {
+            let said = "\(GeneratorRequests.encoded(path))\(SourceGenerators.fieldSeparator)\(GeneratorRequests.escaped(text))"
+            guard let held = bytes else {
+                return said
+            }
+
+            return said + SourceGenerators.fieldSeparator + Hex.encode(held)
+        }
+    }
 }
 
 /// What the generators of one package are run over: the package's name,
@@ -86,6 +120,11 @@ struct GenerationInput {
 
     /// The files its manifest lists for its generators.
     var inputs: GeneratorInputFile[] = []
+
+    /// Whether only the generators given one declaration run: a package's
+    /// doc examples' declarations are given to those, and its package
+    /// generators have run over its files (#1408).
+    var declarationsOnly: Bool = false
 
     /// The steps one declaration may take a generator: its manifest's
     /// 'generatorStepLimit', or the default (docs/08 §8.5).
@@ -480,6 +519,10 @@ struct SourceGenerators {
                 continue
             }
 
+            if input.declarationsOnly {
+                continue
+            }
+
             // A package generator's 'with:': what carries those attributes,
             // in the order it is all declared in, each once.
             if wanted.count > 1 {
@@ -550,7 +593,7 @@ struct SourceGenerators {
         let text = TextBuilder()
         text.append("\(kind)\(SourceGenerators.fieldSeparator)\(GeneratorRequests.encoded(packageName))\n")
         for file in inputs {
-            text.append("N\(SourceGenerators.fieldSeparator)\(GeneratorRequests.encoded(file.path))\(SourceGenerators.fieldSeparator)\(GeneratorRequests.escaped(file.text))\n")
+            text.append("N\(SourceGenerators.fieldSeparator)\(file.fields)\n")
         }
 
         return text.build()
@@ -734,7 +777,7 @@ struct SourceGenerators {
                 thunk.append("public fn \(name)(_ given: \(type), _ output: inout Output) {\n    \(generator.function)(given, into: &output)\n}\n")
                 let branch = hasCalls ? "} else if" : "if"
                 hasCalls = true
-                calls.append("        \(branch) request.generator == \(SourceGenerators.quote(generator.name)) {\n            \(name)(\(given), &output)\n")
+                calls.append("        \(branch) request.generator == \(generator.name.debugDescription()) {\n            \(name)(\(given), &output)\n")
             }
 
             thunks.append(SourceFile("<generators:\(moduleName)>", .parse(thunk.build(), options)))
@@ -752,8 +795,6 @@ struct SourceGenerators {
         main.append("        writeGeneratorOutput(output, for: request.index)\n    }\n}\n")
         return (SourceFile("<generators>", .parse(main.build(), options)), thunks)
     }
-
-    static fn quote(_ text: String) -> String => "\"" + text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"") + "\""
 
     /// What can be told from the syntax: the imports a generator may make, and no conditional compilation.
     static fn checkShape(_ tree: SourceFile, _ generatorSet: GeneratorSet, _ diagnostics: inout PlacedDiagnostic[]) {

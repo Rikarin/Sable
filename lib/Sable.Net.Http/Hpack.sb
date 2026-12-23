@@ -226,9 +226,10 @@ public struct Hpack {
 public struct HpackEncoder {
     var table: HpackTable
 
-    /// A table size the other end asked for, to be said at the next block's
-    /// start.
-    var pendingSize: Int? = none
+    /// The smallest size the table was given since the last block, if it was
+    /// given one: said at the next block's start, and the size it has now
+    /// after it where that is another (RFC 7541 §4.2).
+    var smallestSize: Int? = none
 
     /// An encoder of a dynamic table of so many bytes at most: what the
     /// decoder's SETTINGS_HEADER_TABLE_SIZE says, 4096 by default.
@@ -241,7 +242,8 @@ public struct HpackEncoder {
         let next = size < 4096 ? size : 4096
         if next != table.maxSize {
             table.resize(next)
-            pendingSize = next
+            let least = smallestSize ?? next
+            smallestSize = least < next ? least : next
         }
     }
 
@@ -249,9 +251,13 @@ public struct HpackEncoder {
     /// must be in lower case.
     public mutating fn encode(_ fields: HttpHeaders) -> U8[] {
         var sink: U8[] = []
-        if let size = pendingSize {
-            hpackAppendInteger(&sink, size, bits: 5, first: 0x20)
-            pendingSize = none
+        if let least = smallestSize {
+            if least < table.maxSize {
+                hpackAppendInteger(&sink, least, bits: 5, first: 0x20)
+            }
+
+            hpackAppendInteger(&sink, table.maxSize, bits: 5, first: 0x20)
+            smallestSize = none
         }
 
         for field in fields {
@@ -435,7 +441,9 @@ public struct HpackDecoder {
 
             let b = Int(block[at])
             at += 1
-            if shift > 56 {
+            // Eight bytes of seven bits: a ninth's could go past what an Int
+            // holds, once the prefix is added.
+            if shift > 49 {
                 throw hpackError("an integer is too large")
             }
 

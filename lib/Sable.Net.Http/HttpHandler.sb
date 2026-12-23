@@ -55,11 +55,18 @@ public union RetryDecision: Sendable {
 /// 503 or 504. A request whose body cannot be sent again is sent once.
 /// The delays are waited on the clock given.
 ///
+/// The standard policy sends again only a request that may be sent twice
+/// (`HttpRequest.isRepeatable`): a GET, a PUT or a DELETE, or one with an
+/// `Idempotency-Key`. A POST without one is sent once, whatever it comes
+/// to, a 429 or a 503 with `Retry-After` too: neither says that nothing was
+/// done, and an order made twice is worse than one that failed and says so.
+/// A policy of the program's own is given the request, and decides.
+///
 /// ```sable
 /// let fake = FakeHttpHandler()
 /// fake.respond(.serviceUnavailable)
 /// fake.respond(.ok, text: "at last")
-/// let retrying = RetryHandler(fake, clock: TestClock(), policy: { attempt, outcome in
+/// let retrying = RetryHandler(fake, clock: TestClock(), policy: { _, attempt, outcome in
 ///     if case .Ok(let status) = outcome {
 ///         if status == .serviceUnavailable && attempt < 3 {
 ///             return .RetryAfter(.zero)
@@ -76,14 +83,14 @@ public final class RetryHandler: HttpHandler {
     /// The handler requests are sent through.
     public let inner: any HttpHandler
 
-    /// After the attempt (1 for the first) and what it came to — a
-    /// response, or the error thrown — whether to send it again.
-    let policy: (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision
+    /// After the request's attempt (1 for the first) and what it came to —
+    /// a response, or the error thrown — whether to send it again.
+    let policy: @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision
 
-    let sleep: async (Duration) throws -> ()
+    let sleep: @Sendable async (Duration) throws -> ()
 
     /// Retrying through the handler as the policy says, waiting on the clock.
-    public init<C: Clock>(_ inner: any HttpHandler, clock: C, policy: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
+    public init<C: Clock>(_ inner: any HttpHandler, clock: C, policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
         self.inner = inner
         self.policy = policy
         sleep = { duration in try await clock.sleep(for: duration) }
@@ -91,14 +98,15 @@ public final class RetryHandler: HttpHandler {
 
     /// Retrying through the handler as the policy says, waiting on the
     /// monotonic clock.
-    public convenience init(_ inner: any HttpHandler, policy: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
+    public convenience init(_ inner: any HttpHandler, policy: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = RetryHandler.standard) {
         self.init(inner, clock: MonotonicClock(), policy: policy)
     }
 
     /// The policy by default: up to 4 attempts, after an I/O error or a
-    /// status that says to try later, waiting 1, 2 and 4 seconds.
-    public static fn standard(_ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
-        if attempt >= 4 {
+    /// status that says to try later, waiting 1, 2 and 4 seconds, of a
+    /// request that may be sent twice (`HttpRequest.isRepeatable`).
+    public static fn standard(_ request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+        if attempt >= 4 || !request.isRepeatable {
             return .Stop
         }
 
@@ -142,14 +150,14 @@ public final class RetryHandler: HttpHandler {
             var failure: HttpError? = none
             do {
                 let got = try await inner.send(next)
-                decision = canRetry ? policy(attempt, .Ok(got.status)) : .Stop
+                decision = canRetry ? policy(next, attempt, .Ok(got.status)) : .Stop
                 response = got
             } catch {
                 if case .Cancelled = error {
                     throw error
                 }
 
-                decision = canRetry ? policy(attempt, .Err(error)) : .Stop
+                decision = canRetry ? policy(next, attempt, .Err(error)) : .Stop
                 failure = error
             }
 

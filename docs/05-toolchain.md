@@ -17,7 +17,7 @@ sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  r
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
 sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise, --status, --clean
-sable check [--deny-warnings]      type-check and lint, no codegen (fast)
+sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
 sable doc [--open] [--json]        generate documentation + symbol graph
@@ -30,19 +30,22 @@ sable publish [--dry-run]          publish to the registry
 sable search <query> [--json]      search the registry; --versions: a package's every version
 sable login / logout               keep or forget a network registry's token
 sable owner [<pkg>] [--add|--remove <key>]  who may publish a package
-sable install <pkg>[@<ver>]        build a package's binaries into ~/.sable/bin
+sable install <pkg>[@<ver>]|--path <dir>  build a package's binaries into ~/.sable/bin
+sable workspace <init|add|remove>  make a workspace, add a member, take one out (§5.2.3)
 sable tool <run|list>              run or list the package's tools, built at their locked versions
 sable cache <list|prune|clean|warm> the package and build cache: list, collect, fill
 sable registry <serve|token>       run a network registry, issue its tokens
 sable clean                        remove the target directory
 sable bindgen <header.h>           generate .sbi from a C header
+sable query <what> <place>         where a name is declared, used, called; what is there (below)
+sable refactor <what> <place>      rename, or refactor, across the workspace; a diff, or --apply (below)
 sable repl                         interactive, backed by the const evaluator
 sable lsp                          language server (stdio)
 sable explain <S1234>              print the full documentation for a diagnostic
 sable diag <counters|trace|heap> <pid>  a running program's counters, events and heap (§6.4, "Runtime diagnostics")
 sable dump <layer> <file>          a layer's output as text — tree, diagnostics, interface, SIL, IR — for comparing compilers (#496)
 sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
-sable target <add|list|remove>     provide another machine's C library (§5.2.14)
+sable target <add|list|remove>     the targets there are, and another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
 sable <name> [args...]             a package's command: runs sable-<name> (below)
@@ -50,7 +53,8 @@ sable <name> [args...]             a package's command: runs sable-<name> (below
 
 **A program's entry file.** `sable run file.sb` and `sable build file.sb`
 take one file as the program's entry file; in a package it is `src/main.sb`,
-or an `.executable`'s `path:`. The entry file may start with statements
+an `.executable`'s `path:`, or one under `src/bin/`, and the program may have
+other files with it (§5.2.2). The entry file may start with statements
 rather than a `main` (docs/01 §1.7, #845): its top-level statements, in
 order, are the program's `main`, and with no `module` line it is in the
 module `Main`. A file holding only `print("hello")` is a program `sable run`
@@ -58,7 +62,9 @@ runs. Statements at the top level of any other file, or of a library, are
 refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 
 Every command also takes, before or after its name: `-q` (no status lines),
-`-v` (also the commands run, and why a build fell back to the whole program),
+`-v` (also what a build is doing, step by step, the commands run, and why a
+build fell back to the whole program: "What a build is doing" below; `-vv`,
+each file and each body too),
 `--color auto|always|never` (`auto` honours `NO_COLOR`), `--message-format
 human|json` (json: every line on standard output one JSON object — each
 diagnostic, status line and line of the command's own output — for editors
@@ -80,6 +86,75 @@ to the program. Any program may be run so: `SABLE_LINE_BUFFERED` (set to
 anything but `0`) is the runtime's, and `Console.flush()` writes what is
 held back where it is not set.
 
+**Asking about code** (#1236). `sable query` and `sable refactor` are the
+language server's answers (docs/04) from a command line, for scripts and
+coding agents: each loads the package, or the whole workspace, that the
+current directory is in, asks the handlers an editor's requests reach, and
+ends. Nothing need be built, nothing is left running, and the same code gives
+the same answer.
+
+```
+sable query definition src/main.sb:7:17     where what is named there is declared
+sable query usages Shapes.Shape.area        every use, in dependent members too
+sable query symbols [pattern] [--file f]    declarations, by the letters of their names
+sable query type src/main.sb:7:17           its type or signature, and its documentation
+sable query callers total                   each call, and the function it is in
+sable query implementations Shape           what conforms to it, or derives from it
+sable query overrides Shape.area            what overrides it, or meets it
+sable refactor rename Shape.area surface    a diff of every edit; --apply makes them
+sable refactor list src/main.sb:7:17        the refactorings there, and why one cannot be
+sable refactor extract-local src/main.sb:7:11-7:30 --apply
+sable check --json                          diagnostics, with the edits that fix them
+```
+
+A place is `file:line:column` as a diagnostic gives it (from 1, columns in
+UTF-16 units), a selection `file:line:column-line:column`, or a declaration's
+name with as much before it as tells it apart. A query of a name that
+overloads share is of all of them; a refactoring's has to be of one, and says
+the places there are. An answer is a line `file:line:column: <source line>`,
+the file from the current directory, in the order of files and lines; with
+`--json` (or `--message-format json`) an object to a line. A question with no
+answer says so on standard error and exits 0; one that cannot be asked (no
+such name, file or place) exits 1. The uses and callers of a method are also
+those of what it is bound to by name: a protocol's requirement, what meets
+it, an override.
+
+`sable refactor` changes nothing without `--apply`: it shows a unified diff,
+as `git apply` takes it. The edits are checked before they are shown, as the
+server's are (the diff names files from the workspace's directory), and one that would leave the program wrong, or meaning something
+else, is refused with the reason. Files that changed on disk meanwhile are not
+written over.
+
+*For a coding agent*, in place of what it would do with text:
+
+| To | Instead of | Call |
+|---|---|---|
+| find where a name is declared | `grep "fn area"` | `sable query definition <file:line:column>`, or `sable query symbols area` |
+| find what uses it | `grep area`, which finds other `area`s and comments | `sable query usages Shape.area` |
+| see what a file or a package has | reading the file | `sable query symbols --file src/shapes.sb` |
+| know an expression's type | guessing, or a build with an error in it | `sable query type <file:line:column>` |
+| see what a change reaches | `grep "area("` | `sable query callers`, `implementations`, `overrides` |
+| rename, move, change a signature | an edit of each file, then a build | `sable refactor <what> … --apply` |
+| find and fix errors | reading a build's text | `sable check --json`, whose `fixes` are edits |
+
+The snippet for a project's `AGENTS.md`:
+
+```markdown
+## Finding and changing Sable code
+
+- `sable query usages Type.member` lists every use of a declaration, and
+  `definition`, `type`, `callers`, `implementations` and `overrides` answer
+  the same way, by a name or by `file:line:column`. Use them rather than
+  grep: they tell apart things of one name, and see through imports.
+- `sable query symbols --file <file>` outlines a file; `sable query symbols
+  <letters>` finds a declaration.
+- Rename with `sable refactor rename <name> <new name>` (a diff), then the
+  same with `--apply`. `sable refactor list <file:line:column>` says what
+  else there is at a place. A refusal says why: do not make the edit by hand.
+- After a change, `sable check --json`: each diagnostic has its range and,
+  under `fixes`, the edits that answer it.
+```
+
 **JSON messages** (#1176). With `--message-format json`, every line a
 command writes on standard output is one JSON object (or, for a command
 given `--json` whose answer is one document, that document on one line:
@@ -95,17 +170,25 @@ given another meaning is, and is said in the release's notes. The types:
 
 | `type` | from | members |
 |---|---|---|
-| `diagnostic` | any command | `severity` (`error`, `warning`, `info`, `note`), `code` (`S1234`, or null for one of the toolchain's own), `message`, `file`, `line`, `column`, and for the compiler's, `endLine`, `endColumn`, `related` (`[{file, line, column, endLine, endColumn, message}]`, the other places in its file it is about) and `fixes` (`[{title, edits: [{line, column, endLine, endColumn, text}]}]`, the changes that answer it, in its file); `rendered`, the text a person reads. Lines and columns from 1, columns in UTF-16 units, the end past the last character |
+| `diagnostic` | any command | `severity` (`error`, `warning`, `info`, `note`), `code` (`S1234`, or null for one of the toolchain's own), `message`, `file`, `line`, `column`, and for the compiler's, `endLine`, `endColumn`, `related` (`[{file, line, column, endLine, endColumn, message}]`, the other places it is about, each in its file) and `fixes` (`[{title, edits: [{line, column, endLine, endColumn, text}]}]`, the changes that answer it, in its file); `rendered`, the text a person reads. Lines and columns from 1, columns in UTF-16 units, the end past the last character |
 | `message` | any command | `text`: a status line (`Compiling`, `Finished`) or a note |
 | `output` | any command | `text`: a line of a command's own output that has no shape of its own |
-| `progress` | `build`, `check`, `toolchain install` | `what` (`build`, `check`, `download <file>`), `done`, `total` (null where not known), and for `build`, `unit`, the one being compiled; units of a build, members checked, bytes downloaded |
-| `artifact` | `build`, `run` | `kind` (`executable`, `library`), `package`, `name`, `path` (whole), `profile`: what a build made, for an editor to run or debug |
+| `progress` | `build`, `run`, `test`, `bench`, `check`, `toolchain install` | `what` (`build`, `check`, `download <file>`), `done`, `total` (null where not known yet), of the whole: a build's steps, members checked, bytes downloaded; but for a download, what it is on: `unit` (or the package), `phase` (a step's name; both null between steps), and where the phase counts something, `phaseDone`, `phaseTotal` (null where not known) and `counts` (`files`, `bodies`, `functions`, `objects`) |
+| `step` | as `progress` | `step`, `id` (the same in each object of the one step), `state` (`start`, `running`, `end`, `stopped`; `on` with `-vv`), `package`, `unit` (or null), what it counts: `counts`, `done`, `total` (or null); for `codegen`, `threads` of `jobs`; `on`, `milliseconds`, `bytes` |
+| `cache` | as `progress` | `package`, `unit` (or null), `hit`, `key`, and for a miss `against` (the key of the entry it is compared with, or null), `changed` (`[{field, name, was, now}]`, each null where there is none) and `reason` (or null) |
+| `timings` | `build --timings`, `check --timings` | `phases` (`[{name, milliseconds, processorMilliseconds, peakBytes}]`), `counts` (`[{name, count}]`), `units` (`[{package, unit, milliseconds, steps}]`, `steps` an object of each step's milliseconds), `peakBytes` |
+| `artifact` | `build`, `run` | `kind` (`executable`, `library`; of a file, `object`, `plugin` and `patch` too), `package` (null for a file's), `name`, `path` (whole), `profile` (a file's: `release` where it is optimised, else `dev`): what a build made, for an editor to run or debug |
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
-| `target` | `target list` | `triple`, `release` (null for a sysroot no pin names), `state` (`installed`, `not installed`, `another sysroot`, `provided`), `directory` (or null) |
+| `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `llvmAr`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
-| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `directory` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `directory` |
+| `location` | `query` | `caller` (of `callers`: the function's qualified name), `file`, `line`, `column`, `endLine`, `endColumn`, `text` (the source line) |
+| `symbol` | `query symbols` | `kind` (`function`, `struct`…), `name` (qualified), the place as `location`'s, `text` (the declaration's head) |
+| `description` | `query type` | `file`, `line`, `column` (what was asked), `signature`, `in` (the type or module that has it), `documentation` |
+| `refactoring` | `refactor list` | `id` (what `sable refactor` takes), `title`, `kind` (the protocol's), `refused` (why it cannot be done here, or null) |
+| `edit` | `refactor` | `file` (null for one made), `newFile` (null for one deleted), `diff` (its hunks) |
 | `lint` | `lint --list` | `name`, `level` (the default), `code`, `description` |
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
@@ -118,11 +201,28 @@ given another meaning is, and is said in the release's notes. The types:
 `sable tree --json` adds `profiles` (`[{name, optLevel, debug}]`: `dev`,
 `release`, then the workspace's own) and, for each package,
 `declaredFeatures` (`[{name, enables}]`, each feature it declares) beside
-`features`, those turned on. A diagnostic a build kept from an earlier run
-(a unit's warnings, said again) carries what its text says, but neither its
-end nor its related places nor its fixes when that run's messages were
-human; a related place in another file is left out of `related`, as its
-file is not known where the text is made.
+`features`, those turned on. A member and a package have `modules`
+(`[{name, imports}]`, #1420; up to 0.24 a member's were names alone): each
+module of the library, and the modules its files import, as a build with
+those features resolves them for this machine, those that one it imports
+hands on with `public import` among them, by name. A binary among a
+member's `targets` has the `files` of its program (#1423, §5.2.2), the entry
+first, that file's `module`, and as `imports` the modules they import but
+their own. What a
+source generator writes is not read.
+
+At a workspace's root, a member that no command can work on (§5.2.3) is
+listed in its place with an `error`, and the command exits 0 (#1204, #1205):
+`{file, line, column, code, message}`, the first error of its manifest, of
+the manifest of a package on disk it depends on, or, for one that is not
+there, of its entry in `workspace.sb`; `line` and `column` null where the
+error is of the file as a whole, `code` null where it is not one of the
+compiler's (`S1234`). Its `dependencies` are empty. Where its own manifest
+cannot be read, `version` is null, `targets` and `modules` are empty, and
+`name` is what the manifest writes, or else the folder's name.
+
+A diagnostic a build or a check kept from an earlier run (a unit's warnings,
+said again) says all it said then, whatever form that run's messages had.
 
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,
@@ -131,7 +231,20 @@ which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,
 ends a program, so that a shell is told so (on Windows with
 `STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
 signal is the program's, which may catch it: `sable run` waits for it, and
-ends by the signal if the program did, else with the program's exit code. A
+ends by the signal if the program did, else with the program's exit code, also
+where the program was quicker to end than `sable run` to hear the signal
+(#1662). A
+command that is killed can end nothing itself: what it had started does so
+(#1691). A harness of `sable test` or `sable bench`, and a program of `sable
+run`, is started with `SABLE_ENDS_WITH` set to the command's process, which
+the runtime takes out of its environment as it starts, and watches: once
+that process has ended, however it did, within a quarter of a second (at
+once on Windows), it is killed too. So is all a harness has started, on
+Windows by a job object, on Linux and macOS as its children and theirs; one
+whose own parent had ended before is not found there. What the program of
+`sable run` started runs on, as where it is run, and killed, without
+`sable`. On Windows a process is made suspended, but in its job from the
+first, so that a program killed meanwhile leaves none that never runs. A
 command that is killed leaves its directory to a later one, which removes it
 when it makes its own: the process that made a directory holds a lock on the
 file `in-use` in it, which the system lets go with the process, and the
@@ -170,9 +283,80 @@ machine the workspace is built on, never whatever executable of that name a
 `PATH` happens to reach first. A command meant for every workspace is
 installed with `sable install`; one a workspace needs is one of its tools.
 
+**What a build is doing** (#1416, #1418). `sable build`, `run`, `test`,
+`bench` and `check` keep one record of what they do
+(compiler/src/Driver/Build/BuildSteps.sb): the steps begun and ended, what
+was looked for in a cache, and how many of the build's steps are done. The
+progress line, `-v`, `--timings` and JSON messages are what it is shown as.
+
+A step is one of `resolve` (packages and their versions), `generate`
+(source generators), `parse`, `bind` (declarations and signatures), `check`
+(bodies), `lint`, `sil` (lowering), `passes`, `emit` (LLVM IR), `codegen`
+(LLVM IR to objects, by the LLVM in the compiler, or for an optimised
+program compiled whole, its link too), `archive`, `runtime` and `link`, of
+a package or of one unit of it. With `-v` each says as it begins and as it
+ends, on standard error, with what it counts, for `codegen` on how many
+threads of those `-j` allows, and how long it took; a step still running
+says so every 30 seconds, with how far it is and what it is on:
+
+```
+       cache lib app-0.1.0 dev: miss (source src/scene.sb 258e545a → 05d0691a; against 3494ec9b)
+       check app: 884 bodies …
+       check app: 884 bodies, 1.20 s
+     codegen lib app-0.1.0: 12 objects on 10 of 10 threads …
+             … still going after 30 s: codegen lib app-0.1.0, 3 of 12 objects, on lib app-0.1.0 src/scene.sb
+     codegen lib app-0.1.0: 12 objects on 10 of 10 threads, 41.0 s
+        link bin app/app: 1604 objects, 206.0 MB, 0.90 s
+```
+
+Each unit, the program, a member checked, a library of the shared build
+cache and the runtime is looked for before it is made: a hit, or a miss
+with what of its key changed since the entry it is compared with was made.
+That is the last one of the same name in the workspace, or in the shared
+cache the entry of the same package that differs in the least. The fields
+are the key's: `source` of a file, `compiler`, `profile`, `target`, a
+`setting`, `dependency`, `conformances` (which types conform to what in the
+other units), `declarations` (those of other units it sees), an option of a
+library. Where the key is the same, the reason it was made again is said.
+`-vv` says each file as it is parsed and each function as it is checked and
+lowered. What the compiler runs besides (the system's clang, an archiver, a
+linker) is written with its command line (`Running`).
+
+With `--message-format json` the same are objects, whatever the verbosity
+(`-vv`'s only with it). A `progress` is written as each step begins, as each
+step of the whole is done, and every half second while one runs, where it
+says something new; `done`
+never passes `total`, which grows where a second program turns out to need
+more. A step's, from its start to its end, and a progress:
+
+```
+{"type":"step","step":"codegen","id":1,"state":"start","package":"app","unit":"lib app-0.1.0","counts":"objects","total":12,"threads":10,"jobs":10}
+{"type":"step","step":"codegen","id":1,"state":"running","package":"app","unit":"lib app-0.1.0","counts":"objects","done":3,"total":12,"threads":10,"jobs":10,"on":"lib app-0.1.0 src/scene.sb","milliseconds":30000}
+{"type":"step","step":"codegen","id":1,"state":"end","package":"app","unit":"lib app-0.1.0","counts":"objects","done":12,"total":12,"threads":10,"jobs":10,"milliseconds":41000}
+{"type":"progress","what":"build","done":0,"total":4,"unit":"app","phase":"check","phaseDone":312,"phaseTotal":884,"counts":"bodies"}
+```
+
+a look into a cache:
+
+```
+{"type":"cache","package":"app","unit":"lib app-0.1.0","hit":true,"key":"05d0691a"}
+{"type":"cache","package":"app","unit":"bin app/app","hit":false,"key":"05d0691a","against":"3494ec9b","changed":[{"field":"source","name":"src/main.sb","was":"258e545a","now":"582c18d3"}],"reason":null}
+```
+
+and `--timings`, whose table is one object (#1354):
+
+```
+{"type":"timings","phases":[{"name":"parse","milliseconds":41.2,"processorMilliseconds":156.3,"peakBytes":104857600}],"counts":[{"name":"units compiled","count":2}],"units":[{"package":"app","unit":"lib app-0.1.0","milliseconds":9.1,"steps":{"sil":3.0,"codegen":6.1}}],"peakBytes":209715200}
+```
+
+A unit's time is the sum of its steps', and of `codegen` that of its
+objects, each on its thread: more than what passed, where they ran at once.
+
 Where standard error is a terminal, `sable build` draws a progress line
-while units compile (`Building [====>   ] 14/31 Sable.Collections, clang
-4`: the program's checking and each unit a step) and `sable test` one while
+while it works (`Building [====>   ] 14/31 lib app-0.1.0, codegen 4`: the
+program's checking, each unit compiled, however many objects it is, and the
+link a step; `codegen 4`, how many objects are compiled at once beside what
+is named) and `sable test` one while
 tests run (`Testing [====>   ] 812/1203 806 passed, 2 failed`), with
 Sable.CommandLine's `ProgressBar` (#711). What is written meanwhile goes
 above it, a failed test's report as soon as it fails, and a test run's
@@ -213,7 +397,9 @@ pass as well: `test result: ok. 0 passed`.
 are processors (`-j`): a process for each, but one for
 those that share a fixture (docs/06 §6.4) and for the cases of a suite's
 functions, up to 64 of them, one after another. A test that traps ends its process; those after it
-in the process are run in another. What `@test` may say of one:
+in the process are run in another. A process one of whose tests failed ends with its last,
+whatever tasks they left; one whose tests passed waits for theirs for 30 s, and is then ended,
+the last failed for it, with where the tasks were. What `@test` may say of one:
 
 ```sable
 @test(arguments: [("1", 1), ("-7", -7)], tags: ["fast"], timeout: .seconds(5))
@@ -821,6 +1007,30 @@ let manifest = Package {
 }
 ```
 
+- `name:` is lower-case letters, digits, `-` and `_`, starting with a letter,
+  optionally `org/name`. No part is a name Windows keeps for a device (`con`,
+  `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`), which no directory can
+  have there, nor is it `self`, whose module would be the keyword `Self`.
+- `targets:` are the library and the executables. With none, `src/lib.sb` is
+  the library's root, `src/main.sb` an executable with the package's name,
+  and each `src/bin/<name>.sb` and `src/bin/<name>/main.sb` one called
+  `<name>`.
+- An executable's program is its entry file and every other `.sb` file of
+  the entry's folder and below (#1423): `.executable("app", path:
+  "cli/main.sb")` is `cli/**/*.sb`, and `src/bin/app/main.sb` is
+  `src/bin/app/**/*.sb`. They are the executable's alone, not the library's,
+  which cannot use them, and every command takes them so: `build`, `check`,
+  `lint`, `fix`, `doc`, `test --affected`, `tree --json` and the language
+  server. The folder counts where it is one of the executable's own: an
+  entry directly in `src/`, in `src/bin/`, in the package's directory or
+  another that holds these, or anywhere under `tests/` or `benches/` or
+  outside the package, is a program of that one file. A folder inside it
+  with a `package.sb` or a `workspace.sb` is another package's.
+- Executables may share a folder: with `tools/one.sb` and `tools/two.sb`
+  both entries, each program is its entry and the folder's files that are no
+  executable's entry, so what they share is compiled into each. Where one's
+  folder is inside another's (`cli/main.sb` and `cli/admin/main.sb`), the
+  files in it are the inner one's.
 - There is no `module` line: each manifest is a module of its own, so the
   manifests of a workspace's members never clash, and no package's code can
   see one.
@@ -969,11 +1179,25 @@ one inside builds on its own and takes nothing from it (#912). A
 read while looking for a workspace above the package, and is taken not to
 list it, unless the `members` it writes as string literals do: then its
 errors fail the build, as an error in a workspace that lists the package
-(in its `workspace.sb`, the `package.sb` beside it, or a member's) does,
+(in its `workspace.sb` or the `package.sb` beside it) does,
 each followed by a note of why that file was read. `sable build`, `check`,
 `run`, `test`, `fmt`, `lint`, `bench` and the rest, the language server's
 packages and `sable new`'s search for a workspace to join all look this
 one way.
+
+An error in one member's manifest is that member's (#1204). A command on
+another member goes on where that one's own manifest, and those of the
+packages on disk it depends on, are well; the lock file keeps what it holds
+for the members left out. A command on the member with the error, or on one
+that depends on it, fails with the error, and a command over the whole
+workspace says the errors of every manifest that has one, and fails. The
+`package.sb` beside `workspace.sb` is the exception: the profiles, the
+targets' settings and the registry of every build are read from it, so its
+errors are every command's. A member in `members` that has no `package.sb`,
+or a pattern that takes no folder with one, is a warning of every command
+that reads the workspace (#1205), and is otherwise left out.
+`sable tree --json` at the root lists every member, those that cannot be
+worked on in their places (§5.1).
 
 A command run in a member's directory works on that member. At the root
 (when the root is not itself a package), and with `-p <member>` to name one
@@ -1006,6 +1230,21 @@ the last one alone.
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add
 instead of editing it.
+
+`sable workspace` does it by hand (#1206). `sable workspace init` writes a
+`workspace.sb` here, with `members: ["."]` where the directory has a package
+and none yet where it has not; it refuses where there is one, or where the
+package here is another workspace's member. `sable workspace add <path>`
+makes the package in that directory, a path from where the command is run,
+a member of the nearest workspace from here up; one a member already, by a
+pattern too, is left as it is. It refuses a directory with no `package.sb`,
+one `exclude` takes out, a workspace, and a package with another member's
+name. `sable workspace remove <path>` takes the member's entry out and
+leaves its files; the directory may be gone already. One a pattern takes is
+refused, with the `exclude` to write. Both edit the `members` list as
+`sable add` edits a dependency list (§5.2.7): the entry's own text, so the
+comments, the layout and the line ends stay; a list that is computed is not
+edited, and the error says what to write.
 
 ### 5.2.4 What the manifest may do
 
@@ -1068,7 +1307,9 @@ is placed at the nearest expression it writes: the field that holds it, else
    result is cached by content in
    `$SABLE_HOME/manifests/<hash>.toml` (default `~/.sable`), keyed by the
    manifest's text, `Sable.Build`'s, and the toolchain build: evaluated once,
-   then read.
+   then read. `Sable.Build` imports no module, so that a manifest compiles
+   nothing else: how TOML's strings and keys are written it has from
+   `Sable.Core` (`TomlText`), as `Sable.Serialize.Toml` does.
 2. The resolution cache hashes every manifest file of every local package, so
    a changed `package.sb` or `workspace.sb` re-resolves.
 3. **Published packages carry their `package.sb`.** `sable publish` puts it in
@@ -1235,6 +1476,32 @@ The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
 | `2`, `3` | all of them: devirtualisation, speculative devirtualisation (a vtable call that can reach one or two small overrides tests for each and inlines it), inlining, the ARC passes, iterator loops brought to a counted shape (an array a loop appends to every turn given its count first), loop versioning; `3` differs in LLVM's passes only |
 | `s` | as `2` without loop versioning, which copies a loop for its fast path, or speculative devirtualisation, which copies a call for each guess |
 | `z` | as `s` without the inliner, which copies a callee into every caller |
+
+**Very large functions** (#1408), such as those a generator writes, are kept
+from taking a time that grows with the square of their size, or worse:
+
+- The ways out of a function of 1,000 SIL instructions or more share what
+  they end alike (`ShareCleanups`, the first of the ARC passes). Each `try`
+  has an error path that ends every local live there: a function of 200
+  lines `let a = try f()` had 20,000 releases on them, and now has 200.
+  Lowering writes them so already once a function's ways out have ended
+  1,000 slots (`SilGenExits.sb`): each after ends what none before it did,
+  and joins the rest, so that no pass sees the square either.
+- A function whose values are live across more than 6,000,000 of its blocks,
+  added up (`LlvmCompile.mostWork`), is compiled as at `-O0` whatever the
+  level: LLVM's time grows with that sum. A thousand lines that each make a
+  node and a closure and add one to the other took LLVM more than 80
+  seconds; they take 5. The build says which function it is (`note: 'M.f'
+  is too large to optimise, …`; not with `-q`). No function of the compiler
+  or the standard library is one.
+- A struct, a tuple or an enum of more than 128 words (`SilType.mostWords`),
+  as a C library's table of a thousand optional functions is, is held in
+  memory natively, as an inline array is: passed, returned and borrowed by
+  its address, and copied and destroyed by a function its users share. As one
+  value it was a load, a store, a count and a piece of debug information for
+  each field at each use, and LLVM's time grew with the square of them. A
+  `let` of an object that is one is lent to a method where it stands, at `-O0`
+  too, so `library.api.call(x)` copies nothing.
 
 An optimised program compiled package by package (`lto = "thin"`, the
 default, or off) runs the opt-level's passes on each unit: the inliner
@@ -1428,7 +1695,8 @@ missing one is said with where it is looked for and how to get one
 (`NativeBuild.NoSysroot`).
 
 `sable target add <triple>` provides one (#396), as `rustup target add`
-does: `sable target list` names the targets it provides and those there are,
+does: `sable target list` names every target there is to build for, whether
+this machine can, what it needs where it cannot, and the sysroot found, and
 `sable target remove <triple>` takes one away. Linux's are
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, made from
 Ubuntu 22.04's (`jammy`) packages — `libc6`, `libc6-dev`, `linux-libc-dev`,
@@ -1900,6 +2168,12 @@ of `compiler/` that is reached and whose tests run apart under
 nothing of reaches, and `select.py` then takes any change to `compiler/src/`
 to reach the code generator, until the pin is a release that has it.
 
+The jobs that test the compiler start only on the systems it was built on:
+the `built` job (`tools/ci/built.py`) takes the others out of the matrices,
+from the artifacts the run has. A macOS build that found no runner would
+otherwise leave a dozen jobs waiting for one, with nothing to test. The run
+is red all the same, by the build.
+
 *Not done yet* (#629): CI's time on three pull requests (one of the library
 alone, one of the front end, one of code generation), with the selection
 against a full run, which only CI's runs of them can measure.
@@ -2048,7 +2322,16 @@ whole, which a note says, and `-v` why. A global of the standard library,
 or of a package other than the one holding the entry point, is set up by
 the initialiser its own unit lowers, which a read runs the first time it
 reaches it (#755, #769): a dependency's unit taken from the cache shows no
-body to order it by. The standard library's wait for that; a package's
+body to order it by. The standard library's wait for that, and so does one
+of a package whose initial value only makes a value
+(`CompileTimeRules.onlyMakesAValue`): a literal, an `#embed`, what `const`
+functions and Sable.Core's without effects make of them and of globals that
+do not change, with no object of the program's among it, whose deinit may
+do anything. When it is made cannot be told, and one the program never
+reaches is not in it, nor what its initialiser alone reads, such as the
+text of an embedded file (#1429): the linker drops an initialiser nothing
+calls. A global of the program's own that is an `#embed` and nothing else is
+set up so too. The rest of a package's
 are all reached as the program starts, by the unit holding the entry point,
 a package's after those of the packages whose modules it imports and before
 the program's own, in the order each package declares them, as the whole
@@ -2070,7 +2353,8 @@ cache entry) each unit writes a summary of each of its functions, in the
 words docs/02 §2.2 lists — which parameters a result is rooted in, which
 closures are kept past the call, which of the caller's variables what the
 heap holds may be put in, and, where stack promotion runs, which parameters
-it only borrows — and the units lowered after it check their direct calls
+it only borrows and which plain parts it reads of one laid out in place
+(#1260) — and the units lowered after it check their direct calls
 against that, and make in the frame an object given only to borrowed
 parameters, rather than assume the worst of a body they do not see. A call
 through a class's table or a witness is taken at the worst, as the whole
@@ -2247,7 +2531,7 @@ rather than a protocol's default) those writing the name;
 `tests/compiler/packages/front-end-reach-tests.sb` has a case of each.
 
 **#996's summaries in the fingerprint.** What a function does with the
-references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, docs/02
+references it is given (`gives:`, `keeps:`, `fills:`, `borrows:`, `reads:`, docs/02
 §2.2) is a result of lowering, not of the source, so it cannot be in the
 `.sbi` or a print worked out before anything is lowered. A unit's record is
 therefore made after the unit is lowered, and a name's fingerprint in it
@@ -2282,7 +2566,9 @@ takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
 are), each file's text hash, each body's place and text hash and whether
 it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
 always inlined it copies, the print hash of each function of the shared
-part, and which instances of generic functions each function asked for,
+part, the functions each part that calls one has its own copy of (those
+always inlined: a part written takes their SIL from the part kept that has
+them, as it has no symbol of theirs to link with), and which instances of generic functions each function asked for,
 with where it is. Each part emitted also saves its functions' SIL beside its object
 (`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
 declarations it is read with (`<hash>.head`).
@@ -2291,14 +2577,22 @@ The next build of the unit with the same settings reaches: each body that
 is new, whose text or column changed, that was warned of, or that uses a
 name whose fingerprint (above) changed — a name's fingerprint takes in
 the types a type's layout, vtable or witnesses depend on, and #996's
-summary of a function; where what it sees changed, the shared part and
+summary of a function; each instance of a generic function whose code names
+a type of the program declared otherwise now, whose layout it has though the
+generic's body names no such type, with its part and what asks for it, and
+the shared part where its functions, or what it registers, name one
+(`KeptParts.mentionsOf`, #1424); where what it sees changed, the shared part and
 the parts of the functions of other units' files it has (their generic
 functions' instances, the functions always inlined it copies); every
 body of a file whose imports changed (what a name finds there may be
-another declaration, #992); then, to a fixed point, each body asking for
-an instance in a part reached, with its part (the instance is lowered
-from its generic as it is now, never kept), and each part copying a
-function always inlined of a part reached. A place is in a name's
+another declaration, #992); then, to a fixed point, each part copying a
+function always inlined of a part reached. An instance of a generic
+function whose body is reached, or whose types changed, is lowered again
+from its generic as it is now, though what asks for it is kept: the record
+says what each is of, the generic function and its type arguments, for it to
+be asked for again without lowering what asks (`SilUnit.wanted`,
+`SilGen.askAgain`, #1406). Only a generic function declared in a body is
+asked for by the body that holds it, which is reached with it. A place is in a name's
 fingerprint only where code a body lowers carries it (a generic's body, a
 field's initial value), so a line added above a declaration reaches only
 the bodies that lower its code. The parts of the files with no body reached are kept whole. Of a
@@ -2307,7 +2601,8 @@ file with one, only the bodies reached are bound, checked and lowered
 as checked before, with what root inference said of them last as #1057's
 promises, and their SIL is read from the part's saved SIL, moved by the
 lines the bodies above them gained or lost, and spliced in before the
-part is emitted, with the closures and instances it has. A body kept
+part is emitted, with the closures and instances it has. Of the saved text only the
+functions taken are parsed (`SilTexts`). A body kept
 keeps its warnings. Every file of the unit is parsed, for its
 declarations (0.2 s of a 5 s rebuild of compiler/'s largest unit, 0.45 s
 of a 6.5 s one of SableLang/Den's). What lowering says of the unit is the last build's for
@@ -2319,9 +2614,18 @@ name, so that a part's IR is the same whichever of its bodies were kept.
 What lowering made is then compared with what was kept, and the unit is
 lowered whole, in parts, as before, if: a function lowered belongs in a
 part kept that does not have it (an instance asked for anew); a function
-of the shared part kept is not the one kept; a vectorised function is
-lowered; an instance a kept part has is no longer asked for; a body kept
-has no saved SIL; lowering reports an error. The front record (above),
+of the shared part kept is not the one kept; the shared part does not
+register with the runtime what the unit's code has it register (a witness
+table, a boxer, a describer: lowering a body makes them, and its SIL kept
+does not say so, `LlvmEmitter.registered`); a vectorised function is
+lowered; an instance a kept part has is no longer asked for; the program
+has its first global, or has lost its last (the entry point calls what sets
+them up); a body kept
+has no saved SIL; a part, kept or written, names a function the unit had
+and has in no part now (`KeptParts.lacking`: each part records the
+functions its IR names that others define); lowering reports an error. The
+bodies kept are bound then (`SemanticModel.bindReleased`), for the unit's
+lowering to find them as it finds the rest (#1424). The front record (above),
 made with the bodies kept as they were, may find a body kept reached
 after all — by a summary of #996 that lowering changed: it is lowered
 too, and the unit lowered again (`reached after lowering`), twice at
@@ -2337,8 +2641,7 @@ functions is what those say now (each part records the other units'
 functions it calls), so a summary another unit changed reaches the bodies
 kept that call it — and another unit compiled again with its key as it
 was, as its `.relied` no longer holds (#1057), keeps its parts, reaching
-only those bodies; what a body reached no longer calls
-stays in `.relied` until the unit is lowered whole.
+only those bodies; what no body calls now is not in its `.relied`.
 
 `--timings` counts `files kept`, `files reached`, `bodies kept`,
 `functions from SIL kept` and `units kept in parts lowered whole`; with
@@ -2350,7 +2653,7 @@ its warnings compared with those kept and said now; each part written has
 the functions and the IR the whole unit's has; each part kept has the
 functions it had and the key the whole unit's lowering gives it; the
 shared part's functions are as kept; and the unit's roots, types and asks
-are the same, its relied at least as much. An internal error says which,
+are the same, and what it relied on of other units. An internal error says which,
 and writes the IR of a part that differs (`<hash>.reached.ll`,
 `<hash>.whole.ll`). `front-end-reach-tests.sb` has a one-body change
 checking and lowering that body alone (and again with lines added above
@@ -2437,7 +2740,12 @@ scopes, inlined sites, display name, frame) and how the unit links it; the
 signature and linkage of each function of another part it calls, and the
 whole print of what a part compiled for vectors calls, which it copies;
 and the text of each file of another unit whose source the debug
-information carries, of those its functions name. So a body changed
+information carries, of those its functions name; and, in a build without
+debug information (`sable test`'s), what each function of another part it
+calls reads of the header of an object it is lent, as the caller may leave
+the header out. That, and the objects laid out as globals, are worked out
+from the unit's whole module once, for the emitters of all its parts
+(`ModuleFacts`, #1419). So a body changed
 compiles its file's part again; a signature changed, its part and those of
 the files calling it; a generic body changed, the part of the file
 declaring it alone, as its instances are there; and a unit compiled again
@@ -2480,54 +2788,82 @@ within each part, and ThinLTO across the parts at the link, as across
 units. What the linker keeps one of is `weak_odr` in such a part rather
 than `linkonce_odr`, as another part may use what its own does not, and a
 copy of another unit's function, internal, is copied into each part that
-calls it. The parts are not kept by keys of their own: the SIL passes
-inline across files, so a part would have to be keyed by what it inlines
-from every other; a unit changed is split and optimised again, and lld's
-ThinLTO cache (`cache/thinlto`, below) keeps the backends that did not
-change. As in a dev build, a unit is compiled whole the first time, and
+calls it. Each part is keyed as a dev build's is, by its SIL once the
+passes have run on the unit whole (#1406): what they inlined from another
+file is in it by then, so a rebuild writes and compiles the parts the
+change and what it is inlined into reach, and the others' objects are
+linked as they were; lld's ThinLTO cache (`cache/thinlto`, below) keeps the
+backends that did not change. As in a dev build, a unit is compiled whole the first time, and
 in parts from its next compile on, so a release build from nothing is as
 it was (the parts cost more in all: compiler/ from nothing in parts was
 307 s rather than 256 s). `SABLE_OPTIMISED_PART_SIZE` sets the size, a
 test's, to split a small program
 (`an-optimised-unit-compiled-again-is-optimised-in-parts` of
-`unit-parts-tests.sb`). With parts, the emitter and LLVM do work in
-proportion to the change; the front end, which checks and lowers the unit
-whole, is most of what is left (#1228, above).
+`unit-parts-tests.sb`).
+
+An optimised unit compiled again keeps the bodies no change reached too
+(**Parts kept**, above, #1406; `KeptParts.join`). The passes need every
+body, so what is kept is not objects but SIL as lowering made it, before
+any pass: each file's functions as `cache/objects/parts/<hash>.raw`, named
+by the hash of the text, and the unit's declarations (`<hash>.head`), which
+`cache/fronts/<unit>.kept` names, with the functions the unit alone defines
+and those it has copies of. A rebuild reaches the same bodies as a dev
+build's and checks and lowers those; every other function is read back, with
+the witness tables and what else the kept bodies had registered, and the
+libraries' code copied in, the passes run and the parts written as for a
+unit lowered whole, its functions, types and tables in the order of their
+names, so that the parts' keys do not hang on what was kept. What the front
+record finds reached by what lowering said (#996) is found before the
+passes. `SABLE_CHECK_FRONT=1` compares the module, before the passes, with
+the unit lowered whole: each function's SIL and linkage, what is registered,
+the roots, types, asks and what it relied on. Which body had a type
+registered with the runtime, or asked another unit for its tables, is not
+known: what one that is gone did lasts, unused, until the unit is next
+lowered whole, in a dev build too, and is all that the check lets differ.
 
 **A test harness in parts.** `sable test`, unoptimised, with no
 debug information, no coverage, no `--emit llvm-ir`, and for this machine
 (a harness for another is built once, to run there), still checks and
 lowers the program with its harness whole (`TestHarness.compile`), and runs
-its SIL passes; then writes it as the one unit of a program compiled
-separately (`HarnessParts.sb`): every function and global is the unit's,
-and what its code does not reach is left out as a program compiled whole
-leaves it (`SilUnitInfo.reached`). Its parts are a dev build's — one a file,
-the standard library's files the harness has among them, and a shared one,
-keyed in the same way, with each file's text — kept in
+its SIL passes. The program is checked once, with the harness, which only
+names its tests; it is checked alone as well only where that finds an error,
+so that the error is the program's own, or where the program has something of
+the harness's name (#1257). Then the harness is written as the one unit of a
+program compiled separately (`HarnessParts.sb`): every function and global is
+the unit's, and what its code does not reach is left out as a program
+compiled whole leaves it (`SilUnitInfo.reached`). Its parts are a dev build's
+— one a file, the standard library's files the harness has among them, and a
+shared one, keyed in the same way, with each file's text — kept in
 `target/test-parts/objects` (beside the program's `target`, or the
 directory's under `tests/lib/<Module>`), and linked with the object that
 registers their describers and the runtime. The key's salt is the
 compiler's executable and the options (`--doc`, `--exclusivity`, the
 target), not a library read from a checkout, whose code the keys already
 have. As with a unit, a harness is built whole the first time, and in parts
-from its next build on. The tests run as before: the program is the same,
+from its next build on: each package's harness for itself, as a workspace's
+packages share one cache (from nothing, in parts costs two to three times
+the whole, #1421). The tests run as before: the program is the same,
 in other objects. `unit-parts-tests.sb`'s
 `a-test-run-again-compiles-only-the-parts-a-change-reached` counts the
-parts. On `tests/lib/Sable.Text` (1,361 tests, 385 parts; the same machine;
-before is the 0.23.0 release, three runs each):
+parts. A part's key has whole the body of a function that calls inlined for a
+processor of its own (`@vectorised`) copy into it, and of nothing else the
+part names: the shared part, which names every test, was compiled again for
+each before (#1257). On `tests/lib/Sable.Text` (1,362 tests, 386 parts;
+Windows, a loaded machine, the least of three runs; before is 0.24.0 with the
+harness in parts of #1421, which took 5.4 s of the 0.23.0 release's 7.9 s
+with nothing changed):
 
 | | before | after |
 |---|---|---|
-| nothing changed | 7.9 s | 5.4 s (native 0.67 s, the link) |
-| a body of a test changed | 7.9 s | 5.8 s (3 parts) |
-| a body of `Sable.Text/Base64.sb` changed (`SABLE_LIBRARY_SOURCE`) | 13.2 s | 11.1 s (2 parts) |
-| the first build in parts, once | — | 20.6 s (every part) |
+| nothing changed | 12.1 s, 0 parts | 9.0 s, 0 parts |
+| a body of a test changed | 13.5 s, 2 parts | 8.9 s, 1 part |
+| a body of `Sable.Text/Base64.sb` changed (`SABLE_LIBRARY_SOURCE`) | 22.1 s, 2 parts | 16.5 s, 1 part |
+| the first build in parts, once | 18.8 s, every part | 13.0 s, every part |
 
-Most of what is left is the front end: the program checked twice (1.0 s,
-once to find the tests, once with the harness), lowered (1.25 s) and its
-passes run (1.0 s), and the tests' own 0.9 s. A change to the standard
-library's source checks and lowers it whole once more first (LibraryCheck,
-4.7 s), as before.
+What is left is the front end, once: the program checked and lowered with
+its harness and its passes run, and the tests' own 2.7 s. A change to the
+standard library's source checks and lowers it whole once more first
+(LibraryCheck), as before.
 
 Measured on compiler/ (macOS, M1 Max, a loaded machine, `-j 2`, each
 interleaved with the build before this change, `sable` built from the same
@@ -2548,6 +2884,40 @@ holding it), where before those 6 units were compiled whole;
 `SABLE_CHECK_PARTS` found the other 517 the same. A compiler built in
 release parts runs as fast as one built whole (`sable fmt --check lib
 compiler/src` 4.37 s of processor time either way).
+
+Measured again on compiler/ (Windows, 16 cores, a machine other work kept
+busy, so the processor time is given; `-j 8`), statements added in a body of
+`Driver/ExplainCommand.sb`, before #1406 and after:
+
+| | before | after |
+|---|---|---|
+| dev: SIL | 1.02–1.16 s | 0.13–0.17 s (0.14–0.21 s by the clock) |
+| dev: bind | 2.5–2.8 s | 0.63–0.73 s |
+| dev, in all, by the clock | 22–36 s | 7.1–8.2 s |
+| release: bodies checked and lowered | 844, the unit's | 1 |
+| release: bind; SIL; the SIL kept, read back | 3.3–3.4 s; 3.0–3.2 s; — | 0.7–0.9 s; 0.2 s; 1.5–1.6 s |
+| release: the SIL passes, over the unit whole | 8.8–9.4 s | 8.4–9.9 s |
+| release: parts written and compiled, of 5 | 5 (emit 3.4–3.8 s, LLVM 37–39 s) | none where the passes leave the code as it was, else 1 (emit 0.9 s, LLVM 8.8–9.5 s) |
+
+Of the bind, 1.4 s was the library of the checkout declared from its source
+and checked (`SABLE_LIBRARY_SOURCE`, below).
+
+A build from nothing takes the memory it took before parts and records were
+kept (0.23.0): compiler/, dev, one unit at a time (`-j 1`), 4,296 MB at its
+peak with 5,891 MB committed, where 0.23.0 took 4,301 MB and 5,884 MB for the
+same source; with `-j 4`, side by side, 9.22 and 9.20 GB committed, which
+hangs on the units LLVM compiles at once (8.6 to 9.2 GB from one run of
+0.23.0 to another).
+
+**A small program over libraries of generic code** (#1372). What a program
+of 20 lines instantiates from two libraries is most of its unit: a program
+that calls 120 generic types and functions of two published packages, one
+line of it changed, was 16.7–16.9 s with 0.23.0, 10–12 s of it LLVM on
+that unit. In parts, the instances are in those of the files declaring
+them, which the line does not reach: 1.8–2.2 s, one part of 130 written and
+compiled, in under 40 ms (Windows). The build before it, the second of
+all, makes every part, once: 9.9 s. (`a-line-changed-in-a-program-of-a-librarys-instances-compiles-its-own-part`
+of `unit-parts-tests.sb`.)
 
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard
@@ -2714,10 +3084,14 @@ build looks for an extended name in the library's text only when no unit
 declares a type of it, and only as a whole word, so `extension Point` of the
 program's `Point` reads neither `CodePoint` nor `FloatingPoint` (#479).
 
+A program that extends a type of the library's takes its declarations from the
+symbols too (#1406): the extension's members come after the library's own, as
+they do where the library is declared from source, whose extensions are attached
+first, and the type's conformances are checked again with it.
+
 The library is declared from its source, as before, whenever that could differ
 or is not worth it: a program that brings a file of the library or declares
-in one of its modules, or extends one of its types (whose members then come in
-another order); a first build, which compiles the library; a compile of a
+in one of its modules; a first build, which compiles the library; a compile of a
 single file (an optimised build, `sable dump sil`, a fallback to compiling
 whole) until a compile of it has checked the library whole (below); `sable check`,
 `sable test`'s harness, the documentation, and the language server, whose
@@ -2750,6 +3124,11 @@ rather than 277, and `examples/09-todo-api.sb` 960 of its library's 1,605.
 not made again. What it compiles is the same, to the byte
 (`build-cache-tests.sb`, `cli-tests.sb`'s
 `a-build-is-the-same-whatever-the-cache-held`).
+A program that lowers and does not compile, one with no entry point or
+whose lowering reports an error, is made again too before that is said: what
+is reported, and the module `sable dump sil` writes with it, as lowered, its
+own functions and those of the library they reach, does not depend on
+whether the library was known to check (#1636).
 
 **A dependency's declarations from its interface** (#471). A registry, git
 or path dependency's entry has its symbols too, `<package>.symbols` beside its
@@ -2835,8 +3214,9 @@ unit's key has the shape of every extension of the units it depends on, and,
 for each member the unit names, what its signature mentions: `dot.hid()`
 lays out the `Hidden` it returns, though the unit never writes that name
 (before #995 such a unit was kept when `Hidden` changed, and read its fields
-where they had been). One kind of extension still reaches every unit, the
-standard library's included: a conformance. The metadata of a type lists the
+where they had been). One kind of extension still reaches a unit that does not
+depend on its own,
+the standard library's included: a conformance. The metadata of a type lists the
 protocols it conforms to with the functions that meet them, which is how
 `value as? any P` finds them, and each unit that makes a value of the type
 writes that metadata, the linker keeping one. So a unit that puts an `Int` in
@@ -2846,7 +3226,9 @@ that conform a type, and of those that may declare what meets a conformance,
 since an overload beside it changes its name: those of the same type, of a
 class when a class is conformed (it may inherit the member), and of what is
 not known to be a type, such as a protocol, whose extensions give its
-defaults (`ConformingExtensions`). A program that conforms nothing by an
+defaults (`ConformingExtensions`). Of those, a unit has the ones of a type it
+can see: one that it, a unit it depends on or the standard library declares
+(#1413). A program that conforms nothing by an
 extension has none, and links the standard library's archive every such
 program shares, whatever members it adds to the library's types. The body of
 a member of an extension of `Int`, or of any type the program does not
@@ -3340,9 +3722,12 @@ The key is a SHA-256 over:
 - the enabled features, and the keys of the entries it was compiled
   against: a dependency's, the standard library's and those of its own
   dependencies (the standard library depends on nothing kept);
-- and the fingerprint of the conformances the program's extensions declare,
-  which the library's types' metadata lists — none, in most programs, so
-  they all link one archive.
+- and the fingerprint of the conformances the program's extensions declare
+  of the types the library can see, its own and those of what it depends on,
+  whose metadata lists them — none, in most programs, so they all link one
+  archive. A conformance of a type of the program's own (`@derive`) is not
+  among them: the library names no such type, and stays the entry it was
+  (#1413).
 
 An entry is made in a temporary directory beside where it goes and renamed
 into place, so builds running at once and the language server see it whole
@@ -3351,11 +3736,17 @@ and the first to rename keeps it. A unit whose archive does not link, or
 whose `.abi` disagrees with the program's, makes the build compile the
 program whole, as with any unit.
 
-`sable cache list` shows the entries with the fetched packages; `sable cache
+`sable cache list` shows the entries with the fetched packages, each with the
+profile it was made for (the runtime's too), and where two are of the same
+package, target and profile, what tells each from the others: a version, a
+flag, a module, a feature, as in `(release, -flto)` (#1412). `sable cache
 prune [--max-age <days>]` removes the entries another build of the compiler
 wrote, and its records that a library checks cleanly (below), the entries,
 packages and evaluated manifests no build has used in that many days
-(default 30), and what an interrupted build left half-made; `sable cache
+(default 30), and what an interrupted build left half-made: a
+`<hash>.tmp-<pid>-…` directory whose process is gone, or that is older than
+a day. A build removes those too as it starts, and `sable cache list` counts
+what is unfinished, being made or left, in its last line (#1414); `sable cache
 clean` removes everything, the records too. `sable cache warm [--target <triple>]
 [--profile dev|release]` makes the entries a build for that target and
 profile needs now: the runtime, and the standard library alone and with each
@@ -3444,6 +3835,18 @@ Of a body edit, parsing fell from 0.37–0.59 s to 0.15–0.30 s (496 of the
 501 files are parsed from interfaces) and binding from 1.1–2.3 s to
 0.5–0.9 s. `IncrementalTests` counts the units each kind of edit compiles.
 
+*A member that is a library alone* is only type-checked by `sable build`,
+its files and its dependencies' as one program, and what that says is kept
+in `target/<profile>/cache/checked/<member>.json` by the text of those files
+and what they are parsed with, as `sable check` keeps its answers in
+`target/check/` (#1681). A build whose files are those of the last says the
+same again and parses, checks and lowers none of them; `-v` says it as `cache
+<member> check: hit`. Before, each build checked and lowered every such
+member: on the workspace above, unchanged, `sable build` took 16 min 20 s
+and takes 12.5 s (Windows, one run before and three after, on a machine
+several other builds were loading, so the times are rough; a first build is
+as long as before, 14–16 min).
+
 ### The library of a checkout: `SABLE_LIBRARY_SOURCE`
 
 A compiler carries its standard library and runtime, as `#embed` constants
@@ -3454,12 +3857,15 @@ did too, from 0.9.3):
 generators) and `<root>/runtime/*` (the C, and `runtime/browser/`'s modules),
 from disk, under the names the embedded copies have. One place
 decides where they come from, and every reader goes through it
-(`LibrarySource`, `compiler/src/Symbols/LibrarySource.sb`). A library
-read so is used as source, never as a built interface or `std.symbols`
-(as `SABLE_LIBRARY_SYMBOLS=source`), and its files, by name and content,
-are hashed into the compiler's identity, with a mark that it reads a
-checkout: nothing the build cache holds from the embedded library is used
-with it, and two runs over the same files share their entries. A root that
+(`LibrarySource`, `compiler/src/Symbols/LibrarySource.sb`). Its files, by
+name and content, are hashed into the compiler's identity, with a mark that
+it reads a checkout: nothing the build cache holds from the embedded library
+is used with it, and two runs over the same files share their entries. Among
+them the library's own unit: a build that finds it kept declares the library
+from the symbols beside it (`std.symbols`), as with the embedded one, and the
+first build of a library changed declares it from its source (until 0.24.0
+every one did, and computed its constants again: 1.4 s of binding and 0.5 s
+of lowering in each rebuild of `compiler/`, #1406). A root that
 is not a directory, has no `lib/package.sb`, `lib/Sable.Core` or
 `runtime/sable_runtime.c`, or cannot be read is an error (exit status 2),
 never the embedded library instead. It is what lets a released compiler
@@ -3490,8 +3896,9 @@ the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
   Type.method`, anything not recognised — is named `*`;
 - the file's *uses*: every name it writes, bodies included — an
   identifier, or a keyword, which names a declaration too (`struct get`,
-  `fn region` called as `Words.region()`); a name a part of the interface
-  mentions is counted the same way.
+  or a free function `region`, declared in backticks and called as
+  `Words.region()`); a name a part of the interface mentions is counted the
+  same way.
 
 *The key.* `IncrementalBuild.DependencyKey` takes, for unit *u* and each
 unit *d* it depends on (`UnitGraph`, as before):
@@ -3805,6 +4212,10 @@ lowered and after the last pass, `1` as lowered and after every pass, so
 that a failure names the pass. `sable build --timings` says what it took
 (`verify`, and `pass: verify`).
 
+One check is made of every build as lowered, verified or not (`check slots`
+in the timings): that no vtable or witness table has two methods in one slot,
+which would call one for the other (#1586).
+
 **For a bug report.** A verifier's failure is an internal error that stops
 the build. An optimised build that skips the verifier goes on with the same
 bad SIL, and what would have been that message may be clang rejecting the
@@ -3874,7 +4285,12 @@ every entry and archive as it does a directory's, so the server is trusted
 to keep packages, not to vouch for them; the server checks besides that an
 archive's `package.sb`, evaluated, is the package and version its entry claims.
 `sable registry serve --root <dir>` is the reference server, and `sable
-registry token` issues its tokens (only their hashes are kept).
+registry token` issues its tokens (only their hashes are kept). It listens at
+the address of its `--listen` URL and no other, `http://127.0.0.1:8742/` where
+there is none: `http://[::1]:<port>/`, `localhost` for loopback, another
+address of the machine's, or every one it has for `[::]` alone, and every IPv4
+one for `0.0.0.0`.
+A path in the URL is one it serves under; a host's name is refused.
 
 `publish` refuses a dirty tree (`--allow-dirty`), a commit without a tag for
 the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
@@ -3882,6 +4298,18 @@ the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
 `install` (a package's binaries, built with the release profile, into
 `~/.sable/bin`), `uninstall`, `owner` and `cache list|prune|clean|warm` (§5.4,
 "The build cache") exist.
+
+`sable install --path <dir>` installs the package in that directory as it is
+there (#1422), whether or not its manifest lets it be published: it is built
+where `sable build --release` builds it, in its own workspace with that
+one's lock file, and installed as a registry's package is, `--bin` and
+`--force` among it. `$SABLE_HOME/installed.json` has the directory as its
+`path`, which `sable install --list` says; `uninstall` takes the package's
+name. A binary is recorded as its package's that installed it last: one
+replaced with `--force` is the other package's no more, one installed alone
+(`--bin`) joins those its package has there, and one the package no longer
+has is removed when it is installed whole. A workspace that is not itself a package is refused: a member is
+installed by its own directory.
 
 What a real deployment needs beyond this: TLS in front of the server (it
 speaks plain HTTP), a store that is backed up and served from more than one
@@ -3960,6 +4388,10 @@ the declarations but cannot read, write or run anything.
 
 - `sable fmt` has **no options**. One style, enforced, settled by argument once
   and then never again. Go's decision, and it was correct.
+  A formatted file's lines end in LF on every system, whatever they were
+  written with: those inside a multi-line string, a raw string and a block
+  comment too. No string changes its value by it, as each line break in one
+  is an LF however the file writes it (spec/lexical.md §1).
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always
@@ -4585,7 +5017,8 @@ What surprised:
 `LlvmMetadata`, and asks `LlvmDebugBuilder` for each node; the numbering is
 the text's (in the order made, one node for those alike that are not
 distinct), and the escaping of a name is the builder's. The global that keeps
-the types a debugger is told of, `sable.debug.types`, and gdb's scripts are
+the types a debugger is told of, `sable.debug.types` (of a unit compiled in
+parts, in each part the classes its code makes), and gdb's scripts are
 variables of a module, `section:` and `debug:` new to `variable` and
 `constant`; `LlvmModule.use` is `llvm.used`.
 
@@ -5315,7 +5748,13 @@ LLVM writes them in reverse (`constructorsReversed`): its first machine
 cannot be told `UseInitArray`, so a library's start ran before the
 describers it reads were registered. Both go with the next library.
 A trampoline's `targetFuncName` (no C API) is still missing: the
-debugger test of it fails until the shim gives it.
+debugger test of it fails until the shim gives it. A fatal error of lld's
+(a damaged archive, a COFF link with no entry point) ends the compiler with
+exit code 1 and no message (#1646): `SableLlvmLink` runs lld without LLVM's
+`CrashRecoveryContext`, by which lld returns from one. The checkout's shim
+enables it for the link, so the next library gives back what lld said; the
+compiler then says the link failed, and leaves any later link of the process
+to clang, as lld cannot run again after one.
 
 **The tests' IR.** The tests that read IR were written again for LLVM's
 printer (names quoted only where needed, attribute groups, `captures`,

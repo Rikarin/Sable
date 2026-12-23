@@ -13,7 +13,14 @@ import Sable.Time
 /// An entry may have tags; `removeByTag` makes every entry that had the tag
 /// as it was set gone, in memory at once, and in the distributed cache for
 /// whoever reads it next, here or elsewhere. What another process removes
-/// is gone from this one's memory when the entry's memory expiration comes.
+/// is gone from this one's memory when the entry's memory expiration comes,
+/// or when it next makes, sets or reads from the distributed cache an entry
+/// of the tag: each asks there how often each of its tags was removed.
+///
+/// What is being made while its key is removed or set, or one of its tags
+/// removed, was made of what was there before: those who asked for it
+/// before get it, and it is not kept, so that whoever asks after a removal
+/// returned gets what is made after it.
 ///
 /// ```sable
 /// let cache = HybridCache(distributed: MemoryDistributedCache())
@@ -73,70 +80,98 @@ public final class HybridCache {
     /// the options say. Made or read once, however many ask at a time: what
     /// it throws, they all do. What the distributed cache holds that is not
     /// a `T`, or not a value at all, is made again.
+    ///
+    /// It is made in a task of its own, with the task-locals of the first who
+    /// asked: a caller that is cancelled ends its own wait, with
+    /// CancellationError, and not that of the others. Once all of them are,
+    /// the making is cancelled, and who asks next has it made anew.
     public async fn getOrCreate<T: Serializable & Sendable>(
         _ key: String,
         tags: String[] = [],
         options: CacheEntryOptions? = none,
-        _ make: async () throws -> T
+        _ make: @escaping @Sendable async () throws -> T
     ) throws -> T {
         if let found = fresh(local.get(key), T.self) {
             return found
         }
 
-        let (flight, isOwn) = state.withLock { (held: inout HybridState) in
-            if let flight = held.flights[key] {
-                return (flight, false)
+        // Who is cancelled already starts nothing.
+        try Task.checkCancellation()
+        let (flight, reply, isOwn) = state.withLock { (held: inout HybridState) in
+            if let flight = held.flights[key], let reply = flight.join() {
+                return (flight, reply, false)
             }
 
-            let flight = Promise<HybridEntry, any Error>()
+            let flight = CacheFlight<HybridEntry>()
             held.flights[key] = flight
-            return (flight, true)
+            return (flight, flight.join()!, true)
         }
 
-        if !isOwn {
-            if let found = fresh(try await flight.value(), T.self) {
-                return found
-            }
-
-            return try await make()
+        if isOwn {
+            flight.start { await self.fly(key, flight, tags, options, make) }
+            return (try await flight.value(reply)).value as! T
         }
 
+        if let found = fresh(try await flight.value(reply), T.self) {
+            return found
+        }
+
+        return try await make()
+    }
+
+    // The value read or made, and those who wait told: the flight's work.
+    async fn fly<T: Serializable & Sendable>(_ key: String, _ flight: CacheFlight<HybridEntry>, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) {
         do {
-            let entry = try await read(key, tags, options, make)
-            landed(key)
-            flight.succeed(entry)
-            return entry.value as! T
+            let entry = try await read(key, flight, tags, options, make)
+            landed(key, flight)
+            flight.land(.Ok(entry))
         } catch {
-            landed(key)
-            flight.fail(error)
-            throw error
+            landed(key, flight)
+            flight.land(.Err(error))
         }
     }
 
     // The distributed cache's, or made and set: the flight's own work.
-    async fn read<T: Serializable & Sendable>(_ key: String, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) throws -> HybridEntry {
+    async fn read<T: Serializable & Sendable>(_ key: String, _ flight: CacheFlight<HybridEntry>, _ tags: String[], _ options: CacheEntryOptions?, _ make: async () throws -> T) throws -> HybridEntry {
         if let distributed = distributed {
             if let bytes = try await distributed.get(key) {
                 if let entry = try await decoded(bytes, T.self) {
-                    local.set(key, entry, options: localOptions)
+                    if isCurrent(key, flight) {
+                        local.set(key, entry, options: localOptions)
+                        if !isCurrent(key, flight) {
+                            local.remove(key)
+                        }
+                    }
+
                     return entry
                 }
             }
         }
 
+        // The tags as they are before it is made: one removed meanwhile
+        // makes it old.
+        let generations = try await self.generations(of: tags)
         let value = try await make()
-        let entry = HybridEntry(value: value, tags: tags, generations: tags.map { generation($0) }.toArray())
-        try await set(key, entry, value, options)
+        let entry = HybridEntry(value: value, tags: tags, generations: generations)
+        if isCurrent(key, flight) {
+            try await put(key, entry, value, options)
+            // Removed as it was being set, it may have been set after.
+            if !isCurrent(key, flight) {
+                try await drop(key)
+            }
+        }
+
         return entry
     }
 
     /// Sets the key's value in both, with the tags.
     public async fn set<T: Serializable & Sendable>(_ key: String, _ value: T, tags: String[] = [], options: CacheEntryOptions? = none) throws {
-        let entry = HybridEntry(value: value, tags: tags, generations: tags.map { generation($0) }.toArray())
-        try await set(key, entry, value, options)
+        let entry = HybridEntry(value: value, tags: tags, generations: try await generations(of: tags))
+        supersede(key)
+        try await put(key, entry, value, options)
     }
 
-    async fn set<T: Serializable>(_ key: String, _ entry: HybridEntry, _ value: T, _ options: CacheEntryOptions?) throws {
+    async fn put<T: Serializable>(_ key: String, _ entry: HybridEntry, _ value: T, _ options: CacheEntryOptions?) throws {
         local.set(key, entry, options: options.map { HybridCache.shorter($0, localOptions) } ?? localOptions)
         if let distributed = distributed {
             try await distributed.set(key, try HybridCache.payload(entry, value), options: options ?? entryOptions)
@@ -145,6 +180,11 @@ public final class HybridCache {
 
     /// Takes the key's entry out of both.
     public async fn remove(_ key: String) throws {
+        supersede(key)
+        try await drop(key)
+    }
+
+    async fn drop(_ key: String) throws {
         local.remove(key)
         if let distributed = distributed {
             try await distributed.remove(key)
@@ -156,8 +196,9 @@ public final class HybridCache {
         var newer = generation(tag) + 1
         if let distributed = distributed {
             if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
-                let theirs = HybridCache.number(shared, at: 0) + 1
-                newer = newer > theirs ? newer : theirs
+                if let theirs = HybridCache.sharedGeneration(shared) {
+                    newer = newer > theirs ? newer : theirs + 1
+                }
             }
 
             try await distributed.set(HybridCache.tagKey(tag), HybridCache.bytes(of: newer), options: CacheEntryOptions())
@@ -186,6 +227,26 @@ public final class HybridCache {
         return state.withLock { (held: inout HybridState) in held.generations[tag] ?? 0 }
     }
 
+    // How often each tag has been removed, here or by another process: an
+    // entry written with fewer would be as good as gone to every process
+    // that knows of the removal.
+    async fn generations(of tags: String[]) throws -> Int[] {
+        var all: Int[] = []
+        for tag in tags {
+            if let distributed = distributed {
+                if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
+                    if let theirs = HybridCache.sharedGeneration(shared) {
+                        noteGeneration(tag, theirs)
+                    }
+                }
+            }
+
+            all.append(generation(tag))
+        }
+
+        return all
+    }
+
     fn noteGeneration(_ tag: String, _ generation: Int) {
         state.withLock { (held: inout HybridState) in
             if (held.generations[tag] ?? 0) < generation {
@@ -194,9 +255,24 @@ public final class HybridCache {
         }
     }
 
-    fn landed(_ key: String) {
+    // What is being made for the key is no longer what it is to have: who
+    // asks from now on does not wait for it, and it is not kept.
+    fn supersede(_ key: String) {
         state.withLock { (held: inout HybridState) in
             _ = held.flights.remove(key)
+        }
+    }
+
+    // Whether what the flight makes is still what the key is to have.
+    fn isCurrent(_ key: String, _ flight: CacheFlight<HybridEntry>) -> Bool {
+        return state.withLock { (held: inout HybridState) in held.flights[key] === flight }
+    }
+
+    fn landed(_ key: String, _ flight: CacheFlight<HybridEntry>) {
+        state.withLock { (held: inout HybridState) in
+            if held.flights[key] === flight {
+                held.flights.remove(key)
+            }
         }
     }
 
@@ -210,7 +286,11 @@ public final class HybridCache {
         if let distributed = distributed {
             for (i, tag) in tags.enumerated() {
                 if let shared = try await distributed.get(HybridCache.tagKey(tag)) {
-                    noteGeneration(tag, HybridCache.number(shared, at: 0))
+                    guard let theirs = HybridCache.sharedGeneration(shared) else {
+                        return none
+                    }
+
+                    noteGeneration(tag, theirs)
                 }
 
                 if generation(tag) > generations[i] {
@@ -223,6 +303,10 @@ public final class HybridCache {
     }
 
     // ---- The distributed cache's bytes ----------------------------------
+
+    // Others write there too, so its bytes may be anything: every length is
+    // checked against what is there, and what is not an entry, or not a
+    // tag's generation, is as if there were none.
 
     // The entry as the distributed cache holds it: the tags' CBOR, their
     // generations', and the value's, each but the last after its length.
@@ -247,7 +331,7 @@ public final class HybridCache {
                 }
 
                 let length = number(bytes, at: at)
-                if length < 0 || at + 8 + length > bytes.count {
+                if length < 0 || length > bytes.count - at - 8 {
                     return none
                 }
 
@@ -257,7 +341,7 @@ public final class HybridCache {
 
             let tags = try Cbor.decode(String[].self, from: pieces[0])
             let generations = try Cbor.decode(Int[].self, from: pieces[1])
-            if tags.count != generations.count {
+            if tags.count != generations.count || generations.contains(where: { !isGeneration($0) }) {
                 return none
             }
 
@@ -280,11 +364,25 @@ public final class HybridCache {
         return all
     }
 
-    static fn number(_ bytes: U8[], at start: Int) -> Int {
-        if start + 8 > bytes.count {
-            return 0
+    // How often a tag has been removed, as the distributed cache has it;
+    // none for bytes that do not say.
+    static fn sharedGeneration(_ bytes: U8[]) -> Int? {
+        if bytes.count != 8 {
+            return none
         }
 
+        let generation = number(bytes, at: 0)
+        return isGeneration(generation) ? generation : none
+    }
+
+    // Whether a tag may have been removed so often. No cache counts so far
+    // as the limit, and past it there is room to count on.
+    static fn isGeneration(_ number: Int) -> Bool {
+        return number >= 0 && number < 1 << 62
+    }
+
+    // The number of the eight bytes there.
+    static fn number(_ bytes: U8[], at start: Int) -> Int {
         var value = 0
         for i in 0..<8 {
             value = (value << 8) | Int(bytes[start + i])
@@ -309,6 +407,6 @@ public final class HybridCache {
 }
 
 struct HybridState {
-    var flights: [String: Promise<HybridEntry, any Error>] = [:]
+    var flights: [String: CacheFlight<HybridEntry>] = [:]
     var generations: [String: Int] = [:]
 }

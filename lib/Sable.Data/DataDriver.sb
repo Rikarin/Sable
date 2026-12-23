@@ -33,9 +33,20 @@ public protocol DataDriver: Sendable {
 /// statement at a time, from one task at a time, except `cancel()`, which
 /// another task calls while a statement runs. A driver throws `DataError`
 /// for whatever the database reports, with its SQLSTATE; one of kind
-/// `.Connection` says the connection is broken, and a pool drops it. Its
+/// `.Connection` says the connection is broken, and a pool drops it, as it
+/// does after an error that is no `DataError` (`CancellationError` aside).
+/// Its
 /// deinit closes what it holds, as a pool lets a connection go without
 /// waiting for `close()`.
+///
+/// A statement whose task is cancelled still has to be read to its end, or
+/// the next one on the connection reads its answers, and a cancelled task's
+/// wait on a socket throws at once. So a driver runs what it does on the wire
+/// for a statement, from the first byte it writes to the last it reads, in a
+/// `withTaskCancellationShield`: `cancel()` is called all the same, as the
+/// task is cancelled, and what the database answers to it ends the statement.
+/// `rollback()`, `close()` of a result and the other calls that must be made
+/// in a cancelled task are shielded by `Connection` already.
 ///
 /// Savepoints and batches have defaults in standard SQL, which a driver
 /// whose database speaks otherwise (SQL Server's `SAVE TRANSACTION`) or
@@ -54,16 +65,23 @@ public protocol DriverConnection {
     fn prepare(_ sql: String) async throws -> any DriverStatement
 
     /// Runs the statements in order, rows they give left unread: how many
-    /// rows each changed. ADO.NET's `DbBatch`, JDBC's `executeBatch`.
+    /// rows each changed. ADO.NET's `DbBatch`, JDBC's `executeBatch`. The
+    /// `DataError` of a statement that fails has its place in the batch, from
+    /// 0, as its `statementIndex`, which a driver that replaces the default
+    /// sets; one of the batch's end, as a deferred constraint's, has none.
     fn executeBatch(_ statements: Statement[]) async throws -> Int[]
 
-    /// Begins a transaction, as the options say.
+    /// Begins a transaction, as the options say. If it throws, `rollback()`
+    /// is asked for next, in case one was begun.
     fn begin(_ options: TransactionOptions) async throws
 
-    /// Commits the transaction begun.
+    /// Commits the transaction begun. If it throws, whether the database
+    /// left the transaction open or not, `rollback()` is asked for next.
     fn commit() async throws
 
-    /// Rolls the transaction begun back.
+    /// Rolls the transaction begun back. If it throws, the connection is
+    /// closed and not used again, so after a begin or a commit that threw
+    /// and left none open it need do nothing, but may throw.
     fn rollback() async throws
 
     /// Marks a savepoint of the name in the transaction: `SAVEPOINT name`.
@@ -103,19 +121,45 @@ public protocol DriverConnection {
     /// what a pool asks of one before it lends it, where it is asked to.
     fn ping() async -> Bool
 
+    /// The session as it was when the connection was opened: what a pool
+    /// asks for before it lends again a connection that has run anything,
+    /// before its ping where it is asked for one, with no rows and no
+    /// transaction begun by `begin` open on it. What a program did by SQL
+    /// is undone: a transaction it began rolled back, settings, roles,
+    /// temporary tables and session locks dropped (PostgreSQL's `ROLLBACK`
+    /// and `DISCARD ALL`, MySQL's `COM_RESET_CONNECTION`). Throwing, of
+    /// whatever kind, drops the connection, and the pool lends another. It
+    /// runs in the task that borrows, whose cancelling calls `cancel()`.
+    ///
+    /// A driver may put the work off to the next statement's round trip; if
+    /// it fails there, that statement must not run, and throws a `DataError`
+    /// of kind `.Connection`. By default nothing: the next borrower gets
+    /// the session as the last one left it.
+    fn reset() async throws
+
     /// Closes the connection: a transaction still open is rolled back by
     /// the database.
     fn close() async
 }
 
 extension DriverConnection {
-    /// Each statement run in turn, its rows read to the end.
+    /// Each statement run in turn, its rows read to the end; the
+    /// `DataError` of one has its place as its `statementIndex`.
     public async fn executeBatch(_ statements: Statement[]) throws -> Int[] {
         var counts: Int[] = []
-        for statement in statements {
-            let result = try await execute(statement)
-            try await result.close()
-            counts.append(result.rowsAffected)
+        for i in 0..<statements.count {
+            do {
+                let result = try await execute(statements[i])
+                try await result.close()
+                counts.append(result.rowsAffected)
+            } catch {
+                guard var failure = error as? DataError else {
+                    throw error
+                }
+
+                failure.statementIndex = i
+                throw failure
+            }
         }
 
         return counts
@@ -150,6 +194,9 @@ extension DriverConnection {
     public async fn rollbackPrepared(_ id: String) throws {
         throw DataError(.Usage, "the driver has no two-phase commit")
     }
+
+    /// Nothing: the session stays as it was left.
+    public async fn reset() throws { }
 }
 
 /// What a statement gave, as a driver reads it: its columns and its rows,

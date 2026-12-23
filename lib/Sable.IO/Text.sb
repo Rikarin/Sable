@@ -107,8 +107,11 @@ public struct TextReader<Inner: Reader> {
     // The bytes of a UTF-16 or UTF-32 code unit the last chunk ended in.
     var leftover: U8[]
 
-    // Text decoded and not yet given as a line.
-    var pending: String
+    // The UTF-8 of the text decoded and not yet given as a line, from 'taken'
+    // on: what is before it was given. No line ends before 'searched'.
+    var pending: U8[]
+    var taken: Int
+    var searched: Int
     var ended: Bool
 
     // What each chunk is read into, kept from one to the next.
@@ -122,13 +125,31 @@ public struct TextReader<Inner: Reader> {
         self.codePage = none
         self.detecting = detectingByteOrderMark
         self.leftover = []
-        self.pending = ""
+        self.pending = []
+        self.taken = 0
+        self.searched = 0
         self.ended = false
         self.chunk = []
     }
 
-    /// The text of the next chunk read; empty at the end.
+    /// The text of the next chunk read; empty at the end. After `readLine`,
+    /// what was read past the line comes first.
+    ///
+    /// ```sable
+    /// var text = TextReader(MemoryStream("one\ntwo\nthree".utf8Bytes()))
+    /// assert(try! text.readLine() == "one")
+    /// assert(try! text.read() == "two\nthree" && try! text.read() == "")
+    /// ```
     public mutating fn read() throws(IoError) -> String {
+        if taken < pending.count {
+            return takeLine(to: pending.count, next: pending.count)
+        }
+
+        return try readChunk()
+    }
+
+    // The text of the next chunk of the inner reader's bytes.
+    mutating fn readChunk() throws(IoError) -> String {
         if ended {
             return ""
         }
@@ -261,8 +282,7 @@ public struct TextReader<Inner: Reader> {
 
     /// Every character to the end.
     public mutating fn readToEnd() throws(IoError) -> String {
-        var parts = [pending]
-        pending = ""
+        var parts: String[] = []
         while true {
             let text = try read()
             if text.isEmpty && ended {
@@ -276,27 +296,38 @@ public struct TextReader<Inner: Reader> {
     /// The next line, without its "\n" or "\r\n"; none at the end.
     public mutating fn readLine() throws(IoError) -> String? {
         while true {
-            if let newline = pending.firstIndex(of: '\n') {
-                var line = pending[..<newline].toString()
-                pending = pending[pending.index(after: newline)...].toString()
-                if line.hasSuffix("\r") {
-                    line = line[..<line.index(before: line.endIndex)].toString()
-                }
-
-                return line
+            if let found = pending[searched...].firstIndex(of: 0x0A) {
+                let end = searched + found
+                let isPair = end > taken && pending[end - 1] == 0x0D
+                return takeLine(to: isPair ? end - 1 : end, next: end + 1)
             }
 
             if ended {
-                if pending.isEmpty {
-                    return none
-                }
-
-                let last = pending
-                pending = ""
-                return last
+                return taken == pending.count ? none : takeLine(to: pending.count, next: pending.count)
             }
 
-            pending = pending + (try read())
+            // The start of a line is moved to the front once, however long it
+            // is, and looked through once.
+            if taken > 0 {
+                let rest = pending[taken...].toArray()
+                pending.removeAll(keepingCapacity: true)
+                pending.append(contentsOf: rest)
+                taken = 0
+            }
+
+            searched = pending.count
+            pending.append(utf8: try readChunk())
+        }
+    }
+
+    // The text not yet given up to 'end', what is after it from 'next' on.
+    mutating fn takeLine(to end: Int, next: Int) -> String {
+        let from = taken
+        taken = next
+        searched = next
+        // It was decoded to a String, and is cut at line breaks alone.
+        unsafe {
+            return .fromUtf8Unchecked(pending[from..<end])
         }
     }
 }
@@ -432,9 +463,9 @@ public struct CodePageEncoding: Equatable {
     public let page: CodePage
 
     // What a TextReader's decoder, and an EncodingWriter's encoder, run.
-    let decodeRunner: (inout CodePageDecoder, U8[:], Bool) -> String
-    let scalarRunner: (inout CodePageEncoder, Int, inout U8[]) -> Bool
-    let textRunner: (inout CodePageEncoder, String, inout U8[], Int) -> Bool
+    let decodeRunner: @Sendable (inout CodePageDecoder, U8[:], Bool) -> String
+    let scalarRunner: @Sendable (inout CodePageEncoder, Int, inout U8[]) -> Bool
+    let textRunner: @Sendable (inout CodePageEncoder, String, inout U8[], Int) -> Bool
 
     public operator == (lhs: CodePageEncoding, rhs: CodePageEncoding) -> Bool {
         return lhs.page == rhs.page

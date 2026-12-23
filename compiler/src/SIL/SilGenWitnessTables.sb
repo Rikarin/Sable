@@ -693,19 +693,35 @@ extension SilGen {
             receiver = BoundTypeExpression(syntax, selfParameter)
         }
 
+        // Of another instance than the type's own, held otherwise: what it
+        // is given and gives, converted.
+        let variant = variantOf(concrete, protocolType)
+        let converting = variant.map({ TypeSubstitution.forType($0) })
+        let asked = TypeSubstitution.forType(protocolType)
+
         // The requirement's parameters, read: new nodes each time, as the
         // C#'s Select makes them.
         fn accesses() -> BoundExpression[] {
             var all: BoundExpression[] = []
             for parameter in requirement.parameters {
-                all.append(BoundParameterAccess(syntax, parameter))
+                let access = BoundParameterAccess(syntax, parameter)
+                if let given = converting, !given.apply(parameter.type).equals(asked.apply(parameter.type)) {
+                    all.append(variantValue(BoundConversion(syntax, asked.apply(parameter.type), access, .Identity), given.apply(parameter.type)))
+                } else {
+                    all.append(access)
+                }
             }
 
             return all
         }
 
-        let made = BoundCall(syntax, receiver, requirement, accesses(), type: SilGen.resultOf(requirement)!)
+        let result = SilGen.resultOf(requirement)!
+        let made = BoundCall(syntax, receiver, requirement, accesses(), type: converting?.apply(result) ?? result)
         made.substitution = substitution
+        if let given = variant {
+            made.substitution = SilGen.withAssociatedTypes(requirement, TypeSubstitution(SilGen.withProtocolArguments(given, bound)))
+        }
+
         var call: BoundExpression = made
 
         // An operator is applied as an operator: what code that knows the
@@ -761,10 +777,14 @@ extension SilGen {
         // A subscript is indexed, as code that knows the type indexes it: an
         // array's elements, or the type's own subscript.
         if requirement.functionKind == .Subscript, let on = receiver {
-            let indexing = BoundIndexAccess(syntax, requirement.returnType, on, accesses())
+            let indexing = BoundIndexAccess(syntax, converting?.apply(requirement.returnType) ?? requirement.returnType, on, accesses())
             indexing.subscriptFunction = requirement
-            indexing.substitution = substitution
+            indexing.substitution = made.substitution
             call = indexing
+        }
+
+        if converting != none {
+            call = variantValue(call, asked.apply(result))
         }
 
         var statements: BoundStatement[] = []
@@ -924,6 +944,12 @@ extension SilGen {
         }
 
         bridge.returns = BoundFieldAccess(syntax, receiver, read, type: field.type)
+        if let own = variantOf(concrete, protocolType) {
+            // The type's own instance's, converted.
+            let given = BoundFieldAccess(syntax, receiver, read, type: TypeSubstitution.forType(own).apply(field.type))
+            bridge.returns = variantValue(given, TypeSubstitution.forType(protocolType).apply(field.type))
+        }
+
         bridge.takesNoParameters = field.isStatic
         bridge.selfType = concrete
         if let compiledOnce = template {

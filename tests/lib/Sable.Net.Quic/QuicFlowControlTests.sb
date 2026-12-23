@@ -1,0 +1,210 @@
+module QuicFlowControlTests
+
+// The connection's flow control (RFC 9000 §4) when streams end before they
+// are read: whichever end stops one, and in whatever order, its bytes are
+// credited once each, so that what the peer may send ahead of the reader is
+// never more than the window, and never less.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// Both ends of a connection whose server takes so many bytes ahead of its
+/// reader, of all streams together and of each, handshaken.
+fn pairOf(window: Int, stream: Int) -> QuicPair {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.connection.connectionReceiveWindow = window
+    options.connection.streamReceiveWindow = stream
+    options.connection.maxInboundUnidirectionalStreams = 100
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: options)
+    pair.exchange()
+    return pair
+}
+
+/// How many bytes the server holds unread of streams new to it that the
+/// client fills as far as it may.
+fn heldUnread(_ pair: inout QuicPair, streams count: Int) throws -> Int {
+    for _ in 0..<count {
+        let id = try require(pair.client.openStream(bidirectional: false))
+        try pair.client.write(id, pattern(1 << 20))
+    }
+
+    pair.exchange()
+    pair.advance(.seconds(1))
+    expect(pair.client.error == none && pair.server.error == none)
+    var held = 0
+    var accepted: Int[] = []
+    while let id = pair.server.acceptStream() {
+        accepted.append(id)
+    }
+
+    // Counted by reading them all, with nothing let through meanwhile.
+    for id in accepted {
+        while let bytes = try? pair.server.read(id, upTo: 1 << 20), !bytes.isEmpty {
+            held += bytes.count
+        }
+    }
+
+    return held
+}
+
+@test
+fn aStreamResetAndLetGoIsCreditedOnce() throws {
+    // RFC 9000 §4.1: the window is what the peer may send ahead.
+    var pair = pairOf(window: 1 << 20, stream: 1 << 20)
+    for _ in 0..<5 {
+        let id = try require(pair.client.openStream(bidirectional: true))
+        try pair.client.write(id, pattern(1_000_000))
+        pair.exchange()
+        let accepted = require(pair.server.acceptStream())
+        pair.client.abortWrite(id, errorCode: 7)
+        pair.exchange()
+        pair.server.release(accepted, errorCode: 0)
+        pair.exchange()
+    }
+
+    let held = try heldUnread(&pair, streams: 8)
+    expect(held <= 1 << 20 && held > 1 << 19, "\(held)")
+}
+
+@test
+fn streamsThatFilledTheWindowAndAreResetOpenItAgain() throws {
+    // RFC 9000 §4.5: the final size is what a reset stream took of it.
+    var pair = pairOf(window: 1 << 20, stream: 1 << 20)
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, pattern(1 << 20))
+    pair.exchange()
+    pair.client.abortWrite(id, errorCode: 7)
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    expect(!pair.server.isFinished(accepted))
+    expect(same(expectThrows(QuicError.self) { _ = try pair.server.read(accepted, upTo: 10) }, .StreamAborted(7)))
+    let next = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(next, pattern(100))
+    pair.advance(.seconds(1))
+    require(pair.server.acceptStream() == next)
+    expect(try pair.server.read(next, upTo: 1000) == pattern(100))
+    expect(pair.client.error == none && pair.server.error == none)
+}
+
+/// How a stream of a test ends.
+@derive(Equatable, Debug)
+enum Ending: Sendable {
+    /// Read to its end.
+    Read
+
+    /// Reset by its writer, unread, and a read throws.
+    Reset
+
+    /// Read in part, then reset, and let go unread.
+    ResetInPart
+
+    /// Reset, and then stopped by its reader too.
+    ResetThenStopped
+
+    /// Stopped by its reader while the writer has more to send, which is
+    /// answered with a reset.
+    Stopped
+
+    /// Stopped once all of it, and its end, has come.
+    StoppedAtItsEnd
+
+    /// Stopped with a hole in what came, the datagram of it lost.
+    StoppedWithAHole
+
+    /// Stopped by its reader as the writer resets it.
+    StoppedAsItIsReset
+}
+
+@test(arguments: [Ending.Read, .Reset, .ResetInPart, .ResetThenStopped, .Stopped, .StoppedAtItsEnd, .StoppedWithAHole, .StoppedAsItIsReset], [true, false])
+fn howeverStreamsEndTheWindowStaysAsItIs(ending: Ending, bidirectional: Bool) throws {
+    // RFC 9000 §4.1, §4.5: twenty streams of more than half a window each;
+    // bytes credited twice, or never, would show in the total held.
+    let window = 65536
+    var pair = pairOf(window: window, stream: window)
+    pair.advance(.seconds(1))
+    for round in 0..<20 {
+        let id = try require(pair.client.openStream(bidirectional: bidirectional))
+        try pair.client.write(id, pattern(40_000))
+        if ending == .Read || ending == .StoppedAtItsEnd {
+            try pair.client.finish(id)
+        }
+
+        if ending == .StoppedWithAHole {
+            // The first datagram lost, one of the next two that comes.
+            _ = require(pair.client.poll(now: pair.now))
+            let second = require(pair.client.poll(now: pair.now))
+            pair.server.receive(second, from: clientAddress, now: pair.now)
+        } else {
+            pair.exchange()
+        }
+
+        require(pair.server.acceptStream() == id, "\(round): the stream did not come")
+        match ending {
+            case .Read => {
+                expect(try pair.server.read(id, upTo: window).count == 40_000)
+                expect(try pair.server.read(id, upTo: window).isEmpty)
+            }
+            case .Reset => {
+                pair.client.abortWrite(id, errorCode: 1)
+                pair.exchange()
+                expect(expectThrows(QuicError.self) { _ = try pair.server.read(id, upTo: 10) } != none)
+            }
+            case .ResetInPart => {
+                expect(try pair.server.read(id, upTo: 10_000).count == 10_000)
+                pair.client.abortWrite(id, errorCode: 1)
+                pair.exchange()
+            }
+            case .ResetThenStopped => {
+                pair.client.abortWrite(id, errorCode: 1)
+                pair.exchange()
+                pair.server.abortRead(id, errorCode: 2)
+            }
+            case .Stopped, .StoppedAtItsEnd, .StoppedWithAHole => {
+                pair.server.abortRead(id, errorCode: 2)
+                // Nothing more to read, and a reader is told so.
+                expect(pair.server.isFinished(id))
+            }
+            case .StoppedAsItIsReset => {
+                pair.client.abortWrite(id, errorCode: 1)
+                pair.server.abortRead(id, errorCode: 2)
+            }
+        }
+
+        pair.exchange()
+        pair.server.release(id, errorCode: 0)
+        pair.client.release(id, errorCode: 0)
+        pair.advance(.seconds(1))
+    }
+
+    expect(pair.server.openStreamCount == 0 && pair.client.openStreamCount == 0, "\(pair.server.openStreamCount) and \(pair.client.openStreamCount) left")
+    // The limit goes up once half of it is used.
+    let held = try heldUnread(&pair, streams: 3)
+    expect(held <= window && held >= window / 2, "\(held)")
+}
+
+@test
+fn aReaderThatStopsAUnidirectionalStreamTellsItsWriter() throws {
+    // RFC 9000 §3.5: STOP_SENDING, answered with RESET_STREAM.
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [1, 2, 3])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    pair.server.abortRead(accepted, errorCode: 5)
+    expect(pair.server.isReadable(accepted) && pair.server.isFinished(accepted))
+    expect(try pair.server.read(accepted, upTo: 10) == [])
+    // It comes; the reset has not yet been acknowledged.
+    while let datagram = pair.server.poll(now: pair.now) {
+        pair.client.receive(datagram, from: serverAddress, now: pair.now)
+    }
+
+    expect(same(expectThrows(QuicError.self) { try pair.client.write(id, [4]) }, .StreamAborted(5)))
+    pair.advance(.seconds(1))
+    expect(pair.server.openStreamCount == 0 && pair.client.openStreamCount == 0)
+}

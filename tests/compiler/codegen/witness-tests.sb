@@ -1,0 +1,515 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Which member meets a protocol's requirement when the program runs (docs/03
+// §3.2): one of the requirement's signature that every type the conformance
+// covers has, and otherwise the protocol's default, the same through a
+// generic and through an existential (#1379, #1347).
+//=== a-member-of-a-constrained-extension-is-no-witness-of-an-unconstrained-conformance
+module Test
+protocol Describe { fn describe() -> String }
+extension Describe { fn describe() -> String { return "default" } }
+struct W<T> { var t: T }
+extension W: Describe { }
+extension W where T == Int { fn describe() -> String { return "int \(t &+ 1)" } }
+
+fn show<D: Describe>(_ d: D) -> String { return d.describe() }
+
+@main
+fn main() {
+    print(show(W(t: 41)))
+    print(show(W(t: "hello")))
+    let e: any Describe = W(t: 2.5)
+    print(e.describe())
+    let i: any Describe = W(t: 2)
+    print(i.describe())
+    print(W(t: 41).describe())
+}
+//=== nor-an-array-extension-s-of-some-elements
+module Test
+protocol Describe { fn describe() -> String }
+extension Describe { fn describe() -> String { return "default" } }
+extension<T> T[]: Describe { }
+extension Int[] { fn describe() -> String { return "ints" } }
+
+fn show<D: Describe>(_ d: D) -> String { return d.describe() }
+
+@main
+fn main() {
+    print(show([1]))
+    print(show(["a"]))
+    let e: any Describe = [1, 2]
+    print(e.describe())
+    print([1].describe())
+}
+//=== nor-a-constrained-extension-s-property
+module Test
+protocol Tagged {
+    static var kind: String { get }
+    var tag: String { get }
+}
+extension Tagged {
+    static var kind: String => "any kind"
+    var tag: String => "any tag"
+}
+struct W<T> { var t: T }
+extension W: Tagged { }
+extension W where T == Int {
+    static var kind: String => "int kind"
+    var tag: String => "int tag \(t &+ 1)"
+}
+
+fn tags<L: Tagged>(_ l: L) -> String { return "\(L.kind), \(l.tag)" }
+
+@main
+fn main() {
+    print(tags(W(t: 1)))
+    print(tags(W(t: "a")))
+    print("\(W<Int>.kind), \(W(t: 1).tag)")
+}
+//=== a-conformance-that-asks-as-much-is-met-by-it
+module Test
+protocol Sized { fn size() -> Int }
+struct Leaf: Sized { fn size() -> Int { return 3 } }
+struct V<T> { var t: T }
+extension V where T: Sized { fn size() -> Int { return t.size() + 1 } }
+extension V: Sized where T: Sized { }
+
+protocol Q { fn q() -> Int }
+protocol P { }
+protocol M { fn m() -> Int }
+extension P: M where Self: Q { }
+extension P where Self: Q { fn m() -> Int { return q() + 1 } }
+struct Both: P, Q { fn q() -> Int { return 4 } }
+struct Some<T>: P { var t: T }
+extension Some: Q where T: Sized { fn q() -> Int { return t.size() } }
+
+fn total<S: Sized>(_ s: S) -> Int { return s.size() }
+fn m<X: M>(_ x: X) -> Int { return x.m() }
+
+@main
+fn main() {
+    print(total(V(t: V(t: Leaf()))))
+    print(m(Both()))
+    print(m(Some(t: Leaf())))
+}
+//=== an-inherited-member-is-read-as-the-class-inherits-it
+module Test
+open class Base<T> {
+    var t: T
+    init(t: T) { self.t = t }
+    open fn get() -> T { return t }
+}
+protocol Gives { fn get() -> Int }
+final class Ints: Base<Int>, Gives { }
+
+fn given<X: Gives>(_ x: X) -> Int { return x.get() }
+
+@main
+fn main() {
+    print(given(Ints(t: 9)))
+    let g: any Gives = Ints(t: 10)
+    print(g.get())
+}
+//=== a-member-of-another-signature-leaves-the-default
+module Test
+protocol P { fn f() -> Int }
+extension P { fn f() -> Int { return 1 } }
+struct S: P { fn f() -> String { return "s" } }
+
+fn g<T: P>(_ t: T) -> Int { return t.f() }
+
+@main
+fn main() {
+    let p: any P = S()
+    print(p.f())
+    print(g(S()))
+    let s: String = S().f()
+    print(s)
+}
+//=== whatever-part-of-the-signature-differs
+module Test
+enum Bad: Error { Wrong }
+
+protocol P {
+    static fn make() -> Int
+    fn taken(_ x: Int) -> Int
+    fn mutates() -> Int
+    fn waits() -> Int
+    fn throwing() -> Int
+    fn labelled(a: Int) -> Int
+    fn changes(_ x: Int) -> Int
+    fn typed() -> Int
+}
+extension P {
+    static fn make() -> Int { return 1 }
+    fn taken(_ x: Int) -> Int { return 1 }
+    fn mutates() -> Int { return 1 }
+    fn waits() -> Int { return 1 }
+    fn throwing() -> Int { return 1 }
+    fn labelled(a: Int) -> Int { return 1 }
+    fn changes(_ x: Int) -> Int { return 1 }
+    fn typed() -> Int { return 1 }
+}
+struct S: P {
+    static fn make() -> String { return "s" }
+    fn taken(_ x: String) -> Int { return 2 }
+    mutating fn mutates() -> Int { return 2 }
+    fn waits() async -> Int { return 2 }
+    fn throwing() throws(Bad) -> Int { throw Bad.Wrong }
+    fn labelled(b: Int) -> Int { return 2 }
+    fn changes(_ x: inout Int) -> Int { return 2 }
+    static fn typed() -> Int { return 2 }
+}
+
+fn all<T: P>(_ t: T) -> Int[] {
+    return [T.make(), t.taken(1), t.mutates(), t.waits(), t.throwing(), t.labelled(a: 1), t.changes(1), t.typed()]
+}
+
+@main
+fn main() {
+    print("\(all(S()))")
+    let p: any P = S()
+    print("\([p.taken(1), p.mutates(), p.waits(), p.throwing(), p.labelled(a: 1), p.changes(1), p.typed()])")
+}
+//=== an-existential-that-conforms-is-given-unopened
+module Test
+protocol Shape {
+    fn area() -> Int
+    fn doubled() -> Self
+}
+struct Square: Shape {
+    var side: Int
+    fn area() -> Int { return side * side }
+    fn doubled() -> Square { return Square(side: side * 2) }
+}
+struct Strip: Shape {
+    var length: Int
+    fn area() -> Int { return length }
+    fn doubled() -> Strip { return Strip(length: length * 2) }
+}
+
+fn pair<T: Shape>(_ a: T, _ b: T) -> Int { return a.area() + b.area() }
+fn total<T: Shape>(_ all: T[]) -> Int {
+    var sum = 0
+    for each in all { sum += each.doubled().area() }
+    return sum
+}
+
+@main
+fn main() {
+    let a: any Shape = Square(side: 3)
+    let b: any Shape = Strip(length: 5)
+    print(pair(a, b))
+    print(total([a, b]))
+}
+//=== one-that-does-not-is-given-opened
+module Test
+protocol P {
+    static fn make() -> Int
+    fn same(_ o: Self) -> Bool
+}
+struct A: P {
+    static fn make() -> Int { return 7 }
+    fn same(_ o: A) -> Bool { return true }
+}
+
+fn g<T: P>(_ t: T) -> Int { return t.same(t) ? T.make() : 0 }
+
+@main
+fn main() {
+    let ps: (any P)[] = [A(), A()]
+    var sum = 0
+    for p in ps { sum += g(p) }
+    print(sum)
+}
+
+//=== an-extension-s-member-that-does-not-hold-hides-no-default
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+// Where its conditions are not met it is no candidate, and what the
+// protocol gives is called, as through a generic (#1513).
+protocol Describe {
+    fn describe() -> String
+    var kind: String { get }
+    subscript(_ i: Int) -> String { get }
+}
+
+extension Describe {
+    fn describe() -> String { return "default" }
+    var kind: String => "any"
+    subscript(_ i: Int) -> String => "default \(i)"
+}
+
+struct W<T> { var t: T }
+extension W: Describe { }
+extension W where T == Int {
+    fn describe() -> String { return "int" }
+    var kind: String => "whole"
+    subscript(_ i: Int) -> String => "int \(i)"
+}
+
+open class Base { fn told() -> String => "base" }
+class Under<T>: Base { }
+extension Under where T == Int { fn asked() -> String => "int" }
+
+fn through<D: Describe>(_ d: D) -> String => "\(d.describe()) \(d.kind) \(d[2])"
+
+fn main() {
+    let met = W(t: 1)
+    let unmet = W(t: "hello")
+    print("\(met.describe()) \(met.kind) \(met[1])")
+    print("\(unmet.describe()) \(unmet.kind) \(unmet[1])")
+    print("\(through(met)), \(through(unmet))")
+    print("\(Under<Int>().asked()) \(Under<String>().told())")
+}
+
+//=== a-subclass-of-a-generic-class-has-its-associated-types-with-its-arguments
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+// 'S.K' of a 'D: B<Int>' is Int, as a parameter's and a result's (#1594).
+protocol Store {
+    associatedtype K
+    fn get(_ k: K) -> String
+    fn one() -> K
+}
+
+fn g<S: Store>(_ s: S, _ k: S.K) -> String { return s.get(k) }
+fn k<S: Store>(_ s: S) -> S.K { return s.one() }
+
+class B<T>: Store {
+    let held: T
+    init(_ held: T) { self.held = held }
+    fn get(_ k: T) -> String { return "B \(k)" }
+    fn one() -> T => held
+}
+
+class D: B<Int> { }
+class E: D { }
+class M<U>: B<U[]> { }
+class N: M<String> { }
+
+fn main() {
+    print("\(g(B<Int>(5), 1)) \(g(D(6), 1)) \(g(E(7), 2)) \(g(N(["n"]), ["a", "b"]))")
+    print("\(k(D(6)) + 1) \(k(E(7)) + 1) \(k(N(["n"])).count)")
+}
+
+//=== an-enum-in-a-generic-type-is-of-the-type-s-arguments
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+// Each case of 'Outer<String>.Way' is one of that type (#1596).
+struct Outer<T> {
+    enum Way: U8 {
+        On, Back
+
+        fn n() -> Int => self == .On ? 1 : 2
+        fn other() -> Way => self == .On ? .Back : .On
+        static fn first() -> Way => .On
+    }
+
+    var x: T
+    var way: Way = .On
+    fn turned() -> Way => match way {
+        case .On   => .Back
+        case .Back => .On
+    }
+}
+
+extension Outer.Way { fn name() -> String => self == .Back ? "back" : "on" }
+
+fn told<T>(_ o: Outer<T>) -> String => o.way == .Back ? "back" : o.way.name()
+
+fn main() {
+    let w: Outer<String>.Way = .Back
+    let v = Outer<String>.Way.Back
+    print("\(w == .Back) \(w == v) \(v != .On) \(Outer<String>.Way.On == w)")
+    print("\(Outer<String>.Way.Back.n()) \(w.n()) \(w.other().n()) \(Outer<Int>.Way.first().name()) \(w.name())")
+    switch w {
+        case .On:   print("on")
+        case .Back: print("back")
+    }
+
+    if case .Back = v {
+        print("is back")
+    }
+
+    var o = Outer<Int>(x: 1)
+    o.way = o.turned()
+    print("\(told(o)) \(o.turned().name()) \(told(Outer<String>(x: "s")))")
+    let all: Outer<Int>.Way[] = [.On, .Back]
+    print(all.map({ $0.n() }))
+}
+
+//=== a-member-of-two-instances-of-a-protocol-is-the-one-that-fits
+// Of a type parameter, an existential or a protocol held to both: the
+// first's alone was found (#1665).
+module Test
+
+protocol H<T> {
+    fn take(_ x: T) -> String
+    subscript(i: T) -> String { get }
+    fn both(_ x: T) -> String
+}
+
+struct S: H<Int>, H<String> {
+    fn take(_ x: Int) -> String => "int \(x)"
+    fn take(_ x: String) -> String => "text \(x)"
+    subscript(i: Int) -> String => "at \(i)"
+    subscript(i: String) -> String => "named \(i)"
+}
+
+protocol Both: H<Int>, H<String> { }
+extension S: Both { }
+extension H {
+    fn twice(_ x: T) -> String => take(x) + take(x)
+
+    // A default is of the instance that is met.
+    fn both(_ x: T) -> String => "default " + take(x)
+}
+
+fn bound<P: H<Int> & H<String>>(_ p: P) -> String => p.take(1) + p.take("a") + p[2] + p["b"]
+fn whole<P>(_ p: P) -> String where P: H<Int>, P: H<String> => p.take(1) + p.take("a")
+fn opaque(_ p: some H<Int> & H<String>) -> String => p.take(1) + p.take("a")
+fn boxed(_ p: any H<Int> & H<String>) -> String => p.take(1) + p.take("a")
+fn refined<P: Both>(_ p: P) -> String => p.take(1) + p.take("a")
+fn refinedBox(_ p: any Both) -> String => p.take(1) + p.take("a")
+
+fn defaults<P: H<Int> & H<String>>(_ p: P) -> String => p.both(1) + p.both("a") + p.twice(2) + p.twice("b")
+fn defaultsBoxed(_ p: any Both) -> String => p.both(1) + p.both("a")
+
+// As a value, of the type asked.
+fn value<P: H<Int> & H<String>>(_ p: P) -> String {
+    let f: (Int) -> String = p.take
+    let g: (String) -> String = p.take
+    return f(3) + g("c")
+}
+
+fn values(_ p: any H<Int> & H<String>, _ b: any Both) -> String {
+    let f: (Int) -> String = p.take
+    let g: (String) -> String = p.take
+    let h: (String) -> String = b.take
+    return f(3) + g("c") + h("d") + p[4] + p["e"] + b["f"]
+}
+
+// Seen as one of them alone.
+fn text(_ h: any H<String>) -> String => h.take("one") + h["two"]
+
+// Static members, initialisers and results.
+protocol M<T> {
+    init(_ x: T)
+    static fn make(_ x: T) -> Int
+    fn give() -> T
+}
+
+final class Q: M<Int>, M<String> {
+    let k: Int
+    init(_ x: Int) { k = x }
+    init(_ x: String) { k = x.utf8Count }
+    static fn make(_ x: Int) -> Int => x
+    static fn make(_ x: String) -> Int => -x.utf8Count
+    fn M<Int>.give() -> Int => k
+    fn M<String>.give() -> String => "k\(k)"
+}
+
+fn made<P: M<Int> & M<String>>(_ p: P.Type) -> String {
+    let n: Int = P(5).give()
+    let s: String = P("abc").give()
+    return "\(n) \(s) \(P.make(1)) \(P.make("xy"))"
+}
+
+// Of two protocols' as well.
+protocol A { fn f(_ x: Int) -> Int }
+protocol B { fn f(_ x: String) -> Int }
+struct AB: A, B {
+    fn f(_ x: Int) -> Int => 1
+    fn f(_ x: String) -> Int => 2
+}
+
+fn two<P: A & B>(_ p: P) -> Int => p.f(1) * 10 + p.f("x")
+fn twoBoxed(_ p: any A & B) -> Int => p.f(1) * 10 + p.f("x")
+
+@main
+fn main() {
+    let s = S()
+    print(bound(s))
+    print(whole(s))
+    print(opaque(s))
+    print(boxed(s))
+    print(refined(s))
+    print(refinedBox(s))
+    print(defaults(s))
+    print(defaultsBoxed(s))
+    print(value(s))
+    print(values(s, s))
+    let both: any Both = s
+    let pair: any H<Int> & H<String> = s
+    print(text(both) + text(pair) + text(pair as any H<String>) + (both as any H<Int>).take(9))
+    print(s.twice(1) + s.twice("a"))
+    print(made(Q.self))
+    print("\(two(AB())) \(twoBoxed(AB()))")
+}
+
+//=== a-some-parameter-meets-a-generic-requirement-and-the-other-way-round
+// They are one signature written two ways (#1665).
+module Test
+
+protocol Generic {
+    fn f<T: Hashable>(_ x: T) -> String
+    fn pair<A: Equatable, B: Hashable>(_ a: A, _ b: B) -> String
+    fn swapped<A, B: Equatable>(_ b: B, _ a: A) -> String
+    static fn make<T: Hashable>(_ x: T) -> Self
+    fn total<X: Sequence>(_ xs: X) -> Int where X.Element == Int, X.Failure == Never
+}
+
+struct S: Generic {
+    let from: String
+    fn f(_ x: some Hashable) -> String => "f \(x) \(from)"
+    fn pair(_ a: some Equatable, _ b: some Hashable) -> String => "pair \(a) \(b) \(a == a)"
+    fn swapped<A>(_ b: some Equatable, _ a: A) -> String => "swapped \(b) \(a)"
+    static fn make(_ x: some Hashable) -> S => S(from: "\(x)")
+    fn total(_ xs: some Sequence<Int>) -> Int {
+        var sum = 0
+        for x in xs { sum += x }
+        return sum
+    }
+}
+
+protocol Opaque {
+    fn f(_ x: some Hashable) -> String
+    fn total(_ xs: some Sequence<Int>) -> Int
+    fn looser(_ x: some Hashable) -> String
+}
+
+class K: Opaque {
+    fn f<T: Hashable>(_ x: T) -> String => "k \(x)"
+    fn total<X: Sequence>(_ xs: X) -> Int where X.Element == Int, X.Failure == Never {
+        var sum = 0
+        for x in xs { sum -= x }
+        return sum
+    }
+
+    fn looser(_ x: some Equatable) -> String => "looser \(x) \(x == x)"
+}
+
+fn generic<G: Generic>(_ g: G) -> String => g.f(1) + ", " + g.f("a") + ", " + g.pair(1, "b") + ", " + g.swapped("c", 2) + ", " + G.make(7).f(true) + ", \(g.total([1, 2, 3]))"
+fn opaque<O: Opaque>(_ o: O) -> String => o.f(1) + ", " + o.f("a") + ", \(o.total([1, 2, 3])), " + o.looser("l")
+
+@main
+fn main() {
+    let s = S(from: "here")
+    print(s.f(2))
+    print(generic(s))
+    let g: any Generic = s
+    print(g.f(3) + ", " + g.pair("p", true) + ", " + g.swapped(1, "z"))
+    let k = K()
+    print(k.f(2))
+    print(opaque(k))
+    let o: any Opaque = k
+    print(o.f("any") + ", " + o.looser(8))
+}

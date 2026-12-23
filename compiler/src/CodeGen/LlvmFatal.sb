@@ -1,0 +1,157 @@
+module Compiler.CodeGen
+
+// What LLVM ends the process with ('LLVM ERROR: …', its
+// report_fatal_error), said with the function it was compiling (#1680):
+// often LLVM says none, or finds the fault only as it writes the object,
+// the functions behind it.
+
+import Sable.Concurrency
+import Sable.Interop
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// What a thread has LLVM write as an object, and which of its functions the
+/// fault is known to be in while it is looked for.
+struct LlvmWork {
+    let unit: String
+    let native: LlvmNative
+
+    /// What it is compiled for; null while the passes run, when the module
+    /// is not one to compile again, and the unit alone is said.
+    let machine: LlvmRef
+
+    /// Where a try is written, and taken away.
+    let path: String
+
+    /// What LLVM said first; none before it did.
+    var reason: String? = none
+
+    /// The functions the fault is in, by their places in the module, and
+    /// those of them being compiled again alone.
+    var among: Range<Int> = 0..<0
+    var trying: Range<Int> = 0..<0
+}
+
+/// LLVM's fatal errors, which it never returns from: it calls the handler
+/// installed here, on the thread it met one on, and ends the process after.
+struct LlvmFatal {
+    static let working: ThreadLocal<LlvmWork?> = ThreadLocal { none }
+
+    /// Installs the handler; once a process (LlvmCompile.initialize).
+    static fn install(_ c: LlvmApi) {
+        c.installFatalErrorHandler(cFunction(LlvmFatal.met))
+    }
+
+    /// 'body', which has LLVM optimise the unit's module, or with 'machine'
+    /// write it as machine code: a fatal error meanwhile is said with the
+    /// unit, and the function where it is written. 'path': where a function
+    /// tried again is written.
+    static fn during<R>(_ n: LlvmNative, _ machine: LlvmRef, unit: String, path: String, _ body: () -> R) -> R {
+        working.value = LlvmWork(unit: unit, native: n, machine: machine, path: path)
+        defer {
+            working.value = none
+        }
+
+        return body()
+    }
+
+    /// LLVM's call, with what is wrong. The function is found by compiling
+    /// the module's functions again, half of those left at a time: each try
+    /// that is well leaves the other half, and one that fails calls this
+    /// again, further in, with half as many. What a try costs is paid only
+    /// here, where nothing else is left to do.
+    static fn met(_ said: RawPtr<CChar>) {
+        let reason = unsafe { CStr.viewing(said).string }
+        guard var work = working.value else {
+            // The link's LTO, on a thread of LLVM's own: said as LLVM says it.
+            LlvmFatal.say("LLVM ERROR: \(reason)")
+            return
+        }
+
+        if work.reason == none {
+            work.reason = reason
+            work.among = 0..<(work.machine.isNull ? 0 : LlvmFatal.defined(work.native).count)
+        } else {
+            work.among = work.trying
+        }
+
+        while work.among.count > 1 {
+            let half = work.among.lowerBound + work.among.count / 2
+            work.trying = work.among.lowerBound..<half
+            working.value = work
+            LlvmFatal.compile(work)
+            work.among = half..<work.among.upperBound
+        }
+
+        // Found only by what others were not: tried itself, unless it was what failed just now.
+        if work.among.count == 1 && work.trying != work.among {
+            work.trying = work.among
+            working.value = work
+            LlvmFatal.compile(work)
+            work.among = 0..<0
+        }
+
+        let first = work.reason ?? reason
+        let names = LlvmFatal.defined(work.native)
+        let place = work.among.count == 1 ? "the function '\(LlvmFatal.shown(work.native, names[work.among.lowerBound]))' of unit '\(work.unit)'" : "unit '\(work.unit)'"
+        _ = try? File.remove(work.path)
+        LlvmFatal.say("error: LLVM could not compile \(place) (a compiler bug): \(first)")
+        Process.exit(1)
+    }
+
+    static fn say(_ text: String) {
+        var errors = StandardError()
+        errors.write(text + "\n")
+    }
+
+    /// The functions the module defines, in its order.
+    static fn defined(_ n: LlvmNative) -> LlvmRef[] => LlvmFatal.defined(n.c, n.llvmModule)
+
+    static fn defined(_ c: LlvmApi, _ llvmModule: LlvmRef) -> LlvmRef[] {
+        var found: LlvmRef[] = []
+        var function = c.getFirstFunction(llvmModule)
+        while !function.isNull {
+            if c.isDeclaration(function) == 0 {
+                found.append(function)
+            }
+
+            function = c.getNextFunction(function)
+        }
+
+        return found
+    }
+
+    /// A function's name in SIL, or C's.
+    static fn shown(_ n: LlvmNative, _ function: LlvmRef) -> String {
+        let symbol = n.name(of: function)
+        return symbol.hasPrefix("sable.") ? SymbolNames.demangle(String(symbol.dropFirst(6))) : symbol
+    }
+
+    /// The functions 'work' tries, compiled alone: a copy of the module in
+    /// which the others are another module's to write
+    /// ('available_externally').
+    static fn compile(_ work: LlvmWork) {
+        let c = work.native.c
+        let copy = c.cloneModule(work.native.llvmModule)
+        let functions = LlvmFatal.defined(c, copy)
+        for i in 0..<functions.count where !work.trying.contains(i) {
+            c.setComdat(functions[i], .null)
+            // LLVMAvailableExternallyLinkage (1).
+            c.setLinkage(functions[i], 1)
+        }
+
+        unsafe {
+            let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
+            said.store(.null, at: 0)
+            _ = work.path.withCString { c.targetMachineEmitToFile(work.machine, copy, $0.pointer, 1, said) }
+            if !said.load(at: 0).isNull {
+                c.disposeMessage(said.load(at: 0))
+            }
+
+            said.deallocate()
+        }
+
+        c.disposeModule(copy)
+    }
+}

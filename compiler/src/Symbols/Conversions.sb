@@ -29,6 +29,16 @@ public struct Conversions {
         self.core = core
     }
 
+    /// What an optional holds, through every optional it is.
+    static fn innermost(_ type: TypeSymbol) -> TypeSymbol {
+        var held = type
+        while let optional = held as? OptionalTypeSymbol {
+            held = optional.underlyingType
+        }
+
+        return held
+    }
+
     /// The conversion from source to target, or none when there is none.
     public fn classify(_ given: TypeSymbol, _ wanted: TypeSymbol, _ sourceIsLiteral: Bool) -> ConversionKind? {
         // An error on either side converts, so one mistake stays one mistake.
@@ -172,6 +182,13 @@ public struct Conversions {
                 return .Upcast
             }
 
+            // A '((Int) -> Int)?' where a '((Int) throws -> Int)?' is
+            // wanted: what it holds converted as it is alone (#1699).
+            if let wrapped = source as? OptionalTypeSymbol, Conversions.innermost(wrapped) is FunctionTypeSymbol, Conversions.innermost(optional) is FunctionTypeSymbol,
+                classify(wrapped.underlyingType, optional.underlyingType, false) == .Upcast {
+                return .Upcast
+            }
+
             // A 'Node?' where an 'AnyObject?' is wanted.
             if let wrapped = source as? OptionalTypeSymbol, ClassBound.isAnyObjectProtocol(optional.underlyingType), !(wrapped.underlyingType is OptionalTypeSymbol),
                 !wrapped.underlyingType.equals(optional.underlyingType), ClassBound.isClass(wrapped.underlyingType, equivalence) {
@@ -216,7 +233,7 @@ public struct Conversions {
 
         // 'any P' and 'some P' accept whatever conforms to P.
         if let existential = target as? ExistentialTypeSymbol {
-            return Conversions.satisfies(source, existential.constraint, equivalence) || Conversions.conformsVariantly(source, existential.constraint, equivalence) ? .Existential : none
+            return Conversions.satisfies(source, existential.constraint, equivalence) || conformsVariantly(source, existential.constraint, equivalence) ? .Existential : none
         }
 
         if let opaque = target as? OpaqueTypeSymbol {
@@ -505,7 +522,8 @@ public struct Conversions {
         // A type parameter is Sendable too where the code around requires it
         // to be: 'extension AsyncSequence where Self: Sendable'.
         if Sendability.isSendableProtocol(constraint) {
-            return Sendability.isSendable(source) || isAbstract && Conversions.constraintsSatisfy(source, constraint, context)
+            var walked = HeldTypes(in: context)
+            return Sendability.why(source, &walked) == none
         }
 
         // PlainData too: a type is its bytes alone, or it is not.
@@ -824,49 +842,6 @@ public struct Conversions {
         return found
     }
 
-    /// True when a type conforms to a protocol its existential may be used
-    /// variantly for (docs/03 §3.4): a DogProducer, a 'Producer<Dog>', is an
-    /// 'any Producer<Animal>' when T is declared 'out', and an
-    /// AnimalConsumer an 'any Consumer<Dog>' when it is 'in'.
-    ///
-    /// Only an existential is variant: a generic parameter constrained to
-    /// 'Producer<Animal>' is invariant, as every generic type is.
-    static fn conformsVariantly(_ source: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence?) -> Bool {
-        guard let wanted = constraint as? NamedTypeSymbol, wanted.typeKind == .Protocol, wanted.isConstructed,
-            wanted.originalDefinition.typeParameters.contains(where: { $0.variance != .None }) else {
-            return false
-        }
-
-        var heldBack: String? = none
-        return Conversions.reaches(source, context, of: source, &heldBack, { supertype in
-            guard let candidate = supertype as? NamedTypeSymbol, candidate.isConstructed,
-                candidate.originalDefinition === wanted.originalDefinition else {
-                return false
-            }
-
-            let parameters = wanted.originalDefinition.typeParameters
-            var fits = true
-            var i = 0
-            while i < parameters.count && fits {
-                let had = candidate.typeArguments[i]
-                let asked = wanted.typeArguments[i]
-                if had.equals(asked) {
-                    fits = true
-                } else if parameters[i].variance == .Out {
-                    fits = Conversions.isDerivedFrom(had, asked)
-                } else if parameters[i].variance == .In {
-                    fits = Conversions.isDerivedFrom(asked, had)
-                } else {
-                    fits = false
-                }
-
-                i += 1
-            }
-
-            return fits
-        })
-    }
-
     /// True when 'constructed' is 'definition' applied to its own type
     /// parameters.
     static fn isOwnConstruction(_ definition: TypeSymbol, _ constructed: TypeSymbol) -> Bool {
@@ -896,6 +871,10 @@ public struct Conversions {
         let why = PlainData.because(type, constraint)
         if !why.isEmpty {
             return why
+        }
+
+        if let itself = Conversions.whyNotItself(type, constraint), Conversions.satisfies(type, constraint, context) {
+            return ": what it holds is, and it is not: \(itself)"
         }
 
         let endless = ConformanceQuestions.because(type, constraint, context)

@@ -551,14 +551,14 @@ extension SilInterpreter {
             return try partsDescribed(parts, tuple.elements, "(", ")", depth)
         }
 
-        if type.described.kind == .Optional, let optional = silType as? EnumType, let held = value as? EnumValue {
+        if type.described.kind == .Optional, let optional = type.type as? EnumType, let held = value as? EnumValue {
             let present = optional.cases.firstIndex(where: { $0.name == "Some" }) ?? 0
             if held.caseIndex != present {
                 return allocate(HeapString("none"))
             }
 
             // An optional '()' holds no payload: present, it is '()'.
-            guard let wrapped = optional.cases[present].payload else {
+            guard let wrapped = type.described.arguments.first else {
                 return allocate(HeapString("()"))
             }
 
@@ -877,7 +877,7 @@ extension SilInterpreter {
         var given = value
         var known = type
         while TypeMetadata.isStructuralUnion(known.type), let held = given as? EnumValue {
-            known = metadataOf((known.type as! EnumType).cases[held.caseIndex].payload!)
+            known = metadataOf(known.described.arguments[held.caseIndex])
             given = held.payload
         }
 
@@ -903,7 +903,7 @@ extension SilInterpreter {
             return true
         }
 
-        let held = box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type
+        let held = box.type.fields[0].type
         let value = box.fields[0]
         let dynamicType = try SilInterpreter.heldType(box)
 
@@ -954,13 +954,69 @@ extension SilInterpreter {
             // no Int? but an Int: that Int, as some (#509).
             let someIndex = optional.caseIndex("Some")
             let wrapped = Slot()
-            if someIndex >= 0, let payload = optional.cases[someIndex].payload, try castOpened(box, metadataOf(payload), wrapped, depth) {
+            if someIndex >= 0, let payload = to.described.arguments.first, try castOpened(box, metadataOf(payload), wrapped, depth) {
                 try place.set(EnumValue(someIndex, try wrapped.get()))
                 result = true
             }
         }
 
+        // What an optional the box holds does, asked in turn (#1386).
+        if !result, let opened = try unwrappedBox(box, depth), let within = opened as? HeapObject {
+            result = try castOpened(within, to, place, depth)
+            try release(within.type, within, depth)
+        } else if !result, to.described.kind == .Optional, let optional = to.type as? EnumType, try holdsNone(box) {
+            try place.set(EnumValue(optional.caseIndex("None"), none))
+            result = true
+        }
+
         return result
+    }
+
+    /// Whether a box holds the 'none' of an optional: the runtime's
+    /// 'sable_box_holds_none' (#1518).
+    fn holdsNone(_ outer: HeapObject) throws(SilTrap) -> Bool {
+        let box = try SilInterpreter.boxInnermost(outer)
+        guard metadataOf(box.type.fields[0].type).described.kind == .Optional, let optional = box.type.fields[0].type as? EnumType, let value = box.fields[0] as? EnumValue else {
+            return false
+        }
+
+        return optional.cases[value.caseIndex].name == "None"
+    }
+
+    /// What the optional a box holds does, in a box of its own, or none:
+    /// the runtime's 'sable_box_unwrapped' (#1386).
+    fn unwrappedBox(_ outer: HeapObject, _ depth: Int) throws(SilTrap) -> AnyValue {
+        let box = try SilInterpreter.boxInnermost(outer)
+        let type = metadataOf(box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type)
+        guard type.described.kind == .Optional, let optional = type.type as? EnumType, let present = optional.cases.firstIndex(where: { $0.name == "Some" }),
+            let wrapped = optional.cases[present].payload, let described = type.described.arguments.first, let value = box.fields[0] as? EnumValue else {
+            return none
+        }
+
+        if value.caseIndex == present {
+            try retain(wrapped, value.payload)
+            let boxed = try boxedOpaque(value.payload, metadataOf(described), depth)
+
+            // Of an existential made of another instance's (#1399), that one's box.
+            guard let given = boxed as? HeapObject else {
+                return boxed
+            }
+
+            let inner = try SilInterpreter.boxInnermost(given)
+            if inner !== given {
+                try retain(inner.type, inner)
+                try release(given.type, given, depth)
+            }
+
+            return inner
+        }
+
+        // 'none' of an 'Int??' is an 'Int?' too, 'none' of it.
+        guard metadataOf(wrapped).described.kind == .Optional, let inner = wrapped as? EnumType, let absent = inner.cases.firstIndex(where: { $0.name == "None" }) else {
+            return none
+        }
+
+        return try boxedOpaque(EnumValue(absent, none), metadataOf(described), depth)
     }
 
     /// The object a value is as an 'any Error', or none where its type does
@@ -1005,9 +1061,22 @@ extension SilInterpreter {
 
     /// A box, or the object of the 'any Error' it holds, which is one
     /// itself (#948).
-    static fn boxOpened(_ box: HeapObject) throws(SilTrap) -> HeapObject {
+    static fn boxOpened(_ held: HeapObject) throws(SilTrap) -> HeapObject {
+        let box = try SilInterpreter.boxInnermost(held)
         if box.type.typeArguments.count == 1, SilInterpreter.isErrorObject(box.type.typeArguments[0]), let error = box.fields[0] as? HeapObject {
             return try SilInterpreter.alive(error)
+        }
+
+        return box
+    }
+
+    /// The box of the value itself: that of the existential a box holds,
+    /// where it holds one, as 'sable_box_innermost' says it.
+    static fn boxInnermost(_ outer: HeapObject) throws(SilTrap) -> HeapObject {
+        var box = outer
+        while box.type.typeArguments.count == 1, let layout = box.type.typeArguments[0] as? StructType, layout.name.hasPrefix("any$"), let existential = box.fields[0] as? AnyValue[],
+            let inner = existential[0] as? HeapObject {
+            box = try SilInterpreter.alive(inner)
         }
 
         return box
@@ -1106,16 +1175,17 @@ extension SilInterpreter {
         guard let boxer = silModule.boxers[type.described.type.description], let box = silModule.find(boxer.function) else {
             // An instance of a generic type made at run time: its
             // box's class made here, the value moved in.
+            let held = type.described.type
             var boxType: ClassType
-            if let known = madeBoxes[type.type.description] {
+            if let known = madeBoxes[held.description] {
                 boxType = known
             } else {
-                boxType = ClassType("any$box$of$\(SilGen.sanitise(type.type.description))")
+                boxType = ClassType("any$box$of$\(SilGen.sanitise(held.description))")
                 ownedTypes.own(boxType)
                 boxType.superclass = silModule.findType("any$box") as? ClassType
-                boxType.typeArguments = [type.type]
+                boxType.typeArguments = [held]
                 boxType.fields.append((name: "value", type: type.type))
-                madeBoxes[type.type.description] = boxType
+                madeBoxes[held.description] = boxType
             }
 
             let made = allocate(HeapObject(boxType))
@@ -1278,6 +1348,8 @@ extension SilInterpreter {
                 return Answer(metadataOf(try SilInterpreter.heldType(box)))
             }
 
+            case "box_innermost" => return Answer(try SilInterpreter.boxInnermost(try SilInterpreter.alive(operands[0]! as! HeapObject)))
+
             case "box_held" => return Answer((try SilInterpreter.boxOpened(try SilInterpreter.alive(operands[0]! as! HeapObject))).fields[0])
 
             case "witness_table_exists" => return Answer(operands[0] is SilWitnessTable)
@@ -1405,7 +1477,7 @@ extension SilInterpreter {
                 var value = try (operands[0]! as! StorageReference).get()
                 let result = builtin.type as! EnumType
                 while type.described.kind == .Optional, let optional = type.type as? EnumType, let present = optional.cases.firstIndex(where: { $0.name == "Some" }),
-                    let wrapped = optional.cases[present].payload, let held = value as? EnumValue {
+                    let wrapped = type.described.arguments.first, let held = value as? EnumValue {
                     if held.caseIndex != present {
                         return Answer(EnumValue(result.caseIndex("None"), none))
                     }
@@ -1415,6 +1487,17 @@ extension SilInterpreter {
                 }
 
                 return Answer(EnumValue(result.caseIndex("Some"), try boxedOpaque(value, type, depth)))
+            }
+
+            case "box_holds_none" => return Answer(try holdsNone(try SilInterpreter.alive(operands[0]! as! HeapObject)))
+
+            case "box_unwrapped" => {
+                let result = builtin.type as! EnumType
+                if let held = try unwrappedBox(try SilInterpreter.alive(operands[0]! as! HeapObject), depth) {
+                    return Answer(EnumValue(result.caseIndex("Some"), held))
+                }
+
+                return Answer(EnumValue(result.caseIndex("None"), none))
             }
 
             case "existential_cast" => {

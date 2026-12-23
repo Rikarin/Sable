@@ -368,7 +368,9 @@ public struct NativeBuild {
         // options: compiled once and kept, it no longer costs most of a
         // small program's build.
         let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(options))
-        let runtime = NativeBuild.runtime(options, lto, cache ?? BuildCache.standard)
+        let used = cache ?? BuildCache.standard
+        used.removeAbandoned()
+        let runtime = NativeBuild.runtime(options, lto, used)
         if !runtime.result.succeeded {
             return NativeBuild.explained(runtime.result, options)
         }
@@ -511,7 +513,9 @@ public struct NativeBuild {
         }
 
         options.lto = .Off
-        let runtime = NativeBuild.runtime(options, [], cache ?? BuildCache.standard)
+        let used = cache ?? BuildCache.standard
+        used.removeAbandoned()
+        let runtime = NativeBuild.runtime(options, [], used)
         if !runtime.result.succeeded {
             return NativeBuild.explained(runtime.result, options)
         }
@@ -1065,7 +1069,7 @@ public struct NativeBuild {
             case .MacOS   => " For macOS it is an SDK, such as Xcode's MacOSX.sdk."
             case .IOS     => " For iOS it is Xcode's iPhoneSimulator.sdk (iPhoneOS.sdk for a device), found through xcrun."
             case .Android => " For Android it is the NDK's toolchains/llvm/prebuilt/<host>/sysroot, found through ANDROID_NDK_HOME, ANDROID_NDK_ROOT or the SDK's ndk/ (ANDROID_HOME)."
-            case .Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself."
+            case .Windows => " For Windows it is Microsoft's C runtime and the Windows SDK laid out as clang's /winsysroot takes them (VC/Tools/MSVC/<version>, Windows Kits/10), as 'xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output <dir>' makes one; on Windows, clang finds Visual Studio's by itself, once its installer has added the C++ build tools for \(target.arch == "arm64" ? "ARM64" : "x64") to it."
             default       => ""
         }
 
@@ -1299,8 +1303,9 @@ public struct NativeBuild {
     /// 'lto': link-time optimisation's flags: with them the runtime is LLVM
     /// bitcode, which the link optimises with the program, inlining the
     /// runtime's small functions into it. 'profile': the profile the build
-    /// is for, which the entry records.
-    public static fn runtime(_ options: NativeOptions, _ lto: String[], _ cache: BuildCache, profile: String = "") -> RuntimeBuild {
+    /// is for, which the entry records; of a file built on its own, the one
+    /// it is built as, optimised or not (#1412).
+    public static fn runtime(_ options: NativeOptions, _ lto: String[], _ cache: BuildCache, profile: String? = none) -> RuntimeBuild {
         let target = options.targetOrHost
         let objectSuffix = target.platform == .Windows ? ".obj" : ".o"
         let objectName = "sable_runtime" + objectSuffix
@@ -1330,7 +1335,7 @@ public struct NativeBuild {
             "llvm=" + LlvmLibrary.identity,
         ], dependencies: dependencies)
         let compiled = NativeBuild.runtimeOptions(options, lto)
-        let (directory, built) = cache.getOrCreate(key, profile, { temporary in
+        let (directory, built) = cache.getOrCreate(key, profile ?? (options.optimise ? "release" : "dev"), { temporary in
             let c = LlvmLibrary.chosen()
             let objectPath = Path.join(temporary, objectName)
             let context = c.contextCreate()
@@ -1602,12 +1607,23 @@ public struct NativeBuild {
     /// instructions in, though its code is the same.
     public static fn alignsCode(_ options: NativeOptions) -> Bool => options.optLevel == "2" || options.optLevel == "3"
 
+    /// Whether a build aligns its loops' headers: where 'alignsCode', but
+    /// for Windows on ARM. There LLVM writes a function's length in its
+    /// unwind information (.xdata) as it emits the function, before the
+    /// padding inside it is laid out, and ends the process where there is
+    /// any: "Failed to evaluate function length in SEH unwind info"
+    /// (#1110, #1680; LLVM 23's MCWin64EH.cpp, ARM64EmitUnwindInfo).
+    public static fn alignsLoops(_ options: NativeOptions) -> Bool {
+        let target = options.targetOrHost
+        return NativeBuild.alignsCode(options) && !(target.family == .Windows && target.arch == "arm64")
+    }
+
     /// The bytes a function starts on a multiple of where 'alignsCode':
     /// x86-64's LLVM default, which AArch64's (4) is raised to.
     public static let functionAlignment = 16
 
     /// The bytes a loop's header starts on a multiple of where
-    /// 'alignsCode': a 32-byte window holds the start of the loop's body
+    /// 'alignsLoops': a 32-byte window holds the start of the loop's body
     /// whatever the address its function lands at (docs/06 §6.1).
     public static let loopAlignment = 32
 
@@ -1621,7 +1637,8 @@ public struct NativeBuild {
             return []
         }
 
-        return ["-falign-functions=\(NativeBuild.functionAlignment)", "-falign-loops=\(NativeBuild.loopAlignment)"]
+        let functions = "-falign-functions=\(NativeBuild.functionAlignment)"
+        return NativeBuild.alignsLoops(options) ? [functions, "-falign-loops=\(NativeBuild.loopAlignment)"] : [functions]
     }
 
     /// What has a link that optimises the program ('lto') align its loops'
@@ -1630,7 +1647,7 @@ public struct NativeBuild {
     /// lld-link's '/mllvm:'). Clang does not pass its '-falign-loops' on
     /// to the link. None for WebAssembly, which has no such windows.
     public static fn alignmentLinkFlags(_ options: NativeOptions, _ family: NativePlatform, _ lto: String[]) -> String[] {
-        if !NativeBuild.alignsCode(options) || lto.isEmpty {
+        if !NativeBuild.alignsLoops(options) || lto.isEmpty {
             return []
         }
 
@@ -1915,7 +1932,30 @@ public struct NativeBuild {
 
     /// Where each command run to build is written before it runs, for
     /// 'sable -v'; none to write nothing.
-    public static var commandLog: ((String) -> Void)? = none
+    static let commandLogKept: Mutex<((String) -> Void)?> = Mutex(none)
+
+    public static var commandLog: ((String) -> Void)? {
+        get {
+            return commandLogKept.withLock { $0 }
+        }
+        set {
+            commandLogKept.withLock { $0 = newValue }
+        }
+    }
+
+    /// Where a note about what is built is written that is no part of any
+    /// result: a function too large to optimise (LlvmCompile.sayUnoptimised).
+    /// None to write nothing, as with 'sable -q'.
+    static let noteLogKept: Mutex<((String) -> Void)?> = Mutex(none)
+
+    public static var noteLog: ((String) -> Void)? {
+        get {
+            return noteLogKept.withLock { $0 }
+        }
+        set {
+            noteLogKept.withLock { $0 = newValue }
+        }
+    }
 
     /// Writes a command to 'commandLog', quoted as a shell would need it,
     /// with the directory it runs in when that is not this process's.

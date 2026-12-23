@@ -17,6 +17,9 @@ union BodySource {
 
     /// A file's bytes from the offset, as many as the body's length.
     File(FileHandle, Int)
+
+    /// Nothing: a body closed, whose bytes are gone.
+    Gone
 }
 
 /// The trailer fields of a body, put there by what reads it as they come.
@@ -45,6 +48,28 @@ final class TrailerBox {
 public final class HttpBody: AsyncReader {
     var source: BodySource
     var position: Int = 0
+
+    /// Whether a reader of all of it found it longer than it takes: what a
+    /// server answers 413 for.
+    package var isPastLimit: Bool = false
+
+    /// Whether it was closed before its end: a read gives nothing more, as
+    /// one at the end does, and what sends it must not say that it is
+    /// whole. Asked once a read has given nothing.
+    package var isCut: Bool {
+        get {
+            return cut || (sending?.isCut ?? false)
+        }
+    }
+
+    var cut: Bool = false
+
+    /// Whether a read has found its end.
+    var isFinished: Bool = false
+
+    /// What a task that sends it beside the request's response says of it,
+    /// where one does.
+    var sending: HttpBodySending? = none
 
     /// How many bytes it has, if that is known before they are read.
     public let length: Int?
@@ -201,7 +226,7 @@ public final class HttpBody: AsyncReader {
         var got: U8[] = []
         match source {
             case .Bytes(let bytes) => {
-                let end = position + count < bytes.count ? position + count : bytes.count
+                let end = count < bytes.count - position ? position + count : bytes.count
                 got = bytes[position..<end].toArray()
                 position = end
             }
@@ -216,9 +241,11 @@ public final class HttpBody: AsyncReader {
                     position += got.count
                 }
             }
+            case .Gone => { }
         }
 
         if got.isEmpty {
+            isFinished = true
             ended()
         }
 
@@ -248,9 +275,11 @@ public final class HttpBody: AsyncReader {
                     position += got
                 }
             }
+            case .Gone => { }
         }
 
         if got == 0 {
+            isFinished = true
             ended()
         }
 
@@ -260,8 +289,53 @@ public final class HttpBody: AsyncReader {
     /// The body read no further: what it reads from is let go. A response's
     /// connection closed before its body ended is not kept for another
     /// request; a pipe's reader is completed, so that what writes to it
-    /// stops waiting.
+    /// stops waiting. A request's or a response's that is being sent is cut
+    /// off: its stream is reset, or its connection closed, and the other
+    /// end does not take it for a whole one.
     public fn close() {
+        if let aside = sending {
+            if aside.cut() {
+                return
+            }
+        }
+
+        letGo()
+    }
+
+    /// The next bytes of a request's body, to be sent, none at its end: an
+    /// error where it was closed before that.
+    fn readToSend() async throws(HttpError) -> U8[] {
+        var bytes: U8[] = []
+        do {
+            bytes = try await read(upTo: 65536)
+        } catch {
+            throw .of(error)
+        }
+
+        // A read that was let go may have given what the pipe held.
+        if (sending?.isCut ?? false) || bytes.isEmpty && cut {
+            throw .InvalidRequest("the request's body was closed before its end")
+        }
+
+        return bytes
+    }
+
+    /// The body to be sent by a task of its own, which says so with
+    /// `HttpBodySending.end`: closed meanwhile, by whatever task, it is cut
+    /// off, and 'reset' tells the server.
+    fn sendAside(reset: @escaping @Sendable () -> ()) -> HttpBodySending {
+        var pipe: PipeReader? = none
+        if case .Stream(let reader) = source {
+            pipe = reader as? PipeReader
+        }
+
+        let aside = HttpBodySending(pipe, reset)
+        sending = aside
+        return aside
+    }
+
+    /// What it reads from let go, by the task that has it.
+    fn letGo() {
         match source {
             case .Stream(let reader) => {
                 if let pipe = reader as? PipeReader {
@@ -270,10 +344,22 @@ public final class HttpBody: AsyncReader {
                     }
                 }
             }
-            default => { }
+            // Its bytes are kept, so that it can still be sent again.
+            case .Bytes(let bytes) => {
+                cut = cut || position < bytes.count
+                position = bytes.count
+                ended()
+                return
+            }
+            case .File(_, _) => { cut = position < (length ?? 0) }
+            case .Gone       => { }
         }
 
-        source = .Bytes([])
+        if case .Stream(_) = source {
+            cut = !isFinished && (length == none || position < length!)
+        }
+
+        source = .Gone
         position = 0
         ended()
     }
@@ -289,7 +375,7 @@ public final class HttpBody: AsyncReader {
     public fn bytes(limit: Int = Int.max) async throws(HttpError) -> U8[] {
         if let whole = bytesAtHand {
             if whole.count > limit {
-                throw .ContentTooLarge(limit)
+                throw pastLimit(limit)
             }
 
             if case .Bytes(let bytes) = source {
@@ -304,14 +390,36 @@ public final class HttpBody: AsyncReader {
         if let known = length {
             let expected = known - position
             if expected > limit {
-                throw .ContentTooLarge(limit)
+                throw pastLimit(limit)
             }
 
-            // Read where they are kept, into room made for them at once.
+            // The length is what the other end claims, and no room is made
+            // for it: the first bytes are an array of the reader's own (a
+            // server's refuses a length past its limit there), and the rest
+            // are read where they are kept, into room of 64 KiB at first and
+            // then of three times what has come.
             if expected > 0 {
-                all = U8[](repeating: 0, count: expected)
-                var filled = 0
-                while filled < expected {
+                do {
+                    all = try await read(upTo: expected < 65536 ? expected : 65536)
+                } catch {
+                    throw .of(error)
+                }
+
+                if all.isEmpty {
+                    return all
+                }
+            }
+
+            while all.count < expected {
+                var filled = all.count
+                var room = expected - filled
+                let most = filled * 3 > 65536 ? filled * 3 : 65536
+                if room > most {
+                    room = most
+                }
+
+                all.append(repeating: 0, count: room)
+                while filled < all.count {
                     var got = 0
                     do {
                         got = try await read(into: &all[filled...])
@@ -320,7 +428,7 @@ public final class HttpBody: AsyncReader {
                     }
 
                     if got == 0 {
-                        all.removeLast(expected - filled)
+                        all.removeLast(all.count - filled)
                         return all
                     }
 
@@ -344,7 +452,7 @@ public final class HttpBody: AsyncReader {
 
                 if all.count + step.count > limit {
                     close()
-                    throw .ContentTooLarge(limit)
+                    throw pastLimit(limit)
                 }
 
                 all.append(contentsOf: step)
@@ -372,11 +480,16 @@ public final class HttpBody: AsyncReader {
             if all.count + got > limit {
                 BufferPool.shared.giveBack(move room)
                 close()
-                throw .ContentTooLarge(limit)
+                throw pastLimit(limit)
             }
 
             all.append(contentsOf: room[0..<got])
         }
+    }
+
+    fn pastLimit(_ limit: Int) -> HttpError {
+        isPastLimit = true
+        return .ContentTooLarge(limit)
     }
 
     /// The bytes as UTF-8 text: `Decode` if they are not UTF-8.
@@ -424,5 +537,57 @@ public final class HttpBody: AsyncReader {
                 return
             }
         }
+    }
+}
+
+/// A body that a task of its own sends while the response is read: closed
+/// by another task, it is not touched, but cut off for the one that sends
+/// it.
+@immutable
+final class HttpBodySending {
+    /// Whether it was closed before its end, and whether the task is over.
+    let state: Mutex<(Bool, Bool)> = Mutex((false, false))
+    let pipe: PipeReader?
+    let reset: @Sendable () -> ()
+
+    init(_ pipe: PipeReader?, _ reset: @escaping @Sendable () -> ()) {
+        self.pipe = pipe
+        self.reset = reset
+    }
+
+    var isCut: Bool => state.withLock { $0.0 }
+
+    /// Whether the body has been sent, or is given up.
+    var isOver: Bool => state.withLock { $0.1 }
+
+    /// The rest not sent, and the task let go where it waits for more, which
+    /// then lets go of the body: false if there is no rest.
+    fn cut() -> Bool {
+        let (first, over) = state.withLock { all in
+            let first = !all.0 && !all.1
+            if first {
+                all.0 = true
+            }
+
+            return (first, all.1)
+        }
+
+        if first {
+            reset()
+            if let reader = pipe {
+                unsafe {
+                    _ = Task.detached {
+                        await reader.cancelPendingRead()
+                    }
+                }
+            }
+        }
+
+        return !over
+    }
+
+    /// The task done with the body.
+    fn end() {
+        state.withLock { $0.1 = true }
     }
 }

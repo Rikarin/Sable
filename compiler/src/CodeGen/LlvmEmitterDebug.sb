@@ -135,6 +135,15 @@ final class DebugInfo {
     /// not 'sable.' and that, by its symbol, kept with the types (metadata).
     var functionNames: Dictionary<String, String> = [:]
 
+    /// The frame of each async function, by the symbol of what goes on with
+    /// it: kept with the types, as asyncFrame describes it.
+    var asyncFrames: Dictionary<String, ClassType> = [:]
+
+    /// And the line each function's locals are declared on, which CodeView
+    /// has no place for, by the function's symbol: what a formatter tells a
+    /// local with no value yet by. Kept with the types too.
+    var declaredLines: Dictionary<String, (name: String, line: Int)[]> = [:]
+
     /// The lexical blocks' nodes, by function, variant and scope
     /// ('blockKey'), made as an instruction or a variable is first in one.
     var blocks: Dictionary<String, LlvmMetadata> = [:]
@@ -157,10 +166,22 @@ final class DebugInfo {
     /// Starts the module: the compile unit, in the entry point's file, and
     /// every class's type — a formatter finds an object's dynamic type by
     /// the name its metadata carries, which need not be a type any variable
-    /// has ('keep'). A part of a unit compiled in parts other than its
-    /// shared one ('part', LlvmEmitterParts.sb) is in its own file, and
-    /// keeps only what its code asks for: the shared part keeps the classes.
+    /// has ('keep'). A part of a unit compiled in parts (LlvmEmitterParts.sb)
+    /// keeps the classes its own code makes objects of, so that none hangs on
+    /// what the others name; one other than the shared one is in its own file.
     fn begin(_ silModule: SilModule, part: EmitPart? = none) {
+        if let only = part {
+            for function in silModule.functions where only.writes(function.name) {
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let made = (instruction as? AllocRefInst)?.classType, kept[made.name] == none {
+                            kept[made.name] = made
+                        }
+                    }
+                }
+            }
+        }
+
         if let only = part, !only.shared {
             _ = file(only.file)
             return
@@ -177,7 +198,7 @@ final class DebugInfo {
         }
 
         _ = file(entry ?? "<unknown>")
-        for type in silModule.types {
+        for type in part == none ? silModule.types : [] {
             if let classType = type as? ClassType, kept[classType.name] == none {
                 kept[classType.name] = classType
             }
@@ -207,13 +228,16 @@ final class DebugInfo {
         }
 
         // DWARF 5 can carry a file's text in the line table
-        // (DW_LNCT_LLVM_source), where lldb reads it; CodeView has no
-        // place for it, and names the file written out instead.
+        // (DW_LNCT_LLVM_source), where lldb reads it, and an editor in
+        // front of it does not: the file written out is named too, by a
+        // directory the formatters map. CodeView has no place for the
+        // text, and names the file written out alone.
         var source: String? = none
         var fileDirectory = directory
         if let texts = sources, let text = texts[fileName] {
             if !codeView {
                 source = text
+                fileDirectory = LibrarySourceFiles.named(fileName, text)
             } else if let written = LibrarySourceFiles.place(fileName, text) {
                 fileDirectory = written
             }
@@ -424,6 +448,21 @@ final class DebugInfo {
 
         let hidden = name.hasPrefix("$")
         return builder.variable(name, argument: hidden ? 0 : argument, scope, file: file, line: line, type: typeNode, artificial: hidden)
+    }
+
+    /// Keeps, for a PDB, the line a function's local is declared on ('declaredLines').
+    fn declares(_ function: SilFunctionHeader, _ suffix: String, _ name: String, _ line: Int) {
+        if codeView && !name.hasPrefix("$") {
+            declaredLines[LlvmEmitter.symbolPrefix + SymbolNames.mangle(function.name + suffix), default: []].append((name: name, line: line))
+        }
+    }
+
+    /// Keeps what an async function's frame is ('asyncFrames'), of its
+    /// resume function alone: what drops it has the same.
+    fn describes(_ frame: ClassType, of function: SilFunctionHeader, _ suffix: String) {
+        if frame.awaits != none && function.name.hasSuffix(AsyncLowering.resumeName("")) {
+            asyncFrames[LlvmEmitter.symbolPrefix + SymbolNames.mangle(function.name + suffix)] = frame
+        }
     }
 
     /// A variable of a type unspecialised code lays out at run time
@@ -1041,6 +1080,61 @@ final class DebugInfo {
         return structure(name, size, members)
     }
 
+    /// What an async function's frame is: how a debugger reads that of a
+    /// call that is suspended, on no thread's stack (#1187). '$state' says,
+    /// by an enumeration, where: each state a place the function may
+    /// suspend at, named '<state> <line>:<column>'. Then a member for each
+    /// parameter, and for each local, named 'name@<state>,<state>' for the
+    /// states it is in scope in. One whose type only metadata knows is
+    /// 'SableAddress$indirect', named as the type is written. None for a
+    /// generator's frame.
+    fn asyncFrame(_ frame: ClassType) -> LlvmMetadata? {
+        guard let awaits = frame.awaits else {
+            return none
+        }
+
+        var states = [builder.enumerator("0", 0)]
+        for k in 0..<awaits.count {
+            states.append(builder.enumerator("\(k + 1) \(awaits[k]?.line ?? 0):\(awaits[k]?.column ?? 0)", k + 1))
+        }
+
+        let state = builder.enumeration(frame.name + "$states", bits: 64, base: int64, states)
+        var members: LlvmMetadata[] = []
+        var end = LlvmEmitter.objectHeaderSize
+        for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(frame) {
+            end = offset + LlvmEmitter.size(fieldType)
+            if fieldName == "$state" {
+                members.append(member("$state", state, 8, offset))
+                continue
+            }
+
+            if fieldName.hasPrefix("$") && !fieldName.hasPrefix("$metadata.") || fieldType == .unit {
+                continue
+            }
+
+            var shown = FunctionEmitter.shownName(fieldName)
+            if shown != fieldName {
+                // A local's: the name, and a number.
+                guard let states = frame.shownAt[fieldName] else {
+                    continue
+                }
+
+                shown += "@" + states.map { "\($0)" }.joined(separator: ",")
+            }
+
+            var type = self.type(fieldType)
+            if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
+                type = typedef(DebugInfo.displayName(address.pointee), structure("SableAddress$indirect", 8, [member("$address", pointer(none), 8, 0)]))
+            }
+
+            if let known = type {
+                members.append(member(shown, known, LlvmEmitter.size(fieldType), offset))
+            }
+        }
+
+        return structure(frame.name + "$suspended", end, members)
+    }
+
     /// The metadata, and the global that keeps the types a formatter looks
     /// up by name: one the program never reads, whose type has a member per
     /// type, a pointer to it — every class, by its object metadata's name,
@@ -1053,7 +1147,7 @@ final class DebugInfo {
     fn metadata(_ variables: LlvmModule) {
         builder.flag(codeView ? .Warning : .Most, codeView ? "CodeView" : "Dwarf Version", codeView ? 1 : 5)
         builder.flag(.Warning, "Debug Info Version", 3)
-        let slots = kept.count + functionNames.count + 1
+        let slots = kept.count + functionNames.count + asyncFrames.count + declaredLines.count + 1
         let holderSize = 8 * slots
         var holderMembers = [member("$dynamic", pointer(dynamic), 8, 0)]
         var names: String[] = []
@@ -1074,6 +1168,32 @@ final class DebugInfo {
         symbols.sort()
         for i in 0..<symbols.count {
             holderMembers.append(member(symbols[i], pointer(structure(functionNames[symbols[i]]!, 0, [])), 8, 8 * (names.count + 1 + i)))
+        }
+
+        // Each async function's frame.
+        var resumed: String[] = []
+        for (symbol, _) in asyncFrames {
+            resumed.append(symbol)
+        }
+
+        resumed.sort()
+        for symbol in resumed {
+            if let whole = asyncFrame(asyncFrames[symbol]!) {
+                holderMembers.append(member("$frame." + symbol, pointer(whole), 8, 8 * holderMembers.count))
+            }
+        }
+
+        // The lines of each function's locals: an enumeration of them, each
+        // named and numbered.
+        var functions: String[] = []
+        for (symbol, _) in declaredLines {
+            functions.append(symbol)
+        }
+
+        functions.sort()
+        for symbol in functions {
+            let lines = declaredLines[symbol]!.map { builder.enumerator("\($0.name)@\($0.line)", $0.line) }
+            holderMembers.append(member("$lines." + symbol, pointer(builder.enumeration("$lines." + symbol, bits: 32, base: uInt32, lines)), 8, 8 * holderMembers.count))
         }
 
         let holder = structure("$SableTypes", holderSize, holderMembers)

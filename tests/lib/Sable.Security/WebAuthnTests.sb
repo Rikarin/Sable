@@ -164,6 +164,75 @@ fn signature(_ bytes: U8[]) -> CborEntry => CborEntry { key: .Text(value: "sig")
 
 fn algorithm(_ cose: Int) -> CborEntry => CborEntry { key: .Text(value: "alg"), value: .integer(cose) }
 
+// WebAuthn Level 3 §8.2.1: the version is 3; the subject has a country, an
+// organization, the unit "Authenticator Attestation" and a common name; and
+// "the Basic Constraints extension MUST have the CA component set to false".
+@test
+fn aPackedAttestationsCertificateIsAnAuthenticators() {
+    let data = attestedData(p256Key(.generate()))
+    let attesting = EcdsaPrivateKey<P256>.generate()
+    let made = { (subject: DistinguishedName, isAuthority: Bool) in
+        return try! CertificateBuilder(subject: subject, isAuthority: isAuthority).selfSigned(with: attesting.anyKey).der
+    }
+
+    let check = { (der: U8[]) in
+        return attest("packed", data, [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: der)])])
+    }
+
+    let good = made(vendor("Batch"), false)
+    assertEqual(check(good), "accepted")
+    let subjects = [
+        vendor("Batch", country: none), vendor("Batch", country: "Atlantis"), vendor("Batch", organization: none), vendor("Batch", unit: none), vendor("Batch", unit: "Authenticators"), vendor(""),
+        DistinguishedName([]),
+    ]
+    for subject in subjects {
+        assertEqual(check(made(subject, false)), "the attestation certificate's subject is not an authenticator's vendor", "\(subject)")
+    }
+
+    assertEqual(check(made(vendor("Batch"), true)), "the attestation certificate is an authority's")
+    assertEqual(check(withoutBasicConstraints(good)), "the attestation certificate does not say it is no authority's")
+}
+
+// The certificate, its Basic Constraints (2.5.29.19) made an extension of no
+// meaning.
+fn withoutBasicConstraints(_ certificate: U8[]) -> U8[] {
+    var bare = certificate
+    for i in 0..<bare.count - 5 {
+        if bare[i..<i + 5] == [0x06, 0x03, 0x55, 0x1D, 0x13] {
+            bare[i + 4] = 0x7F
+        }
+    }
+
+    expect(bare != certificate)
+    return bare
+}
+
+// WebAuthn Level 3 §8.2.1: the extension id-fido-gen-ce-aaguid "MUST NOT be
+// marked as critical".
+@test
+fn aPackedAttestationsAaguidIsNotCritical() {
+    let data = attestedData(p256Key(.generate()))
+    let attesting = EcdsaPrivateKey<P256>.generate()
+    let check = { (isCritical: Bool) in
+        var builder = CertificateBuilder(subject: vendor("Batch"))
+        builder.basicConstraints = BasicConstraints(isAuthority: false)
+        builder.extensions = [aaguidOf(0xAA, isCritical: isCritical)]
+        let der = try! builder.selfSigned(with: attesting.anyKey).der
+        return attest("packed", data, [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: der)])])
+    }
+
+    assertEqual(check(false), "accepted")
+    assertEqual(check(true), "the attestation certificate's AAGUID is marked critical")
+}
+
+// The FIDO extension of an AAGUID of 16 of the byte: attestedData's is of
+// 0xAA.
+fn aaguidOf(_ byte: U8, isCritical: Bool = false) -> CertificateExtension {
+    var value: U8[] = [0x04, 0x10]
+    value.append(contentsOf: U8[](repeating: byte, count: 16))
+    return CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: isCritical, value: value)
+}
+
 @test
 fn aFidoU2fAttestationIsCheckedAsItsFormatSays() {
     let credential = EcdsaPrivateKey<P256>.generate()
@@ -552,15 +621,16 @@ fn aTpmAttestationKeysCertificateIsAnAiks() {
     assertEqual(check(aikCertificate(key, purposes: [])), "the tpm attestation certificate is not of an attestation key")
     assertEqual(check(aikCertificate(key, purposes: [.serverAuth])), "the tpm attestation certificate is not of an attestation key")
     assertEqual(check(aikCertificate(key, isAuthority: true)), "the tpm attestation certificate is an authority's")
-    // The FIDO extension of the AAGUID, of the authenticator's (attestedData's
-    // 16 bytes of 0xAA) or another's.
-    var aaguid: U8[] = [0x04, 0x10]
-    aaguid.append(contentsOf: U8[](repeating: 0xAA, count: 16))
-    let named = CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: false, value: aaguid)
-    assertEqual(check(aikCertificate(key, extensions: [named])), "accepted")
-    aaguid[17] = 0xAB
-    let other = CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: false, value: aaguid)
-    assertEqual(check(aikCertificate(key, extensions: [other])), "the attestation certificate is of another authenticator")
+    // §8.3.1: "The Basic Constraints extension MUST have the CA component set
+    // to false", so it has one.
+    if case .Bytes(let der) = aikCertificate(key) {
+        assertEqual(check(.Bytes(value: withoutBasicConstraints(der))), "the tpm attestation certificate does not say it is no authority's")
+    }
+
+    // The AAGUID it says, the authenticator's or another's, and not critical.
+    assertEqual(check(aikCertificate(key, extensions: [aaguidOf(0xAA)])), "accepted")
+    assertEqual(check(aikCertificate(key, extensions: [aaguidOf(0xAB)])), "the attestation certificate is of another authenticator")
+    assertEqual(check(aikCertificate(key, extensions: [aaguidOf(0xAA, isCritical: true)])), "the attestation certificate's AAGUID is marked critical")
 }
 
 @test
@@ -675,6 +745,41 @@ fn userVerificationIsCheckedWhereRequired() throws {
     data[32] = 0x01
     let changed = PasskeyAssertion(credentialId: good.credentialId, clientDataJson: good.clientDataJson, authenticatorData: data, signature: good.signature)
     assertEqual(rejection { _ = try site().verifyAssertion(changed, of: passkey, challenge: hex(v.assertionChallenge), at: start) }, "the authenticator says otherwise than it did of whether the credential may be backed up")
+}
+
+// WebAuthn Level 3 §7.1 and §7.2: "If the BE bit of the flags in authData is
+// not set, verify that the BS bit is not set."
+@test
+fn aCredentialBackedUpThatMayNotBeIsRefused() throws {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let register = { (flags: U8) in
+        let object = attestationObject("none", attestedData(p256Key(credential), flags: flags))
+        return PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: object)
+    }
+
+    let refused = "the authenticator says the credential is backed up, and that it may not be"
+    assertEqual(rejection { _ = try site().verifyRegistration(register(0x55), challenge: [7], at: start) }, refused)
+    let eligible = try site().verifyRegistration(register(0x4D), challenge: [7], at: start)
+    expect(eligible.isBackupEligible && !eligible.isBackedUp)
+    let synced = try site().verifyRegistration(register(0x5D), challenge: [7], at: start)
+    expect(synced.isBackupEligible && synced.isBackedUp)
+    let bound = try site().verifyRegistration(register(0x45), challenge: [7], at: start)
+    expect(!bound.isBackupEligible && !bound.isBackedUp)
+
+    // An assertion, signed by the credential, of the flags.
+    let assert = { (flags: U8) in
+        var data = Sha256.hash(utf8: "example.org").bytes
+        data.append(contentsOf: [flags, 0, 0, 0, 1])
+        let client = clientData("webauthn.get", [8])
+        var signed = data
+        signed.append(contentsOf: Sha256.hash(client).bytes)
+        return PasskeyAssertion(credentialId: [9, 9], clientDataJson: client, authenticatorData: data, signature: credential.sign(signed).der)
+    }
+
+    assertEqual(rejection { _ = try site().verifyAssertion(assert(0x15), of: bound, challenge: [8], at: start) }, refused)
+    assertEqual(rejection { _ = try site().verifyAssertion(assert(0x15), of: synced, challenge: [8], at: start) }, refused)
+    expect(!(try site().verifyAssertion(assert(0x05), of: bound, challenge: [8], at: start)).isBackedUp)
+    expect((try site().verifyAssertion(assert(0x1D), of: eligible, challenge: [8], at: start)).isBackedUp)
 }
 
 // ---- What is malformed --------------------------------------------------------------------
@@ -1171,7 +1276,21 @@ fn theOptionsAreWebAuthnsJson() throws {
     assertEqual(creation.json, "{\"rp\":{\"id\":\"example.org\",\"name\":\"Example\"},\"user\":{\"id\":\"BA\",\"name\":\"ada\",\"displayName\":\"Ada\"},\"challenge\":\"AQID\",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-8},{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-257}],\"timeout\":300000,\"excludeCredentials\":[],\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"userVerification\":\"required\"},\"attestation\":\"none\"}")
     let request = PasskeyRequestOptions(challenge: [1, 2, 3], relyingParty: party, allowCredentials: [[9]])
     assertEqual(request.json, "{\"challenge\":\"AQID\",\"timeout\":300000,\"rpId\":\"example.org\",\"allowCredentials\":[{\"type\":\"public-key\",\"id\":\"CQ\"}],\"userVerification\":\"required\"}")
+    // An attestation is asked for where there is something to hold it to:
+    // roots, metadata, or both.
+    let asked = { (party: RelyingParty) in
+        let options = PasskeyCreationOptions(challenge: [], relyingParty: party, userHandle: [], userName: "", displayName: "", excludeCredentials: [])
+        return asText(field(try! parse(options.json), "attestation")!)!
+    }
+
+    assertEqual(asked(party), "none")
     party.attestationRoots = TrustStore([])
-    expect(PasskeyCreationOptions(challenge: [], relyingParty: party, userHandle: [], userName: "", displayName: "", excludeCredentials: []).json.hasSuffix("\"attestation\":\"direct\"}"))
+    assertEqual(asked(party), "direct")
+    party.metadata = AuthenticatorMetadata()
+    assertEqual(asked(party), "direct")
+    party.attestationRoots = none
+    assertEqual(asked(party), "direct")
+    party.requiresAttestation = false
+    assertEqual(asked(party), "direct")
     assertEqual(UserVerification.Discouraged.name, "discouraged")
 }

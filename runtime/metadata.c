@@ -202,10 +202,25 @@ const SableTypeMetadata *sable_box_value_metadata(const void *box) {
     return box_other_type(box, box_type, held);
 }
 
-// A box, or the object of the 'any Error' it holds, which is a box itself:
+// The box of the value itself: that of the existential a box holds, where it
+// holds one, 'any Producer<Dog>' given for an 'any Producer<any Pet>', whose
+// witnesses convert what the other's give (#1399).
+void *sable_box_innermost(const void *box) {
+    for (;;) {
+        const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+        if (box_type->argument_count != 1 || type_argument(box_type, 0)->kind != SABLE_KIND_EXISTENTIAL) {
+            return (void *)box;
+        }
+
+        box = *(void *const *)((const char *)box + type_fields(box_type)[0].offset);
+    }
+}
+
+// That, or the object of the 'any Error' it holds, which is a box itself:
 // its class has the error's type as its argument and the error as its field
 // (#948).
 static void *box_opened(const void *box) {
+    box = sable_box_innermost(box);
     const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
     if (box_type->argument_count == 1 && is_any_error(type_argument(box_type, 0))) {
         return *(void *const *)((const char *)box + type_fields(box_type)[0].offset);
@@ -1085,6 +1100,70 @@ void *sable_opaque_box_unwrapped(void *buffer, const SableTypeMetadata *type) {
     return sable_opaque_box(buffer, type);
 }
 
+// What the optional a box holds does, in a box of its own, as 'e as? Int' of
+// an 'any Any' made of an 'Int?' asks for it (#1386); null where the box holds
+// no optional, or 'none'. The 'none' of an 'Int??' is an 'Int?' too, its 'none'.
+void *sable_box_unwrapped(const void *box) {
+    box = sable_box_innermost(box);
+    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *type = box_type->argument_count == 1 ? type_argument(box_type, 0) : NULL;
+    if (type == NULL || type->kind != SABLE_KIND_OPTIONAL || type->argument_count != 1) {
+        return NULL;
+    }
+
+    const SableTypeMetadata *wrapped = type_argument(type, 0);
+    if (is_never(wrapped)) {
+        return NULL;
+    }
+
+    int64_t some;
+    void *value = (char *)box + type_fields(box_type)[0].offset;
+    const SableTypeMetadata *optional = optional_made(wrapped, &some);
+    if (sable_enum_tag(value, optional) == some) {
+        void *held = sable_opaque_alloc(wrapped);
+        wrapped->witnesses->initialize_with_copy(held, sable_enum_payload(value, optional), wrapped);
+        void *outer = sable_opaque_box(held, wrapped);
+
+        // Of an existential made of another instance's (#1399), that one's box.
+        void *inner = sable_box_innermost(outer);
+        if (inner != outer) {
+            sable_retain(inner);
+            sable_release(outer);
+        }
+
+        return inner;
+    }
+
+    if (wrapped->kind != SABLE_KIND_OPTIONAL || wrapped->argument_count != 1 || is_never(type_argument(wrapped, 0))) {
+        return NULL;
+    }
+
+    void *held = sable_opaque_alloc(wrapped);
+    const SableTypeMetadata *inner = optional_made(type_argument(wrapped, 0), &some);
+    sable_enum_inject(held, 1 - some, inner);
+    return sable_opaque_box(held, wrapped);
+}
+
+// Whether a box holds the 'none' of an optional, which is one of whichever
+// optional a cast asks for (#1518).
+bool sable_box_holds_none(const void *box) {
+    box = sable_box_innermost(box);
+    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    const SableTypeMetadata *type = box_type->argument_count == 1 ? type_argument(box_type, 0) : NULL;
+    if (type == NULL || type->kind != SABLE_KIND_OPTIONAL || type->argument_count != 1) {
+        return false;
+    }
+
+    const SableTypeMetadata *wrapped = type_argument(type, 0);
+    if (is_never(wrapped)) {
+        return true;
+    }
+
+    int64_t some;
+    const SableTypeMetadata *optional = optional_made(wrapped, &some);
+    return sable_enum_tag((char *)box + type_fields(box_type)[0].offset, optional) != some;
+}
+
 // 'e as? T' in code that knows T only by its metadata (#297): an existential
 // is asked of the caster the image made where the type was known, registered
 // as boxers are, or, with none, of the registry; any other type is the one
@@ -1157,7 +1236,36 @@ static bool existential_made(void *box, const SableTypeMetadata *held, const Sab
     return true;
 }
 
+static bool box_cast(void *box, const SableTypeMetadata *to, void *into);
+
+// Of a box, and where that is not one, of what an optional it holds does.
 bool sable_existential_cast(void *box, const SableTypeMetadata *to, void *into) {
+    if (box_cast(box, to, into)) {
+        return true;
+    }
+
+    void *held = sable_box_unwrapped(box);
+    if (held == NULL) {
+        if (to->kind != SABLE_KIND_OPTIONAL || to->argument_count != 1 || !sable_box_holds_none(box)) {
+            return false;
+        }
+
+        memset(into, 0, (size_t)to->size);
+        if (!is_never(type_argument(to, 0))) {
+            int64_t some;
+            const SableTypeMetadata *optional = optional_made(type_argument(to, 0), &some);
+            sable_enum_inject(into, 1 - some, optional);
+        }
+
+        return true;
+    }
+
+    bool is_one = sable_existential_cast(held, to, into);
+    sable_release(held);
+    return is_one;
+}
+
+static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
     // An 'any Error' a box holds is asked by its object, a box itself (#948).
     box = box_opened(box);
 

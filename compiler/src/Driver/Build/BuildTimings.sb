@@ -134,26 +134,84 @@ final class BuildTimings {
     /// say.
     static fn peakNow() -> Int => MemoryStatistics.current().peakResidentBytes
 
+    /// The timings as this command's messages are: a table on standard
+    /// error, or an object of '--message-format json'.
+    fn write() {
+        let units = BuildSteps.current.unitTimes
+        let peak = BuildTimings.peakNow()
+        if GlobalOptions.current.messageFormat == "json" {
+            Lines.out(message(units, peak: peak))
+        } else {
+            for line in table(units, peak: peak) {
+                Lines.error(line)
+            }
+        }
+    }
+
+    /// The table as one object (#1354): '{"type":"timings","phases":[...],
+    /// "counts":[...],"units":[...],"peakBytes":n}', the times in
+    /// milliseconds, to a tenth. docs/05 §5.1, "JSON messages".
+    fn message(_ units: UnitTimes[], peak: Int) -> String {
+        var phases: String[] = []
+        var counted: String[] = []
+        for entry in order {
+            let json = JsonLine()
+            if entry.hasPrefix("#") {
+                let what = String(entry.dropFirst(1))
+                json.string("name", what)
+                json.number("count", counts[what] ?? 0)
+                counted.append(json.build())
+                continue
+            }
+
+            json.string("name", entry)
+            json.raw("milliseconds", BuildTimings.tenths(nanoseconds[entry] ?? 0))
+            json.raw("processorMilliseconds", BuildTimings.tenths(processor[entry] ?? 0))
+            json.number("peakBytes", peaks[entry] ?? 0)
+            phases.append(json.build())
+        }
+
+        let json = JsonLine()
+        json.string("type", "timings")
+        json.raw("phases", "[\(phases.joined(separator: ","))]")
+        json.raw("counts", "[\(counted.joined(separator: ","))]")
+        json.raw("units", "[\(units.map { $0.json }.joined(separator: ","))]")
+        json.number("peakBytes", peak)
+        return json.build()
+    }
+
     /// The phases in the order they first ran, each with its wall and
     /// processor time and the most memory the process had held when it
-    /// ended, then the counts, then the most memory the process held.
-    fn write() {
-        Lines.error("     Timings\(BuildTimings.padLeft("wall", 45))\(BuildTimings.padLeft("cpu", 12))\(BuildTimings.padLeft("peak", 10))")
+    /// ended, then the counts, then the most memory the process held, then
+    /// each unit's time, step by step.
+    fn table(_ units: UnitTimes[], peak: Int) -> String[] {
+        var lines: String[] = []
+        lines.append("     Timings\(BuildTimings.padLeft("wall", 45))\(BuildTimings.padLeft("cpu", 12))\(BuildTimings.padLeft("peak", 10))")
         for entry in order {
             if entry.hasPrefix("#") {
                 let what = String(entry.dropFirst(1))
-                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(what, 32))\(BuildTimings.padLeft("\(counts[what] ?? 0)", 9))")
+                lines.append("\(BuildTimings.pad("", 16))\(BuildTimings.pad(what, 32))\(BuildTimings.padLeft("\(counts[what] ?? 0)", 9))")
             } else {
-                let peak = peaks[entry] ?? 0
-                let held = peak > 0 ? "\(BuildTimings.padLeft("\(peak / (1024 * 1024))", 7)) MB" : ""
-                Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad(entry, 32))\(BuildTimings.padLeft(BuildTimings.tenths(nanoseconds[entry] ?? 0), 9)) ms\(BuildTimings.padLeft(BuildTimings.tenths(processor[entry] ?? 0), 9)) ms\(held)")
+                let most = peaks[entry] ?? 0
+                let held = most > 0 ? "\(BuildTimings.padLeft("\(most / (1024 * 1024))", 7)) MB" : ""
+                lines.append("\(BuildTimings.pad("", 16))\(BuildTimings.pad(entry, 32))\(BuildTimings.padLeft(BuildTimings.tenths(nanoseconds[entry] ?? 0), 9)) ms\(BuildTimings.padLeft(BuildTimings.tenths(processor[entry] ?? 0), 9)) ms\(held)")
             }
         }
 
-        let peak = MemoryStatistics.current().peakResidentBytes
         if peak > 0 {
-            Lines.error("\(BuildTimings.pad("", 16))\(BuildTimings.pad("peak memory", 32))\(BuildTimings.padLeft("\(peak / (1024 * 1024))", 9)) MB")
+            lines.append("\(BuildTimings.pad("", 16))\(BuildTimings.pad("peak memory", 32))\(BuildTimings.padLeft("\(peak / (1024 * 1024))", 9)) MB")
         }
+
+        if !units.isEmpty {
+            lines.append("       Units\(BuildTimings.padLeft("wall", 45))")
+        }
+
+        for unit in units {
+            let steps = unit.steps.map { "\($0.step) \(BuildTimings.tenths($0.nanoseconds))" }.joined(separator: ", ")
+            lines.append("\(BuildTimings.pad("", 16))\(BuildTimings.pad(BuildStepText.subject(unit.packageName, unit.unit), 32))\(BuildTimings.padLeft(BuildTimings.tenths(unit.total), 9)) ms  \(steps)")
+        }
+
+        return lines
     }
 
     /// Nanoseconds as milliseconds, as .NET's "0.0" writes them: rounded

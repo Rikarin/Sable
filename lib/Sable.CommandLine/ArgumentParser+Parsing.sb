@@ -63,9 +63,14 @@ extension ArgumentParser {
                     }
                 }
                 case .Switch(let dashes, let name, let value) => {
-                    if dashes == "--" {
+                    if let rest = ArgumentParser.trailingNext(level, position), isForeign(dashes, name, levels) {
+                        // A trailing argument first takes an option that is
+                        // not the command's as its first text.
+                        trailing = rest
+                        parsed.add(rest, token.text)
+                    } else if dashes == "--" {
                         try readLong(name, value, levels, tokens, &i, &parsed)
-                    } else if ArgumentParser.isNumber(name) && ArgumentParser.find(short: name.first!, in: levels) == none {
+                    } else if token.isNegativeNumber && ArgumentParser.find(short: name.first!, in: levels) == none {
                         trailing = try ArgumentParser.place(token.text, in: level, at: &position, into: &parsed)
                     } else if let kept = level.keptName, isUnknown(short: name.first!, levels) {
                         parsed.add(kept, token.text)
@@ -203,6 +208,26 @@ extension ArgumentParser {
         }
     }
 
+    // The trailing argument, where it is the next to be given: the first of
+    // a command with no subcommands. Otherwise the one before it reaches it.
+    static fn trailingNext(_ level: ArgumentParser, _ position: Int) -> String? {
+        if level.commands.isEmpty && position < level.positionals.count && level.positionals[position].trailing {
+            return level.positionals[position].name
+        }
+
+        return none
+    }
+
+    // Whether a switch is none of the commands' options, nor `--help`,
+    // `-h` or the version's.
+    fn isForeign(_ dashes: String, _ name: String, _ levels: ArgumentParser[]) -> Bool {
+        if dashes == "--" {
+            return name != "help" && !(name == "version" && versionText != none) && ArgumentParser.find(long: name, in: levels) == none
+        }
+
+        return isUnknown(short: name.first!, levels)
+    }
+
     // Whether a short switch's first letter is no option's, nor `-h`'s or
     // the version's, which a command that keeps what it does not know keeps
     // whole.
@@ -230,9 +255,9 @@ extension ArgumentParser {
         let token = tokens[i]
         var taken: String? = none
         match token {
-            case .Value(let text)                 => taken = text
-            case .Switch(let dashes, let name, _) => taken = dashes == "-" && isNumber(name) ? token.text : none
-            case .Separator                       => taken = none
+            case .Value(let text) => taken = text
+            case .Switch(_, _, _) => taken = token.isNegativeNumber ? token.text : none
+            case .Separator       => taken = none
         }
 
         if taken != none {
@@ -261,12 +286,6 @@ extension ArgumentParser {
         }
     }
 
-    // Whether a switch's name is a number's digits, as in "-5": a value,
-    // unless an option is named by its first digit.
-    static fn isNumber(_ name: String) -> Bool {
-        return name.first?.isAsciiDigit ?? false
-    }
-
     // A value of the option: split at its delimiters, if it has them, and
     // added to its values when it repeats or more are `adding`, otherwise
     // replacing them. The values stored.
@@ -293,23 +312,11 @@ extension ArgumentParser {
     static fn pieces(of text: String, at delimiters: String) -> String[] {
         let splitting = delimiters.toArray()
         var pieces: String[] = []
-        var piece = ""
-        for c in text {
-            if splitting.contains(c) {
-                let trimmed = piece.trimmed()
-                if !trimmed.isEmpty {
-                    pieces.append(trimmed)
-                }
-
-                piece = ""
-            } else {
-                piece += "\(c)"
+        for piece in text.split(where: { splitting.contains($0) }) {
+            let trimmed = piece.trimmed()
+            if !trimmed.isEmpty {
+                pieces.append(trimmed)
             }
-        }
-
-        let trimmed = piece.trimmed()
-        if !trimmed.isEmpty {
-            pieces.append(trimmed)
         }
 
         return pieces
@@ -480,10 +487,10 @@ extension ArgumentParser {
     }
 
     // A response file's words: split at spaces outside quotes, lines that
-    // start with '#' left out.
+    // start with '#' left out, and a byte order mark at its start.
     static fn words(of text: String) -> String[] {
         var words: String[] = []
-        for line in text.split(separator: '\n') {
+        for line in text.trimmingPrefix("\u{FEFF}").split(separator: '\n') {
             let trimmed = line.trimmed()
             if trimmed.isEmpty || trimmed.hasPrefix("#") {
                 continue

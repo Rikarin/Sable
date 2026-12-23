@@ -26,14 +26,19 @@ public struct CoseKey: Sendable {
     /// 'alg' (3): the one algorithm it is for, if it says.
     public var algorithm: CoseAlgorithm?
 
+    /// 'key_ops' (4): the operations it may do, if it says; of a secret key
+    /// that makes and checks codes, `MacCreate` and `MacVerify`.
+    public var operations: KeyOperation[]?
+
     /// 'Base IV' (5): of a secret key, the IV a message's Partial IV is
     /// joined to (RFC 9052 §3.1).
     public var baseIv: U8[]?
 
-    public init(_ material: JwkMaterial, keyId: U8[]? = none, algorithm: CoseAlgorithm? = none, baseIv: U8[]? = none) {
+    public init(_ material: JwkMaterial, keyId: U8[]? = none, algorithm: CoseAlgorithm? = none, operations: KeyOperation[]? = none, baseIv: U8[]? = none) {
         self.material = material
         self.keyId = keyId
         self.algorithm = algorithm
+        self.operations = operations
         self.baseIv = baseIv
     }
 
@@ -73,6 +78,27 @@ public struct CoseKey: Sendable {
             algorithm = none
         }
 
+        if let list = map[4] {
+            guard case .Array(let items) = list else {
+                throw .Malformed(reason: "a COSE_Key whose 'key_ops' is not a list of operations")
+            }
+
+            var named: KeyOperation[] = []
+            for item in items {
+                if let identifier = item.int {
+                    named.append(.numbered(identifier))
+                } else if case .Text(let name) = item {
+                    named.append(.Named(name))
+                } else {
+                    throw .Malformed(reason: "a COSE_Key whose 'key_ops' is not a list of operations")
+                }
+            }
+
+            operations = named
+        } else {
+            operations = none
+        }
+
         if let iv = map[5] {
             guard case .Bytes(let bytes) = iv else {
                 throw .Malformed(reason: "a COSE_Key whose 'Base IV' is not bytes")
@@ -99,10 +125,14 @@ public struct CoseKey: Sendable {
             members = [member("kty", text("OKP")), member("crv", text(curve)), member("x", text(Base64Url.encode(try CoseKey.bytes(map, -2, "x"))))]
         } else if kind == 2 {
             let curve: NamedCurve = match map[-1]?.int ?? 0 {
-                case 1 => .P256
-                case 2 => .P384
-                case 3 => .P521
-                case _ => throw .Unsupported(reason: "a COSE_Key of an EC2 curve the library does not have")
+                case 1   => .P256
+                case 2   => .P384
+                case 3   => .P521
+                case 8   => .Secp256k1
+                case 256 => .BrainpoolP256r1
+                case 258 => .BrainpoolP384r1
+                case 259 => .BrainpoolP512r1
+                case _   => throw .Unsupported(reason: "a COSE_Key of an EC2 curve the library does not have")
             }
 
             var point: U8[] = []
@@ -152,33 +182,42 @@ public struct CoseKey: Sendable {
     }
 
     /// The key's public COSE_Key, with its id and algorithm; none of a
-    /// secret key.
+    /// secret key. Its operations are those of `JsonWebKey.publicJwk`:
+    /// verifying for signing, none for deriving.
     public var publicKey: CoseKey? {
         get {
             return match material {
-                case .Private(let key) => CoseKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, baseIv: baseIv)
+                case .Private(let key) => CoseKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, operations: KeyOperation.ofPublicKey(operations), baseIv: baseIv)
                 case .Public(_)        => self
                 case .Symmetric(_)     => none
             }
         }
     }
 
-    /// The key as CBOR: 'kty', 'kid' and 'alg' if said, then its own
-    /// parameters.
+    /// The key as CBOR: 'kty', then 'kid', 'alg', 'key_ops' and 'Base IV' if
+    /// said, then its own parameters.
     public var bytes: U8[] {
         get {
             var map = CoseHeader()
             map[1] = .integer(kind)
             map[2] = keyId.map({ CborValue.Bytes(value: $0) })
             map[3] = algorithm.map({ CborValue.integer($0.identifier) })
+            map[4] = operations.map({ (list) in
+                CborValue.Array(items: list.map({ $0.identifier.map({ CborValue.integer($0) }) ?? CborValue.Text(value: $0.name) }))
+            })
+
             map[5] = baseIv.map({ CborValue.Bytes(value: $0) })
             if let curve = jwkMember("crv") {
                 map[-1] = .integer(match curve {
-                    case "P-256"  => 1
-                    case "P-384"  => 2
-                    case "P-521"  => 3
-                    case "X25519" => 4
-                    case _        => 6
+                    case "P-256"           => 1
+                    case "P-384"           => 2
+                    case "P-521"           => 3
+                    case "secp256k1"       => 8
+                    case "brainpoolP256r1" => 256
+                    case "brainpoolP384r1" => 258
+                    case "brainpoolP512r1" => 259
+                    case "X25519"          => 4
+                    case _                 => 6
                 })
             }
 

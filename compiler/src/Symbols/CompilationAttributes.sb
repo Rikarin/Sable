@@ -197,7 +197,7 @@ extension Compilation {
 
     /// The node a node is in, past the list nodes that hold a slot's items:
     /// what the C#'s Parent is.
-    static fn syntaxParent(_ node: SyntaxNode) -> SyntaxNode? {
+    public static fn syntaxParent(_ node: SyntaxNode) -> SyntaxNode? {
         var at = node.parent
         while let parent = at, parent.isList {
             at = parent.parent
@@ -800,7 +800,7 @@ extension Compilation {
                 var owner = parameter.node.parent
                 while let at = owner {
                     if let function = FunctionDeclarationSyntax.cast(at) {
-                        names.insert(function.identifier.text)
+                        names.insert(function.identifier.name)
                         break
                     }
 
@@ -829,23 +829,23 @@ extension Compilation {
 
     static fn declaredTypeName(_ node: SyntaxNode) -> String? {
         if let s = StructDeclarationSyntax.cast(node) {
-            return s.identifier.text
+            return s.identifier.name
         }
 
         if let c = ClassDeclarationSyntax.cast(node) {
-            return c.identifier.text
+            return c.identifier.name
         }
 
         if let a = ActorDeclarationSyntax.cast(node) {
-            return a.identifier.text
+            return a.identifier.name
         }
 
         if let u = UnionDeclarationSyntax.cast(node) {
-            return u.identifier.text
+            return u.identifier.name
         }
 
         if let e = EnumDeclarationSyntax.cast(node) {
-            return e.identifier.text
+            return e.identifier.name
         }
 
         if let x = ExtensionDeclarationSyntax.cast(node) {
@@ -926,7 +926,7 @@ extension Compilation {
         if let parent = Compilation.syntaxParent(declaration.node), CompilationUnitSyntax.cast(parent) != none {
             // A function of the module.
         } else {
-            refuse("'\(declaration.identifier.text)' is a function of the module, not a method or a local function")
+            refuse("'\(declaration.identifier.name)' is a function of the module, not a method or a local function")
             return
         }
 
@@ -952,7 +952,7 @@ extension Compilation {
 
         let unitName = function.containingSymbol?.name ?? ""
         if let first = mains[unitName], first.node != declaration.node {
-            refuse("a module has one, and '\(first.identifier.text)' is it")
+            refuse("a module has one, and '\(first.identifier.name)' is it")
             return
         }
 
@@ -1046,7 +1046,7 @@ extension Compilation {
         }
 
         let context = attributeContext(attribute) ?? scope.moduleSymbol
-        return typeBinder.lookup(simple.identifier.text, context, scope, simple.node.span, report: false)
+        return typeBinder.lookup(simple.identifier.name, context, scope, simple.node.span, report: false)
     }
 
     /// The struct conforming to 'Attribute' an attribute names, if one.
@@ -1181,8 +1181,9 @@ extension Compilation {
     }
 
     /// An '@immutable' class is deeply immutable: every stored property a
-    /// 'let', and of a type that cannot change either: a value, or another
-    /// '@immutable' class.
+    /// 'let' of a Sendable type, all the way down, and a closure '@Sendable'
+    /// (#1613). What it holds of its own type parameters is as Sendable as
+    /// its arguments, which is asked where they are known.
     fn checkImmutable(_ declaration: ClassDeclarationSyntax) {
         guard let type = getDeclaredSymbol(declaration.node) as? NamedTypeSymbol else {
             return
@@ -1207,35 +1208,19 @@ extension Compilation {
                 continue
             }
 
-            // Through an optional or an array, to the objects it holds.
-            var fieldType = field.type
-            while true {
-                if let optional = fieldType as? OptionalTypeSymbol {
-                    fieldType = optional.underlyingType
-                } else if let array = fieldType as? ArrayTypeSymbol {
-                    fieldType = array.elementType
-                } else {
-                    break
-                }
-            }
-
-            // An actor's state changes, but only on the actor, which every
-            // task waits for: holding one is as safe as holding a value.
-            guard let held = fieldType as? NamedTypeSymbol, held.typeKind == .Class else {
+            // A '@Sendable' closure was checked where it was stored.
+            if field.isSendable {
                 continue
             }
 
-            let heldSyntax = held.originalDefinition.declaringSyntax
-            if !heldSyntax.isEmpty && Compilation.attributesOf(heldSyntax[0]).contains(where: { Compilation.attributeName($0) == "immutable" }) {
-                continue
+            var walked = HeldTypes(assuming: type.typeParameters, in: .forSymbol(type))
+            if let reason = Sendability.why(field.type, &walked) {
+                reportDeclaration(
+                    .ERR_NotDeeplyImmutable,
+                    written.span,
+                    "'\(type.name)' is '@immutable', so what '\(field.name)' holds must be Sendable, and '\(field.type.toDisplayString())' is not: \(reason)"
+                )
             }
-
-            reportDeclaration(
-                .ERR_NotDeeplyImmutable,
-                written.span,
-                "'\(type.name)' is '@immutable', so '\(field.name)' cannot hold '\(held.toDisplayString())', "
-                + "an object that can change; make that class '@immutable' too"
-            )
         }
     }
 
@@ -1507,7 +1492,7 @@ extension Compilation {
         if name == "inline" {
             var well = false
             if arguments.count == 1, let identifier = IdentifierNameSyntax.cast(arguments[0].expression.node) {
-                well = identifier.identifier.text == "always" || identifier.identifier.text == "never"
+                well = identifier.identifier.name == "always" || identifier.identifier.name == "never"
             }
 
             if !well {

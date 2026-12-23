@@ -98,6 +98,15 @@ public final class TcpStream: AsyncReader, AsyncWriter {
         return try await readFrom(handle, into: &bytes)
     }
 
+    /// Whether it is open with nothing waiting to be read, told without
+    /// waiting: what a pool asks of a connection it kept, whose other end
+    /// has nothing to say. Where it is not, a byte may have been taken, and
+    /// closing it is the only use left.
+    package fn isQuiet() -> Bool {
+        _ = Runtime.readSocket(handle, 1)
+        return Runtime.socketStatus() == 1
+    }
+
     /// Every byte until the other end finishes writing. What has come is
     /// lost when it throws.
     public fn readAll() async throws(IoError) -> U8[] {
@@ -111,6 +120,30 @@ public final class TcpStream: AsyncReader, AsyncWriter {
     /// connection is open, but only closing it is any use.
     public fn write(_ bytes: U8[:]) async throws(IoError) {
         try await writeTo(handle, bytes)
+    }
+
+    /// As `write`, but a write cancelled as it waits leaves the bytes that
+    /// have not gone in 'unsent', for another task to send: a connection
+    /// several requests share is not broken by one of them given up.
+    package fn write(_ bytes: U8[:], unsent: inout U8[]) async throws(IoError) {
+        var from = 0
+        while from < bytes.count {
+            let written = Runtime.writeSocket(handle, bytes[from..<bytes.count])
+            if Runtime.socketStatus() == 0 {
+                from += written
+                continue
+            }
+
+            do {
+                try await waitForSocket(handle, writable: true)
+            } catch {
+                if case .Cancelled = error {
+                    unsent = bytes[from..<bytes.count].toArray()
+                }
+
+                throw error
+            }
+        }
     }
 
     /// So many of the file's bytes from the offset written, as `write`
@@ -154,14 +187,21 @@ public final class TcpStream: AsyncReader, AsyncWriter {
                 continue
             }
 
+            // Through a buffer of the pool's.
             let most = count - sent < 65536 ? count - sent : 65536
-            let bytes = try file.read(at: offset + sent, upTo: most)
-            if bytes.isEmpty {
+            var room = BufferPool.shared.rent(minimumCapacity: most)
+            room.append(repeating: 0, count: most)
+            let got = try file.read(at: offset + sent, into: &room[0..<most])
+            if got > 0 {
+                try await writeTo(handle, room[0..<got])
+            }
+
+            BufferPool.shared.giveBack(move room)
+            if got == 0 {
                 return sent
             }
 
-            try await writeTo(handle, bytes)
-            sent += bytes.count
+            sent += got
         }
 
         return sent

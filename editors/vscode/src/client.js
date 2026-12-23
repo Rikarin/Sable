@@ -107,6 +107,8 @@ function serverSettings(context) {
     lints: { enable: configuration.get("lints.enable", true) },
     diagnostics: { workspace: configuration.get("diagnostics.workspace", true) },
     targets: targets.stored(context),
+    // refactor.js has the commands that ask what a refactoring needs.
+    prompts: true,
   };
 }
 

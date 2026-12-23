@@ -200,3 +200,209 @@ async fn bytesThatAreNotAnEntryAreMadeAgain() {
     assertEqual(try! await cache.getOrCreate("k") { 4 }, 4)
     assertEqual(try! await cache.getOrCreate("j") { 5 }, 5)
 }
+
+// A length past the bytes', however large, is no entry's (#1447).
+@test(arguments: [
+    [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2],
+    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2],
+    [0, 0, 0, 0, 0, 0, 0, 3, 1, 2],
+    [0, 0, 0, 0, 0, 0, 0, 1, 0x80, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF7, 0x80],
+])
+async fn aLengthPastTheBytesIsNoEntry(bytes: U8[]) {
+    let shared = MemoryDistributedCache()
+    try! await shared.set("k", bytes, options: CacheEntryOptions())
+    let cache = HybridCache(distributed: shared)
+    assertEqual(try! await cache.getOrCreate("k") { 5 }, 5)
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k") { 6 }, 5)
+}
+
+// The key a tag's generation is kept under.
+fn tagKey(_ tag: String) -> String {
+    return "\u{1}tag:" + tag
+}
+
+// Bytes that say no generation make the entries of the tag misses, until
+// the tag is removed again.
+@test(arguments: [
+    [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+    [0x40, 0, 0, 0, 0, 0, 0, 0],
+    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+    [1, 2, 3],
+    [],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+])
+async fn bytesThatAreNoTagsGenerationAreAMiss(bytes: U8[]) {
+    let shared = MemoryDistributedCache()
+    try! await HybridCache(distributed: shared).set("k", 1, tags: ["t"])
+    try! await shared.set(tagKey("t"), bytes, options: CacheEntryOptions())
+    let cache = HybridCache(distributed: shared)
+    assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { 2 }, 2)
+    try! await cache.removeByTag("t")
+    try! await cache.removeByTag("t")
+    assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { 3 }, 3)
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 4 }, 3)
+}
+
+// The greatest generation there may be is counted on from.
+@test
+async fn aTagsGreatestGenerationIsRemovedAgain() {
+    let shared = MemoryDistributedCache()
+    try! await shared.set(tagKey("t"), [0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], options: CacheEntryOptions())
+    let cache = HybridCache(distributed: shared)
+    for i in 0..<3 {
+        assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { i }, i)
+        try! await cache.removeByTag("t")
+    }
+}
+
+// An entry's bytes cut short, or with any of them changed, are read as some
+// entry or none, and never end the program.
+@test
+async fn anEntrysBytesChangedAnywhereAreReadOrMadeAgain() {
+    let shared = MemoryDistributedCache()
+    try! await HybridCache(distributed: shared).set("k", "value", tags: ["t", "u"])
+    let bytes = (try! await shared.get("k"))!
+    for i in 0..<bytes.count {
+        var all = [bytes[0..<i].toArray()]
+        for value in [0, 0x7F, 0x80, 0xFF, bytes[i] ^ 1] {
+            var changed = bytes
+            changed[i] = value
+            all.append(changed)
+        }
+
+        for each in all {
+            try! await shared.set("k", each, options: CacheEntryOptions())
+            _ = try! await HybridCache(distributed: shared).getOrCreate("k") { "made" }
+        }
+    }
+}
+
+// How the data a value is made of changes while it is made.
+@derive(Equatable, Debug)
+enum Change {
+    TagRemoved
+    KeyRemoved
+    KeySet
+}
+
+// What is being made as its tag or key is removed, or its key set, is of
+// the old data: whoever asks after is given the new (#1448).
+@test(arguments: [Change.TagRemoved, .KeyRemoved, .KeySet], [true, false])
+async fn whatIsMadeMeanwhileIsNotKept(change: Change, isShared: Bool) {
+    let shared = MemoryDistributedCache()
+    let cache = HybridCache(distributed: isShared ? shared : none)
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let data = Atomic(1)
+    let first = Task.spawn {
+        return try! await cache.getOrCreate("k", tags: ["t"]) {
+            let read = data.load()
+            reached.succeed(true)
+            _ = await gate.value()
+            return read
+        }
+    }
+
+    _ = await reached.value()
+    data.store(2)
+    match change {
+        case .TagRemoved => try! await cache.removeByTag("t")
+        case .KeyRemoved => try! await cache.remove("k")
+        case .KeySet     => try! await cache.set("k", 2, tags: ["t"])
+    }
+
+    // One who asks while the old one is still being made is not given it.
+    let second = Task.spawn { try! await cache.getOrCreate("k", tags: ["t"]) { data.load() } }
+    await Task.settle()
+    gate.succeed(true)
+    assertEqual(await first.value, 1)
+    assertEqual(await second.value, 2)
+    assertEqual(try! await cache.getOrCreate("k", tags: ["t"]) { data.load() }, 2)
+    if isShared {
+        assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { data.load() }, 2)
+    }
+}
+
+// A distributed cache whose writes, or reads, of a key wait at a gate.
+@immutable
+final class Gated: DistributedCache {
+    let inner: MemoryDistributedCache
+    let holdsReads: Bool
+    let reached: Promise<Bool, Never>
+    let gate: Promise<Bool, Never>
+
+    init(holdsReads: Bool) {
+        inner = MemoryDistributedCache()
+        self.holdsReads = holdsReads
+        reached = Promise()
+        gate = Promise()
+    }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        let found = try await inner.get(key)
+        if holdsReads {
+            reached.succeed(true)
+            _ = await gate.value()
+        }
+
+        return found
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        if !holdsReads {
+            reached.succeed(true)
+            _ = await gate.value()
+        }
+
+        try await inner.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws { }
+    async fn remove(_ key: String) throws { try await inner.remove(key) }
+}
+
+// Removed while it is written to, or read from, the distributed cache.
+@test(arguments: [true, false])
+async fn whatIsRemovedAsItIsSharedIsGone(holdsReads: Bool) {
+    let shared = Gated(holdsReads: holdsReads)
+    if holdsReads {
+        try! await HybridCache(distributed: shared).set("k", 1)
+    }
+
+    let cache = HybridCache(distributed: shared)
+    let first = Task.spawn { try! await cache.getOrCreate("k") { 1 } }
+    _ = await shared.reached.value()
+    try! await cache.remove("k")
+    shared.gate.succeed(true)
+    assertEqual(await first.value, 1)
+    expect(cache.local.get("k") == none)
+    expect(try! await shared.inner.get("k") == none)
+    assertEqual(try! await cache.getOrCreate("k") { 2 }, 2)
+}
+
+// Another process removed the tag, which this one has not heard of: what it
+// makes or sets after has the tag as it is now, and is found by both (#1644).
+@test(arguments: [true, false])
+async fn anEntryMadeAfterAnothersTagRemovalIsFoundByAll(sets: Bool) {
+    let shared = MemoryDistributedCache()
+    let here = HybridCache(distributed: shared)
+    let there = HybridCache(distributed: shared)
+    try! await there.removeByTag("t")
+    if sets {
+        try! await here.set("k", 1, tags: ["t"])
+    } else {
+        assertEqual(try! await here.getOrCreate("k", tags: ["t"]) { 1 }, 1)
+    }
+
+    assertEqual(try! await there.getOrCreate("k", tags: ["t"]) { 2 }, 1)
+    assertEqual(try! await HybridCache(distributed: shared).getOrCreate("k", tags: ["t"]) { 3 }, 1)
+
+    // And one removed there while it is made here is of the old data.
+    let second = try! await here.getOrCreate("l", tags: ["t"]) {
+        try! await there.removeByTag("t")
+        return 1
+    }
+
+    assertEqual(second, 1)
+    assertEqual(try! await there.getOrCreate("l", tags: ["t"]) { 2 }, 2)
+}

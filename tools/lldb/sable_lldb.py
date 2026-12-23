@@ -41,7 +41,12 @@ in a suffix saying what kind of thing it is:
 It also replaces two commands: 'b Demo.describe' stops in every instance of
 a generic function ('Demo.describe<Int>', 'Demo.describe<T>'), and 'p' reads
 an expression in Sable's syntax (variables, fields, subscripts, arithmetic),
-handing what it cannot read to lldb's own.
+handing what it cannot read to lldb's own. A breakpoint's condition that lldb
+cannot read as C is read as Sable. For an editor's debugger, 'sable-eval' says
+an expression's value and 'sable-async --json' the callers of an async
+function, as JSON; at a breakpoint on 'sable_will_throw', where each 'throw'
+of a build with debug information stops, 'error' is what is thrown; and the
+standard library's files are found where 'sable' writes them out.
 
 The formatters match those names by regular expression, so they work with
 any lldb that runs Python (no recognizer functions needed), and they read
@@ -60,6 +65,9 @@ name is bounded, and what does not hold up is shown as a marker in angle
 brackets: '<invalid list at 0x10>'.
 """
 
+import json
+import math
+import os
 import re
 import struct
 import sys
@@ -1308,19 +1316,7 @@ class InlineValueProvider(InlineArrayProvider):
 
 def _dictionary_entries(value):
     """A dictionary's values, in the order their keys were added, each named by its key."""
-    raw = _raw(value)
-    elements = _list_elements(raw.GetChildMemberWithName("entries"))
-    table = _list_elements(raw.GetChildMemberWithName("table"))
-    base = table.count & (table.count << 1)
-    children = []
-    for i in range(min(elements.count, ENTRY_LIMIT)):
-        hash = table.child("[%d]" % (base + i), base + i)
-        entry = elements.child("[%d]" % i, i)
-        if hash is None or entry is None or hash.GetValueAsSigned(0) >= 0:
-            continue
-        key = _describe(entry.GetChildMemberWithName("key"))
-        children.append(entry.GetChildMemberWithName("value").Clone("[%s]" % key))
-    return children
+    return [held.Clone("[%s]" % _describe(key)) for key, held in _dictionary_pairs(value)[0]]
 
 
 class DictionaryProvider(object):
@@ -1846,6 +1842,9 @@ def _register(debugger, module):
         ("\\$generic$", "GenericProvider"),
         ("\\$dynamic$", "DynamicProvider"),
     ]
+    # A byte is a number, which lldb 18 shows as a character.
+    run('type format add -w %s -f decimal I8' % CATEGORY)
+    run('type format add -w %s -f unsigned U8' % CATEGORY)
     if sys.platform == "win32":
         # Only for a PDB, which names a String 'SableString *': lldb shows no
         # struct on one line that has a child with a provider.
@@ -1900,6 +1899,15 @@ def _register(debugger, module):
     # 'dwim-print/x', or 'frame variable -f x'.
     run("command script add -o -f %s.expression_command sable-expr" % module)
     run("command alias p sable-expr")
+
+    # And a program that debugs, as JSON.
+    run("command script add -o -f %s.eval_command sable-eval" % module)
+    run("command script add -o -f %s.async_command sable-async" % module)
+    run("target stop-hook add -P %s.ConditionHook" % module)
+
+    # 'b sable_will_throw' stops at every 'throw', where 'error' is what it throws.
+    run("frame recognizer add -l %s.ThrowRecognizer -f false -x -s .* -n ^sable_will_throw$" % module)
+    _map_library(debugger, run)
 
     # A function is found by its Sable name, 'b Demo.Point.length', which is
     # its whole DWARF name. With no language given, an lldb may read the name
@@ -1962,11 +1970,18 @@ def break_command(debugger, command, result, internal_dict):
 # 'p' reads an expression in Sable's syntax: variables and globals, fields
 # ('line.from.x', 'pair.0', a class's, a union case's), subscripts of a list,
 # a slice, an inline array or a dictionary ('numbers[1]', 'ages["ann"]'),
-# '.count' of a list or a string, literals, and arithmetic and comparison as
-# Sable does them: Int wraps nowhere — a result out of range is an error, as
-# it would trap — and '/' and '%' truncate toward zero. What it cannot read
-# (a call, a cast, lldb's own '/x' or options) goes to lldb's 'dwim-print',
-# as C. 'sable-expr' is the same command by its own name.
+# '.count' and '.isEmpty' of those and of a string, optionals ('a?.b', 'a!',
+# 'a ?? b', 'a == none'), literals, and arithmetic and comparison as Sable
+# does them: both sides of one type, a literal taking the other side's, a
+# result out of its type's range an error, as it would trap, '/' and '%'
+# truncating toward zero. What it cannot read (a call, a cast, lldb's own
+# '/x' or options) goes to lldb's 'dwim-print', as C. 'sable-expr' is the
+# same command by its own name.
+#
+# 'sable-eval' reads the same expressions for a program, such as an editor's
+# debugger: it answers in JSON, and hands nothing on. Neither runs any code
+# of the program's, nor writes to it; and what an expression says that is
+# not known here is an error, never a guess.
 
 class SableExpressionError(Exception):
     pass
@@ -1975,16 +1990,27 @@ class SableExpressionError(Exception):
 _TOKEN = re.compile(r"""\s*(?:
     (?P<number>0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)
   | (?P<string>"(?:[^"\\]|\\.)*")
-  | (?P<char>'(?:[^'\\]|\\.)')
-  | (?P<name>[A-Za-z_$][A-Za-z0-9_$]*)
-  | (?P<op>==|!=|<=|>=|&&|\|\||<<|>>|[-+*/%<>!()\[\].,&|^~])
+  | (?P<char>'(?:[^'\\]|\\u\{[0-9a-fA-F]+\}|\\.)')
+  | (?P<name>[^\W\d]\w*|\$\w+)
+  | (?P<op>===|!==|==|!=|<=|>=|&&|\|\||<<|>>|&\+|&-|&\*|\?\?|\?\.|[-+*/%<>!()\[\].,&|^~])
 )""", re.VERBOSE)
 
+# Loosest first (spec/SYNTAX.md, "Expressions and operators").
 _BINARY = [
-    ("||",), ("&&",), ("==", "!=", "<", "<=", ">", ">="), ("|", "^"), ("&",), ("<<", ">>"), ("+", "-"), ("*", "/", "%"),
+    ("??",), ("||",), ("&&",), ("|",), ("^",), ("&",), ("==", "!="), ("<", "<=", ">", ">="),
+    ("<<", ">>"), ("+", "-", "&+", "&-"), ("*", "/", "%", "&*"),
 ]
 
-INT_MIN, INT_MAX = -(1 << 63), (1 << 63) - 1
+COMPARISONS = ("==", "!=", "<", "<=", ">", ">=")
+
+# How much of a string an expression reads, at most: one longer is an error, not compared by its start.
+WHOLE_STRING_LIMIT = 1 << 20
+
+INTEGERS = {"Int": (64, True), "UInt": (64, False)}
+for _bits in (8, 16, 32, 64, 128):
+    INTEGERS["I%d" % _bits] = (_bits, True)
+    INTEGERS["U%d" % _bits] = (_bits, False)
+FLOATS = {"F16": "<e", "F32": "<f", "F64": "<d"}
 
 
 def _tokens(text):
@@ -2001,8 +2027,50 @@ def _tokens(text):
     return tokens
 
 
+class _Number(object):
+    """A number and its Sable type; a literal's is None, until it meets one that has one."""
+
+    def __init__(self, value, type=None):
+        self.value = value
+        self.type = type
+
+
+class _Char(object):
+    def __init__(self, value):
+        self.value = value
+
+
+class _None(object):
+    """The literal 'none'."""
+
+
+class _Optional(object):
+    """An optional made here: a dictionary's value for a key, 'a?.b'. Its type's name, and what it holds: None for none."""
+
+    def __init__(self, type, held):
+        self.type = type
+        self.held = held
+
+
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+
+
+def _unescaped(text):
+    """What a string or character literal's text stands for."""
+    def one(match):
+        if match.group(1):
+            value = int(match.group(1), 16)
+            if value > 0x10FFFF or 0xD800 <= value < 0xE000:
+                raise SableExpressionError("'%s' is no character" % match.group(0))
+            return chr(value)
+        if match.group(2) not in ESCAPES:
+            raise SableExpressionError("cannot read '%s' in a literal" % match.group(0))
+        return ESCAPES[match.group(2)]
+    return re.sub(r"(?s)\\(?:u\{([0-9a-fA-F]{1,8})\}|(.))", one, text)
+
+
 class _Parser(object):
-    """Expressions as trees: ('name', n), ('literal', v), ('member', e, n), ('index', e, i), ('unary', op, e), ('binary', op, a, b)."""
+    """Expressions as trees: ('name', n), ('literal', v), ('member', e, n), ('chain', e, n), ('force', e), ('index', e, i), ('unary', op, e), ('binary', op, a, b)."""
 
     def __init__(self, text):
         self.tokens = _tokens(text)
@@ -2034,18 +2102,26 @@ class _Parser(object):
         return left
 
     def unary(self):
-        if self.peek()[0] == "op" and self.peek()[1] in ("-", "!", "~", "+"):
+        if self.peek()[0] == "op" and self.peek()[1] in ("-", "!", "~"):
             return ("unary", self.take()[1], self.unary())
         return self.postfix()
 
     def postfix(self):
         tree = self.primary()
-        while self.peek()[0] == "op" and self.peek()[1] in (".", "["):
-            if self.take()[1] == ".":
+        while self.peek()[0] == "op" and self.peek()[1] in (".", "[", "!", "?."):
+            op = self.take()[1]
+            if op in (".", "?."):
                 kind, text = self.take()
-                if kind not in ("name", "number") or kind == "number" and not text.isdigit():
-                    raise SableExpressionError("expected a field's name after '.'")
-                tree = ("member", tree, text)
+                if kind == "number" and re.match(r"^\d+\.\d+$", text):
+                    # 'pair.0.1': the scanner took '0.1' for a number.
+                    first, text = text.split(".")
+                    tree = ("chain" if op == "?." else "member", tree, first)
+                    op = "."
+                elif kind not in ("name", "number") or kind == "number" and not text.isdigit():
+                    raise SableExpressionError("expected a field's name after '%s'" % op)
+                tree = ("chain" if op == "?." else "member", tree, text)
+            elif op == "!":
+                tree = ("force", tree)
             else:
                 tree = ("index", tree, self.binary(0))
                 self.take("]")
@@ -2056,19 +2132,19 @@ class _Parser(object):
         if kind == "number":
             digits = text.replace("_", "")
             if digits[:2] in ("0x", "0X"):
-                return ("literal", int(digits, 16))
+                return ("literal", _Number(int(digits, 16)))
             if digits[:2] in ("0b", "0B"):
-                return ("literal", int(digits[2:], 2))
-            return ("literal", float(digits) if "." in digits or "e" in digits or "E" in digits else int(digits))
+                return ("literal", _Number(int(digits[2:], 2)))
+            return ("literal", _Number(float(digits) if "." in digits or "e" in digits or "E" in digits else int(digits)))
         if kind == "string":
-            return ("literal", bytes(text[1:-1], "utf-8").decode("unicode_escape"))
+            return ("literal", _unescaped(text[1:-1]))
         if kind == "char":
-            return ("literal", _Char(bytes(text[1:-1], "utf-8").decode("unicode_escape")))
+            return ("literal", _Char(_unescaped(text[1:-1])))
         if kind == "name":
             if text in ("true", "false"):
                 return ("literal", text == "true")
-            if text in ("none", "nil"):
-                return ("literal", None)
+            if text == "none":
+                return ("literal", _None())
             return ("name", text)
         if (kind, text) == ("op", "("):
             tree = self.binary(0)
@@ -2077,134 +2153,353 @@ class _Parser(object):
         raise SableExpressionError("cannot read %r" % text)
 
 
-class _Char(str):
-    pass
+def _known(value, shown):
+    """A value of the program's that can be read: past a $dynamic, which says where it is, as the type it has."""
+    error = value.GetError()
+    if not value.IsValid() or error is not None and error.Fail():
+        raise SableExpressionError("%s cannot be read here: %s" % (shown, error.GetCString() if error is not None else "it is not known"))
+    if _is_dynamic(value):
+        view = DynamicView(value)
+        if view.value is not None:
+            return view.value
+        if view.info is None or view.address == 0 or (view.text or "").startswith("<"):
+            raise SableExpressionError("%s cannot be read: %s" % (shown, view.text or "it is not known"))
+    return value
 
 
-def _scalar(value):
-    """A value of the program's as a Python one, when it is a number, a Bool, a Char or a String; else the value."""
+def _is_optional(value):
+    """Whether a value of the program's is an optional."""
+    if _is_dynamic(value):
+        info = _dynamic_info(value)
+        return info is not None and info.kind == OPTIONAL
+    name = _sable_name(_raw(value).GetTypeName() or "")
+    canonical = _canonical_name(value)
+    if canonical.endswith(("$optional", "$some")):
+        return True
+    # '() -> Int?' is a closure; '(() -> Int)?' is an optional one.
+    return name.endswith("?") and (not canonical.endswith("$closure") or re.match(r"^\(.* -> .*\)\?$", name) is not None)
+
+
+def _held(value, shown):
+    """What an optional holds, itself or None for none; any other value, itself."""
+    if isinstance(value, _Optional):
+        return value.held
     if not isinstance(value, lldb.SBValue):
         return value
-    raw = _raw(value)
-    shown = raw.GetType().GetName() or ""
-    canonical = raw.GetType().GetCanonicalType()
-    basic = canonical.GetBasicType()
-    if shown == "String" or _canonical_name(raw) == "SableString *":
-        summary = value.GetSummary()
-        if summary is not None and summary.startswith('"'):
-            return bytes(summary[1:-1], "utf-8").decode("unicode_escape")
+    value = _known(value, shown)
+    if not _is_optional(value):
         return value
+    raw = _raw(value)
+    canonical = _canonical_name(value)
+    if canonical.endswith("$some"):
+        held = raw.GetChildMemberWithName("$some")
+        return held if held.GetValueAsUnsigned(0) != 0 else None
+    if raw.GetType().GetCanonicalType().IsPointerType():
+        return value if raw.GetValueAsUnsigned(0) != 0 else None
+    if canonical.endswith("$ref"):
+        return value if _object_address(value) != 0 else None
+    if canonical.endswith("$closure"):
+        return value if raw.GetChildMemberWithName("$function").GetValueAsUnsigned(0) != 0 else None
+    case, payload = _active_case(value)
+    if case not in ("none", "None", "Some"):
+        raise SableExpressionError("%s holds no value of its type" % shown)
+    if case != "Some":
+        return None
+    if payload is None:
+        raise SableExpressionError("what %s holds is not described" % shown)
+    return payload
+
+
+def _whole_text(value, shown):
+    """All of a String's text."""
+    process, address = value.GetProcess(), _raw(value).GetValueAsUnsigned(0)
+    if _metadata_name(process, address) != "String":
+        raise SableExpressionError("%s holds no String" % shown)
+    length = _word(process, address + 16)
+    if length > WHOLE_STRING_LIMIT:
+        raise SableExpressionError("%s is too long to read: %d bytes" % (shown, length))
+    data = _read(process, address + 32, length)
+    try:
+        return data.decode("utf-8")
+    except (AttributeError, UnicodeDecodeError):
+        raise SableExpressionError("%s holds no String" % shown)
+
+
+def _is_string(value):
+    return _canonical_name(value) == "SableString *"
+
+
+def _scalar(value, shown="the value"):
+    """A value as one of this file's own, when it is a number (_Number), a Bool (bool), a Char (_Char) or a String (str); else the value."""
+    if not isinstance(value, lldb.SBValue):
+        return value
+    value = _known(value, shown)
+    if _is_optional(value):
+        return value
+    if _is_string(value):
+        return _whole_text(value, shown)
+    raw = _raw(value)
+    canonical = raw.GetType().GetCanonicalType()
+    if canonical.GetTypeClass() != lldb.eTypeClassBuiltin:
+        return value
+    size, basic = canonical.GetByteSize(), canonical.GetBasicType()
+    error = lldb.SBError()
+    data = raw.GetData().ReadRawData(error, 0, size) if size in (1, 2, 4, 8, 16) else None
+    if data is None or error.Fail():
+        raise SableExpressionError("%s cannot be read here" % shown)
+    name = _type_name(raw)
+    name = SCALAR_NAMES.get(name, name)
     if basic == lldb.eBasicTypeBool:
-        return raw.GetValueAsUnsigned(0) != 0
-    if basic in (lldb.eBasicTypeFloat, lldb.eBasicTypeDouble, lldb.eBasicTypeLongDouble, lldb.eBasicTypeHalf):
-        return float(raw.GetValue())
-    if basic == lldb.eBasicTypeChar32 or shown == "Char":
-        return _Char(chr(raw.GetValueAsUnsigned(0)))
-    if canonical.IsTypeComplete() and canonical.GetTypeClass() in (lldb.eTypeClassBuiltin,) and canonical.GetByteSize() <= 8:
-        flags = canonical.GetTypeFlags()
-        return raw.GetValueAsSigned(0) if flags & lldb.eTypeIsSigned else raw.GetValueAsUnsigned(0)
-    return value
+        if data[0] > 1:
+            raise SableExpressionError("%s holds no Bool" % shown)
+        return data[0] != 0
+    if basic == lldb.eBasicTypeChar32 or name == "Char":
+        code = int.from_bytes(data, "little")
+        if code > 0x10FFFF or 0xD800 <= code < 0xE000:
+            raise SableExpressionError("%s holds no Char" % shown)
+        return _Char(chr(code))
+    if basic in (lldb.eBasicTypeFloat, lldb.eBasicTypeDouble, lldb.eBasicTypeHalf):
+        name = {2: "F16", 4: "F32", 8: "F64"}[size]
+        return _Number(struct.unpack(FLOATS[name], data)[0], name)
+    if basic in (lldb.eBasicTypeVoid, lldb.eBasicTypeLongDouble, lldb.eBasicTypeInvalid):
+        return value
+    signed = INTEGERS[name][1] if name in INTEGERS else bool(canonical.GetTypeFlags() & lldb.eTypeIsSigned)
+    if name not in INTEGERS:
+        name = "%s%d" % ("I" if signed else "U", 8 * size)
+    return _Number(int.from_bytes(data, "little", signed=signed), name)
+
+
+def _sequence(value, shown):
+    """How many elements a list, a slice, an inline array or a dictionary has; None for any other value."""
+    raw = _raw(value)
+    canonical = _canonical_name(value)
+    if _is_dynamic(value):
+        view = DynamicView(value)
+        if view.info.kind not in (ARRAY, SLICE):
+            return None
+        return int((view.text or "").split(" = ")[-1])
+    if canonical.endswith("$list"):
+        elements = _list_elements(value)
+        count, marker = elements.count, elements.marker
+    elif canonical.endswith("$slice"):
+        _, _, count, marker = _slice_run(value)
+    elif canonical.endswith("$bounded"):
+        count = raw.GetChildMemberWithName("count").GetValueAsSigned(-1)
+        marker = None if 0 <= count <= raw.GetChildMemberWithName("elements").GetNumChildren() else "<invalid count: %d>" % count
+    elif _is_inline_array(raw.GetType()):
+        count, _ = _inline_count(raw.GetProcess(), raw.GetType(), raw.GetLoadAddress())
+        marker = None if count is not None else "<unreadable>"
+    elif re.match(DICTIONARY, canonical):
+        marker = _list_elements(raw.GetChildMemberWithName("entries")).marker
+        count = raw.GetChildMemberWithName("tally").GetValueAsSigned(0) & 0xFFFFFFFF
+    elif raw.GetType().GetCanonicalType().GetTypeClass() == lldb.eTypeClassArray:
+        count, marker = raw.GetNumChildren(), None
+    else:
+        return None
+    if marker:
+        raise SableExpressionError("%s cannot be read: %s" % (shown, marker))
+    return count
 
 
 def _child(value, name, shown):
     """A field of a value, through the formatters' children: a struct's, an object's, a case's payload."""
-    text = _scalar(value)
-    if isinstance(text, str):
+    value = _held(value, shown)
+    if value is None:
+        raise SableExpressionError("%s is none" % shown)
+    if isinstance(value, lldb.SBValue):
+        value = _known(value, shown)
+    if isinstance(value, str) or isinstance(value, lldb.SBValue) and _is_string(value):
         if name == "count":
-            # The string's own count: the summary is cut at STRING_LIMIT.
-            counted = _raw(value).Dereference().GetChildMemberWithName("count")
-            return counted.GetValueAsSigned(0) if counted.IsValid() else len(text)
+            # Counted in scalars, as the string's own count is.
+            return _Number(len(value if isinstance(value, str) else _whole_text(value, shown)), "Int")
+        if name == "isEmpty":
+            return (value if isinstance(value, str) else _whole_text(value, shown)) == ""
+        raise SableExpressionError("%s, a String, has no '%s' that can be read here" % (shown, name))
+    if not isinstance(value, lldb.SBValue):
         raise SableExpressionError("%s has no field '%s'" % (shown, name))
-    raw_value = value.GetNonSyntheticValue() if value.IsSynthetic() else value
-    for candidate in (value, raw_value):
-        child = candidate.GetChildMemberWithName(name)
-        if child.IsValid():
-            return child
-    # A union's case, shown as its payload's fields.
-    for i in range(min(value.GetNumChildren(), FIELD_LIMIT)):
-        child = value.GetChildAtIndex(i)
-        if child.GetName() == name:
-            return child
-    if name == "count":
-        if value.MightHaveChildren():
-            return value.GetNumChildren()
-    raise SableExpressionError("%s has no field '%s'" % (shown, name))
+    if re.match(r"^\$\d+$", name):
+        # The child of that number, for one no field's name reaches.
+        index = int(name[1:])
+        if index >= value.GetNumChildren():
+            raise SableExpressionError("%s has %d children" % (shown, value.GetNumChildren()))
+        return value.GetChildAtIndex(index)
+    if name in ("count", "isEmpty"):
+        count = _sequence(value, shown)
+        if count is not None:
+            return _Number(count, "Int") if name == "count" else count == 0
+    if _canonical_name(value).endswith("$ref"):
+        summary = object_summary(value, None)
+        if summary.startswith("<"):
+            raise SableExpressionError("%s cannot be read: %s" % (shown, summary))
+    if not _canonical_name(value).endswith(("$list", "$slice", "$bounded", "$closure", "$existential")):
+        for i in range(min(value.GetNumChildren(), FIELD_LIMIT)):
+            child = value.GetChildAtIndex(i)
+            if child.GetName() == name:
+                return child
+    raise SableExpressionError("%s has no field '%s' (only what is stored can be read, not computed)" % (shown, name))
+
+
+def _dictionary_pairs(value):
+    """A dictionary's entries, each its key and its value; and whether they are all of them."""
+    raw = _raw(value)
+    elements = _list_elements(raw.GetChildMemberWithName("entries"))
+    table = _list_elements(raw.GetChildMemberWithName("table"))
+    base = table.count & (table.count << 1)
+    pairs = []
+    for i in range(min(elements.count, ENTRY_LIMIT)):
+        hash = table.child("[%d]" % (base + i), base + i)
+        entry = elements.child("[%d]" % i, i)
+        if hash is not None and entry is not None and hash.GetValueAsSigned(0) < 0:
+            pairs.append((entry.GetChildMemberWithName("key"), entry.GetChildMemberWithName("value")))
+    return pairs, elements.count <= ENTRY_LIMIT
 
 
 def _subscript(value, index, shown):
-    if isinstance(index, bool) or not isinstance(index, (int, str)):
-        raise SableExpressionError("%s cannot be subscripted by %r" % (shown, index))
-    if isinstance(index, str):
-        for name in ('["%s"]' % index, "[%s]" % index):
-            child = value.GetChildMemberWithName(name)
-            if child.IsValid():
-                return child
-        raise SableExpressionError("%s has no key %r" % (shown, index))
-    count = value.GetNumChildren()
-    if index < 0 or index >= count:
-        raise SableExpressionError("index %d out of range: %s has %d elements" % (index, shown, count))
-    return value.GetChildAtIndex(index)
+    value = _held(value, shown)
+    if value is None:
+        raise SableExpressionError("%s is none" % shown)
+    if not isinstance(value, lldb.SBValue):
+        raise SableExpressionError("%s cannot be subscripted" % shown)
+    value = _known(value, shown)
+    count = _sequence(value, shown)
+    if count is None:
+        raise SableExpressionError("%s cannot be subscripted here" % shown)
+    if re.match(DICTIONARY, _canonical_name(value)):
+        held = re.match(r"^Sable\.Core\.Dictionary<(.*)>$", _type_name(value))
+        pairs, all_of_them = _dictionary_pairs(value)
+        for key, found in pairs:
+            if _operate("==", _scalar(key, "a key"), index, "a key of %s == the subscript" % shown):
+                return _Optional(_type_of(found) + "?", found)
+        if not all_of_them:
+            raise SableExpressionError("the key is not among the first %d of %s, the ones that are looked at" % (ENTRY_LIMIT, shown))
+        return _Optional(_last_argument(held.group(1)) + "?" if held else "none", None)
+    if not isinstance(index, _Number) or not isinstance(index.value, int) or index.type not in (None, "Int"):
+        raise SableExpressionError("%s is subscripted by an Int" % shown)
+    if index.value < 0 or index.value >= count:
+        raise SableExpressionError("index %d out of range: %s has %d elements" % (index.value, shown, count))
+    child = value.GetChildAtIndex(index.value)
+    if not child.IsValid() or child.GetName() != "[%d]" % index.value:
+        raise SableExpressionError("element %d of %s cannot be read here" % (index.value, shown))
+    return child
 
 
-def _arithmetic(op, a, b, shown):
-    if a is None or b is None:
-        if op in ("==", "!="):
-            return (a is None and b is None) == (op == "==")
-    if op in ("&&", "||"):
-        if not isinstance(a, bool) or not isinstance(b, bool):
-            raise SableExpressionError("'%s' takes Bools: %s" % (op, shown))
-        return a and b if op == "&&" else a or b
-    numbers = (int, float)
+def _last_argument(text):
+    """The last of the types written 'String, (Int, Bool)[]'."""
+    depth, start = 0, 0
+    for i, ch in enumerate(text):
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]" or ch == ">" and text[i - 1] != "-":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            start = i + 1
+    return text[start:].strip()
+
+
+def _fits(value, type):
+    """Whether an integer type has the number."""
+    bits, signed = INTEGERS[type]
+    return (-(1 << bits - 1) if signed else 0) <= value < 1 << (bits - 1 if signed else bits)
+
+
+def _fitted(value, type, shown):
+    """A number as its type holds it; an error where an integer type cannot."""
+    if type is None or type in INTEGERS and isinstance(value, int):
+        if isinstance(value, float):
+            return _Number(value)
+        if not _fits(value, type or "Int"):
+            raise SableExpressionError("integer overflow: %s" % shown)
+        return _Number(value, type)
+    try:
+        return _Number(struct.unpack(FLOATS[type], struct.pack(FLOATS[type], value))[0], type)
+    except OverflowError:
+        return _Number(float("inf") if value > 0 else float("-inf"), type)
+
+
+def _paired(op, a, b, shown):
+    """Two numbers as one type's: a literal is the other's."""
+    if a.type is None and b.type is None:
+        if isinstance(a.value, float) != isinstance(b.value, float):
+            a, b = _Number(float(a.value)), _Number(float(b.value))
+        return a, b
+    kind = a.type or b.type
+    if a.type is not None and b.type is not None and a.type != b.type:
+        raise SableExpressionError("'%s' takes two of one type, not %s and %s: %s" % (op, a.type, b.type, shown))
+    for one in (a, b):
+        if kind in INTEGERS and (isinstance(one.value, float) or one.type is None and not _fits(one.value, kind)):
+            raise SableExpressionError("%s is no %s: %s" % (one.value, kind, shown))
+    return _fitted(a.value, kind, shown), _fitted(b.value, kind, shown)
+
+
+def _operate(op, a, b, shown):
+    """What an operator that takes both its sides comes to."""
+    if op in ("==", "!="):
+        return _equal(a, b, shown) == (op == "==")
+    for one in (a, b):
+        if isinstance(one, (_None, _Optional)) or isinstance(one, lldb.SBValue) and _is_optional(one):
+            raise SableExpressionError("'%s' does not take an optional: %s" % (op, shown))
     if isinstance(a, bool) or isinstance(b, bool):
-        if op in ("==", "!=") and isinstance(a, bool) and isinstance(b, bool):
-            return (a == b) == (op == "==")
         raise SableExpressionError("'%s' does not take a Bool: %s" % (op, shown))
-    if isinstance(a, str) and isinstance(b, str):
-        if op == "+":
-            return a + b
-        if op in ("==", "!=", "<", "<=", ">", ">="):
-            return _compare(op, a, b)
-        raise SableExpressionError("'%s' does not take Strings: %s" % (op, shown))
-    if not isinstance(a, numbers) or not isinstance(b, numbers):
+    if isinstance(a, str) and isinstance(b, str) and (op == "+" or op in COMPARISONS):
+        return a + b if op == "+" else _compare(op, a, b)
+    if isinstance(a, _Char) and isinstance(b, _Char) and op in COMPARISONS:
+        return _compare(op, a.value, b.value)
+    if not isinstance(a, _Number) or not isinstance(b, _Number):
         raise SableExpressionError("'%s' takes numbers: %s" % (op, shown))
-    if op in ("==", "!=", "<", "<=", ">", ">="):
-        return _compare(op, a, b)
-    if isinstance(a, float) or isinstance(b, float):
-        if op in ("+", "-", "*", "/"):
-            a, b = float(a), float(b)
-            if op == "/" and b == 0:
-                return float("nan") if a == 0 or a != a else float("inf") if a > 0 else float("-inf")
-            return a + b if op == "+" else a - b if op == "-" else a * b if op == "*" else a / b
-        raise SableExpressionError("'%s' takes integers: %s" % (op, shown))
-    if op in ("/", "%") and b == 0:
+    a, b = _paired(op, a, b, shown)
+    kind, x, y = a.type, a.value, b.value
+    if op in COMPARISONS:
+        return _compare(op, x, y)
+    if isinstance(x, float):
+        if op == "/" and y == 0:
+            result = float("nan") if x == 0 or x != x else float("inf") if (x > 0) == (math.copysign(1, y) > 0) else float("-inf")
+        elif op == "%":
+            result = float("nan") if y == 0 or math.isinf(x) else math.fmod(x, y)
+        elif op in ("+", "-", "*", "/"):
+            result = x + y if op == "+" else x - y if op == "-" else x * y if op == "*" else x / y
+        else:
+            raise SableExpressionError("'%s' takes integers: %s" % (op, shown))
+        return _fitted(result, kind, shown)
+    bits, signed = INTEGERS[kind or "Int"]
+    if op in ("/", "%") and y == 0:
         raise SableExpressionError("division by zero: %s" % shown)
-    if op == "+":
-        result = a + b
-    elif op == "-":
-        result = a - b
-    elif op == "*":
-        result = a * b
+    if op in ("<<", ">>") and not 0 <= y < bits:
+        raise SableExpressionError("shift out of range: %s" % shown)
+    if op in ("&+", "&-", "&*", "<<"):
+        result = x + y if op == "&+" else x - y if op == "&-" else x * y if op == "&*" else x << y
+        result &= (1 << bits) - 1
+        result -= 1 << bits if signed and result >> bits - 1 else 0
     elif op == "/":
-        result = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+        result = abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
     elif op == "%":
-        result = abs(a) % abs(b) * (1 if a >= 0 else -1)
-    elif op == "&":
-        result = a & b
-    elif op == "|":
-        result = a | b
-    elif op == "^":
-        result = a ^ b
-    elif op == "<<":
-        result = a << b if 0 <= b < 64 else 0
+        result = abs(x) % abs(y) * (1 if x >= 0 else -1)
     else:
-        result = a >> b if 0 <= b < 64 else (0 if a >= 0 else -1)
-    if result < INT_MIN or result > INT_MAX:
-        raise SableExpressionError("integer overflow: %s" % shown)
-    return result
+        result = {"+": x + y, "-": x - y, "*": x * y, "&": x & y, "|": x | y, "^": x ^ y, ">>": x >> y if op == ">>" else 0}[op]
+    return _fitted(result, kind, shown)
 
 
 def _compare(op, a, b):
     return {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
+
+
+def _equal(a, b, shown):
+    """Whether two values are equal, where that is known without running the program's own '=='."""
+    optionals = [isinstance(v, (_None, _Optional)) or isinstance(v, lldb.SBValue) and _is_optional(v) for v in (a, b)]
+    if any(optionals):
+        if isinstance(a, _None) and not optionals[1] or isinstance(b, _None) and not optionals[0]:
+            raise SableExpressionError("what is no optional is not compared with none: %s" % shown)
+        a, b = [None if isinstance(v, _None) else _held(v, shown) for v in (a, b)]
+        if a is None or b is None:
+            return a is None and b is None
+        return _equal(_scalar(a, shown), _scalar(b, shown), shown)
+    if isinstance(a, bool) and isinstance(b, bool) or isinstance(a, str) and isinstance(b, str):
+        return a == b
+    if isinstance(a, _Char) and isinstance(b, _Char):
+        return a.value == b.value
+    if isinstance(a, _Number) and isinstance(b, _Number):
+        a, b = _paired("==", a, b, shown)
+        return a.value == b.value
+    raise SableExpressionError("only numbers, Bools, Chars and Strings of one type are compared here: %s" % shown)
 
 
 def _text(tree):
@@ -2213,110 +2508,235 @@ def _text(tree):
         return tree[1]
     if kind == "literal":
         return _shown_literal(tree[1])
-    if kind == "member":
-        return "%s.%s" % (_text(tree[1]), tree[2])
+    if kind in ("member", "chain"):
+        return "%s%s%s" % (_operand(tree[1]), "." if kind == "member" else "?.", tree[2])
+    if kind == "force":
+        return "%s!" % _operand(tree[1])
     if kind == "index":
-        return "%s[%s]" % (_text(tree[1]), _text(tree[2]))
+        return "%s[%s]" % (_operand(tree[1]), _text(tree[2]))
     if kind == "unary":
-        return "%s%s" % (tree[1], _text(tree[2]))
-    return "%s %s %s" % (_text(tree[2]), tree[1], _text(tree[3]))
+        return "%s%s" % (tree[1], _operand(tree[2]) if tree[2][0] == "binary" else _text(tree[2]))
+    return "%s %s %s" % tuple(_operand(t) if isinstance(t, tuple) and t[0] == "binary" else _text(t) if isinstance(t, tuple) else t for t in (tree[2], tree[1], tree[3]))
+
+
+def _operand(tree):
+    """An operand's text, in parentheses where it has an operator of its own."""
+    return "(%s)" % _text(tree) if tree[0] in ("unary", "binary") else _text(tree)
 
 
 def _shown_literal(value):
-    if value is None:
+    if isinstance(value, _None):
         return "none"
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, _Char):
-        return "'%s'" % value
+        return "'\"'" if value.value == '"' else "'\\''" if value.value == "'" else "'%s'" % _quote(value.value)[1:-1]
     if isinstance(value, str):
-        return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
-    if isinstance(value, float):
-        return repr(value)
-    return str(value)
+        return _quote(value)
+    return repr(value.value) if isinstance(value.value, float) else str(value.value)
 
 
-def _lookup(frame, name):
-    value = frame.FindVariable(name)
-    if value.IsValid():
-        return value
-    value = frame.FindValue(name, lldb.eValueTypeVariableGlobal)
-    if value.IsValid():
-        return value
-    value = frame.GetThread().GetProcess().GetTarget().FindFirstGlobalVariable(name)
-    if value.IsValid():
-        return value
-    raise SableExpressionError("no variable named '%s' here" % name)
+class _FrameScope(object):
+    """The names a frame's code can use: its variables, the fields of its 'self', the program's globals."""
+
+    def __init__(self, frame):
+        self.frame = frame
+
+    def lookup(self, name):
+        value = self.frame.FindVariable(name)
+        if value.IsValid():
+            self._check_declared(value, name)
+            return value
+        if name == "error" and self.frame.GetFunctionName() == "sable_will_throw":
+            value = thrown_error(self.frame)
+            if value is not None:
+                return value
+        value = _field_of_self(self.frame.FindVariable("self"), name)
+        if value is not None:
+            return value
+        value = self.frame.FindValue(name, lldb.eValueTypeVariableGlobal)
+        if value.IsValid():
+            return value
+        target = self.frame.GetThread().GetProcess().GetTarget()
+        found = target.FindGlobalVariables(name, 2)
+        if found.GetSize() > 1:
+            raise SableExpressionError("more than one global is named '%s'" % name)
+        if found.GetSize() == 1:
+            return found.GetValueAtIndex(0)
+        raise SableExpressionError("no variable named '%s' here" % name)
+
+    def _check_declared(self, value, name):
+        """An error for a local the frame is not past the declaration of: what is there is no value of its."""
+        if value.GetValueType() == lldb.eValueTypeVariableArgument:
+            return
+        declared, at = value.GetDeclaration(), self.frame.GetLineEntry()
+        if not at.IsValid() or at.GetLine() == 0:
+            return
+        if not declared.IsValid() or declared.GetLine() == 0:
+            line = self._declared_in_a_pdb(name)
+            if line >= at.GetLine():
+                raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, line))
+            return
+        if declared.GetFileSpec().GetFilename() != at.GetFileSpec().GetFilename():
+            return
+        # What a closure captured, or an async function was given, is
+        # declared where the function is.
+        function = self.frame.GetFunction()
+        if function.IsValid() and declared.GetLine() == function.GetStartAddress().GetLineEntry().GetLine():
+            return
+        if declared.GetLine() >= at.GetLine():
+            raise SableExpressionError("'%s' has no value yet: it is declared on line %d" % (name, declared.GetLine()))
+
+    def _declared_in_a_pdb(self, name):
+        """The line a local is declared on, which a PDB's own record of it has no place for: the compiler keeps each function's, 'total@12', with the types. 0 where it is not known."""
+        if self.frame.IsInlined():
+            return 0
+        kept = _types(self.frame.GetThread().GetProcess().GetTarget()).get("$lines." + (self.frame.GetFunctionName() or ""))
+        lines = [int(m.GetName().rpartition("@")[2]) for m in kept.GetEnumMembers() if m.GetName().rpartition("@")[0] == name] if kept is not None else []
+        # The innermost block that has one: the first declared in it.
+        block = self.frame.GetBlock()
+        while block.IsValid() and not any(v.GetName() == name for v in block.GetVariables(self.frame, True, True, False, lldb.eNoDynamicValues)):
+            block = block.GetParent()
+        if not block.IsValid() or block.GetNumRanges() == 0:
+            return min(lines) if lines else 0
+        start = min(block.GetRangeStartAddress(i).GetLineEntry().GetLine() for i in range(block.GetNumRanges()))
+        return min([line for line in lines if line >= start], default=0)
 
 
-def evaluate(frame, tree):
-    """What the expression's tree comes to in the frame: one of the program's values, or a Python number, Bool, Char or String."""
+def _field_of_self(value, name):
+    """A field of the 'self' a method runs on, which its code names alone; None for none."""
+    if not value.IsValid() or name.startswith("$"):
+        return None
+    if value.GetType().GetCanonicalType().IsPointerType() and not _is_string(value):
+        value = value.Dereference()
+    if _is_string(value) or _sequence_or_none(value) is not None:
+        return None
+    try:
+        return _child(value, name, "self")
+    except SableExpressionError:
+        return None
+
+
+def _sequence_or_none(value):
+    try:
+        return _sequence(value, "self")
+    except SableExpressionError:
+        return 0
+
+
+def evaluate(scope, tree):
+    """What the expression's tree comes to in a scope: one of the program's values, or this file's own: a _Number, a bool, a _Char, a str, a _None or an _Optional."""
     kind = tree[0]
     if kind == "literal":
         return tree[1]
     if kind == "name":
-        return _lookup(frame, tree[1])
+        return scope.lookup(tree[1])
     if kind == "member":
-        base = evaluate(frame, tree[1])
-        if not isinstance(base, lldb.SBValue):
-            if tree[2] == "count" and isinstance(base, str):
-                return len(base)
-            raise SableExpressionError("%s has no field '%s'" % (_text(tree[1]), tree[2]))
-        return _child(base, tree[2], _text(tree[1]))
+        return _child(evaluate(scope, tree[1]), tree[2], _operand(tree[1]))
+    if kind == "chain":
+        base = evaluate(scope, tree[1])
+        held = _held(base, _operand(tree[1]))
+        if held is None:
+            return _None()
+        found = _child(held, tree[2], _operand(tree[1]))
+        if isinstance(found, _Optional) or isinstance(found, lldb.SBValue) and _is_optional(_known(found, _text(tree))):
+            return found
+        return _Optional(_type_of(found) + "?", found)
+    if kind == "force":
+        base = evaluate(scope, tree[1])
+        held = _held(base, _operand(tree[1]))
+        if held is None or isinstance(held, _None):
+            raise SableExpressionError("%s is none" % _operand(tree[1]))
+        return held
     if kind == "index":
-        base = evaluate(frame, tree[1])
-        index = _scalar(evaluate(frame, tree[2]))
-        if isinstance(base, str) and isinstance(index, int) and not isinstance(index, bool):
-            raise SableExpressionError("a String is not subscripted by an Int: %s" % _text(tree))
-        if not isinstance(base, lldb.SBValue):
-            raise SableExpressionError("%s cannot be subscripted" % _text(tree[1]))
-        return _subscript(base, index, _text(tree[1]))
+        base = evaluate(scope, tree[1])
+        return _subscript(base, _scalar(evaluate(scope, tree[2]), _text(tree[2])), _operand(tree[1]))
     if kind == "unary":
-        operand = _scalar(evaluate(frame, tree[2]))
+        operand = _scalar(evaluate(scope, tree[2]), _text(tree[2]))
         op = tree[1]
         if op == "!":
             if not isinstance(operand, bool):
                 raise SableExpressionError("'!' takes a Bool: %s" % _text(tree))
             return not operand
-        if isinstance(operand, bool) or not isinstance(operand, (int, float)):
+        if not isinstance(operand, _Number):
             raise SableExpressionError("'%s' takes a number: %s" % (op, _text(tree)))
         if op == "~":
-            if isinstance(operand, float):
+            if isinstance(operand.value, float):
                 raise SableExpressionError("'~' takes an integer: %s" % _text(tree))
-            return ~operand
-        if op == "+":
-            return operand
-        if operand == INT_MIN:
-            raise SableExpressionError("integer overflow: %s" % _text(tree))
-        return -operand
-    a = _scalar(evaluate(frame, tree[2]))
-    b = _scalar(evaluate(frame, tree[3]))
-    return _arithmetic(tree[1], a, b, _text(tree))
+            bits, signed = INTEGERS[operand.type or "Int"]
+            return _Number(~operand.value if signed else operand.value ^ (1 << bits) - 1, operand.type)
+        if operand.type in INTEGERS and not INTEGERS[operand.type][1]:
+            raise SableExpressionError("'-' does not take a %s: %s" % (operand.type, _text(tree)))
+        return _fitted(-operand.value, operand.type, _text(tree))
+    op = tree[1]
+    if op in ("&&", "||"):
+        # The right side only where the left does not say, as in Sable.
+        for side in (tree[2], tree[3]):
+            value = _scalar(evaluate(scope, side), _text(side))
+            if not isinstance(value, bool):
+                raise SableExpressionError("'%s' takes Bools: %s" % (op, _text(tree)))
+            if value == (op == "||"):
+                break
+        return value
+    if op == "??":
+        base = evaluate(scope, tree[2])
+        if not isinstance(base, (_None, _Optional)) and not (isinstance(base, lldb.SBValue) and _is_optional(_known(base, _text(tree[2])))):
+            raise SableExpressionError("'??' takes an optional: %s" % _text(tree))
+        held = None if isinstance(base, _None) else _held(base, _text(tree[2]))
+        return held if held is not None else evaluate(scope, tree[3])
+    return _operate(op, _scalar(evaluate(scope, tree[2]), _text(tree[2])), _scalar(evaluate(scope, tree[3]), _text(tree[3])), _text(tree))
+
+
+def _result(scope, tree):
+    """An expression's value to show: a literal's in the range of its type, one of the program's read."""
+    value = evaluate(scope, tree)
+    if isinstance(value, _Number) and value.type is None:
+        return _fitted(value.value, "F64" if isinstance(value.value, float) else "Int", _text(tree))
+    return _known(value, _text(tree)) if isinstance(value, lldb.SBValue) else value
+
+
+def _type_of(value):
+    """A value's type's name."""
+    if isinstance(value, lldb.SBValue):
+        name = _type_name(value)
+        return SCALAR_NAMES.get(name, name) if not _is_string(value) or name.endswith("?") else "String"
+    if isinstance(value, _Number):
+        return value.type or ("F64" if isinstance(value.value, float) else "Int")
+    if isinstance(value, _Optional):
+        return value.type
+    return "Bool" if isinstance(value, bool) else "Char" if isinstance(value, _Char) else "String" if isinstance(value, str) else "none"
 
 
 def _shown(value, text):
     """A result as 'frame variable' shows one, named by the expression."""
-    if isinstance(value, lldb.SBValue):
+    if isinstance(value, _Optional):
+        if value.held is None:
+            return "(%s) %s = none" % (value.type, text)
+        if not isinstance(value.held, lldb.SBValue):
+            return "(%s) %s" % (value.type, _shown_literal(value.held))
+    held = value.held if isinstance(value, _Optional) else value
+    if isinstance(held, lldb.SBValue):
         stream = lldb.SBStream()
-        value.GetDescription(stream)
+        held.GetDescription(stream)
         description = stream.GetData() or ""
-        name = value.GetName() or ""
+        name = held.GetName() or ""
         marker = ") %s = " % name
         at = description.find(marker)
         if at >= 0:
-            return description[:at] + ") %s = " % text + description[at + len(marker):]
+            shown = "(" + value.type if isinstance(value, _Optional) else description[:at]
+            return shown + ") %s = " % text + description[at + len(marker):]
         return description
-    if value is None:
+    if isinstance(value, _None):
         return "none"
-    if isinstance(value, bool):
-        return "(Bool) %s" % ("true" if value else "false")
-    if isinstance(value, _Char):
-        return "(Char) '%s'" % value
-    if isinstance(value, str):
-        return "(String) %s" % _shown_literal(value)
-    if isinstance(value, float):
-        return "(F64) %s" % repr(value)
-    return "(Int) %d" % value
+    return "(%s) %s" % (_type_of(value), _shown_literal(value))
+
+
+def _parsed(text):
+    """An expression's tree, however deep it nests."""
+    try:
+        return _Parser(text).parse()
+    except RecursionError:
+        raise SableExpressionError("the expression nests too deep")
 
 
 def expression_command(debugger, command, result, internal_dict):
@@ -2326,7 +2746,7 @@ def expression_command(debugger, command, result, internal_dict):
     tree = None
     if text and not text.startswith(("/", "-")) and frame.IsValid():
         try:
-            tree = _Parser(text).parse()
+            tree = _parsed(text)
         except SableExpressionError:
             tree = None
     if tree is None:
@@ -2335,10 +2755,552 @@ def expression_command(debugger, command, result, internal_dict):
         interpreter.HandleCommand("%s %s" % (forwarded, command), result)
         return
     try:
-        result.AppendMessage(_shown(evaluate(frame, tree), text))
+        result.AppendMessage(_shown(_result(_FrameScope(frame), tree), text))
         result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
     except SableExpressionError as error:
         result.SetError("error: %s" % error)
+
+
+# ---------------------------------------------------------------------------
+# For a program that debugs: expressions as JSON (#1174)
+# ---------------------------------------------------------------------------
+
+def _count_of(value):
+    """How many children a value is shown with."""
+    if isinstance(value, _Optional):
+        value = value.held
+    if not isinstance(value, lldb.SBValue) or value.GetType().GetCanonicalType().IsPointerType():
+        return 0
+    return value.GetNumChildren()
+
+
+def _value_text(value):
+    """A value in a line: a summary, a scalar, or its fields'."""
+    if isinstance(value, _Optional):
+        return "none" if value.held is None else _value_text(value.held)
+    return _describe(value) if isinstance(value, lldb.SBValue) else _shown_literal(value)
+
+
+def _json_value(value, expression):
+    """What 'sable-eval' says of a value: its type and it, each as Sable writes them, how many children it has, and the expression that is it."""
+    return {"expression": expression, "type": _type_of(value), "value": _value_text(value), "count": _count_of(value)}
+
+
+def _json_children(value, tree, start, count):
+    """Some of a value's children, as _json_value, each with its name."""
+    # An optional's are those of what it holds.
+    held = _held(value, _text(tree))
+    if held is not value:
+        tree = ("force", tree)
+    value, children = held, []
+    if value is None or not isinstance(value, lldb.SBValue):
+        return children
+    keys = None
+    if re.match(DICTIONARY, _canonical_name(value)):
+        keys = [key for key, _ in _dictionary_pairs(value)[0]]
+    first = {}
+    for i in range(start, min(_count_of(value), start + count)):
+        child = value.GetChildAtIndex(i)
+        name = child.GetName() or "$%d" % i
+        numbered = ("member", tree, "$%d" % i)
+        path = numbered
+        if keys is not None:
+            key = _scalar(keys[i], "a key") if i < len(keys) else None
+            if isinstance(key, (_Number, _Char, str)):
+                path = ("force", ("index", tree, ("literal", key)))
+        elif re.match(r"^\[\d+\]$", name):
+            path = ("index", tree, ("literal", _Number(int(name[1:-1])))) if _sequence(value, "") is not None else numbered
+        elif re.match(r"^(?:[^\W\d]\w*|\d+)$", name) and first.setdefault(name, i) == i:
+            path = ("member", tree, name)
+        children.append(dict({"name": name}, **_json_value(child, _text(path))))
+    return children
+
+
+def _options(command, flags):
+    """A command's options, '--start 5', before what they are of: a number for each of the flags, and the rest."""
+    values, rest = dict(flags), command.strip()
+    while True:
+        match = re.match(r"^--([a-z]+)[ =](\d+)(?:\s+|$)", rest)
+        if match is None or match.group(1) not in values:
+            return values, rest
+        values[match.group(1)] = int(match.group(2))
+        rest = rest[match.end():]
+
+
+def eval_command(debugger, command, exe_ctx, result, internal_dict):
+    """sable-eval [--start N] [--count N] [--call N] <expression>: an expression's value, in Sable's syntax, for a program to read.
+
+    A line of JSON: {"expression", "type", "value", "count", "children"},
+    where "count" is how many children the value has, and "children" those
+    from N on, at most 100 or --count, each the same but for its own
+    children, with its "name", and an "expression" that says it again (for
+    its own children); or {"error"}, saying why there is no value. With
+    --call, in that one of the calls 'sable-async --json' lists.
+
+    It runs no code of the program's and changes nothing in it.
+    """
+    options, text = _options(command, {"start": 0, "count": 100, "call": -1})
+    try:
+        frame = exe_ctx.GetFrame()
+        if not frame.IsValid():
+            raise SableExpressionError("the program is not stopped in a frame")
+        scope = _FrameScope(frame) if options["call"] < 0 else _call_scope(frame, options["call"])
+        tree = _parsed(text)
+        value = _result(scope, tree)
+        answer = _json_value(value, text)
+        answer["children"] = _json_children(value, tree, options["start"], options["count"])
+    except SableExpressionError as error:
+        answer = {"expression": text, "error": str(error)}
+    result.AppendMessage(json.dumps(answer))
+    result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
+
+
+# ---------------------------------------------------------------------------
+# Breakpoints' conditions in Sable
+# ---------------------------------------------------------------------------
+#
+# lldb reads a breakpoint's condition as C, which knows no 'box.items.count':
+# it says so and stops. The hook, asked at each stop, then reads the
+# condition as Sable, and has the program run on where it does not hold. It
+# also writes the condition again, as one that C reads as true and that says
+# the Sable one after it, for lldb not to say so at every hit; an editor
+# that gives the condition that way itself, '1 // sable: name == "ann"', has
+# it read as Sable alone, where C would read it too, and otherwise.
+
+SABLE_CONDITION = "1 // sable: "
+
+
+def _condition_holds(place, frame, stream):
+    """Whether a breakpoint's, or its location's, condition holds as Sable, or is not for this to say; True, with why written out, where that is not known."""
+    condition = place.GetCondition() or ""
+    text = condition[len(SABLE_CONDITION):] if condition.startswith(SABLE_CONDITION) else condition
+    try:
+        tree = _parsed(text)
+    except SableExpressionError as error:
+        if text != condition:
+            stream.Print("stopped at a condition that cannot be read, '%s': %s\n" % (text, error))
+        return True
+    try:
+        value = _scalar(_result(_FrameScope(frame), tree), text)
+        if not isinstance(value, bool):
+            raise SableExpressionError("it is no Bool")
+    except SableExpressionError as error:
+        stream.Print("stopped at a condition that cannot be evaluated, '%s': %s\n" % (text, error))
+        return True
+    if text == condition:
+        place.SetCondition(SABLE_CONDITION + " ".join(text.split("\n")))
+    return value
+
+
+class ConditionHook(object):
+    """Stops where a breakpoint's condition holds, read as Sable."""
+
+    def __init__(self, target, extra_args, internal_dict=None):
+        # The target is lldb's placeholder where the plugin was loaded before
+        # the program was: a stop's own is asked instead.
+        pass
+
+    def handle_stop(self, exe_ctx, stream):
+        target = exe_ctx.GetTarget()
+        thread, frame = exe_ctx.GetThread(), exe_ctx.GetFrame()
+        if not thread.IsValid() or not frame.IsValid() or thread.GetStopReason() != lldb.eStopReasonBreakpoint:
+            return True
+        numbers = [thread.GetStopReasonDataAtIndex(i) for i in range(thread.GetStopReasonDataCount())]
+        for number, location in zip(numbers[0::2], numbers[1::2]):
+            breakpoint = target.FindBreakpointByID(number)
+            place = breakpoint.FindLocationByID(location) if breakpoint.IsValid() else None
+            # A location's own condition is asked before its breakpoint's.
+            if place is not None and not place.GetCondition():
+                place = breakpoint
+            if place is None or not place.GetCondition() or _condition_holds(place, frame, stream):
+                return True
+        return not numbers
+
+
+# ---------------------------------------------------------------------------
+# Thrown errors (#1186)
+# ---------------------------------------------------------------------------
+
+class ThrowRecognizer(object):
+    """The error a 'throw' is about to throw, as the argument 'error' of the runtime function each calls first, sable_will_throw(address, metadata)."""
+
+    # The registers of the first two arguments, by the target.
+    REGISTERS = {("x86_64", True): ("rcx", "rdx"), ("x86_64", False): ("rdi", "rsi"), ("aarch64", True): ("x0", "x1"), ("aarch64", False): ("x0", "x1")}
+
+    def get_recognized_arguments(self, frame):
+        value = thrown_error(frame)
+        return [value] if value is not None else []
+
+
+def thrown_error(frame):
+    """What is thrown, in a frame of sable_will_throw's: a value named 'error'; None where it is not known."""
+    triple = frame.GetThread().GetProcess().GetTarget().GetTriple() or ""
+    machine = triple.split("-")[0].replace("arm64", "aarch64")
+    registers = ThrowRecognizer.REGISTERS.get((machine, "windows" in triple))
+    if registers is None:
+        return None
+    # Past the scalar's provider, through which lldb 23 gives a register another number.
+    address, metadata = [_raw(frame.FindRegister(name)) for name in registers]
+    info = _type_info(address.GetProcess(), metadata.GetValueAsUnsigned(0))
+    if info is None or not _readable(address.GetProcess(), address.GetValueAsUnsigned(0), info.size):
+        return None
+    target = address.GetTarget()
+    sbtype = _find_type(target, info.name)
+    # lldb keeps of a recognizer's value what is in the program's memory
+    # alone, and so nothing of a $dynamic, which this would make.
+    if sbtype is None or sbtype.GetByteSize() != info.size:
+        return None
+    if info.size == 0:
+        # It makes no value of no bytes: where one would be.
+        data = lldb.SBData.CreateDataFromUInt64Array(target.GetByteOrder(), target.GetAddressByteSize(), [address.GetValueAsUnsigned(0)])
+        return address.CreateValueFromData("error", data, sbtype.GetPointerType())
+    value = address.CreateValueFromAddress("error", address.GetValueAsUnsigned(0), sbtype)
+    # 'any Error': what it holds.
+    held = _existential_value(value)[1] if info.kind == EXISTENTIAL else None
+    return held.Clone("error") if held is not None and not _is_dynamic(held) else value
+
+
+# ---------------------------------------------------------------------------
+# The callers of an async function (#1187)
+# ---------------------------------------------------------------------------
+#
+# A call to an async function that is not finished has a frame in its task's
+# memory: the object header, then the function that goes on with it
+# ('Demo.work$resume'), one that drops it, and its state, the number of the
+# await it was last suspended at. A task's frames are one after another, the
+# outermost first (runtime/tasks.c, slab_frames); a running task's are on its
+# thread's stack too, each called by the one before, and a waiting one's on
+# none. sable_debug_tasks says where the program's tasks are and how each is
+# laid out, and what a frame holds is said by the debug information: a type
+# kept for each resume function by its symbol, '$frame.sable.Demo.work$resume',
+# whose '$state' is an enumeration of the awaits, '<number> <line>:<column>',
+# and whose other members are the parameters and the locals, 'total@2,3' for
+# one in scope at awaits 2 and 3 (LlvmEmitterDebug.sb, asyncFrame).
+
+TASK_LIMIT = 1 << 16
+FRAME_CHAIN_LIMIT = 64
+
+
+class Tasks(object):
+    """The program's tasks, as runtime/tasks.c's sable_debug_tasks says to read them."""
+
+    NAMES = ("version", "lists", "list_stride", "list_head", "next_alive", "parent", "waiters", "next_waiter", "group", "group_waiter", "serial",
+             "suspended", "slab_top", "slab_chunk", "first_frames", "chunk_previous", "chunk_previous_top", "chunk_frames")
+
+    def __init__(self, process):
+        self.process = process
+        self.target = process.GetTarget()
+        data = None
+        found = self.target.FindSymbols("sable_debug_tasks")
+        for i in range(found.GetSize()):
+            address = found.GetContextAtIndex(i).GetSymbol().GetStartAddress().GetLoadAddress(self.target)
+            if address != lldb.LLDB_INVALID_ADDRESS:
+                data = _read(process, address, 4 * len(self.NAMES) + 16)
+                break
+        if data is None:
+            raise SableExpressionError("the program has no Sable runtime with tasks")
+        for name, value in zip(self.NAMES, struct.unpack_from("<%di" % len(self.NAMES), data)):
+            setattr(self, name, value)
+        self.program_task, self.alive = struct.unpack_from("<2Q", data, 4 * len(self.NAMES))
+        if self.version != 1:
+            raise SableExpressionError("the program's runtime is of another version than this plugin: its tasks are laid out as %d says" % self.version)
+
+    def all(self):
+        """Each task not yet freed, the program's own first."""
+        yield self.program_task
+        seen = 0
+        for i in range(min(self.lists, 1024)):
+            task = _word(self.process, self.alive + i * self.list_stride + self.list_head)
+            while task != 0 and seen < TASK_LIMIT:
+                yield task
+                seen += 1
+                task = _word(self.process, task + self.next_alive)
+
+    def number(self, task):
+        """How many tasks were spawned before it; -1 for the program's own."""
+        return -1 if task == self.program_task else struct.unpack("<q", struct.pack("<Q", _word(self.process, task + self.serial)))[0]
+
+    def frames(self, task):
+        """The addresses of its calls' frames, the outermost first."""
+        chunks = []
+        chunk = _word(self.process, task + self.slab_chunk)
+        while chunk != 0 and len(chunks) < FRAME_CHAIN_LIMIT:
+            chunks.append(chunk)
+            chunk = _word(self.process, chunk + self.chunk_previous)
+        regions = [task + self.first_frames] + [chunk + self.chunk_frames for chunk in reversed(chunks)]
+        ends = [_word(self.process, chunk + self.chunk_previous_top) for chunk in reversed(chunks)] + [_word(self.process, task + self.slab_top)]
+        frames = []
+        for at, end in zip(regions, ends):
+            while at < end and len(frames) < TASK_LIMIT:
+                header = _read(self.process, at, 40)
+                size = struct.unpack_from("<I", header, 8)[0] if header is not None else 0
+                if size < 40:
+                    break
+                frames.append(at)
+                at += (size + 15) & ~15
+        return frames
+
+    def awaiting(self, task):
+        """The task that waits for this one, or for the group it is in, and True; else the one that spawned it, and False; 0 for none."""
+        waiter = _word(self.process, task + self.waiters)
+        if waiter > 1:
+            return waiter, True
+        group = _word(self.process, task + self.group)
+        if group > 1:
+            waiter = _word(self.process, group + self.group_waiter)
+            if waiter > 1:
+                return waiter, True
+        return _word(self.process, task + self.parent), False
+
+
+class AsyncCall(object):
+    """A call to an async function that is not finished: its function, where it is, and its variables."""
+
+    def __init__(self, target, address, native=None, suspended=True):
+        self.target = target
+        self.address = address
+        self.native = native      # its frame on a thread's stack; None for one that is on none
+        self.suspended = suspended  # whether its task waits; where one another thread runs is is not in its frame
+        self.innermost = False    # whether it runs, rather than waits for a call
+        process = target.GetProcess()
+        resume = target.ResolveLoadAddress(_word(process, address + 16))
+        self.function = resume.GetFunction()
+        symbol = _function_name_at(target, resume)
+        self.name = symbol.split("$resume")[0]
+        self.body = "$task.run" in symbol
+        sbtype = _find_type(target, "$frame." + (resume.GetSymbol().GetName() or ""))
+        self.value = target.CreateValueFromAddress("$frame", lldb.SBAddress(address, target), sbtype) if sbtype is not None else None
+        self.awaits = self._awaits()
+        self.state = struct.unpack("<q", struct.pack("<Q", _word(process, address + 32)))[0]
+        self.file = self.function.GetStartAddress().GetLineEntry().GetFileSpec() if self.function.IsValid() else None
+        self.line = self.column = 0
+        if native is not None:
+            at = native.GetLineEntry()
+            self.line, self.column = at.GetLine(), at.GetColumn()
+            if at.IsValid():
+                self.file = at.GetFileSpec()
+            # Calling, it is at an await, which its state may not say yet: it
+            # does once the call has not finished at once.
+            here = [k for k, place in self.awaits.items() if place[0] == self.line]
+            self.states = [k for k in here if self.column == 0 or self.awaits[k][1] == self.column] or here
+            if self.states and not self.column:
+                self.column = self.awaits[self.states[0]][1] if len(self.states) == 1 else 0
+        elif not suspended:
+            self.states = []
+        else:
+            self.line, self.column = self.awaits.get(self.state, (0, 0))
+            self.states = [self.state] if self.state in self.awaits else []
+
+    def _awaits(self):
+        """Where each await is, by its number: a line and a column."""
+        if self.value is None:
+            return {}
+        places = {}
+        for member in self.value.GetChildMemberWithName("$state").GetType().GetEnumMembers():
+            match = re.match(r"^(\d+) (\d+):(\d+)$", member.GetName() or "")
+            if match:
+                places[int(match.group(1))] = (int(match.group(2)), int(match.group(3)))
+        return places
+
+    def variables(self):
+        """Its parameters, and its locals in scope that have their value, the innermost of each name."""
+        if self.innermost and self.native is not None:
+            named, scope = {}, _FrameScope(self.native)
+            for variable in self.native.GetVariables(True, True, False, True):
+                name = variable.GetName() or ""
+                if name.startswith("$") or name in named:
+                    continue
+                try:
+                    named[name] = scope.lookup(name)
+                except SableExpressionError:
+                    pass
+            return list(named.values())
+        if self.value is None:
+            return []
+        named = {}
+        for i in range(self.value.GetNumChildren()):
+            child = self.value.GetChildAtIndex(i)
+            name, _, states = (child.GetName() or "").partition("@")
+            if name.startswith("$") or states and not (self.states and all(str(k) in states.split(",") for k in self.states)):
+                continue
+            # One a closure captures is in a box.
+            if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
+                child = _object_body(child).GetChildMemberWithName("value")
+            elif (child.GetType().GetCanonicalType().GetName() or "").endswith("$indirect"):
+                child = self._indirect(child)
+            if child is not None and child.IsValid():
+                named[name] = child.Clone(name)
+        return list(named.values())
+
+    def _indirect(self, child):
+        """A value whose type a type parameter is: at an address, its type's metadata in the frame too."""
+        name = child.GetType().GetName() or ""
+        metadata = self.value.GetChildMemberWithName("$metadata." + name)
+        info = _type_info(child.GetProcess(), metadata.GetValueAsUnsigned(0)) if metadata.IsValid() else None
+        address = child.GetChildMemberWithName("$address").GetValueAsUnsigned(0)
+        return _value_at(child, "value", address, info) if info is not None and address != 0 else None
+
+
+class _CallScope(object):
+    """The names in scope where a suspended call is."""
+
+    def __init__(self, call):
+        self.call = call
+        self.named = {v.GetName(): v for v in call.variables()}
+
+    def lookup(self, name):
+        found = self.named.get(name)
+        if found is None:
+            found = _field_of_self(self.named.get("self", lldb.SBValue()), name)
+        if found is None:
+            raise SableExpressionError("no variable named '%s' in %s where it is suspended" % (name, self.call.name))
+        return found
+
+
+def _function_name_at(target, address):
+    """The name of the function at an address, as Sable writes it."""
+    symbol = address.GetSymbol().GetName() or ""
+    written = _function_names(target).get(symbol)
+    name = written or address.GetFunction().GetName() or symbol
+    return _unprefixed(name)
+
+
+def async_calls(thread):
+    """The async calls the thread's code is in, the innermost first: those of the task it runs, then those of the task that waits for that one, and so on.
+
+    A list of tasks, each its number, how it comes to be here ("running",
+    "awaiting" the one before, or "spawned" it), and its calls. A task that
+    spawned it may run on another thread, or be about to: where its calls
+    are is then on that thread's stack, and not said here.
+    """
+    tasks = Tasks(thread.GetProcess())
+    target = tasks.target
+    task, native = _running_task(tasks, thread)
+    listed, seen, relation = [], set(), "running"
+    while task > 1 and task not in seen and len(listed) < FRAME_CHAIN_LIMIT:
+        seen.add(task)
+        waits = relation != "running" and (_read(tasks.process, task + tasks.suspended, 4) or b"") not in (b"", bytes(4))
+        calls = [AsyncCall(target, address, native.get(address), waits) for address in reversed(tasks.frames(task))]
+        if relation == "running" and calls:
+            calls[0].innermost = True
+        listed.append((tasks.number(task), relation, calls))
+        task, waits = tasks.awaiting(task)
+        relation = "awaiting" if waits else "spawned"
+    return listed
+
+
+def _running_task(tasks, thread):
+    """The task the thread runs, and its calls' frames on the thread's stack, by their frames' addresses.
+
+    The calls are on the stack in the order they are in the task's memory,
+    the outermost first, each a function that is given its frame's address
+    and has it on the stack or in a register: no other task that is not
+    suspended has these functions and those addresses.
+    """
+    # The function each frame on the stack is in, by where it starts: the resume functions', from the outermost.
+    stack = [f for f in thread if not f.IsInlined()]
+    stack.reverse()
+    native = [(f, f.GetSymbol().GetStartAddress().GetLoadAddress(tasks.target)) for f in stack if "$resume" in (f.GetSymbol().GetName() or "")]
+    if not native:
+        raise SableExpressionError("the thread runs no async function here")
+    process, held = tasks.process, set()
+    for i, frame in enumerate(stack):
+        if "$resume" not in (frame.GetSymbol().GetName() or ""):
+            continue
+        end = stack[i - 1].GetSP() if i > 0 else frame.GetSP() + 4096
+        data = _read(process, frame.GetSP(), min(end - frame.GetSP(), 1 << 20) & ~7) if end > frame.GetSP() else None
+        held.update(struct.unpack("<%dQ" % (len(data) // 8), data) if data else ())
+        for group in frame.GetRegisters():
+            if "general" in (group.GetName() or "").lower():
+                held.update(_raw(register).GetValueAsUnsigned(0) for register in group)
+    found = []
+    for task in tasks.all():
+        suspended = _read(process, task + tasks.suspended, 4)
+        if suspended is None or suspended != b"\0\0\0\0":
+            continue
+        frames = tasks.frames(task)
+        matched = {}
+        for address, (frame, start) in zip(frames, native):
+            if _word(process, address + 16) != start or address not in held:
+                break
+            matched[address] = frame
+        if len(matched) == len(native):
+            found.append((task, matched))
+    if len(found) != 1:
+        raise SableExpressionError("which task the thread runs is not known" if found else "the task the thread runs is not found")
+    return found[0]
+
+
+def _call_scope(frame, number):
+    """The scope of the call 'sable-async' gives the number."""
+    calls = [call for _, _, calls in async_calls(frame.GetThread()) for call in calls]
+    if number >= len(calls):
+        raise SableExpressionError("there is no async call %d" % number)
+    return _CallScope(calls[number])
+
+
+def async_command(debugger, command, exe_ctx, result, internal_dict):
+    """sable-async [--json]: the calls of async functions the selected thread is in, the innermost first, across tasks.
+
+    A thread's stack has the calls of the task it runs; whoever awaits that
+    task is suspended, on no stack. This lists both, each with the line it is
+    at. With --json, for a program to read, a line: {"tasks"}, each {"task":
+    its number, -1 for the program's own, "relation": "running", "awaiting"
+    the one before or "spawned" it, "calls"}, each {"call": its number, for
+    'sable-eval --call', "function", "file", "line", "column", "suspended",
+    "variables": as sable-eval says a value}; or {"error"}.
+
+    It runs no code of the program's and changes nothing in it.
+    """
+    as_json = command.strip() == "--json"
+    try:
+        thread = exe_ctx.GetThread()
+        if not thread.IsValid():
+            raise SableExpressionError("the program is not stopped in a thread")
+        listed = async_calls(thread)
+    except SableExpressionError as error:
+        if as_json:
+            result.AppendMessage(json.dumps({"error": str(error)}))
+        else:
+            result.SetError("error: %s" % error)
+        return
+    number, tasks, lines = 0, [], []
+    for task, relation, calls in listed:
+        name = "the program's own task" if task < 0 else "task %d" % task
+        lines.append(name + {"running": ", running:", "awaiting": ", which awaits it:", "spawned": ", which spawned it:"}[relation])
+        described = []
+        for call in calls:
+            suspended = not call.innermost and (call.native is not None or call.suspended)
+            path = call.file.fullpath if call.file is not None and call.file.IsValid() else None
+            if as_json:
+                described.append({
+                    "call": number, "function": call.name, "file": path, "line": call.line, "column": call.column, "suspended": suspended,
+                    "variables": [dict({"name": v.GetName()}, **_json_value(v, v.GetName())) for v in call.variables()]})
+            elif not call.body:
+                place = " at %s:%d" % (call.file.GetFilename(), call.line) if path and call.line else "" if suspended or call.innermost else ", which is not suspended"
+                lines.append("  %d: %s%s" % (number, call.name, place))
+            number += 1
+        tasks.append({"task": task, "relation": relation, "calls": described})
+    result.AppendMessage(json.dumps({"tasks": tasks}) if as_json else "\n".join(lines))
+    result.SetStatus(lldb.eReturnStatusSuccessFinishResult)
+
+
+# ---------------------------------------------------------------------------
+# The standard library's files (#1188)
+# ---------------------------------------------------------------------------
+
+# What the DWARF names the directory the library's files are written out in, on every machine.
+LIBRARY_ROOT = "/sable-library"
+
+
+def _map_library(debugger, run):
+    """Has lldb look for the library's files, which the DWARF names by a directory no machine has, where 'sable' writes them out."""
+    home = os.environ.get("SABLE_HOME") or os.path.join(os.path.expanduser("~"), ".sable")
+    sources = os.path.join(home, "sources")
+    shown = debugger.GetInternalVariableValue("target.source-map", debugger.GetInstanceName())
+    mapped = [shown.GetStringAtIndex(i) or "" for i in range(shown.GetSize())] if shown is not None else []
+    if not any(LIBRARY_ROOT[1:] in text for text in mapped):
+        run('settings append target.source-map "%s" "%s"' % (LIBRARY_ROOT, sources.replace("\\", "\\\\").replace('"', '\\"')))
 
 
 def __lldb_init_module(debugger, internal_dict):

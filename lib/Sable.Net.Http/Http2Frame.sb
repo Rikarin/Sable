@@ -252,6 +252,25 @@ public struct Http2Settings: Sendable {
         Http2Frame.appendUInt32(&payload, value)
     }
 
+    /// The smallest header table size a SETTINGS frame's payload gives, of
+    /// which it may have several: an encoder has to say it as well as the
+    /// last (RFC 7541 §4.2). None where it gives none.
+    package static fn leastHeaderTableSize(_ payload: U8[:]) -> Int? {
+        var least: Int? = none
+        var at = 0
+        while at + 6 <= payload.count {
+            if payload[at] == 0 && payload[at + 1] == 1 {
+                let value = Http2Frame.uint32(payload, at + 2)
+                let before = least ?? value
+                least = value < before ? value : before
+            }
+
+            at += 6
+        }
+
+        return least
+    }
+
     /// The settings a SETTINGS frame's payload gives taken: a
     /// FRAME_SIZE_ERROR or PROTOCOL_ERROR if it breaks §6.5; unknown ones
     /// passed over.
@@ -327,6 +346,10 @@ public final class Http2FrameReader {
 
     /// The largest payload taken: this end's SETTINGS_MAX_FRAME_SIZE.
     public var maxFrameSize: Int = 16384
+
+    /// What is told the type of a frame whose head has come and whose
+    /// payload has not, all of it, before that is waited for.
+    package var onPartial: ((Http2FrameType) -> ())? = none
 
     public init(_ source: any AsyncReader) {
         self.source = source
@@ -409,6 +432,10 @@ public final class Http2FrameReader {
         let type = Http2FrameType(code: Int(buffer[start + 3]))
         let flags = Int(buffer[start + 4])
         let streamId = Http2Frame.uint32(buffer, start + 5) & 0x7FFFFFFF
+        if buffer.count - start < 9 + length {
+            onPartial?(type)
+        }
+
         _ = try await fill(9 + length)
         let payload = buffer[start + 9..<start + 9 + length].toArray()
         start += 9 + length

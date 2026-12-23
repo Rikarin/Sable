@@ -138,7 +138,7 @@ test("the language server is started as 'sable lsp' with the editor's settings",
   const client = recorded.clients[0];
   assert.equal(client.serverOptions.run.command, "/opt/sable/bin/sable");
   assert.deepEqual(client.serverOptions.run.args, ["lsp"]);
-  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true, types: true, closureTypes: true, parameterNames: true, roots: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {} });
+  assert.deepEqual(client.clientOptions.initializationOptions, { inlayHints: { enable: true, types: true, closureTypes: true, parameterNames: true, roots: true }, lints: { enable: true }, diagnostics: { workspace: true }, targets: {}, prompts: true });
   assert.equal(client.clientOptions.synchronize.configurationSection, "sable");
   assert.ok(client.isRunning());
 });
@@ -154,11 +154,58 @@ test("inlay hints and lints can be turned off, and the server turned off", async
     lints: { enable: false },
     diagnostics: { workspace: false },
     targets: {},
+    prompts: true,
   });
 
   const none = load({ folders: [tree({})], settings: { "sable.server.enable": false } });
   await none.modules.extension.activate(context(os.tmpdir()));
   assert.equal(none.recorded.clients.length, 0);
+});
+
+test("a new signature is asked for, with what a new name was or is given, and sent to the server", async () => {
+  /** @type {any} */
+  const world = { folders: [tree({})] };
+  const { modules, recorded } = load(world);
+  await modules.extension.activate(context(os.tmpdir()));
+  const range = { start: { line: 3, character: 4 }, end: { line: 3, character: 4 } };
+  const asked = { uri: "file:///w/a.sb", range, id: "change-signature", parameters: "_ a: Int, by b: Dictionary<String, Int>, c: Int = 1" };
+  const answers = ["_ a: Int, by d: Dictionary<String, Int>, e: String, f: Int = 2", ' "x, y" ', ""];
+  world.input = async () => answers.shift();
+  world.pick = async (items) => items.find((i) => i === "d was b" || i === "e is a new parameter" || i === "f is a new parameter");
+  await recorded.commands.get("sable.changeSignature")(asked);
+  const sent = recorded.executed.find((e) => e.id === "sable.refactor");
+  assert.deepEqual(sent.args, [{ uri: "file:///w/a.sb", range, id: "change-signature", options: {
+    parameters: "_ a: Int, by d: Dictionary<String, Int>, e: String, f: Int = 2", renames: { d: "b" }, values: { e: '"x, y"' },
+  } }]);
+
+  // Left as it was, or put away: nothing is sent.
+  recorded.executed.length = 0;
+  world.input = async (options) => options.value;
+  await recorded.commands.get("sable.changeSignature")(asked);
+  world.input = async () => undefined;
+  await recorded.commands.get("sable.changeSignature")(asked);
+  assert.equal(recorded.executed.filter((e) => e.id === "sable.refactor").length, 0);
+
+  assert.deepEqual(modules.refactor.parametersOf('f: (Int, Int) -> Int = { $0 + $1 }, _ s: String = "a,\\"b", t: inout [Int]'), [
+    { name: "f", hasDefault: true }, { name: "s", hasDefault: true }, { name: "t", hasDefault: false },
+  ]);
+});
+
+test("where a declaration is moved to is asked for: a file there is, or a new one", async () => {
+  const folder = tree({ "src/a.sb": "module A", "src/b.sb": "module A" });
+  /** @type {any} */
+  const world = { folders: [folder] };
+  const { modules, recorded } = load(world);
+  await modules.extension.activate(context(os.tmpdir()));
+  const a = path.join(folder, "src", "a.sb");
+  const asked = { uri: require("url").pathToFileURL(a).toString(), range: {}, id: "move" };
+  world.pick = async (items) => items.find((i) => i.label.endsWith("b.sb"));
+  await recorded.commands.get("sable.moveDeclaration")(asked);
+  world.pick = async (items) => items.find((i) => i.file === "");
+  world.input = async () => "c.sb";
+  await recorded.commands.get("sable.moveDeclaration")(asked);
+  const sent = recorded.executed.filter((e) => e.id === "sable.refactor").map((e) => path.basename(e.args[0].options.to));
+  assert.deepEqual(sent, ["b.sb", "c.sb"]);
 });
 
 test("changing the binary offers a restart; changing a server setting does not", async () => {
@@ -437,7 +484,7 @@ function packagesWorkspace() {
           { kind: "binary", name: "app", path: at("app", "src", "main.sb") },
           { kind: "tests", name: "tests", path: at("app", "tests") },
         ],
-        modules: ["App"],
+        modules: [{ name: "App", imports: ["Util"] }],
         dependencies: [
           { name: "util", kind: "normal", requirement: null, version: "0.3.0", source: "member", directory: at("util") },
           { name: "numbers", kind: "dev", requirement: "^1", version: "1.2.0", source: "registry", directory: numbers.directory },
@@ -554,6 +601,28 @@ test("the Sable Packages view lists each member's targets, modules and dependenc
   await recorded.commands.get("sable.packages.goToSource")(digits);
   await recorded.commands.get("sable.packages.openManifest")(app);
   assert.deepEqual(recorded.shown.map((u) => u.fsPath), [path.join(w.home, "numbers", "src", "lib.sb"), path.join(w.home, "digits", "package.sb"), w.at("app", "package.sb")]);
+});
+
+test("a member with an error is shown with it, in its place among the others", async () => {
+  const w = packagesWorkspace();
+  const printed = JSON.parse(fs.readFileSync(w.at("tree.json"), "utf8"));
+  const none = { targets: [], modules: [], dependencies: [] };
+  const broken = { file: w.at("ui", "package.sb"), line: 10, column: 5, code: "S1002", message: "expected an expression but found 'end of file'" };
+  const missing = { file: w.at("workspace.sb"), line: null, column: null, code: null, message: 'member "gone" of workspace.sb has no package.sb' };
+  printed.members.splice(1, 0, { name: "ui", version: null, directory: w.at("ui"), manifest: w.at("ui", "package.sb"), ...none, error: broken });
+  printed.members.push({ name: "gone", version: null, directory: w.at("gone"), manifest: w.at("gone", "package.sb"), ...none, error: missing });
+  fs.writeFileSync(w.at("tree.json"), JSON.stringify(printed));
+  const { modules, recorded } = load({ folders: [w.root], settings: w.settings });
+  await modules.extension.activate(context(os.tmpdir()));
+  await modules.packages.refresh();
+  const view = recorded.treeProviders.get("sable.packages");
+  const [workspace] = view.getChildren(undefined);
+  assert.deepEqual(shownBelow(view, workspace), [["app", "1.0.0"], ["ui", broken.message], ["util", "0.3.0"], ["gone", missing.message]]);
+  const [, ui, , gone] = view.getChildren(workspace).map((node) => view.getTreeItem(node));
+  assert.deepEqual([ui.contextValue, gone.contextValue], ["sable.error", "sable.error"]);
+  const [file, { selection }] = ui.command.arguments;
+  assert.deepEqual([file.fsPath, selection.start.line, selection.start.character], [broken.file, 9, 4]);
+  assert.equal(gone.command.arguments[1].selection.start.line, 0);
 });
 
 test("the view's packages and targets build, run, test and debug through the tasks and the debug configuration", async () => {

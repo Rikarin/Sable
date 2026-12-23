@@ -10,11 +10,13 @@ import Sable.Caching
 import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
+import Sable.Crypto.DataProtection
 import Sable.Hosting
 import Sable.IO.Compression
 import Sable.Net
 import Sable.Net.Http
 import Sable.RateLimiting
+import Sable.Security
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -563,4 +565,237 @@ fn theNamedFieldsOfARequestGoOnToTheClientsItCalls() async throws {
     expect(try await response.body.text() == "called")
     expect(fake.requests[0].headers["X-Correlation-Id"] == "c-9" && fake.requests[0].headers["Cookie"] == none)
     expect(HeaderPropagation.current.isEmpty)
+}
+
+fn cached(_ app: WebApplication, _ target: String, _ fields: HttpField[] = []) async -> Bool {
+    return (await call(app, .get, target, fields)).headers["X-Cache"] == "HIT"
+}
+
+@test
+fn theOutputCacheKeepsNoOnesCookie() async throws {
+    let clock = TestClock()
+    let cache = OutputCacheMiddleware(policies: ["default": OutputCachePolicy()], clock: clock)
+    let app = WebApplication()
+    app.use(cache)
+    app.use(SessionMiddleware(MemoryDistributedCache(clock: clock)))
+    let antiforgery = Antiforgery(protector: DataProtector(purpose: "test"))
+    app.get("/session") { (context: RequestContext) in
+        context.session!["user"] = "ada"
+        return "hello"
+    }.cacheOutput()
+
+    app.get("/form") { (context: RequestContext) in "\(try antiforgery.tokens(for: context))" }.cacheOutput()
+    app.get("/own") { (context: RequestContext) in
+        context.setCookie(CookieOptions(name: "theme"), "dark")
+        return "dark"
+    }.cacheOutput()
+
+    for target in ["/session", "/form", "/own"] {
+        let first = await call(app, .get, target)
+        let second = await call(app, .get, target)
+        expect(first.headers["Set-Cookie"] != none && second.headers["Set-Cookie"] != none, target)
+        expect(second.headers["X-Cache"] == none, target)
+        expect(target == "/own" || first.headers["Set-Cookie"] != second.headers["Set-Cookie"], target)
+    }
+
+    expect(cache.count == 0)
+}
+
+@test(arguments: [
+    ("Cache-Control", "no-store"), ("Cache-Control", "max-age=60, Private"), ("Cache-Control", "private=\"X-User\""), ("Vary", "X-User"), ("Vary", "*"),
+])
+fn theOutputCacheReadsTheContextsFieldsToo(_ name: String, _ value: String) async throws {
+    let cache = OutputCacheMiddleware()
+    let app = WebApplication()
+    app.use(cache)
+    app.get("/context") { (context: RequestContext) in
+        context.responseHeaders.add(name, value)
+        return "x"
+    }.cacheOutput()
+
+    app.get("/response") {
+        var response = TypedResults.text("x")
+        response.headers.add(name, value)
+        return response
+    }.cacheOutput()
+
+    for target in ["/context", "/response"] {
+        _ = await call(app, .get, target)
+        expect(!(await cached(app, target)), target)
+    }
+
+    expect(cache.count == 0)
+}
+
+@test
+fn theOutputCacheKeepsWhatVariesByItsPolicysFields() async throws {
+    var policy = OutputCachePolicy()
+    policy.varyByHeader = ["accept-encoding"]
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware(policies: ["default": policy]))
+    app.use(ResponseCompressionMiddleware())
+    app.get("/") { () in longText() }.cacheOutput()
+    let coded = HttpField("Accept-Encoding", "br")
+    _ = await call(app, .get, "/", [coded])
+    let plain = await call(app, .get, "/")
+    expect(plain.headers["X-Cache"] == none && plain.headers["Content-Encoding"] == none)
+    let again = await call(app, .get, "/", [coded])
+    expect(again.headers["X-Cache"] == "HIT" && again.headers["Content-Encoding"] == "br")
+}
+
+// What a middleware outside the cache adds is each request's own.
+@test
+fn theOutputCacheKeepsNothingOfTheMiddlewareOutsideIt() async throws {
+    let count = Mutex(0)
+    let app = WebApplication()
+    app.use { context, next in
+        context.responseHeaders.add("X-Request-Id", bump(count))
+        return try await next.run(context)
+    }
+
+    app.use(OutputCacheMiddleware())
+    app.get("/") { (context: RequestContext) in
+        context.responseHeaders.add("X-Own", "kept")
+        return "x"
+    }.cacheOutput()
+
+    _ = await call(app, .get, "/")
+    let second = await call(app, .get, "/")
+    expect(second.headers["X-Cache"] == "HIT" && second.headers.values(for: "X-Request-Id") == ["2"] && second.headers.values(for: "X-Own") == ["kept"])
+}
+
+async fn byKey(_ context: RequestContext, _ next: Next) throws -> HttpResponse {
+    context.principal = .authenticated(context.header("X-Key") ?? "ada")
+    return try await next.run(context)
+}
+
+@test
+fn theOutputCacheKeepsNothingOfAnAuthenticatedPrincipals() async throws {
+    let cache = OutputCacheMiddleware()
+    let outside = WebApplication()
+    outside.use(cache)
+    let inside = WebApplication()
+    outside.use { context, next in try await byKey(context, next) }
+    inside.use { context, next in try await byKey(context, next) }
+    inside.use(cache)
+    for app in [outside, inside] {
+        app.get("/") { (principal: Principal) in principal.name ?? "" }.cacheOutput()
+        for name in ["ada", "bob"] {
+            expect(try await (await call(app, .get, "/", [HttpField("X-Key", name)])).body.text() == name)
+        }
+    }
+
+    expect(cache.count == 0)
+}
+
+@test(arguments: [("/q?a%3Db=c", "/q?a=b%3Dc"), ("/q?x=1%0Aq:y%3D2", "/q?x=1&y=2"), ("/q?a=1:b", "/q?a=1&b"), ("/q?ab=", "/q?a=b"), ("/q", "/q?")])
+fn theOutputCachesKeysTellQueriesApart(_ one: String, _ other: String) async throws {
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware())
+    app.get("/q") { (context: RequestContext) in
+        context.queryItems.map { "[\($0.name)]=[\($0.value)]" }.joined(separator: " ")
+    }.cacheOutput()
+
+    let first = try await (await call(app, .get, one)).body.text()
+    let second = await call(app, .get, other)
+    let isSame = other == "/q?"
+    expect((second.headers["X-Cache"] == "HIT") == isSame && (try await second.body.text() == first) == isSame)
+    expect(await cached(app, one) && await cached(app, other))
+}
+
+@test
+fn theOutputCachesKeysTellFieldsApart() async throws {
+    var policy = OutputCachePolicy()
+    policy.varyByHeader = ["X-A", "X-B"]
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware(policies: ["default": policy]))
+    app.get("/") { () in "x" }.cacheOutput()
+    let requests: HttpField[][] = [
+        [HttpField("X-A", "1")], [HttpField("X-B", "1")], [HttpField("X-A", "1h1:1")], [HttpField("X-A", "1"), HttpField("X-B", "1")],
+        [HttpField("X-A", ""), HttpField("X-B", "1")], [HttpField("Host", "a.example")], [HttpField("Host", "b.example")], [],
+    ]
+    for fields in requests {
+        expect(!(await cached(app, "/", fields)))
+    }
+
+    for fields in requests {
+        expect(await cached(app, "/", fields))
+    }
+}
+
+@test
+fn anOutputCachesTagsHoldNoMoreThanItKeeps() async throws {
+    let clock = TestClock()
+    var policy = OutputCachePolicy(duration: .seconds(10))
+    policy.tags = ["all", "items"]
+    let cache = OutputCacheMiddleware(policies: ["default": policy], capacity: 100, clock: clock)
+    let app = WebApplication()
+    app.use(cache)
+    app.get("/") { () in "x" }.cacheOutput()
+    for i in 0..<2000 {
+        _ = await call(app, .get, "/?i=\(i)")
+        expect(cache.count(tag: "all") <= 100)
+    }
+
+    expect(cache.count(tag: "all") == cache.count && cache.count(tag: "items") == cache.count && cache.count > 0)
+    // One that expired and is made again is there once.
+    cache.evict(tag: "items")
+    expect(cache.count == 0 && cache.count(tag: "all") == 0)
+    for _ in 0..<3 {
+        _ = await call(app, .get, "/")
+        await clock.advance(by: .seconds(11))
+    }
+
+    expect(cache.count(tag: "all") <= 1)
+    _ = await call(app, .get, "/")
+    expect(await cached(app, "/") && cache.count(tag: "all") == 1)
+    cache.evict(tag: "all")
+    expect(!(await cached(app, "/")))
+}
+
+// A cache whose reads wait at a gate, as one across a network does.
+@immutable
+final class GatedCache: DistributedCache {
+    let cache: MemoryDistributedCache = MemoryDistributedCache()
+    let gate: Channel<Int> = Channel()
+
+    init() { }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        _ = await gate.receive()
+        return try await cache.get(key)
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        try await cache.set(key, value, options: options)
+    }
+
+    async fn refresh(_ key: String) throws {
+        try await cache.refresh(key)
+    }
+
+    async fn remove(_ key: String) throws {
+        try await cache.remove(key)
+    }
+}
+
+@test
+fn cacheChecksAtOneTimeDoNotMeet() async throws {
+    let cache = GatedCache()
+    let check = DistributedCacheHealthCheck(cache)
+    let first = Task.spawn { (try? await check.check())?.status }
+    let second = Task.spawn { (try? await check.check())?.status }
+    // Both have written, and wait to read; the first to read removes its own
+    // before the other reads.
+    await Task.settle()
+    await cache.gate.send(1)
+    await Task.settle()
+    await cache.gate.send(2)
+    expect(await first.value == HealthStatus.Healthy && await second.value == HealthStatus.Healthy)
+}
+
+@test(arguments: ["gzip;q=0", "gzip;Q=0", "gzip; Q=0.0, br;Q=0"])
+fn aWeightIsReadInEitherCase(_ header: String) {
+    expect(ContentEncoding.preferred(header, among: ["gzip"]) == none)
+    expect(ContentEncoding.preferred(header + ", zstd;Q=0.5, deflate;q=0.6", among: ["gzip", "zstd", "deflate"]) == "deflate")
 }

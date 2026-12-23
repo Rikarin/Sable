@@ -2,13 +2,20 @@
 
 ## Unreleased
 
+- Refactorings: a call or a function inlined, a parameter or a constant extracted, a signature
+  changed with every call, a declaration moved to another file or module, a protocol, an extension
+  or a superclass extracted, members generated, and conversions between the forms of a function,
+  a closure, an `if` and a `match`. One that cannot be done says why.
+- A file moved to another module's folder has its `module` line, the imports and the access its
+  package then needs changed with it, after asking where something is made `public`.
 - A package's manifest is `package.sb` (and `workspace.sb`) alone: the extension no longer
   activates on `sable.toml` or ships its JSON schema. Lint names and levels complete in `lints:`,
   from the language server, which has the one list of the lints.
 - **The Sable Packages view**: each package's targets, modules and dependencies (`sable tree
   --json`), with build, run, test, bench and debug on each; dependencies added (the registry
   searched with `sable search --json`, or a package on disk), updated and removed through `sable`;
-  a manifest saved with its lock file out of date resolved again (`sable.dependencies.resolveOnSave`).
+  a module's tooltip names what it imports; a member whose manifest has an error, or that is not
+  there, shows it in its place, beside the others; a manifest saved with its lock file out of date resolved again (`sable.dependencies.resolveOnSave`).
 - Diagnostics of the build, check, test and bench tasks are listed once: what the language server
   lists already is left out, and a build's own (code generation, linking) stays.
 - **Sable: Collect Logs**, one file to attach to an issue.

@@ -30,7 +30,7 @@ struct Config {
 
 // AnObjectsFieldsInitialValuesCountAsItsInitialisers
 class Greeter { var text: String = greeting }
-let greeter: Greeter = Greeter()
+unsafe let greeter: Greeter = Greeter()
 let greeting: String = "hello"
 
 // GlobalsThatNeedNothingOfEachOtherKeepTheirOrder
@@ -48,8 +48,8 @@ final class Key {
     init(changed: @escaping (Int) -> Int) { self.changed = changed }
 }
 final class Owner {
-    static let key: Key = Key(changed: (value: Int) => Owner.twice(value))
-    static fn twice(_ value: Int) -> Int { return Owner.key === Owner.key ? value * 2 : 0 }
+    unsafe static let key: Key = Key(changed: (value: Int) => Owner.twice(value))
+    static fn twice(_ value: Int) -> Int { unsafe { return Owner.key === Owner.key ? value * 2 : 0 } }
 }
 
 // WhatAClosureMayReadIsSetBeforeTheGlobalThatMakesIt
@@ -69,8 +69,8 @@ let later: Int = first[0] + 2 - first[1] + 1 + first.count
 fn main() {
     print("AGlobalReadingALaterOneIsSetAfterIt: \(total)")
     print("WhatAFunctionReadsIsSetBeforeTheGlobalThatCallsIt: \(offsetTotal) \(Config.extra)")
-    print("AnObjectsFieldsInitialValuesCountAsItsInitialisers: \(greeter.text)")
-    print("AClosureAStaticOnlyStoresDoesNotNeedIt: \(Owner.key.changed(21))")
+    unsafe { print("AnObjectsFieldsInitialValuesCountAsItsInitialisers: \(greeter.text)") }
+    unsafe { print("AClosureAStaticOnlyStoresDoesNotNeedIt: \(Owner.key.changed(21))") }
     print("WhatAClosureMayReadIsSetBeforeTheGlobalThatMakesIt: \(applied)")
     print("WhatACallMayReadDoesNotComeBeforeWhatItSurelyReads: \(first) \(later - 1) \(made(FromLater()) - 2)")
 }
@@ -120,10 +120,10 @@ final class Key {
 }
 // sable:allow unused_internal
 final class Owner {
-    static let key: Key = Key(changed: value => Owner.twice(value))
+    unsafe static let key: Key = Key(changed: value => Owner.twice(value))
     static fn twice(_ value: Int) -> Int {
-        let read = Owner.key
-        return read === Owner.key ? value * 2 : 0
+        let read = unsafe { Owner.key }
+        unsafe { return read === Owner.key ? value * 2 : 0 }
     }
 }
 
@@ -142,3 +142,149 @@ fn again() -> Int { return S.n }
 // #930: at the name, 5..., not at the modifier of the same word.
 module M
 open let open: Int = open + 1
+
+//=== a-cycle-through-an-existential
+//@ run: check
+//@ view: claims
+// #1363: a call of a requirement goes to the member of the type the
+// existential is known to hold, here what 'p' was given.
+module M
+protocol P: Sendable { fn v() -> Int }
+struct A: P { fn v() -> Int { return g + 1 } }
+struct Other: P { fn v() -> Int { return 1 } }
+let other: any P = Other()
+let p: any P = A()
+let g: Int = p.v()   //! S3411 the initial value of 'g' needs itself: 'g' reads 'g' through 'v()'
+let h: Int = other.v()
+
+//=== a-cycle-through-an-existential-only-one-type-meets
+//@ run: check
+//@ view: claims
+module M
+protocol P {
+    fn v() -> Int
+    var w: Int { get }
+}
+struct A: P {
+    fn v() -> Int { return g + 1 }
+    var w: Int => k
+}
+fn ask(_ p: any P) -> Int { return p.v() }
+fn width<T: P>(_ p: T) -> Int { return p.w }
+let g: Int = ask(A())   //! S3411 'g' reads 'g' through 'ask()', 'v()'
+let k: Int = width(A())   //! S3411 'k' reads 'k' through 'width()'
+
+//=== a-cycle-through-an-override
+//@ run: check
+//@ view: claims
+module M
+@immutable
+class Base { fn v() -> Int { return 0 } }
+@immutable
+final class D: Base { override fn v() -> Int { return g } }
+let b: Base = D()
+let plain: Base = Base()
+public let g: Int = b.v() + 1   //! S3411 the initial value of 'g' needs itself: 'g' reads 'g' through 'v()'
+public let h: Int = plain.v()
+
+//=== a-cycle-through-a-closure-a-global-holds
+//@ run: check
+//@ view: claims
+module M
+let f: @Sendable () -> Int = { g + 1 }
+let g: Int = f()   //! S3411 the initial value of 'g' needs itself: 'g' reads 'g'
+let k: @Sendable () -> Int = again   //! S3411 'k' reads 'n' through 'again()' and 'n' reads 'k'
+fn again() -> Int { return n }
+let n: Int = k()
+
+//=== a-cycle-through-a-closure-given-to-a-call
+//@ run: check
+//@ view: claims
+module M
+let xs: Int[] = [1, 2].map { $0 + g }   //! S3411 the initial values of 'xs' and 'g' need each other
+let g: Int = xs.count
+
+//=== a-cycle-only-running-it-finds
+//@ run: run
+// Which types a call may go to is not known here: the program is compiled,
+// and reading 'g' before it is set traps, rather than giving zero.
+module M
+protocol P { fn v() -> Int }
+struct A: P { fn v() -> Int { return g + 1 } }
+struct B: P { fn v() -> Int { return 1 } }
+fn pick(_ n: Int) -> any P {
+    if n > 0 {
+        return A()
+    }
+
+    return B()
+}
+let g: Int = pick("ab".count).v()
+
+@main
+fn main() { print(g) }
+
+//=== a-cycle-only-running-it-finds-interpreted
+//@ run: interpret
+// Which types a call may go to is not known here: the program is compiled,
+// and reading 'g' before it is set traps, rather than giving zero.
+module M
+protocol P { fn v() -> Int }
+struct A: P { fn v() -> Int { return g + 1 } }
+struct B: P { fn v() -> Int { return 1 } }
+fn pick(_ n: Int) -> any P {
+    if n > 0 {
+        return A()
+    }
+
+    return B()
+}
+let g: Int = pick("ab".count).v()
+
+@main
+fn main() { print(g) }
+
+//=== a-cycle-that-does-not-run
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The same where the call goes elsewhere: every global has its value, the
+// ones read early set as they are reached.
+module M
+protocol P { fn v() -> Int }
+struct A: P { fn v() -> Int { return total + names.count } }
+struct B: P { fn v() -> Int { return early + 1 } }
+fn pick(_ n: Int) -> any P {
+    if n > 0 {
+        return A()
+    }
+
+    return B()
+}
+let made: Int = pick("".count).v()
+let early: Int = say("early", 40)
+let total: Int = made + say("total", 1)
+let names: String[] = ["a", "\(total)"]
+fn say(_ s: String, _ n: Int) -> Int {
+    print(s)
+    return n
+}
+
+@main
+fn main() { print("\(made) \(total) \(names) \(A().v())") }
+
+//=== a-cycle-through-a-closure-an-object-holds
+//@ run: run
+// What the closure is given to may call it before the global is set, or
+// only after: it traps where it does.
+module M
+@immutable
+final class Key {
+    let changed: @Sendable () -> Int
+    init(changed: @escaping @Sendable () -> Int) { self.changed = changed }
+}
+let key: Key = Key(changed: { value })
+let value: Int = key.changed() + 1
+
+@main
+fn main() { print(value) }

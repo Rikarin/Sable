@@ -1,0 +1,146 @@
+module Sable.Crypto.X509
+
+import Sable.Serialize.Asn1
+
+/// Which of an issuer's certificates a revocation list is of, where it is
+/// not of all (RFC 5280 §5.2.5): an authority of many certificates has a list
+/// for each part of them, and each certificate says which is its own.
+///
+/// ```sable
+/// let point = IssuingDistributionPoint(uri: "http://crl.example/1.crl", scope: .UserCertificates)
+/// assert(point.names == [.Uri("http://crl.example/1.crl")] && point.reasons == none && !point.isIndirect)
+/// ```
+@derive(Equatable, Debug)
+public struct IssuingDistributionPoint: Sendable {
+    /// Which kind of certificates a list is of.
+    @derive(Equatable, Hashable, Debug)
+    public enum Scope: Sendable {
+        /// Of any kind.
+        Any
+
+        /// Those that are no authority's.
+        UserCertificates
+
+        /// Authorities'.
+        AuthorityCertificates
+
+        /// Attribute certificates, which are not certificates of keys.
+        AttributeCertificates
+    }
+
+    /// The point's names, one of which a certificate the list is of has for
+    /// one of its own points; if there are none, it is of every point's.
+    public let names: GeneralName[]
+
+    /// What is put after the issuer's name to make the point's, if it is
+    /// named so; else nothing.
+    public let relativeName: NameAttribute[]
+
+    /// Which kind of certificates it is of.
+    public let scope: Scope
+
+    /// The reasons it is of; none for every one.
+    public let reasons: RevocationReasons?
+
+    /// Whether it has certificates of other issuers than its own in it.
+    public let isIndirect: Bool
+
+    /// The point of these names, of which there may be none.
+    public init(names: GeneralName[:], scope: Scope = .Any, reasons: RevocationReasons? = none) {
+        self.names = names.toArray()
+        relativeName = []
+        self.scope = scope
+        self.reasons = reasons
+        isIndirect = false
+    }
+
+    /// The point at a URI, which is written in the certificates the list is
+    /// of.
+    public init(uri: String, scope: Scope = .Any, reasons: RevocationReasons? = none) {
+        self.init(names: [.Uri(uri)], scope: scope, reasons: reasons)
+    }
+
+    init(reading reader: inout AsnReader) throws(AsnError) {
+        let at = reader.position
+        var sequence = try reader.readSequence()
+        (names, relativeName) = try CrlDistributionPoint.readName(&sequence)
+        let isUsers = try IssuingDistributionPoint.readFlag(&sequence, 1)
+        let isAuthorities = try IssuingDistributionPoint.readFlag(&sequence, 2)
+        reasons = sequence.isNext(.context(3)) ? try CrlDistributionPoint.readReasons(&sequence, .context(3)) : none
+        isIndirect = try IssuingDistributionPoint.readFlag(&sequence, 4)
+        let isAttributes = try IssuingDistributionPoint.readFlag(&sequence, 5)
+        try sequence.finish()
+        if (isUsers && isAuthorities) || (isAttributes && (isUsers || isAuthorities)) {
+            throw .Malformed(at: at, reason: "a list of only two kinds of certificates")
+        }
+
+        scope = isUsers ? .UserCertificates : isAuthorities ? .AuthorityCertificates : isAttributes ? .AttributeCertificates : .Any
+    }
+
+    static fn readFlag(_ reader: inout AsnReader, _ number: Int) throws(AsnError) -> Bool {
+        if !reader.isNext(.context(number)) {
+            return false
+        }
+
+        if !(try reader.readBool(tag: .context(number))) {
+            throw .NotCanonical(at: reader.position, reason: "a default that is written")
+        }
+
+        return true
+    }
+
+    fn write(_ writer: AsnWriter) throws(AsnError) {
+        try writer.beginSequence()
+        try CrlDistributionPoint.writeName(names, relativeName, writer)
+        if scope == .UserCertificates {
+            try writer.writeBool(true, tag: .context(1))
+        }
+
+        if scope == .AuthorityCertificates {
+            try writer.writeBool(true, tag: .context(2))
+        }
+
+        if let reasons {
+            try writer.writeNamedBits(flags: reasons as U64, tag: .context(3))
+        }
+
+        if isIndirect {
+            try writer.writeBool(true, tag: .context(4))
+        }
+
+        if scope == .AttributeCertificates {
+            try writer.writeBool(true, tag: .context(5))
+        }
+
+        try writer.endSequence()
+    }
+
+    /// Whether a list of the certificate's issuer with this in it is of the
+    /// certificate (RFC 5280 §6.3.3 (b)(2)). Not one that is indirect, which
+    /// is not read whole.
+    fn covers(_ certificate: Certificate) -> Bool {
+        let isAuthority = certificate.basicConstraints?.isAuthority ?? false
+        if isIndirect || scope == .AttributeCertificates || (scope == .UserCertificates && isAuthority) || (scope == .AuthorityCertificates && !isAuthority) {
+            return false
+        }
+
+        let own = CrlDistributionPoint.full(names, relativeName, of: certificate.issuer)
+        if own.isEmpty {
+            return true
+        }
+
+        let points = certificate.crlDistributionPoints
+        for point in points {
+            if point.issuer.isEmpty {
+                for name in CrlDistributionPoint.full(point.names, point.relativeName, of: certificate.issuer) {
+                    if own.contains(name) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        // One that names no point is of its issuer's.
+        return points.isEmpty && own.contains(.Directory(certificate.issuer))
+    }
+}

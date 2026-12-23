@@ -38,6 +38,10 @@ struct Interrupts {
 
         var isStopping = false
 
+        /// The program of 'sable run' has ended, in a way of its own: this
+        /// command ends with its code.
+        var isOver = false
+
         init() { }
     }
 
@@ -59,9 +63,18 @@ struct Interrupts {
     }
 
     static fn heard(_ signal: Signal) {
-        let running = Interrupts.state.withLock { (state: inout State) in
-            state.came = signal
-            return state.program
+        let (running, isOver) = Interrupts.state.withLock { (state: inout State) in
+            // One the program ended for in its own way, and was quicker to
+            // than this task to hear it (#1662): answered.
+            if !state.isOver {
+                state.came = signal
+            }
+
+            return (state.program, state.isOver)
+        }
+
+        if isOver {
+            return
         }
 
         if running == none {
@@ -91,8 +104,9 @@ struct Interrupts {
                 return none
             }
 
-            let program = try command.spawn()
+            let program = try Interrupts.endingWithThis(command).spawn()
             state.program = program
+            state.isOver = false
             return program
         }
 
@@ -104,20 +118,33 @@ struct Interrupts {
     }
 
     /// Its status, once it has ended; where a signal that came ended it, so
-    /// it does this command, which does not return.
+    /// it does this command, which does not return. A signal heard of after
+    /// a program ended some other way changes nothing: its code is this
+    /// command's.
     static fn ended(_ status: ExitStatus) -> ExitStatus {
+        let byInterrupt = Interrupts.isByInterrupt(status)
         let last = Interrupts.state.withLock { (state: inout State) in
             let came = state.came
             state.program = none
             state.came = none
+            state.isOver = !byInterrupt
             return came
         }
 
-        if let signal = last, Interrupts.isByInterrupt(status) {
+        if let signal = last, byInterrupt {
             Interrupts.stop(signal)
         }
 
         return status
+    }
+
+    /// The command, whose program ends once this process has ended, however
+    /// it did: killed, it can end nothing itself (runtime/parent.c, #1691).
+    /// With 'tree', as a harness, so does all the program started; what the
+    /// program of 'sable run' left runs on, as it does where the program is
+    /// run, and killed, without 'sable'.
+    static fn endingWithThis(_ command: Command, tree: Bool = false) -> Command {
+        return command.environment("SABLE_ENDS_WITH", "\(Process.id())\(tree ? "+" : "")")
     }
 
     /// Whether a program ended as one does that does not catch a signal to

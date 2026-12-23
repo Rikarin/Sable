@@ -1,0 +1,90 @@
+module DistributionPointTests
+
+// Where a certificate says its issuer's things are (Sable.Crypto.X509): the
+// authority's information and the revocation lists' distribution points, of
+// OpenSSL's certificate and of ones made here. Run with
+// tools/stdlib-coverage.sh Sable.Crypto.X509.
+
+import X509Support
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Text
+
+// 'openssl req -x509' of an authorityInfoAccess of three and of
+// crlDistributionPoints of three sections: names; a relative name, reasons
+// and an issuer; an issuer alone.
+let pointsPem: String = """
+-----BEGIN CERTIFICATE-----
+MIICZjCCAgugAwIBAgIBBzAKBggqhkjOPQQDAjAeMQswCQYDVQQGEwJDSDEPMA0G
+A1UEAwwGUG9pbnRzMB4XDTI2MDEwMTAwMDAwMFoXDTM2MDEwMTAwMDAwMFowHjEL
+MAkGA1UEBhMCQ0gxDzANBgNVBAMMBlBvaW50czBZMBMGByqGSM49AgEGCCqGSM49
+AwEHA0IABGwc7qd9bKUZ4ExB4mRojlMsIO2LKwXIRAsPliTe3k5zVDCujOFYS9wG
+BcC0KrfcJHfGPlcdsdWjqMxZViKlKMqjggE4MIIBNDAPBgNVHRMBAf8EBTADAQH/
+MHEGCCsGAQUFBwEBBGUwYzAgBggrBgEFBQcwAYYUaHR0cDovL29jc3AuZXhhbXBs
+ZS8wJAYIKwYBBQUHMAKGGGh0dHA6Ly9jYS5leGFtcGxlL2NhLmNlcjAZBggrBgEF
+BQcwA4ENYUBleGFtcGxlLmNvbTCBjgYDVR0fBIGGMIGDMDegNaAzhhhodHRwOi8v
+Y3JsLmV4YW1wbGUvMS5jcmyGF2xkYXA6Ly9jcmwuZXhhbXBsZS9jbj0xMDCgE6ER
+MA8GA1UECwwIUmVsYXRpdmWBAwdhgKIUpBIwEDEOMAwGA1UEAwwFTGlzdHMwFqIU
+pBIwEDEOMAwGA1UEAwwFTGlzdHMwHQYDVR0OBBYEFH4XqZFuEJEKaGOU8pA/wNne
+/SSaMAoGCCqGSM49BAMCA0kAMEYCIQCXUr6xOdpjKjx/TaxC0pyvbUwGSBhCqlvD
+Q+OS3UHlywIhAO7XZkaQGPaQc7LpnwB4crFDqJgVo/2yn+R9rtz32geb
+-----END CERTIFICATE-----
+"""
+
+let lists: GeneralName = .Directory(DistinguishedName(commonName: "Lists"))
+
+@test
+fn opensslsPointsAreRead() throws {
+    let certificate = try Certificate.parse(pem: pointsPem)
+    let information = certificate.authorityInformation
+    expect(information == [.ocsp("http://ocsp.example/"), .issuers("http://ca.example/ca.cer"), AuthorityInformation(ObjectIdentifier([1, 3, 6, 1, 5, 5, 7, 48, 3]), at: .Email("a@example.com"))])
+    expect(certificate.ocspLocations == ["http://ocsp.example/"] && certificate.issuerLocations == ["http://ca.example/ca.cer"])
+    let points = certificate.crlDistributionPoints
+    expect(points.count == 3)
+    expect(points[0] == CrlDistributionPoint(names: [.Uri("http://crl.example/1.crl"), .Uri("ldap://crl.example/cn=1")]))
+    expect(points[0].uris == ["http://crl.example/1.crl", "ldap://crl.example/cn=1"])
+    expect(points[1].names.isEmpty && points[1].uris.isEmpty && points[1].issuer == [lists])
+    expect(points[1].relativeName == [NameAttribute(.organizationalUnitName, "Relative")])
+    expect(points[1].reasons! == [RevocationReasons.KeyCompromise, .AuthorityCompromise, .PrivilegeWithdrawn, .AttributeAuthorityCompromise])
+    expect(points[2].relativeName.isEmpty && points[2].reasons == none && points[2].issuer == [lists])
+    expect(points[1].debugDescription().contains("OU=Relative") && information[0].debugDescription().contains("ocsp.example"))
+}
+
+// What is read is written the same, to the byte.
+@test
+fn whatIsWrittenIsWhatOpensslWrites() throws {
+    let certificate = try Certificate.parse(pem: pointsPem)
+    var builder = CertificateBuilder(subject: certificate.subject, isAuthority: true)
+    builder.authorityInformation = certificate.authorityInformation
+    builder.crlDistributionPoints = certificate.crlDistributionPoints
+    let made = try builder.selfSigned(with: Ed25519PrivateKey.generate().anyKey)
+    for identifier in [ObjectIdentifier([2, 5, 29, 31]), ObjectIdentifier([1, 3, 6, 1, 5, 5, 7, 1, 1])] {
+        expect(made.extension(identifier) == certificate.extension(identifier) && made.extension(identifier) != none)
+    }
+}
+
+@test
+fn aCertificateThatSaysNothingHasNone() throws {
+    let certificate = try Certificate.parse(pem: rootPem)
+    expect(certificate.authorityInformation.isEmpty && certificate.crlDistributionPoints.isEmpty)
+    expect(certificate.ocspLocations.isEmpty && certificate.issuerLocations.isEmpty)
+    let leaf = try Certificate.parse(pem: leafPem)
+    expect(leaf.ocspLocations == ["http://ocsp.example.com/"] && leaf.issuerLocations.isEmpty)
+}
+
+// The extensions' contents, in hexadecimal, that a certificate is not read
+// with: empty lists, a point of reasons alone, more after a value, a name of
+// both kinds, a relative one of nothing.
+@test(arguments: [
+    ("3000", false), ("30023000", false), ("30063004" + "81020640", false), ("300830060201018101" + "00", false),
+    ("30083006A004A0020500", false), ("30063004A002A100", false), ("30063004A002A000", false), ("0500", false),
+    ("3000", true), ("30023000", true), ("300C300A06082B06010505073001", true), ("0500", true),
+])
+fn malformedOnesAreRefused(_ value: String, _ isInformation: Bool) throws {
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Test"))
+    let identifier = isInformation ? ObjectIdentifier([1, 3, 6, 1, 5, 5, 7, 1, 1]) : ObjectIdentifier([2, 5, 29, 31])
+    builder.extensions = [CertificateExtension(identifier, isCritical: false, value: try Hex.decode(value))]
+    expectThrows { _ = try builder.selfSigned(with: Ed25519PrivateKey.generate().anyKey) }
+}

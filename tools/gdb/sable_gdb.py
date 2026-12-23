@@ -34,7 +34,8 @@ own (what its typedefs come to) first, then each typedef's from the
 outermost in. gdb names a function by its linkage name, an instance's
 ('Demo.describe<Int>'), and 'break Steps.triple' finds a function that is
 no generic's; 'sable-break Demo.describe' sets a breakpoint in every
-instance of a generic one, as the lldb plugin's 'b' does. What gdb does not
+instance of a generic one, as the lldb plugin's 'b' does, and '$_sable_thrown()'
+is what is thrown at a breakpoint on sable_will_throw. What gdb does not
 have of the lldb plugin: 'p' in Sable's syntax (gdb's 'print' reads C), and
 frames named for an unspecialised function's type arguments. A cycle of
 objects is shown to gdb's 'print max-depth' (20).
@@ -44,6 +45,7 @@ is used, every count and name bounded, and what does not hold up is shown
 as a marker in angle brackets: '<invalid list at 0x10>'.
 """
 
+import os
 import re
 import struct
 
@@ -1278,6 +1280,44 @@ class SableBreak(gdb.Command):
             gdb.execute("break %s" % argument, from_tty)
 
 
+class SableThrown(gdb.Function):
+    """$_sable_thrown(): what is thrown, where a breakpoint on sable_will_throw stopped (#1186): each 'throw' of a program with debug information calls it first."""
+
+    # The registers of its two arguments, where the error is and its type's metadata.
+    REGISTERS = {"x86-64": ("rdi", "rsi"), "aarch64": ("x0", "x1")}
+
+    def __init__(self):
+        super(SableThrown, self).__init__("_sable_thrown")
+
+    def invoke(self):
+        frame = gdb.newest_frame()
+        architecture = frame.architecture().name()
+        registers = next((r for name, r in self.REGISTERS.items() if name in architecture), None)
+        if registers is None or frame.name() != "sable_will_throw":
+            raise gdb.GdbError("The program is not stopped in sable_will_throw.")
+        address, metadata = [int(frame.read_register(r)) & 0xFFFFFFFFFFFFFFFF for r in registers]
+        info = _type_info(metadata)
+        value = _value_at(address, info) if info is not None and _readable(address, info.size) else None
+        if value is None:
+            raise gdb.GdbError("What is thrown is not known here.")
+        if info.kind == EXISTENTIAL and value.type.strip_typedefs().name.endswith("$existential"):
+            # 'any Error': what it holds.
+            value = _existential_value(value)[1] or value
+        return value
+
+
+# What the DWARF names the directory the library's files are written out in,
+# on every machine (#1188).
+LIBRARY_ROOT = "/sable-library"
+
+
+def map_library():
+    """Has gdb look for the library's files where 'sable' writes them out."""
+    home = os.environ.get("SABLE_HOME") or os.path.join(os.path.expanduser("~"), ".sable")
+    if LIBRARY_ROOT not in gdb.execute("show substitute-path", to_string=True):
+        gdb.execute('set substitute-path %s "%s"' % (LIBRARY_ROOT, os.path.join(home, "sources").replace("\\", "\\\\").replace('"', '\\"')), to_string=True)
+
+
 def register(objfile=None):
     """Adds the printers: to the program's objfile, when gdb loads this from it, else to gdb's own list."""
     holder = objfile if objfile is not None else gdb
@@ -1285,6 +1325,8 @@ def register(objfile=None):
         holder.pretty_printers.append(lookup)
     if not getattr(gdb, "_sable_break", False):
         SableBreak()
+        SableThrown()
+        map_library()
         gdb._sable_break = True
 
 

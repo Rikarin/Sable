@@ -385,6 +385,11 @@ struct TestCommand {
             options.imports = all
         }
 
+        BuildSteps.current.start(of: member.name)
+        defer {
+            BuildSteps.current.finish()
+        }
+
         let graph = try PackageBuilder.resolve(workspace, request)
         let generated = PackageGenerators.run(graph, member.name, dev: true, optimise: options.optimise)
         PackageBuilder.report(generated.warnings)
@@ -413,6 +418,7 @@ struct TestCommand {
             }
 
             executables = built
+            BuildSteps.current.start(of: member.name)
         }
 
         // What the generators write for the doc examples' declarations.
@@ -483,16 +489,28 @@ struct TestCommand {
         // same options, is run again (TestCommandMembers.sb).
         let kept = TestCommand.keptHarness(options, trees, cache)
         var measuring: CoverageMap? = none
+        let steps = BuildSteps.current
+        steps.start()
+        steps.expect(1)
+        // The harness checked, lowered, compiled and linked.
+        let plan = steps.program()
+        defer {
+            steps.finish()
+        }
+
         if options.emitsIr || !TestCommand.reuseHarness(kept, executable) {
             var native = NativeOptions.of(options.optimise, options.debug)
             native.target = options.target
             // Built before, in parts, of which only those a change reached
             // are compiled again (HarnessParts); the first time, whole.
             let partsContext = HarnessParts.context(options, targetDirectory, native)
-            let harnessName = HarnessParts.name(directory, options)
+            let harnessName = HarnessParts.name(directory, cache, own, options)
+            plan.add(3)
             let inParts = partsContext?.seen(harnessName) == true ? partsContext : none
             var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none, target: options.target, parts: inParts)
 
+            plan.step()
+            plan.step()
             for warning in PackageBuilder.unsaid(result.warnings) {
                 Lines.writeError("\(warning)\(Platform.newline)\(Platform.newline)")
             }
@@ -520,7 +538,7 @@ struct TestCommand {
                 return 1
             }
 
-            let build = inParts != none && result.emitted == none ? HarnessParts.build(result, inParts!, executable, native) : NativeBuild.build(result.emitted!, executable, native)
+            let build = inParts != none && result.emitted == none ? HarnessParts.build(result, inParts!, executable, native, steps.packageName, plan) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
             result.emitted = none
             if build.succeeded, let context = partsContext {
                 _ = try? File.write(context.seenPath(harnessName), harnessName + "\n")
@@ -535,10 +553,12 @@ struct TestCommand {
                 return 1
             }
 
+            plan.close()
             TestCommand.keepHarness(kept, executable, result.warnings)
             measuring = result.coverage
         }
 
+        steps.finish()
         // A build with warnings, under '--deny-warnings', fails as one with
         // errors does, running nothing; what the tests print is theirs.
         if WarningCounter.active && WarningCounter.count > 0 {
@@ -635,7 +655,7 @@ struct TestCommand {
 
         do {
             let status = try Thread.blockOn {
-                var command = Command(executable).arguments(options.harnessArguments)
+                var command = Interrupts.endingWithThis(Command(executable), tree: true).arguments(options.harnessArguments)
                 for (name, value) in environment {
                     command = command.environment(name, value)
                 }

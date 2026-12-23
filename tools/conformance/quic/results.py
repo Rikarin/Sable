@@ -9,8 +9,9 @@ of a pair's results for each client, then each server, in that order), and
 prints a table of each pair Sable is one side of with each peer, a column a
 case: passed, failed, unsupported, or not run (no result: the pair was not
 run, or the runner skipped it when an endpoint did not end an unknown case
-with 127). Every case asked for must have passed for each pair, both ways;
-anything else, unsupported included, fails it. Exits with 1 if any did not."""
+with 127). Every case asked for must have passed for each pair, both ways,
+but for those of EXPLAINED, whose reason is printed under the table; anything
+else, unsupported included, fails it. Exits with 1 if any did not."""
 
 import argparse
 import json
@@ -18,6 +19,19 @@ import pathlib
 import sys
 
 SABLE = "sable"
+
+MOVES = "does not move to the server's preferred address, so the runner sees one path"
+
+# What a peer cannot pass, whatever Sable does, with how it ends and why, as
+# read in the peer's source: (server, client, case): (result, reason). One
+# that passes after all is said to, to be taken out.
+EXPLAINED = {
+    ("sable", "quiche", "chacha20"): ("unsupported", "quiche's client ends the case with 127 (its run_endpoint.sh)"),
+    ("sable", "quiche", "connectionmigration"): ("failed", f"quiche's client {MOVES}: it passes over the parameter"),
+    ("sable", "quinn", "connectionmigration"): ("failed", f"quinn's client {MOVES}: it keeps the parameter's connection id alone"),
+    ("quiche", "sable", "connectionmigration"): ("unsupported", "quiche's server ends the case with 127"),
+    ("quinn", "sable", "connectionmigration"): ("unsupported", "quinn's server ends the case with 127"),
+}
 
 MARKS = {"succeeded": "passed", "failed": "**failed**", "unsupported": "**unsupported**", None: "**not run**"}
 
@@ -36,7 +50,7 @@ def read(paths):
         for client in data["clients"]:
             for server in data["servers"]:
                 row = next(rows)
-                results[(server, client)] = {names.get(each["abbr"], each["name"]): each["result"] for each in row}
+                results.setdefault((server, client), {}).update({names.get(each["abbr"], each["name"]): each["result"] for each in row})
     return results
 
 
@@ -52,6 +66,7 @@ def main():
     results = read(arguments.results)
     pairs = [(SABLE, peer) for peer in peers] + [(peer, SABLE) for peer in peers]
     failed = 0
+    notes = []
     print("| Server | Client | " + " | ".join(cases) + " |")
     print("|---|---|" + "---|" * len(cases))
     for server, client in pairs:
@@ -59,13 +74,25 @@ def main():
         cells = []
         for case in cases:
             result = row.get(case)
-            if result != "succeeded":
+            expected, reason = EXPLAINED.get((server, client, case), (None, None))
+            mark = MARKS.get(result, result)
+            if reason and result == expected:
+                notes.append(f"{server} and {client}, {case}: {reason}.")
+                mark = f"{result} ({len(notes)})"
+            elif result != "succeeded":
                 failed += 1
-            cells.append(MARKS.get(result, result))
+            elif reason:
+                notes.append(f"{server} and {client}, {case}: passes now; take it out of results.py's EXPLAINED.")
+                mark = f"passed ({len(notes)})"
+            cells.append(mark)
         print(f"| {server} | {client} | " + " | ".join(cells) + " |")
     print()
+    for index, note in enumerate(notes):
+        print(f"{index + 1}. {note}")
+    if notes:
+        print()
     total = len(pairs) * len(cases)
-    print(f"{total - failed} of {total} passed.")
+    print(f"{failed} of {total} did not pass and are not explained." if failed else f"All {total} passed or are explained.")
     return 1 if failed else 0
 
 

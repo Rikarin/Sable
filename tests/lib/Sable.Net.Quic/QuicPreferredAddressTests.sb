@@ -1,10 +1,10 @@
 module QuicPreferredAddressTests
 
 // A server's preferred address (RFC 9000 §9.6) (Sable.Net.Quic): the
-// client moves there once the handshake is confirmed, with the connection
-// id given for it, and the server sends from there once the client's
-// packets come there; a preferred address that does not answer is given
-// up; one of another family is not moved to; the parameter encoded and
+// client asks it once the handshake is confirmed, with the connection id
+// given for it, and moves there once it answered, and the server sends from
+// there once the client's packets come there and it has answered too; a
+// preferred address that does not answer is given up; one of another family is not moved to; the parameter encoded and
 // refused; and over loopback a listener with a second address, and keys
 // updated by the client's call.
 // Run with
@@ -55,8 +55,11 @@ fn aClientMovesToTheServersPreferredAddressOnceTheHandshakeIsConfirmed() throws 
 @test
 fn aPreferredAddressThatDoesNotAnswerIsGivenUp() throws {
     var pair = pairPreferring(preferred, reachable: false)
-    expect(pair.client.usesPreferredAddress)
-    pair.advance(.seconds(2))
+    // Asked, and not moved to.
+    expect(pair.clientPaths.count == 1 && pair.clientPaths[0].address == preferred && pair.clientPaths[0].bytes.count == 1200)
+    expect(pair.client.isPathValidated == none && pair.client.remoteAddress == serverAddress && !pair.client.usesPreferredAddress)
+    // Three probe timeouts of a path not known (RFC 9000 §8.2.4).
+    pair.advance(.seconds(4))
     expect(pair.client.isPathValidated == false)
     expect(pair.client.remoteAddress == serverAddress && !pair.client.usesPreferredAddress)
     let id = try require(pair.client.openStream(bidirectional: false))
@@ -65,6 +68,107 @@ fn aPreferredAddressThatDoesNotAnswerIsGivenUp() throws {
     let accepted = require(pair.server.acceptStream())
     expect(try pair.server.read(accepted, upTo: 10) == [4, 5, 6])
     expect(!pair.server.usesPreferredAddress)
+    // Asked three times, and no more.
+    expect(pair.clientPaths.count == 3 && pair.serverPaths.isEmpty)
+}
+
+// The challenge, the answer and the server's own challenge may each be lost.
+@test(arguments: [(true, 0), (true, 1), (false, 0), (false, 1)])
+fn aLostDatagramOfThePathIsMadeUpFor(_ fromClient: Bool, _ lost: Int) throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.preferredAddress = preferred
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.preferredAddress = preferred
+    pair.losePath = { client, index in client == fromClient && index == lost }
+    pair.exchange()
+    expect(pair.run { pair in pair.client.usesPreferredAddress && pair.server.usesPreferredAddress })
+    expect(pair.client.error == none && pair.server.error == none)
+}
+
+// The server's first datagram from its preferred address holds its answer
+// and its own challenge, and it sends nothing else from there before the
+// client has answered (RFC 9000 §9.6.2).
+@test
+fn theServerSendsFromItsPreferredAddressOnlyOnceTheClientAnswered() throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.preferredAddress = preferred
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.preferredAddress = preferred
+    var turns = 0
+    while !pair.client.isEstablished || pair.clientPaths.isEmpty {
+        // A datagram at a time, till the client has asked.
+        while let datagram = pair.client.poll(now: pair.now) {
+            pair.server.receive(datagram, from: clientAddress, now: pair.now)
+        }
+
+        while let datagram = pair.server.poll(now: pair.now) {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+
+        if let asked = pair.client.pollPath(now: pair.now) {
+            pair.clientPaths.append(asked)
+        }
+
+        pair.now = pair.now + .milliseconds(1)
+        pair.fire()
+        turns += 1
+        require(turns < 100)
+    }
+
+    // A client that sends on at the preferred address, whatever it was told
+    // there: the server moves nothing before it has an answer.
+    pair.server.receive(pair.clientPaths[0].bytes, from: clientAddress, now: pair.now, viaPreferredAddress: true)
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1, 2, 3])
+    while let datagram = pair.client.poll(now: pair.now) {
+        pair.server.receive(datagram, from: clientAddress, now: pair.now, viaPreferredAddress: true)
+    }
+
+    let accepted = require(pair.server.acceptStream())
+    try pair.server.write(accepted, pattern(100))
+    expect(!pair.server.usesPreferredAddress)
+    let first = require(pair.server.pollPath(now: pair.now))
+    expect(first.fromPreferredAddress && first.address == clientAddress && first.bytes.count == 1200)
+    while let datagram = pair.server.poll(now: pair.now) {
+        expect(!pair.server.usesPreferredAddress)
+        pair.client.receive(datagram, from: serverAddress, now: pair.now)
+    }
+
+    expect(try pair.client.read(id, upTo: 1000) == pattern(100))
+    // The answer: the client moves, and so does the server.
+    pair.client.receive(first.bytes, from: preferred, now: pair.now)
+    expect(pair.client.usesPreferredAddress && pair.client.isPathValidated == true)
+    while let datagram = pair.client.poll(now: pair.now) {
+        pair.server.receive(datagram, from: clientAddress, now: pair.now, viaPreferredAddress: true)
+    }
+
+    expect(pair.server.usesPreferredAddress)
+    // One that goes back is followed back.
+    try pair.client.write(id, [4])
+    while let datagram = pair.client.poll(now: pair.now) {
+        pair.server.receive(datagram, from: clientAddress, now: pair.now, viaPreferredAddress: false)
+    }
+
+    expect(!pair.server.usesPreferredAddress)
+}
+
+// What comes to a client from an address the server never named is dropped
+// (RFC 9000 §9).
+@test
+fn aClientTakesNothingFromAnAddressTheServerDidNotName() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, [1])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    try pair.server.write(accepted, [7, 8])
+    let datagram = require(pair.server.poll(now: pair.now))
+    pair.client.receive(datagram, from: SocketAddress(.v4Loopback, port: 4435), now: pair.now)
+    expect(try pair.client.read(id, upTo: 10).isEmpty)
+    pair.client.receive(datagram, from: serverAddress, now: pair.now)
+    expect(try pair.client.read(id, upTo: 10) == [7, 8])
 }
 
 @test

@@ -57,6 +57,10 @@ final class Http1ServerConnection: ServerConnection {
         aborted.cancel()
     }
 
+    fn endSlow(_ streams: Int[]) {
+        close()
+    }
+
     fn drain() {
         let idle = flags.withLock { all in
             all.draining = true
@@ -143,12 +147,6 @@ final class Http1ServerConnection: ServerConnection {
             if HttpHeaders.sameName(field.name, "Host") {
                 hosts += 1
             }
-
-            for b in field.value.utf8 {
-                if b == 0 || b == 13 || b == 10 {
-                    return .badRequest
-                }
-            }
         }
 
         if hosts > 1 || (head.version == .Http11 && hosts == 0) {
@@ -165,7 +163,7 @@ final class Http1ServerConnection: ServerConnection {
             }
 
             for part in coding.split(',') {
-                if !HttpHeaders.sameName(part.trimmed().toString(), "chunked") {
+                if !HttpHeaders.sameName(part.trimmed(where: { $0 == ' ' || $0 == '\t' }).toString(), "chunked") {
                     return .notImplemented
                 }
             }
@@ -181,8 +179,10 @@ final class Http1ServerConnection: ServerConnection {
     }
 
     /// Whether the target is of a form RFC 9112 §3.2 has: origin ("/…"),
-    /// absolute, authority for CONNECT, or "*" for OPTIONS; of no control
-    /// byte.
+    /// absolute, authority for CONNECT, or "*" for OPTIONS; of no space or
+    /// control byte, nor a '\' before its query, which no URI has: some
+    /// read that as a '/' (WHATWG's URLs, Windows' paths) and some do not,
+    /// so that a request for one path to a proxy would be for another here.
     static fn isTarget(_ target: String, _ method: HttpMethod) -> Bool {
         if target.isEmpty {
             return false
@@ -190,9 +190,14 @@ final class Http1ServerConnection: ServerConnection {
 
         var first: U8 = 0
         var at = 0
+        var inQuery = false
         for b in target.utf8 {
-            if b <= 0x20 || b == 0x7F {
+            if b <= 0x20 || b == 0x7F || b == 0x5C && !inQuery {
                 return false
+            }
+
+            if b == 0x3F {
+                inQuery = true
             }
 
             if at == 0 {
@@ -224,7 +229,10 @@ final class Http1ServerConnection: ServerConnection {
         headers.add("Content-Length", "0")
         headers.add("Connection", "close")
         server.addServerFields(&headers, altSvc: altSvc)
-        try? await transport.write(Http1.responseHead(Http1ResponseHead(status, headers: headers)))
+        if let bytes = try? Http1.responseHead(Http1ResponseHead(status, headers: headers)) {
+            try? await transport.write(bytes)
+        }
+
         // Read past what the client still sends, so that closing with it
         // unread does not reset the connection before the answer is read.
         timer.expire(after: ServerTransport.lingerTimeout)
@@ -242,7 +250,7 @@ final class Http1ServerConnection: ServerConnection {
             return false
         }
 
-        let state = BodyState(limit: limits.maxRequestBodySize, rate: limits.minRequestBodyDataRate)
+        let state = BodyState(limit: limits.maxRequestBodySize, rate: limits.minRequestBodyDataRate, responseRate: limits.minResponseDataRate)
         if case .Length(let length) = framing {
             state.declared = length
         }
@@ -257,13 +265,11 @@ final class Http1ServerConnection: ServerConnection {
             end.finished = finished
         })
 
-        let timer = self.timer
-        let body = RequestBodyReader(inner, state, progress: { count, ended in timer.bodyRead(count, ended: ended) })
+        let body = RequestBodyReader(inner, state, timer)
         let expects = head.version == .Http11 && head.headers.contains("Expect")
-        let transport = self.transport
-        body.beforeFirst = {
-            timer.bodyStarted(rate: state.rate)
-            if expects {
+        if expects {
+            let transport = self.transport
+            body.beforeFirst = {
                 end.continueSent = true
                 try await transport.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
             }
@@ -281,6 +287,7 @@ final class Http1ServerConnection: ServerConnection {
             head.method, target: head.target, headers: head.headers, body: outer, bodyState: state, version: head.version,
             scheme: info.isSecure ? "https" : "http", authority: head.headers["Host"] ?? "", connection: info, aborted: aborted.token)
         let response = await server.respond(to: request)
+        transport.writeRate = state.responseRate
         // The upgrader is let go of here: what it captures (a handler's
         // context) holds the request, which would hold it.
         let upgrader = request.upgrader
@@ -298,7 +305,7 @@ final class Http1ServerConnection: ServerConnection {
         // to send it, or it ran past its limit.
         var keep = Http1.keepsAlive(head.version, head.headers) && !closing && !server.isStopping
         let unread = !end.finished
-        if unread && (state.tooLarge || (expects && !end.continueSent)) {
+        if unread && (state.tooLarge || state.malformed || (expects && !end.continueSent)) {
             keep = false
         }
 
@@ -317,7 +324,6 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        timer.bodyRead(0, ended: true)
         return keep
     }
 
@@ -325,8 +331,8 @@ final class Http1ServerConnection: ServerConnection {
     fn write(_ response: HttpResponse, _ request: Http1RequestHead, keep: Bool) async throws(IoError) -> Bool {
         // The head is written straight from the handler's fields and the
         // server's, with no copy of them made: Transfer-Encoding and
-        // Connection are the server's to say, and Content-Length is the
-        // body's where it knows it, in the place of the handler's.
+        // Connection are the server's to say, and so is Content-Length, in
+        // the place of the handler's.
         let headers = response.headers
         let status = response.status
         let body = response.body
@@ -334,16 +340,9 @@ final class Http1ServerConnection: ServerConnection {
         let noBody = request.method == .head || code < 200 || code == 204 || code == 304
         var close = !keep || headers.hasToken("close", in: "Connection")
         var chunked = false
-        var length: Int? = none
-        let dropLength = code < 200 || code == 204
-        if dropLength {
-            // A 1xx or 204 has no length to say.
-        } else if let count = body.length {
-            if code != 304 || count > 0 {
-                length = count
-            }
-        } else if headers.contains("Content-Length") || noBody {
-            // The handler's own length, or none to send.
+        let length = HttpServer.promisedLength(response)
+        if length != none || noBody {
+            // Its own length, or none to send.
         } else if request.version == .Http11 {
             chunked = true
         } else {
@@ -355,7 +354,7 @@ final class Http1ServerConnection: ServerConnection {
             size += field.name.utf8Count + field.value.utf8Count + 4
         }
 
-        if let count = body.length {
+        if let count = length {
             if count <= 65536 && !noBody {
                 size += count
             }
@@ -372,15 +371,14 @@ final class Http1ServerConnection: ServerConnection {
             }
 
             if HttpHeaders.sameName(name, "Content-Length") {
-                if dropLength || lengthWritten {
-                    continue
+                if let count = length {
+                    if !lengthWritten {
+                        Http1ServerConnection.appendLength(name, count, &bytes)
+                        lengthWritten = true
+                    }
                 }
 
-                if let count = length {
-                    Http1ServerConnection.appendLength(name, count, &bytes)
-                    lengthWritten = true
-                    continue
-                }
+                continue
             }
 
             Http1.appendField(name, field.value, to: &bytes)
@@ -434,7 +432,7 @@ final class Http1ServerConnection: ServerConnection {
             if let (file, offset, count) = body.fileRegion {
                 if let tcp = transport.plainTcp {
                     try await transport.write(bytes)
-                    let sent = try await tcp.sendFile(file, offset: offset, count: count)
+                    let sent = try await transport.sendFile(file, over: tcp, offset: offset, count: count)
                     body.close()
                     if sent < count {
                         throw .UnexpectedEof
@@ -445,34 +443,78 @@ final class Http1ServerConnection: ServerConnection {
             }
         }
 
-        if let length = body.length {
-            if length <= 65536 {
-                do {
-                    bytes.append(contentsOf: try await body.bytes())
-                } catch {
-                    throw error.asIoError
+        guard let count = length else {
+            try await transport.write(bytes)
+            if chunked {
+                try await writeChunks(body)
+                return !close
+            }
+
+            while true {
+                let step = try await body.read(upTo: 65536)
+                if step.isEmpty {
+                    if body.isCut {
+                        throw .UnexpectedEof
+                    }
+
+                    return !close
                 }
 
-                try await transport.write(bytes)
-                return !close
+                try await transport.write(step)
             }
         }
 
-        try await transport.write(bytes)
-        if chunked {
-            try await writeChunks(body)
+        // As many bytes as were promised and no more; a body that ends
+        // before them throws, which closes the connection, the only way
+        // left to tell the client (RFC 9112 §8).
+        if count <= 65536 && body.isReplayable {
+            // Bytes at hand, fewer than promised where some were read.
+            let start = bytes.count
+            do {
+                bytes.append(contentsOf: try await body.bytes())
+            } catch {
+                throw error.asIoError
+            }
+
+            try await transport.write(bytes)
+            if bytes.count < start + count {
+                throw .UnexpectedEof
+            }
+
             return !close
         }
 
-        while true {
-            let step = try await body.read(upTo: 65536)
-            if step.isEmpty {
-                break
+        if count <= 65536 {
+            let start = bytes.count
+            bytes.append(repeating: 0, count: count)
+            var filled = start
+            while filled < start + count {
+                let got = try await body.read(into: &bytes[filled..<start + count])
+                if got == 0 {
+                    bytes.removeLast(start + count - filled)
+                    try await transport.write(bytes)
+                    throw .UnexpectedEof
+                }
+
+                filled += got
             }
 
-            try await transport.write(step)
+            try await transport.write(bytes)
+        } else {
+            try await transport.write(bytes)
+            var left = count
+            while left > 0 {
+                let step = try await body.read(upTo: left < 65536 ? left : 65536)
+                if step.isEmpty {
+                    throw .UnexpectedEof
+                }
+
+                try await transport.write(step)
+                left -= step.count
+            }
         }
 
+        try await HttpServer.finish(body)
         return !close
     }
 
@@ -492,6 +534,11 @@ final class Http1ServerConnection: ServerConnection {
             while true {
                 let got = try await body.read(into: &buffer[10..<10 + 65536])
                 if got == 0 {
+                    // Closed before its end, it has no last chunk.
+                    if body.isCut {
+                        throw .UnexpectedEof
+                    }
+
                     break
                 }
 
@@ -509,7 +556,7 @@ final class Http1ServerConnection: ServerConnection {
                 try await sender.send(buffer[start..<12 + got])
             }
 
-            try await sender.send(Http1ServerConnection.lastChunk(body.trailers))
+            try await sender.send(try Http1ServerConnection.lastChunk(body.trailers))
         } catch {
             failed = error
         }
@@ -531,8 +578,16 @@ final class Http1ServerConnection: ServerConnection {
         bytes.append(10)
     }
 
-    /// The last chunk, of no bytes, and the trailer fields after it.
-    static fn lastChunk(_ trailers: HttpHeaders) -> U8[] {
+    /// The last chunk, of no bytes, and the trailer fields after it; none
+    /// where a field cannot be sent, and the response is cut short: its head
+    /// has gone, so nothing else can tell the client.
+    static fn lastChunk(_ trailers: HttpHeaders) throws(IoError) -> U8[] {
+        do {
+            try trailers.validate()
+        } catch {
+            throw error.asIoError
+        }
+
         var text = "0\r\n"
         for field in trailers {
             text += "\(field.name): \(field.value)\r\n"

@@ -82,6 +82,7 @@ fn everyAlgorithmRoundTrips() throws {
         (.Es256, CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey))),
         (.Es384, CoseKey(.Private(EcdsaPrivateKey<P384>.generate().anyKey))),
         (.Es512, CoseKey(.Private(EcdsaPrivateKey<P521>.generate().anyKey))),
+        (.Es256K, CoseKey(.Private(EcdsaPrivateKey<Secp256k1>.generate().anyKey))),
         (.EdDsa, CoseKey(.Private(Ed25519PrivateKey.generate().anyKey))),
         (.Ps256, rsa), (.Ps384, rsa), (.Ps512, rsa), (.Rs256, rsa), (.Rs384, rsa), (.Rs512, rsa),
     ]
@@ -222,6 +223,10 @@ fn keysRoundTripThroughCbor() throws {
         CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), keyId: [1], algorithm: .Es256),
         CoseKey(.Private(EcdsaPrivateKey<P384>.generate().anyKey)),
         CoseKey(.Private(EcdsaPrivateKey<P521>.generate().anyKey)),
+        CoseKey(.Private(EcdsaPrivateKey<Secp256k1>.generate().anyKey), algorithm: .Es256K),
+        CoseKey(.Private(EcdsaPrivateKey<BrainpoolP256r1>.generate().anyKey)),
+        CoseKey(.Private(EcdsaPrivateKey<BrainpoolP384r1>.generate().anyKey)),
+        CoseKey(.Private(EcdsaPrivateKey<BrainpoolP512r1>.generate().anyKey)),
         CoseKey(.Private(Ed25519PrivateKey.generate().anyKey), algorithm: .EdDsa),
         CoseKey(.Private(X25519PrivateKey.generate().anyKey)),
         CoseKey(.Private(RsaPrivateKey.generate(bits: 2048).anyKey), algorithm: .Ps256),
@@ -241,6 +246,101 @@ fn keysRoundTripThroughCbor() throws {
 
 // A public key of P-256, 'y' given, and the same point compressed, 'y' its
 // sign.
+// RFC 9052 §7.1: 'key_ops' (4), numbers or text.
+@test
+fn aKeysOperationsAreReadAndWritten() throws {
+    // {1: 4, 4: [9], -1: 32 bytes}: a secret for making codes only.
+    let bytes = hex("a30104048109205820" + Hex.encode(U8[](repeating: 7, count: 32)))
+    let key = try CoseKey.parse(bytes)
+    assertEqual(key.operations!, [.MacCreate])
+    assertEqual(key.bytes, bytes)
+    var several = CoseKey(key.material, operations: [.Encrypt, .WrapKey, .Numbered(-70000), .Named("x-own")])
+    expect(try CoseKey.parse(several.bytes) == several)
+    several.operations = []
+    assertEqual(try CoseKey.parse(several.bytes).operations!, [])
+    several.operations = none
+    assertEqual(several.bytes.count, 38)
+    for list in ["01", "8140", "81f5"] {
+        expectThrows(saying: "a COSE_Key whose 'key_ops' is not a list of operations") { _ = try CoseKey.parse(hex("a3010404" + list + "2041ff")) }
+    }
+
+    let pair = CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), operations: [.Sign])
+    assertEqual(pair.publicKey!.operations!, [.Verify])
+    let agreeing = CoseKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), operations: [.DeriveKey, .DeriveBits])
+    assertEqual(agreeing.publicKey!.operations!, [])
+}
+
+// RFC 9053 §2.1: "If the 'key_ops' field is present, it MUST include 'sign'
+// when creating" a signature, and 'verify' when verifying one.
+@test
+fn aKeysOperationsAreHeldToInSignatures() throws {
+    let own = EcdsaPrivateKey<P256>.generate().anyKey
+    let signing = CoseKey(.Private(own), operations: [.Sign])
+    let verifying = CoseKey(.Private(own), operations: [.Verify])
+    let one = try CoseSign1.sign([1], with: signing, algorithm: .Es256)
+    try one.verify(with: signing.publicKey!, algorithms: [.Es256])
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 1")) { _ = try CoseSign1.sign([1], with: verifying, algorithm: .Es256) }
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 2")) { try one.verify(with: signing, algorithms: [.Es256]) }
+    let many = try CoseSign.sign([1], with: [(signing, .Es256)])
+    try many.verify(with: signing.publicKey!, algorithms: [.Es256])
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 1")) { _ = try CoseSign.sign([1], with: [(verifying, .Es256)]) }
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 2")) { try many.verify(with: signing, algorithms: [.Es256]) }
+}
+
+// RFC 9053 §3.1 and §3.2: 'MAC create' and 'MAC verify'.
+@test
+fn aKeysOperationsAreHeldToInCodes() throws {
+    let secret = JwkMaterial.Symmetric(.random(byteCount: 32))
+    let making = CoseKey(secret, operations: [.MacCreate])
+    let checking = CoseKey(secret, operations: [.MacVerify])
+    let none9 = JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 9")
+    let none10 = JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 10")
+    let one = try CoseMac0.authenticate([1], with: making, algorithm: .Hmac256)
+    try one.verify(with: checking, algorithms: [.Hmac256])
+    expectThrows(none9) { _ = try CoseMac0.authenticate([1], with: checking, algorithm: .Hmac256) }
+    expectThrows(none10) { try one.verify(with: making, algorithms: [.Hmac256]) }
+    // A key used "direct" is the code's.
+    let direct = try CoseMac.authenticate([1], for: [(making, .Direct)], algorithm: .Hmac256)
+    try direct.verify(with: checking, algorithms: [.Hmac256, .Direct])
+    expectThrows(none9) { _ = try CoseMac.authenticate([1], for: [(checking, .Direct)], algorithm: .Hmac256) }
+    expectThrows(none10) { try direct.verify(with: making, algorithms: [.Hmac256, .Direct]) }
+    let encrypting = CoseKey(secret, operations: [.Encrypt, .Decrypt])
+    expectThrows(none9) { _ = try CoseMac.authenticate([1], for: [(encrypting, .Direct)], algorithm: .Hmac256) }
+}
+
+// RFC 9053 §4.1 and §6.2.1, RFC 8230 §3: "'encrypt' or 'wrap key' when
+// encrypting", "'decrypt' or 'unwrap key' when decrypting".
+@test
+fn aKeysOperationsAreHeldToInEncryption() throws {
+    let encrypts = JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 3, 5")
+    let decrypts = JoseError.UnsuitableKey(reason: "a key whose COSE operations are none of 4, 6")
+    let secret = JwkMaterial.Symmetric(.random(byteCount: 32))
+    let there = CoseKey(secret, operations: [.Encrypt])
+    let back = CoseKey(secret, operations: [.Decrypt])
+    let one = try CoseEncrypt0.encrypt([1], with: there, algorithm: .A256Gcm)
+    assertEqual(try one.decrypt(with: back, algorithms: [.A256Gcm]), [1])
+    expectThrows(encrypts) { _ = try CoseEncrypt0.encrypt([1], with: back, algorithm: .A256Gcm) }
+    expectThrows(decrypts) { _ = try one.decrypt(with: there, algorithms: [.A256Gcm]) }
+
+    let wrapping = CoseKey(secret, operations: [.WrapKey])
+    let unwrapping = CoseKey(secret, operations: [.UnwrapKey])
+    for algorithm in [CoseAlgorithm.Direct, .A256Kw] {
+        let message = try CoseEncrypt.encrypt([1], for: [(wrapping, algorithm)], algorithm: .A256Gcm)
+        assertEqual(try message.decrypt(with: unwrapping, algorithms: [.A256Gcm, algorithm]), [1])
+        expectThrows(encrypts) { _ = try CoseEncrypt.encrypt([1], for: [(unwrapping, algorithm)], algorithm: .A256Gcm) }
+        expectThrows(decrypts) { _ = try message.decrypt(with: wrapping, algorithms: [.A256Gcm, algorithm]) }
+    }
+
+    // A code's content key wrapped is wrapped as any other.
+    let mac = try CoseMac.authenticate([1], for: [(wrapping, .A256Kw)], algorithm: .Hmac256)
+    try mac.verify(with: unwrapping, algorithms: [.Hmac256, .A256Kw])
+
+    let rsa = CoseKey(.Private(RsaPrivateKey.generate(bits: 2048).anyKey), operations: [.UnwrapKey])
+    let sent = try CoseEncrypt.encrypt([1], for: [(rsa.publicKey!, .RsaOaep256)], algorithm: .A256Gcm)
+    assertEqual(try sent.decrypt(with: rsa, algorithms: [.A256Gcm, .RsaOaep256]), [1])
+    expectThrows(encrypts) { _ = try CoseEncrypt.encrypt([1], for: [(rsa, .RsaOaep256)], algorithm: .A256Gcm) }
+}
+
 @test
 fn anEc2KeysPointMayBeCompressed() throws {
     let key = EcdsaPrivateKey<P256>.generate().publicKey

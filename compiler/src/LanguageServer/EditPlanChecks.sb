@@ -1,0 +1,592 @@
+module Main
+
+// Whether a plan of edits (EditPlan) leaves programs that compile and mean
+// what they did, found by making them: each package the plan reaches is
+// compiled with the edits made and held to the package as it is. No file
+// has an error it had not; each name that was copied names what it named,
+// wherever that is now; each literal copied has the type it had; and each
+// name the plan made up is the one it was made for. Then the edits, as the
+// editor takes them.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A plan's files made: every document of the workspace as it would be.
+struct PlannedFiles {
+    let snapshot: LspSnapshot
+
+    /// The text of each document changed, moved or made, by its key after.
+    var texts: Dictionary<String, PlannedText> = [:]
+
+    /// Where each of the plan's sources is after, by where it is in
+    /// 'sources'; none for one that is gone.
+    var keys: String?[] = []
+}
+
+/// Where a declaration of one compilation is, to tell it in another.
+struct DeclaredPlace: Equatable {
+    /// The path's key, or a name for what the compiler has built in.
+    let key: String
+    let offset: Int
+
+    operator == (a: DeclaredPlace, b: DeclaredPlace) -> Bool => a.key == b.key && a.offset == b.offset
+
+    var text: String => "\(key)\n\(offset)"
+}
+
+extension LanguageServer {
+    /// The workspace with a plan's edits made.
+    static fn planned(_ plan: EditPlan, _ snapshot: LspSnapshot) -> PlannedFiles {
+        var documents = snapshot.documents
+        var texts: Dictionary<String, PlannedText> = [:]
+        var keys: String?[] = []
+        var paths: Dictionary<String, String> = [:]
+        for (i, source) in plan.sources.enumerated() {
+            let key = LspWorkspace.keyOf(source.uri)
+            let target = plan.moved[i]
+            if target == none && plan.changes[i].isEmpty {
+                keys.append(key)
+                continue
+            }
+
+            let made = plan.text(of: i)
+            var uri = source.uri
+            var path = source.file.path
+            if let to = target {
+                documents[key] = none
+                uri = LspWorkspace.uriOf(to)
+                paths[LspWorkspace.fullPath(source.file.path)] = to
+                path = to
+            }
+
+            let now = LspWorkspace.keyOf(uri)
+            documents[now] = LspDocument(uri, LspWorkspace.parse(path, made.text, source.file.options), source.version, source.isOpen)
+            texts[now] = made
+            keys.append(now)
+        }
+
+        var added: (path: String, like: String)[] = []
+        for (path, text, like) in plan.created {
+            let made = plan.text(made: text)
+            let uri = LspWorkspace.uriOf(path)
+            let key = LspWorkspace.keyOf(uri)
+            documents[key] = LspDocument(uri, LspWorkspace.parse(path, made.text, snapshot.layout.optionsFor(path)), none, false)
+            texts[key] = made
+            added.append((path: path, like: LspWorkspace.fullPath(like.file.path)))
+        }
+
+        let layout = paths.isEmpty && added.isEmpty ? snapshot.layout : snapshot.layout.with(moved: paths, added: added)
+        return PlannedFiles(snapshot: LspSnapshot(documents: documents, generation: snapshot.generation, layout: layout), texts: texts, keys: keys)
+    }
+
+    /// Why a plan would make the program wrong, or none; the imports it
+    /// was not sure of are gone from it after, where nothing needs them.
+    fn problem(with plan: EditPlan, _ snapshot: LspSnapshot) throws(LspError) -> String? {
+        let made = LanguageServer.planned(plan, snapshot)
+        let reached = packages(of: plan, snapshot, made)
+
+        // Every analysis first: one that has to be waited for starts the
+        // request again.
+        var before: Dictionary<String, Analysis> = [:]
+        for key in reached {
+            before[key] = try analysisOf(snapshot, key)
+        }
+
+        for source in plan.sources {
+            let key = snapshot.keyOf(source)
+            if before[key] == none {
+                before[key] = try analysisOf(snapshot, key)
+            }
+        }
+
+        for (key, text) in made.texts {
+            let document = made.snapshot.documents[key]!
+            if let error = document.file.diagnostics.first(where: { $0.severity == .Error }), !hadSyntaxErrors(plan, text) {
+                return "\(LanguageServer.placeText(document, error.span.start)): error \(error.id): \(error.message)"
+            }
+        }
+
+        for key in reached {
+            let input = analysisInput(made.snapshot, key)
+            let after = Analysis.build(made.snapshot, key, input.dependencies, input.generate, input.lints, input.machine)
+            if let found = LanguageServer.difference(plan, made, before[key]!, after, before) {
+                return found
+            }
+
+            LanguageServer.dropUnused(plan, made, after)
+        }
+
+        return none
+    }
+
+    /// Whether a file a plan changes had a syntax error before.
+    fn hadSyntaxErrors(_ plan: EditPlan, _ text: PlannedText) -> Bool {
+        return text.runs.contains(where: { LanguageServer.hasSyntaxErrors(plan.sources[$0.source]) })
+    }
+
+    /// The packages a plan reaches: those of the files it touches, and those
+    /// that compile one of them and have a file with a name it may change.
+    fn packages(of plan: EditPlan, _ snapshot: LspSnapshot, _ made: PlannedFiles) -> String[] {
+        var keys: String[] = []
+        var touched = Set<String>()
+        for (key, _) in made.texts {
+            let package = made.snapshot.layout.keyOf(key)
+            touched.insert(key)
+            if !keys.contains(package) {
+                keys.append(package)
+            }
+        }
+
+        for (i, source) in plan.sources.enumerated() where plan.moved[i] != none {
+            let package = snapshot.keyOf(source)
+            if !keys.contains(package) {
+                keys.append(package)
+            }
+        }
+
+        keys.sort(by: { compareText($0, $1) < 0 })
+        for project in made.snapshot.layout.allProjects where !keys.contains(project.directory) && project !== ProjectLayout.libraryCopies {
+            if !project.dependencies.contains(where: { touched.contains(LspWorkspace.fullPath($0.path)) }) {
+                continue
+            }
+
+            for (_, document) in made.snapshot.documents where made.snapshot.keyOf(document) == project.directory && plan.names.contains(where: { document.text.contains($0) }) {
+                keys.append(project.directory)
+                break
+            }
+        }
+
+        return keys
+    }
+
+    static fn placeText(_ document: LspDocument, _ offset: Int) -> String {
+        let position = document.lines.positionOf(offset)
+        return "\(Path.fileName(document.file.path)):\(position.line + 1):\(position.character + 1)"
+    }
+
+    /// Where a symbol is declared, as an analysis has it.
+    static fn placeOf(_ analysis: Analysis, _ symbol: Symbol) -> DeclaredPlace {
+        guard let declaration = symbol.declarations.first, let tree = analysis.treeOf(declaration) else {
+            return DeclaredPlace(key: "built in: \(SymbolDisplay.signature(symbol))", offset: 0)
+        }
+
+        // What a generator wrote is written again, elsewhere in its file.
+        if analysis.documentOf(declaration) == none && !analysis.isLibrary(tree) {
+            return DeclaredPlace(key: LspWorkspace.fullPath(tree.path), offset: 0)
+        }
+
+        return DeclaredPlace(key: LspWorkspace.fullPath(tree.path), offset: Symbol.nameTokenOf(symbol, declaration)?.span.start ?? declaration.span.start)
+    }
+
+    /// What is different, for the worse, in a package after a plan's edits.
+    static fn difference(_ plan: EditPlan, _ made: PlannedFiles, _ before: Analysis, _ after: Analysis, _ analyses: Dictionary<String, Analysis>) -> String? {
+        // The files to look into: those the plan touches, and those with a
+        // name it may change.
+        let mentions = { (document: LspDocument) in
+            plan.names.contains(where: { document.text.contains($0) && Analysis.containsWord(document.text, $0) })
+        }
+
+        var had: Dictionary<String, Int> = [:]
+        var examplesHad: Dictionary<String, Int> = [:]
+        var held: LspDocument[] = []
+        let touchedBefore = plan.sources.map { LspWorkspace.keyOf($0.uri) }
+        for document in before.documents where touchedBefore.contains(LspWorkspace.keyOf(document.uri)) || mentions(document) {
+            for diagnostic in before.diagnosticsOf(document.file) where diagnostic.severity == .Error {
+                had[diagnostic.id, default: 0] += 1
+            }
+
+            held.append(document)
+        }
+
+        for (_, _, error) in LanguageServer.exampleErrors(before, held, plan.names) {
+            examplesHad[error.id, default: 0] += 1
+        }
+
+        var looked = Set<SourceFile>()
+        for document in after.documents {
+            let key = LspWorkspace.keyOf(document.uri)
+            if made.texts[key] == none && !mentions(document) {
+                continue
+            }
+
+            looked.insert(document.file)
+            for diagnostic in after.diagnosticsOf(document.file) where diagnostic.severity == .Error {
+                let left = had[diagnostic.id] ?? 0
+                had[diagnostic.id] = left - 1
+                if left <= 0 {
+                    return "\(LanguageServer.placeText(document, diagnostic.span.start)): error \(diagnostic.id): \(diagnostic.message)"
+                }
+            }
+        }
+
+        for (document, offset, error) in LanguageServer.exampleErrors(after, after.documents.filter({ looked.contains($0.file) }), plan.names) {
+            let left = examplesHad[error.id] ?? 0
+            examplesHad[error.id] = left - 1
+            if left <= 0 {
+                return "the example at \(LanguageServer.placeText(document, offset)): error \(error.id): \(error.message)"
+            }
+        }
+
+        // A declaration's error in a file that has none of the names.
+        var elsewhere: Dictionary<String, Int> = [:]
+        for (diagnostic, _) in before.unplaced where diagnostic.severity == .Error {
+            elsewhere[diagnostic.id, default: 0] += 1
+        }
+
+        for (diagnostic, tree) in after.unplaced where diagnostic.severity == .Error {
+            guard let file = tree, !looked.contains(file) else {
+                continue
+            }
+
+            let left = elsewhere[diagnostic.id] ?? 0
+            elsewhere[diagnostic.id] = left - 1
+            if left <= 0 {
+                return "\(Path.fileName(file.path)):\(after.positionText(file, diagnostic.span.start)): error \(diagnostic.id): \(diagnostic.message)"
+            }
+        }
+
+        // Where each place of a source is after, looked up a source at a time.
+        var placed: Dictionary<Int, (run: CopiedRun, key: String)[]> = [:]
+        for (key, text) in made.texts {
+            for run in text.runs {
+                placed[run.source, default: []].append((run: run, key: key))
+            }
+        }
+
+        var sourceOf: Dictionary<String, Int> = [:]
+        for (i, source) in plan.sources.enumerated() {
+            sourceOf[LspWorkspace.keyOf(source.uri)] = i
+        }
+
+        var declared: Dictionary<String, DeclaredPlace> = [:]
+        for (key, text) in made.texts {
+            for name in text.names where name.declares {
+                declared[name.tag] = DeclaredPlace(key: key, offset: name.start)
+            }
+        }
+
+        let isAt = { (then: DeclaredPlace, now: DeclaredPlace) in
+            guard let source = sourceOf[then.key], plan.moved[source] != none || !plan.changes[source].isEmpty else {
+                return then == now
+            }
+
+            for (run, key) in placed[source] ?? [] {
+                if key == now.key && then.offset >= run.from && then.offset < run.from + run.length && run.start + then.offset - run.from == now.offset {
+                    return true
+                }
+            }
+
+            if let tag = plan.standsFor[then.text], let stand = declared[tag] {
+                return stand == now
+            }
+
+            return false
+        }
+
+        for document in after.documents where looked.contains(document.file) {
+            let key = LspWorkspace.keyOf(document.uri)
+            let text = made.texts[key]
+            let model = after.model(document.file)
+            if let known = text {
+                for name in known.names where !name.declares {
+                    let now = model.getSymbolAt(name.start).map { LanguageServer.placeOf(after, $0) }
+                    if let wanted = declared[name.tag], now != wanted {
+                        return "the name at \(LanguageServer.placeText(document, name.start)) would name \(model.getSymbolAt(name.start).map { LanguageServer.described(after, $0) } ?? "nothing")"
+                    }
+                }
+            }
+
+            // Every name of a member the plan changes, and elsewhere those
+            // that are one it may change.
+            var changedMembers: TextSpan[] = []
+            if let known = text {
+                for member in Analysis.membersOf(document.file.root) {
+                    let span = member.span
+                    if known.origin(span.start) == none || !known.isOneRun(span) {
+                        changedMembers.append(span)
+                    }
+                }
+            }
+
+            for token in document.file.root.descendantTokens() {
+                let start = token.span.start
+                let kind = token.kind as SableKind
+                let isLiteral = LanguageServer.isTypedLiteral(kind)
+                if !isLiteral && !SyntaxFacts.canName(kind) && !SyntaxFacts.isKeyword(kind) {
+                    continue
+                }
+
+                if !plan.names.contains(token.text) && !changedMembers.contains(where: { $0.contains(start) }) {
+                    continue
+                }
+
+                var origin: LspDocument? = none
+                var offset = start
+                if let known = text {
+                    guard let from = known.origin(start) else {
+                        continue
+                    }
+
+                    origin = plan.sources[from.source]
+                    offset = from.offset
+                } else {
+                    origin = document
+                }
+
+                guard let was = origin else {
+                    continue
+                }
+
+                var earlier = before
+                if !before.contains(was.file) {
+                    guard let other = analyses[before.snapshot.keyOf(was)], other.contains(was.file) else {
+                        continue
+                    }
+
+                    earlier = other
+                }
+
+                let oldModel = earlier.model(was.file)
+                if isLiteral {
+                    if let then = LanguageServer.literalType(oldModel, was.file.root, offset), let now = LanguageServer.literalType(model, document.file.root, start), then != now {
+                        return "\(token.text) at \(LanguageServer.placeText(document, start)) is of type \(then), and would be of type \(now)"
+                    }
+
+                    continue
+                }
+
+                guard let then = oldModel.getSymbolAt(offset) else {
+                    continue
+                }
+
+                let now = model.getSymbolAt(start)
+                if let found = now, isAt(LanguageServer.placeOf(earlier, then), LanguageServer.placeOf(after, found)) {
+                    continue
+                }
+
+                // Its own declaration's name, which a closure's parameter's is not a use of.
+                if now == none, let first = then.declarations.first, let name = Symbol.nameTokenOf(then, first), name.span.start == offset, first.root == was.file.root {
+                    continue
+                }
+
+                return "'\(token.text)' at \(LanguageServer.placeText(document, start)) names \(LanguageServer.described(earlier, then)), and would then name \(now.map { LanguageServer.described(after, $0) } ?? "nothing")"
+            }
+        }
+
+        return none
+    }
+
+    static fn isTypedLiteral(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IntegerLiteralToken, .FloatLiteralToken, .StringLiteralToken, .CharLiteralToken => true
+            case _                                                                                => false
+        }
+    }
+
+    static var numbers: String[] => [
+        "Int", "UInt", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128", "F16", "F32", "F64", "F128", "BF16", "Decimal", "BigInt",
+    ]
+
+    /// The type of the literal at an offset, where it is one in an
+    /// expression and has a type of its own.
+    static fn literalType(_ model: SemanticModel, _ root: SyntaxNode, _ offset: Int) -> String? {
+        guard let token = SemanticModel.findToken(root, offset), let parent = token.parent, LiteralExpressionSyntax.cast(parent) != none else {
+            return none
+        }
+
+        // A number is of the type it is converted to: '9' is 9.0 where an
+        // F64 is wanted.
+        var at = model.getBoundNode(parent)
+        while let conversion = at as? BoundConversion {
+            if LanguageServer.numbers.contains(SymbolDisplay.type(conversion.type)) {
+                return SymbolDisplay.type(conversion.type)
+            }
+
+            at = conversion.operand
+        }
+
+        guard let type = (at as? BoundExpression)?.type, !type.isError else {
+            return none
+        }
+
+        return SymbolDisplay.type(type)
+    }
+
+    /// Takes out of a plan the imports it was not sure of, that nothing in
+    /// their file uses.
+    static fn dropUnused(_ plan: EditPlan, _ made: PlannedFiles, _ after: Analysis) {
+        for (key, modules) in plan.tentative {
+            guard let document = made.snapshot.documents[key], after.contains(document.file), let unit = CompilationUnitSyntax.cast(document.file.root) else {
+                continue
+            }
+
+            var unused = Set<Int>()
+            for diagnostic in after.lintsOf(document.file) where diagnostic.id == "S3302" {
+                unused.insert(diagnostic.span.start)
+            }
+
+            for importing in unit.imports where unused.contains(importing.node.span.start) {
+                let line = importing.node.span.of(document.text)
+                if !modules.contains(line) {
+                    continue
+                }
+
+                for (i, file) in plan.created.enumerated() where LspWorkspace.fullPath(file.path) == key {
+                    plan.created[i].text = file.text.replacing(line + "\n", with: "")
+                }
+
+                for (i, target) in made.keys.enumerated() where target == key {
+                    plan.changes[i] = plan.changes[i].map { change in
+                        if !change.text.contains(line + "\n") {
+                            return change
+                        }
+
+                        let left = change.text.replacing(line + "\n", with: "")
+                        return PlannedChange(change.span, left.trimmed().isEmpty ? "" : left, removes: change.removes)
+                    }
+                }
+            }
+
+            plan.tentative[key] = none
+        }
+    }
+
+    // The edits
+    // -----------------------------------------------------------------------
+
+    /// A document's text after a plan, formatted where it was before.
+    static fn finished(_ made: String, _ like: LspDocument) -> String {
+        if SyntaxFormatter.format(like.file.root) != like.text {
+            return made
+        }
+
+        let parsed = ParsedFile.parse(made, like.file.parsed.options)
+        if parsed.diagnostics.contains(where: { $0.severity == .Error }) {
+            return made
+        }
+
+        return SyntaxFormatter.format(SyntaxNode(parsed.root))
+    }
+
+    /// The edits that turn a document's text into another, a run of lines
+    /// each.
+    static fn lineEdits(_ document: LspDocument, _ text: String) -> (span: TextSpan, newText: String)[] {
+        let old = LineDifference.lines(document.text)
+        let new = LineDifference.lines(text)
+        var starts = [0]
+        for line in old {
+            starts.append(starts[starts.count - 1] + line.utf8Count)
+        }
+
+        return LineDifference.between(old, new).map { run in
+            (span: TextSpan(from: starts[run.old.lowerBound], to: starts[run.old.upperBound]), newText: new[run.new].joined(separator: ""))
+        }
+    }
+
+    /// A plan as the editor's workspace edit: the changes of each file; the
+    /// files made and moved, in an order in which each edit is of a file as
+    /// it is then; and those to be confirmed marked so, where the client
+    /// takes that. A client that cannot make files is told so.
+    fn workspaceEdit(_ plan: EditPlan) throws(LspError) -> JsonValue {
+        let operates = !plan.created.isEmpty || (!plan.moved.isEmpty && !plan.movedAlready)
+        if operates && !resourceOperations {
+            throw LspError(LspError.requestFailed, "this editor does not let the language server make or move files")
+        }
+
+        let confirms = changeAnnotations && !plan.toConfirm.isEmpty
+        var steps: JsonValue[] = []
+        var changes: Member[] = []
+        for (path, content, like) in plan.created {
+            let uri = LspWorkspace.uriOf(path)
+            let whole = LanguageServer.finished(plan.text(made: content).text, like)
+            steps.append(object([member("kind", text("create")), member("uri", text(uri))]))
+            let start = LspPosition(0, 0)
+            steps.append(object([
+                member("textDocument", object([member("uri", text(uri)), member("version", null())])),
+                member("edits", array([object([member("range", Lsp.range(LspRange(start, start))), member("newText", text(whole))])])),
+            ]))
+        }
+
+        for (i, source) in plan.sources.enumerated() {
+            if !plan.changes[i].isEmpty {
+                let whole = LanguageServer.finished(plan.text(of: i).text, source)
+                var edits: JsonValue[] = []
+                for (span, newText) in LanguageServer.lineEdits(source, whole) {
+                    var edit = [member("range", Lsp.range(source.lines.rangeOf(span))), member("newText", text(newText))]
+                    if confirms && plan.toConfirm.contains(where: { $0.source == i && $0.span.start >= span.start && $0.span.end <= span.end }) {
+                        edit.append(member("annotationId", text("access")))
+                    }
+
+                    edits.append(object(edit))
+                }
+
+                if edits.isEmpty {
+                    continue
+                }
+
+                changes.append(member(source.uri, array(edits)))
+                let version = source.version.map { integer($0) } ?? null()
+                steps.append(object([member("textDocument", object([member("uri", text(source.uri)), member("version", version)])), member("edits", array(edits))]))
+            }
+
+            if let path = plan.moved[i], !plan.movedAlready {
+                steps.append(object([member("kind", text("rename")), member("oldUri", text(source.uri)), member("newUri", text(LspWorkspace.uriOf(path)))]))
+            }
+        }
+
+        if !operates && !confirms {
+            return object([member("changes", object(changes))])
+        }
+
+        var edit = [member("documentChanges", array(steps))]
+        if confirms {
+            edit.append(member("changeAnnotations", object([member("access", object([
+                member("label", text("Made public")), member("description", text("used from another module")), member("needsConfirmation", boolean(true)),
+            ]))])))
+        }
+
+        return object(edit)
+    }
+}
+
+extension PlannedText {
+    /// Whether a span was copied whole, from one place.
+    fn isOneRun(_ span: TextSpan) -> Bool {
+        guard let first = origin(span.start), let last = origin(span.end - 1) else {
+            return false
+        }
+
+        return first.source == last.source && last.offset - first.offset == span.length - 1 && !names.contains(where: { span.contains($0.start) })
+    }
+}
+
+extension ProjectLayout {
+    /// The layout once files have moved and come: a package that compiles
+    /// one as a dependency's compiles it where it is, and a new one where
+    /// it compiles the file it is like.
+    fn with(moved: Dictionary<String, String>, added: (path: String, like: String)[]) -> ProjectLayout {
+        let changed = projects.map { project in
+            var files: LanguageProjectFile[] = []
+            var differs = false
+            for file in project.dependencies {
+                let path = LspWorkspace.fullPath(file.path)
+                let to = moved[path]
+                files.append(to.map { file.at($0) } ?? file)
+                differs = differs || to != none
+                for (new, like) in added where like == path {
+                    files.append(file.at(new))
+                    differs = true
+                }
+            }
+
+            return differs ? project.with(dependencies: files) : project
+        }
+
+        return ProjectLayout(changed, targets, scratches: scratches)
+    }
+}

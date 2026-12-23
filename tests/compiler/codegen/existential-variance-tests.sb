@@ -1,0 +1,209 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// One existential of a protocol whose parameter is 'out' or 'in' as another
+// (docs/03 §3.4, #1399): the same value where the arguments are classes, and
+// one that converts what goes in and out where they are held in another way.
+//=== out-and-in-of-classes
+module Test
+open class Animal {
+    open fn name() -> String { return "animal" }
+}
+final class Dog: Animal {
+    override fn name() -> String { return "dog" }
+}
+protocol Producer<out T> { fn next() -> T? }
+protocol Consumer<in T> { fn accept(_ x: T) -> String }
+protocol Counter<out T>: Producer<T> { fn count() -> Int }
+struct Dogs: Counter<Dog> {
+    var many: Int
+    fn next() -> Dog? { return many == 0 ? none : Dog() }
+    fn count() -> Int { return many }
+}
+struct Anyone: Consumer<Animal> {
+    fn accept(_ x: Animal) -> String { return "took \(x.name())" }
+}
+
+fn first(_ p: any Producer<Animal>) -> String { return p.next()?.name() ?? "none" }
+fn asAnimals(_ p: any Counter<Dog>) -> any Producer<Animal> { return p }
+
+struct Holder { var held: any Producer<Animal> }
+
+@main
+fn main() {
+    let dogs: any Producer<Dog> = Dogs(many: 1)
+    let animals: any Producer<Animal> = dogs
+    print(first(animals))
+    print(first(dogs))
+    let counted: any Counter<Dog> = Dogs(many: 2)
+    print(first(asAnimals(counted)))
+    let wider: any Counter<Animal> = counted
+    print(wider.count())
+    print(first(Holder(held: dogs).held))
+    let several: (any Producer<Animal>)[] = [dogs, counted, Dogs(many: 0)]
+    for each in several { print(first(each)) }
+    let maybe: (any Producer<Dog>)? = dogs
+    let one: (any Producer<Animal>)? = maybe
+    print(one.map { first($0) } ?? "no producer")
+    print(animals is Dogs)
+
+    let anyone: any Consumer<Animal> = Anyone()
+    let ofDogs: any Consumer<Dog> = anyone
+    print(ofDogs.accept(Dog()))
+}
+//=== out-and-in-of-an-existential-and-what-conforms
+module Test
+protocol Pet { fn name() -> String }
+struct Cat: Pet {
+    var called: String
+    fn name() -> String { return called }
+}
+protocol Producer<out T> {
+    var latest: T { get }
+    fn next() -> T?
+}
+protocol Consumer<in T> { fn accept(_ x: T) -> String }
+struct Cats: Producer<Cat> {
+    var latest: Cat => Cat(called: "Tom")
+    fn next() -> Cat? { return Cat(called: "Felix") }
+}
+final class Shelter: Consumer<any Pet> {
+    var taken = 0
+    fn accept(_ x: any Pet) -> String {
+        taken += 1
+        return "\(taken): \(x.name())"
+    }
+}
+
+fn first(_ p: any Producer<any Pet>) -> String { return p.next()?.name() ?? "none" }
+
+@main
+fn main() {
+    let cats: any Producer<Cat> = Cats()
+    let pets: any Producer<any Pet> = cats
+    print(first(pets))
+    print(first(cats))
+    print(pets.latest.name())
+    let direct: any Producer<any Pet> = Cats()
+    print(first(direct))
+    let shelter: any Consumer<any Pet> = Shelter()
+    let ofCats: any Consumer<Cat> = shelter
+    print(ofCats.accept(Cat(called: "Tom")))
+    print(ofCats.accept(Cat(called: "Felix")))
+}
+//=== every-kind-of-requirement-and-the-value-behind-it
+module Test
+protocol Pet { fn name() -> String }
+struct Cat: Pet {
+    var called: String
+    fn name() -> String { return called }
+}
+open class Animal { open fn n() -> String { return "animal" } }
+final class Dog: Animal, Pet {
+    override fn n() -> String { return "dog" }
+    fn name() -> String { return "dogname" }
+}
+protocol Base<out T> { fn base() -> T }
+protocol Named { fn title() -> String }
+protocol Src<out T>: Base<T>, Named {
+    var latest: T { get }
+    mutating fn next() -> T?
+    fn wait() async -> T
+    fn tries(_ ok: Bool) throws -> T
+    subscript(i: Int) -> T { get }
+}
+enum Bad: Error { Wrong }
+struct Cats: Src<Cat> {
+    var n = 0
+    fn title() -> String { return "cats \(n)" }
+    fn base() -> Cat { return Cat(called: "base") }
+    var latest: Cat => Cat(called: "latest\(n)")
+    mutating fn next() -> Cat? { n += 1
+        return n > 2 ? none : Cat(called: "next\(n)") }
+    fn wait() async -> Cat { return Cat(called: "waited") }
+    fn tries(_ ok: Bool) throws -> Cat { if !ok { throw Bad.Wrong }
+        return Cat(called: "tried") }
+    subscript(i: Int) -> Cat { get { return Cat(called: "at\(i)") } }
+}
+final class Dogs: Base<Dog> { fn base() -> Dog { return Dog() } }
+protocol Sink<in T> { fn put(_ a: T, _ b: T?) -> Int }
+struct S: Sink<any Pet> { fn put(_ a: any Pet, _ b: (any Pet)?) -> Int { return a.name().count + (b?.name().count ?? 100) } }
+
+fn show<T: Named>(_ x: T) -> String { return "\(x.title()) \(x is Cats)" }
+
+@main
+fn main() async {
+    let c: any Src<Cat> = Cats()
+    var p: any Src<any Pet> = c
+    print(p.base().name())
+    print(p.next()!.name())
+    print(p.next()!.name())
+    print(p.next() == none)
+    print(p.latest.name())
+    print(p[4].name())
+    print((await p.wait()).name())
+    print((try? p.tries(true))?.name() ?? "threw")
+    print((try? p.tries(false))?.name() ?? "threw")
+    let titled: any Named = p
+    print(titled.title())
+    print(titled is Cats)
+    print(p is Cats)
+    if let cats = p as? Cats { print(cats.n) }
+    print(match p { case let cats as Cats => cats.title()
+        default => "other" })
+    print(show(p))
+    let b: any Base<any Pet> = p
+    print(b.base().name())
+    let b2: any Base<any Pet> = c
+    print(b2.base().name())
+    let d: any Base<Dog> = Dogs()
+    let a: any Base<Animal> = d
+    print(a.base().n())
+    let dp: any Base<any Pet> = d
+    print(dp.base().name())
+    let s: any Sink<any Pet> = S()
+    let sc: any Sink<Cat> = s
+    print(sc.put(Cat(called: "four"), none))
+    print(sc.put(Cat(called: "four"), Cat(called: "a")))
+    print(a is Dogs)
+    print(dp is Dogs)
+    print((dp as? Dogs)?.base().name() ?? "not one")
+    let direct: any Base<any Pet> = Dogs()
+    print(direct is Dogs)
+    let anything: any Any = dp
+    print(anything is Dogs)
+    print(type(of: dp).name)
+    print((any Base<Dog>).self.isSubtype(of: (any Base<Animal>).self))
+}
+//=== an-optional-of-a-converted-existential-is-asked-of-the-value-behind-it
+// #1386 with #1399: what the optional holds is a box of the existential it was made of.
+module Test
+protocol Pet { fn name() -> String }
+struct Cat: Pet { fn name() -> String { return "cat" } }
+protocol Producer<out T> { fn next() -> T? }
+struct Cats: Producer<Cat> { fn next() -> Cat? { return Cat() } }
+final class Shop: Producer<Cat> { fn next() -> Cat? { return Cat() } }
+
+fn asks<T>(_ x: any Any, _ type: T.Type) -> Bool { return x is T }
+fn held(_ p: any Producer<Cat>) -> any Any {
+    let pets: any Producer<any Pet> = p
+    let maybe: (any Producer<any Pet>)? = pets
+    return maybe
+}
+
+@main
+fn main() {
+    let cats = held(Cats())
+    print(cats is Cats)
+    print((cats as? Cats)?.next()?.name() ?? "not one")
+    print(asks(cats, Cats.self))
+    print(cats is Shop)
+    print(cats is AnyObject)
+    if case let c as Cats = cats { print(c.next()!.name()) }
+    let shop = held(Shop())
+    print(shop is Shop)
+    print((shop as? Shop)?.next()?.name() ?? "not one")
+    print(asks(shop, Shop.self))
+    print((shop as? AnyObject) != none)
+    print(asks(shop, Cats.self))
+}

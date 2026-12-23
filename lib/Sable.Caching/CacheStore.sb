@@ -43,11 +43,13 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     let words: Int
     var sketch: FrequencySketch? = none
 
-    // What is being made for a key by `getOrCreate`, which others wait for.
-    var flights: [Key: Promise<Value, any Error>] = [:]
+    // What is being made for a key by `getOrCreate`, which others wait for,
+    // until the key is set or removed: what is made then was made of what
+    // was there before, and is not kept.
+    var flights: [Key: CacheFlight<Value>] = [:]
 
     // The entries set with tokens (`expiresWhen`), once there are any: a
-    // word here until then.
+    // word here until then. A key is in it as long as its entry is.
     var triggers: CacheTriggers<Key>? = none
 
     // What left, to be told outside the lock, if anyone listens.
@@ -194,8 +196,10 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             return true
         }
 
+        // How long unread, which fits, rather than when it goes, which may
+        // not.
         let sliding = CacheStore.word(node, nodeSliding)
-        return sliding != .max && Int.atomicLoad(node + nodeTouched * 8, relaxed) + sliding <= now.totalNanoseconds
+        return sliding != .max && now.totalNanoseconds - Int.atomicLoad(node + nodeTouched * 8, relaxed) >= sliding
     }
 
     // The node read: its sliding expiration put off, and marked as read,
@@ -549,7 +553,7 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             }
         }
 
-        let deadline = options.expiresAfter.map { now + $0 } ?? Duration.max
+        let deadline = options.expiresAfter.map { now.saturatingAdd($0) } ?? Duration.max
         let sliding = options.sliding ?? Duration.max
         let made = makeNode(key, value, hash, size, deadline.totalNanoseconds, sliding.totalNanoseconds, now.totalNanoseconds)
         let (i, old, _) = probe(key, hash)
@@ -557,6 +561,8 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             if records {
                 note(key, CacheStore.valueOf(old), CacheStore.isExpired(old, now) ? .Expired : .Replaced)
             }
+
+            untrigger(key)
 
             // In the old one's place, and as lately used as a read makes it.
             let list = CacheStore.word(old, nodeList)
@@ -650,6 +656,10 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             note(CacheStore.keyOf(node), CacheStore.valueOf(node), reason)
         }
 
+        if triggers != none {
+            untrigger(CacheStore.keyOf(node))
+        }
+
         vacate(slotOf(node))
         retire(node)
         add(wordCount, -1)
@@ -735,25 +745,32 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
             return
         }
 
-        triggers.of.remove(key)
         let node = probe(key, key.hashValue).1
         if node != 0 {
             drop(node, .Expired)
         }
     }
 
-    // The key's setting by tokens forgotten: what of its tokens' handlers
-    // is to be undone.
-    mutating fn untrigger(_ key: Key) -> CancellationRegistration[] {
+    // The key's setting by tokens forgotten, as its entry leaves: its
+    // tokens' handlers are to be undone, outside the lock.
+    fn untrigger(_ key: Key) {
         guard let triggers = triggers else {
-            return []
+            return
         }
 
-        return triggers.of.remove(key)?.registrations ?? []
+        if let trigger = triggers.of.remove(key) {
+            triggers.undone.append(contentsOf: trigger.registrations)
+        }
     }
 
-    // The setting of the key by tokens, numbered: its stamp.
+    // The setting of the key by tokens, numbered: its stamp; 0 where the
+    // key was not let in, or was let go of at once, as there is no entry
+    // for them to take out.
     mutating fn trigger(_ key: Key) -> Int {
+        if probe(key, key.hashValue).1 == 0 {
+            return 0
+        }
+
         if triggers == none {
             triggers = CacheTriggers()
         }
@@ -781,23 +798,9 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         return true
     }
 
-    // Every setting by tokens forgotten: their handlers, to undo.
-    mutating fn untriggerAll() -> CancellationRegistration[] {
-        guard let triggers = triggers else {
-            return []
-        }
-
-        var all: CancellationRegistration[] = []
-        for (_, trigger) in triggers.of {
-            all.append(contentsOf: trigger.registrations)
-        }
-
-        triggers.of = [:]
-        return all
-    }
-
-    mutating fn remove(_ key: Key) -> Value? {
-        let node = probe(key, key.hashValue).1
+    // The key's entry taken out: its value, unless it had expired.
+    mutating fn remove(_ key: Key, _ now: Duration) -> Value? {
+        let node = find(key, now)
         if node == 0 {
             return none
         }
@@ -900,6 +903,30 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         for node in nodes() {
             drop(node, .Removed)
         }
+
+        if !flights.isEmpty {
+            flights = [:]
+        }
+    }
+
+    // What is being made for the key is not what it is to have any more:
+    // it is not kept, and who asks from now on does not wait for it.
+    mutating fn supersede(_ key: Key) {
+        if !flights.isEmpty {
+            flights.remove(key)
+        }
+    }
+
+    // Whether what the flight makes is still what the key is to have; the
+    // flight has landed.
+    mutating fn land(_ key: Key, _ flight: CacheFlight<Value>) -> Bool {
+        if flights[key] === flight {
+            flights.remove(key)
+            changed = true
+            return true
+        }
+
+        return false
     }
 
     // Everything it holds let go of, as its cache is: no reader is left.
@@ -1017,12 +1044,13 @@ fn aligned(_ offset: Int, _ alignment: Int) -> Int {
     return (offset + to - 1) / to * to
 }
 
-// An entry that left, and why.
 // A part's entries set with tokens: which setting of the key each was,
-// and what its tokens were told, to undo; and how many settings there
-// have been. Changed only under the part's lock.
+// and what its tokens were told, to undo; what is to be undone of those
+// that left; and how many settings there have been. Changed only under the
+// part's lock.
 final class CacheTriggers<Key: Hashable & Sendable> {
     var of: [Key: CacheTrigger] = [:]
+    var undone: CancellationRegistration[] = []
     var stamps: Int = 0
 
     init() { }
@@ -1034,10 +1062,20 @@ struct CacheTrigger {
     var registrations: CancellationRegistration[]
 }
 
+// An entry that left, and why.
 struct Evicted<Key, Value> {
     let key: Key
     let value: Value
     let reason: EvictionReason
+}
+
+// What is to be done, once the lock is let go of, of what left: the
+// entries told of, and their tokens' handlers undone.
+struct CacheLeft<Key, Value> {
+    var gone: Evicted<Key, Value>[] = []
+    var undone: CancellationRegistration[] = []
+
+    init() { }
 }
 
 extension CacheStore {
@@ -1049,14 +1087,21 @@ extension CacheStore {
     }
 
     // What has left since it was last asked.
-    mutating fn taken() -> Evicted<Key, Value>[] {
-        if gone.isEmpty {
-            return []
+    mutating fn taken() -> CacheLeft<Key, Value> {
+        var left = CacheLeft<Key, Value>()
+        if !gone.isEmpty {
+            left.gone = gone
+            gone = []
         }
 
-        let all = gone
-        gone = []
-        return all
+        if let triggers = triggers {
+            if !triggers.undone.isEmpty {
+                left.undone = triggers.undone
+                triggers.undone = []
+            }
+        }
+
+        return left
     }
 }
 

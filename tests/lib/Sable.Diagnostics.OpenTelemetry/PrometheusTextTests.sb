@@ -16,7 +16,13 @@ fn data(_ name: String, _ kind: InstrumentKind, _ value: MetricValue, unit: Stri
 
 @test(arguments: [
     ("a.b", "s", "a_b_seconds"), ("size", "By", "size_bytes"), ("x_seconds", "s", "x_seconds"), ("9lives", "", "_9lives"),
-    ("used", "1", "used_ratio"), ("odd", "kg/m", "odd_kg_m"), ("items", "{item}", "items"),
+    ("used", "1", "used_ratio"), ("odd", "kg.m", "odd_kg_m"), ("items", "{item}", "items"),
+    // A unit over another is "_per_" by the names of both (#1496).
+    ("speed", "By/s", "speed_bytes_per_second"), ("speed", "m/s", "speed_meters_per_second"), ("rate", "{request}/s", "rate_per_second"),
+    ("rate", "1/min", "rate_per_minute"), ("odd", "kg/x", "odd_kg_per_x"), ("size", "By/{op}", "size_bytes"), ("speed_bytes_per_second", "By/s", "speed_bytes_per_second"),
+    ("size", "By{file}", "size_bytes"), ("disk", "GiBy", "disk_gibibytes"),
+    // Runs of '_' are one, by the same specification.
+    ("a..b", "", "a_b"), ("é", "", "_"), ("a:b", "", "a:b"),
 ])
 fn aNameIsPrometheuss(_ name: String, _ unit: String, _ expected: String) {
     expect(PrometheusText.name(name, unit) == expected)
@@ -27,31 +33,31 @@ fn aGaugeAndAnUpDownCounterAreGauges() {
     let text = PrometheusText.format([
         data("temp", .Gauge, .Gauge(21.5), unit: "Cel"), data("queue", .UpDownCounter, .Sum(-3.0), isInteger: true, attributes: [KeyValue("q", "a\"b\\c\nd")]),
     ])
-    expect(text == "# TYPE temp_celsius gauge\ntemp_celsius 21.5\n# TYPE queue gauge\nqueue{q=\"a\\\"b\\\\c\\nd\"} -3\n", text)
+    expect(text == "# TYPE temp_celsius gauge\ntemp_celsius{otel_scope_name=\"m\"} 21.5\n# TYPE queue gauge\nqueue{q=\"a\\\"b\\\\c\\nd\",otel_scope_name=\"m\"} -3\n", text)
 }
 
 @test
 fn aHistogramsBucketsAreCumulative() {
     let h = HistogramData { count: 3, sum: 0.75, min: 0.1, max: 0.5, boundaries: [0.25, 1.0], counts: [1, 2, 0] }
     let text = PrometheusText.format([data("latency", .Histogram, .Histogram(h), unit: "s", description: "How long.\nReally.")])
-    expect(text == "# HELP latency_seconds How long.\\nReally.\n# TYPE latency_seconds histogram\nlatency_seconds_bucket{le=\"0.25\"} 1\nlatency_seconds_bucket{le=\"1\"} 3\nlatency_seconds_bucket{le=\"+Inf\"} 3\nlatency_seconds_sum 0.75\nlatency_seconds_count 3\n", text)
+    expect(text == "# HELP latency_seconds How long.\\nReally.\n# TYPE latency_seconds histogram\nlatency_seconds_bucket{otel_scope_name=\"m\",le=\"0.25\"} 1\nlatency_seconds_bucket{otel_scope_name=\"m\",le=\"1\"} 3\nlatency_seconds_bucket{otel_scope_name=\"m\",le=\"+Inf\"} 3\nlatency_seconds_sum{otel_scope_name=\"m\"} 0.75\nlatency_seconds_count{otel_scope_name=\"m\"} 3\n", text)
 }
 
 @test
 fn anExponentialHistogramsBucketsAreAtItsBounds() {
     let h = ExponentialHistogramData { count: 4, sum: 5.0, min: 0.0, max: 3.0, scale: 0, zeroCount: 1, offset: 0, counts: [2, 1] }
     let text = PrometheusText.format([data("x", .Histogram, .ExponentialHistogram(h))])
-    expect(text == "# TYPE x histogram\nx_bucket{le=\"0\"} 1\nx_bucket{le=\"2\"} 3\nx_bucket{le=\"4\"} 4\nx_bucket{le=\"+Inf\"} 4\nx_sum 5\nx_count 4\n", text)
+    expect(text == "# TYPE x histogram\nx_bucket{otel_scope_name=\"m\",le=\"0\"} 1\nx_bucket{otel_scope_name=\"m\",le=\"2\"} 3\nx_bucket{otel_scope_name=\"m\",le=\"4\"} 4\nx_bucket{otel_scope_name=\"m\",le=\"+Inf\"} 4\nx_sum{otel_scope_name=\"m\"} 5\nx_count{otel_scope_name=\"m\"} 4\n", text)
     let fine = ExponentialHistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, scale: 1, zeroCount: 0, offset: 1, counts: [1] }
-    expect(PrometheusText.format([data("y", .Histogram, .ExponentialHistogram(fine))]).contains("y_bucket{le=\"2\"} 1"))
+    expect(PrometheusText.format([data("y", .Histogram, .ExponentialHistogram(fine))]).contains("y_bucket{otel_scope_name=\"m\",le=\"2\"} 1"))
     let coarse = ExponentialHistogramData { count: 1, sum: 1.0, min: 1.0, max: 1.0, scale: -1, zeroCount: 0, offset: 0, counts: [1] }
-    expect(PrometheusText.format([data("z", .Histogram, .ExponentialHistogram(coarse))]).contains("z_bucket{le=\"4\"} 1"))
+    expect(PrometheusText.format([data("z", .Histogram, .ExponentialHistogram(coarse))]).contains("z_bucket{otel_scope_name=\"m\",le=\"4\"} 1"))
 }
 
 @test
 fn openMetricsNamesTheFamilyAndEnds() {
     let text = PrometheusText.format([data("requests", .Counter, .Sum(2.0), unit: "s", isInteger: true)], openMetrics: true)
-    expect(text == "# TYPE requests_seconds counter\n# UNIT requests_seconds seconds\nrequests_seconds_total 2\n# EOF\n", text)
+    expect(text == "# TYPE requests_seconds counter\n# UNIT requests_seconds seconds\nrequests_seconds_total{otel_scope_name=\"m\"} 2\n# EOF\n", text)
     expect(PrometheusText.contentType(openMetrics: true).hasPrefix("application/openmetrics-text"))
     expect(PrometheusText.contentType().hasPrefix("text/plain; version=0.0.4"))
 }
@@ -59,5 +65,85 @@ fn openMetricsNamesTheFamilyAndEnds() {
 @test
 fn aLargeNumberIsWrittenAsANumber() {
     let text = PrometheusText.format([data("big", .Gauge, .Gauge(1e20))])
-    expect(text.contains("big 1"), text)
+    expect(text.contains("big{otel_scope_name=\"m\"} 1"), text)
+}
+
+// "_total" is written once, after the unit: the specification's "if the
+// name lacks one" (#1496).
+@test(arguments: [
+    ("requests", "", "requests_total"), ("requests_total", "", "requests_total"), ("requests.total", "By", "requests_bytes_total"),
+    ("sent_bytes_total", "By", "sent_bytes_total"), ("total", "", "total_total"),
+])
+fn aCountersTotalIsWrittenOnce(_ name: String, _ unit: String, _ expected: String) {
+    let text = PrometheusText.format([data(name, .Counter, .Sum(1.0), unit: unit, isInteger: true)])
+    expect(text == "# TYPE \(expected) counter\n\(expected){otel_scope_name=\"m\"} 1\n", text)
+    let open = PrometheusText.format([data(name, .ObservableCounter, .Sum(1.0), unit: unit, isInteger: true)], openMetrics: true)
+    let family = expected.slice(from: 0, to: expected.count - 6)
+    expect(open.hasPrefix("# TYPE \(family) counter\n") && open.contains("\n\(expected){otel_scope_name=\"m\"} 1\n"), open)
+}
+
+// Metric attributes: keys that become one label have their values joined by
+// ';' in the order of the original keys, and a label's name has letters,
+// digits and '_' alone, no ':' (the exposition format; #1495).
+@test
+fn keysThatBecomeOneLabelAreJoined() {
+    let text = PrometheusText.format([data("jobs", .Counter, .Sum(3.0), isInteger: true, attributes: [
+        KeyValue("http_method", "b"), KeyValue("aws:region", "eu"), KeyValue("http.method", "a\"c"), KeyValue("otel.scope.name", "mine"), KeyValue("9", 1),
+    ])])
+    expect(text == "# TYPE jobs_total counter\njobs_total{http_method=\"a\\\"c;b\",aws_region=\"eu\",otel_scope_name=\"mine;m\",_9=\"1\"} 3\n", text)
+}
+
+// 'le' is a bucket's own label: an attribute's of the name is renamed, as
+// Prometheus renames a clashing one, on every sample of a histogram, and
+// kept on another metric (#1495).
+@test
+fn anAttributeNamedLeIsNotABucketsBound() {
+    let h = HistogramData { count: 1, sum: 0.5, min: 0.5, max: 0.5, boundaries: [1.0], counts: [1, 0] }
+    let text = PrometheusText.format([data("x", .Histogram, .Histogram(h), attributes: [KeyValue("le", "a")]), data("y", .Gauge, .Gauge(1.0), attributes: [KeyValue("le", "a")])])
+    let labels = "exported_le=\"a\",otel_scope_name=\"m\""
+    expect(text == "# TYPE x histogram\nx_bucket{\(labels),le=\"1\"} 1\nx_bucket{\(labels),le=\"+Inf\"} 1\nx_sum{\(labels)} 0.5\nx_count{\(labels)} 1\n"
+        + "# TYPE y gauge\ny{le=\"a\",otel_scope_name=\"m\"} 1\n", text)
+}
+
+fn metric(_ meter: String, _ version: String, _ name: String, _ kind: InstrumentKind, _ value: MetricValue, description: String = "") -> MetricData {
+    return MetricData {
+        meter: meter, meterVersion: version, name: name, unit: "", description: description, kind: kind, isInteger: true,
+        points: [MetricPoint { attributes: [], value: value }], time: 0,
+    }
+}
+
+// One TYPE line for a name in a scrape (the exposition format): the
+// metrics of every meter are under it, the meters told apart by the scope's
+// labels, and the first description kept (the specification; #1495).
+@test
+fn aFamilyIsWrittenOnceForAllMeters() {
+    let metrics = [
+        metric("m1", "", "requests", .Counter, .Sum(1.0)), metric("m1", "", "queue", .Gauge, .Gauge(5.0)),
+        metric("m2", "1.2", "requests", .Counter, .Sum(2.0), description: "Served."), metric("m3", "", "requests_total", .Counter, .Sum(3.0), description: "Other."),
+    ]
+    let samples = "requests_total{otel_scope_name=\"m1\"} 1\nrequests_total{otel_scope_name=\"m2\",otel_scope_version=\"1.2\"} 2\nrequests_total{otel_scope_name=\"m3\"} 3\n"
+    let queue = "# TYPE queue gauge\nqueue{otel_scope_name=\"m1\"} 5\n"
+    let text = PrometheusText.format(metrics)
+    expect(text == "# HELP requests_total Served.\n# TYPE requests_total counter\n" + samples + queue, text)
+    let open = PrometheusText.format(metrics, openMetrics: true)
+    expect(open == "# HELP requests Served.\n# TYPE requests counter\n" + samples + queue + "# EOF\n", open)
+}
+
+// A metric whose type conflicts with its family's is dropped (the
+// specification), as is a second sample of the same labels: either makes a
+// scrape no exposition at all.
+@test
+fn whatWouldConflictIsLeftOut() {
+    let text = PrometheusText.format([
+        metric("m", "", "a.b", .Gauge, .Gauge(1.0)), metric("n", "", "a_b", .Counter, .Sum(2.0)), metric("n", "", "a.b", .Histogram, .Sum(3.0)),
+        metric("m", "", "a_b", .Gauge, .Gauge(4.0)),
+    ])
+    expect(text == "# TYPE a_b gauge\na_b{otel_scope_name=\"m\"} 1\n# TYPE a_b_total counter\na_b_total{otel_scope_name=\"n\"} 2\n", text)
+    // In OpenMetrics a counter's family is its name without "_total".
+    let open = PrometheusText.format([
+        metric("m", "", "hits", .Counter, .Sum(1.0)), metric("m", "", "hits", .Gauge, .Gauge(2.0)), metric("m", "", "hits_total", .Gauge, .Gauge(3.0)),
+    ], openMetrics: true)
+    expect(open == "# TYPE hits counter\nhits_total{otel_scope_name=\"m\"} 1\n# EOF\n", open)
+    let late = PrometheusText.format([metric("m", "", "hits", .Gauge, .Gauge(2.0)), metric("m", "", "hits", .Counter, .Sum(1.0))], openMetrics: true)
+    expect(late == "# TYPE hits gauge\nhits{otel_scope_name=\"m\"} 2\n# EOF\n", late)
 }

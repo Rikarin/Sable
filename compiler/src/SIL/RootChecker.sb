@@ -47,6 +47,12 @@ union Anchor: Hashable {
     /// does.
     Captures
 
+    /// What a parameter refers to, or its own storage, as a closure made
+    /// here holds it: such a closure ends with the call ('checkTaken').
+    /// Which address a closure has captured cannot be told of it by whoever
+    /// is given it, so its caller could not hold it to where that is.
+    Taken(Int)
+
     operator == (lhs: Anchor, rhs: Anchor) -> Bool {
         if case .Local(let left) = lhs, case .Local(let right) = rhs {
             return left === right
@@ -68,6 +74,10 @@ union Anchor: Hashable {
             return true
         }
 
+        if case .Taken(let left) = lhs, case .Taken(let right) = rhs {
+            return left == right
+        }
+
         return false
     }
 
@@ -84,6 +94,9 @@ union Anchor: Hashable {
             hasher.combine(3)
             hasher.combine(value.serial)
             hasher.combine(description)
+        } else if case .Taken(let index) = self {
+            hasher.combine(5)
+            hasher.combine(index)
         } else {
             hasher.combine(4)
         }
@@ -126,6 +139,27 @@ union Anchor: Hashable {
             }
 
             return false
+        }
+    }
+
+    var isTaken: Bool {
+        get {
+            if case .Taken(_) = self {
+                return true
+            }
+
+            return false
+        }
+    }
+
+    /// The parameter a closure's reference is rooted in; any other anchor itself.
+    var root: Anchor {
+        get {
+            if case .Taken(let index) = self {
+                return .Parameter(index)
+            }
+
+            return self
         }
     }
 }
@@ -1006,7 +1040,7 @@ public struct RootChecker {
                 var summary = Set<Int>()
                 for returned in RootChecker.returned(function) {
                     for anchor in anchors[returned.value] ?? Set() {
-                        if case .Parameter(let index) = anchor {
+                        if case .Parameter(let index) = anchor.root {
                             summary.insert(index)
                         } else if anchor.isCaptures, let index = context {
                             // A closure's body that gives back a reference into
@@ -1226,7 +1260,7 @@ public struct RootChecker {
                                     continue
                                 }
 
-                                if case .Parameter(let passed) = anchor, caller.displayName != none {
+                                if case .Parameter(let passed) = anchor.root, caller.displayName != none {
                                     turns.append((function: caller, index: passed))
                                     continue
                                 }
@@ -1368,6 +1402,8 @@ public struct RootChecker {
         let contents = walked.contents
         RootChecker.checkReturns(function, anchors, source, diagnostics)
         RootChecker.checkGenericResults(function, localResults, source, diagnostics)
+        RootChecker.checkTaken(function, anchors, source, diagnostics)
+        RootChecker.checkHidden(function, anchors, source, diagnostics)
         RootChecker.checkEscapingClosures(function, anchors, contents, found.escapes, source, diagnostics)
         let kept = RootChecker.checkStores(function, anchors, contents, stores, source, diagnostics)
 
@@ -1672,6 +1708,11 @@ public struct RootChecker {
             if let captured = instruction as? StoreInst, let capturedAt = captured.address as? RefElementAddrInst, let context = contexts.of(capturedAt.reference),
                 regionCaptures || captured.value.type != .regionType {
                 var more = of(captured.value)
+                // A closure captured holds what it holds; a reference, what it was given.
+                if RootChecker.holdsReference(captured.value.type, closures: false) {
+                    more = more.map(RootChecker.taken)
+                }
+
                 if let inner = contexts.of(captured.value) {
                     more.append(contentsOf: of(inner))
                 }
@@ -2192,6 +2233,15 @@ public struct RootChecker {
         return false
     }
 
+    /// An anchor of a reference, once a closure has captured it.
+    static fn taken(_ anchor: Anchor) -> Anchor {
+        if case .Parameter(let index) = anchor {
+            return .Taken(index)
+        }
+
+        return anchor
+    }
+
     /// Whether a store is into a variable's own storage, whose anchors follow what is stored, rather than memory that outlives the function.
     static fn intoVariable(_ store: StoreInst, _ contexts: ContextSet) -> Bool {
         if store.address is AllocStackInst {
@@ -2549,7 +2599,7 @@ public struct RootChecker {
                             break
                         }
 
-                        if case .Parameter(let index) = anchor {
+                        if case .Parameter(let index) = anchor.root {
                             root = "parameter '\(RootChecker.parameterName(function, index))'"
                             break
                         }
@@ -2771,6 +2821,7 @@ public struct RootChecker {
         match anchor {
             case .Local(let slot)           => return RootChecker.describe(slot, function)
             case .Parameter(let index)      => return "parameter '\(RootChecker.parameterName(function, index))'"
+            case .Taken(let index)          => return "parameter '\(RootChecker.parameterName(function, index))'"
             case .Captures                  => return "what the closure captured"
             case .Value(_, let description) => return description
             case .Heap                      => return "the heap"
@@ -2795,6 +2846,95 @@ public struct RootChecker {
                 "cannot return a reference rooted in \(root)\(instance): it dies when the function returns. To fix it: \(RootChecker.fix(root))"
             )
         }
+    }
+
+    /// A closure that has captured a reference the function was given does
+    /// not leave the call: not given back, nor put where a result is given.
+    /// Whoever holds it then cannot tell that it refers to anything, so
+    /// nothing would hold it to where that is; what it is put in otherwise,
+    /// 'checkStores' and 'checkEscapingClosures' refuse.
+    static fn checkTaken(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        fn check(_ value: SilValue, _ at: SilInstruction) {
+            guard let anchor = (anchors[value] ?? Set()).first(where: { $0.isTaken }) else {
+                return
+            }
+
+            var instance = ""
+            if let name = function.displayName {
+                instance = " (as \(SilFunction.shown(name)))"
+            }
+
+            RootChecker.reportTaken(at, "return", anchor, instance, function, source, diagnostics)
+        }
+
+        for returned in RootChecker.returned(function) {
+            check(returned.value, returned.at)
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, RootChecker.isResult(anchors[store.address] ?? Set(), function) {
+                    check(store.value, store)
+                }
+            }
+        }
+    }
+
+    /// A value that holds a reference is not put in an existential, whatever
+    /// the reference is to, nor given to code compiled once for any type: a
+    /// requirement that changes such a value may leave a reference to what
+    /// it was given in it, and neither says so to who calls it.
+    static fn checkHidden(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        fn report(_ at: SilInstruction, _ type: SilType, _ into: String) {
+            diagnostics.error(
+                .ERR_ReferenceOutlivesRoot,
+                RootChecker.spanOf(at, source),
+                "cannot \(into): a '\(TypeMetadata.displayName(type))' holds a reference, and nothing there says what it is rooted in. "
+                + "To fix it: hold a copy of the value instead of a reference to it"
+            )
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, let field = store.address as? RefElementAddrInst, let box = field.reference as? AllocRefInst,
+                    box.classType.name.hasPrefix("any$box$of$"), RootChecker.holdsReference(store.value.type, closures: false) {
+                    // One that does not outlive the call is refused as it is stored.
+                    if !(anchors[store.value] ?? Set()).contains(where: { $0.isLocal || $0.root.isParameter }) {
+                        report(store, store.value.type, "make an existential of this value")
+                    }
+
+                    continue
+                }
+
+                var callee: SilValue? = none
+                if let apply = instruction as? ApplyInst {
+                    callee = apply.callee
+                } else if let tryApply = instruction as? TryApplyInst {
+                    callee = tryApply.callee
+                }
+
+                guard let type = callee?.type as? FunctionType, type.parameters.contains(where: { SilType.mentionsOpaque($0) }) else {
+                    continue
+                }
+
+                for operand in instruction.operands {
+                    if let given = operand as? MetadataInst, RootChecker.holdsReference(given.described, closures: false) {
+                        report(instruction, given.described, "give this value to code that is compiled once for any type")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    static fn reportTaken(_ at: SilInstruction, _ what: String, _ anchor: Anchor, _ into: String, _ function: SilFunction, _ source: SourceLines,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        diagnostics.error(
+            .ERR_ReferenceOutlivesRoot,
+            RootChecker.spanOf(at, source),
+            "cannot \(what) a closure that captured a reference rooted in \(RootChecker.describe(anchor, function))\(into): it may be called when what it refers to is gone. "
+            + "To fix it: capture a copy of the value instead of the reference (r.toOwned())"
+        )
     }
 
     /// The local, region or temporary a value may be rooted in, which dies with the function, described.
@@ -2922,13 +3062,18 @@ public struct RootChecker {
         // What a closure captures is held to where the closure goes, not to the heap its context is in.
         let contexts = RootChecker.contexts(function)
         fn report(_ at: SilInstruction, _ anchor: Anchor, _ destination: Set<Anchor>, _ into: String, _ through: String) {
-            if case .Parameter(let index) = anchor, function.displayName != none, destination.contains(.Heap) {
+            if case .Parameter(let index) = anchor.root, function.displayName != none, destination.contains(.Heap) {
                 for (i, block) in function.blocks.enumerated() {
                     if let place = block.instructions.firstIndex(where: { $0 === at }) {
                         kept.append(KeptArgument(index: index, block: i, instruction: place, into: into))
                         return
                     }
                 }
+            }
+
+            if anchor.isTaken {
+                RootChecker.reportTaken(at, "store", anchor, " into \(into)\(through)", function, source, diagnostics)
+                return
             }
 
             RootChecker.reportStore(at, RootChecker.describe(anchor, function), into, through, source, diagnostics)
@@ -3259,8 +3404,8 @@ public struct RootChecker {
         fn regionsOf(_ value: SilValue) -> Anchor[] {
             var all: Anchor[] = []
             for anchor in anchors[value] ?? Set() {
-                if anchor.isLocal || anchor.isParameter {
-                    all.append(anchor)
+                if anchor.isLocal || anchor.root.isParameter {
+                    all.append(anchor.root)
                 }
             }
 
@@ -3414,8 +3559,8 @@ public struct RootChecker {
                             var under: Anchor[] = []
                             if isClosure {
                                 for anchor in resetAnchors[operand] ?? Set() {
-                                    if anchor.isLocal || anchor.isParameter {
-                                        under.append(anchor)
+                                    if anchor.isLocal || anchor.root.isParameter {
+                                        under.append(anchor.root)
                                     }
                                 }
                             } else {
@@ -4243,7 +4388,7 @@ public struct RootChecker {
         if let builtin = instruction as? BuiltinInst {
             match builtin.name {
                 case "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_element_ref", "array_slice", "array_slice_borrowed", "array_shares", "array_capacity",
-                    "access_check_read", "access_begin_read", "access_end", "address_to_int", "opaque_borrow_as", "simd_load" => return false
+                    "access_check_read", "access_begin_read", "access_end", HeldStorage.hold, HeldStorage.putBack, HeldStorage.holdWhole, HeldStorage.putBackWhole, "address_to_int", "opaque_borrow_as", "simd_load" => return false
                 default => return !builtin.name.hasPrefix("bytes_load_")
             }
         }
@@ -4456,7 +4601,7 @@ public struct RootChecker {
                 // it, and of the root by its other arguments too.
                 let given = used.contains(instruction) && (instruction is ApplyInst || instruction is TryApplyInst)
                 if !given && (!ahead[j + 1] || used.contains(instruction)) || instruction is DeallocStackInst || instruction is DestroyAddrInst
-                    || RootChecker.isBuiltin(instruction, "access_end") {
+                    || RootChecker.isBuiltin(instruction, "access_end") || RootChecker.isBuiltin(instruction, HeldStorage.putBack) || RootChecker.isBuiltin(instruction, HeldStorage.putBackWhole) {
                     continue
                 }
 

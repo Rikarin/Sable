@@ -1,0 +1,391 @@
+module OcspTests
+
+// OCSP (Sable.Crypto.X509): OpenSSL's requests and answers
+// (tools/conformance/pkcs12/make.py made the files of ocsp/) read and
+// checked, the library's checked by OpenSSL where it is there, who may sign
+// for an issuer, and when an answer holds. Run with
+// tools/stdlib-coverage.sh Sable.Crypto.X509.
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Process
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let directory: String = "tests/lib/Sable.Crypto.X509/ocsp"
+let made: UtcDateTime = UtcDateTime.of(year: 2026, month: 6, day: 1, hour: 0, minute: 0, second: 0)!
+
+fn bytes(_ name: String) -> U8[] {
+    return try! File.readBytes("\(directory)/\(name)")
+}
+
+fn certificate(_ name: String) -> Certificate {
+    return try! .parse(pem: try! File.read("\(directory)/\(name).crt"))
+}
+
+/// An authority, and what it issues.
+struct Authority {
+    let certificate: Certificate
+    let key: PrivateKey
+
+    init(_ name: String = "Root", _ key: PrivateKey = EcdsaPrivateKey<P256>.generate().anyKey) {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: name), isAuthority: true)
+        builder.notBefore = made.adding(.days(-30))
+        builder.notAfter = made.adding(.days(300))
+        self.key = key
+        certificate = try! builder.selfSigned(with: key)
+    }
+
+    fn issued(_ name: String, to key: PublicKey = Ed25519PrivateKey.generate().publicKey.anyKey, purposes: KeyPurpose[] = [], _ change: (inout CertificateBuilder) -> () = { _ in }) -> Certificate {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: name))
+        builder.notBefore = made.adding(.days(-1))
+        builder.notAfter = made.adding(.days(90))
+        builder.purposes = purposes
+        change(&builder)
+        return try! builder.issued(to: key, by: certificate, signingKey: self.key)
+    }
+
+    fn answer(_ certificate: Certificate, _ status: OcspStatus = .Good, from: UtcDateTime = made, until: UtcDateTime? = made.adding(.hours(12)), hash: HashAlgorithm = .Sha1) -> OcspAnswer {
+        return OcspAnswer(try! OcspCertificateId(certificate, issuer: self.certificate, hash: hash), status, thisUpdate: from, nextUpdate: until)
+    }
+
+    fn response(_ answers: OcspAnswer[], nonce: U8[]? = none) -> OcspResponse {
+        return try! .issue(answers, by: certificate, signingKey: key, at: made, nonce: nonce)
+    }
+}
+
+/// What the check throws; none where it does not.
+fn problem(_ response: OcspResponse, _ certificate: Certificate, _ issuer: Certificate, at time: UtcDateTime = made, nonce: U8[]? = none) -> CertificateError? {
+    do {
+        try response.check(certificate, issuer: issuer, at: time, nonce: nonce)
+        return none
+    } catch {
+        return error
+    }
+}
+
+@test
+fn openSslsRequestsAreRead() throws {
+    let (root, good) = (certificate("root"), certificate("good"))
+    let request = try OcspRequest.parse(der: bytes("request.der"))
+    expect(request.der == bytes("request.der") && request.nonce != none)
+    expect(request.certificates == [try OcspCertificateId(good, issuer: root)])
+    let all = try OcspRequest.parse(der: bytes("request-all.der"))
+    expect(all.der == bytes("request-all.der") && all.nonce == none && all.certificates.count == 3)
+    expect(all.certificates[0] == (try OcspCertificateId(good, issuer: root, hash: .Sha256)))
+    expect(all.certificates[1].isOf(certificate("revoked"), issuer: root) && !all.certificates[1].isOf(good, issuer: root))
+    expect(!all.certificates[0].isOf(good, issuer: good))
+}
+
+@test
+fn openSslsAnswersAreChecked() throws {
+    let (root, good) = (certificate("root"), certificate("good"))
+    let request = try OcspRequest.parse(der: bytes("request.der"))
+    let response = try OcspResponse.parse(der: bytes("response.der"))
+    let time = response.producedAt
+    expect(response.responder == .Name(DistinguishedName(commonName: "Sable Test OCSP")) && response.certificates.count == 1)
+    expect(try response.check(good, issuer: root, at: time, nonce: request.nonce).status == .Good)
+    expect(response.answers[0].nextUpdate == time.adding(.days(7)))
+
+    let all = try OcspResponse.parse(der: bytes("response-all.der"))
+    guard case .KeyHash(let hash) = all.responder else {
+        expect(false, "a responder named by its key")
+        return
+    }
+
+    expect(hash.count == 20 && all.nonce == none && all.answers.count == 3)
+    let at = all.producedAt
+    expect(problem(all, good, root, at: at) == none)
+    expect(problem(all, certificate("revoked"), root, at: at) == .Revoked(subject: "CN=Sable Test EC"))
+    expect(all.answers[1].status == .Revoked(at: UtcDateTime.of(year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0)!, reason: .KeyCompromise))
+    expect(problem(all, certificate("unknown"), root, at: at) == .RevocationUnknown(reason: "the OCSP responder does not know CN=Sable Test EC"))
+    expect(problem(all, good, root, at: at, nonce: [1]) == .Invalid(reason: "the OCSP response for CN=Sable Test EC is not of the request's nonce"))
+
+    let own = try OcspResponse.parse(der: bytes("response-root.der"))
+    expect(own.certificates.isEmpty && problem(own, good, root, at: own.producedAt, nonce: request.nonce) == none)
+    expect(problem(own, certificate("revoked"), root, at: own.producedAt) == .RevocationUnknown(reason: "the OCSP response says nothing of CN=Sable Test EC"))
+}
+
+@test
+fn openSslTakesWhatIsMadeHere() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let place = try Temp.directory()
+    // OpenSSL asks by the system's clock.
+    let now = UtcDateTime.now()
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    let responderKey = Ed25519PrivateKey.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Responder"))
+    builder.purposes = [.ocspSigning]
+    let responder = try builder.issued(to: responderKey.publicKey, by: root, signingKey: key)
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: responderKey.publicKey, by: root, signingKey: key)
+    let request = try OcspRequest(for: leaf, issuer: root)
+    let answer = OcspAnswer(request.certificates[0], .Revoked(at: now, reason: .Superseded), thisUpdate: now, nextUpdate: now.adding(.hours(1)))
+    let response = try OcspResponse.issue([answer], by: responder, signingKey: responderKey, at: now, nonce: request.nonce)
+    try File.write("\(place.path)/root.pem", root.pem)
+    try File.write("\(place.path)/leaf.pem", leaf.pem)
+    try File.writeBytes("\(place.path)/request.der", request.der)
+    try File.writeBytes("\(place.path)/response.der", response.der)
+    // Once as the answer to the request, whose nonce it must have, and once
+    // as an answer for the certificate.
+    var asking = ["ocsp", "-respin", "\(place.path)/response.der", "-CAfile", "\(place.path)/root.pem", "-issuer", "\(place.path)/root.pem"]
+    var telling = asking
+    asking.append(contentsOf: ["-reqin", "\(place.path)/request.der", "-text"])
+    telling.append(contentsOf: ["-cert", "\(place.path)/leaf.pem", "-no_nonce"])
+    let (asked, told) = (try Process.run("openssl", asking), try Process.run("openssl", telling))
+    let text = asked.output + asked.errors + told.output + told.errors
+    for part in ["Response verify OK", "leaf.pem: revoked", "Reason: superseded", "OCSP Nonce"] {
+        expect(text.contains(part), "\(part) in \(text)")
+    }
+
+    expect(!text.contains("Nonce Verify error"), "\(text)")
+    expect(!text.contains("WARNING"), "\(text)")
+}
+
+@test
+fn anAnswerHoldsWithinItsTimes() {
+    let root = Authority()
+    let leaf = root.issued("Leaf")
+    let response = root.response([root.answer(leaf)])
+    let (early, late) = (
+        CertificateError.Invalid(reason: "the OCSP answer for CN=Leaf does not hold yet"), CertificateError.Invalid(reason: "the OCSP answer for CN=Leaf is out of date")
+    )
+    // Five minutes for clocks that differ.
+    expect(problem(response, leaf, root.certificate, at: made.adding(.seconds(-300))) == none)
+    expect(problem(response, leaf, root.certificate, at: made.adding(.seconds(-301))) == early)
+    expect(problem(response, leaf, root.certificate, at: made.adding(.hours(12))) == none)
+    expect(problem(response, leaf, root.certificate, at: made.adding(.hours(12)).adding(.seconds(1))) == late)
+
+    // One that does not say until when: a day.
+    let open = root.response([root.answer(leaf, until: none)])
+    expect(problem(open, leaf, root.certificate, at: made.adding(.days(1))) == none)
+    expect(problem(open, leaf, root.certificate, at: made.adding(.days(1)).adding(.seconds(1))) == late)
+
+    // What is revoked stays so, but for a hold.
+    let old = made.adding(.days(80))
+    let revoked = root.response([root.answer(leaf, .Revoked(at: made, reason: none))])
+    expect(problem(revoked, leaf, root.certificate, at: old) == .Revoked(subject: "CN=Leaf"))
+    let held = root.response([root.answer(leaf, .Revoked(at: made, reason: .CertificateHold))])
+    expect(problem(held, leaf, root.certificate) == .Revoked(subject: "CN=Leaf"))
+    expect(problem(held, leaf, root.certificate, at: old) == late)
+}
+
+// An answer among several that says the certificate is revoked is not hidden
+// by another that says it is good.
+@test
+fn everyAnswerForTheCertificateMustHold() {
+    let root = Authority()
+    let (leaf, other) = (root.issued("Leaf"), root.issued("Other"))
+    let good = root.answer(leaf)
+    let revoked = root.answer(leaf, .Revoked(at: made, reason: .KeyCompromise), hash: .Sha384)
+    expect(problem(root.response([good, revoked]), leaf, root.certificate) == .Revoked(subject: "CN=Leaf"))
+    let others = root.response([good, root.answer(other, .Revoked(at: made, reason: none))])
+    expect(problem(others, leaf, root.certificate) == none && others.covers(other, issuer: root.certificate) && !others.covers(root.certificate, issuer: root.certificate))
+}
+
+@test
+fn onlyTheIssuerOrItsResponderAnswers() throws {
+    let root = Authority()
+    let leaf = root.issued("Leaf")
+    let answers = [root.answer(leaf)]
+    let key = Ed25519PrivateKey.generate().anyKey
+    fn asked(_ responder: Certificate, _ key: PrivateKey) -> CertificateError? {
+        return problem(try! OcspResponse.issue(answers, by: responder, signingKey: key, at: made), leaf, root.certificate)
+    }
+
+    expect(asked(root.issued("Responder", to: key.publicKey, purposes: [.ocspSigning]), key) == none)
+    let notFor = CertificateError.Invalid(reason: "the OCSP response is not signed by CN=Root, nor by a responder of its")
+    // Another certificate of the authority's; it does not even come along.
+    expect(asked(root.issued("Server", to: key.publicKey, purposes: [.serverAuth]), key) == notFor)
+    expect(asked(root.issued("Any", to: key.publicKey, purposes: [.anyPurpose]), key) == notFor)
+    // Another authority, or its responder, or one of the same name.
+    let other = Authority("Other")
+    expect(asked(other.certificate, other.key) == notFor)
+    expect(asked(other.issued("Responder", to: key.publicKey, purposes: [.ocspSigning]), key) == .UnknownIssuer(issuer: "CN=Other"))
+    let impostor = Authority()
+    expect(asked(impostor.certificate, impostor.key) == notFor)
+    expect(asked(impostor.issued("Responder", to: key.publicKey, purposes: [.ocspSigning]), key) == .InvalidSignature(subject: "CN=Responder"))
+    // A responder whose own certificate has ended, or is not for signatures.
+    expect(asked(root.issued("Responder", to: key.publicKey, purposes: [.ocspSigning]) { $0.notAfter = made.adding(.hours(-1)) }, key) == .Expired(subject: "CN=Responder"))
+    expect(asked(root.issued("Responder", to: key.publicKey, purposes: [.ocspSigning]) { $0.keyUsage = .KeyAgreement }, key) == .NotForPurpose(reason: "the key of CN=Responder is not for signatures"))
+}
+
+// The certificate that comes along may be any the sender likes: a server's,
+// in the place of the responder's.
+@test
+fn aCertificateThatComesAlongMustBeForOcsp() throws {
+    // Of Ed25519, whose signatures are all of a length.
+    let root = Authority("Root", Ed25519PrivateKey.generate().anyKey)
+    let leaf = root.issued("Leaf")
+    let key = Ed25519PrivateKey.generate().anyKey
+    let responder = root.issued("Responder", to: key.publicKey, purposes: [.ocspSigning]) { $0.serialNumber = [0x11] }
+    // Of the same length, but for another purpose.
+    let server = root.issued("Responder", to: key.publicKey, purposes: [.codeSigning]) { $0.serialNumber = [0x11] }
+    let real = try OcspResponse.issue([root.answer(leaf)], by: responder, signingKey: key, at: made)
+    expect(problem(real, leaf, root.certificate) == none)
+    let at = require(find(responder.der, in: real.der))
+    expect(responder.der.count == server.der.count)
+    var forged = real.der
+    forged[at..<at + server.der.count].copy(from: server.der)
+    expect(problem(try OcspResponse.parse(der: forged), leaf, root.certificate) == .NotForPurpose(reason: "CN=Responder is not for signing OCSP responses"))
+}
+
+fn find(_ part: U8[], in whole: U8[]) -> Int? {
+    for i in 0...(whole.count - part.count) {
+        if whole[i..<i + part.count].toArray() == part {
+            return i
+        }
+    }
+
+    return none
+}
+
+@test
+fn aVerifierAsksItsResponses() throws {
+    let root = Authority()
+    let (leaf, bad, other) = (root.issued("Leaf"), root.issued("Bad"), root.issued("Other"))
+    let key = Ed25519PrivateKey.generate().anyKey
+    let responder = root.issued("Responder", to: key.publicKey, purposes: [.ocspSigning])
+    var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    verifier.ocspResponses = [try OcspResponse.issue([root.answer(leaf), root.answer(bad, .Revoked(at: made, reason: none))], by: responder, signingKey: key, at: made)]
+    _ = try verifier.verify(leaf, purpose: none, at: made)
+    _ = try verifier.verify(other, purpose: none, at: made)
+    expectThrows(CertificateError.Revoked(subject: "CN=Bad")) { _ = try verifier.verify(bad, purpose: none, at: made) }
+    expectThrows(CertificateError.Invalid(reason: "the OCSP answer for CN=Leaf is out of date")) { _ = try verifier.verify(leaf, purpose: none, at: made.adding(.days(2))) }
+
+    // The responder's own certificate, revoked.
+    var list = CertificateRevocationListBuilder(number: 1)
+    list.thisUpdate = made
+    list.nextUpdate = made.adding(.days(1))
+    list.revoke(responder, at: made)
+    verifier.revocationLists = [try list.issued(by: root.certificate, signingKey: root.key)]
+    expectThrows(CertificateError.Revoked(subject: "CN=Responder")) { _ = try verifier.verify(leaf, purpose: none, at: made) }
+}
+
+@test
+fn whatIsNoRequestOrAnswerIsNotMade() throws {
+    let root = Authority()
+    let id = try OcspCertificateId(root.certificate, issuer: root.certificate)
+    expectThrows(CertificateError.Invalid(reason: "an OCSP request about no certificate")) { _ = try OcspRequest([]) }
+    expectThrows(CertificateError.Invalid(reason: "an OCSP nonce of 129 bytes, not 1 to 128")) { _ = try OcspRequest([id], nonce: U8[](repeating: 0, count: 129)) }
+    expectThrows(CertificateError.Invalid(reason: "an OCSP nonce of 0 bytes, not 1 to 128")) { _ = try OcspRequest([id], nonce: []) }
+    expectThrows(CertificateError.Unsupported(reason: "an OCSP request with digests by Sha3_256")) { _ = try OcspCertificateId(root.certificate, issuer: root.certificate, hash: .Sha3_256) }
+    expectThrows(CertificateError.Invalid(reason: "an OCSP response about no certificate")) { _ = try OcspResponse.issue([], by: root.certificate, signingKey: root.key) }
+    let other = Ed25519PrivateKey.generate().anyKey
+    expectThrows(CertificateError.Invalid(reason: "the key to sign with is not that of CN=Root")) { _ = try OcspResponse.issue([root.answer(root.certificate)], by: root.certificate, signingKey: other) }
+    expectThrows(CertificateError.LimitExceeded(reason: "an OCSP request of 1048577 bytes")) { _ = try OcspRequest.parse(der: U8[](repeating: 0, count: (1 << 20) + 1)) }
+    let many = try OcspRequest(OcspCertificateId[](repeating: id, count: 1001), nonce: none)
+    expectThrows(saying: "not an OCSP request: byte 0: more than 1000 certificates") { _ = try OcspRequest.parse(der: many.der) }
+}
+
+@test(arguments: [(OcspRefusal.MalformedRequest, 1), (.InternalError, 2), (.TryLater, 3), (.SignatureRequired, 5), (.Unauthorized, 6)])
+fn aRefusalIsNoAnswer(_ refusal: OcspRefusal, _ status: Int) {
+    expectThrows(CertificateError.RevocationUnknown(reason: "the OCSP responder refused (status \(status))")) { _ = try OcspResponse.parse(der: refusal.der) }
+}
+
+/// The extension in DER, critical.
+fn critical(_ identifier: ObjectIdentifier) throws -> U8[] {
+    let writer = AsnWriter(rules: .Der)
+    try writer.beginSequence()
+    try writer.writeObjectIdentifier(identifier)
+    try writer.writeBool(true)
+    try writer.writeOctetString([5, 0])
+    try writer.endSequence()
+    return try writer.bytes()
+}
+
+// A request as others write them: with who asks, an extension of the one
+// certificate and a signature, read past; what is critical is not.
+@test
+fn othersRequestsAreRead() throws {
+    let root = Authority()
+    let id = try OcspRequest(for: root.certificate, issuer: root.certificate, nonce: none).der
+    // The CertID, in the SEQUENCEs of the request, the TBSRequest, the list
+    // and the one.
+    var reader = AsnReader(id, rules: .Der)
+    var (request, body, list, one) = (try reader.readSequence(), AsnReader([], rules: .Der), AsnReader([], rules: .Der), AsnReader([], rules: .Der))
+    body = try request.readSequence()
+    list = try body.readSequence()
+    one = try list.readSequence()
+    let certId = try one.readEncoded().toArray()
+    fn written(single: U8[] = [], whole: U8[] = []) throws -> U8[] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.beginExplicit(.context(1))
+        try writer.writeEncoded([0x82, 1, 0x61])
+        try writer.endExplicit()
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.writeEncoded(certId)
+        if !single.isEmpty {
+            try writer.beginExplicit(.context(0))
+            try writer.beginSequence()
+            try writer.writeEncoded(single)
+            try writer.endSequence()
+            try writer.endExplicit()
+        }
+
+        try writer.endSequence()
+        try writer.endSequence()
+        if !whole.isEmpty {
+            try writer.beginExplicit(.context(2))
+            try writer.beginSequence()
+            try writer.writeEncoded(whole)
+            try writer.endSequence()
+            try writer.endExplicit()
+        }
+
+        try writer.endSequence()
+        try writer.beginExplicit(.context(0))
+        try writer.writeEncoded([0x30, 0])
+        try writer.endExplicit()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    expect(try OcspRequest.parse(der: written()).certificates.count == 1)
+    expectThrows(saying: "not an OCSP request: byte 0: a critical extension that is not known: 1.2.3") { _ = try OcspRequest.parse(der: written(single: critical(ObjectIdentifier([1, 2, 3])))) }
+    expectThrows(saying: "not an OCSP request: byte 0: a critical extension that is not known: 1.2.3") { _ = try OcspRequest.parse(der: written(whole: critical(ObjectIdentifier([1, 2, 3])))) }
+}
+
+// What is cut short is refused, and what is changed is refused or not
+// signed; nothing traps.
+@test
+fn damagedOnesAreReadOrRefused() throws {
+    let root = Authority()
+    let leaf = root.issued("Leaf")
+    let request = try OcspRequest(for: leaf, issuer: root.certificate).der
+    let key = Ed25519PrivateKey.generate().anyKey
+    let responder = root.issued("Responder", to: key.publicKey, purposes: [.ocspSigning])
+    let whole = try OcspResponse.issue([root.answer(leaf), root.answer(responder, .Revoked(at: made, reason: .Superseded))], by: responder, signingKey: key, at: made, nonce: [1, 2, 3]).der
+    for count in 0..<request.count {
+        expectThrows { _ = try OcspRequest.parse(der: request[..<count]) }
+    }
+
+    for count in 0..<whole.count {
+        expectThrows { _ = try OcspResponse.parse(der: whole[..<count]) }
+    }
+
+    forAll(Gen.number(in: 0...whole.count - 1), Gen.number(in: 1...255), cases: 1500) { at, change in
+        var bytes = whole
+        bytes[at] ^= U8(change)
+        if let response = try? OcspResponse.parse(der: bytes) {
+            expect(problem(response, leaf, root.certificate, nonce: [1, 2, 3]) != none, "byte \(at)")
+        }
+
+        var asked = request
+        asked[at % asked.count] ^= U8(change)
+        _ = try? OcspRequest.parse(der: asked)
+    }
+
+    forAll(Gen.number(in: 0...255).array(count: 0...200), cases: 500) { numbers in
+        let bytes = numbers.map { U8($0) }
+        expectThrows { _ = try OcspResponse.parse(der: bytes) }
+        expectThrows { _ = try OcspRequest.parse(der: bytes) }
+    }
+}

@@ -206,7 +206,7 @@ static SableArray *net_bytes(const char *buffer, int64_t count, const SableMetad
         return NULL;
     }
 
-    SableArray *bytes = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *bytes = array_alloc(type);
     bytes->count = bytes->capacity = count;
     bytes->elements = buffer_alloc(count);
     memcpy(bytes->elements, buffer, (size_t)count);

@@ -1,0 +1,373 @@
+module Compiler.SIL
+
+// Code run in the interpreter while a function is lowered, and the value it
+// gave written into the program: a constant that depends on a type parameter
+// (SilGenGenericConstants.sb), and a value made from a closure
+// (SilGenExpressions.sb). The values only the program has are given to that
+// code as carried ones (SilInterpreterCarried.sb), and written in their
+// places.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Syntax
+import Sable.Text
+
+/// What running code while lowering a function came to.
+union ComputingEnd {
+    /// The value, as the interpreter has it.
+    Value(ComputedValue)
+
+    /// It read the value of that number, which only the program has.
+    Reads(Int)
+
+    /// It cannot be computed: an error where it says, none where what is
+    /// wrong was reported already.
+    Failed(SableDiagnostic?)
+}
+
+/// The generator that lowers and runs code while a program is lowered, and
+/// its state: kept while one that asked is, for the ones after it.
+final class Computing {
+    let generator: SilGen
+    var made: Int = 0
+
+    /// Constants that depend on a type parameter, by instance
+    /// (SilGenGenericConstants.sb).
+    var constants: Dictionary<FieldSymbol, (instance: TypeSubstitution, end: ComputingEnd)[]> = [:]
+
+    init(_ generator: SilGen) {
+        self.generator = generator
+    }
+}
+
+/// The parts of code run while compiling whose values only the program has,
+/// in the order it evaluates them.
+struct GivenParts {
+    var parts: BoundExpression[] = []
+
+    /// Whether each is a closure that is read: made only where what is
+    /// computed holds it.
+    var isClosure: Bool[] = []
+}
+
+extension SilGen {
+    /// In compile-time evaluation: a value only the program has, by number.
+    static var carriedBuiltin: String => "expression_carried"
+
+    /// In compile-time evaluation, an 'ExpressionError' thrown: a trap that
+    /// says where.
+    static var expressionErrorBuiltin: String => "expression_error"
+
+    /// What runs code while this lowers the program: made the first time it
+    /// is asked for, as a program with no such code needs none, and shared
+    /// by the lowerings of one compilation.
+    fn computer() -> Computing {
+        if let made = computing {
+            return made
+        }
+
+        if let kept = constants?.computing {
+            computing = kept
+            return kept
+        }
+
+        let generator = SilGen(compilation)
+        let evaluation = Evaluation()
+        generator.evaluation = evaluation
+        let owner = unit
+        let demanded = onDemand
+        generator.uncheckedFiles = { tree in
+            if let given = owner, !given.owns(tree) {
+                return true
+            }
+
+            return demanded?(tree) == true
+        }
+
+        generator.program = program
+        generator.walked = walked
+
+        // The constants computed before are read as the literals they are;
+        // one that is none is computed again where it is read.
+        if let table = constants {
+            for (field, value) in table.values {
+                evaluation.table.values[field] = value
+                if let type = generator.lower(field.type), SilGen.isLiteral(value, type) {
+                    evaluation.given.insert(field)
+                } else {
+                    evaluation.givenUnwritten.insert(field)
+                }
+            }
+        }
+
+        generator.lowerAll()
+        for (symbol, named) in generator.names {
+            if evaluation.byName[named] == none {
+                evaluation.byName[named] = symbol
+            }
+        }
+
+        let interpreter = SilInterpreter(generator.silModule, SilGen.constantStepLimit)
+        interpreter.isCompileTime = true
+        interpreter.carries = true
+        interpreter.keepsResult = true
+        evaluation.interpreter = interpreter
+
+        let made = Computing(generator)
+        computing = made
+        constants?.computing = made
+        return made
+    }
+
+    /// Runs an expression while this lowers the function around it, in that
+    /// function's instance; 'given' are the parts of it whose values only
+    /// the program has.
+    fn compute(_ expression: BoundExpression, _ given: BoundExpression[], _ substitution: TypeSubstitution, _ tree: SourceFile, _ what: String = "this") -> ComputingEnd {
+        let computing = computer()
+        let generator = computing.generator
+        let evaluation = generator.evaluation!
+        guard let interpreter = evaluation.interpreter, let result = generator.lower(SilGen.substitute(substitution, expression.type)), let container = compilation.core.int.containingSymbol else {
+            return .Failed(none)
+        }
+
+        let name = "$expression.\(computing.made)"
+        computing.made += 1
+        let symbol = FunctionSymbol("", container, expression.syntax, .Private, .Ordinary)
+        symbol.parameters = []
+        symbol.thrownTypeResolver = { none }
+        let type = expression.type
+        symbol.returnTypeResolver = { type }
+
+        let before = generator.diagnosticBag.items.count
+        let outer = evaluation.readAFailure
+        evaluation.readAFailure = false
+        let body = BoundBlock(expression.syntax, [], [BoundReturn(expression.syntax, expression)])
+        let lowered = generator.lowerNow(name, symbol, body, tree, result, substitution, given)
+        let readAFailure = evaluation.readAFailure
+        evaluation.readAFailure = outer
+        if !lowered || readAFailure {
+            return .Failed(generator.diagnosticBag.items.count > before ? generator.diagnosticBag.items[before] : none)
+        }
+
+        do {
+            _ = try interpreter.runBriefly(name)
+        } catch {
+            return generator.whyNot(error.message, expression.syntax, what)
+        }
+
+        return .Value(interpreter.computed)
+    }
+
+    /// What a trap of code run while lowering says went wrong.
+    fn whyNot(_ message: String, _ at: SyntaxNode, _ what: String) -> ComputingEnd {
+        if message.hasPrefix(SilInterpreter.readsCarried), let index = message.slice(from: SilInterpreter.readsCarried.count, to: message.count).toInt() {
+            return .Reads(index)
+        }
+
+        if let said = compileErrorSaid(message) {
+            return .Failed(.error(said.code, said.site.span, said.message))
+        }
+
+        let reason = message.contains("step limit") ? "computing it took more than 20,000,000 steps" : message
+        return .Failed(.error(.ERR_ConstantEvaluationFailed, at.span, "\(what) cannot be computed while compiling: \(reason)"))
+    }
+
+    /// Whether lowering can write the value: what a literal says, and the
+    /// program's own values, existentials and types where it holds them.
+    fn canWrite(_ value: ComputedValue, _ type: SilType, _ described: Dictionary<SilType, TypeSymbol>) -> Bool {
+        match value {
+            case .Carried(_, _) => return true
+            case .Boxed(let held, let inner) => {
+                guard let layout = type as? StructType, isExistentialLayout(layout), let concrete = described[held], let lowered = lower(concrete) else {
+                    return false
+                }
+
+                return canWrite(inner, lowered, described)
+            }
+            case .TypeOf(let held) => return type == .metadata && described[held] != none
+            case .Parts(let parts) => {
+                if let structType = type as? StructType {
+                    return parts.count == structType.fields.count && !SilGen.holdsHashes(value, type)
+                        && (0..<parts.count).allSatisfy({ canWrite(parts[$0], structType.fields[$0].type, described) })
+                }
+
+                if let tuple = type as? TupleType {
+                    return parts.count == tuple.elements.count && (0..<parts.count).allSatisfy({ canWrite(parts[$0], tuple.elements[$0], described) })
+                }
+
+                if let fixed = type as? FixedArrayType {
+                    return !fixed.isBounded && parts.count == fixed.count && parts.allSatisfy({ canWrite($0, fixed.element, described) })
+                }
+
+                return false
+            }
+            case .Elements(let elements) => {
+                guard let array = type as? ArrayType else {
+                    return false
+                }
+
+                return elements.allSatisfy({ canWrite($0, array.element, described) })
+            }
+            case .Case(let index, let payload) => {
+                guard let enumType = type as? EnumType, index < enumType.cases.count, let payloadType = enumType.cases[index].payload else {
+                    return SilGen.isLiteral(value, type)
+                }
+
+                return canWrite(payload, payloadType, described)
+            }
+            default => return SilGen.isLiteral(value, type)
+        }
+    }
+
+    /// How often the value holds each of the program's.
+    static fn uses(_ value: ComputedValue, _ counts: inout Int[]) {
+        match value {
+            case .Carried(let index, _) => counts[index] += 1
+            case .Boxed(_, let inner)   => SilGen.uses(inner, &counts)
+            case .Case(_, let payload)  => SilGen.uses(payload, &counts)
+            case .Parts(let parts), .Elements(let parts) => {
+                for part in parts {
+                    SilGen.uses(part, &counts)
+                }
+            }
+            default => { }
+        }
+    }
+}
+
+extension FunctionLowering {
+    /// Each part of the body whose value only the program has, as a carried
+    /// one, wherever the code reads it.
+    fn carryGiven() {
+        for (index, part) in given.enumerated() {
+            if let type = lowerType(part.type) {
+                evaluated[part] = emit(BuiltinInst(SilGen.carriedBuiltin, type, [emit(IntegerLiteralInst(.int, index))]))
+            }
+        }
+    }
+
+    /// A value computed while compiling, written with the program's own
+    /// values where it holds them: each evaluated once, in order. None, with
+    /// nothing evaluated, where no code writes it.
+    fn write(_ value: ComputedValue, _ type: TypeSymbol, _ parts: GivenParts, _ at: BoundNode) -> SilValue? {
+        let given = parts.parts
+        guard let lowered = lowerType(type), let described = generator.computing?.generator.evaluation?.described, generator.canWrite(value, lowered, described) else {
+            return none
+        }
+
+        var counts = Int[](repeating: 0, count: given.count)
+        SilGen.uses(value, &counts)
+        var values: SilValue?[] = []
+        for i in 0..<given.count {
+            if parts.isClosure[i] && counts[i] == 0 {
+                values.append(none)
+                continue
+            }
+
+            guard let made = expression(given[i]) else {
+                return none
+            }
+
+            values.append(hold(owned(made)))
+        }
+
+        for made in values.reversed() {
+            if let held = made {
+                _ = unhold(held)
+            }
+        }
+
+        let written = write(value, lowered, values, &counts, described, at)
+        for i in 0..<given.count {
+            if let left = values[i], counts[i] >= 0 {
+                destroy(left)
+            }
+        }
+
+        return written
+    }
+
+    /// 'counts' is how often each of 'values' is still to be written; -1
+    /// once the last took it.
+    fn write(_ value: ComputedValue, _ type: SilType, _ values: SilValue?[], _ counts: inout Int[], _ described: Dictionary<SilType, TypeSymbol>, _ at: BoundNode) -> SilValue {
+        match value {
+            case .Carried(let index, let path) => {
+                var part = values[index]!
+                counts[index] -= 1
+                if path.isEmpty {
+                    if counts[index] > 0 {
+                        return part.type.isTrivial ? part : emit(CopyValueInst(part))
+                    }
+
+                    counts[index] = -1
+                    return part
+                }
+
+                for step in path {
+                    part = part.type is TupleType ? emit(TupleExtractInst(part, step)) : emit(StructExtractInst(part, step))
+                }
+
+                return part.type.isTrivial ? part : emit(CopyValueInst(part))
+            }
+            case .Boxed(let held, let inner) => {
+                if let layout = type as? StructType, let concrete = described[held], let innerType = generator.lower(concrete) {
+                    let made = write(inner, innerType, values, &counts, described, at)
+                    if let boxed = boxedExistential(layout, concrete, made, at) {
+                        return boxed
+                    }
+                }
+            }
+            case .TypeOf(let held) => {
+                if let concrete = described[held] {
+                    return metatypeValue(BoundMetatype(at.syntax, concrete))
+                }
+            }
+            case .Parts(let parts) => {
+                var made: SilValue[] = []
+                if let structType = type as? StructType {
+                    for i in 0..<parts.count {
+                        made.append(write(parts[i], structType.fields[i].type, values, &counts, described, at))
+                    }
+
+                    return emit(StructInst(structType, made))
+                }
+
+                if let tuple = type as? TupleType {
+                    for i in 0..<parts.count {
+                        made.append(write(parts[i], tuple.elements[i], values, &counts, described, at))
+                    }
+
+                    return emit(TupleInst(tuple, made))
+                }
+
+                if let fixed = type as? FixedArrayType {
+                    for part in parts {
+                        made.append(write(part, fixed.element, values, &counts, described, at))
+                    }
+
+                    return emit(BuiltinInst("array_literal", fixed, made))
+                }
+            }
+            case .Elements(let elements) => {
+                if let array = type as? ArrayType {
+                    var made: SilValue[] = []
+                    for element in elements {
+                        made.append(write(element, array.element, values, &counts, described, at))
+                    }
+
+                    return emit(BuiltinInst(made.isEmpty ? "array_empty" : "array_literal", array, made))
+                }
+            }
+            case .Case(let index, let payload) => {
+                if let enumType = type as? EnumType, let payloadType = enumType.cases[index].payload {
+                    return emit(EnumInst(enumType, index, write(payload, payloadType, values, &counts, described, at)))
+                }
+            }
+            default => { }
+        }
+
+        return constantValue(value, type)
+    }
+}

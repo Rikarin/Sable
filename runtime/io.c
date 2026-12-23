@@ -111,27 +111,18 @@ static int standard_input_byte(void) {
     return (unsigned char)standard_input.bytes[standard_input.at++];
 }
 
-// 'most' bytes of standard input into 'into', fewer only at its end or on
-// a failure, as fread reads them: how many, or -1 for a failure before any.
+// Up to 'most' bytes of standard input into 'into', as soon as there are
+// any, as file_read of any other file: those a line read ahead, or else what
+// one read of it gives. How many, 0 at its end, or -1 for a failure.
 static int64_t standard_input_read(char *into, int64_t most, FileError *error) {
     mutex_lock(&standard_input.lock);
-    int64_t got = 0;
-    while (got < most) {
-        int64_t n;
-        if (standard_input.at < standard_input.end) {
-            n = standard_input.end - standard_input.at;
-            n = n < most - got ? n : most - got;
-            memcpy(into + got, standard_input.bytes + standard_input.at, (size_t)n);
-            standard_input.at += n;
-        } else {
-            n = file_read(file_standard(0), into + got, most - got, -1, error);
-            if (n <= 0) {
-                mutex_unlock(&standard_input.lock);
-                return n < 0 && got == 0 ? -1 : got;
-            }
-        }
-
-        got += n;
+    int64_t got = standard_input.end - standard_input.at;
+    if (got > 0) {
+        got = got < most ? got : most;
+        memcpy(into, standard_input.bytes + standard_input.at, (size_t)got);
+        standard_input.at += got;
+    } else {
+        got = file_read(file_standard(0), into, most, -1, error);
     }
 
     mutex_unlock(&standard_input.lock);
@@ -573,7 +564,7 @@ SableArray *sable_file_read(int64_t file, int64_t most, int64_t offset, const Sa
         return NULL;
     }
 
-    SableArray *bytes = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *bytes = array_alloc(type);
     bytes->elements = buffer;
     bytes->capacity = most;
     bytes->count = got;
@@ -742,7 +733,7 @@ int64_t sable_file_lock(int64_t file, int64_t start, int64_t length, int64_t how
 // What the file is, as the integers of platform.h's FileMetadata: none
 // on failure.
 static SableArray *metadata_array(const FileMetadata *metadata, const SableMetadata *type) {
-    SableArray *array = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *array = array_alloc(type);
     array->elements = buffer_alloc((int64_t)sizeof *metadata);
     memcpy(array->elements, metadata, sizeof *metadata);
     array->capacity = (int64_t)(sizeof *metadata / sizeof(int64_t));
@@ -1008,7 +999,7 @@ static SableArray *make_bytes(const char *text, size_t length, const SableMetada
         return NULL;
     }
 
-    SableArray *bytes = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *bytes = array_alloc(type);
     bytes->elements = buffer_alloc((int64_t)length);
     memcpy(bytes->elements, text, length);
     bytes->capacity = (int64_t)length;

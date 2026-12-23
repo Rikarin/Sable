@@ -41,6 +41,68 @@ struct CachedResponse: Sendable {
     var headers: HttpHeaders
     var body: U8[]
     var contentType: String?
+
+    /// What its tags know it by, and they; 0 and none where it has none.
+    var id: Int = 0
+    var tags: String[] = []
+}
+
+/// The keys of the responses kept under each tag, by the response, so that
+/// one that leaves the cache leaves its tags, and not what replaced it.
+@immutable
+final class TagIndex {
+    let keys: Mutex<Dictionary<String, Dictionary<Int, String>>> = Mutex(Dictionary())
+    let ids: Atomic<Int> = Atomic(0)
+
+    init() { }
+
+    /// The key under the tags: what they know it by.
+    fn add(_ key: String, _ tags: String[]) -> Int {
+        let id = ids.add(1) + 1
+        keys.withLock { all in
+            for tag in tags {
+                all.modify(tag, default: [:]) { $0[id] = key }
+            }
+        }
+
+        return id
+    }
+
+    /// What is known by the id out of the tags.
+    fn remove(_ id: Int, _ tags: String[]) {
+        keys.withLock { all in
+            for tag in tags {
+                all.modify(tag, default: [:]) { $0[id] = none }
+                if all[tag]?.isEmpty ?? false {
+                    all[tag] = none
+                }
+            }
+        }
+    }
+
+    /// Whether every one of the tags still has the id.
+    fn holds(_ id: Int, _ tags: String[]) -> Bool {
+        return keys.withLock { all in
+            tags.allSatisfy { all[$0]?[id] != none }
+        }
+    }
+
+    fn count(_ tag: String) -> Int {
+        return keys.withLock { $0[tag]?.count ?? 0 }
+    }
+
+    /// The tag taken out: the keys it had.
+    fn take(_ tag: String) -> String[] {
+        return keys.withLock { all in
+            var found: String[] = []
+            for (_, key) in all[tag] ?? [:] {
+                found.append(key)
+            }
+
+            all[tag] = none
+            return found
+        }
+    }
 }
 
 /// The middleware that keeps the responses of the endpoints that ask for
@@ -48,10 +110,14 @@ struct CachedResponse: Sendable {
 /// server's side: ASP.NET Core's `OutputCacheMiddleware`.
 ///
 /// Secure defaults, as ASP.NET Core's: only GET and HEAD, only 200, never
-/// a request with `Authorization` or a cookie (whose answer may be the
-/// user's own), never a response that sets a cookie, and nothing kept
-/// unless the endpoint (or `basePolicy`) asks. Kept responses hold their
-/// bodies whole, up to `maximumBodyLength`.
+/// a request with `Authorization`, a cookie or an authenticated principal
+/// (whose answer may be the user's own), never a response that sets a
+/// cookie or says `private` or `no-store`, whether in its own headers or in
+/// `context.responseHeaders`, nor one whose `Vary` names a field the policy
+/// does not vary by (`varyByHeader`), and nothing kept unless the endpoint
+/// (or `basePolicy`) asks. What a middleware outside this one put in
+/// `context.responseHeaders` is its own request's, and is not kept. Kept
+/// responses hold their bodies whole, up to `maximumBodyLength`.
 ///
 /// ```sable
 /// let clock = TestClock()
@@ -77,7 +143,7 @@ public final class OutputCacheMiddleware: Middleware {
     /// The longest body kept.
     public let maximumBodyLength: Int
     let entries: MemoryCache<String, CachedResponse>
-    let tagged: Mutex<Dictionary<String, String[]>> = Mutex(Dictionary())
+    let tagged: TagIndex
 
     public init<C: Clock>(
         policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none, capacity: Int = 10000,
@@ -86,7 +152,13 @@ public final class OutputCacheMiddleware: Middleware {
         self.policies = policies
         self.basePolicy = basePolicy
         self.maximumBodyLength = maximumBodyLength
-        entries = MemoryCache(capacity: capacity, clock: clock, name: "output-cache")
+        let index = TagIndex()
+        tagged = index
+        entries = MemoryCache(capacity: capacity, clock: clock, name: "output-cache", onEvicted: { _, kept, _ in
+            if !kept.tags.isEmpty {
+                index.remove(kept.id, kept.tags)
+            }
+        })
     }
 
     public convenience init(policies: Dictionary<String, OutputCachePolicy> = ["default": OutputCachePolicy()], basePolicy: OutputCachePolicy? = none) {
@@ -99,15 +171,14 @@ public final class OutputCacheMiddleware: Middleware {
     /// How many responses are kept.
     public var count: Int => entries.count
 
+    /// How many responses are kept under the tag.
+    public fn count(tag: String) -> Int {
+        return tagged.count(tag)
+    }
+
     /// Every response kept under the tag taken out.
     public fn evict(tag: String) {
-        let keys = tagged.withLock { all in
-            let found = all[tag] ?? []
-            all[tag] = none
-            return found
-        }
-
-        for key in keys {
+        for key in tagged.take(tag) {
             entries.remove(key)
         }
     }
@@ -119,7 +190,7 @@ public final class OutputCacheMiddleware: Middleware {
             return none
         }
 
-        if request.headers.contains("Authorization") || request.headers.contains("Cookie") {
+        if request.headers.contains("Authorization") || request.headers.contains("Cookie") || context.principal.isAuthenticated {
             return none
         }
 
@@ -130,23 +201,69 @@ public final class OutputCacheMiddleware: Middleware {
         return basePolicy
     }
 
-    /// The key of the request under the policy: its host, path, and what
-    /// the policy varies by.
+    /// The key of the request under the policy: its scheme, host, path, and
+    /// what the policy varies by, each part with its length before it, so
+    /// that no two requests that differ in them share a key.
     static fn key(_ request: HttpServerRequest, _ policy: OutputCachePolicy) -> String {
-        var key = "GET\n\(request.authority.asciiLowercased())\n\(request.path)\n"
+        var key = ""
+        let add = { (part: String) in key += "\(part.utf8Count):\(part)" }
+        add(request.scheme)
+        add(request.authority.asciiLowercased())
+        add(request.path)
         var items = request.queryItems
         items.sort { $0.name < $1.name }
         for item in items {
             if policy.varyByQuery.contains("*") || policy.varyByQuery.contains(item.name) {
-                key += "q:\(item.name)=\(item.value)\n"
+                key += "q"
+                add(item.name)
+                add(item.value)
             }
         }
 
+        // The policy's fields come in its order; one the request does not
+        // have is not one that is empty.
         for name in policy.varyByHeader {
-            key += "h:\(name.asciiLowercased())=\(request.headers.combined(for: name) ?? "")\n"
+            if let value = request.headers.combined(for: name) {
+                key += "h"
+                add(value)
+            } else {
+                key += "n"
+            }
         }
 
         return key
+    }
+
+    /// Whether the headers keep a response to the one it was made for: they
+    /// set a cookie, or say `private` or `no-store`, with an argument or not.
+    static fn isPersonal(_ headers: HttpHeaders) -> Bool {
+        if headers.contains("Set-Cookie") {
+            return true
+        }
+
+        for value in headers.values(for: "Cache-Control") {
+            for part in value.split(',') {
+                let name = part.split('=')[0].trimmed().toString().asciiLowercased()
+                if name == "private" || name == "no-store" {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the policy varies by every field the response's `Vary` names.
+    static fn covers(_ policy: OutputCachePolicy, _ headers: HttpHeaders) -> Bool {
+        for value in headers.values(for: "Vary") {
+            for name in HttpHeaders.listElements(value) {
+                if !(policy.varyByHeader.contains { HttpHeaders.sameName($0, name) }) {
+                    return false
+                }
+            }
+        }
+
+        return true
     }
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
@@ -163,9 +280,25 @@ public final class OutputCacheMiddleware: Middleware {
             return HttpResponse(kept.status, headers: headers, body: HttpBody(bytes: bytes, contentType: kept.contentType))
         }
 
+        // What a middleware outside this one gave the response, which it
+        // gives each one anew.
+        var outer = context.responseHeaders.fields
         var response = try await next.run(context)
-        if response.status != .ok || response.headers.contains("Set-Cookie") || response.headers.hasToken("no-store", in: "Cache-Control")
-            || response.headers.hasToken("private", in: "Cache-Control") || request.method == .head {
+        if response.status != .ok || request.method == .head || context.principal.isAuthenticated || OutputCacheMiddleware.isPersonal(response.headers)
+            || OutputCacheMiddleware.isPersonal(context.responseHeaders) {
+            return response
+        }
+
+        var headers = response.headers
+        for field in context.responseHeaders {
+            if let i = outer.firstIndex(where: { $0.name == field.name && $0.value == field.value }) {
+                outer.remove(at: i)
+            } else {
+                headers.add(field.name, field.value)
+            }
+        }
+
+        if !OutputCacheMiddleware.covers(policy, headers) {
             return response
         }
 
@@ -178,20 +311,18 @@ public final class OutputCacheMiddleware: Middleware {
         }
 
         let bytes = try await response.body.bytes(limit: maximumBodyLength)
-        var headers = response.headers
-        for field in context.responseHeaders {
-            headers.add(field.name, field.value)
+        var kept = CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType)
+        if !policy.tags.isEmpty {
+            // Under its tags before it is kept, so that it cannot leave the
+            // cache first and stay under them.
+            kept.tags = policy.tags
+            kept.id = tagged.add(key, policy.tags)
         }
 
-        entries.set(key, CachedResponse(status: response.status, headers: headers, body: bytes, contentType: response.body.contentType), options: CacheEntryOptions(expiresAfter: policy.duration))
-        tagged.withLock { all in
-            for tag in policy.tags {
-                all.modify(tag, default: []) { keys in
-                    if !keys.contains(key) {
-                        keys.append(key)
-                    }
-                }
-            }
+        entries.set(key, kept, options: CacheEntryOptions(expiresAfter: policy.duration))
+        if !policy.tags.isEmpty && !tagged.holds(kept.id, policy.tags) {
+            // One of its tags was evicted meanwhile.
+            entries.remove(key)
         }
 
         response.body = HttpBody(bytes: bytes, contentType: response.body.contentType)

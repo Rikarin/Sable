@@ -1,0 +1,581 @@
+module Main
+
+// "Inline" of a function or a method (#1201): its body written where it is
+// called, at one call or at every one, with the function then gone. The
+// body's parameters are the arguments themselves where that evaluates each
+// as often and in the same order, and a 'let' before the statement where it
+// would not; its members are the receiver's; its locals get other names
+// where the caller has theirs.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// What a function's body is, to be written elsewhere.
+struct InlinedBody {
+    let source: CodeSource
+    let syntax: FunctionDeclarationSyntax
+    let model: SemanticModel
+
+    /// The statements before the value, if any.
+    let statements: SyntaxNode[]
+
+    /// What it gives: its one expression, or its last 'return''s.
+    let value: SyntaxNode?
+}
+
+extension LanguageServer {
+    /// The function a call at the place calls, or whose declaration it is on.
+    static fn functionAt(_ place: RefactoringPlace) -> (function: FunctionSymbol, call: InvocationExpressionSyntax?)? {
+        guard let token = place.token, let function = place.source.model.getSymbolAt(token.span.start) as? FunctionSymbol else {
+            return none
+        }
+
+        if let (_, symbol) = place.declared(), symbol === function {
+            return (function: function, call: none)
+        }
+
+        guard let call = LanguageServer.callAround(token) else {
+            return none
+        }
+
+        return (function: function, call: call)
+    }
+
+    /// Why a function's body cannot be written elsewhere, or the body.
+    static fn inlinedBody(_ place: RefactoringPlace, _ function: FunctionSymbol) throws(LspError) -> InlinedBody {
+        guard function.functionKind == .Ordinary, let declaration = function.declarations.first, let syntax = FunctionDeclarationSyntax.cast(declaration) else {
+            throw place.no("only a function or a method can be inlined")
+        }
+
+        guard let owner = place.analysis.documentOf(declaration) else {
+            throw place.no("'\(function.name)' is declared in no file of the workspace")
+        }
+
+        if syntax.typeParameters != none || function.dynamicSelf != none {
+            throw place.no("'\(function.name)' is generic")
+        }
+
+        if function.isOverride || function.isOpen || function.isAbstract || (function.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol || syntax.explicitProtocol != none {
+            throw place.no("a call of '\(function.name)' may run another method than this one")
+        }
+
+        if syntax.body == none && syntax.expressionBody == none {
+            throw place.no("'\(function.name)' has no body")
+        }
+
+        for parameter in function.parameters where parameter.isVariadic || parameter.isCallersStorage || parameter.isAutoclosure || parameter.modifier != .None {
+            throw place.no("its parameter '\(parameter.name)' is \(parameter.isVariadic ? "variadic" : parameter.isAutoclosure ? "'@autoclosure'" : "passed by reference or consumed")")
+        }
+
+        let model = place.analysis.model(owner.file).getMemberModel(declaration)
+        let source = CodeSource(place.analysis, owner, owner.file, place.analysis.compilation)
+        for node in declaration.descendantNodes() {
+            if YieldStatementSyntax.cast(node) != none {
+                throw place.no("'\(function.name)' is a generator")
+            }
+
+            if InvocationExpressionSyntax.cast(node) != none, let bound = model.getBoundNode(node).flatMap({ SemanticModel.unconverted($0) as? BoundCall }), SemanticModel.sameSymbol(bound.function, function) {
+                throw place.no("'\(function.name)' calls itself")
+            }
+        }
+
+        if let expression = syntax.expressionBody {
+            return InlinedBody(source: source, syntax: syntax, model: model, statements: [], value: expression.node)
+        }
+
+        var statements = LanguageServer.nodesOf(syntax.body!.statements)
+        var value: SyntaxNode? = none
+        if let last = statements.last {
+            if let returned = ReturnStatementSyntax.cast(last) {
+                value = returned.expression?.node
+                statements.removeLast()
+            } else if statements.count == 1, let only = ExpressionStatementSyntax.cast(last) {
+                value = only.expression.node
+                statements.removeLast()
+            }
+        }
+
+        for statement in statements {
+            if DeferStatementSyntax.cast(statement) != none || LocalDeclarationStatementSyntax.cast(statement)?.usingKeyword != none {
+                throw place.no("'\(function.name)' has a 'defer' or a 'using', which run as it ends")
+            }
+
+            for node in statement.descendantNodesAndSelf(descendInto: { ClosureExpressionSyntax.cast($0) == none && BraceClosureExpressionSyntax.cast($0) == none && DeclarationSyntax.cast($0) == none }) {
+                if ReturnStatementSyntax.cast(node) != none {
+                    throw place.no("'\(function.name)' returns before its end")
+                }
+            }
+        }
+
+        return InlinedBody(source: source, syntax: syntax, model: model, statements: statements, value: value)
+    }
+
+    static fn nodesOf(_ list: SyntaxList<StatementSyntax>) -> SyntaxNode[] => list.map { $0.node }
+
+    /// Each parameter's argument at a call, as written; none for one left to
+    /// its default. None for a call whose arguments cannot be told apart.
+    static fn arguments(_ call: CodeCall) -> SyntaxNode?[]? {
+        var written = LanguageServer.argumentsOf(call.syntax)
+        if let closure = call.syntax.trailingClosure {
+            written.append(closure.node)
+        }
+
+        for labelled in call.syntax.labeledClosures {
+            written.append(labelled.closure.node)
+        }
+
+        var found: SyntaxNode?[] = []
+        for argument in call.bound.arguments {
+            let syntax = SemanticModel.unconverted(argument).syntax
+            guard let at = written.firstIndex(where: { $0 == syntax || $0.span == syntax.span && $0.root == syntax.root }) else {
+                found.append(none)
+                continue
+            }
+
+            found.append(written[at])
+            written.remove(at: at)
+        }
+
+        return written.isEmpty ? found : none
+    }
+
+    static fn argumentsOf(_ call: InvocationExpressionSyntax) -> SyntaxNode[] => call.argumentList.map { $0.arguments.map { $0.expression.node } } ?? []
+
+    /// The text of a span of a document with some places in it written
+    /// otherwise.
+    static fn copied(_ plan: EditPlan, _ source: CodeSource, _ span: TextSpan, _ replaced: (span: TextSpan, text: String)[], from: Int = 0, to: Int = 0) -> String {
+        var sorted = replaced.filter { span.contains($0.span) }
+        sorted.sort(by: { $0.span.start < $1.span.start })
+        let text = TextBuilder()
+        var at = span.start
+        for (each, new) in sorted where each.start >= at {
+            text.append(plan.copy(source.document, source.inDocument(TextSpan(from: at, to: each.start)), from: from, to: to))
+            text.append(new)
+            at = each.end
+        }
+
+        text.append(plan.copy(source.document, source.inDocument(TextSpan(from: at, to: span.end)), from: from, to: to))
+        return text.build()
+    }
+
+    /// Writes a function's body where a call of it is, in a plan.
+    fn inline(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ body: InlinedBody, _ call: CodeCall) throws(LspError) {
+        let source = call.source
+        let at = source.place(call.syntax.node)
+        guard let given = LanguageServer.arguments(call) else {
+            throw place.no("the arguments of the call at \(at) cannot be told apart")
+        }
+
+        if source.isExample {
+            throw place.no("the example at \(at) calls it")
+        }
+
+        let model = source.modelOf(call.syntax.node)
+        guard let member = SemanticModel.findMember(source.tree.root, call.syntax.node.span.start) else {
+            throw place.no("the call at \(at) is in no function")
+        }
+
+        // The whole of what the call is, its 'try' and 'await' with it where
+        // the value has its own.
+        var whole = call.syntax.node
+        if let value = body.value {
+            var inner = value
+            while let parent = LanguageServer.syntaxParent(whole) {
+                let tries = TryExpressionSyntax.cast(parent).map { $0.questionOrBangToken == none && $0.catchKeyword == none } ?? false
+                let waits = PrefixUnaryExpressionSyntax.cast(parent)?.operatorToken.kind == SableKind.AwaitKeyword.raw
+                if tries, let own = TryExpressionSyntax.cast(inner), own.questionOrBangToken == none, own.catchKeyword == none {
+                    whole = parent
+                    inner = own.expression.node
+                } else if waits, let own = PrefixUnaryExpressionSyntax.cast(inner), own.operatorToken.kind == SableKind.AwaitKeyword.raw {
+                    whole = parent
+                    inner = own.operand.node
+                } else {
+                    break
+                }
+            }
+        }
+
+        // The statement it is in, for what goes before it.
+        let around = LanguageServer.statementAround(call.syntax.node, false)
+        var statement: SyntaxNode? = none
+        if let (found, _) = around, LanguageServer.startsLine(source.document.lines.bytes, found.span.start) {
+            statement = found
+        }
+
+        let isStatement = ExpressionStatementSyntax.cast(LanguageServer.outermost(call.syntax.node).parent ?? member) != none
+        if !body.statements.isEmpty {
+            guard let known = statement, LanguageServer.isFirstCall(call.syntax.node, in: known) else {
+                throw place.no("the call at \(at) is where its statements cannot go")
+            }
+
+            // What waits or throws in the statements does so there.
+            whole = whole == call.syntax.node ? LanguageServer.outermost(whole) : whole
+        }
+
+        var taken = Set<String>()
+        for token in member.descendantTokens() where SyntaxFacts.canName(token.kind as SableKind) {
+            taken.insert(token.text)
+        }
+
+        let fresh = { (base: String) in
+            var made = base
+            var suffix = 2
+            while taken.contains(made) {
+                made = base + "\(suffix)"
+                suffix += 1
+            }
+
+            taken.insert(made)
+            return made
+        }
+
+        // Each parameter's uses in the body, and what stands for it.
+        let before = TextBuilder()
+        let indent = statement.map { LanguageServer.indentAt(source.document, $0.span.start) } ?? 0
+        let margin = LanguageServer.spaces(indent)
+        var replaced: (span: TextSpan, text: String)[] = []
+        var bodyNodes = body.statements
+        if let value = body.value {
+            bodyNodes.append(value)
+        }
+
+        let tokens = bodyNodes.flatMap { $0.descendantTokens().map { $0 } }
+        var unsteady = 0
+        for argument in given {
+            if let node = argument, !LanguageServer.isSteady(model, node) {
+                unsteady += 1
+            }
+        }
+
+        // The receiver.
+        var receiver: String? = none
+        if !function.isStatic, let access = MemberAccessExpressionSyntax.cast(call.syntax.expression.node), SelfExpressionSyntax.cast(access.expression.node) == none {
+            let written = access.expression.node
+            if access.operatorToken.kind == SableKind.QuestionDotToken.raw {
+                throw place.no("the call at \(at) is of an optional")
+            }
+
+            if SuperExpressionSyntax.cast(written) != none {
+                throw place.no("the call at \(at) is through 'super'")
+            }
+
+            let bound = model.getBoundNode(written) as? BoundExpression
+            let isName = IdentifierNameSyntax.cast(written) != none
+            if isName {
+                receiver = plan.copy(source.document, written.span)
+            } else if function.isMutating || statement == none {
+                throw place.no("the receiver of the call at \(at) would be evaluated more than once")
+            } else {
+                let name = fresh("receiver")
+                before.append("let \(EditPlan.declaring("\(at) \(name)", name)) = \(plan.copy(source.document, written.span))\n\(margin)")
+                receiver = EditPlan.using("\(at) \(name)", name)
+                unsteady += 1
+            }
+
+            if bound == none {
+                throw place.no("the call at \(at) is of a type")
+            }
+        }
+
+        for (i, parameter) in function.parameters.enumerated() {
+            let uses = tokens.filter { $0.text == parameter.name && SemanticModel.sameSymbol(body.model.getSymbolOfToken($0), parameter) }
+            guard i < given.count, let argument = given[i] ?? LanguageServer.defaultOf(parameter) else {
+                throw place.no("the call at \(at) leaves '\(parameter.name)' out")
+            }
+
+            let isDefault = given[i] == none
+            let from = isDefault ? body.source : source
+            let argumentModel = isDefault ? body.source.model : model
+            let written = plan.copy(from.document, argument.span)
+            if !isDefault && LanguageServer.isSteady(argumentModel, argument) || (isDefault && LiteralExpressionSyntax.cast(argument) != none) || LanguageServer.isLiteral(argument),
+                let text = LanguageServer.converted(written, argument, argumentModel, to: parameter.type) {
+                for use in uses {
+                    let isAlone = text != written || LanguageServer.isPrimary(argument) || LanguageServer.isDelimited(use.parent!)
+                    replaced.append((span: use.span, text: isAlone ? text : "(\(text))"))
+                }
+
+                continue
+            }
+
+            // Written once, where it is first of all to be evaluated.
+            if uses.count == 1 && unsteady == 1 && body.statements.isEmpty && receiver == none, let value = body.value, LanguageServer.runsFirst(uses[0], in: value),
+                let text = LanguageServer.converted(written, argument, argumentModel, to: parameter.type) {
+                let isAlone = text != written || LanguageServer.isPrimary(argument) || LanguageServer.isDelimited(uses[0].parent!)
+                replaced.append((span: uses[0].span, text: isAlone ? text : "(\(text))"))
+                continue
+            }
+
+            guard statement != none, LanguageServer.isFirstCall(call.syntax.node, in: statement!) else {
+                throw place.no("the argument for '\(parameter.name)' of the call at \(at) would be evaluated \(uses.count == 1 ? "in another order" : "\(uses.count) times"), and a 'let' for it cannot go before it")
+            }
+
+            if uses.isEmpty && !LanguageServer.callsAnything(argument) {
+                continue
+            }
+
+            let name = fresh(parameter.name)
+            let tag = "\(at) \(name)"
+            var annotation = ""
+            if LanguageServer.naturalType(argumentModel, argument) != SymbolDisplay.type(parameter.type) {
+                guard let type = LanguageServer.writtenType(parameter.type) else {
+                    throw place.no("the type of '\(parameter.name)' cannot be written")
+                }
+
+                annotation = ": \(type)"
+            }
+
+            before.append(uses.isEmpty ? "_ = \(written)\n\(margin)" : "let \(EditPlan.declaring(tag, name))\(annotation) = \(written)\n\(margin)")
+            for use in uses {
+                replaced.append((span: use.span, text: EditPlan.using(tag, name)))
+            }
+        }
+
+        // The body's own names, and its type's members.
+        for token in tokens where SyntaxFacts.canName(token.kind as SableKind) || token.kind == SableKind.SelfKeyword.raw {
+            guard let parent = token.parent else {
+                continue
+            }
+
+            if SelfExpressionSyntax.cast(parent) != none {
+                if let known = receiver {
+                    replaced.append((span: token.span, text: known))
+                }
+
+                continue
+            }
+
+            guard let symbol = body.model.getSymbolOfToken(token) else {
+                continue
+            }
+
+            if let local = symbol as? LocalSymbol {
+                if taken.contains(local.name) && !local.declarations.isEmpty && !replaced.contains(where: { $0.span == token.span }) {
+                    if let declaration = Symbol.nameTokenOf(local, local.declarations[0]), declaration.span == token.span {
+                        let name = fresh(local.name)
+                        for each in tokens where each.text == local.name && SemanticModel.sameSymbol(body.model.getSymbolOfToken(each), local) {
+                            let tag = "\(at) \(name)"
+                            replaced.append((span: each.span, text: each.span == token.span ? EditPlan.declaring(tag, name) : EditPlan.using(tag, name)))
+                        }
+                    }
+                }
+
+                continue
+            }
+
+            let owner = symbol.containingSymbol
+            guard owner is NamedTypeSymbol || owner is ExtensionSymbol, symbol is FunctionSymbol || symbol is FieldSymbol, IdentifierNameSyntax.cast(parent) != none || GenericNameSyntax.cast(parent) != none else {
+                continue
+            }
+
+            if let access = parent.parent, MemberAccessExpressionSyntax.cast(access)?.name.node == parent || ImplicitMemberAccessExpressionSyntax.cast(access) != none {
+                continue
+            }
+
+            let isStatic = (symbol as? FunctionSymbol)?.isStatic ?? (symbol as? FieldSymbol)?.isStatic ?? false
+            if isStatic {
+                let type = (owner as? ExtensionSymbol)?.extendedType ?? owner as? NamedTypeSymbol
+                if LanguageServer.typeAround(member) != LanguageServer.typeAround(body.syntax.node), let named = type {
+                    replaced.append((span: TextSpan(start: token.span.start, length: 0), text: SymbolDisplay.type(named) + "."))
+                }
+            } else if let known = receiver {
+                replaced.append((span: TextSpan(start: token.span.start, length: 0), text: known + "."))
+            }
+        }
+
+        // The statements, then the value in the call's place.
+        for each in body.statements {
+            before.append(LanguageServer.copied(plan, body.source, LanguageServer.declarationSpan(body.source.document, each), replaced,
+                from: LanguageServer.indentAt(body.source.document, each.span.start), to: indent) + "\n\(margin)")
+        }
+
+        LanguageServer.addImports(plan, source.document, LanguageServer.modulesNamed(body.source, body.syntax.node).filter { _ in source.document.uri != body.source.document.uri }, tentative: true)
+        guard let value = body.value else {
+            // Nothing to give: the statements are all there is.
+            guard isStatement, let known = statement else {
+                throw place.no("the value of the call at \(at) is used, and '\(function.name)' gives none")
+            }
+
+            let written = before.build()
+            if written.isEmpty {
+                plan.remove(source.document, LanguageServer.removalSpan(source.document, known))
+            } else {
+                plan.change(source.document, known.span, written.trimmedEnd())
+            }
+
+            return
+        }
+
+        if let known = statement, !before.isEmpty {
+            plan.insert(source.document, known.span.start, before.build())
+        }
+
+        var text = LanguageServer.copied(plan, body.source, value.span, replaced)
+        if isStatement {
+            if InvocationExpressionSyntax.cast(LanguageServer.innermost(value)) == none && AssignmentExpressionSyntax.cast(value) == none {
+                text = "_ = " + text
+            }
+        } else {
+            guard let typed = LanguageServer.converted(text, value, body.model, to: function.returnType) else {
+                throw place.no("the type of its value cannot be written")
+            }
+
+            if typed == text && !LanguageServer.isPrimary(value) && !LanguageServer.isDelimited(whole) {
+                text = "(\(text))"
+            } else {
+                text = typed
+            }
+        }
+
+        plan.change(source.document, whole.span, text)
+    }
+
+    static fn isLiteral(_ node: SyntaxNode) -> Bool => LiteralExpressionSyntax.cast(node) != none
+
+    static fn defaultOf(_ parameter: ParameterSymbol) -> SyntaxNode? {
+        return parameter.declarations.first.flatMap { ParameterSyntax.cast($0) }?.defaultValue?.value.node
+    }
+
+    /// An expression with the 'try' and 'await' around it.
+    static fn outermost(_ node: SyntaxNode) -> SyntaxNode {
+        var at = node
+        while let parent = LanguageServer.syntaxParent(at) {
+            let waits = PrefixUnaryExpressionSyntax.cast(parent)?.operatorToken.kind == SableKind.AwaitKeyword.raw
+            let tries = TryExpressionSyntax.cast(parent).map { $0.questionOrBangToken == none && $0.catchKeyword == none } ?? false
+            if !waits && !tries {
+                break
+            }
+
+            at = parent
+        }
+
+        return at
+    }
+
+    /// An expression without them.
+    static fn innermost(_ node: SyntaxNode) -> SyntaxNode {
+        if let attempt = TryExpressionSyntax.cast(node) {
+            return LanguageServer.innermost(attempt.expression.node)
+        }
+
+        if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AwaitKeyword.raw {
+            return LanguageServer.innermost(unary.operand.node)
+        }
+
+        return node
+    }
+
+    /// Whether nothing before a call in its statement calls anything, or
+    /// reads what the call may change.
+    static fn isFirstCall(_ call: SyntaxNode, in statement: SyntaxNode) -> Bool {
+        if LocalDeclarationStatementSyntax.cast(statement) != none || ReturnStatementSyntax.cast(statement) != none || ExpressionStatementSyntax.cast(statement) != none {
+            if let value = LocalDeclarationStatementSyntax.cast(statement)?.declarator.initializer?.value.node ?? ReturnStatementSyntax.cast(statement)?.expression?.node ?? ExpressionStatementSyntax.cast(statement)?.expression.node,
+                LanguageServer.innermost(value) == call {
+                return true
+            }
+        }
+
+        for token in statement.descendantTokens() where token.span.end <= call.span.start && SyntaxFacts.canName(token.kind as SableKind) {
+            if let parent = token.parent, IdentifierNameSyntax.cast(parent) != none, AssignmentExpressionSyntax.cast(parent.parent ?? parent)?.left.node != parent {
+                return false
+            }
+        }
+
+        for node in statement.descendantNodes() where node.span.end <= call.span.start {
+            if InvocationExpressionSyntax.cast(node) != none || ElementAccessExpressionSyntax.cast(node) != none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a use in an expression is evaluated always, once, and before
+    /// any call or read of anything that may change.
+    static fn runsFirst(_ use: SyntaxToken, in value: SyntaxNode) -> Bool {
+        var child = use.parent
+        while let node = child, node != value, let parent = node.parent {
+            if ClosureExpressionSyntax.cast(parent) != none || BraceClosureExpressionSyntax.cast(parent) != none || (!parent.isList && LanguageServer.runsOnlySometimes(node, of: parent)) {
+                return false
+            }
+
+            child = parent
+        }
+
+        for node in value.descendantNodesAndSelf() where node.span.end <= use.span.start {
+            if InvocationExpressionSyntax.cast(node) != none || ElementAccessExpressionSyntax.cast(node) != none || MemberAccessExpressionSyntax.cast(node) != none || IdentifierNameSyntax.cast(node) != none {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The type or extension a member is in.
+    static fn typeAround(_ member: SyntaxNode) -> String? {
+        var at = member.parent
+        while let node = at {
+            if let parts = GeneratorRequests.typeParts(node) {
+                return parts.identifier.text
+            }
+
+            if let ext = ExtensionDeclarationSyntax.cast(node) {
+                return ext.type.node.text.trimmed()
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    fn inlineCall(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (function, found) = LanguageServer.functionAt(place), let call = found, function.functionKind == .Ordinary,
+            !function.declarations.isEmpty, place.analysis.documentOf(function.declarations[0]) != none else {
+            return none
+        }
+
+        place.title = "Inline this call of '\(function.name)'"
+        let body = try LanguageServer.inlinedBody(place, function)
+        guard let bound = LanguageServer.boundCall(place.source, call) else {
+            throw place.no("the call has an error")
+        }
+
+        let plan = EditPlan()
+        try inline(place, plan, function, body, CodeCall(source: place.source, syntax: call, bound: bound))
+        return plan
+    }
+
+    fn inlineFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (function, _) = LanguageServer.functionAt(place), function.functionKind == .Ordinary,
+            !function.declarations.isEmpty, place.analysis.documentOf(function.declarations[0]) != none else {
+            return none
+        }
+
+        place.title = "Inline '\(function.name)' at every call and remove it"
+        let body = try LanguageServer.inlinedBody(place, function)
+        if place.offering {
+            return EditPlan()
+        }
+
+        let (calls, others) = try calls(place.snapshot, place.analysis, function)
+        if let other = others.first {
+            throw place.no("'\(function.name)' is used without being called at \(other.source.place(other.token.parent!))")
+        }
+
+        if LanguageServer.relatives(place.analysis, function).count > 1 {
+            throw place.no("'\(function.name)' meets a protocol's requirement")
+        }
+
+        let plan = EditPlan()
+        plan.names.insert(function.name)
+        for call in calls {
+            try inline(place, plan, function, body, call)
+        }
+
+        plan.remove(body.source.document, LanguageServer.removalSpan(body.source.document, body.syntax.node))
+        return plan
+    }
+}

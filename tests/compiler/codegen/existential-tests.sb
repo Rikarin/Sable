@@ -459,24 +459,26 @@ struct Val: Named {
     mutating fn bump() { name = name + "?" }
 }
 
-fn rename(_ value: any Named) {
+fn rename(_ value: inout any Named) {
     value.name = "x"
     value.bump()
     print(value.name)
 }
 
-fn append(_ value: any Named, _ suffix: String) {
+fn append(_ value: inout any Named, _ suffix: String) {
     value.name += suffix
 }
 
 fn anExistentialParameterIsChangedThroughItsSlots() {
     let r = Ref()
-    rename(r)
+    var held: any Named = r
+    rename(&held)
     print(r.name)
-    append(r, "1")
+    append(&held, "1")
     print(r.name == "x!1" ? 1 : 0)
     let v = Val()
-    rename(v)
+    var copy: any Named = v
+    rename(&copy)
     print(v.name)
 }
 
@@ -1467,18 +1469,18 @@ final class Shared: Holder {
     var box = Box()
 }
 
-var gets = 0
-var sets = 0
+unsafe var gets = 0
+unsafe var sets = 0
 
 struct Computed: Holder {
     var kept = Box()
     var box: Box {
         get {
-            gets += 1
+            unsafe { gets += 1 }
             return kept
         }
         set {
-            sets += 1
+            unsafe { sets += 1 }
             kept = newValue
         }
     }
@@ -1526,7 +1528,7 @@ fn main() {
 
     var d: any Holder = Computed()
     change(&d)
-    print("gets \(gets) sets \(sets)")
+    unsafe { print("gets \(gets) sets \(sets)") }
     print(show(d))
 
     let owner = Owner()
@@ -2861,3 +2863,470 @@ fn main() {
     print(boxed(a))
     print(boxed(b))
 }
+//=== an-optional-an-existential-holds-is-asked-of-what-it-holds
+// #1386: 'is', 'as?', 'as!' and a pattern ask the optional itself first, then
+// what it holds, at any depth, none of 'none'.
+module Test
+
+class Animal { 
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("gone \(name)") }
+}
+final class Dog: Animal { }
+protocol Named { fn title() -> String }
+struct Tag: Named { let text: String; fn title() -> String => "tag \(text)" }
+
+fn show(_ x: any Any) -> String {
+    var text = "\(x is Int) \(x is Int?) \((x as? Int).map { "\($0)" } ?? "none")"
+    match x {
+        case let n as Int => text += " int \(n)"
+        default => text += " no"
+    }
+    match x {
+        case is Int => text += " is"
+        default => text += " not"
+    }
+    return text
+}
+
+fn ask<T>(_ x: any Any, _ type: T.Type) -> Bool => x is T
+fn held<T>(_ x: T) -> Bool => x is Int
+
+@main
+fn main() {
+    let items: (any Any)[] = [5, (none as Int?), (3 as Int?)]
+    for x in items {
+        print(show(x))
+    }
+
+    print((items[2] as! Int) + 1)
+
+    // Nested.
+    let two: Int?? = 7
+    let inner: Int?? = .Some(none)
+    let outer: Int?? = none
+    for x in [two as any Any, inner, outer] {
+        print("\(show(x)) \(x is Int??) \((x as? Int?).map { "\($0)" } ?? "no")")
+    }
+
+    // Objects.
+    let dog: Dog? = Dog("Rex")
+    let lost: Dog? = none
+    for x in [dog as any Any, lost] {
+        print("\(x is Dog) \(x is Animal) \(x is Dog?) \(x is AnyObject) \((x as? Animal)?.name ?? "none") \((x as? AnyObject) != none) \(x is Int)")
+        if let a = x as? Dog {
+            print(a === dog!)
+        }
+        match x { 
+            case let o as AnyObject => print("object")
+            default => print("nothing")
+        }
+    }
+
+    // A protocol, a string, a union and in an optional.
+    let tag: Tag? = Tag { text: "a" }
+    let t: any Any = tag
+    print((t as? any Named)?.title() ?? "none")
+    print(t is Named)
+    let s: any Any = ("text" as String?)
+    print((s as? String) ?? "none")
+    let u: (Int | String)? = "u"
+    let v: any Any = u
+    print("\(v is String) \(v is Int) \(v as? (Int | String)) \(s as? (Int | String)) \(items[1] as? (Int | String))")
+    print(type(of: items[2]))
+    print("\(ask(items[2], Int.self)) \(ask(items[1], Int.self)) \(ask(s, String.self)) \(ask(items[2], String.self)) \(held(items[2])) \(held(items[1]))")
+    let again: (any Any)? = items[2]
+    let twice: any Any = again
+    print(twice is Int)
+    if twice is Int {
+        print(twice + 1)
+    }
+}
+//=== an-optional-protocol-value-is-changed-through-its-chain
+// Calls, assignments, compound ones and subscripts, of a struct and of an
+// object, in a variable, a parameter, fields, a dictionary and an array
+// (#1595).
+module Test
+protocol Counter {
+    var n: Int { get set }
+    var twice: Int { get set }
+    mutating fn bump()
+    mutating fn grow(_ by: Int) -> Int
+    subscript(i: Int) -> Int { get set }
+}
+extension Counter { mutating fn bumpTwice() { bump()
+ bump() } }
+struct S: Counter {
+    var n = 0
+    var twice: Int { get { return n * 2 } set { n = newValue / 2 } }
+    mutating mutating fn bump() { n += 1 }
+    mutating fn grow(_ by: Int) -> Int { n += by
+ return n }
+    subscript(i: Int) -> Int { get { return n + i } set { n = newValue - i } }
+}
+final class C: Counter {
+    var n = 100
+    var twice: Int { get { return n * 2 } set { n = newValue / 2 } }
+    mutating fn bump() { n += 1 }
+    fn grow(_ by: Int) -> Int { n += by
+ return n }
+    subscript(i: Int) -> Int { get { return n + i } set { n = newValue - i } }
+}
+struct Holder { var c: any Counter
+ var o: (any Counter)? = none }
+class Box { var h: Holder? = none
+ var c: (any Counter)? = none }
+protocol Obj: AnyObject { var n: Int { get set } 
+ mutating fn bump() }
+final class OC: Obj { var n = 1
+ fn bump() { n += 1 } }
+fn all(_ c: inout (any Counter)?) -> String {
+    c?.bump()
+    let g = c?.grow(2)
+    c?.n += 3
+    c?.twice += 2
+    c?[1] = 20
+    c?[1] += 1
+    c?.bumpTwice()
+    return "\(g:?) \(c?.n:?)"
+}
+fn main() {
+    var s: (any Counter)? = S()
+    var c: (any Counter)? = C()
+    let kept = s
+    print("\(all(&s)) \(all(&c)) \(kept?.n:?)")
+    var none1: (any Counter)? = none
+    print(all(&none1))
+    let b = Box()
+    b.c = S()
+    b.c?.n = 5
+    b.c?.bump()
+    b.h = Holder(c: S(), o: S())
+    b.h?.c.bump()
+    b.h?.o?.n = 7
+    b.h?.o?.bump()
+    b.h?.o?[0] += 1
+    print("\(b.c?.n:?) \(b.h?.c.n:?) \(b.h?.o?.n:?)")
+    var d: [String: any Counter] = ["a": S()]
+    d["a"]?.bump()
+    d["a"]?.n += 4
+    d["b"]?.bump()
+    print("\(d["a"]?.n:?) \(d["b"]?.n:?)")
+    var xs: (any Counter)?[] = [S(), none, C()]
+    for i in 0..<3 { xs[i]?.bump()
+ xs[i]?.n += 1 }
+    print("\(xs[0]?.n:?) \(xs[1]?.n:?) \(xs[2]?.n:?)")
+    let o: (any Obj)? = OC()
+    o?.n = 4
+    o?.n += 1
+    print(o!.n)
+}
+// A '@flags' enum's value is an integer, but a box of one, of an array, an
+// optional or a union of them is no box of an 'Int': it is written out, asked
+// what it is and cast as what was put in it (#1652).
+//=== a-box-of-a-flags-enum-is-no-box-of-an-integer-1
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct A {
+    @flags enum X { p, q }
+}
+
+@flags enum Y: U8 { a, b }
+
+protocol Named {
+    fn name() -> String
+}
+
+extension A.X: Named {
+    fn name() -> String => "X \(self)"
+}
+
+extension Int: Named {
+    fn name() -> String => "Int \(self)"
+}
+
+/// A value put in a box where its type is not known.
+fn erased<T>(_ value: T) -> any Any => value as any Any
+
+/// What a box is said to hold.
+fn told(_ box: any Any) -> String {
+    match box {
+        case let x as Int => return "Int \(x)"
+        case let x as A.X => return "A.X \(x)"
+        case let x as Y => return "Y \(x)"
+        case let xs as Int[] => return "Int[] \(xs)"
+        case let xs as A.X[] => return "A.X[] \(xs)"
+        case let xs as A.X[][] => return "A.X[][] \(xs)"
+        default => return "\(box)"
+    }
+}
+
+/// A box beside what is in it.
+fn both<T>(_ value: T) {
+    print("\(value) \(value as any Any) \(erased(value)) \(told(value as any Any)) \(told(erased(value)))")
+    print("\(value:?) \((value as any Any):?) \(type(of: value as any Any))")
+}
+
+fn main() {
+    both(A.X.q)
+    both(2)
+    both(A.X.p | A.X.q)
+    both(Y.b)
+    both([A.X.q])
+    both([2])
+    both([[A.X.p], [A.X.q]])
+    print("\(A.X.q) \(A.X.q as any Any) \([A.X.q]) \([A.X.q] as any Any) \([Y.a, Y.b][0..<1] as any Any)")
+    let q = A.X.q as any Any
+    print("\(q is A.X) \(q is Int) \(q is Y) \((q as? A.X) == A.X.q) \((q as? Int) == none)")
+    let present: A.X? = A.X.q
+    let held = present as any Any
+    print("\(present) \(held) \(held is A.X) \(held is Int) \(held is A.X?) \(held is Int?) \((held as? A.X) == A.X.q)")
+    let either: A.X | String = A.X.q
+    let one = either as any Any
+    print("\(one) \(one is A.X) \(one is Int) \(erased(either)) \(erased(either) is A.X)")
+    print("\((q as! any Named).name()), \((2 as any Any as! any Named).name()), \((held as! any Named).name())")
+    print("\(["x": A.X.q] as any Any) \((A.X.q, 2))")
+}
+//=== a-box-of-a-flags-enum-is-no-box-of-an-integer-2
+//@ run: run -O2
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct A {
+    @flags enum X { p, q }
+}
+
+@flags enum Y: U8 { a, b }
+
+protocol Named {
+    fn name() -> String
+}
+
+extension A.X: Named {
+    fn name() -> String => "X \(self)"
+}
+
+extension Int: Named {
+    fn name() -> String => "Int \(self)"
+}
+
+/// A value put in a box where its type is not known.
+fn erased<T>(_ value: T) -> any Any => value as any Any
+
+/// What a box is said to hold.
+fn told(_ box: any Any) -> String {
+    match box {
+        case let x as Int => return "Int \(x)"
+        case let x as A.X => return "A.X \(x)"
+        case let x as Y => return "Y \(x)"
+        case let xs as Int[] => return "Int[] \(xs)"
+        case let xs as A.X[] => return "A.X[] \(xs)"
+        case let xs as A.X[][] => return "A.X[][] \(xs)"
+        default => return "\(box)"
+    }
+}
+
+/// A box beside what is in it.
+fn both<T>(_ value: T) {
+    print("\(value) \(value as any Any) \(erased(value)) \(told(value as any Any)) \(told(erased(value)))")
+    print("\(value:?) \((value as any Any):?) \(type(of: value as any Any))")
+}
+
+fn main() {
+    both(A.X.q)
+    both(2)
+    both(A.X.p | A.X.q)
+    both(Y.b)
+    both([A.X.q])
+    both([2])
+    both([[A.X.p], [A.X.q]])
+    print("\(A.X.q) \(A.X.q as any Any) \([A.X.q]) \([A.X.q] as any Any) \([Y.a, Y.b][0..<1] as any Any)")
+    let q = A.X.q as any Any
+    print("\(q is A.X) \(q is Int) \(q is Y) \((q as? A.X) == A.X.q) \((q as? Int) == none)")
+    let present: A.X? = A.X.q
+    let held = present as any Any
+    print("\(present) \(held) \(held is A.X) \(held is Int) \(held is A.X?) \(held is Int?) \((held as? A.X) == A.X.q)")
+    let either: A.X | String = A.X.q
+    let one = either as any Any
+    print("\(one) \(one is A.X) \(one is Int) \(erased(either)) \(erased(either) is A.X)")
+    print("\((q as! any Named).name()), \((2 as any Any as! any Named).name()), \((held as! any Named).name())")
+    print("\(["x": A.X.q] as any Any) \((A.X.q, 2))")
+}
+
+//=== an-extension-member-of-a-generic-protocol-that-another-refines
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// On an 'any One' for 'protocol One: H<Int>', of an instance of a generic
+// type too: it trapped (#1697).
+module Test
+
+import Sable.Core
+
+protocol H<T> {
+    fn take(_ t: T) -> String
+    var name: String { get }
+}
+
+extension H {
+    fn twice(_ t: T) -> String => take(t) + take(t)
+    var loud: String => name + "!"
+    subscript(_ t: T) -> String => take(t) + name
+    fn pairs(with other: T, times: Int = 2) -> String {
+        var s = ""
+        for _ in 0..<times {
+            s += twice(other)
+        }
+        return s
+    }
+}
+
+protocol One: H<Int> {
+    fn own() -> Int
+}
+
+extension One {
+    fn outer() -> String => twice(own()) + loud + self[own()]
+    fn thrice() -> String => take(own()) + twice(own())
+}
+
+protocol Two: One { }
+
+struct A: One {
+    let name = "a"
+    fn take(_ t: Int) -> String => "\(t)"
+    fn own() -> Int => 4
+}
+
+final class C: Two {
+    let name = "c"
+    fn take(_ t: Int) -> String => "<\(t)>"
+    fn own() -> Int => 5
+}
+
+struct G<X>: Two {
+    let x: X
+    let name = "g"
+    fn take(_ t: Int) -> String => "{\(t)}"
+    fn own() -> Int => 6
+}
+
+fn show(_ b: any One) {
+    print(b.twice(1))
+    print(b.loud)
+    print(b[2])
+    print(b.pairs(with: 3))
+    print(b.outer())
+    print(b.thrice())
+}
+
+fn generic<T: One>(_ t: T) -> String => t.outer() + t.twice(8)
+
+show(A())
+show(C())
+show(G(x: "s"))
+let two: any Two = C()
+print(two.twice(1))
+print(two.loud)
+print(two[2])
+print(two.outer())
+print(two.thrice())
+let g: any Two = G(x: 1.5)
+print(g.twice(1))
+print(g.loud)
+print(g[2])
+print(g.outer())
+print(g.thrice())
+print(generic(A()))
+print(generic(G(x: 3)))
+let b: any One = A()
+print(generic(b))
+let f = b.twice
+print(f(3))
+let h: any H<Int> = b
+print(h.twice(1))
+print(h.loud)
+print(h[0])
+//=== a-flags-enum-is-written-out-by-its-cases-wherever-it-is-held
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Collections
+
+@flags @derive(Hashable)
+enum X { p, q, r }
+
+alias Tree = X | Tree[]
+alias Numbers = Int | Numbers[]
+
+union Held {
+    One(X)
+    Many(X[])
+    Named(x: X, n: Int)
+}
+
+struct Pair<T> {
+    var a: T
+    var b: T?
+}
+
+final class Node {
+    var x: X = .q
+    var next: Node? = none
+}
+
+/// Written out where its type is known, where it is not, and in a box, with
+/// the type the box says it holds.
+fn all<T>(_ value: T) {
+    let box = value as any Any
+    print("\(value) | \(value:?) | \(box) | \(type(of: box)) \(box is Int)")
+}
+
+fn main() {
+    let two: X = [.p, .q]
+    let nothing: X = []
+    let present: X? = two
+    let either: X | String = two
+    let tree: Tree = [X.q, [two]]
+    let leaf: Tree = two
+    let numbers: Numbers = [1, [2]]
+    print("\([X.q]) \(present) \(["k": X.q]) \((two, 1)) \([two, nothing]) \([two]:?)")
+    all(two)
+    all([two, .r])
+    all([[X.p], [X.q, .r]])
+    all(present)
+    all([present, none])
+    all(["k": two])
+    all([X.q: 1])
+    all(Set([X.r]))
+    all((two, 1))
+    all((x: X.p, y: [two]))
+    all(Pair(a: two, b: X.q))
+    all(Pair(a: 3, b: 2))
+    all(Node())
+    all(Held.One(two))
+    all(Held.Many([two]))
+    all(Held.Named(x: two, n: 3))
+    all(either)
+    all([either])
+    all(tree)
+    all([tree])
+    all(leaf)
+    let known = tree as any Any
+    print("\(known is Tree) \(known is Numbers) \((numbers as any Any) is Tree) \((leaf as any Any) is X)")
+    print("\(Reflect.describe([two])) \(Reflect.fieldDescriptions(Pair(a: two, b: X.p))) \(Reflect.fieldTypeNames(Pair(a: two, b: X.p)))")
+    print("\(((two, 1) as any Any) is (Int, Int)) \(((two, 1) as any Any) is (X, Int)) \((["k": two] as any Any) is [String: X]) \((["k": two] as any Any) is [String: Int])")
+}
+//=== a-flags-enum-is-written-out-by-its-cases-wherever-it-is-held-unoptimised
+//@ source: a-flags-enum-is-written-out-by-its-cases-wherever-it-is-held
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-flags-enum-is-written-out-by-its-cases-wherever-it-is-held-optimised
+//@ source: a-flags-enum-is-written-out-by-its-cases-wherever-it-is-held
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1

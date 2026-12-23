@@ -77,6 +77,35 @@ fn degenerateGradientsPaintTheirLastStopAndNoStopsNothing() {
     expect(clear.color(at: PointF(x: 0, y: 0)).a == 0)
 }
 
+@test(arguments: [GradientInterpolation.Premultiplied, .Straight])
+fn degenerateGradientsKeepATranslucentStopsColour(_ interpolation: GradientInterpolation) {
+    // The last stop, 50% red and 25% green at half opacity, is painted as it
+    // is, however the stops are mixed.
+    let last = Color(r: 0.5, g: 0.25, b: 0, a: 0.5)
+    let stops = [GradientStop(0, .blue), GradientStop(1, last)]
+    let at = PointF(x: 2, y: 2)
+    let paints: (String, Paint)[] = [
+        ("linear", .Linear(LinearGradient(from: at, to: at, stops: stops, interpolation: interpolation))),
+        ("radial", .Radial(RadialGradient(center: at, radius: 0, stops: stops, interpolation: interpolation))),
+        ("between equal circles", .Radial(RadialGradient(center: at, radius: 3, focalRadius: 3, stops: stops, interpolation: interpolation))),
+        ("conic", .Conic(ConicGradient(center: at, startAngle: 1, endAngle: 1, stops: stops, interpolation: interpolation))),
+    ]
+    for (name, paint) in paints {
+        var canvas = Canvas(width: 4, height: 4)
+        canvas.fill(square(0, 0, 4), with: paint)
+        // Premultiplied: 0.5 × 0.5 × 255 = 63.75, 0.25 × 0.5 × 255 = 31.9
+        // and 0.5 × 255 = 127.5.
+        let p = canvas.premultipliedImage[1, 3]
+        expect((Int(p.r) - 64).abs() <= 1 && (Int(p.g) - 32).abs() <= 1 && p.b == 0 && (Int(p.a) - 128).abs() <= 1, "\(name): \(p)")
+        expect(match paint {
+            case .Linear(let g) => near(g.color(at: at), last, within: 0.01)
+            case .Radial(let g) => near(g.color(at: at), last, within: 0.01)
+            case .Conic(let g)  => near(g.color(at: at), last, within: 0.01)
+            case _              => false
+        }, name)
+    }
+}
+
 @test
 fn aRadialGradientGoesOutFromItsFocus() {
     let g = RadialGradient(center: PointF(x: 0, y: 0), radius: 8, stops: blackToWhite)
@@ -218,6 +247,59 @@ fn aClipIsTheProductOfItsPathsMasks(_ antialias: Bool) {
         expected = mask
         expect(canvas.clip == expected)
     }
+}
+
+/// The row of the canvas a pattern of columns, 51 up to the fourth and 204
+/// from it on, paints, moved by (x, y).
+fn movedColumns(_ x: F32, _ y: F32, _ filter: SamplingFilter) -> U8[] {
+    var columns = Image(width: 8, height: 8, fill: Rgba8(r: 51, g: 51, b: 51))
+    for row in 0..<8 {
+        for column in 4..<8 {
+            columns[column, row] = Rgba8(r: 204, g: 204, b: 204)
+        }
+    }
+
+    var canvas = Canvas(width: 8, height: 8)
+    canvas.fill(square(0, 0, 8), with: .Pattern(ImagePattern(columns, filter: filter, transform: Matrix3x2(translation: Vector2(x, y)))))
+    var row: U8[] = []
+    for column in 0..<8 {
+        row.append(canvas.image[column, 4].r)
+    }
+
+    return row
+}
+
+@test
+fn aBicubicPatternMovedByPartOfAPixelIsBlended() {
+    // Mitchell and Netravali's cubic (B = C = 1/3) is
+    // k(x) = (7|x|³ - 12|x|² + 16/3) / 6 within 1 and
+    // (-7/3|x|³ + 12|x|² - 20|x| + 32/3) / 6 from there to 2. Half a pixel
+    // across, the texels are 1.5, 0.5, 0.5 and 1.5 away, k(0.5) = 77/144 and
+    // k(1.5) = -5/144, and column x reads those from x - 2 to x + 1:
+    //   x = 3: 51 - 153 × 5/144 = 45.7
+    //   x = 4: 51 + 153 / 2 = 127.5
+    //   x = 5: 204 + 153 × 5/144 = 209.3
+    for (x, y) in [(F32(0.5), F32(0.5)), (F32(0.5), F32(0)), (F32(0.5), F32(2))] {
+        let row = movedColumns(x, y, .Bicubic)
+        for (column, want) in [(0, 51), (2, 51), (3, 46), (4, 128), (5, 209), (6, 204)] {
+            expect((Int(row[column]) - want).abs() <= 1, "(\(x), \(y)): \(row)")
+        }
+    }
+
+    // Half a pixel down alone, the columns are read at their middles, where
+    // k(0) = 8/9 and k(1) = 1/18: the edge's are 51 + 153/18 = 59.5 and
+    // 204 - 153/18 = 195.5.
+    let down = movedColumns(0, 0.5, .Bicubic)
+    for (column, want) in [(2, 51), (3, 59), (4, 195), (5, 204)] {
+        expect(Int(down[column]) - want >= 0 && Int(down[column]) - want <= 1, "\(down)")
+    }
+}
+
+@test(arguments: [(F32(0), F32(0)), (2, 0), (-1, 3), (0, -2)])
+fn aBicubicPatternMovedByWholePixelsIsTheNearest(_ x: F32, _ y: F32) {
+    let row = movedColumns(x, y, .Bicubic)
+    expect(row == movedColumns(x, y, .Nearest))
+    expect(row.allSatisfy { $0 == 51 || $0 == 204 })
 }
 
 @test

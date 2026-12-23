@@ -1,0 +1,68 @@
+module Sable.Crypto
+
+import Sable.IO
+
+/// What another reader reads, decrypted: what an `EncryptingWriter`, or
+/// Tink's AES-GCM-HKDF streaming AEAD, wrote.
+///
+/// Nothing is given that was not authenticated: a segment's tag is checked
+/// before the first byte of it is given. So what has been read is what was
+/// written, from its start and in its order, but only the reader's end says
+/// that it is all of it. A stream cut short, even between two segments, one
+/// changed, or one of another key or associated data is an
+/// `IoError.InvalidData`, now and at every read after: what must be whole to
+/// be acted on is to be acted on once the end was read.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// let key = SymmetricKey.random(byteCount: 32)
+/// let writer = try! EncryptingWriter(MemoryStream(), key: key, segmentByteCount: 100)
+/// try! writer.write(U8[](repeating: 5, count: 1000))
+/// try! writer.finish()
+/// let whole = writer.inner.bytes
+/// let cut = try! DecryptingReader(MemoryStream(whole[..<300].toArray()), key: key, segmentByteCount: 100)
+/// assert((try? cut.readToEnd()) == none)
+/// ```
+public final class DecryptingReader<Inner: Reader>: Reader {
+    var opener: SegmentOpener
+
+    /// The reader the encrypted bytes come from, which is read to its end.
+    public var inner: Inner
+
+    /// Reading the reader, and decrypting under the key, the associated data
+    /// and the segments' length it was encrypted with.
+    public init(_ inner: Inner, key: SymmetricKey, associatedData: U8[:] = [], segmentByteCount: Int = 65536) throws(CryptoError) {
+        opener = try SegmentOpener(key, associatedData: associatedData, segmentByteCount: segmentByteCount)
+        self.inner = inner
+    }
+
+    deinit {
+        secureZero(&opener.buffer)
+    }
+
+    public fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        while true {
+            let given = opener.give(into: &bytes)
+            if given > 0 || !opener.needsMore {
+                return given
+            }
+
+            opener.next()
+            while !opener.hasFailed && opener.filled < opener.buffer.count {
+                let got = try inner.read(into: &opener.buffer[opener.filled...])
+                if got == 0 {
+                    break
+                }
+
+                opener.filled += got
+            }
+
+            try opener.open()
+        }
+    }
+}

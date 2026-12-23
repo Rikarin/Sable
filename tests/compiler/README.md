@@ -143,7 +143,7 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
 | `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty but for comments: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
-| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), `target:<triple>` (that compiler writes objects for the triple: Apple's has no WebAssembly), `links:<triple>` (it links a program for it too), `libfuzzer` (that compiler links `-fsanitize=fuzzer`, as `sable fuzz` needs: Apple's cannot), or `sanitizers` (a program it links with `-fsanitize=address,undefined` runs, as `sable fuzz --replay` needs). `lldb` must start, and `lldb:python` run Python too (the plugin's); `clang++` (`CXX` or `clang++`) must read the C++ library's `<string>` |
+| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), `target:<triple>` (that compiler writes objects for the triple: Apple's has no WebAssembly), `links:<triple>` (it links a program for it too), `libfuzzer` (that compiler links `-fsanitize=fuzzer`, as `sable fuzz` needs: Apple's cannot), `ipv6` (the machine has the address `::1`), or `sanitizers` (a program it links with `-fsanitize=address,undefined` runs, as `sable fuzz --replay` needs). `lldb` must start, and `lldb:python` run Python too (the plugin's); `clang++` (`CXX` or `clang++`) must read the C++ library's `<string>` |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
 | `//@ nightly: <reason>` | too long for every push: left out with `--nightly skip` (CI's shards), run alone with `--nightly only` (the nightly workflow); run like any other case by default (below) |
 
@@ -252,7 +252,8 @@ Checks:
   `view: file`, the file, run again in place.
 - `same-tree`: the output (with `stdin`) or the file (with `view: file`)
   parses (`dump tree`) with no error to the input's tree: the same shape,
-  tokens and comments (what `fmt` must keep).
+  tokens and comments (what `fmt` must keep), but for a `;` and an empty
+  statement (which it takes out).
 - `empty`: the command printed nothing and exited 0. With
   `run: dump roundtrip`, which prints nothing for a file whose tree gives
   back its text and tiles, this is `roundtrip` and `tiles` checked by the
@@ -275,6 +276,9 @@ of these (a line starting `//` is a comment):
 | `log "<text>"` | the server logs (on standard error) a line with the text, not taken by an earlier `log`; shown from the text on, with `<n> ms` as `{n} ms` |
 | `open <path>` | `textDocument/didOpen` of that file of the case, version 1, with its text |
 | `write <path> "<text>"`, `delete <path>`, `copy <from> <to>` | a file of the case's directory written, deleted, or copied there (a directory with what is in it) |
+| `refactor <path> <line>:<character>[-<line>:<character>] <id> [<options>]` | `sable/refactor` of that place of a file of the case's, lines and characters from 0 as the protocol has them, `<options>` its JSON: the reason, where it is refused; else its edit is made, as `apply` makes one |
+| `apply <id>` | the workspace edit that request `<id>` was answered with (its `result`, or that one's `edit`), made in a copy of the case's directory: how each file it changes, makes or moves differs, then what `sable check` says of the program there. The files a `workspace/willRenameFiles` asked about are moved in the copy after its edit |
+| `run` | `sable run` of the case's package and of the copy: whether they print the same |
 | `raw "<text>"` | the text written to the server as it is, unframed |
 
 A pattern is JSON that a message matches when it has what the pattern has:

@@ -71,6 +71,10 @@ extension LlvmEmitter {
 
     fn function(_ function: SilFunction) {
         guard hasBuilds(function), let copies = buildCopies(function) else {
+            if chosenByInstructions(function) {
+                return
+            }
+
             if let found = featureCopies(function) {
                 let suffix = found.suffix
                 var fresh: SilFunction[] = []
@@ -193,6 +197,17 @@ extension LlvmEmitter {
     fn caller(_ function: SilFunction) -> (body: LlvmBuilder, given: LlvmValue[]) {
         var parameters: (type: LlvmType, name: String)[] = []
         var attributes: LlvmAttribute[][] = []
+        // Where a result and an error held in memory go, handed on as they came.
+        if LlvmEmitter.returnsInMemory(function.type) {
+            parameters.append((type: .pointer, name: "result.place"))
+            attributes.append(ValueAttributes.exclusive)
+        }
+
+        if LlvmEmitter.throwsInMemory(function.type) {
+            parameters.append((type: .pointer, name: "error.place"))
+            attributes.append(ValueAttributes.exclusive)
+        }
+
         for (i, a) in function.entry.arguments.enumerated() {
             parameters.append((type: LlvmEmitter.llvmParameterType(a.type), name: "p\(i)"))
             attributes.append(a.type is AddressType ? [.NoAlias] : [])
@@ -496,36 +511,30 @@ extension LlvmEmitter {
             return none
         }
 
-        var features: Set<String> = Set()
-        for block in function.blocks {
-            for instruction in block.instructions {
-                if let builtin = instruction as? BuiltinInst, let family = SimdBuiltins.instructionFamily(builtin.name, builtin.operands.map { $0.type }),
-                    (SimdBuiltins.instructionArch(builtin.name) ?? "x86_64") == "x86_64", let more = FunctionEmitter.featuresOf(family, "x86_64") {
-                    for feature in more {
-                        features.insert(feature)
-                    }
-                }
-            }
-        }
-
+        let features = instructionFeatures(function, guarded: true)
         if !features.contains(where: { $0.hasPrefix("+avx") }) {
             return none
         }
 
+        guard let copies = buildCopies(function, builds: false), !copies.isEmpty || LlvmEmitter.signatureHoldsVector(function.type) else {
+            return none
+        }
+
+        return (suffix: copySuffix(features), copies: copies)
+    }
+
+    /// The suffix of what is compiled for the features, known from here on.
+    fn copySuffix(_ features: Set<String>) -> String {
         var sorted: String[] = []
         for feature in features {
             sorted.append(feature)
         }
 
         sorted.sort()
-        guard let copies = buildCopies(function, builds: false), !copies.isEmpty || LlvmEmitter.signatureHoldsVector(function.type) else {
-            return none
-        }
-
         let joined = sorted.joined(separator: ",")
         let suffix = "$with." + joined.replacing("+", with: "").replacing(",", with: ".")
         copyFeatures[suffix] = joined
-        return (suffix: suffix, copies: copies)
+        return suffix
     }
 
     /// Whether a value of the type is, or has in it, a vector — not behind a

@@ -2257,7 +2257,9 @@ until it asks — `Task.isCancelled`, or `Task.checkCancellation()`, which
 throws `CancellationError`, as `Task.sleep`, a clock's `sleep` and `sleep` do
 when the sleep was cut short. Waiting for a task or a group's next child
 does not end early: the children are cancelled with the waiter, and finish
-as soon as they notice.
+as soon as they notice. In a `withTaskCancellationShield` the mark is kept
+apart (`cancel_held` in runtime/tasks.c), so that every wait asks the one flag
+it did, and only a cancellation looks for a shield.
 
 `async let x = value` spawns the value as a child task where it is
 declared: the binder binds the value as the body of an async closure,
@@ -2455,7 +2457,19 @@ object dropped by its spawner while the task ran looked like a race.
   checked — a named function, or another `@Sendable` parameter. In an
   `unsafe` block the programmer vouches for what is shared. `Task` is
   `@immutable`, so a handle crosses; an `@immutable` class may hold an
-  actor.
+  actor. A method given as a value brings its receiver, and a local function
+  what its body uses and what those it calls use, which is looked at once
+  every body is bound (`SharedCapture`, `checkTaskUses`), as it may be
+  declared after the task. What the tasks give is `Sendable` by the
+  constraints of `Task` and the groups; an `async let`'s result is checked
+  where it is bound (`checkChildResult`).
+- *Whose code it is.* The binder (BinderActors.sb) answers one question for
+  calls, closures, function values and property accesses: on which executor
+  does this code run, and is that the one the state is of? It is `self`'s,
+  so another actor of the same type is another; a closure that a task runs
+  has none; and `SilGenActors.sb` hops by the same answer
+  (`tests/negative/106-where-code-runs.sb`, `107-crossing.sb`,
+  `tests/compiler/codegen/isolation-tests.sb`).
 - *What is reached later.* A value stored into a field of an object that
   is shared already is shared as it is stored (`share_into`, a test of the
   header's bit, before every store of a value holding references into a
@@ -2466,10 +2480,14 @@ object dropped by its spawner while the task ran looked like a race.
   plain count.
 - *Actor state from closures.* An assignment to an actor's state from an
   async closure written inside it — `Task.spawn { count += 1 }` in an
-  actor's method — hops onto the actor for the read and the write
-  together, as its reads and calls did. A closure that cannot wait, run on
+  actor's method — is refused (S3206), as from any code outside the actor;
+  the closure calls a method that makes the change, `await add(1)`. A
+  closure that cannot wait, run on
   another thread (`Task.blocking`'s), may not touch an actor's state at all
   (S3238).
+- *Globals and statics* are reached by every task with nothing captured, so
+  they are checked where they are declared (S3211, `checkSharedVariable`): a
+  `let` of a Sendable type, `@MainActor`, or `unsafe`.
 - *Calls that would not wait* are rejected, as Swift rejects them (S3237):
   an actor's isolated member cannot meet a protocol's synchronous
   requirement — code reaching it through a generic or an existential would
@@ -3026,8 +3044,9 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   packages), and what the target cannot do (`lto` written where the link
   takes no bitcode, `strip` and `rpath` on Windows) have no effect.
 - **Packages of many files.** A package is every `.sb` under `src/`:
-  `src/main.sb` (or `[[bin]]`, or `src/bin/*.sb`) is a binary's entry, the
-  rest is the library. A binary is compiled with its package's library and
+  `src/main.sb` (or `[[bin]]`, `src/bin/*.sb` or `src/bin/*/main.sb`) is a
+  binary's entry, whose folder's other files are the binary's where it has a
+  folder of its own (docs/05 §5.2.2), and the rest is the library. A binary is compiled with its package's library and
   every dependency's, each file parsed with its own package's features (so
   `#if feature(x)` works). `Pipeline.Compile` takes many trees, and reports
   each error against its own file. Output goes to `target/dev/` or
@@ -3205,6 +3224,50 @@ member at a time.
   one of a library module nothing imports yet (every library module is
   compiled once, in the background, for its names; until then a list of
   names is marked incomplete, so that the editor asks again).
+- The kind of a place, for an editor's snippets and postfix templates
+  (`sable/placeKind`, of a text document position, #1411): `{ kind }`, one of
+  `file` (with `statements`, whether the file runs statements at its top),
+  `typeMembers` (with `type`, what declares them: `struct`, `extension`),
+  `statement`, `expression`, `type`, `attribute`, `parameterList`,
+  `matchArms`, `accessors`, `name`, `comment`, `string` and `disabled` (what
+  an `#if` leaves out). After a value and a `.`, `receiver` is the value's
+  `range`, its `type` as written, its `typeKind` (`array`, `optional`,
+  `enum`…) and whether `for` goes over it (`iterable`). The kind is read from
+  the tree the parser recovered, so it is there in code that is not whole and
+  compiles nothing; only the receiver's type is bound, as a completion's is.
+- Files moved (`workspace/willRenameFiles`, for `**/*.sb`, #1430): one that
+  goes to a folder whose files are of another module is given that `module`
+  line; it imports what it used of its old module, what used it imports the
+  new one, and what is named across the two is made `public` with what its
+  signature names (a struct's own initialiser written out), in every member of the
+  workspace that depends on the package and in doc examples. Files moved
+  together see each other as they did. Where the folder has no module, more
+  than one, or the file's own, there is no edit. The `public`s are annotated,
+  to be confirmed, for a client that takes annotations.
+- Refactorings (`EditPlan.sb`, #1201). Of functions: inline a call, or a
+  function at every call; change a signature; a parameter or a constant from
+  an expression; a computed property to a function, a closure to a local
+  function, `if` to `guard`, an `if` chain to `match`, a closure after the
+  parentheses into them, and each back. Of types: move a type to a file of its
+  own, or a declaration to another file or module; extract a protocol, an
+  extension or a superclass from members; generate an initialiser, equality,
+  a hash, a description and overrides; let only the type set a property, or
+  put a computed one in its place. A code action is offered by what is at the
+  caret, with no edit made; one that is for that place and cannot be done is
+  offered disabled, with the reason, to a client that shows it. The edit is
+  made by `codeAction/resolve`, by the command `sable.refactor`, or by the
+  request `sable/refactor` (`{ uri, range, id, options }`), which answers with
+  it. Two need to be told something: `change-signature` (`parameters`, the new
+  list; `renames`, the old name of each renamed; `values`, what calls pass for
+  each new one) and `move` (`to`, a file; `module`), offered with the client's
+  commands `sable.changeSignature` and `sable.moveDeclaration` where its
+  `initializationOptions` say `prompts`.
+
+  No edit is given untried: the plan is made into new texts, the packages it
+  reaches are compiled with them, and it is refused where there is a new
+  error, where a name in what it changed or moved would name another
+  declaration than it did, where a literal would be of another type, or where
+  a doc example that mentions what changed no longer compiles.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred
@@ -3567,6 +3630,78 @@ x64 container on an arm64 Mac, where lldb 21 launches the program but it
 stops at once with SIGILL. There only the DWARF check runs, with
 `llvm-dwarfdump-21 --verify`; the formatters are verified on macOS.
 
+*Where an error is thrown* (#1186). A build with debug information calls a
+runtime function that does nothing, `sable_will_throw`, at each `throw`, with
+where the error is and its type's metadata: a breakpoint by that name (`b
+sable_will_throw`, a debug adapter's function breakpoint) stops at every
+one, the line that throws the frame above. There the plugin gives the
+runtime's frame an argument, `error`, what is thrown (`frame variable error`,
+`p error.code`, and `sable-eval error` for an editor), and gdb's plugin has
+`p $_sable_thrown()`. An error a `try` passes on is not thrown again, so it
+stops once. A `throw` in the standard library stops where that code was
+compiled with debug information too. A build with none has no such call: SilGen
+lowers it (`will_throw`) only where the module is `debugged`. It costs a
+throw a call and a few instructions, and no allocation.
+
+*For an editor's debugger.* lldb-dap answers an `evaluate` whose expression
+starts with a backtick, in the context `repl`, with what an lldb command
+prints (lldb 18's with the command itself on a line before, so the answer is
+the last line). The plugin has two commands that print one line of JSON, run nothing
+in the program and write nothing to it (#1174, #1187):
+
+- `sable-eval [--start N] [--count N] [--call N] <expression>`: an expression
+  in Sable's syntax, in the frame the request names. `sable-eval
+  table["one"]` is `{"expression": "table[\"one\"]", "type": "Int?",
+  "value": "1", "count": 0, "children": []}`; a value with children (`"count"`
+  of them) lists those from `--start` on, at most 100 or `--count`, each with
+  its `"name"` and the `"expression"` that is it, to ask for its own by. An
+  expression is made of variables, stored fields (`self`'s by name alone too),
+  subscripts of arrays, slices and dictionaries, `count` and `isEmpty`,
+  `?.`, `!`, `??`, literals, and arithmetic, comparison and logic, which do as
+  Sable's do: two types do not mix, and what would trap is an error. What
+  would need the program's code (a call, a computed property, an `==` of its
+  own), and what is not there to read (a local before its declaration, `none`
+  unwrapped, a key past a dictionary's first 4,096 entries), is
+  `{"expression", "error"}`, which says why. `p` reads the same expressions,
+  for a person, and hands on to lldb's C what it cannot read.
+- `sable-async [--json]`: the calls of async functions the thread is in
+  (below).
+
+A breakpoint's condition is read as Sable where lldb, which reads it as C,
+cannot (`box.items.count > 2`): a stop hook of the plugin's has the program
+run on where it does not hold. lldb says once that it could not read it. An
+editor that sends the condition as `1 // sable: box.items.count > 2` has it
+read as Sable alone and nothing said, and should send each so: one that C
+reads too may be another one there (C's `name == "ann"` compares two
+addresses, and never holds; a `U8` that would overflow does not). A condition that cannot be evaluated stops the program, saying why.
+
+*The callers of an async function* (#1187). While a task runs, its calls are
+on its thread's stack, each polled by the one before; a task that waits is on
+none, so neither is whoever awaits the task that runs. `sable-async` lists
+both: the running task's calls, the innermost first, then those of the task
+that awaits it (or its group), and so on, or where none does yet, of the one
+that spawned it, each with the line it is suspended at, or that it is not:
+
+```
+(lldb) sable-async
+task 0, running:
+  0: Chain.work at chain.sb:7
+  1: Chain.outer at chain.sb:16
+  2: Chain.main$closure0 at chain.sb:24
+the program's own task, which awaits it:
+  4: Chain.main at chain.sb:27
+```
+
+With `--json` each call has its `"variables"` too, as `sable-eval` says a
+value, those in scope at the await that have been given one; `sable-eval
+--call 1 name.count` evaluates in one. It reads the tasks by a constant of the
+runtime's that says how they are laid out (`sable_debug_tasks`, 88 bytes in
+every program with an executor; the program does nothing for it), each call's
+frame in its task's memory (`runtime/tasks.c`, `slab_frames`), and what is in
+the frame by the debug information: a type kept for each async function,
+whose `$state` is an enumeration of the places it may be suspended at
+(`DebugInfo.asyncFrame`).
+
 A union case whose payload fields are named (`EnumType.PayloadLabels`) has a
 payload described as a struct of them, `U.Case$case`, laid out as the tuple
 is, which the plugin shows as the case's fields.
@@ -3589,14 +3724,25 @@ walking the variable-size ones' bytes as `runtime/inline_layout.c` does
 a pointer into the bytes is a pointer to the fields. The standard library's files are in the compiler, not
 on disk: their text is carried in the DWARF 5 line table
 (`DW_LNCT_LLVM_source`, `Pipeline.EmbeddedSources`), so stepping into the
-library shows its lines. An optimised build's unit says `isOptimized`.
+library shows its lines. That text reaches an lldb and not what is in front of
+it: a debug adapter gives its client a path (#1188). So each file is also
+written out once to `$SABLE_HOME/sources/<hash of name and text>/`
+(`LibrarySourceFiles`), by the build that describes it, and all of them by
+`sable debug`, `--write-plugin` and `--lldbinit`; the DWARF names that
+directory `/sable-library/<hash>/`, the same on every machine; and the
+plugins map the one to the other as they are loaded (lldb's
+`target.source-map`, gdb's `substitute-path`), with `$SABLE_HOME` or
+`~/.sable` of the machine that debugs. A client of lldb-dap with the plugin
+in its `initCommands` so gets the path of a file that is there in every
+library frame's `source`. One whose launch configuration has a `sourceMap`,
+which replaces lldb's setting, adds `["/sable-library",
+"<$SABLE_HOME>/sources"]` to it. An optimised build's unit says `isOptimized`.
 For Windows the same nodes are written as CodeView (the
 `"CodeView"` module flag), which lld gathers into the PDB beside the
 executable, and which Windows' debuggers read (`AWindowsTargetIsDescribedInCodeView`
 compiles a Windows object and finds `.debug$S` in it, no DWARF). CodeView
-has no place for a file's text: the library's files are written out once to
-`$SABLE_HOME/sources/<hash of name and text>/` (`LibrarySourceFiles`), and
-the PDB names them there. lldb reads the PDB (lldb 23 on Windows, with its
+has no place for a file's text: the PDB names the library's files where they
+are written out. lldb reads the PDB (lldb 23 on Windows, with its
 Python), and the debugger tests run there too, but CodeView keeps no typedef
 of a variable's type, the Sable name: lldb names a scalar by C (`Int` is
 `long long`, `Char` `char32_t`), an optional class is the class, and it names
@@ -4028,7 +4174,8 @@ what fails (minimised, summed up by distinct failure) are kept under
 test` runs each once. The nightly workflow fuzzes the repository's `@fuzz`
 targets: the library's readers (`tools/fuzz/targets`: JSON, TOML, YAML, CBOR,
 MessagePack, ASN.1, certificates, keys, the decompressors, zip and tar, URLs,
-names and addresses, regular expressions, numbers and text) and `fromBytes`
+names and addresses, regular expressions, numbers and text, images, fonts and
+audio) and `fromBytes`
 (`tools/fuzz/inline_layout.sb`).
 
 Two things are ready here and wait for a compiler that is a native program:

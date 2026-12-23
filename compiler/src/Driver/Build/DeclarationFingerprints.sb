@@ -256,7 +256,39 @@ final class NameFingerprints {
         return print
     }
 
+    /// The name a body uses that has something computed while it is lowered
+    /// (#1664), a closure read while compiling or a constant with a value to
+    /// compute: what the 'const init's and 'const fn's that compute it do,
+    /// and whatever those call, whose names the body does not write. Its fingerprint is every declaration's, a 'const fn''s body
+    /// included, so that what was computed is never what an earlier one gave.
+    static var computed: String => "#computed"
+
+    fn ofAll() -> String {
+        if let known = made[NameFingerprints.computed] {
+            return known
+        }
+
+        var names: String[] = []
+        for (name, _) in prints {
+            names.append(name)
+        }
+
+        names.sort()
+        let text = TextBuilder()
+        for name in names {
+            text.append("\(name)\n\(prints[name]!.joined(separator: "\n"))\n")
+        }
+
+        let print = CacheKey.checksum(text.build())
+        made[NameFingerprints.computed] = print
+        return print
+    }
+
     fn ownOf(_ name: String, _ summaries: Dictionary<String, String[]>) -> String {
+        if name == NameFingerprints.computed {
+            return ofAll()
+        }
+
         let declared = prints[name]
         let said = summaries[name]
         if declared == none && said == none {
@@ -292,7 +324,8 @@ final class NameFingerprints {
             return byName
         }
 
-        for (function, words) in all {
+        for (function, summary) in all {
+            let words = FrontRecords.withoutBorrows(summary)
             if words.isEmpty {
                 continue
             }
@@ -392,7 +425,7 @@ struct DeclarationFingerprints {
     /// else.
     static fn bodyName(_ node: SyntaxNode) -> String? {
         if let f = FunctionDeclarationSyntax.cast(node) {
-            return f.body != none || f.expressionBody != none ? f.identifier.text : none
+            return f.body != none || f.expressionBody != none ? f.identifier.name : none
         }
 
         if let i = InitDeclarationSyntax.cast(node) {
@@ -433,7 +466,7 @@ struct DeclarationFingerprints {
                 return "field"
             }
 
-            return binding.identifier.text
+            return binding.identifier.name
         }
 
         if !InterfaceFingerprint.membersOf(node).isEmpty {
@@ -452,7 +485,7 @@ struct DeclarationFingerprints {
             for token in node.descendantTokens() {
                 text.append("\(token.kind) \(token.text)\n")
                 if InterfaceFingerprint.isName(token) {
-                    names.insert(token.text)
+                    names.insert(token.name)
                 }
             }
         }
@@ -543,7 +576,7 @@ struct DeclarationFingerprints {
     static fn namesIn(_ node: SyntaxNode, _ names: inout Set<String>) {
         for token in node.descendantTokens() {
             if InterfaceFingerprint.isName(token) {
-                names.insert(token.text)
+                names.insert(token.name)
             }
         }
     }
@@ -554,9 +587,30 @@ struct DeclarationFingerprints {
             DeclarationFingerprints.namesOf(expression.type, &names, 0)
         }
 
+        if node is BoundFromExpression {
+            names.insert(NameFingerprints.computed)
+        } else if let read = node as? BoundFieldAccess, DeclarationFingerprints.isComputed(read.field) {
+            names.insert(NameFingerprints.computed)
+        }
+
         for child in node.children {
             DeclarationFingerprints.typeNames(child, &names)
         }
+    }
+
+    /// Whether the field is a constant whose value other code computes: one
+    /// of the program's that is not a literal. The standard library's do not
+    /// change from one build to the next.
+    static fn isComputed(_ field: FieldSymbol) -> Bool {
+        guard field.isConstant, !field.isKnownLiteral, field.computedValue == none else {
+            return false
+        }
+
+        guard let first = field.declarations.first, let declaration = ConstDeclarationSyntax.cast(first) else {
+            return true
+        }
+
+        return LiteralExpressionSyntax.cast(declaration.initializer.value.node) == none
     }
 
     static fn namesOf(_ type: TypeSymbol, _ names: inout Set<String>, _ depth: Int) {
@@ -713,6 +767,16 @@ final class FrontRecords {
         let made = NameFingerprints(faces)
         names = made
         return made
+    }
+
+    /// What lowering said of a function, without what the SIL passes found
+    /// it borrows (EscapeAnalysis), which no body is checked or lowered by.
+    static fn withoutBorrows(_ said: String) -> String {
+        if !said.contains("borrows:") {
+            return said
+        }
+
+        return said.split(separator: ' ').filter({ !$0.hasPrefix("borrows:") }).joined(separator: " ")
     }
 
     /// What lowering said of functions, by the names bodies call them by:

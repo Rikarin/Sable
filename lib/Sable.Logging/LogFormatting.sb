@@ -45,6 +45,13 @@ enum OutputKind: Sendable {
 /// message template. The ANSI theme colours the level and the message's
 /// values.
 ///
+/// An event's lines are the output template's: a line break and any other
+/// control character of the message or of a property is escaped as
+/// Sable.Diagnostics' `LogText` escapes it ("\n"), so that no message looks
+/// like an event of its own. The error's text keeps its line breaks, each
+/// line after the first indented by three spaces, as a frame of its
+/// backtrace is.
+///
 /// ```sable
 /// let formatter = OutputTemplateFormatter("[{Level:u3}] {Message:lj} {Properties}{NewLine}")
 /// let event = LogEvent(level: .Warning, template: "Disk {Name} at {Used}%", properties: [
@@ -147,7 +154,7 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                 }
                 case .Message => {
                     if theme == .None && holes[at].alignment == none {
-                        event.template.write(event.properties, format: holes[at].format, into: buffer)
+                        event.template.writeLine(event.properties, format: holes[at].format, into: buffer)
                     } else {
                         buffer.append(holes[at].aligned(message(event, holes[at].format)))
                     }
@@ -157,7 +164,7 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                 }
                 case .Exception => {
                     if let error = event.error {
-                        buffer.append(theme.error(error.description()))
+                        buffer.append(theme.error(OutputTemplateFormatter.indented(error.description())))
                         buffer.append('\n')
                     }
                 }
@@ -236,7 +243,7 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                     return ""
                 }
 
-                return theme.error(error.description()) + "\n"
+                return theme.error(OutputTemplateFormatter.indented(error.description())) + "\n"
             }
             case "Properties" => {
                 let named = event.template.names
@@ -247,7 +254,7 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                     }
                 }
 
-                return hole.aligned(LogValue.Structure(type: none, properties: rest).render(format: hole.format))
+                return hole.aligned(LogText.escaped(LogValue.Structure(type: none, properties: rest).render(format: hole.format)))
             }
             case "TraceId" => {
                 return hole.aligned(event.traceId?.hex ?? "")
@@ -260,30 +267,51 @@ public struct OutputTemplateFormatter: LogEventFormatter {
                     return ""
                 }
 
-                return hole.aligned(value.render(format: hole.format))
+                return hole.aligned(LogText.escaped(value.render(format: hole.format)))
             }
         }
     }
 
-    // The message, its values coloured by the theme.
+    // An error's text, its lines after the first indented by three spaces
+    // at least, and any other control character escaped.
+    static fn indented(_ text: String) -> String {
+        if LogText.isPlain(text) {
+            return text
+        }
+
+        let buffer = TextBuilder()
+        for (i, line) in text.replacing("\r\n", with: "\n").split(separator: '\n').enumerated() {
+            if i > 0 {
+                buffer.append(line.hasPrefix("   ") ? "\n" : "\n   ")
+            }
+
+            LogText.write(line, into: buffer)
+        }
+
+        return buffer.build()
+    }
+
+    // The message, its control characters escaped, and its values coloured
+    // by the theme.
     fn message(_ event: LogEvent, _ format: String) -> String {
         if theme == .None {
-            return event.template.render(event.properties, format: format)
+            return LogText.escaped(event.template.render(event.properties, format: format))
         }
 
         let buffer = TextBuilder()
         for token in event.template.tokens {
             match token {
                 case .Text(let text) => {
-                    buffer.append(text)
+                    LogText.write(text, into: buffer)
                 }
                 case .Hole(let hole) => {
                     guard let value = event.property(hole.name) else {
-                        buffer.append(hole.raw)
+                        LogText.write(hole.raw, into: buffer)
                         continue
                     }
 
-                    buffer.append(theme.value(value, hole.aligned(value.render(format: hole.format.isEmpty ? format : hole.format))))
+                    let text = LogText.escaped(value.render(format: hole.format.isEmpty ? format : hole.format))
+                    buffer.append(theme.value(value, hole.aligned(text)))
                 }
             }
         }

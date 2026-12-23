@@ -7,6 +7,7 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Compiler.CodeGen
 import Sable.IO
 import Sable.Testing
 
@@ -50,4 +51,106 @@ fn aWeakFeatureTurnsOnOnlyWhenItsDependencyIsOn() throws {
         let without = require(graph.packages["extra"], "extra is not in the graph")
         expect(!without.features.contains("validation"), "\(without.features)")
     })
+}
+
+/// A dependency called 'org/name' has its features turned on as any other's,
+/// where the value has two '/' (#1331).
+@test
+fn aFeatureTurnsOnAScopedDependencysFeature() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "lib/package.sb", "import Sable.Build\n\nlet manifest = Package { name: \"acme/lib\", version: \"1.0.0\", features: [\"fast\": []] }\n")
+        try writeUnder(root, "lib/src/lib.sb", "module Lib\n")
+        try writeUnder(root, "app/package.sb", """
+            import Sable.Build
+
+            let manifest = Package {
+                name: "app",
+                version: "1.0.0",
+                dependencies: [.path("acme/lib", "../lib", optional: true)],
+                features: ["speed": ["acme/lib/fast"], "weak": ["acme/lib?/fast"], "with-lib": ["dep:acme/lib"]],
+            }
+            """)
+        try writeUnder(root, "app/src/main.sb", "module App\nfn main() {}\n")
+        let workspace = try Workspace.load(Path.join(root, "app"))
+
+        // Strong: the dependency on, and its feature.
+        var lib = require(try graphWith(workspace, ["speed"]).packages["acme/lib"], "acme/lib is not in the graph")
+        expect(lib.features == ["default", "fast"], "\(lib.features)")
+
+        // Weak: nothing alone; the feature where something else turns the
+        // dependency on.
+        expect(try graphWith(workspace, ["weak"]).packages["acme/lib"] == none)
+        lib = require(try graphWith(workspace, ["weak", "with-lib"]).packages["acme/lib"], "acme/lib is not in the graph")
+        expect(lib.features == ["default", "fast"], "\(lib.features)")
+        lib = require(try graphWith(workspace, ["with-lib"]).packages["acme/lib"], "acme/lib is not in the graph")
+        expect(lib.features == ["default"], "\(lib.features)")
+    })
+}
+
+/// A root the manifest names in another case than its file's is, where the
+/// file system finds it so, that file, by the name it is listed by; it is
+/// not one of the module's files besides (#1370).
+@test
+fn aRootInAnotherCaseIsTheFileListed() throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "package.sb", "import Sable.Build\n\nlet manifest = Package { name: \"app\", version: \"1.0.0\", targets: [.executable(\"app\", path: \"SRC/start.sb\")] }\n")
+        try writeUnder(root, "src/Start.sb", "module App\nfn main() {}\n")
+        try writeUnder(root, "src/Lib.sb", "module App\n")
+        let pkg = (try Workspace.load(root)).members[0]
+        expect(pkg.libraryFile == none)
+        let sources = pkg.librarySources().map { Path.fileName($0) }
+        if File.exists(Path.join(root, "SRC/start.sb")) {
+            expect(FilePath(pkg.bins[0].path) == FilePath(NativeBuild.fullPath(Path.join(root, "src/Start.sb"))), pkg.bins[0].path)
+            expect(sources == ["Lib.sb"], "\(sources)")
+        } else {
+            expect(sources == ["Lib.sb", "Start.sb"], "\(sources)")
+        }
+    })
+}
+
+/// Which files are an executable's (#1423): those of its entry's folder,
+/// where it has one of its own, the deepest's of two; of a path alone too,
+/// for a file not on the disk yet.
+@test(arguments: [
+    ("cli/main.sb", [0]),
+    ("cli/args/more.sb", [0]),
+    ("cli/admin/not-yet.sb", [1]),
+    ("cli/lib.sb", []),
+    ("cli/other/src/lib.sb", []),
+    ("src/start.sb", [2]),
+    ("src/rest.sb", []),
+    ("src/bin/one.sb", [3]),
+    ("src/bin/stray.sb", []),
+    ("src/bin/two/words.sb", [4]),
+    ("tests/tool/main.sb", [5]),
+    ("tests/tool/words.sb", []),
+    ("main.sb", [6]),
+    ("words.sb", []),
+    ("tools/a.sb", [7]),
+    ("tools/both.sb", [7, 8]),
+    ("clients/main.sb", []),
+])
+fn aFileIsOfTheDeepestExecutablesFolder(_ path: String, _ owners: Int[]) throws {
+    try withTemporaryDirectory({ root in
+        try writeUnder(root, "cli/other/package.sb", "")
+        try writeUnder(root, "cli/main.sb", "")
+        try writeUnder(root, "cli/args/more.sb", "")
+        try writeUnder(root, "cli/lib.sb", "")
+        var bins: BinTarget[] = []
+        for entry in ["cli/main.sb", "cli/admin/main.sb", "src/start.sb", "src/bin/one.sb", "src/bin/two/main.sb", "tests/tool/main.sb", "main.sb", "tools/a.sb", "tools/b.sb"] {
+            bins.append(BinTarget(name: entry, path: Path.join(root, entry)))
+        }
+
+        let folders = BinaryFolders(root, bins, Path.join(root, "cli/lib.sb"))
+        expect(folders.owners(Path.join(root, path)) == owners)
+        expect(folders.others(0).map { Path.fileName($0) } == ["more.sb"])
+    })
+}
+
+/// A manifest whose lines end as Windows ends them is edited so (#1206).
+@test
+fn anEditedManifestKeepsItsLineEnds() {
+    expect(SableManifestEditor.lineEnds("a\r\nb\nc\r\n", as: "a\r\nc\r\n") == "a\r\nb\r\nc\r\n")
+    expect(SableManifestEditor.lineEnds("a\nb\n", as: "a\n") == "a\nb\n")
+    expect(SableManifestEditor.lineEnds("a\r\nb\nc\n", as: "a\r\nc\n") == "a\r\nb\nc\n")
 }

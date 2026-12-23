@@ -1,0 +1,131 @@
+module Main
+
+// Which files of a package are an executable's, and which its library's
+// (#1423, docs/05 §5.2.2): one answer for every command, for the language
+// server and for 'sable tree --json'.
+//
+// An executable's program is its entry file and the other files of the
+// entry's folder, and below, where the package gives it a folder: any but
+// the package's own directory, 'src/', 'src/bin/', a directory holding one
+// of these, and those under 'tests/' and 'benches/', whose files are the
+// harness's. A file of such a folder is not the library's. Where the folders
+// of two are in one another a file is the deepest's; two of one folder both
+// have its files, but never each other's entry.
+
+import Sable.Collections
+import Sable.IO
+
+/// The executables' folders of a package, asked of a path alone: the
+/// language server has files that are not on the disk yet.
+struct BinaryFolders {
+    /// Each executable's entry file, as a full path.
+    let entries: String[]
+
+    /// Each one's folder with a separator at its end; none for one that is
+    /// its entry file alone.
+    let folders: String?[]
+
+    /// The library's root file, which is no executable's wherever it is.
+    let library: String?
+
+    /// The directories in the folders that are other packages', each with a
+    /// separator at its end.
+    let nested: String[]
+
+    /// The files in each distinct folder, listed once.
+    let listed: Dictionary<String, String[]>
+
+    init(_ directory: String, _ bins: BinTarget[], _ library: String?) {
+        let package = BinaryFolders.under(directory)
+        var folders: String?[] = []
+        var nested: String[] = []
+        var listed: Dictionary<String, String[]> = [:]
+        for bin in bins {
+            guard let folder = BinaryFolders.folder(of: bin.path, package) else {
+                folders.append(none)
+                continue
+            }
+
+            folders.append(folder)
+            if listed[folder] == none {
+                let files = BinaryFolders.sources(folder)
+                listed[folder] = files
+                for file in files {
+                    let name = Path.fileName(file)
+                    if name == ManifestFiles.packageFile || name == ManifestFiles.workspaceFile {
+                        nested.append(BinaryFolders.under(Path.directory(file)))
+                    }
+                }
+            }
+        }
+
+        self.entries = bins.map { LspWorkspace.fullPath($0.path) }
+        self.folders = folders
+        self.library = library.map { LspWorkspace.fullPath($0) }
+        self.nested = nested
+        self.listed = listed
+    }
+
+    static fn under(_ directory: String) -> String => LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(directory)) + LspWorkspace.separator
+
+    /// The folder an entry file has to itself, in the package at 'package'.
+    static fn folder(of entry: String, _ package: String) -> String? {
+        let folder = BinaryFolders.under(Path.directory(LspWorkspace.fullPath(entry)))
+        if folder == package || !folder.hasPrefix(package) {
+            return none
+        }
+
+        let source = package + "src" + LspWorkspace.separator
+        if (source + "bin" + LspWorkspace.separator).hasPrefix(folder) {
+            return none
+        }
+
+        return ["tests", "benches"].contains(where: { folder.hasPrefix(package + $0 + LspWorkspace.separator) }) ? none : folder
+    }
+
+    static fn sources(_ folder: String) -> String[] {
+        var files: String[] = []
+        do {
+            for try entry in try Directory.glob(folder, "**/*.sb") {
+                files.append(LspWorkspace.fullPath("\(entry.path)"))
+            }
+        } catch {
+            return []
+        }
+
+        files.sort()
+        return files
+    }
+
+    /// The executables a file is of, by their places; none for the
+    /// library's, a test's or no target's.
+    fn owners(_ path: String) -> Int[] {
+        let full = LspWorkspace.fullPath(path)
+        let named = (0..<entries.count).filter { entries[$0] == full }
+        if !named.isEmpty {
+            return named
+        }
+
+        if full == library || nested.contains(where: { full.hasPrefix($0) }) {
+            return []
+        }
+
+        var deepest = ""
+        for folder in folders {
+            if let one = folder, full.hasPrefix(one), one.utf8Count > deepest.utf8Count {
+                deepest = one
+            }
+        }
+
+        return deepest.isEmpty ? [] : (0..<entries.count).filter { folders[$0] == deepest }
+    }
+
+    /// The files of an executable's program besides its entry, in order.
+    fn others(_ index: Int) -> String[] {
+        guard let folder = folders[index] else {
+            return []
+        }
+
+        return (listed[folder] ?? []).filter { $0 != entries[index] && owners($0).contains(index) }
+    }
+}

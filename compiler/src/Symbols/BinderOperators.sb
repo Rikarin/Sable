@@ -9,9 +9,10 @@ module Compiler.Symbols
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Generators
 import Sable.Syntax
 
-/// An infix operator found for two operands: the operator, and the type
+/// An operator found for its operands, one or two: the operator, and the type
 /// each operand is passed as (its parameter's, seen through the operand's
 /// type arguments) or none where it is passed as it is. 'owner' is what
 /// the type parameters of the generic type declaring it stand for: 'p + 2'
@@ -28,6 +29,14 @@ struct UserOperator {
         self.rightParameter = rightParameter
         self.owner = owner
     }
+}
+
+/// The operator chosen so far of those that fit, what passing the operands
+/// to it costs, and another that fits as well, if one does.
+struct OperatorChoice {
+    var best: UserOperator? = none
+    var cost: Int = 0
+    var alike: FunctionSymbol? = none
 }
 
 extension Binder {
@@ -58,7 +67,16 @@ extension Binder {
         // is the place's own type, not the chain's optional one.
         let chainRoot = Binder.chainRoot(target, core.optional)
         let stored = Binder.storedType(target, core.optional)
-        let value = bindExpression(syntax.right, expectedType: stored)
+        var wanted = stored
+        if let operation = Binder.compoundOperatorKind(syntax.operatorToken.kind), operation != .Coalesce {
+            // 'at += .seconds(1)': of the type the operator takes (#1427).
+            wanted = operandType(syntax.right, operation, String(syntax.operatorToken.text.dropLast(1)), beside: stored, isRight: true)
+            if wanted.isError && !stored.isError {
+                return BoundError(node, [target])
+            }
+        }
+
+        let value = bindGiven(syntax.right, wanted, isSendable: Binder.sendableProperty(target) != none)
 
         if !checkStore(target, syntax.left, none) {
             return BoundError(node, [target, value])
@@ -154,12 +172,17 @@ extension Binder {
         }
 
         if !target.hasError && !isChangeable(target) && !initialisesLetField(target) {
-            if let later = target as? BoundLocalAccess, later.local.isAssignedLater {
+            if reportWaitedWrite(target) {
+                // 'await a.n += 1': waiting does not make it writable.
+                return true
+            } else if let later = target as? BoundLocalAccess, later.local.isAssignedLater {
                 // Once on each path, in its own body: definite assignment
                 // reports a second, and a compound one, which reads it first.
                 if later.local.containingSymbol !== containingSymbol {
                     error(.ERR_NotAssignable, left.node.span, "'\(later.local.name)' is a 'let': it is given its value in its own body, not from a closure or local function, which may run more than once")
                 }
+            } else if let field = target as? BoundFieldAccess, let around = initialiserAround(), initialisesLetField(target, in: around) {
+                error(.ERR_NotAssignable, left.node.span, "'\(field.field.name)' is a 'let': the initialiser itself gives it its value, not a closure or local function in it, which may run more than once")
             } else if let reading = Binder.throughReadingReference(target) {
                 error(.ERR_NotAssignable, left.node.span, "\(reading) only reads: a reference writes where it is '&' of a place that may be written, or what a 'mutating' member returns")
             } else if let named = element {
@@ -169,10 +192,7 @@ extension Binder {
             }
         }
 
-        // 'private(set) var count': readable here, but not writable.
-        if let setField = target as? BoundFieldAccess, let setter = setField.field.setterAccessibility, !isAccessible(setField.field, setter) {
-            error(.ERR_NotAssignable, left.node.span, "'\(setField.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
-        }
+        checkWriteAccess(target, left.node)
 
         // Whatever a test established about this binding, the write ends it.
         var written: Symbol? = none
@@ -519,6 +539,147 @@ extension Binder {
         return place.isAssignable
     }
 
+    /// What a write to 'place' changes on its way, outermost first: the
+    /// properties whose value it changes in place, up to an object, which
+    /// is changed where it is and whose holder is only read. 's.a[0].n = 1',
+    /// 's.a.append(2)' and 'change(&s.a[0])' all write the property 'a' as
+    /// 's.a = …' does.
+    static fn writtenProperties(_ place: BoundExpression) -> BoundFieldAccess[] {
+        var written: BoundFieldAccess[] = []
+        var at = place
+        while true {
+            if let access = at as? BoundFieldAccess {
+                written.append(access)
+                guard !access.field.isStatic, !access.writesObject, let receiver = access.receiver else {
+                    return written
+                }
+
+                at = receiver
+            } else if let index = at as? BoundIndexAccess {
+                if index.writesObject {
+                    return written
+                }
+
+                at = index.receiver
+            } else if let element = at as? BoundTupleElementAccess {
+                at = element.receiver
+            } else if let conversion = at as? BoundConversion, conversion.conversionKind != .Dereference {
+                at = conversion.operand
+            } else if let unary = at as? BoundUnaryOperator, unary.operatorKind == .AddressOf || unary.operatorKind == .Await {
+                at = unary.operand
+            } else if let call = at as? BoundCall, call.isView, let viewed = call.receiver {
+                at = viewed
+            } else {
+                return written
+            }
+        }
+    }
+
+    /// The property a write to a place would write whose setter this code
+    /// does not see.
+    fn unseenSetter(_ place: BoundExpression) -> BoundFieldAccess? {
+        return Binder.writtenProperties(place).first(where: { access in
+            access.field.setterAccessibility.map({ !isAccessible(access.field, $0) }) ?? false
+        })
+    }
+
+    /// The part of a place that is an actor's state, or the main actor's,
+    /// written from outside it; none where the write is its own.
+    fn isolatedPart(_ place: BoundExpression) -> BoundFieldAccess? {
+        return Binder.writtenProperties(place).first(where: { Binder.isIsolable($0.field) && isolatedFromHere($0.field, $0.receiver) })
+    }
+
+    /// Whether a place being changed is an actor's state behind an 'await':
+    /// reported as that, whichever way it is reached.
+    fn reportWaitedWrite(_ place: BoundExpression) -> Bool {
+        guard let waited = place as? BoundUnaryOperator, waited.operatorKind == .Await else {
+            return false
+        }
+
+        if let isolated = isolatedPart(waited.operand) {
+            reportIsolatedWrite(isolated, place.syntax)
+            return true
+        }
+
+        if let element = waited.operand as? BoundIndexAccess, let function = element.subscriptFunction, Binder.isIsolable(function), isolatedFromHere(function, element.receiver) {
+            reportIsolatedWrite("the subscript", Binder.isolation(function), place.syntax)
+            return true
+        }
+
+        return false
+    }
+
+    /// A property a call changes, which was bound as one that is read: that
+    /// it is not to be changed from here is said instead of how to read it.
+    fn reportIsolatedWrite(_ access: BoundFieldAccess, _ at: SyntaxNode) {
+        let read = access.syntax.span
+        diagnosticBag.withdraw({ $0.span == read && ($0.code == .ERR_MustUseAwait || $0.code == .ERR_AwaitOutsideAsync || $0.code == .ERR_IsolatedStateInSendableClosure) })
+        reportIsolatedWrite(access.field, at)
+    }
+
+    /// A change to an actor's state from outside it, said once: not that the
+    /// 'await' around it waits for nothing as well.
+    fn reportIsolatedWrite(_ field: FieldSymbol, _ at: SyntaxNode) {
+        reportIsolatedWrite("'\(field.name)'", Binder.isolation(field), at)
+    }
+
+    fn reportIsolatedWrite(_ what: String, _ isolation: String, _ at: SyntaxNode) {
+        suspendedInAwait = true
+        error(.ERR_ActorStateFromOutside, at.span, "\(what) is the state of \(isolation), which only it changes; give it a method that changes it, and call that")
+    }
+
+    /// Every write to a place, an assignment, a call of a 'mutating' member
+    /// and an argument marked '&' alike, writes the properties it is a part
+    /// of: each one's setter must be seen here (S3010, #1349), and none may
+    /// be the state of an actor this code is outside of (S3206, #1369).
+    fn checkWriteAccess(_ place: BoundExpression, _ at: SyntaxNode) {
+        if place.hasError {
+            return
+        }
+
+        // 'private(set) var count': readable here, but not writable.
+        if let access = unseenSetter(place), let setter = access.field.setterAccessibility {
+            error(.ERR_NotAssignable, at.span, "'\(access.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
+            return
+        }
+
+        // One the write names was reported as it was bound (checkIsolatedField).
+        if let isolated = isolatedPart(place), !isWrittenByName(isolated.syntax) {
+            reportIsolatedWrite(isolated, at)
+        }
+    }
+
+    /// Whether a property is written by an assignment or an '&' its name is
+    /// a part of, rather than by a call.
+    fn isWrittenByName(_ syntax: SyntaxNode) -> Bool {
+        var at = syntax
+        while let parent = Compilation.syntaxParent(at) {
+            if let assignment = AssignmentExpressionSyntax.cast(parent) {
+                return assignment.left.node == at
+            }
+
+            if let argument = ArgumentSyntax.cast(parent) {
+                return argument.modifierToken != none
+            }
+
+            if let unary = PrefixUnaryExpressionSyntax.cast(parent) {
+                return unary.operatorToken.kind == SableKind.AmpersandToken.raw
+            }
+
+            if let element = ElementAccessExpressionSyntax.cast(parent) {
+                if element.expression.node != at {
+                    return false
+                }
+            } else if MemberAccessExpressionSyntax.cast(parent) == none && ParenthesizedExpressionSyntax.cast(parent) == none && TupleExpressionSyntax.cast(parent) == none {
+                return false
+            }
+
+            at = parent
+        }
+
+        return false
+    }
+
     /// Whether a place reached through a chain from 'root' can be written,
     /// once the chain has a value: each link a field or an element that can
     /// be, of an object, which is written where it is, or of a value in a
@@ -536,8 +697,10 @@ extension Binder {
         var ofObject = false
         if let index = place as? BoundIndexAccess {
             ofObject = index.isOfObject
-            if let function = index.subscriptFunction, !function.hasSetter {
-                return false
+            if let function = index.subscriptFunction {
+                if function.isStatic || !function.hasSetter {
+                    return function.hasSetter
+                }
             }
 
             receiver = index.receiver
@@ -560,7 +723,7 @@ extension Binder {
             holder = chained.underlyingType
         }
 
-        return ofObject || holder.isReferenceType || Binder.isWritableThroughChain(receiver, root, optional)
+        return ofObject || ClassBound.isObject(holder) || Binder.isWritableThroughChain(receiver, root, optional)
     }
 
     static fn compoundOperatorKind(_ kind: U16) -> BinaryOperatorKind? {
@@ -659,7 +822,24 @@ extension Binder {
 
     /// 'self.ttl = ttl' in an initialiser: a stored 'let' of the type being
     /// initialised gets its value there, as it has none before.
-    fn initialisesLetField(_ target: BoundExpression) -> Bool {
+    fn initialisesLetField(_ target: BoundExpression) -> Bool => initialisesLetField(target, in: containingSymbol)
+
+    /// The initialiser the closure or local function being bound is in, if
+    /// it is in one.
+    fn initialiserAround() -> Symbol? {
+        var here: Symbol? = containingSymbol
+        while let function = here as? FunctionSymbol {
+            if function.functionKind == .Initializer {
+                return function
+            }
+
+            here = function.containingSymbol
+        }
+
+        return none
+    }
+
+    fn initialisesLetField(_ target: BoundExpression, in body: Symbol?) -> Bool {
         guard let access = target as? BoundFieldAccess, let receiver = access.receiver, receiver is BoundSelfAccess else {
             return false
         }
@@ -668,7 +848,7 @@ extension Binder {
             return false
         }
 
-        guard let initializer = containingSymbol as? FunctionSymbol, initializer.functionKind == .Initializer, let owner = Binder.initializedType(initializer) else {
+        guard let initializer = body as? FunctionSymbol, initializer.functionKind == .Initializer, let owner = Binder.initializedType(initializer) else {
             return false
         }
 
@@ -1098,13 +1278,11 @@ extension Binder {
                 return called
             }
 
-            if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) {
-                reportRivalOperators(node)
-                let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
-                return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
+            if let found = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) {
+                return bindUserUnary(node, found, operand)
             }
 
-            if reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Prefix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) }) {
+            if reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Prefix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix)?.method }) {
                 return BoundError(node, [operand])
             }
 
@@ -1131,7 +1309,7 @@ extension Binder {
                 if expectedType == none && Binder.isArgumentLiteral(node) {
                     uncheckedArguments.append(negative)
                 } else {
-                    checkIntegerFits(negative, type)
+                    checkLiteralFits(negative, type)
                 }
 
                 return negative
@@ -1144,7 +1322,9 @@ extension Binder {
             }
         }
 
-        return BoundUnaryOperator(node, type, kind, operand)
+        let result = BoundUnaryOperator(node, type, kind, operand)
+        result.onlyReads = kind == .AddressOf && unseenSetter(operand) != none
+        return result
     }
 
     /// A literal's value negated, as the C# negates a 'long', a 'ulong' up
@@ -1211,7 +1391,7 @@ extension Binder {
         }
 
         if !operand.type.equals(core.int) && !conversions.hasImplicitConversion(operand.type, core.int, sourceIsLiteral: Binder.isLiteral(operand)) {
-            error(.ERR_OperatorNotDefined, node.span, "'^' counts an 'Int' of positions back from the end, not a '\(operand.type.toDisplayString())'")
+            error(.ERR_OperatorNotDefined, node.span, "'^' counts an 'Int' of positions back from the end, not \("'\(operand.type.toDisplayString())'".withArticle())")
             return BoundError(node, [operand])
         }
 
@@ -1241,13 +1421,11 @@ extension Binder {
             return called
         }
 
-        if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) {
-            reportRivalOperators(node)
-            let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
-            return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
+        if let found = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) {
+            return bindUserUnary(node, found, operand)
         }
 
-        if !operand.hasError && !reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Postfix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) }) {
+        if !operand.hasError && !reportUnseen(operand.type, syntax.operatorToken.text, node, { self.genericOperator(node, syntax.operatorToken.text, [operand], .Postfix)?.function ?? self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix)?.method }) {
             error(.ERR_NotOptional, node.span, "'\(operand.type.toDisplayString())' is not optional, so there is nothing to unwrap")
         }
 
@@ -1271,10 +1449,16 @@ extension Binder {
         // 'Complex.i + z', 'two() * x', '.zero == v': a left operand whose
         // type only its context can say takes it from the right, which is
         // bound first; the operands are still evaluated left to right.
-        if operandExpected == none && Binder.sharesOperandType(operatorKind) && takesTypeFromContext(syntax.left) && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
+        let isTold = operandExpected.map { !lacksLeadingDot(syntax.left, $0) } ?? false
+        if !isTold && Binder.sharesOperandType(operatorKind) && takesTypeFromContext(syntax.left) && !takesTypeFromContext(syntax.right) && !Binder.isClosure(syntax.right) {
             if let early = Binder.binaryKindOf(operatorKind) {
                 let first = bindExpression(syntax.right)
-                let then = bindExpression(syntax.left, expectedType: first.type.isError ? none : first.type)
+                let wanted = operandType(syntax.left, early, syntax.operatorToken.text, beside: first.type, isRight: false, isLiteral: Binder.isLiteral(first))
+                if wanted.isError && !first.type.isError {
+                    return BoundError(node, [first])
+                }
+
+                let then = bindExpression(syntax.left, expectedType: wanted.isError ? none : wanted)
                 return bindBinaryOperator(node, early, then, first, syntax.operatorToken, expectedType: expectedType)
             }
         }
@@ -1296,6 +1480,17 @@ extension Binder {
             } else {
                 expected = (left.type as? OptionalTypeSymbol)?.underlyingType
             }
+        }
+
+        // '.seconds(2)' on the right of 'instant +' is of the type the
+        // operator takes there, which need not be the left's (#1427).
+        if Binder.sharesOperandType(operatorKind) || Binder.passesContextToLeft(operatorKind), let operation = Binder.binaryKindOf(operatorKind) {
+            let wanted = operandType(syntax.right, operation, syntax.operatorToken.text, beside: left.type, isRight: true, isLiteral: Binder.isLiteral(left))
+            if wanted.isError && !left.type.isError {
+                return BoundError(node, [left])
+            }
+
+            expected = wanted
         }
 
         // The right side of 'a && b' is evaluated only when 'a' holds, and
@@ -1356,7 +1551,7 @@ extension Binder {
                 return false
             }
 
-            let ownerName = owner.identifier.text
+            let ownerName = owner.identifier.name
             if lookupLocal(ownerName) != none {
                 return false
             }
@@ -1411,7 +1606,7 @@ extension Binder {
             }
 
             if let name = IdentifierNameSyntax.cast(callee) {
-                let text = name.identifier.text
+                let text = name.identifier.name
                 if lookupLocal(text) != none {
                     return false
                 }
@@ -1794,25 +1989,43 @@ extension Binder {
         }
 
         var compared: TypeSymbol
+        var comparedRight: TypeSymbol? = none
         if left.type.equals(core.void) && right.type.equals(core.void) {
             compared = core.void
         } else if left.type is TupleTypeSymbol && right.type is TupleTypeSymbol {
             // Tuples of different types do not compare: '==' is not defined
-            // for them, as for any two different types.
-            if !conversions.hasImplicitConversion(right.type, left.type, sourceIsLiteral: Binder.isLiteral(right)) {
+            // for them, as for any two different types — but where one holds
+            // an optional of what the other does (#1699).
+            compared = left.type
+            if conversions.hasImplicitConversion(right.type, left.type, sourceIsLiteral: Binder.isLiteral(right)) {
+                right = convert(right, compared, right.syntax)
+            } else if Binder.differInOptionals(left.type, right.type) {
+                comparedRight = right.type
+            } else {
                 return none
             }
-
-            compared = left.type
-            right = convert(right, compared, right.syntax)
         } else if let leftArray = left.type as? ArrayTypeSymbol, let rightArray = right.type as? ArrayTypeSymbol {
             // The comparison is of one element of each, bound once and made
             // for each index in turn.
-            if !leftArray.elementType.equals(rightArray.elementType) {
+            if !Binder.differInOptionals(leftArray.elementType, rightArray.elementType) {
                 return none
             }
 
             compared = leftArray.elementType
+            comparedRight = rightArray.elementType
+        } else if let (leftPayload, rightPayload) = Binder.optionalParts(left.type, right.type) {
+            // 'Int[]?' and 'Int[:]', whose arrays compare where neither is
+            // the other's type: each an optional of its own.
+            if !(left.type is OptionalTypeSymbol) {
+                left = convert(left, Binder.optional(leftPayload), left.syntax)
+            }
+
+            if !(right.type is OptionalTypeSymbol) {
+                right = convert(right, Binder.optional(rightPayload), right.syntax)
+            }
+
+            compared = leftPayload
+            comparedRight = rightPayload
         } else {
             // What the deeper optional holds: an 'Int?' compared with an
             // 'Int??' is the 'Int??''s 'Int?'.
@@ -1841,28 +2054,38 @@ extension Binder {
                 return none
             }
 
+            // 'array == optional' compares two optionals: the array is made
+            // one here, as what is lowered goes by the operands' types, and
+            // so is a 'T', which may be an array where it is made (#1670).
+            // A move-only value is not moved into one: lowering wraps it.
+            if !Copyability.isNoncopyable(payload) {
+                left = convert(left, rightIsOuter ? right.type : left.type, left.syntax)
+                right = convert(right, left.type, right.syntax)
+            }
+
             compared = payload
         }
 
-        if right.hasError {
+        if left.hasError || right.hasError {
             return BoundError(syntax, [left, right])
         }
 
         let partType = compared
+        let rightType = comparedRight ?? compared
         let leftPart = LocalSymbol("$left", containingSymbol, none, false)
         leftPart.typeResolver = { partType }
         let rightPart = LocalSymbol("$right", containingSymbol, none, false)
-        rightPart.typeResolver = { partType }
+        rightPart.typeResolver = { rightType }
         let leftAccess = BoundLocalAccess(syntax, leftPart)
         let rightAccess = BoundLocalAccess(syntax, rightPart)
 
         var equal: BoundExpression
         if compared.equals(core.void) {
             equal = BoundLiteral(syntax, core.bool, .Token(.Boolean(true)))
-        } else if let tuple = compared as? TupleTypeSymbol {
+        } else if let tuple = compared as? TupleTypeSymbol, let other = rightType as? TupleTypeSymbol {
             var all: BoundExpression? = none
             for i in 0..<tuple.elementTypes.count {
-                let element = bindBinaryOperator(syntax, .Equal, BoundTupleElementAccess(syntax, tuple.elementTypes[i], leftAccess, i), BoundTupleElementAccess(syntax, tuple.elementTypes[i], rightAccess, i), operatorToken, symbolOverride: "==")
+                let element = bindBinaryOperator(syntax, .Equal, BoundTupleElementAccess(syntax, tuple.elementTypes[i], leftAccess, i), BoundTupleElementAccess(syntax, other.elementTypes[i], rightAccess, i), operatorToken, symbolOverride: "==")
                 if let before = all {
                     all = BoundBinaryOperator(syntax, core.bool, .LogicalAnd, before, element)
                 } else {
@@ -1882,6 +2105,64 @@ extension Binder {
         let result = BoundBinaryOperator(syntax, core.bool, kind, left, right)
         result.structural = StructuralComparison(leftPart, rightPart, equal)
         return result
+    }
+
+    /// What two operands hold, one an optional or both, that are arrays or
+    /// tuples and not of one type, but compare: an array and a slice, or an
+    /// inline array, or two that differ in optionals. None for any others.
+    static fn optionalParts(_ left: TypeSymbol, _ right: TypeSymbol) -> (TypeSymbol, TypeSymbol)? {
+        guard left is OptionalTypeSymbol || right is OptionalTypeSymbol else {
+            return none
+        }
+
+        let leftPart = (left as? OptionalTypeSymbol)?.underlyingType ?? left
+        let rightPart = (right as? OptionalTypeSymbol)?.underlyingType ?? right
+        guard leftPart is ArrayTypeSymbol && rightPart is ArrayTypeSymbol || leftPart is TupleTypeSymbol && rightPart is TupleTypeSymbol,
+            !leftPart.equals(rightPart), Binder.differInOptionals(leftPart, rightPart) else {
+            return none
+        }
+
+        return (leftPart, rightPart)
+    }
+
+    /// Whether two types are one, or the same tuple or array but for a part
+    /// that is an optional in one and what it holds in the other, which '=='
+    /// compares as it compares the two alone: '(String?, Int)' and
+    /// '(String, Int)', 'Int[]?[]' and 'Int[][]'. The arrays may be of any
+    /// kind.
+    static fn differInOptionals(_ left: TypeSymbol, _ right: TypeSymbol) -> Bool {
+        if left.equals(right) {
+            return true
+        }
+
+        if left is OptionalTypeSymbol || right is OptionalTypeSymbol {
+            // The deeper of the two holds what the other is made one of.
+            let depth = Binder.optionalDepth(left) - Binder.optionalDepth(right)
+            let leftPart = depth < 0 ? left : (left as! OptionalTypeSymbol).underlyingType
+            let rightPart = depth > 0 ? right : (right as! OptionalTypeSymbol).underlyingType
+            return Binder.differInOptionals(leftPart, rightPart)
+        }
+
+        if let leftArray = left as? ArrayTypeSymbol, let rightArray = right as? ArrayTypeSymbol {
+            return Binder.differInOptionals(leftArray.elementType, rightArray.elementType)
+        }
+
+        if let leftTuple = left as? TupleTypeSymbol, let rightTuple = right as? TupleTypeSymbol, leftTuple.elementTypes.count == rightTuple.elementTypes.count {
+            for i in 0..<leftTuple.elementTypes.count {
+                // Labels are added or left out, never changed.
+                if let leftLabel = leftTuple.elementNames[i], let rightLabel = rightTuple.elementNames[i], leftLabel != rightLabel {
+                    return false
+                }
+
+                if !Binder.differInOptionals(leftTuple.elementTypes[i], rightTuple.elementTypes[i]) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
     }
 
     /// How many optionals deep a type is: 0 for an 'Int', 2 for an 'Int??'.
@@ -1970,33 +2251,39 @@ extension Binder {
         return none
     }
 
-    /// The operand of a prefix or postfix operator of the program's own,
+    /// A prefix or postfix operator of the program's own on its operand,
     /// converted to the parameter it is passed to: a reference to it, where
-    /// the operator takes a reference. A protocol's requirement takes it as
-    /// it is: the type that meets it says what it takes.
-    fn userOperand(_ method: FunctionSymbol, _ operand: BoundExpression) -> BoundExpression {
-        if let owner = method.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
-            return operand
-        }
-
-        guard let named = operand.type as? NamedTypeSymbol else {
-            return operand
-        }
-
-        return convert(operand, TypeSubstitution.forType(named).apply(method.parameters[0].type), operand.syntax)
+    /// the operator takes one, or the class that declares the operator. A
+    /// protocol's takes it as it is.
+    fn bindUserUnary(_ syntax: SyntaxNode, _ found: UserOperator, _ operand: BoundExpression) -> BoundExpression {
+        reportRivalOperators(syntax)
+        let passed = found.leftParameter.map({ convert(operand, $0, operand.syntax) }) ?? operand
+        return BoundUnaryOperator(syntax, Binder.userResultType(found.method, passed.type, found.owner), .UserDefined, passed, method: found.method)
     }
 
-    /// Looks for a one-operand 'operator' member on the operand's type.
-    fn findUserUnaryOperator(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> FunctionSymbol? {
+    /// Looks for a one-operand 'operator' member on the operand's type, a
+    /// class's superclasses, an array's extensions and those of the protocols
+    /// it conforms to, as for an infix one (findUserOperator).
+    fn findUserUnaryOperator(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> UserOperator? {
         rivalOperators = none
+        alikeOperators = none
+        let isCandidate: (Symbol) -> FunctionSymbol? = { member in
+            guard let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol,
+                !function.isGenericOperator, self.reaches(function) else {
+                return none
+            }
+
+            return function
+        }
+
         // '-x' on an x: T where T: SignedNumeric: the protocol's
         // requirement, met by whatever T turns out to be, as a binary
         // operator's is.
         if Binder.takesRequiredOperators(operand) {
             for proto in constraintProtocols(operand) {
                 for member in proto.members {
-                    if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol, !function.isGenericOperator, reaches(function) {
-                        return function
+                    if let function = isCandidate(member) {
+                        return UserOperator(function, none, none)
                     }
                 }
             }
@@ -2004,37 +2291,144 @@ extension Binder {
             return none
         }
 
-        guard let named = operand as? NamedTypeSymbol else {
-            return none
-        }
-
         // A generic type's operator, seen through the operand's type
         // arguments, and a constrained extension's only where its
         // requirements hold: '-v' on a SIMD<F32, 4>, from 'extension SIMD
         // where Scalar: SignedNumeric', and not on a SIMD<U8, 4>.
-        let members = TypeSubstitution.forType(named)
-        var fit: FunctionSymbol? = none
-        for member in named.originalDefinition.members {
-            guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
+        var declared = OperatorChoice()
+        for named in Binder.operatorOwners(operand) {
+            let members = TypeSubstitution.forType(named)
+            for member in named.originalDefinition.members {
+                guard let function = isCandidate(member) else {
+                    continue
+                }
+
+                if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(members, conversions.equivalence) != none {
+                    continue
+                }
+
+                let parameter = members.apply(function.parameters[0].type)
+                if let cost = passingCost(operand, parameter, isLiteral: false) {
+                    choose(UserOperator(function, parameter, none, members), cost, &declared)
+                }
+            }
+
+            if declared.best != none && declared.cost == 0 {
+                break
+            }
+        }
+
+        if let found = chosen(declared) {
+            return found
+        }
+
+        // One an array extension declares: '-xs'.
+        if let array = operand as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: { self.reaches($0) }), found.owner != none {
+            var choice = OperatorChoice()
+            for member in found.members {
+                guard let function = isCandidate(member) else {
+                    continue
+                }
+
+                let parameter = found.substitution.apply(function.parameters[0].type)
+                if let cost = passingCost(operand, parameter, isLiteral: false) {
+                    choose(UserOperator(function, parameter, none, found.substitution), cost, &choice)
+                }
+            }
+
+            return chosen(choice)
+        }
+
+        // One a protocol's extension gives every conformer.
+        guard let conformer = operand as? NamedTypeSymbol, conformer.typeKind != .Protocol else {
+            return none
+        }
+
+        var given = OperatorChoice()
+        for proto in protocolsConformedToBy(conformer) {
+            guard let own = proto.selfTypeParameter else {
                 continue
             }
 
-            if function.fixity != fixity || function.name != symbol || function.parameters.count != 1 || function.isGenericOperator || !reaches(function) {
-                continue
-            }
+            let selfType: TypeSymbol = conformer
+            for member in proto.members {
+                guard let function = isCandidate(member), !function.isAbstract, function.parameters[0].type === own else {
+                    continue
+                }
 
-            if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(members, conversions.equivalence) != none {
-                continue
-            }
+                if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(by: conformer, through: proto, conversions.equivalence) != none {
+                    continue
+                }
 
-            if conversions.hasImplicitConversion(operand, members.apply(function.parameters[0].type)) {
-                if fit.map({ prefers(function, over: $0) }) ?? true {
-                    fit = function
+                if Conversions.satisfies(conformer, proto, conversions.equivalence) {
+                    choose(UserOperator(function, none, none, TypeSubstitution([own: selfType])), 0, &given)
                 }
             }
         }
 
-        return fit
+        return chosen(given)
+    }
+
+    /// Weighs an operator that fits the operands against the best before it,
+    /// as a call's overloads are: the one whose operands convert at less
+    /// cost, and of two that take them alike, the one that is more specific
+    /// (moreSpecific) or asks more (asksMore), prefix and postfix operators
+    /// as infix ones (#1615).
+    fn choose(_ found: UserOperator, _ cost: Int, _ choice: inout OperatorChoice) {
+        guard let current = choice.best else {
+            choice.best = found
+            choice.cost = cost
+            return
+        }
+
+        if current.method === found.method {
+            return
+        }
+
+        var better = cost < choice.cost
+        if cost == choice.cost {
+            let slots = found.method.parameters.count == 1 ? [0] : [0, 1]
+            if let specific = Binder.moreSpecific(found.method, current.method, found.owner) ?? Binder.asksMore(found.method, slots, current.method, slots, slots.count) {
+                better = specific === found.method
+            } else if Visibility.areRivals(current.method, found.method) {
+                better = prefers(found.method, over: current.method)
+            } else if Binder.declaringTypeOf(found.method) === Binder.declaringTypeOf(current.method) {
+                // Of two types' own, the left operand's comes first.
+                choice.alike = found.method
+            }
+        }
+
+        if better {
+            choice.best = found
+            choice.cost = cost
+            choice.alike = none
+            rivalOperators = none
+        }
+    }
+
+    /// The operator chosen; one that another fits as well as is noted, for
+    /// what asked to report (reportRivalOperators).
+    fn chosen(_ choice: OperatorChoice) -> UserOperator? {
+        if let best = choice.best, let other = choice.alike {
+            alikeOperators = (best.method, other)
+        }
+
+        return choice.best
+    }
+
+    /// What passing an operand to a parameter costs, as an argument; none
+    /// where it does not fit.
+    fn passingCost(_ operand: TypeSymbol, _ parameter: TypeSymbol, isLiteral: Bool) -> Int? {
+        return conversions.classify(operand, parameter, isLiteral).map({ Binder.cost($0, for: parameter) })
+    }
+
+    /// What both operands cost, passed to an infix operator.
+    fn passingCost(_ left: TypeSymbol, _ leftParameter: TypeSymbol, _ leftLiteral: Bool, _ right: TypeSymbol, _ rightParameter: TypeSymbol, _ rightLiteral: Bool) -> Int? {
+        guard let first = passingCost(left, leftParameter, isLiteral: leftLiteral), let second = passingCost(right, rightParameter, isLiteral: rightLiteral) else {
+            return none
+        }
+
+        return first + second
     }
 
     /// Whether an operator another module's extension gives takes the place
@@ -2059,13 +2453,26 @@ extension Binder {
         return own === function
     }
 
-    /// Reports an operator that two modules the file imports both give.
+    /// Reports an operator that two modules the file imports both give, or
+    /// that fits the operands no better than another (S3008).
     fn reportRivalOperators(_ syntax: SyntaxNode) {
         if let (first, second) = rivalOperators {
             diagnosticBag.add(Visibility.givenTwice(first, second, syntax.span))
         }
 
+        if let (first, second) = alikeOperators {
+            var diagnostic = SableDiagnostic.error(.ERR_AmbiguousOverload, syntax.span, "the use of '\(first.name)' is ambiguous between '\(Binder.signature(first))' and '\(Binder.signature(second))'")
+            for contender in [first, second] {
+                if let there = contender.declaredHere("declared here") {
+                    diagnostic.related.append(there)
+                }
+            }
+
+            diagnosticBag.add(diagnostic)
+        }
+
         rivalOperators = none
+        alikeOperators = none
     }
 
     /// True for a type '==' compares without an operator of its own: the
@@ -2180,6 +2587,8 @@ extension Binder {
     /// the two; 'swapped' when the left operand is passed second, as '>'
     /// passes its operands to '<'.
     fn findUserOperator(_ symbol: String, _ left: TypeSymbol, _ right: TypeSymbol, swapped: Bool = false, leftLiteral: Bool = false, rightLiteral: Bool = false) -> UserOperator? {
+        rivalOperators = none
+        alikeOperators = none
         // 'a < b' on two T: Comparable: the protocol's requirement, met by
         // whatever T turns out to be. 'C.Item' with 'associatedtype Item:
         // Comparable' is the same: its constraints are as good as T's.
@@ -2199,6 +2608,7 @@ extension Binder {
         // Self, rhs: F32) -> Self': the requirement, Self the left operand's
         // type, the other operand converted to what it says.
         if !swapped && Binder.takesRequiredOperators(left) && !Binder.takesRequiredOperators(right) {
+            var choice = OperatorChoice()
             for proto in constraintProtocols(left) {
                 for member in proto.members {
                     guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement) else {
@@ -2216,10 +2626,14 @@ extension Binder {
                         continue
                     }
 
-                    if conversions.hasImplicitConversion(right, second, sourceIsLiteral: rightLiteral) {
-                        return UserOperator(requirement, none, second)
+                    if let cost = passingCost(right, second, isLiteral: rightLiteral) {
+                        choose(UserOperator(requirement, none, second), cost, &choice)
                     }
                 }
+            }
+
+            if let found = chosen(choice) {
+                return found
             }
         }
 
@@ -2227,11 +2641,16 @@ extension Binder {
         // b: Int) -> Int': the existential opened, as a method's receiver
         // is (#1123).
         if !swapped {
+            var choice = OperatorChoice()
             for requirement in existentialOperators(symbol, left) where Binder.opensAsReceiver(requirement) {
                 let second = requirement.parameters[1].type
-                if conversions.hasImplicitConversion(right, second, sourceIsLiteral: rightLiteral) {
-                    return UserOperator(requirement, none, second)
+                if let cost = passingCost(right, second, isLiteral: rightLiteral) {
+                    choose(UserOperator(requirement, none, second), cost, &choice)
                 }
+            }
+
+            if let found = chosen(choice) {
+                return found
             }
         }
 
@@ -2239,11 +2658,8 @@ extension Binder {
         // base class compares two values of a subclass.
         var owners = Binder.operatorOwners(left)
         owners.append(contentsOf: Binder.operatorOwners(right))
+        var declared = OperatorChoice()
         for named in owners {
-            // Of the operators that fit, the first, unless a later one is
-            // more specific: 'extension Tensor where T == F32' over 'where
-            // T: Numeric', as a call's overloads are chosen (MoreSpecific).
-            var fit: UserOperator? = none
             for member in named.originalDefinition.members {
                 guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
                     continue
@@ -2265,7 +2681,7 @@ extension Binder {
                 let second = members.apply(function.parameters[1].type)
                 let leftParameter = swapped ? second : first
                 let rightParameter = swapped ? first : second
-                if !conversions.hasImplicitConversion(left, leftParameter, sourceIsLiteral: leftLiteral) || !conversions.hasImplicitConversion(right, rightParameter, sourceIsLiteral: rightLiteral) {
+                guard let cost = passingCost(left, leftParameter, leftLiteral, right, rightParameter, rightLiteral) else {
                     continue
                 }
 
@@ -2273,22 +2689,17 @@ extension Binder {
                     continue
                 }
 
-                if let current = fit {
-                    if let specific = Binder.moreSpecific(function, current.method) {
-                        if specific === function {
-                            fit = UserOperator(function, leftParameter, rightParameter, members)
-                        }
-                    } else if prefers(function, over: current.method) {
-                        fit = UserOperator(function, leftParameter, rightParameter, members)
-                    }
-                } else {
-                    fit = UserOperator(function, leftParameter, rightParameter, members)
-                }
+                choose(UserOperator(function, leftParameter, rightParameter, members), cost, &declared)
             }
 
-            if let found = fit {
-                return found
+            // Nothing fits better than what takes both as they are.
+            if declared.best != none && declared.cost == 0 {
+                break
             }
+        }
+
+        if let found = chosen(declared) {
+            return found
         }
 
         // An operator an array extension declares: 'xs < ys' on two arrays
@@ -2300,6 +2711,7 @@ extension Binder {
                     continue
                 }
 
+                var choice = OperatorChoice()
                 for member in found.members {
                     guard let function = member as? FunctionSymbol, Binder.isInfixOperator(function), !function.isGenericOperator else {
                         continue
@@ -2309,9 +2721,13 @@ extension Binder {
                     let second = found.substitution.apply(function.parameters[1].type)
                     let leftParameter = swapped ? second : first
                     let rightParameter = swapped ? first : second
-                    if conversions.hasImplicitConversion(left, leftParameter, sourceIsLiteral: leftLiteral) && conversions.hasImplicitConversion(right, rightParameter, sourceIsLiteral: rightLiteral) {
-                        return UserOperator(function, leftParameter, rightParameter, found.substitution)
+                    if let cost = passingCost(left, leftParameter, leftLiteral, right, rightParameter, rightLiteral) {
+                        choose(UserOperator(function, leftParameter, rightParameter, found.substitution), cost, &choice)
                     }
+                }
+
+                if let best = chosen(choice) {
+                    return best
                 }
             }
         }
@@ -2319,6 +2735,7 @@ extension Binder {
         // An operator a protocol's extension gives every conformer, on two
         // of one conforming type: 'a &+ b' on two Ints is FixedWidthInteger's.
         if let conformer = left as? NamedTypeSymbol, conformer.typeKind != .Protocol, left.equals(right) {
+            var choice = OperatorChoice()
             for proto in protocolsConformedToBy(conformer) {
                 for member in proto.members {
                     guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol, !given.isGenericOperator, reaches(given) else {
@@ -2342,10 +2759,12 @@ extension Binder {
                     // Where it has the conformance, and not only under a
                     // condition it does not meet.
                     if allSelf && Conversions.satisfies(conformer, proto, conversions.equivalence) {
-                        return UserOperator(given, conformer, conformer)
+                        choose(UserOperator(given, conformer, conformer), 0, &choice)
                     }
                 }
             }
+
+            return chosen(choice)
         }
 
         return none
@@ -2368,7 +2787,7 @@ extension Binder {
         var found: FunctionSymbol[] = []
         for proto in Binder.refinedClosure(start) {
             for member in proto.members {
-                if let requirement = member as? FunctionSymbol, requirement.isAbstract, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator,
+                if let requirement = member as? FunctionSymbol, requirement.isAbstract, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.declaresGeneric,
                     reaches(requirement) {
                     found.append(requirement)
                 }

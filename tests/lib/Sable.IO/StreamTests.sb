@@ -474,8 +474,122 @@ fn aBufferedReaderFillsASliceFromItsBufferOrStraightFromTheStream() throws {
     assertEqual(try reader.readToEnd(), pattern(100)[9...].toArray())
 }
 
+// Lines of any lengths, read in chunks of any, are those a split gives; what
+// is not given as a line is given by readToEnd (#1555).
+@test
+fn linesAreTheTextCutAtItsBreaks() {
+    let piece = Gen.element(of: ["a", "é", "😀", "\n", "\n", "\r\n", "\r", "long words of a line"])
+    forAll(piece.array(count: 0...40), readSizes, Gen.number(in: 0...10)) { (pieces, sizes, taken) in
+        let text = pieces.joined()
+        var reader = TextReader(trickle(text.utf8Bytes(), sizes))
+        var rest = text
+        var left = taken
+        while left > 0 {
+            left -= 1
+            let line = try! reader.readLine()
+            if rest.isEmpty {
+                expect(line == none)
+                continue
+            }
+
+            guard let (before, after) = rest.splitOnce("\n") else {
+                expect(line == rest)
+                rest = ""
+                continue
+            }
+
+            expect(line == (before.hasSuffix("\r") ? String(before.dropLast(1)) : before))
+            rest = after
+        }
+
+        expect(try! reader.readToEnd() == rest)
+    }
+}
+
+// A line taken is one allocation, its own: nothing is made for the text after
+// it.
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter counts no allocations"))
+fn aLineCostsNoMoreThanItself() throws {
+    let count = 20_000
+    var lines = TextReader(MemoryStream("a line of the text\n".repeated(count).utf8Bytes()))
+    let before = Runtime.allocationCount()
+    var got = 0
+    while let line = try lines.readLine() {
+        got += line == "a line of the text" ? 1 : 0
+    }
+
+    let made = Runtime.allocationCount() - before
+    expect(got == count)
+    expect(made < count + 200, "\(made) allocations")
+}
+
+@test
+fn aLineOfManyChunksIsReadWhole() throws {
+    let long = "x".repeated(8 << 20)
+    var whole = TextReader(MemoryStream(("one\n" + long + "\r\nend").utf8Bytes()))
+    expect(try whole.readLine() == "one")
+    expect(try whole.readLine() == long)
+    expect(try whole.readLine() == "end")
+}
+
 @test
 fn aTextReaderReadsChunksOfItsOwnBuffer() throws {
     var text = TextReader(trickle("héllo wörld".utf8Bytes(), [2, 1]))
     expect(try text.readToEnd() == "héllo wörld")
+}
+
+// What a line's chunk held past it is not passed over (#1638).
+@test
+fn aChunkAfterALineIsWhatFollowsIt() {
+    let piece = Gen.element(of: ["a", "é", "😀", "\n", "\r\n", "words of a line"])
+    forAll(piece.array(count: 0...30), readSizes, Gen.number(in: 0...6)) { (pieces, sizes, lines) in
+        let text = pieces.joined()
+        var reader = TextReader(trickle(text.utf8Bytes(), sizes))
+        var rest = text
+        for _ in 0..<lines {
+            _ = try! reader.readLine()
+            rest = rest.splitOnce("\n")?.1 ?? ""
+        }
+
+        // A chunk may end within a character, and be of no text yet.
+        var got = ""
+        for _ in 0...text.utf8Bytes().count + 1 {
+            got += try! reader.read()
+        }
+
+        expect(got == rest)
+        expect(try! reader.readLine() == none && try! reader.readToEnd() == "")
+    }
+
+    var reader = TextReader(MemoryStream("one\ntwo\nthree\nfour".utf8Bytes()))
+    expect(try! reader.readLine() == "one" && try! reader.read() == "two\nthree\nfour" && try! reader.read() == "")
+}
+
+// An encoding is Sendable, a code page's too, so one may be a global 'let'
+// that tasks share (#1614).
+let sharedJapanese: TextEncoding = .codePage(.ShiftJis)
+
+@test
+async fn oneEncodingServesManyTasks() {
+    let tasks = (0..<8).map { task in
+        return Task.spawn {
+            var writer = EncodingWriter(MemoryStream(), encoding: sharedJapanese)
+            for _ in 0..<50 {
+                try! writer.write("日本 \(task)\n")
+            }
+
+            try! writer.flush()
+            var reader = TextReader(MemoryStream(writer.inner.bytes), encoding: sharedJapanese)
+            var right = 0
+            while let line = try! reader.readLine() {
+                right += line == "日本 \(task)" ? 1 : 0
+            }
+
+            return right
+        }
+    }
+
+    for task in tasks {
+        expect(await task.value == 50)
+    }
 }

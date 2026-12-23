@@ -103,7 +103,7 @@ struct PackageBuilder {
             return [current]
         }
 
-        return workspace.members
+        return try workspace.everyMember()
     }
 
     /// What a request builds, resolved (PackageBuilder.Resolve): the
@@ -112,11 +112,8 @@ struct PackageBuilder {
     /// one run (docs/05 §5.6) for the request's profile: what they write is
     /// part of the program every command compiles.
     static fn resolve(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> PackageGraph {
+        let names = (try PackageBuilder.selected(workspace, request.packageNames)).map { $0.name }
         try PackageBuilder.reportManifestWarnings(workspace)
-        var names: String[] = []
-        for member in try PackageBuilder.selected(workspace, request.packageNames) {
-            names.append(member.name)
-        }
 
         var buildFor: BuildTargetName? = none
         if let target = request.target {
@@ -206,27 +203,31 @@ struct PackageBuilder {
     }
 
     /// The trees of one target: the binary's entry file first (where the
-    /// entry point is looked for), then the package's library files, then
+    /// entry point is looked for) and its other files (BinTarget.others),
+    /// then the package's library files, then
     /// its dependencies', each parsed with its own package's features, the
     /// attributes of the generators it can see and 'DEBUG' or 'RELEASE' as
     /// 'optimise' says, for 'target' (this machine when none), named as the
     /// workspace's root sees it. Each file is followed by what the
-    /// generators wrote for it (docs/08), under 'target/generated/'.
-    static fn program(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget?, _ generated: GeneratedSources, optimise: Bool = false, target: NativeTarget? = none) throws(PackageError) -> SourceFile[] {
+    /// generators wrote for it (docs/08), under 'target/generated/'. With
+    /// 'deferred', a file is parsed only once something reads its nodes.
+    static fn program(_ graph: PackageGraph, _ memberName: String, _ bin: BinTarget?, _ generated: GeneratedSources, optimise: Bool = false, target: NativeTarget? = none, deferred: Bool = false) throws(PackageError) -> SourceFile[] {
         var trees: SourceFile[] = []
         let own = graph.packages[memberName]!
         if let entry = bin {
-            trees.append(try PackageBuilder.parse(graph, own, entry.path, optimise, target))
-            for path in generated.forOrigin(entry.path) {
-                trees.append(try PackageBuilder.parse(graph, own, path, optimise, target))
+            for file in entry.sources {
+                trees.append(try PackageBuilder.parse(graph, own, file, optimise, target))
+                for path in generated.forOrigin(file) {
+                    trees.append(try PackageBuilder.parse(graph, own, path, optimise, target))
+                }
             }
         }
 
         for pkg in graph.closure(memberName) {
             for file in graph.librarySources(pkg) {
-                trees.append(try PackageBuilder.parse(graph, pkg, file, optimise, target))
+                trees.append(try PackageBuilder.parse(graph, pkg, file, optimise, target, deferred: deferred))
                 for path in generated.forOrigin(file) {
-                    trees.append(try PackageBuilder.parse(graph, pkg, path, optimise, target))
+                    trees.append(try PackageBuilder.parse(graph, pkg, path, optimise, target, deferred: deferred))
                 }
             }
         }
@@ -235,12 +236,15 @@ struct PackageBuilder {
     }
 
     /// A member's own files, as '--deny-unsafe' holds them (OwnSources):
-    /// its binaries' entry files and its library's, not its dependencies'.
+    /// its binaries' files and its library's, not its dependencies'.
     static fn ownSources(_ graph: PackageGraph, _ memberName: String, _ bins: BinTarget[], _ optimise: Bool, _ target: NativeTarget?) throws(PackageError) -> SourceFile[] {
         let own = graph.packages[memberName]!
         var trees: SourceFile[] = []
-        for bin in bins {
-            trees.append(try PackageBuilder.parse(graph, own, bin.path, optimise, target))
+        var paths = Set<String>()
+        for file in bins.flatMap({ $0.sources }) {
+            if paths.insert(file) {
+                trees.append(try PackageBuilder.parse(graph, own, file, optimise, target))
+            }
         }
 
         for file in graph.librarySources(own) {
@@ -250,23 +254,28 @@ struct PackageBuilder {
         return trees
     }
 
-    /// A file of a package, parsed as PackageGenerators parses it, for
-    /// 'target' (this machine when none); one that is not there is said.
-    static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String, _ optimise: Bool, _ target: NativeTarget? = none) throws(PackageError) -> SourceFile {
+    /// A file of a package, parsed as the build parses it (SourceOf): named
+    /// as the workspace's root sees it, with the package's features and the
+    /// attributes its generators answer to, for 'target' (this machine when
+    /// none); one that is not there is said.
+    static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ file: String, _ optimise: Bool, _ target: NativeTarget? = none, deferred: Bool = false) throws(PackageError) -> SourceFile {
         if !File.exists(file) {
             throw PackageError("\(pkg.name): no such file '\(file)'")
         }
 
-        guard let on = target else {
-            return PackageGenerators.parse(graph, pkg, file, optimise)
+        var options = PackageGenerators.optionsFor(graph, pkg, optimise)
+        if let on = target {
+            options.targetOs = on.os
+            options.targetArch = on.arch
+            options.minimumOs = on.minimumOs
         }
 
-        var options = PackageGenerators.optionsFor(graph, pkg, optimise)
-        options.targetOs = on.os
-        options.targetArch = on.arch
-        options.minimumOs = on.minimumOs
-        let tree = SourceFile(PackageGenerators.fileName(graph, pkg, file), .parse(Library.source(file), options), packageName: pkg.name, directory: Path.directory(file))
-        return tree
+        let name = PackageGenerators.fileName(graph, pkg, file)
+        if deferred {
+            return SourceFile(deferred: name, Library.source(file), options, packageName: pkg.name, directory: Path.directory(file))
+        }
+
+        return SourceFile(name, .parse(Library.source(file), options), packageName: pkg.name, directory: Path.directory(file))
     }
 
     /// A package as 'Compiling' names it: where a workspace's is, the
@@ -350,6 +359,28 @@ struct PackageBuilder {
         return .Full
     }
 
+    /// What a workspace is called: its package, or the directory of one of
+    /// several.
+    static fn nameOf(_ workspace: Workspace) -> String {
+        return workspace.members.count == 1 ? workspace.members[0].name : Path.fileName(workspace.root)
+    }
+
+    /// How many programs a build of the members makes: each binary asked
+    /// for, a native library, or a library only checked.
+    static fn programs(_ members: LocalPackage[], _ request: BuildRequest) -> Int {
+        var count = 0
+        for member in members {
+            let bins = member.bins.count(where: { request.bin == none || $0.name == request.bin })
+            let isNative = request.bin == none && !request.binariesOnly && member.manifest.libKind != none && member.libraryFile != none
+            count += bins + (isNative ? 1 : 0)
+            if bins == 0 && !isNative && request.bin == none {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
     /// 'sable build': every binary of the selected members (or the one
     /// 'request.bin' names), to 'target/<profile>/'; a member with only a
     /// library is type-checked. None means it failed.
@@ -357,9 +388,18 @@ struct PackageBuilder {
         let request = try PackageBuilder.withMinimumOs(workspace, given)
         let clock = Stopwatch(clock: MonotonicClock())
         let timings = request.timings ? BuildTimings() : none
-        let resolving = BuildTimings.start(timings)
+        // What is said is kept, and said again by a later command, whose
+        // messages may be JSON where this one's are not.
+        LibraryGenerators.keepsPlaces.store(true)
+        let steps = BuildSteps.current
+        steps.start()
+        defer {
+            steps.finish()
+        }
+
+        let resolving = steps.begin(.Resolve, of: PackageBuilder.nameOf(workspace))
         let graph = try PackageBuilder.resolve(workspace, request)
-        BuildTimings.end(timings, "resolve", resolving)
+        resolving.end(timings, "resolve")
         let profile = try workspace.rootManifest.profileNamed(request.profile)
 
         // Another machine's build goes to target/<triple>/<profile>/, as
@@ -389,7 +429,10 @@ struct PackageBuilder {
         }
 
         let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
-        for member in try PackageBuilder.selected(workspace, request.packageNames) {
+        let selected = try PackageBuilder.selected(workspace, request.packageNames)
+        steps.expect(PackageBuilder.programs(selected, request))
+        for member in selected {
+            steps.of(member.name)
             var bins: BinTarget[] = []
             for bin in member.bins {
                 if request.bin == none || bin.name == request.bin {
@@ -415,7 +458,7 @@ struct PackageBuilder {
                 }
             }
 
-            let excluded = Pipeline.runtimeProfileDenied(try PackageBuilder.ownSources(graph, member.name, bins, profile.optimise, request.target), runtime)
+            let excluded = runtime == .Minimal ? Pipeline.runtimeProfileDenied(try PackageBuilder.ownSources(graph, member.name, bins, profile.optimise, request.target), runtime) : []
             if !excluded.isEmpty {
                 PackageBuilder.failed(excluded, member.name)
                 return none
@@ -443,17 +486,15 @@ struct PackageBuilder {
             }
 
             if bins.isEmpty {
-                // Type-checked: the library's files, as a program with no
-                // entry point.
-                let trees = try PackageBuilder.program(graph, member.name, none, generated, optimise: !profile.debugAssertions, target: request.target)
-                if trees.isEmpty {
-                    continue
+                let plan = steps.program()
+                defer {
+                    plan.close()
                 }
 
-                let (diagnosed, warnings) = Pipeline.diagnose(trees)
+                let (errors, warnings) = try PackageBuilder.checkLibrary(graph, member, generated, profile, request.target, Path.join(output, "cache"), plan)
                 PackageBuilder.report(warnings)
-                if !diagnosed.isEmpty {
-                    PackageBuilder.failed(diagnosed, member.name)
+                if !errors.isEmpty {
+                    PackageBuilder.failed(errors, member.name)
                     return none
                 }
 
@@ -495,7 +536,7 @@ struct PackageBuilder {
                 }
 
                 built.append(BuiltBinary(name: bin.name, path: executable, profile: profile))
-                PackageBuilder.artifact("executable", member.name, bin.name, executable, profile)
+                PackageBuilder.artifact("executable", member.name, bin.name, executable, profile.name)
             }
         }
 
@@ -503,6 +544,7 @@ struct PackageBuilder {
             throw PackageError("no binary called '\(wanted)'")
         }
 
+        steps.finish()
         let settings = (profile.optimise ? "optimised" : "unoptimised") + (profile.debug ? " + debuginfo" : "")
         GlobalOptions.status("    Finished `\(profile.name)` profile [\(settings)] target(s) in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s")
         if let measured = timings {
@@ -510,6 +552,44 @@ struct PackageBuilder {
         }
 
         return built
+    }
+
+    /// What a build says of a member that is a library alone, which it only
+    /// type-checks: its files and its dependencies', as a program with no
+    /// entry point. Kept in the build's cache, as 'sable check' keeps what
+    /// it says (ResultCache): said again for unchanged files, which are then
+    /// not parsed, checked or lowered (#1681).
+    static fn checkLibrary(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, _ profile: Profile, _ target: NativeTarget?, _ cache: String, _ plan: ProgramPlan) throws(PackageError) -> (errors: String[], warnings: String[]) {
+        let trees = try PackageBuilder.program(graph, member.name, none, generated, optimise: !profile.debugAssertions, target: target, deferred: true)
+        if trees.isEmpty {
+            return (errors: [], warnings: [])
+        }
+
+        let on = target?.triple ?? "host"
+        let key = ResultCache.key(trees, "build|\(on)")
+        let kept = Path.join(Path.join(cache, "checked"), ResultCache.fileName(member.name) + ".json")
+        let known = ResultCache.read(kept, key)
+        let fieldsPath = IncrementalBuild.fieldsPath(cache, "check \(member.name)")
+        let steps = BuildSteps.current
+        let fields = known == none || steps.isShown ? ResultCache.fields(trees, on) : KeyFields()
+        if steps.isShown {
+            let described = "\(member.name) check"
+            steps.looked(known != none
+                ? CacheLookup(packageName: member.name, unit: "", described: described, hit: true, key: key)
+                : IncrementalBuild.missed(member.name, "", described, fieldsPath, key, fields))
+        }
+
+        if let said = known {
+            return said
+        }
+
+        // Checked, and that is all.
+        plan.add(0)
+        SourceFile.parseAll(trees)
+        let (errors, warnings) = Pipeline.diagnose(trees)
+        ResultCache.write(kept, key, errors, warnings)
+        IncrementalBuild.writeFields(fieldsPath, key, fields)
+        return (errors: errors, warnings: warnings)
     }
 
     /// A tool's executable (ToolBuilder), built for this machine with the
@@ -598,15 +678,16 @@ struct PackageBuilder {
         }
 
         GlobalOptions.status(timings == none ? "       Built \(Path.fileName(path))" : "       Built \(Path.fileName(path)): \(outcome.kind), \(outcome.compiled) unit(s) compiled, \(outcome.reused) reused")
-        PackageBuilder.artifact("library", member.name, member.name, path, profile)
+        PackageBuilder.artifact("library", member.name, member.name, path, profile.name)
         return true
     }
 
     /// Where messages are JSON, what a build made (#1176): an object
     /// '{"type":"artifact","kind":"executable"|"library","package":...,
     /// "name":...,"path":...,"profile":...}', the path whole, for an editor
-    /// to run or debug it by.
-    static fn artifact(_ kind: String, _ package: String, _ name: String, _ path: String, _ profile: Profile) {
+    /// to run or debug it by; the package null for one file built, and the
+    /// profile the one its options are nearest to.
+    static fn artifact(_ kind: String, _ package: String?, _ name: String, _ path: String, _ profile: String) {
         if GlobalOptions.current.messageFormat != "json" {
             return
         }
@@ -614,10 +695,10 @@ struct PackageBuilder {
         let json = JsonLine()
         json.string("type", "artifact")
         json.string("kind", kind)
-        json.string("package", package)
+        PackageOperations.optional(json, "package", package)
         json.string("name", name)
         json.string("path", NativeBuild.fullPath(path))
-        json.string("profile", profile.name)
+        json.string("profile", profile)
         Lines.out(json.build())
     }
 

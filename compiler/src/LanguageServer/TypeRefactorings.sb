@@ -1,0 +1,585 @@
+module Main
+
+// The refactorings of a type (#1201): a protocol, an extension or a
+// superclass made of its members; the members it could have written for it
+// — an initialiser, equality, a hash, a description, a base's methods —
+// and a stored property that others can no longer set, or reach at all.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    /// The type whose name a place is at.
+    static fn typeAtName(_ place: RefactoringPlace) -> (node: SyntaxNode, parts: TypeDeclarationParts, symbol: NamedTypeSymbol)? {
+        guard let (node, symbol) = place.declared(), let type = symbol as? NamedTypeSymbol, let parts = GeneratorRequests.typeParts(node) else {
+            return none
+        }
+
+        return (node: node, parts: parts, symbol: type)
+    }
+
+    /// The members of a type that a selection covers, or the one whose name
+    /// it is at.
+    static fn chosenMembers(_ place: RefactoringPlace) -> (type: SyntaxNode, parts: TypeDeclarationParts, symbol: NamedTypeSymbol, members: SyntaxNode[])? {
+        let wanted = LanguageServer.trimmedSpan(place.document.lines.bytes, place.selection)
+        var at = place.token?.parent
+        while let node = at {
+            if let parts = GeneratorRequests.typeParts(node), place.selection.start > parts.identifier.span.end, let type = place.analysis.compilation.getDeclaredSymbol(node) as? NamedTypeSymbol {
+                var members: SyntaxNode[] = []
+                for member in parts.members {
+                    let isNamed = wanted.isEmpty && (place.declared().map({ $0.node == member }) ?? false)
+                    if isNamed || (!wanted.isEmpty && wanted.start <= member.span.start && member.span.end <= wanted.end) {
+                        members.append(member)
+                    } else if !wanted.isEmpty && member.span.start < wanted.end && wanted.start < member.span.end {
+                        return none
+                    }
+                }
+
+                return members.isEmpty ? none : (type: node, parts: parts, symbol: type, members: members)
+            }
+
+            at = node.parent
+        }
+
+        return none
+    }
+
+    static fn memberName(_ analysis: Analysis, _ member: SyntaxNode) -> String {
+        return analysis.compilation.getDeclaredSymbol(member)?.name ?? member.descendantTokens().first(where: { _ in true })?.text ?? "it"
+    }
+
+    /// A type's access, as a declaration beside it writes it.
+    static fn accessOf(_ type: Symbol) -> String {
+        return match type.declaredAccessibility {
+            case .Public   => "public "
+            case .Private  => "private "
+            case .Package  => "package "
+            case .Internal => ""
+        }
+    }
+
+    /// Members as they are written elsewhere: each with its comments, a
+    /// blank line between those that had one.
+    static fn copies(_ plan: EditPlan, _ document: LspDocument, _ members: SyntaxNode[], to indent: Int) -> String {
+        let margin = LanguageServer.spaces(indent)
+        var text = ""
+        for (i, member) in members.enumerated() {
+            let own = LanguageServer.declarationSpan(document, member)
+            if i > 0 {
+                let between = TextSpan(from: LanguageServer.declarationSpan(document, members[i - 1]).end, to: own.start).of(document.text)
+                text += between.trimmed().isEmpty && between.split("\n").count <= 2 ? "\n" : "\n\n"
+            }
+
+            text += margin + plan.copy(document, own, from: LanguageServer.indentAt(document, own.start), to: indent)
+        }
+
+        return text
+    }
+
+    // Members taken out
+    // -----------------------------------------------------------------------
+
+    fn extractExtension(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, parts, type, members) = LanguageServer.chosenMembers(place), type.typeKind != .Protocol else {
+            return none
+        }
+
+        let document = place.document
+        place.title = members.count == 1 ? "Extract '\(LanguageServer.memberName(place.analysis, members[0]))' to an extension" : "Extract \(members.count) members to an extension"
+        for member in members {
+            let name = LanguageServer.memberName(place.analysis, member)
+            let symbol = place.analysis.compilation.getDeclaredSymbol(member)
+            if LanguageServer.isStored(place.analysis, member) {
+                throw place.no("'\(name)' is stored, and an extension has no storage")
+            }
+
+            if DeinitDeclarationSyntax.cast(member) != none || UnionCaseDeclarationSyntax.cast(member) != none || EnumCaseDeclarationSyntax.cast(member) != none {
+                throw place.no("'\(name)' can only be in the type itself")
+            }
+
+            let function = symbol as? FunctionSymbol
+            let field = symbol as? FieldSymbol
+            if (function?.isOverride ?? field?.isOverride ?? false) || (function?.isOpen ?? field?.isOpen ?? false) || (function?.isAbstract ?? field?.isAbstract ?? false) {
+                throw place.no("'\(name)' overrides, or can be overridden")
+            }
+        }
+
+        // The whole path of a type in another, and past the outermost.
+        var name = parts.identifier.text
+        var outer = node
+        var at = LanguageServer.syntaxParent(node)
+        while let each = at {
+            if let around = GeneratorRequests.typeParts(each) {
+                name = "\(around.identifier.text).\(name)"
+                outer = each
+            } else if ExtensionDeclarationSyntax.cast(each) != none {
+                throw place.no("'\(type.name)' is declared in an extension")
+            }
+
+            at = LanguageServer.syntaxParent(each)
+        }
+
+        if LanguageServer.isLocal(node) {
+            throw place.no("'\(type.name)' is declared in a function")
+        }
+
+        let plan = EditPlan()
+        let margin = LanguageServer.spaces(LanguageServer.indentAt(document, outer.span.start))
+        let own = LanguageServer.declarationSpan(document, outer)
+        plan.insert(document, own.end, "\n\n\(margin)extension \(name) {\n\(LanguageServer.copies(plan, document, members, to: margin.count + 4))\n\(margin)}")
+        for member in members {
+            plan.remove(document, LanguageServer.removalSpan(document, member))
+        }
+
+        return plan
+    }
+
+    fn extractProtocol(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        var chosen = LanguageServer.chosenMembers(place)
+        if chosen == none, let (node, parts, symbol) = LanguageServer.typeAtName(place) {
+            let members = parts.members.map { $0 }.filter { member in
+                let each = place.analysis.compilation.getDeclaredSymbol(member)
+                return (FunctionDeclarationSyntax.cast(member) != none || FieldDeclarationSyntax.cast(member) != none) && each?.declaredAccessibility != .Private
+                    && !((each as? FunctionSymbol)?.isStatic ?? (each as? FieldSymbol)?.isStatic ?? true)
+            }
+
+            chosen = (type: node, parts: parts, symbol: symbol, members: members)
+        }
+
+        guard let (node, parts, type, members) = chosen, type.typeKind != .Protocol, !members.isEmpty else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Extract a protocol from '\(type.name)'"
+        if LanguageServer.syntaxParent(node).flatMap({ CompilationUnitSyntax.cast($0) }) == none {
+            throw place.no("'\(type.name)' is not at the top of its file")
+        }
+
+        let plan = EditPlan()
+        let name = try place.name("name", LanguageServer.freshName("\(type.name)Protocol", place.root))
+        plan.names.insert(name)
+        var requirements: String[] = []
+        var isPublic = type.declaredAccessibility == .Public
+        for member in members {
+            guard let symbol = place.analysis.compilation.getDeclaredSymbol(member) else {
+                throw place.no("a member of '\(type.name)' has an error")
+            }
+
+            if symbol.declaredAccessibility == .Private {
+                throw place.no("'\(symbol.name)' is private")
+            }
+
+            isPublic = isPublic && symbol.declaredAccessibility == .Public
+            for token in member.descendantTokens() where parts.typeParameters?.parameters.contains(where: { $0.identifier.text == token.text }) ?? false {
+                if place.source.model.getSymbolAt(token.span.start) is TypeParameterSymbol, LanguageServer.isInSignature(member, token) {
+                    throw place.no("'\(symbol.name)' names '\(token.text)', which the protocol would not have")
+                }
+            }
+
+            if let function = symbol as? FunctionSymbol, let syntax = FunctionDeclarationSyntax.cast(member) {
+                var text = function.isStatic ? "static " : function.isMutating ? "mutating " : ""
+                text += plan.copy(document, TextSpan(from: syntax.fnKeyword.span.start, to: syntax.parameters.openToken.span.end))
+                text += syntax.parameters.parameters.map { parameter in
+                    plan.copy(document, TextSpan(from: parameter.node.span.start, to: (parameter.ellipsisToken?.span ?? parameter.type.node.span).end))
+                }.joined(separator: ", ")
+
+                let end = syntax.whereClause?.node.span.end ?? syntax.returnClause?.node.span.end ?? syntax.throwsSpec?.node.span.end ?? syntax.asyncKeyword?.span.end ?? syntax.parameters.node.span.end
+                text += plan.copy(document, TextSpan(from: syntax.parameters.closeToken.span.start, to: end))
+                requirements.append(text)
+            } else if let field = symbol as? FieldSymbol, let syntax = FieldDeclarationSyntax.cast(member) {
+                let settable = (field.isComputed ? field.hasSetter : field.isMutable) && (field.setterAccessibility == none || field.setterAccessibility! == field.declaredAccessibility)
+                guard let shown = syntax.declarator.typeAnnotation.map({ plan.copy(document, $0.type.node.span) }) ?? LanguageServer.writtenType(field.type) else {
+                    throw place.no("the type of '\(field.name)' cannot be written")
+                }
+
+                requirements.append("\(field.isStatic ? "static " : "")var \(plan.copy(document, syntax.declarator.pattern.node.span)): \(shown) { \(settable ? "get set" : "get") }")
+            } else {
+                throw place.no("'\(symbol.name)' is no method and no property")
+            }
+        }
+
+        let access = isPublic ? "public " : type.declaredAccessibility == .Private ? "private " : ""
+        let own = LanguageServer.declarationSpan(document, node)
+        plan.insert(document, own.start, "\(access)protocol \(EditPlan.declaring("protocol", name)) {\n" + requirements.map { "    \($0)\n" }.joined(separator: "") + "}\n\n")
+        LanguageServer.conform(plan, document, parts, EditPlan.using("protocol", name))
+        return plan
+    }
+
+    /// Whether a token is in a member's signature, and not its body.
+    static fn isInSignature(_ member: SyntaxNode, _ token: SyntaxToken) -> Bool {
+        return !LanguageServer.isIn(token.parent ?? member, { BlockSyntax.cast($0) != none || AccessorListSyntax.cast($0) != none || EqualsValueClauseSyntax.cast($0) != none })
+            && !(FunctionDeclarationSyntax.cast(member)?.expressionBody.map({ $0.node.span.contains(token.span) }) ?? false)
+    }
+
+    /// Adds a type to those another derives from or conforms to.
+    static fn conform(_ plan: EditPlan, _ document: LspDocument, _ parts: TypeDeclarationParts, _ name: String, first: Bool = false) {
+        if let bases = parts.baseTypes, let head = bases.types.first(where: { _ in true }) {
+            if first {
+                plan.insert(document, head.node.span.start, "\(name), ")
+            } else {
+                plan.insert(document, bases.node.span.end, ", \(name)")
+            }
+        } else {
+            plan.insert(document, parts.typeParameters?.node.span.end ?? parts.identifier.span.end, ": \(name)")
+        }
+    }
+
+    fn extractSuperclass(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, parts, type, members) = LanguageServer.chosenMembers(place), type.typeKind == .Class else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Extract a superclass of '\(type.name)'"
+        if LanguageServer.syntaxParent(node).flatMap({ CompilationUnitSyntax.cast($0) }) == none {
+            throw place.no("'\(type.name)' is not at the top of its file")
+        }
+
+        if parts.typeParameters != none {
+            throw place.no("'\(type.name)' is generic")
+        }
+
+        for member in members {
+            let name = LanguageServer.memberName(place.analysis, member)
+            if let field = FieldDeclarationSyntax.cast(member), LanguageServer.isStored(place.analysis, member), field.declarator.initializer == none {
+                throw place.no("'\(name)' has no value of its own, and is set by '\(type.name)''s initialiser")
+            }
+
+            if InitDeclarationSyntax.cast(member) != none || DeinitDeclarationSyntax.cast(member) != none {
+                throw place.no("an initialiser and a 'deinit' stay with their class")
+            }
+
+            if let symbol = place.analysis.compilation.getDeclaredSymbol(member), symbol.declaredAccessibility == .Private {
+                let used = node.descendantTokens().contains(where: { token in
+                    token.text == symbol.name && !members.contains(where: { $0.span.contains(token.span) }) && SemanticModel.sameSymbol(place.source.model.getSymbolAt(token.span.start), symbol)
+                })
+
+                if used {
+                    throw place.no("'\(symbol.name)' is private, and '\(type.name)' uses it")
+                }
+            }
+        }
+
+        let plan = EditPlan()
+        let name = try place.name("name", LanguageServer.freshName("\(type.name)Base", place.root))
+        plan.names.insert(name)
+        let own = LanguageServer.declarationSpan(document, node)
+        let isPublic = type.declaredAccessibility == .Public
+        var bases = ""
+        if LanguageServer.baseOf(type) != none, let list = parts.baseTypes, let first = list.types.first(where: { _ in true }) {
+            // The class between takes its base's place.
+            bases = ": \(plan.copy(document, first.node.span))"
+            plan.replace(document, first.node.span, EditPlan.using("superclass", name))
+        } else {
+            LanguageServer.conform(plan, document, parts, EditPlan.using("superclass", name), first: true)
+        }
+
+        plan.insert(document, own.start, "\(isPublic ? "public open " : LanguageServer.accessOf(type))class \(EditPlan.declaring("superclass", name))\(bases) {\n\(LanguageServer.copies(plan, document, members, to: 4))\n}\n\n")
+        for member in members {
+            plan.remove(document, LanguageServer.removalSpan(document, member))
+        }
+
+        return plan
+    }
+
+    // Members written
+    // -----------------------------------------------------------------------
+
+    fn generateInitializer(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, parts, type) = LanguageServer.typeAtName(place), type.typeKind == .Struct || type.typeKind == .Class || type.typeKind == .Actor else {
+            return none
+        }
+
+        if !parts.members.contains(where: { LanguageServer.isStored(place.analysis, $0) }) {
+            return none
+        }
+
+        place.title = "Generate an initialiser of '\(type.name)'"
+        if parts.members.contains(where: { InitDeclarationSyntax.cast($0) != none }) {
+            throw place.no("'\(type.name)' has an initialiser")
+        }
+
+        let access = type.declaredAccessibility == .Public ? "public " : ""
+        guard let written = LanguageServer.initializer(place.analysis, place.document, node, access: access) else {
+            throw place.no("'\(type.name)' has no property an initialiser would set, or one whose type cannot be written")
+        }
+
+        let plan = EditPlan()
+        plan.names.insert(type.name)
+        plan.change(place.document, written.span, written.text)
+        return plan
+    }
+
+    /// Whether a type conforms to one of the library's protocols already.
+    static fn conforms(_ type: NamedTypeSymbol, _ name: String) -> Bool {
+        return Conversions.supertypes(type).contains(where: { $0.name == name })
+    }
+
+    /// Has the compiler write a conformance: 'name' among the type's
+    /// '@derive' ones, or in one of its own.
+    static fn derive(_ plan: EditPlan, _ document: LspDocument, _ node: SyntaxNode, _ parts: TypeDeclarationParts, _ names: String[]) {
+        for attribute in parts.attributes where attribute.name.node.text.trimmed() == "derive" {
+            if let list = attribute.node.descendantNodes().compactMap({ ArgumentListSyntax.cast($0) }).first(where: { _ in true }) {
+                plan.insert(document, list.closeToken.span.start, (list.arguments.isEmpty ? "" : ", ") + names.joined(separator: ", "))
+                return
+            }
+        }
+
+        plan.insert(document, node.span.start, "@derive(\(names.joined(separator: ", ")))\n\(LanguageServer.spaces(LanguageServer.indentAt(document, node.span.start)))")
+    }
+
+    /// A class's stored properties, for what is written of them.
+    static fn storedNames(_ place: RefactoringPlace, _ parts: TypeDeclarationParts) -> String[] {
+        return parts.members.filter({ LanguageServer.isStored(place.analysis, $0) }).map { LanguageServer.memberName(place.analysis, $0) }
+    }
+
+    fn generateEquatable(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, parts, type) = LanguageServer.typeAtName(place), type.typeKind != .Protocol, type.typeKind != .Enum, !LanguageServer.conforms(type, "Equatable") else {
+            return none
+        }
+
+        return try generateConformance(place, node, parts, type, "Equatable", "equality of", ["Equatable"])
+    }
+
+    fn generateHashable(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, parts, type) = LanguageServer.typeAtName(place), type.typeKind != .Protocol, type.typeKind != .Enum, !LanguageServer.conforms(type, "Hashable") else {
+            return none
+        }
+
+        return try generateConformance(place, node, parts, type, "Hashable", "a hash of", LanguageServer.conforms(type, "Equatable") ? ["Hashable"] : ["Equatable", "Hashable"])
+    }
+
+    fn generateDescription(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, parts, type) = LanguageServer.typeAtName(place), type.typeKind != .Protocol, type.typeKind != .Enum, !LanguageServer.conforms(type, "Debug") else {
+            return none
+        }
+
+        return try generateConformance(place, node, parts, type, "Debug", "a description of", ["Debug"])
+    }
+
+    fn generateConformance(_ place: RefactoringPlace, _ node: SyntaxNode, _ parts: TypeDeclarationParts, _ type: NamedTypeSymbol, _ name: String, _ what: String, _ names: String[]) throws(LspError) -> EditPlan? {
+        place.title = "Generate \(what) '\(type.name)' (\(name))"
+        let document = place.document
+        let plan = EditPlan()
+        if type.typeKind == .Struct || type.typeKind == .Union {
+            LanguageServer.derive(plan, document, node, parts, names)
+            return plan
+        }
+
+        if type.typeKind == .Actor {
+            throw place.no("an actor's state is read from inside it alone")
+        }
+
+        // A class's are written: '@derive' is for values.
+        let stored = LanguageServer.storedNames(place, parts)
+        let access = type.declaredAccessibility == .Public ? "public " : ""
+        let shown = parts.typeParameters.map { "\(type.name)<\($0.parameters.map { $0.identifier.text }.joined(separator: ", "))>" } ?? type.name
+        var written: String[] = []
+        LanguageServer.conform(plan, document, parts, names.joined(separator: ", "))
+        for each in names {
+            if each == "Equatable" {
+                let same = stored.isEmpty ? "a === b" : stored.map { "a.\($0) == b.\($0)" }.joined(separator: " && ")
+                written.append("\(access)operator == (a: \(shown), b: \(shown)) -> Bool => \(same)")
+            } else if each == "Hashable" {
+                written.append("\(access)fn hash(into hasher: inout Hasher) {\n\(stored.map { "    hasher.combine(\($0))\n" }.joined(separator: ""))}")
+            } else {
+                let fields = stored.map { "\($0): \\(\($0))" }.joined(separator: ", ")
+                written.append("\(access)fn debugDescription() -> String => \"\(type.name)(\(fields))\"")
+            }
+        }
+
+        guard let (span, text) = LanguageServer.placed(document, place.analysis, node, written, atEnd: true) else {
+            throw place.no("'\(type.name)' has no place for a member")
+        }
+
+        plan.change(document, span, text)
+        return plan
+    }
+
+    fn generateOverrides(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, _, type) = LanguageServer.typeAtName(place), type.typeKind == .Class, let base = LanguageServer.baseOf(type) else {
+            return none
+        }
+
+        // Every method a class above has, that this one or one between does
+        // not have its own of already.
+        var found: FunctionSymbol[] = []
+        var has = type.members.compactMap { $0 as? FunctionSymbol }
+        var at: NamedTypeSymbol? = base
+        let analysis = place.analysis
+        let sameModule = { (each: NamedTypeSymbol) in each.originalDefinition.containingModule?.name == LanguageServer.moduleOf(place.document) }
+        while let each = at {
+            for member in each.members {
+                guard let function = member as? FunctionSymbol, function.functionKind == .Ordinary, !function.isStatic, !function.isFinal, function.declaredAccessibility != .Private else {
+                    continue
+                }
+
+                let isKnown = has.contains(where: { $0.name == function.name && $0.parameters.map({ $0.passedLabel }) == function.parameters.map({ $0.passedLabel }) && $0.parameters.map({ SymbolDisplay.type($0.type) }) == function.parameters.map({ SymbolDisplay.type($0.type) }) })
+                if isKnown || !(function.isOpen || function.isAbstract || function.isOverride || sameModule(each)) {
+                    continue
+                }
+
+                has.append(function)
+                found.append(function)
+            }
+
+            at = LanguageServer.baseOf(each)
+        }
+
+        let asked = Lsp.items(Lsp.get(place.options, "names")).compactMap { asText($0) }
+        if !asked.isEmpty {
+            found = found.filter { asked.contains($0.name) }
+        }
+
+        if found.isEmpty {
+            return none
+        }
+
+        place.title = found.count == 1 ? "Override '\(found[0].name)'" : "Override the \(found.count) methods of '\(base.name)'"
+        var written: String[] = []
+        for function in found {
+            if !function.typeParameters.isEmpty {
+                throw place.no("'\(function.name)' is generic")
+            }
+
+            var parameters: String[] = []
+            var arguments: String[] = []
+            for parameter in function.parameters {
+                guard let shown = LanguageServer.writtenType(parameter.type) else {
+                    throw place.no("the type of '\(parameter.name)' of '\(function.name)' cannot be written")
+                }
+
+                let isInout = LanguageServer.writtenTypeOf(parameter).hasPrefix("inout ")
+                parameters.append("\(parameter.label.map { $0 + " " } ?? "")\(parameter.name): \(isInout ? "inout " : "")\(parameter.isEscaping ? "@escaping " : "")\(shown)")
+                arguments.append("\(parameter.passedLabel == "_" ? "" : "\(parameter.passedLabel): ")\(isInout ? "&" : "")\(parameter.name)")
+            }
+
+            var head = "\(function.declaredAccessibility == .Public && type.declaredAccessibility == .Public ? "public " : "")override fn \(function.name)(\(parameters.joined(separator: ", ")))"
+            var call = "super.\(function.name)(\(arguments.joined(separator: ", ")))"
+            if function.isAsync {
+                head += " async"
+                call = "await " + call
+            }
+
+            if let thrown = function.thrownType {
+                guard let shown = LanguageServer.writtenType(thrown) else {
+                    throw place.no("the type '\(function.name)' throws cannot be written")
+                }
+
+                head += " throws(\(shown))"
+                call = "try " + call
+            }
+
+            if function.isAbstract {
+                call = "fatalError(\"'\(function.name)' is not written yet\")"
+            }
+
+            if !LanguageServer.isVoid(function.returnType) {
+                guard let shown = LanguageServer.writtenType(function.returnType) else {
+                    throw place.no("the type '\(function.name)' returns cannot be written")
+                }
+
+                head += " -> \(shown)"
+                call = function.isAbstract ? call : "return \(call)"
+            }
+
+            written.append("\(head) {\n    \(call)\n}")
+        }
+
+        guard let (span, text) = LanguageServer.placed(place.document, analysis, node, written, atEnd: true) else {
+            throw place.no("'\(type.name)' has no place for a member")
+        }
+
+        let plan = EditPlan()
+        plan.names.insert(type.name)
+        plan.change(place.document, span, text)
+        for function in found {
+            if let declaration = function.declarations.first, let owner = analysis.documentOf(declaration), owner.file !== place.document.file {
+                LanguageServer.addImports(plan, place.document, LanguageServer.importLines(owner), tentative: true)
+            }
+        }
+
+        return plan
+    }
+
+    // A property others cannot reach
+    // -----------------------------------------------------------------------
+
+    /// The stored property of a type whose name a place is at.
+    static fn storedAt(_ place: RefactoringPlace) -> (syntax: FieldDeclarationSyntax, field: FieldSymbol, type: NamedTypeSymbol)? {
+        guard let (node, symbol) = place.declared(), let field = symbol as? FieldSymbol, let syntax = FieldDeclarationSyntax.cast(node), let type = field.containingSymbol as? NamedTypeSymbol, !field.isComputed, type.typeKind != .Protocol,
+            BindingPatternSyntax.cast(syntax.declarator.pattern.node) != none else {
+            return none
+        }
+
+        return (syntax: syntax, field: field, type: type)
+    }
+
+    fn privateSetter(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (syntax, field, _) = LanguageServer.storedAt(place), field.isMutable, field.setterAccessibility == none, field.declaredAccessibility != .Private, let keyword = syntax.letOrVarKeyword else {
+            return none
+        }
+
+        place.title = "Let only its type set '\(field.name)'"
+        let plan = EditPlan()
+        plan.names.insert(field.name)
+        plan.insert(place.document, syntax.modifiers.first(where: { $0.text != "public" })?.span.start ?? keyword.span.start, "private(set) ")
+        return plan
+    }
+
+    fn encapsulateField(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (syntax, field, type) = LanguageServer.storedAt(place), field.declaredAccessibility != .Private, let keyword = syntax.letOrVarKeyword, let binding = BindingPatternSyntax.cast(syntax.declarator.pattern.node) else {
+            return none
+        }
+
+        place.title = "Encapsulate '\(field.name)' in a computed property"
+        if syntax.accessors != none || field.isLazy || !syntax.attributes.isEmpty || field.referenceKind != .Strong || field.isOverride || field.isOpen {
+            throw place.no("'\(field.name)' has more to it than a stored value")
+        }
+
+        guard let shown = syntax.declarator.typeAnnotation?.type.node.text.trimmed() ?? LanguageServer.writtenType(field.type) else {
+            throw place.no("the type of '\(field.name)' cannot be written")
+        }
+
+        let storage = try place.name("name", "_" + field.name)
+        if type.members.contains(where: { $0.name == storage }) {
+            throw place.no("'\(type.name)' has a '\(storage)' already")
+        }
+
+        let document = place.document
+        let plan = EditPlan()
+        plan.names.insert(field.name)
+        let own = LanguageServer.indentAt(document, syntax.node.span.start)
+        let margin = LanguageServer.spaces(own)
+        let isStatic = field.isStatic
+        let prefix = isStatic ? "Self." : ""
+        let setter = field.isMutable ? "\n\(margin)    set {\n\(margin)        \(prefix)\(EditPlan.using("storage", storage)) = newValue\n\(margin)    }" : ""
+        let modifiers = syntax.modifiers.map { $0.text + " " }.joined(separator: "").replacing("( ", with: "(").replacing(" )", with: ")").replacing(" (", with: "(")
+        let rest = TextSpan(from: binding.identifier.span.end, to: syntax.declarator.node.span.end)
+        plan.change(document, TextSpan(from: syntax.node.span.start, to: syntax.declarator.node.span.end),
+            "private \(isStatic ? "static " : "")\(plan.copy(document, keyword.span)) \(EditPlan.declaring("storage", storage))\(plan.copy(document, rest))\n\n\(margin)\(modifiers)var \(plan.copy(document, binding.identifier.span)): \(shown) {\n\(margin)    get => \(prefix)\(EditPlan.using("storage", storage))\(setter)\n\(margin)}")
+
+        // An initialiser sets what is stored.
+        for node in document.file.root.descendantNodes() where InitDeclarationSyntax.cast(node) != none && place.analysis.compilation.getDeclaredSymbol(node)?.containingSymbol === type {
+            for token in node.descendantTokens() where token.text == field.name && SemanticModel.sameSymbol(place.source.model.getSymbolAt(token.span.start), field) {
+                if let call = token.parent.flatMap({ ArgumentSyntax.cast($0) }), call.nameToken?.span == token.span {
+                    continue
+                }
+
+                let access = token.parent.flatMap({ $0.parent }).flatMap({ MemberAccessExpressionSyntax.cast($0) })
+                if access.map({ SelfExpressionSyntax.cast($0.expression.node) == none && $0.name.node.span.contains(token.span) }) ?? false {
+                    continue
+                }
+
+                plan.change(document, token.span, EditPlan.using("storage", storage))
+            }
+        }
+
+        return plan
+    }
+}

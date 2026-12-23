@@ -11,6 +11,7 @@ module Compiler.Symbols
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Generators
 import Sable.Syntax
 
 /// What a requirement's signature lets a call through an existential do
@@ -52,7 +53,7 @@ extension Binder {
         let node = syntax.node
 
         // 's.`lazy`' names what 's.lazy' does: the member called 'lazy'.
-        let name = Binder.writtenName(syntax.name.node, raw: false)
+        let name = Binder.writtenName(syntax.name.node)
 
         // The context may ask for an optional, and '.Some' is rarely what is
         // meant; the case belongs to what it wraps.
@@ -99,6 +100,25 @@ extension Binder {
             return BoundError(node)
         }
 
+        // The Self of a class's member that gives one: 'Self.make()', 'Self(…)'.
+        if let own = wanted as? TypeParameterSymbol, let type = own.containingSymbol as? NamedTypeSymbol, type.dynamicSelf === own {
+            let receiver = BoundTypeExpression(node, own)
+            if name == "init" {
+                return bindMemberGroup(node, receiver, reached(type.members(named: name)), type, Binder.combine(.forType(type), type.dynamicSelves(own)))
+            }
+
+            if let onType = lookupMemberOfKind(own, name, instance: false) {
+                let statics = onType.members.filter { Binder.isStaticMember($0) }
+                if !statics.isEmpty {
+                    guard let seen = accessible(statics, syntax.name.node) else {
+                        return BoundError(node)
+                    }
+
+                    return bindMemberGroup(node, receiver, seen, onType.owner, onType.substitution)
+                }
+            }
+        }
+
         // An optional of an optional: '.some(.some(3))' where an 'Int??' is
         // wanted is Swift's '.Some(.Some(3))'.
         if let inner = wanted as? OptionalTypeSymbol, name == "some" || name == "none" {
@@ -113,7 +133,7 @@ extension Binder {
     /// '.Some(x)' where an optional is wanted, and what it wraps has no
     /// 'Some' of its own: 'x', wrapped. None for any other call.
     fn bindOptionalSome(_ syntax: InvocationExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression? {
-        guard let member = ImplicitMemberAccessExpressionSyntax.cast(syntax.expression.node), let identifier = IdentifierNameSyntax.cast(member.name.node), identifier.identifier.text == "Some",
+        guard let member = ImplicitMemberAccessExpressionSyntax.cast(syntax.expression.node), let identifier = IdentifierNameSyntax.cast(member.name.node), identifier.identifier.name == "Some",
             let optional = expectedType as? OptionalTypeSymbol, !hasMember(optional.underlyingType, "Some") else {
             return none
         }
@@ -213,7 +233,7 @@ extension Binder {
             // has one now: the payload's type.
             var argument = arguments[i]
             if arguments[i] is BoundUnboundClosure || removeSpeculated(syntaxes[i]) {
-                argument = bindExpression(syntaxes[i], expectedType: substitution.apply(field.type))
+                argument = bindGiven(syntaxes[i], substitution.apply(field.type), isSendable: field.isSendable)
             }
 
             converted.append(convert(argument, substitution.apply(field.type), argument.syntax))
@@ -266,7 +286,7 @@ extension Binder {
             }
 
             let reported = diagnosticBag.count + diagnosticBag.suppressedErrors
-            let bound = bindExpression(syntaxes[i], expectedType: expected)
+            let bound = bindGiven(syntaxes[i], expected, isSendable: unionCase.payload[i].isSendable)
             if diagnosticBag.count + diagnosticBag.suppressedErrors == reported && (isLiteral || Binder.givesNone(bound)) {
                 untold.append(bound)
             }
@@ -420,7 +440,7 @@ extension Binder {
             }
 
             if let thrown = resolved.thrownType, Binder.mentions(substitution.apply(thrown), each) {
-                error(.ERR_OpenedResultNotErasable, syntax.span, "'\(name)' throws a '\(parameter.name)', which a call that opens a 'Type' as '\(parameter.name)' cannot give back")
+                error(.ERR_OpenedResultNotErasable, syntax.span, "'\(name)' throws \("'\(parameter.name)'".withArticle()), which a call that opens a 'Type' as '\(parameter.name)' cannot give back")
                 ok = false
             }
         }
@@ -471,7 +491,7 @@ extension Binder {
 
         for each in opened {
             if Binder.mentions(result, each) {
-                error(.ERR_OpenedResultNotErasable, syntax.span, "'\(name)' gives back a '\(result.toDisplayString())', which mentions '\(each.name)', open here: only a '\(each.name)' itself (as 'any P'), a '\(each.name)?', an array of '\(each.name)' or a '\(each.name).Type' (as a 'Type') can be given back")
+                error(.ERR_OpenedResultNotErasable, syntax.span, "'\(name)' gives back \("'\(result.toDisplayString())'".withArticle()), which mentions '\(each.name)', open here: only \("'\(each.name)'".withArticle()) itself (as 'any P'), \("'\(each.name)?'".withArticle()), an array of '\(each.name)' or \("'\(each.name).Type'".withArticle()) (as a 'Type') can be given back")
                 return BoundError(syntax, [call])
             }
         }

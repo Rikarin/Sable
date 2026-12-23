@@ -1,6 +1,7 @@
 module Sable.Crypto.X509
 
 import Sable.Crypto
+import Sable.Math
 import Sable.Serialize.Asn1
 import Sable.Time
 
@@ -25,6 +26,12 @@ public struct CertificateRevocationList: Sendable {
 
     /// The certificates.
     public let revoked: RevokedCertificate[]
+
+    /// The list's number, if it has one: greater than that of those before.
+    public let number: BigInt?
+
+    /// Which of its issuer's certificates it is of, if not of all.
+    public let issuingDistributionPoint: IssuingDistributionPoint?
 
     /// The list's extensions.
     public let extensions: CertificateExtension[]
@@ -111,6 +118,23 @@ public struct CertificateRevocationList: Sendable {
         }
 
         try body.finish()
+        var number: BigInt? = none
+        var point: IssuingDistributionPoint? = none
+        for each in extensions {
+            var value = AsnReader(each.value, rules: .Der)
+            if each.identifier == KnownExtensions.crlNumber {
+                number = try value.readBigInt()
+            } else if each.identifier == KnownExtensions.issuingDistributionPoint {
+                point = try IssuingDistributionPoint(reading: &value)
+            } else {
+                continue
+            }
+
+            try value.finish()
+        }
+
+        self.number = number
+        issuingDistributionPoint = point
         nextUpdate = next
         self.revoked = revoked
         self.bySerial = bySerial
@@ -125,22 +149,34 @@ public struct CertificateRevocationList: Sendable {
         var entry = try reader.readSequence()
         let serial = try entry.readIntegerBytes()
         let date = try CertificateContents.readTime(&entry)
-        var reason: Int? = none
+        var reason: RevocationReason? = none
+        var invalidity: UtcDateTime? = none
         if !entry.isAtEnd {
             for each in try CertificateExtension.readAll(&entry) {
                 if each.identifier == KnownExtensions.reasonCode {
                     var value = AsnReader(each.value, rules: .Der)
-                    reason = try value.readEnumerated()
+                    let number = try value.readEnumerated()
                     try value.finish()
-                } else if each.isCritical && each.identifier != KnownExtensions.invalidityDate {
+                    reason = .of(number)
+                    if reason == none {
+                        throw .OutOfRange(at: entry.position, reason: "a revocation for the reason \(number)")
+                    }
+                } else if each.identifier == KnownExtensions.invalidityDate {
+                    var value = AsnReader(each.value, rules: .Der)
+                    invalidity = try value.readGeneralizedTime().instant
+                    try value.finish()
+                } else if each.isCritical {
                     throw .Malformed(at: entry.position, reason: "a critical extension that is not known: \(each.identifier)")
                 }
             }
         }
 
         try entry.finish()
-        return RevokedCertificate(serialNumber: serial, date: date, reason: reason)
+        return RevokedCertificate(serialNumber: serial, date: date, reason: reason, invalidityDate: invalidity)
     }
+
+    /// The list in PEM.
+    public var pem: String => PemBlock(label: "X509 CRL", bytes: der).text
 
     /// Whether the key signed it.
     public fn isSigned(by key: PublicKey) -> Bool {
@@ -157,8 +193,45 @@ public struct CertificateRevocationList: Sendable {
         return revoked[index]
     }
 
-    /// That the list holds, and says nothing of the certificate.
-    fn check(_ certificate: Certificate, issuer by: Certificate, at time: UtcDateTime, profile: CertificateProfile) throws(CertificateError) {
+    /// Whether the list, of the certificate's issuer, is of the certificate
+    /// and not of others alone.
+    ///
+    /// ```sable
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    /// var builder = CertificateRevocationListBuilder(number: 1)
+    /// builder.issuingDistributionPoint = IssuingDistributionPoint(names: [], scope: .UserCertificates)
+    /// assert(!(try! builder.issued(by: root, signingKey: key)).covers(root))
+    /// ```
+    public fn covers(_ certificate: Certificate) -> Bool {
+        return issuer == certificate.issuer && (issuingDistributionPoint?.covers(certificate) ?? true)
+    }
+
+    /// That the list is of the certificate, signed by its issuer, holds at
+    /// the time and does not have it. The issuer is one that is trusted
+    /// already, of a path a `CertificateVerifier` found, which asks this of
+    /// its own `revocationLists`.
+    ///
+    /// `Revoked` if the list has the certificate, `RevocationUnknown` if it
+    /// is of others alone, and `Invalid` if it is not to be believed.
+    ///
+    /// ```sable
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+    /// var builder = CertificateRevocationListBuilder(number: 1)
+    /// try! (try! builder.issued(by: root, signingKey: key)).check(root, issuer: root)
+    /// builder.revoke(root)
+    /// do {
+    ///     try (try! builder.issued(by: root, signingKey: key)).check(root, issuer: root)
+    /// } catch {
+    ///     assert(error == .Revoked(subject: "CN=Root"))
+    /// }
+    /// ```
+    public fn check(_ certificate: Certificate, issuer by: Certificate, at time: UtcDateTime = UtcDateTime.now(), profile: CertificateProfile = .Compatible) throws(CertificateError) {
+        if !self.covers(certificate) {
+            throw .RevocationUnknown(reason: "the revocation list of \(issuer) is not of \(certificate.subject)")
+        }
+
         if let usage = by.keyUsage {
             if !usage.contains(.CrlSign) {
                 throw .NotForPurpose(reason: "the key of \(issuer) is not for signing revocation lists")
@@ -173,7 +246,7 @@ public struct CertificateRevocationList: Sendable {
         for each in extensions {
             if each.identifier == KnownExtensions.crlNumber {
                 isNumbered = !each.isCritical
-            } else if each.isCritical {
+            } else if each.isCritical && each.identifier != KnownExtensions.issuingDistributionPoint {
                 throw .Invalid(reason: "the revocation list of \(issuer) has a critical extension that is not known: \(each.identifier)")
             }
         }

@@ -1,0 +1,185 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Time
+
+/// Where a request's time went: what a slow endpoint is asked for by curl's
+/// `-w` (`time_namelookup`, `time_connect`, `time_appconnect`,
+/// `time_starttransfer`), a browser's tools and Go's `httptrace`. A request
+/// given one (`HttpRequest.timer`) has it filled in as it goes, by the
+/// `HttpClientHandler` that sends it and on that handler's clock, so it says
+/// how far one got that failed or was cancelled too. A request without one
+/// costs nothing for it. A handler that makes no connections, as a
+/// `FakeHttpHandler`, fills in nothing.
+///
+/// The moments are of the last exchange, the one the response answers.
+/// Where a redirect was followed, or the request sent again, on another
+/// connection or, having gone in early data the server would not act on
+/// (425 Too Early), after the handshake, `HttpTimings.began` is the time spent before that exchange,
+/// and none of the others is of an earlier one. A handler in front that
+/// sends a request again (`RetryHandler`) has it begin anew: what came
+/// before, and the wait between, is not in it. Of several sent at once with
+/// one timer it is of the last begun, then of the last answered.
+///
+/// ```sable
+/// fn slowest(_ client: HttpClient, _ asked: HttpRequest) async throws(HttpError) -> String {
+///     var request = asked
+///     let timer = HttpRequestTimer()
+///     request.timer = timer
+///     let response = try await client.send(request)
+///     response.body.close()
+///     let timings = timer.timings
+///     guard let sent = timings.requestSent, let answered = timings.firstByte else {
+///         return "nothing was timed"
+///     }
+///
+///     return "the service took \(answered - sent), and reaching it \(sent)"
+/// }
+///
+/// // Nothing was sent with it yet.
+/// assert(HttpRequestTimer().timings == HttpTimings())
+/// ```
+@immutable
+public final class HttpRequestTimer {
+    let run: Mutex<HttpTimingRun?> = Mutex(none)
+
+    public init() { }
+
+    /// The moments there have been so far.
+    public var timings: HttpTimings => run.withLock({ $0 })?.moments.withLock { $0 } ?? HttpTimings()
+
+    // A request given to a handler, whose clock this is.
+    fn begin(_ now: @escaping @Sendable () -> Duration) -> HttpTimingRun {
+        let begun = HttpTimingRun(now)
+        show(begun)
+        return begun
+    }
+
+    fn show(_ run: HttpTimingRun) {
+        self.run.withLock { $0 = run }
+    }
+}
+
+/// The moments of a request (`HttpRequestTimer`), each so long after the
+/// `HttpClientHandler` was given it, and none where there was no such step
+/// or it has not come yet.
+///
+/// ```sable
+/// let timings = HttpTimings()
+/// assert(timings.connected == none && !timings.isConnectionReused)
+/// ```
+@derive(Equatable, Debug)
+public struct HttpTimings: Sendable {
+    /// The exchange these are of began: zero, unless a redirect was
+    /// followed or the request sent again. Between it and the next moment
+    /// is the wait for a connection where the origin has as many as it may,
+    /// or where another request is making one to be shared.
+    public var began: Duration? = none
+
+    /// The first address of the server's name was known, or of its proxy's.
+    /// None for a numeric address, `HttpConnectionOptions.connectTo`, and a
+    /// connection made before.
+    public var nameResolved: Duration? = none
+
+    /// TCP was connected, to the server or to its proxy. Over HTTP/3, where
+    /// QUIC connects by TLS's handshake, the same as `secured`. None on a
+    /// connection made before.
+    public var connected: Duration? = none
+
+    /// TLS's handshake was over, or, with early data, had come so far that
+    /// requests could be sent. A proxy's tunnel is opened between
+    /// `connected` and this. None over cleartext and on a connection made
+    /// before.
+    public var secured: Duration? = none
+
+    /// The last of the request was written, its body too. None while that
+    /// is still being sent, which one of no length over HTTP/2 may be when
+    /// the response comes; for one the server answered without the rest;
+    /// and for what an HTTP/3 server had pushed.
+    public var requestSent: Duration? = none
+
+    /// The first of the answer was read: over HTTP/1.1 its first byte, over
+    /// HTTP/2 and HTTP/3 its header fields, which come together. An
+    /// informational response (`100 Continue`) is not the answer. A client
+    /// that sends the body first reads no answer before it has.
+    public var firstByte: Duration? = none
+
+    public init() { }
+
+    /// Whether it went on a connection made before, or by another request:
+    /// false before it was sent.
+    public var isConnectionReused: Bool => connected == none && (requestSent != none || firstByte != none)
+}
+
+// A request's way through one handler, which writes its moments: apart from
+// another's of the same timer. Tasks that look names up and send bodies
+// write there too.
+@immutable
+final class HttpTimingRun {
+    let now: @Sendable () -> Duration
+    let start: Duration
+    let moments: Mutex<HttpTimings> = Mutex(HttpTimings())
+
+    init(_ now: @escaping @Sendable () -> Duration) {
+        self.now = now
+        start = now()
+    }
+
+    // An exchange begun: none of the last one's moments.
+    fn begin() {
+        let at = now() - start
+        moments.withLock { moments in
+            moments = HttpTimings()
+            moments.began = at
+        }
+    }
+
+    // A connection that could not be made, and another way taken.
+    fn reconnect() {
+        moments.withLock { moments in
+            let began = moments.began
+            moments = HttpTimings()
+            moments.began = began
+        }
+    }
+
+    // The addresses of one family found; the first of any counts.
+    fn resolved() {
+        let at = now() - start
+        moments.withLock { moments in
+            if moments.nameResolved == none {
+                moments.nameResolved = at
+            }
+        }
+    }
+
+    fn connected() {
+        let at = now() - start
+        moments.withLock { $0.connected = at }
+    }
+
+    fn secured() {
+        let at = now() - start
+        moments.withLock { $0.secured = at }
+    }
+
+    // QUIC's handshake over, which is its connection made.
+    fn connectedSecurely() {
+        let at = now() - start
+        moments.withLock { moments in
+            moments.connected = at
+            moments.secured = at
+        }
+    }
+
+    fn sent() {
+        let at = now() - start
+        moments.withLock { $0.requestSent = at }
+    }
+
+    // The first of a response's head read; the last head is the answer's.
+    fn answered() {
+        let at = now() - start
+        moments.withLock { $0.firstByte = at }
+    }
+}

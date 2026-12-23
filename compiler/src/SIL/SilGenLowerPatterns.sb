@@ -132,6 +132,10 @@ extension FunctionLowering {
         }
     }
 
+    /// A range pattern's bound left out, written as a literal, or naming a
+    /// value the subject is compared with.
+    static fn isRangeBound(_ bound: BoundPattern?) -> Bool => bound == none || bound is BoundLiteralPattern || bound is BoundExpressionPattern
+
     /// Tests a value against a pattern, binding what it names, and goes to
     /// 'matched' or 'failed'. The value is borrowed; a binding stores a
     /// copy.
@@ -237,8 +241,13 @@ extension FunctionLowering {
 
         // '1...9', '0..<10', '...0', '5...': a bound left out is no
         // test at all, and '..<' leaves its upper bound out.
-        if let range = node as? BoundRangePattern, range.lower == none || range.lower is BoundLiteralPattern, range.upper == none || range.upper is BoundLiteralPattern {
-            if let lower = range.lower as? BoundLiteralPattern {
+        // A bound that names a value is a comparison of its own.
+        if let range = node as? BoundRangePattern, FunctionLowering.isRangeBound(range.lower), FunctionLowering.isRangeBound(range.upper) {
+            if let lower = range.lower as? BoundExpressionPattern {
+                let aboveLow = function.addBlock()
+                pattern(lower, value, aboveLow, failed)
+                current = aboveLow
+            } else if let lower = range.lower as? BoundLiteralPattern {
                 guard let low = literalValue(lower.value, lower.isNegative, value.type, range.syntax) else {
                     return
                 }
@@ -247,6 +256,11 @@ extension FunctionLowering {
                 let atLeast = emit(BuiltinInst("cmp_ge_\(value.type.description)", .bool, [value, low]))
                 jump(CondBranchInst(atLeast, aboveLow, [], failed, []))
                 current = aboveLow
+            }
+
+            if let upper = range.upper as? BoundExpressionPattern {
+                pattern(upper, value, matched, failed)
+                return
             }
 
             if let upper = range.upper as? BoundLiteralPattern {
@@ -344,6 +358,25 @@ extension FunctionLowering {
             current = target
             pattern(somePattern.payload, payload, matched, failed)
             return
+        }
+
+        // 'case 5' on an 'Int | String': the Int, against 5. A 'T | String'
+        // whose T is one here is a String already, never the T.
+        if let member = node as? BoundUnionMemberPattern {
+            if let enumType = value.type as? EnumType, generator.isUnion(enumType) {
+                let index = memberIndex(member, enumType)
+                if index >= 0 {
+                    let target = function.addBlock()
+                    let payload = FunctionLowering.payload(target, enumType.cases[index].payload)
+                    jump(SwitchEnumInst(value, [(caseIndex: index, target: target)], failed))
+                    current = target
+                    pattern(member.pattern, payload, matched, failed)
+                    return
+                }
+            } else if let whole = lowerType(member.memberType), whole == value.type {
+                pattern(member.pattern, value, matched, failed)
+                return
+            }
         }
 
         if let enumCase = node as? BoundEnumCasePattern, let enumType = value.type as? EnumType {
@@ -451,16 +484,15 @@ extension FunctionLowering {
                 return
             }
 
-            // 'let o as AnyObject' on an existential or 'any Error': what its
-            // box holds, if that is an object (#941).
-            if ClassBound.isAnyObjectProtocol(castTarget(test.testedType)) && (value.type == generator.anyErrorType() || generator.isExistentialLayout(value.type)) {
-                let box = boxHolding(value)
-                let metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [box]))
+            // 'let o as AnyObject' on an 'any Error': what it holds, if that
+            // is an object (#941); on another existential, below.
+            if ClassBound.isAnyObjectProtocol(castTarget(test.testedType)) && value.type == generator.anyErrorType() {
+                let metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [value]))
                 let target = function.addBlock()
                 jump(CondBranchInst(isObjectType(metadata), target, [], failed, []))
                 current = target
                 if let local = test.local {
-                    let held = emit(BuiltinInst("box_held", SilGen.heldValue, [box]))
+                    let held = emit(BuiltinInst("box_held", SilGen.heldValue, [value]))
                     bindLocal(local, emit(BuiltinInst("opaque_copy_as", .object, [held])), test.syntax)
                 }
 
@@ -534,14 +566,23 @@ extension FunctionLowering {
                 && !isSettledHere(input, target)
             let isError = value.type == generator.anyErrorType()
             if boxed || isError || generator.isExistentialLayout(value.type) {
-                guard let found = isError ? generator.errorExistentialCast(target, test.syntax) : generator.existentialCast(target, test.syntax), let result = found.type.result as? EnumType else {
+                // Binding nothing, it only asks, of what the box holds where it is.
+                let testing = test.local == none
+                guard let found = isError
+                    ? generator.errorExistentialCast(target, test.syntax, testing: testing)
+                    : generator.existentialCast(target, test.syntax, testing: testing) else {
                     fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
                     return
                 }
 
                 let cast = boxed
                     ? castObject(emit(CopyValueInst(value)), found, test.syntax)
-                    : emit(ApplyInst(emit(FunctionRefInst(found.name, found.type)), result, [boxAsked(value)]))
+                    : emit(ApplyInst(emit(FunctionRefInst(found.name, found.type)), found.type.result, [boxAsked(value)]))
+                guard let result = found.type.result as? EnumType else {
+                    jump(CondBranchInst(cast, matched, [], failed, []))
+                    return
+                }
+
                 let someIndex = result.caseIndex("Some")
                 let bound = function.addBlock()
                 let payload = FunctionLowering.payload(bound, result.cases[someIndex].payload)
@@ -694,7 +735,7 @@ extension FunctionLowering {
                 return
             }
 
-            let boxedValue = emit(AllocRefInst(generator.existentialBox(value.type)))
+            let boxedValue = emit(AllocRefInst(generator.existentialBox(generator.metadataType(known, value.type))))
             _ = emit(StoreInst(value.type.isTrivial ? value : emit(CopyValueInst(value)), emit(RefElementAddrInst(boxedValue, 0)), .Assign))
             let held = emit(CopyValueInst(emit(UpcastInst(boxedValue, generator.existentialBoxRoot()))))
             _ = emit(DestroyValueInst(boxedValue))

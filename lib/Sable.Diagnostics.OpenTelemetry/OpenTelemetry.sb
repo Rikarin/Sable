@@ -4,6 +4,7 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Net.Http
 import Sable.Net.Tls
+import Sable.Time
 
 /// The OpenTelemetry SDK, set up: spans sampled and batched, metrics
 /// collected every so often, log records batched, all sent to a collector
@@ -197,8 +198,19 @@ public final class OpenTelemetry {
     public var propagator: any TextMapPropagator => options.propagator
 
     /// Everything so far sent now: the spans queued, the metrics as they
-    /// are, the log records held.
-    public fn flush() async {
+    /// are, the log records held. It waits for the timeout at most, or with
+    /// none for as long as it takes.
+    public fn flush(timeout: Duration? = Duration.seconds(30)) async {
+        exportHeld()
+        await withTaskGroup(of: Void.self) { group in
+            for exporter in exporters() {
+                group.spawn { await exporter.forceFlush(timeout: timeout) }
+            }
+        }
+    }
+
+    // What is held given to the exporters.
+    fn exportHeld() {
         guard let metricsExporter = metricsExporter else {
             return
         }
@@ -207,16 +219,13 @@ public final class OpenTelemetry {
         if let reader = metricReader {
             reader.export(to: metricsExporter)
         }
-
-        for exporter in exporters() {
-            await exporter.forceFlush()
-        }
     }
 
     /// Everything sent, and the SDK stopped: no more spans listened for,
-    /// metrics collected, nor anything sent. Shutting it down again does
+    /// metrics collected, nor anything sent. What the timeout leaves unsent
+    /// is given up on (`OtlpExporter.shutdown`). Shutting it down again does
     /// nothing.
-    public fn shutdown() async {
+    public fn shutdown(timeout: Duration? = Duration.seconds(30)) async {
         if !isOpen.exchange(false) {
             return
         }
@@ -230,11 +239,13 @@ public final class OpenTelemetry {
             await task.value
         }
 
-        await flush()
+        exportHeld()
         spanProcessor?.shutdown()
         metricReader?.shutdown()
-        for exporter in exporters() {
-            await exporter.shutdown()
+        await withTaskGroup(of: Void.self) { group in
+            for exporter in exporters() {
+                group.spawn { await exporter.shutdown(timeout: timeout) }
+            }
         }
 
         if exporter != none {

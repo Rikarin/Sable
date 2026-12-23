@@ -4,6 +4,7 @@ module FileMatcherTests
 // file systems in memory and the disk.
 
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 
 import IoSupport
@@ -65,6 +66,54 @@ fn filesAreFoundOnTheDisk(temp: TemporaryFiles) throws {
     expect(try matcher.files(in: DiskFileSystem(), root) == ["src/a/x.sb"])
 }
 
+// A link to a directory: on Windows a junction, which anyone may make.
+fn linkDirectory(_ link: FilePath, _ target: FilePath) async throws {
+    #if os(windows)
+    expect((try await Command("cmd").arguments(["/c", "mklink", "/J", "\(link)", "\(target)"]).output()).status.success)
+    #else
+    try File.createSymlink(at: link, to: target)
+    #endif
+}
+
+// A link that leads back, one to a directory beside and one to nothing are
+// not gone into, and take nothing with them (#1549).
+@test
+fn aLinkToADirectoryIsNotGoneInto(temp: TemporaryFiles) async throws {
+    let tree = temp.path.appending("tree")
+    try Directory.create(tree.appending("a"), recursive: true)
+    try Directory.create(tree.appending("b"))
+    try Directory.create(temp.path.appending("gone.txt"))
+    try File.write(tree.appending("a/one.txt"), "")
+    try File.write(tree.appending("b/two.txt"), "")
+    try await linkDirectory(tree.appending("a").appending("loop"), tree)
+    try await linkDirectory(tree.appending("b").appending("beside.txt"), tree.appending("a"))
+    try await linkDirectory(tree.appending("b").appending("dead.txt"), temp.path.appending("gone.txt"))
+    try Directory.remove(temp.path.appending("gone.txt"))
+    let matcher = try FileMatcher(include: ["**/*.txt"])
+    expect(try matcher.files(in: DiskFileSystem(), tree) == ["a/one.txt", "b/two.txt"])
+    let layered = CompositeFileSystem([InMemoryFileSystem(), DiskFileSystem()])
+    expect(try matcher.files(in: layered, tree) == ["a/one.txt", "b/two.txt"])
+    // The directory asked for may be a link itself.
+    expect(try matcher.files(in: DiskFileSystem(), tree.appending("b").appending("beside.txt")) == ["one.txt"])
+    expectThrows(IoError.self) { _ = try matcher.files(in: DiskFileSystem(), tree.appending("b").appending("dead.txt")) }
+}
+
+@test
+fn aLinkToAFileIsThatFile(temp: TemporaryFiles) throws {
+    try File.write(temp.path.appending("a.txt"), "a")
+    do {
+        try File.createSymlink(at: temp.path.appending("link.txt"), to: "a.txt")
+        try File.createSymlink(at: temp.path.appending("dead.txt"), to: "none.txt")
+    } catch {
+        try skip("symbolic links may not be made here")
+    }
+
+    expect(try FileMatcher(include: ["*.txt"]).files(in: DiskFileSystem(), temp.path) == ["a.txt", "link.txt"])
+    let files: any FileSystem = DiskFileSystem()
+    expect(try files.metadata(temp.path.appending("link.txt"), followLinks: false).isSymlink)
+    expect(try files.metadata(temp.path.appending("link.txt")).isFile)
+}
+
 @test
 fn aCompositeReadsTheFirstLayerThatHasAPath() throws {
     let top = InMemoryFileSystem(["www/index.html": "mine", "www/only.txt": "top"])
@@ -108,6 +157,68 @@ fn aCompositeWritesToTheFirstLayer() throws {
     expect(try top.read("www/a2.txt") == "a+")
 }
 
+// A directory only a lower layer has is made in the first when something is
+// written into it (#1554).
+@test
+fn aCompositeWritesIntoALowerLayersDirectory() throws {
+    fn layered(_ body: (CompositeFileSystem, InMemoryFileSystem) throws -> Void) throws {
+        let top = InMemoryFileSystem()
+        let bottom = InMemoryFileSystem(["conf/deep/app.json": "a", "conf/b.json": "b"])
+        try body(CompositeFileSystem([top, bottom]), top)
+        expect(bottom.paths == ["/conf", "/conf/b.json", "/conf/deep", "/conf/deep/app.json"])
+        expect(try bottom.read("conf/b.json") == "b")
+    }
+
+    try layered { files, top in
+        try files.write("conf/deep/new.json", "n")
+        expect(try top.read("conf/deep/new.json") == "n")
+        expect(try files.list("conf/deep") == ["app.json", "new.json"])
+    }
+
+    try layered { files, top in
+        try files.append("conf/b.json", "+")
+        try files.append("conf/deep/new.json", "n")
+        expect(try top.read("conf/b.json") == "b+" && try top.read("conf/deep/new.json") == "n")
+    }
+
+    try layered { files, top in
+        try files.copy(from: "conf/deep/app.json", to: "conf/c.json")
+        expect(top.paths == ["/conf", "/conf/c.json"])
+    }
+
+    try layered { files, top in
+        try files.rename(from: "conf/b.json", to: "conf/deep/c.json", overwrite: false)
+        expect(try top.read("conf/deep/c.json") == "b")
+    }
+
+    try layered { files, top in
+        try files.createDirectory("conf/deep/more")
+        expect(top.directoryExists("conf/deep/more"))
+    }
+
+    // What no layer has is not made.
+    try layered { files, top in
+        expectThrows(saying: "nothing is at '/none'") { try files.write("none/a.json", "a") }
+        expectThrows(IoError.self) { try files.write("conf/b.json/a", "a") }
+        expectThrows(IoError.self) { try files.copy(from: "conf/none", to: "conf/deep/c.json") }
+        expectThrows(IoError.self) { try files.rename(from: "conf/none", to: "conf/deep/c.json") }
+        expect(top.paths.isEmpty)
+    }
+}
+
+@test
+fn aCompositeRenamesOverNoLayersFileUnlessTold() throws {
+    let top = InMemoryFileSystem(["conf/x.json": "x"])
+    let bottom = InMemoryFileSystem(["conf/b.json": "b", "conf/c.json": "c"])
+    let files = CompositeFileSystem([top, bottom])
+    expectThrows(saying: "something is at 'conf/b.json' already") { try files.rename(from: "conf/x.json", to: "conf/b.json", overwrite: false) }
+    expectThrows(saying: "something is at 'conf/b.json' already") { try files.rename(from: "conf/c.json", to: "conf/b.json", overwrite: false) }
+    expect(top.paths == ["/conf", "/conf/x.json"] && try files.read("conf/b.json") == "b")
+    expectThrows(saying: "something is at 'conf/x.json' already") { try files.rename(from: "conf/b.json", to: "conf/x.json", overwrite: false) }
+    try files.rename(from: "conf/x.json", to: "conf/b.json", overwrite: true)
+    expect(try files.read("conf/b.json") == "x" && !files.exists("conf/x.json"))
+}
+
 @test
 fn aCompositeOfOneLayerIsThatLayer() throws {
     let only = InMemoryFileSystem()
@@ -142,4 +253,42 @@ fn aCompositeHeldAsAnyFileSystemDoesAllItsMembersDo() throws {
     try files.removeDirectory(FilePath("www/sub"), recursive: true)
     expect(!top.exists("www/d.txt") && !top.directoryExists("www/sub"))
     expect(try FileMatcher(include: ["**/*.txt"]).files(in: files, "www") == ["a.txt", "b.txt", "c.txt"])
+}
+
+// A directory that only a lower layer has is there (#1638).
+@test
+fn aCompositeMakesNoDirectoryThatIsThere() throws {
+    let top = InMemoryFileSystem()
+    let files = CompositeFileSystem([top, InMemoryFileSystem(["conf/deep/a.json": "a"])])
+    expectThrows(saying: "something is at 'conf' already") { try files.createDirectory("conf") }
+    expectThrows(saying: "something is at 'conf/deep' already") { try files.createDirectory("conf/deep") }
+    expectThrows(saying: "something is at 'conf/deep/a.json' already") { try files.createDirectory("conf/deep/a.json") }
+    expect(top.paths.isEmpty)
+    try files.createDirectory("conf/deep", recursive: true)
+    expect(top.paths == ["/conf", "/conf/deep"])
+}
+
+@test
+fn aCompositeRenamesADirectoryWithAllEveryLayerHasInIt() throws {
+    let top = InMemoryFileSystem(["conf/deep/b.json": "mine"])
+    let bottom = InMemoryFileSystem(["conf/deep/a.json": "a", "conf/deep/b.json": "b", "conf/c.json": "c", "site/x/y.css": "y"])
+    try bottom.createDirectory("site/empty")
+    let files = CompositeFileSystem([top, bottom])
+    try files.rename(from: "site", to: "www")
+    expect(try files.read("www/x/y.css") == "y" && top.directoryExists("www/empty") && !top.exists("site"))
+    try files.rename(from: "conf", to: "settings/", overwrite: false)
+    expect(top.paths.filter { path in path.hasPrefix("/settings") } == ["/settings", "/settings/c.json", "/settings/deep", "/settings/deep/a.json", "/settings/deep/b.json"])
+    expect(try top.read("settings/deep/b.json") == "mine" && try top.read("settings/deep/a.json") == "a")
+    expect(!top.directoryExists("conf") && bottom.exists("conf/deep/a.json"))
+    expectThrows(saying: "something is at 'www' already") { try files.rename(from: "settings", to: "www", overwrite: false) }
+}
+
+@test
+fn aCompositeRenamesADirectoryOfTheDisk() throws {
+    let temp = try Temp.directory()
+    try Directory.create(temp.path.appending("a/b"), recursive: true)
+    try File.write(temp.path.appending("a/b/c.txt"), "c")
+    let files = CompositeFileSystem([InMemoryFileSystem(), DiskFileSystem()])
+    try files.rename(from: temp.path.appending("a"), to: temp.path.appending("z"))
+    expect(try files.read(temp.path.appending("z/b/c.txt")) == "c" && !Directory.exists(temp.path.appending("z")))
 }

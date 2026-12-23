@@ -30,17 +30,13 @@ struct OverriddenProperty {
     let seen: TypeSubstitution
 }
 
-/// Where a conformance is declared, as its check reads it: what its
-/// extension's 'where' clause makes the conformer's parameters, the
-/// symbol a mismatch is reported at, and the conformer as it is written
+/// Where a conformance is declared, as its check reads it: what it covers,
+/// the symbol a mismatch is reported at, and the conformer as it is written
 /// there, which its diagnostics name.
 struct ConformanceSite {
-    let pinned: TypeSubstitution
-    let at: Symbol
+    var route: ConformanceRoute
+    var at: Symbol
     let name: String
-
-    /// What its requirements are read in: the extension, or the type.
-    let within: Symbol
 
     /// The program, which says what modules import.
     let program: Compilation
@@ -50,16 +46,22 @@ struct ConformanceSite {
     /// of a module that does not import the extension's, the extension is
     /// at fault, not a type that never heard of it (#1049).
     fn through(_ proto: NamedTypeSymbol, _ base: TypeSymbol) -> ConformanceSite {
+        var site = self
+        if let condition = proto.conditionOf(base) {
+            site.route.through.append(condition)
+        }
+
         guard let ext = proto.extensionGiving(base), let home = ext.declaringModule else {
-            return self
+            return site
         }
 
         let written = (at as? ExtensionSymbol)?.declaringModule ?? at.containingModule
         if let here = written, here === home || program.imports(here.name, home.name) {
-            return self
+            return site
         }
 
-        return ConformanceSite(pinned: pinned, at: ext, name: name, within: within, program: program)
+        site.at = ext
+        return site
     }
 }
 
@@ -208,6 +210,7 @@ public struct ConformanceChecker {
         ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core), program)
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
+        ConformanceChecker.checkRequiredInitializers(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
     }
 
@@ -247,29 +250,8 @@ public struct ConformanceChecker {
             }
         }
 
-        if requirements.isEmpty {
-            return ConformanceSite(pinned: .empty, at: at, name: ConformanceChecker.written(type), within: within, program: program)
-        }
-
-        let own = { (candidate: TypeSymbol) -> TypeParameterSymbol? in
-            guard let parameter = candidate as? TypeParameterSymbol, type.typeParameters.contains(where: { $0 === parameter }) else {
-                return none
-            }
-
-            return parameter
-        }
-
-        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        for requirement in requirements {
-            if let parameter = own(requirement.left) {
-                map[parameter] = requirement.right
-            } else if let parameter = own(requirement.right) {
-                map[parameter] = requirement.left
-            }
-        }
-
-        let pinned = map.isEmpty ? .empty : TypeSubstitution(map)
-        return ConformanceSite(pinned: pinned, at: at, name: ConformanceChecker.written(type, pinned), within: within, program: program)
+        let pinned = ConformanceRoute.pinning(type, requirements)
+        return ConformanceSite(route: ConformanceRoute(giver: type, pinned: pinned, within: within, conformance: conformance as? NamedTypeSymbol), at: at, name: ConformanceChecker.written(type, pinned), program: program)
     }
 
     /// A conformer as its diagnostics name it: an array extension's the
@@ -326,6 +308,77 @@ public struct ConformanceChecker {
         return x.originalDefinition === y.originalDefinition
     }
 
+    /// Whether an explicit implementation is for the conformance of the
+    /// arguments given: 'fn G<Int>.put()' for 'G<Int>', not for 'G<String>'.
+    static fn isFor(_ named: TypeSymbol, _ candidate: FunctionSymbol, _ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ arguments: TypeSubstitution) -> Bool {
+        guard let written = named as? NamedTypeSymbol, written.isConstructed else {
+            return true
+        }
+
+        // A superclass's, as the type sees it.
+        var seen = TypeSubstitution.empty
+        if let owner = ConformanceChecker.classOf(candidate), owner !== type.originalDefinition {
+            for supertype in Conversions.supertypes(type) {
+                if let base = supertype as? NamedTypeSymbol, base.originalDefinition === owner {
+                    seen = .forType(base)
+                }
+            }
+        }
+
+        let parameters = proto.originalDefinition.typeParameters
+        return (0..<parameters.count).allSatisfy({ $0 >= written.typeArguments.count || seen.apply(written.typeArguments[$0]).equals(arguments.apply(parameters[$0])) })
+    }
+
+    /// Whether two functions implement one protocol explicitly, or neither
+    /// does any: 'fn Drawable.render()' is another method than 'render()'
+    /// and than 'Printable.render()', and none of them overrides or
+    /// declares another again (#1588).
+    ///
+    /// 'fn G<Int>.put()' and 'fn G<String>.put()' are two as well (#1653);
+    /// 'seen' is what the type parameters of 'a's class are where 'b' is.
+    static fn sameExplicit(_ a: FunctionSymbol, _ b: FunctionSymbol, seen: TypeSubstitution = .empty) -> Bool {
+        if let x = a.explicitProtocol, let y = b.explicitProtocol {
+            return seen.apply(x).equals(y)
+        }
+
+        return a.explicitProtocol == none && b.explicitProtocol == none
+    }
+
+    /// The method by which a type, or a class it derives from, implements
+    /// explicitly the protocol's method given, a requirement or a default
+    /// of one; none where it does not. The type's own name for the method
+    /// then means another, or nothing (SYNTAX.md §7, #1590).
+    static fn explicitImplementation(_ type: NamedTypeSymbol, _ wanted: FunctionSymbol) -> FunctionSymbol? {
+        let owner = (wanted.containingSymbol as? ExtensionSymbol)?.extendedType ?? wanted.containingSymbol as? NamedTypeSymbol
+        guard let proto = owner?.originalDefinition, proto.typeKind == .Protocol else {
+            return none
+        }
+
+        var at: NamedTypeSymbol? = type.originalDefinition
+        while let here = at {
+            for member in here.members(named: wanted.name) {
+                guard let function = member as? FunctionSymbol, let named = function.explicitProtocol, ConformanceChecker.sameProtocol(named, proto) else {
+                    continue
+                }
+
+                for conformed in ConformanceChecker.protocolsOf(here) where conformed.equals(named) {
+                    if ConformanceChecker.mismatch(wanted, function, proto, .forType(conformed), ConformanceRoute(giver: here, pinned: .empty, within: here)) == none {
+                        return function
+                    }
+                }
+            }
+
+            at = none
+            for base in here.baseTypes {
+                if let baseClass = base as? NamedTypeSymbol, baseClass.typeKind == .Class {
+                    at = baseClass.originalDefinition
+                }
+            }
+        }
+
+        return none
+    }
+
     /// 'fn Drawable.render()' (SYNTAX.md §7) names a protocol the type
     /// conforms to, and implements one of its requirements.
     static fn checkExplicitImplementations(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
@@ -347,7 +400,7 @@ public struct ConformanceChecker {
 
             var found: NamedTypeSymbol? = none
             for candidate in ConformanceChecker.protocolsOf(type) {
-                if ConformanceChecker.sameProtocol(candidate, proto) {
+                if candidate.equals(proto) {
                     found = candidate
                     break
                 }
@@ -358,8 +411,8 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_DoesNotConform,
                     function,
-                    "'\(proto.name).\(function.name)' implements a requirement of '\(proto.name)', "
-                    + "but '\(ConformanceChecker.written(type))' does not conform to '\(proto.name)'"
+                    "'\(proto.toDisplayString()).\(function.name)' implements a requirement of '\(proto.toDisplayString())', "
+                    + "but '\(ConformanceChecker.written(type))' does not conform to '\(proto.toDisplayString())'"
                 )
                 continue
             }
@@ -369,7 +422,7 @@ public struct ConformanceChecker {
             var matched = false
             for requirement in conformed.originalDefinition.members {
                 if let wanted = requirement as? FunctionSymbol, wanted.isAbstract, wanted.name == function.name,
-                    ConformanceChecker.matches(wanted, function, conformed.originalDefinition, arguments, type) {
+                    ConformanceChecker.mismatch(wanted, function, conformed.originalDefinition, arguments, ConformanceRoute(giver: type, pinned: .empty, within: type)) == none {
                     matched = true
                     break
                 }
@@ -380,7 +433,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_RequirementSignatureMismatch,
                     function,
-                    "'\(proto.name).\(function.name)' matches no requirement of '\(proto.name)'"
+                    "'\(proto.toDisplayString()).\(function.name)' matches no requirement of '\(proto.toDisplayString())'"
                 )
             }
         }
@@ -459,15 +512,96 @@ public struct ConformanceChecker {
         }
     }
 
+    /// A class that declares an initialiser inherits none, so it declares each
+    /// 'required' one its superclass has, 'required' itself: code that knows
+    /// it only as the superclass, or by a protocol, makes it with that one.
+    static fn checkRequiredInitializers(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let own = type.members(named: "init").compactMap { $0 as? FunctionSymbol }
+        guard type.typeKind == .Class, own.contains(where: { !$0.isSynthesized }),
+            let superclass = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol)?.typeKind == .Class }) as? NamedTypeSymbol else {
+            return
+        }
+
+        let seen = TypeSubstitution.forType(superclass)
+        for member in superclass.originalDefinition.members(named: "init") {
+            guard let required = member as? FunctionSymbol, required.isRequired else {
+                continue
+            }
+
+            // As the subclass declares it: its labels, and the types the
+            // superclass's have for it.
+            let meeting = own.first { made in
+                made.parameters.count == required.parameters.count && (0..<made.parameters.count).allSatisfy { i in
+                    let given = made.parameters[i]
+                    let asked = required.parameters[i]
+                    return (given.label ?? given.name) == (asked.label ?? asked.name) && (seen.apply(asked.type).equals(given.type) || given.type.isError)
+                }
+            }
+
+            let said = ConformanceChecker.describe(required)
+            guard let made = meeting else {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_MissingRequiredInit,
+                    type,
+                    "'\(type.name)' does not declare 'required \(said)', which '\(superclass.name)' requires of its subclasses: one that declares an initialiser inherits none",
+                    required.declaredHere("the initialiser required")
+                )
+                continue
+            }
+
+            if !made.isRequired {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_MissingRequiredInit,
+                    made,
+                    "'\(said)' is 'required' in '\(superclass.name)', so '\(type.name)' marks its own 'required' too: its subclasses have it as well",
+                    required.declaredHere("the initialiser required")
+                )
+                continue
+            }
+
+            var mismatch: String? = none
+            if made.isAsync && !required.isAsync {
+                mismatch = "which is not 'async', but is"
+            } else if let thrown = made.thrownType, !thrown.isError {
+                let allowed = required.thrownType.map { seen.apply($0) }
+                if allowed == none {
+                    mismatch = "which throws nothing, but throws '\(thrown.toDisplayString())'"
+                } else if let permitted = allowed, !permitted.isError && !permitted.equals(thrown) {
+                    mismatch = "which throws '\(permitted.toDisplayString())', but throws '\(thrown.toDisplayString())'"
+                }
+            }
+
+            if let wrong = mismatch {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_OverrideSignatureMismatch,
+                    made,
+                    "'\(type.name).init' overrides '\(superclass.name).init', \(wrong)",
+                    required.declaredHere("the initialiser required")
+                )
+            }
+        }
+    }
+
+    /// The class a member is declared in, itself or an extension of it; none
+    /// for another type's, or a protocol's default.
+    static fn classOf(_ member: Symbol) -> NamedTypeSymbol? {
+        let owner = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
+        return owner?.typeKind == .Class ? owner?.originalDefinition : none
+    }
+
     /// The name of what a symbol is declared in, empty for none (the C#'s
     /// '{x.ContainingSymbol?.Name}').
     static fn ownerName(_ symbol: Symbol) -> String {
         return symbol.containingSymbol?.name ?? ""
     }
 
-    /// A method by its name; a subscript by its indices, 'subscript(row: Int)'.
+    /// A method by its name, an explicit implementation's with its protocol,
+    /// 'Drawable.render'; a subscript by its indices, 'subscript(row: Int)'.
     static fn memberName(_ function: FunctionSymbol) -> String {
-        return function.functionKind == .Subscript ? Binder.signature(function) : function.name
+        return function.functionKind == .Subscript ? Binder.signature(function) : function.writtenName
     }
 
     /// 'override' is required where a member replaces a base one, and
@@ -596,7 +730,25 @@ public struct ConformanceChecker {
                 "the member it overrides",
                 diagnostics
             )
+            ConformanceChecker.reportIsolatedOverride(type, function, overridden, diagnostics)
         }
+    }
+
+    /// The main actor's member that overrides one that is not: a call
+    /// through the base class runs it on any thread (#1687).
+    static fn reportIsolatedOverride(_ type: NamedTypeSymbol, _ member: Symbol, _ overridden: Symbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if !Binder.onMainActor(member) || Binder.onMainActor(overridden) {
+            return
+        }
+
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_IsolatedWitness,
+            member,
+            "'\(type.name).\(member.name)' is isolated to the main actor, so it cannot override '\(ConformanceChecker.ownerName(overridden)).\(overridden.name)', which is not: "
+            + "a call through '\(ConformanceChecker.ownerName(overridden))' may run on any thread; declare it 'nonisolated', reaching only what is, or make '\(ConformanceChecker.ownerName(overridden))' '@MainActor'",
+            overridden.declaredHere("the member it overrides")
+        )
     }
 
     /// Whether a member of a class may take a slot in its vtable for where
@@ -672,12 +824,27 @@ public struct ConformanceChecker {
         return none
     }
 
+    /// What a base's member gives as Self, as the class of the member that
+    /// overrides it gives it: that class's Self, or the class, 'final'.
+    static fn asSelfOf(_ member: Symbol, _ seen: TypeSubstitution) -> TypeSubstitution {
+        guard let type = ConformanceChecker.classOf(member) else {
+            return seen
+        }
+
+        var own: TypeSymbol = TypeBinder.ownConstruction(type)
+        if let known = type.dynamicSelf {
+            own = known
+        }
+
+        return Binder.combine(seen, type.dynamicSelves(own))
+    }
+
     /// How an override's signature differs from what it replaces, beyond the
     /// parameter types that matched it: the base's callers read its result,
     /// handle what it throws and await it as the base declares, so each has
     /// to stay the same.
     static fn overrideMismatch(_ function: FunctionSymbol, _ overridden: FunctionSymbol, _ seen: TypeSubstitution) -> String? {
-        let returned = seen.apply(overridden.returnType)
+        let returned = ConformanceChecker.asSelfOf(function, seen).apply(overridden.returnType)
         if !function.returnType.equals(returned) && !function.returnType.isError && !returned.isError {
             return "which returns '\(returned.toDisplayString())', "
                 + "but returns '\(function.returnType.toDisplayString())'"
@@ -846,7 +1013,7 @@ public struct ConformanceChecker {
             return
         }
 
-        let expected = found.seen.apply(overridden.type)
+        let expected = ConformanceChecker.asSelfOf(property, found.seen).apply(overridden.type)
         if !property.type.equals(expected) && !property.type.isError && !expected.isError {
             ConformanceChecker.report(
                 diagnostics,
@@ -883,6 +1050,8 @@ public struct ConformanceChecker {
                 + "which can be written, but cannot be"
             )
         }
+
+        ConformanceChecker.reportIsolatedOverride(type, property, overridden, diagnostics)
     }
 
     /// The nearest base-class property of this name, if any, and the base's
@@ -929,6 +1098,24 @@ public struct ConformanceChecker {
         return root
     }
 
+    /// The member of a base class a class's own is marked to override: the
+    /// nearest, which may override another itself.
+    public static fn overridden(_ type: NamedTypeSymbol, _ member: Symbol) -> Symbol? {
+        guard type.typeKind == .Class else {
+            return none
+        }
+
+        if let function = member as? FunctionSymbol, function.isOverride {
+            return ConformanceChecker.findOverridden(type, function)?.method
+        }
+
+        if let property = member as? FieldSymbol, property.isOverride {
+            return ConformanceChecker.findOverriddenProperty(type, property.name)?.property
+        }
+
+        return none
+    }
+
     /// The base-class member a function replaces, if any, and what the
     /// base's type parameters are where this type inherits it: 'class Ints:
     /// Box<Int>' sees 'Box.get() -> T' as returning Int. One that may take a
@@ -943,7 +1130,7 @@ public struct ConformanceChecker {
             let seen = TypeSubstitution.forType(baseClass)
 
             for candidate in baseClass.members(named: function.name) {
-                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched else {
+                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched, ConformanceChecker.sameExplicit(other, function, seen: seen) else {
                     continue
                 }
 
@@ -1030,8 +1217,10 @@ public struct ConformanceChecker {
                 continue
             }
 
+            // Said by the base's declaration, in its own parameters: 'T' of
+            // 'B<T>' is what this class gives it, 'class D: B<Int>'.
             if let inherited = ConformanceChecker.workOutAssociated(baseClass, associated) {
-                return inherited
+                return TypeSubstitution.forType(baseClass).apply(inherited)
             }
         }
 
@@ -1060,7 +1249,7 @@ public struct ConformanceChecker {
 
         let inferrable = [associated]
         for requirement in proto.members {
-            for witness in ConformanceChecker.findMembers(conformer, proto, requirement.name) {
+            for witness in ConformanceChecker.witnessesSpeaking(conformer, proto, requirement) {
                 // A protocol's default speaks of the associated type
                 // itself, so it says nothing about what it is.
                 if let owner = witness.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
@@ -1072,7 +1261,7 @@ public struct ConformanceChecker {
                 }
 
                 var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-                let view = ConformanceChecker.arrayWitnessView(witness, conformer)
+                let view = ConformanceChecker.witnessView(witness, conformer)
                 var fits = false
                 if let wanted = requirement as? FunctionSymbol, wanted.isAbstract, let found = witness as? FunctionSymbol {
                     fits = wanted.isStatic == found.isStatic && wanted.parameters.count == found.parameters.count
@@ -1094,12 +1283,32 @@ public struct ConformanceChecker {
                 }
 
                 if fits, let inferred = map[associated], !inferred.isError {
-                    return inferred
+                    return conformer.dynamicSelves(TypeBinder.ownConstruction(conformer)).apply(inferred)
                 }
             }
         }
 
         return ConformanceChecker.inferFromRequirements(conformer, proto, associated)
+    }
+
+    /// The members by a requirement's name that may say what an associated
+    /// type is: those every type the conformance covers has, and the ones
+    /// with the requirement's labels before any other.
+    static fn witnessesSpeaking(_ conformer: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ requirement: Symbol) -> Symbol[] {
+        var found = ConformanceChecker.findMembers(conformer, proto, requirement.name)
+        if found.contains(where: { ($0.containingSymbol as? ExtensionSymbol).map({ $0.isConstrained && $0.extendedType.typeKind != .Protocol }) ?? false }) {
+            let routes = ConformanceRoute.declared(conformer, proto)
+            found = found.filter({ member in
+                routes.isEmpty || routes.contains(where: { $0.route.covers(member) })
+            })
+        }
+
+        guard let wanted = requirement as? FunctionSymbol, found.count > 1 else {
+            return found
+        }
+
+        let labelled = found.filter({ ($0 as? FunctionSymbol).map({ ConformanceChecker.sameLabels($0, wanted) }) ?? false })
+        return labelled.isEmpty ? found : labelled
     }
 
     static fn forget(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol) {
@@ -1235,7 +1444,7 @@ public struct ConformanceChecker {
             return true
         }
 
-        if ext.unmet(by: type.extendedSelf, through: proto, .forSymbol(site.within)) == none {
+        if ext.unmet(by: type.extendedSelf, through: proto, .forSymbol(site.route.within)) == none {
             return true
         }
 
@@ -1263,7 +1472,7 @@ public struct ConformanceChecker {
             return
         }
 
-        let site = ConformanceSite(pinned: .empty, at: type, name: type.name, within: type, program: program)
+        let site = ConformanceSite(route: ConformanceRoute(giver: type, pinned: .empty, within: type), at: type, name: type.name, program: program)
         var seen: NamedTypeSymbol[] = []
         for supertype in Conversions.supertypes(base) {
             guard let proto = supertype as? NamedTypeSymbol, proto.typeKind == .Protocol else {
@@ -1319,7 +1528,8 @@ public struct ConformanceChecker {
         }
 
         for associated in proto.associatedTypes {
-            if ConformanceChecker.resolveAssociated(type, associated) != none {
+            if let bound = ConformanceChecker.resolveAssociated(type, associated) {
+                ConformanceChecker.checkBounds(type, proto, arguments, site, associated, bound, diagnostics)
                 continue
             }
 
@@ -1384,6 +1594,50 @@ public struct ConformanceChecker {
         }
     }
 
+    /// What a conformer makes an associated type, said or inferred, is held
+    /// to what the protocol constrains it to: 'associatedtype T: Equatable'
+    /// is no class that is not Equatable (#1346).
+    static fn checkBounds(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ arguments: TypeSubstitution,
+        _ site: ConformanceSite,
+        _ associated: TypeParameterSymbol,
+        _ bound: TypeSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag
+    ) {
+        if bound.isError || associated.constraints.isEmpty {
+            return
+        }
+
+        let given = site.route.pinned.apply(bound)
+        let equivalence = TypeEquivalence.forSymbol(site.route.within)
+        for written in associated.constraints {
+            let read = AssociatedTypes.throughBase(proto, type.extendedSelf, written).apply(arguments.apply(written))
+            for constraint in CompositionTypeSymbol.partsOf(site.route.pinned.apply(read)) {
+                if constraint.isError || Conversions.conforms(given, constraint, equivalence) {
+                    continue
+                }
+
+                // What throws one of several errors, 'A | B', is an error as each of them is.
+                if constraint.equals(site.program.core.error), let thrown = StructuralUnionTypeSymbol.of(given),
+                    thrown.cases.allSatisfy({ Conversions.satisfies($0, constraint, equivalence) }) {
+                    continue
+                }
+
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_DoesNotConform,
+                    site.at,
+                    "'\(site.name)' does not conform to '\(proto.name)', which requires "
+                    + "'\(associated.name): \(written.toDisplayString())': here '\(associated.name)' is '\(given.toDisplayString())', which does not conform to "
+                    + "'\(constraint.toDisplayString())'\(Conversions.because(given, constraint, equivalence))",
+                    associated.declaredHere("'\(proto.name)' requires it here")
+                )
+            }
+        }
+    }
+
     /// A protocol's 'where' requirements, read through the conformer: a
     /// Sequence whose Element is not its iterator's does not conform.
     static fn checkRequirements(
@@ -1402,7 +1656,7 @@ public struct ConformanceChecker {
         // A generic conformer's own requirements are in force: a wrapper
         // whose Iter is its S.Iter has S's Element. So are those of the
         // extension that conforms it, which holds only where they do.
-        let equivalence = TypeEquivalence.forSymbol(site.within)
+        let equivalence = TypeEquivalence.forSymbol(site.route.within)
 
         for requirement in proto.sameTypeRequirements {
             let leftType = throughConformer.apply(arguments.apply(requirement.left))
@@ -1449,13 +1703,33 @@ public struct ConformanceChecker {
     ) {
         // 'fn Printable.render()' implements Printable's requirement only.
         var candidates: FunctionSymbol[] = []
+        var partial: (member: FunctionSymbol, condition: String)? = none
         for member in ConformanceChecker.findMembers(type, proto, requirement.name, hasBuiltins) {
-            guard let candidate = member as? FunctionSymbol else {
+            guard let candidate = member as? FunctionSymbol, candidate.functionKind == requirement.functionKind else {
                 continue
             }
 
-            if let named = candidate.explicitProtocol, !ConformanceChecker.sameProtocol(named, proto) {
+            // One only some of the types the conformance covers have.
+            if let condition = site.route.whyNot(candidate) {
+                partial = partial ?? (member: candidate, condition: condition)
                 continue
+            }
+
+            // A superclass's is the class's own only where it inherits it,
+            // as a member of its own.
+            if candidate.functionKind == .Initializer, let owner = ConformanceChecker.classOf(candidate), owner !== type.originalDefinition {
+                continue
+            }
+
+            if let named = candidate.explicitProtocol {
+                // One whose protocol was written wrong is reported there.
+                if named.isError {
+                    return
+                }
+
+                if !ConformanceChecker.sameProtocol(named, proto) || !ConformanceChecker.isFor(named, candidate, type, proto, arguments) {
+                    continue
+                }
             }
 
             candidates.append(candidate)
@@ -1477,7 +1751,7 @@ public struct ConformanceChecker {
         // The subscripts the protocols' extensions give every collection, by
         // a FromEnd or a range, are others, which meet no such requirement.
         if requirement.functionKind == .Subscript, let array = type.extendedArray,
-            !candidates.contains(where: { ConformanceChecker.matches(requirement, $0, proto, arguments, type, site.pinned) }) {
+            !candidates.contains(where: { ConformanceChecker.mismatch(requirement, $0, proto, arguments, site.route) == none }) {
             if requirement.parameters.count == 1 && !requirement.isStatic,
                 let position = ConformanceChecker.substituteSelf(arguments.apply(requirement.parameters[0].type), proto, type) as? NamedTypeSymbol,
                 position.typeKind == .Builtin && position.name == "Int",
@@ -1508,7 +1782,7 @@ public struct ConformanceChecker {
                 .ERR_DoesNotConform,
                 site.at,
                 "'\(site.name)' does not conform to '\(proto.name)': "
-                + "it is missing '\(ConformanceChecker.describe(requirement))'\(ConformanceChecker.unseenHint(type, requirement.name))",
+                + "it is missing '\(ConformanceChecker.describe(requirement))'\(ConformanceChecker.partialHint(partial?.condition))\(ConformanceChecker.unseenHint(type, requirement.name))",
                 requiredHere(),
                 requirement
             )
@@ -1516,8 +1790,23 @@ public struct ConformanceChecker {
         }
 
         for candidate in candidates {
-            if !ConformanceChecker.matches(requirement, candidate, proto, arguments, type, site.pinned) {
+            if ConformanceChecker.mismatch(requirement, candidate, proto, arguments, site.route) != none {
                 continue
+            }
+
+            // A subclass conforms too, and is made through the protocol with
+            // the initialiser required, which it need not have otherwise.
+            if candidate.functionKind == .Initializer && !candidate.isRequired && type.typeKind == .Class && !type.isFinal && ConformanceChecker.classOf(candidate) != none {
+                let implicit = candidate.isSynthesized ? "declare it" : "mark it"
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_DoesNotConform,
+                    candidate.isSynthesized ? site.at : candidate,
+                    "'\(site.name)' is not 'final', so '\(ConformanceChecker.describe(requirement))' of '\(proto.name)' is met only by a 'required' initialiser, "
+                    + "which every subclass has: \(implicit) 'required', or make '\(site.name)' 'final'",
+                    requiredHere()
+                )
+                return
             }
 
             // A witness has to be visible wherever the conformance is, or the
@@ -1550,9 +1839,16 @@ public struct ConformanceChecker {
                 diagnostics
             )
 
+            if !ConformanceChecker.givesSelf(type, proto, site, requirement, requirement.returnType, candidate, candidate.returnType, diagnostics, requiredHere) {
+                return
+            }
+
             // An async requirement waits: its witness hops into the actor.
-            if !requirement.isAsync {
-                ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
+            // What the call takes in and gives out crosses.
+            if requirement.isAsync {
+                ConformanceChecker.reportUnsendableWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
+            } else {
+                ConformanceChecker.reportIsolatedWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
             }
 
             return
@@ -1576,14 +1872,35 @@ public struct ConformanceChecker {
             return
         }
 
+        // Of several, the one nearest it: what keeps it is said.
+        var why = ""
+        for candidate in candidates {
+            if let reason = ConformanceChecker.mismatch(requirement, candidate, proto, arguments, site.route), !reason.isEmpty {
+                why = "; \(reason)"
+                break
+            }
+        }
+
         ConformanceChecker.report(
             diagnostics,
             .ERR_RequirementSignatureMismatch,
             site.at,
             "'\(site.name).\(requirement.name)' does not match the signature "
-            + "'\(proto.name)' requires: '\(ConformanceChecker.describe(requirement))'",
+            + "'\(proto.name)' requires: '\(ConformanceChecker.describe(requirement))'\(why)",
             requiredHere()
         )
+    }
+
+    /// Whether a member is one a protocol gives those that conform to it.
+    static fn isDefault(_ member: Symbol) -> Bool {
+        let owner = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
+        return owner?.typeKind == .Protocol
+    }
+
+    /// Said of a missing member that only some of the types a conformance
+    /// covers have.
+    static fn partialHint(_ condition: String?) -> String {
+        return condition.map({ ", which it has only where \($0)" }) ?? ""
     }
 
     /// An accessibility as the C#'s 'ToString().ToLowerInvariant()' writes it.
@@ -1605,11 +1922,37 @@ public struct ConformanceChecker {
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
         _ hasBuiltins: Bool
     ) {
+        // The one that meets it, or else the nearest: one of its kind,
+        // instance or static, before one of the other. A type has one
+        // property of a name, no overload of it, so one of its own that is
+        // of another type is an error, not passed over for the protocol's
+        // default (#400).
         var found: FieldSymbol? = none
+        var mismatch: String? = none
+        var partial: String? = none
         for member in ConformanceChecker.findMembers(type, proto, requirement.name, hasBuiltins) {
-            if let field = member as? FieldSymbol {
-                found = field
+            guard let field = member as? FieldSymbol else {
+                continue
+            }
+
+            if mismatch != none, let own = found, own.isStatic == requirement.isStatic && !ConformanceChecker.isDefault(own) && ConformanceChecker.isDefault(field) {
                 break
+            }
+
+            if let condition = site.route.whyNot(field) {
+                partial = partial ?? condition
+                continue
+            }
+
+            guard let reason = ConformanceChecker.propertyMismatch(requirement, field, proto, arguments, site.route) else {
+                found = field
+                mismatch = none
+                break
+            }
+
+            if found.map({ $0.isStatic != requirement.isStatic && field.isStatic == requirement.isStatic }) ?? true {
+                found = field
+                mismatch = reason
             }
         }
 
@@ -1624,52 +1967,168 @@ public struct ConformanceChecker {
                 site.at,
                 "'\(site.name)' does not conform to '\(proto.name)': "
                 + "it is missing '\(requirement.name): "
-                + "\(requirement.type.toDisplayString())'\(ConformanceChecker.unseenHint(type, requirement.name))",
+                + "\(requirement.type.toDisplayString())'\(ConformanceChecker.partialHint(partial))\(ConformanceChecker.unseenHint(type, requirement.name))",
                 requiredHere(),
                 requirement
             )
             return
         }
 
+        if let reason = mismatch {
+            ConformanceChecker.report(diagnostics, .ERR_RequirementSignatureMismatch, site.at, "'\(site.name).\(requirement.name)' \(reason)", requiredHere())
+            return
+        }
+
+        if !ConformanceChecker.givesSelf(type, proto, site, requirement, requirement.type, candidate, candidate.type, diagnostics, requiredHere) {
+            return
+        }
+
+        if candidate.isMutable || candidate.isComputed {
+            ConformanceChecker.reportIsolatedWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
+        }
+    }
+
+    /// Why a property does not meet a requirement, said of it; none where it
+    /// does.
+    static fn propertyMismatch(
+        _ requirement: FieldSymbol,
+        _ candidate: FieldSymbol,
+        _ proto: NamedTypeSymbol,
+        _ arguments: TypeSubstitution,
+        _ route: ConformanceRoute
+    ) -> String? {
+        // A static requirement is not met by an instance member, nor the
+        // other way round.
+        if candidate.isStatic != requirement.isStatic {
+            return "is \(candidate.isStatic ? "a static" : "an instance") member, but '\(proto.name)' requires \(requirement.isStatic ? "a static" : "an instance") one"
+        }
+
         // A '{ get set }' requirement is not met by a read-only member.
         let requiresSetter = requirement.isComputed ? requirement.hasSetter : requirement.isMutable
         let hasSetter = candidate.isComputed ? candidate.hasSetter : candidate.isMutable
-
         if requiresSetter && !hasSetter {
-            ConformanceChecker.report(
-                diagnostics,
-                .ERR_RequirementSignatureMismatch,
-                site.at,
-                "'\(site.name).\(requirement.name)' cannot be written, but "
-                + "'\(proto.name)' requires '\(requirement.name)' to have a setter",
-                requiredHere()
-            )
-            return
+            return "cannot be written, but '\(proto.name)' requires '\(requirement.name)' to have a setter"
         }
 
-        let expected = site.pinned.apply(arguments.apply(ConformanceChecker.substituteSelf(requirement.type, proto, type)))
+        let expected = route.pinned.apply(arguments.apply(ConformanceChecker.substituteSelf(requirement.type, proto, route.giver)))
         var given = candidate.type
         if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
-            given = ConformanceChecker.defaultView(ext, type).apply(given)
+            given = ConformanceChecker.defaultView(ext, route.giver, proto, arguments).apply(ConformanceChecker.substituteSelf(given, ext.extendedType, route.giver))
+        } else {
+            given = ConformanceChecker.witnessView(candidate, route.giver).apply(given)
+            if TypeBinder.dynamicSelf(candidate) != none {
+                given = route.giver.dynamicSelves(TypeBinder.ownConstruction(route.giver)).apply(given)
+            }
         }
 
-        if site.pinned.apply(given).equals(expected) || candidate.type.isError || expected.isError {
-            if !candidate.isStatic && (candidate.isMutable || candidate.isComputed) {
-                ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
+        if route.pinned.apply(given).equals(expected) || candidate.type.isError || expected.isError {
+            return none
+        }
+
+        return "is '\(candidate.type.toDisplayString())' but '\(proto.name)' requires '\(expected.toDisplayString())'"
+    }
+
+    /// Whether what a class's member gives is Self wherever the requirement
+    /// it meets says Self. A subclass conforms too, and its Self is the
+    /// subclass: given the class's own type instead, a caller would take an
+    /// object of the class for one of the subclass. Reported where it is not.
+    static fn givesSelf(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ site: ConformanceSite,
+        _ requirement: Symbol,
+        _ required: TypeSymbol,
+        _ candidate: Symbol,
+        _ given: TypeSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        _ requiredHere: () -> DiagnosticLocation?
+    ) -> Bool {
+        guard type.typeKind == .Class, let own = type.dynamicSelf, let conforming = proto.selfTypeParameter, TypeSubstitution.mentions(required, conforming),
+            ConformanceChecker.classOf(candidate) != none, (requirement as? FunctionSymbol)?.functionKind != .Initializer, !given.isError else {
+            return true
+        }
+
+        if ConformanceChecker.selfWhere(required, conforming, type.dynamicSelves(own).apply(given), own) {
+            return true
+        }
+
+        let isInherited = ConformanceChecker.classOf(candidate) !== type.originalDefinition
+        let at = isInherited ? site.at : candidate
+        let shown = required.toDisplayString()
+        let mayGive = ConformanceChecker.mayGiveSelf(candidate, required, conforming)
+        let fix = mayGive ? "return '\(shown)', or make" : "make"
+        var diagnostic = SableDiagnostic.error(
+            .ERR_RequirementSignatureMismatch,
+            at.location ?? TextSpan(start: 0, length: 0),
+            "'\(site.name).\(candidate.name)' gives '\(given.toDisplayString())', and '\(proto.name).\(requirement.name)' requires '\(shown)': '\(site.name)' is not 'final', "
+            + "and for a subclass that is the subclass; \(fix) '\(site.name)' 'final'"
+        )
+        if let location = requiredHere() {
+            diagnostic.related.append(location)
+        }
+
+        diagnostic = QuickFixes.givesSelf(diagnostic, mayGive && !isInherited ? candidate : none, shown, type)
+        let previous = diagnostics.anchoredAt(at.declarations.first)
+        diagnostics.add(diagnostic)
+        diagnostics.restore(previous)
+        return false
+    }
+
+    /// Whether a member's result, of the shape the requirement asks, is
+    /// Self wherever that is.
+    static fn selfWhere(_ required: TypeSymbol, _ conforming: TypeParameterSymbol, _ given: TypeSymbol, _ own: TypeParameterSymbol) -> Bool {
+        if required === conforming {
+            return given === own
+        }
+
+        if !TypeSubstitution.mentions(required, conforming) {
+            return true
+        }
+
+        if let asked = required as? OptionalTypeSymbol, let made = given as? OptionalTypeSymbol {
+            return ConformanceChecker.selfWhere(asked.underlyingType, conforming, made.underlyingType, own)
+        }
+
+        if let asked = required as? ArrayTypeSymbol, let made = given as? ArrayTypeSymbol {
+            return ConformanceChecker.selfWhere(asked.elementType, conforming, made.elementType, own)
+        }
+
+        if let asked = required as? TupleTypeSymbol, let made = given as? TupleTypeSymbol, asked.elementTypes.count == made.elementTypes.count {
+            return (0..<asked.elementTypes.count).allSatisfy { ConformanceChecker.selfWhere(asked.elementTypes[$0], conforming, made.elementTypes[$0], own) }
+        }
+
+        return false
+    }
+
+    /// Whether the member could be written with the requirement's result:
+    /// Self itself, optional, or in an array or a tuple, of a method or of
+    /// a property only read.
+    static fn mayGiveSelf(_ member: Symbol, _ result: TypeSymbol, _ conforming: TypeParameterSymbol) -> Bool {
+        if let function = member as? FunctionSymbol, function.functionKind != .Ordinary && (function.functionKind != .Subscript || function.hasSetter) {
+            return false
+        }
+
+        if let property = member as? FieldSymbol, !property.isComputed || property.hasSetter {
+            return false
+        }
+
+        fn covariant(_ type: TypeSymbol) -> Bool {
+            if type === conforming || !TypeSubstitution.mentions(type, conforming) {
+                return true
             }
 
-            return
+            if let optional = type as? OptionalTypeSymbol {
+                return covariant(optional.underlyingType)
+            }
+
+            if let array = type as? ArrayTypeSymbol {
+                return covariant(array.elementType)
+            }
+
+            return (type as? TupleTypeSymbol)?.elementTypes.allSatisfy({ covariant($0) }) ?? false
         }
 
-        ConformanceChecker.report(
-            diagnostics,
-            .ERR_RequirementSignatureMismatch,
-            site.at,
-            "'\(site.name).\(requirement.name)' is "
-            + "'\(candidate.type.toDisplayString())' but '\(proto.name)' requires "
-            + "'\(expected.toDisplayString())'",
-            requiredHere()
-        )
+        return covariant(result)
     }
 
     /// An actor's isolated member — not static, not 'nonisolated', its state
@@ -1678,19 +2137,23 @@ public struct ConformanceChecker {
     /// into the actor without waiting its turn. Swift's rule. An async
     /// requirement is met — its caller waits, and the witness hops into the
     /// actor first (SilGen's Crossing, as any call from outside the actor) —
-    /// so this is asked of synchronous ones and of properties.
+    /// so this is asked of synchronous ones and of properties. The same of
+    /// what is '@MainActor', its static members and its initialisers among
+    /// it, but where the requirement is too, whose callers are there (#1687).
     static fn reportIsolatedWitness(
         _ type: NamedTypeSymbol,
         _ proto: NamedTypeSymbol,
+        _ requirement: Symbol,
         _ witness: Symbol,
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
         _ requiredHere: () -> DiagnosticLocation?
     ) {
-        if type.typeKind != .Actor || ConformanceChecker.declaredNonisolated(witness) {
+        let isMain = Binder.onMainActor(witness)
+        if type.typeKind != .Actor && !isMain || isMain && (requirement.isOnMainActor || witness.isSynthesized) || ConformanceChecker.declaredNonisolated(witness) {
             return
         }
 
-        if let function = witness as? FunctionSymbol, function.isStatic || function.functionKind == .Initializer {
+        if !isMain, !Binder.isIsolable(witness) || (witness as? FunctionSymbol)?.functionKind == .Initializer {
             return
         }
 
@@ -1702,48 +2165,83 @@ public struct ConformanceChecker {
             diagnostics,
             .ERR_IsolatedWitness,
             witness,
-            "'\(type.name).\(witness.name)' is isolated to the actor, so it cannot meet '\(proto.name)''s requirement: "
+            isMain
+            ? "'\(type.name).\(witness.name)' is isolated to the main actor, so it cannot meet '\(proto.name)''s requirement: code reaching it through the protocol may run on any thread; "
+            + "declare it 'nonisolated', reaching only what is, or make '\(proto.name)' '@MainActor', or its requirement 'async'"
+            : "'\(type.name).\(witness.name)' is isolated to the actor, so it cannot meet '\(proto.name)''s requirement: "
             + "code reaching it through the protocol would not wait for the actor; declare it 'nonisolated', reaching only what is",
             requiredHere()
         )
+    }
+
+    /// An isolated method that meets an async requirement is called through
+    /// the protocol by code outside the actor, which sees no actor and checks
+    /// nothing: what it takes and gives is Sendable, said where the type
+    /// conforms (S3207, #1606).
+    static fn reportUnsendableWitness(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ requirement: FunctionSymbol,
+        _ witness: FunctionSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        _ requiredHere: () -> DiagnosticLocation?
+    ) {
+        if !Binder.isIsolable(witness) || !Binder.isActorIsolated(witness) || witness.functionKind != .Ordinary || requirement.isOnMainActor {
+            return
+        }
+
+        var crossing: (String, TypeSymbol)[] = []
+        for parameter in witness.parameters where !parameter.isSendable {
+            crossing.append(("its parameter '\(parameter.name)'", parameter.type))
+        }
+
+        crossing.append(("its result", witness.returnType))
+        for (what, held) in crossing {
+            var walked = HeldTypes(in: .forSymbol(witness))
+            if let reason = Sendability.why(held, &walked) {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_NotSendable,
+                    witness,
+                    "'\(type.name).\(witness.name)' meets '\(proto.name)''s requirement, and a call through the protocol crosses the boundary of \(Binder.isolation(witness)): "
+                    + "\(what) must be Sendable, and '\(held.toDisplayString())' is not: \(reason)",
+                    requiredHere()
+                )
+            }
+        }
     }
 
     static fn declaredNonisolated(_ member: Symbol) -> Bool {
         return member.isNonisolated
     }
 
-    static fn matches(
+    /// Why a function does not meet a requirement, said of it where the
+    /// signature the requirement asks does not say it alone, empty where it
+    /// does; none where it meets it.
+    static fn mismatch(
         _ requirement: FunctionSymbol,
         _ candidate: FunctionSymbol,
         _ proto: NamedTypeSymbol,
         _ arguments: TypeSubstitution,
-        _ conformer: NamedTypeSymbol,
-        _ pinned: TypeSubstitution = .empty
-    ) -> Bool {
-        if candidate.isStatic != requirement.isStatic {
-            return false
+        _ route: ConformanceRoute
+    ) -> String? {
+        let conformer = route.giver
+        let pinned = route.pinned
+        if candidate.functionKind != requirement.functionKind || candidate.isStatic != requirement.isStatic
+            || candidate.parameters.count != requirement.parameters.count {
+            return ""
         }
 
-        // A synchronous function meets an async requirement, as in Swift:
-        // its caller awaits what does not wait. Not the other way round.
-        if candidate.isAsync && !requirement.isAsync {
-            return false
-        }
-
-        if candidate.parameters.count != requirement.parameters.count {
-            return false
-        }
-
-        if candidate.typeParameters.count != requirement.typeParameters.count {
-            return false
+        guard let pairs = candidate.paired(with: requirement) else {
+            return ""
         }
 
         // A generic requirement is written with its own type parameters, and
         // the witness with its own. They stand for the same things, so the
         // requirement is read with the witness's names before comparing.
         var renamed: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        for i in 0..<requirement.typeParameters.count {
-            renamed[requirement.typeParameters[i]] = candidate.typeParameters[i]
+        for each in pairs {
+            renamed[each.theirs] = each.mine
         }
 
         let rename = TypeSubstitution(renamed)
@@ -1752,13 +2250,22 @@ public struct ConformanceChecker {
         // parameters, and a default from a protocol's extension writes Self
         // for the conformer too: 'static fn make(seed: Int) -> Self' meets
         // the requirement of that signature for whichever type conforms.
-        let view = ConformanceChecker.arrayWitnessView(candidate, conformer)
+        var view = ConformanceChecker.witnessView(candidate, conformer)
+        if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
+            view = ConformanceChecker.defaultView(ext, conformer, proto, arguments)
+        }
 
         for i in 0..<requirement.parameters.count {
+            // A 'some P' is a type parameter of the function's own, which
+            // the other's answers to: what each asks is compared below.
+            if requirement.parameters[i].type is OpaqueTypeSymbol || candidate.parameters[i].type is OpaqueTypeSymbol {
+                continue
+            }
+
             let expected = pinned.apply(ConformanceChecker.expectedType(requirement.parameters[i].type, rename, arguments, proto, conformer))
             let actual = pinned.apply(ConformanceChecker.actualType(candidate.parameters[i].type, candidate, view, conformer))
             if !expected.equals(actual) && !expected.isError && !actual.isError {
-                return false
+                return ""
             }
         }
 
@@ -1766,25 +2273,152 @@ public struct ConformanceChecker {
         // more: a requirement that cannot throw is not met by one that can.
         if let thrown = candidate.thrownType {
             guard let allowed = requirement.thrownType else {
-                return false
+                return ""
             }
 
             if !pinned.apply(ConformanceChecker.expectedType(allowed, rename, arguments, proto, conformer)).equals(pinned.apply(ConformanceChecker.actualType(thrown, candidate, view, conformer)))
                 && !thrown.isError {
-                return false
+                return ""
             }
         }
 
         // An initialiser makes its own type, which a generic one names as its
         // definition, 'List', where the requirement says Self, 'List<Element>'.
-        if requirement.functionKind == .Initializer && candidate.functionKind == .Initializer {
-            return true
+        // A class's Self is held to more by 'givesSelf', which says so.
+        if requirement.functionKind != .Initializer {
+            let expectedReturn = pinned.apply(ConformanceChecker.expectedType(requirement.returnType, rename, arguments, proto, conformer))
+            if !expectedReturn.equals(pinned.apply(ConformanceChecker.actualType(candidate.returnType, candidate, view, conformer)))
+                && !expectedReturn.isError
+                && !candidate.returnType.isError {
+                return ""
+            }
         }
 
-        let expectedReturn = pinned.apply(ConformanceChecker.expectedType(requirement.returnType, rename, arguments, proto, conformer))
-        return expectedReturn.equals(pinned.apply(ConformanceChecker.actualType(candidate.returnType, candidate, view, conformer)))
-            || expectedReturn.isError
-            || candidate.returnType.isError
+        // What the types do not say. An operator's operands have no labels.
+        for i in 0..<requirement.parameters.count {
+            let wanted = requirement.parameters[i]
+            let given = candidate.parameters[i]
+            if requirement.functionKind != .Operator && wanted.passedLabel != given.passedLabel {
+                return "its parameter \(i + 1) is labelled '\(given.passedLabel)', not '\(wanted.passedLabel)'"
+            }
+
+            if (given.modifier == .InOut) != (wanted.modifier == .InOut) || (given.modifier == .Out) != (wanted.modifier == .Out) {
+                let named = given.modifier == .Out || wanted.modifier == .Out ? "out" : "inout"
+                return given.modifier == .InOut || given.modifier == .Out
+                    ? "its parameter '\(given.name)' is '\(named)', and the requirement's is not"
+                    : "its parameter '\(given.name)' is not '\(named)', and the requirement's is"
+            }
+        }
+
+        // A synchronous function meets an async requirement, as in Swift:
+        // its caller awaits what does not wait. Not the other way round. Nor
+        // is one that changes 'self' called where the requirement does not.
+        if candidate.isAsync && !requirement.isAsync {
+            return "it is 'async', and the requirement is not"
+        }
+
+        if candidate.isMutating && !requirement.isMutating {
+            return "it is 'mutating', and the requirement is not"
+        }
+
+        return pairs.isEmpty ? none : ConformanceChecker.asksMore(requirement, candidate, pairs, proto, arguments, route, view)
+    }
+
+    /// What a generic witness asks of its type parameters that the
+    /// requirement does not say of its own, so that a call through the
+    /// protocol may give one that is not so; none where it asks the same or
+    /// less.
+    static fn asksMore(
+        _ requirement: FunctionSymbol,
+        _ candidate: FunctionSymbol,
+        _ pairs: (mine: TypeParameterSymbol, theirs: TypeParameterSymbol)[],
+        _ proto: NamedTypeSymbol,
+        _ arguments: TypeSubstitution,
+        _ route: ConformanceRoute,
+        _ view: TypeSubstitution
+    ) -> String? {
+        // Parameters that stand for either's, held to what the requirement says.
+        var wanted: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var given: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var standIns: TypeParameterSymbol[] = []
+        for i in 0..<pairs.count {
+            let parameter = pairs[i].theirs
+            let standIn = TypeParameterSymbol(pairs[i].mine.name, requirement, none, i)
+            standIn.allowsNoncopyable = parameter.allowsNoncopyable
+            standIn.valueType = parameter.valueType
+            standIns.append(standIn)
+            wanted[parameter] = standIn
+            given[pairs[i].mine] = standIn
+        }
+
+        let required = TypeSubstitution(wanted)
+        let asked = TypeSubstitution(given)
+        let expected = { (type: TypeSymbol) in
+            route.pinned.apply(ConformanceChecker.expectedType(type, required, arguments, proto, route.giver))
+        }
+
+        let actual = { (type: TypeSymbol) in
+            route.pinned.apply(asked.apply(ConformanceChecker.actualType(type, candidate, view, route.giver)))
+        }
+
+        // 'some Sequence<Int>' asks a Sequence, and that its Element is Int.
+        var same = TypeEquivalence.requirementsOf(route.within)
+        for i in 0..<standIns.count {
+            guard let opaque = pairs[i].theirs.opaqueParameter else {
+                standIns[i].constraints = pairs[i].theirs.constraints.map(expected)
+                continue
+            }
+
+            standIns[i].constraints = [expected(opaque.constraint)]
+            if let asking = opaque.constraint as? NamedTypeSymbol, asking.typeKind == .Protocol {
+                for (associated, said) in zip(asking.originalDefinition.associatedTypes, opaque.arguments) {
+                    same.append(SameTypeRequirement(AssociatedTypes.member(standIns[i], associated), expected(said)))
+                }
+            }
+        }
+
+        same.append(contentsOf: requirement.sameTypeRequirements.map({ SameTypeRequirement(expected($0.left), expected($0.right)) }))
+        var conformances = TypeEquivalence.conformanceRequirementsOf(route.within)
+        conformances.append(contentsOf: requirement.conformanceRequirements.map({ ConformanceRequirement(expected($0.subject), expected($0.constraint)) }))
+        let known = TypeEquivalence.forRequirements(same, conformances)
+
+        let more = { (condition: String) in "it asks '\(condition)', and the requirement does not" }
+        for i in 0..<standIns.count {
+            let parameter = pairs[i].mine
+            let standIn = standIns[i]
+            if (parameter.valueType == none) != (standIn.valueType == none) {
+                return ""
+            }
+
+            if let value = parameter.valueType, let wantedValue = standIn.valueType, !value.equals(wantedValue) {
+                return more("\(parameter.name): \(value.toDisplayString())")
+            }
+
+            if standIn.allowsNoncopyable && !parameter.allowsNoncopyable {
+                return more("\(parameter.name): Copyable")
+            }
+
+            if let opaque = parameter.opaqueParameter {
+                let asking = OpaqueTypeSymbol(actual(opaque.constraint), arguments: opaque.arguments.map(actual))
+                if !Conversions.satisfies(known.canonical(standIn), asking.constraint, known) || !Conversions.meetsArguments(known.canonical(standIn), asking, known) {
+                    return more(opaque.toDisplayString())
+                }
+            }
+
+            for constraint in parameter.constraints where !Conversions.satisfies(known.canonical(standIn), actual(constraint), known) {
+                return more("\(parameter.name): \(constraint.toDisplayString())")
+            }
+        }
+
+        for condition in candidate.sameTypeRequirements where !known.areSame(actual(condition.left), actual(condition.right)) {
+            return more("\(condition.left.toDisplayString()) == \(condition.right.toDisplayString())")
+        }
+
+        for condition in candidate.conformanceRequirements where !Conversions.satisfies(known.canonical(actual(condition.subject)), actual(condition.constraint), known) {
+            return more("\(condition.subject.toDisplayString()): \(condition.constraint.toDisplayString())")
+        }
+
+        return none
     }
 
     /// A requirement's type as the witness is held to it (the C#'s local
@@ -1803,7 +2437,11 @@ public struct ConformanceChecker {
     /// in Matches).
     static fn actualType(_ type: TypeSymbol, _ candidate: FunctionSymbol, _ view: TypeSubstitution, _ conformer: NamedTypeSymbol) -> TypeSymbol {
         if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
-            return ConformanceChecker.defaultView(ext, conformer).apply(ConformanceChecker.substituteSelf(type, ext.extendedType, conformer))
+            return view.apply(ConformanceChecker.substituteSelf(type, ext.extendedType, conformer))
+        }
+
+        if candidate.dynamicSelf != none {
+            return conformer.dynamicSelves(TypeBinder.ownConstruction(conformer)).apply(view.apply(type))
         }
 
         return view.apply(type)
@@ -1812,9 +2450,9 @@ public struct ConformanceChecker {
     /// What a generic protocol's parameters are in a default an extension of
     /// it gives a conformer: a 'fn h() -> T' of 'extension P' is an 'h() ->
     /// Int' to a 'struct N: P<Int>'. Of several instances it conforms by,
-    /// the first that the extension is for, as lowering takes
-    /// (SilGen.instanceGiving).
-    static fn defaultView(_ ext: ExtensionSymbol, _ conformer: NamedTypeSymbol) -> TypeSubstitution {
+    /// the one being met, 'proto' with 'arguments' (#1665); else the first
+    /// that the extension is for, as lowering takes (SilGen.instanceGiving).
+    static fn defaultView(_ ext: ExtensionSymbol, _ conformer: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ arguments: TypeSubstitution) -> TypeSubstitution {
         let owner = ext.extendedType.originalDefinition
         if owner.typeParameters.isEmpty {
             return .empty
@@ -1822,6 +2460,13 @@ public struct ConformanceChecker {
 
         let own = TypeBinder.ownConstruction(conformer)
         var first: NamedTypeSymbol? = none
+        if proto.originalDefinition === owner {
+            let met = owner.construct(owner.typeParameters.map { arguments.apply($0) })
+            if ext.unmet(by: conformer.extendedSelf, through: met, none) == none {
+                return .forType(met)
+            }
+        }
+
         for supertype in Conversions.supertypes(own) {
             guard let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === owner, instance.typeArguments.count == owner.typeParameters.count else {
                 continue
@@ -1839,8 +2484,9 @@ public struct ConformanceChecker {
 
     /// A witness of an array's conformance declared by another array
     /// extension, as the conforming one reads it: the slice's 'count', say,
-    /// with the slice extension's Element as this one's.
-    static fn arrayWitnessView(_ witness: Symbol, _ conformer: NamedTypeSymbol) -> TypeSubstitution {
+    /// with the slice extension's Element as this one's. Or one a class
+    /// inherits, whose 'T' is the Int of its 'Base<Int>'.
+    static fn witnessView(_ witness: Symbol, _ conformer: NamedTypeSymbol) -> TypeSubstitution {
         var owner: NamedTypeSymbol? = none
         if let ext = witness.containingSymbol as? ExtensionSymbol {
             owner = ext.extendedType
@@ -1848,8 +2494,12 @@ public struct ConformanceChecker {
             owner = named
         }
 
-        guard let array = conformer.extendedArray, let found = owner, found.extendedArray != none, found !== conformer else {
+        guard let found = owner, found !== conformer else {
             return .empty
+        }
+
+        guard let array = conformer.extendedArray, found.extendedArray != none else {
+            return found.typeKind == .Class ? ConformanceRoute(giver: conformer, pinned: .empty, within: conformer).inherited(found) : .empty
         }
 
         return Compilation.matchArray(found, array) ?? TypeSubstitution.empty
@@ -2060,6 +2710,20 @@ public struct ConformanceChecker {
 
         ConformanceChecker.report(diagnostics, .ERR_CircularInheritance, type, said)
         return true
+    }
+
+    /// Whether two functions are called with the same argument labels.
+    static fn sameLabels(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
+        return a.parameters.count == b.parameters.count && a.parameters.enumerated().allSatisfy({ $0.1.passedLabel == b.parameters[$0.0].passedLabel })
+    }
+
+    /// Whether two take the same types, a type parameter of one's own being
+    /// any of the other's.
+    static fn alikeParameters(_ a: FunctionSymbol, _ b: FunctionSymbol) -> Bool {
+        return a.parameters.count == b.parameters.count && a.parameters.enumerated().allSatisfy({ each in
+            let other = b.parameters[each.0].type
+            return each.1.type.equals(other) || each.1.type is TypeParameterSymbol && other is TypeParameterSymbol
+        })
     }
 
     static fn describe(_ function: FunctionSymbol) -> String {

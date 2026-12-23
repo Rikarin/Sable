@@ -10,6 +10,7 @@ import Sable.Crypto.X509
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
+import Sable.Net.Quic
 import Sable.Net.Tls
 import Sable.Text
 import Sable.Time
@@ -26,6 +27,12 @@ public final class Running {
         self.server = server
         self.source = source
         self.task = task
+    }
+
+    // A test that throws before its 'stop' would else be waited for as long
+    // as the server serves, up to the test's time limit.
+    deinit {
+        source.cancel()
     }
 
     /// The port of its first endpoint.
@@ -329,7 +336,7 @@ public final class RawHttp2 {
     /// The next frame of the type; none if the connection ended first.
     public fn next(_ type: Http2FrameType) async -> Http2Frame? {
         while true {
-            guard let got = try? await frames.next(), let frame = got else {
+            guard let frame = try? await frames.next() else {
                 return none
             }
 
@@ -360,7 +367,7 @@ public final class RawHttp2 {
         var fields: HttpHeaders? = none
         var body: U8[] = []
         while true {
-            guard let got = try? await frames.next(), let frame = got else {
+            guard let frame = try? await frames.next() else {
                 return none
             }
 
@@ -393,5 +400,160 @@ public final class RawHttp2 {
 
     public fn close() {
         stream.close()
+    }
+}
+
+/// A response whose body promises `length` bytes and has `count`: by the
+/// body's own length, or by the handler's Content-Length.
+public fn promising(_ length: Int, having count: Int, byField: Bool = false) async -> HttpResponse {
+    let pipe = Pipe(pauseWriterThreshold: 1 << 20)
+    try! await pipe.writer.write(U8[](repeating: 120, count: count))
+    await pipe.writer.complete()
+    if byField {
+        return HttpResponse(.ok, headers: HttpHeaders([HttpField("Content-Length", "\(length)")]), body: HttpBody(stream: pipe.reader))
+    }
+
+    return HttpResponse(.ok, body: HttpBody(stream: pipe.reader, length: length))
+}
+
+/// A body of zeros with no end, which says when it is let go.
+@immutable
+public final class Endless: AsyncReader {
+    let gone: Atomic<Bool>
+
+    public init(_ gone: Atomic<Bool> = Atomic(false)) {
+        self.gone = gone
+    }
+
+    deinit {
+        gone.store(true)
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        return U8[](repeating: 0, count: count)
+    }
+
+    public fn read(into buffer: inout U8[:]) async throws(IoError) -> Int {
+        return buffer.count
+    }
+}
+
+/// The clock of a server moved on, ten seconds at a time, until the test
+/// has seen what it waits for: however many turns the system's buffers take
+/// to fill before a write waits. Each second is a beat of the server's
+/// heart that every task is let run after, so on a busy machine a step
+/// takes real time, as a long one past what is waited for would: QUIC's
+/// idle timeout, which is not the clock's, may not come in one.
+public fn advance(_ clock: TestClock<Instant>, until done: () -> Bool) async {
+    while !done() {
+        try! await clock.waitForSleepers()
+        await clock.advance(by: .seconds(10))
+        await Task.yield()
+    }
+}
+
+/// Fields no message over HTTP/2 or HTTP/3 may have, neither before its
+/// body nor after it (RFC 9113 §8.2, RFC 9114 §4.2).
+public let malformedFields: (String, String)[] = [
+    ("x-a", "1\r\nX-Admin: yes"),
+    ("x-a", "nul\0nul"),
+    ("x-a", "\u{7F}"),
+    ("x a", "1"),
+    ("x-b\r\nx-admin", "1"),
+    ("X-Upper", "1"),
+    ("", "1"),
+    (":path", "/"),
+    (":status", "200"),
+    ("transfer-encoding", "chunked"),
+]
+
+/// What a body reads that is closed as it is read a second time, by the
+/// one that reads it: three bytes, and then none.
+final class ClosingBody: AsyncReader {
+    var body: HttpBody? = none
+    var begun: Bool = false
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if !begun {
+            begun = true
+            return [1, 2, 3]
+        }
+
+        body?.close()
+        body = none
+        return []
+    }
+}
+
+/// A body of no length that is closed before its end, as it is sent.
+public fn closingItself() -> HttpBody {
+    let reader = ClosingBody()
+    let body = HttpBody(stream: reader)
+    reader.body = body
+    return body
+}
+
+/// The time QUIC's connections go by in a test, moved on by it past their
+/// idle timeouts: how many packets each end has received is kept, so that a
+/// test goes on once they have answered one another, however long the
+/// system takes to bring them.
+@immutable
+public final class QuicTime {
+    public let clock: TestClock<Instant> = TestClock()
+    let client: ReceivedPackets = ReceivedPackets()
+    let server: ReceivedPackets = ReceivedPackets()
+
+    public init() { }
+
+    /// The options of a client's connections, or a server's, that go by it.
+    public fn options(client isClient: Bool) -> QuicConnectionOptions {
+        var options = QuicConnectionOptions(clock: clock)
+        options.qlog = isClient ? client : server
+        return options
+    }
+
+    /// Lets time go by, as slowly as the clock on the wall at most, till the
+    /// condition holds: what acknowledgements, and packets lost, wait for.
+    public fn flow(until done: () -> Bool) async {
+        while !done() {
+            await clock.advance(by: .milliseconds(1))
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    /// The task's value, once time has gone by for it.
+    public fn value<T: Sendable>(_ task: Task<T>) async -> T {
+        await flow(until: { task.isFinished })
+        return await task.value
+    }
+
+    /// So many times over half the idle timeout goes by at once, and what
+    /// the ends then say to one another is waited for.
+    public fn passHalves(_ count: Int) async {
+        for _ in 0..<count {
+            let (toClient, toServer) = (client.count.load(), server.count.load())
+            await clock.advance(by: .seconds(16))
+            await flow(until: { client.count.load() > toClient && server.count.load() > toServer })
+        }
+    }
+
+    /// The closing periods of the connections closed go by, and what is
+    /// left of the idle timeout of the others: none of their tasks stay.
+    public fn end() async {
+        for _ in 0..<3 {
+            await clock.advance(by: .seconds(31))
+        }
+    }
+}
+
+/// How many packets the connections of one end have received.
+@immutable
+final class ReceivedPackets: QuicQlogSink {
+    let count: Atomic<Int> = Atomic(0)
+
+    fn write(_ record: String, connection id: String) {
+        if record.contains("transport:packet_received") {
+            count.add(1)
+        }
     }
 }

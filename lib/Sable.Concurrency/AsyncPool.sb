@@ -318,10 +318,10 @@ final class AsyncPoolCore<T> {
     let maximum: Int
     let idleTimeout: Duration?
     let lifetime: Duration?
-    let elapsed: () -> Duration
-    let create: async () throws -> T
-    let recycle: (inout T) -> Bool
-    let validate: async (inout T) -> Bool
+    let elapsed: @Sendable () -> Duration
+    let create: @Sendable async () throws -> T
+    let recycle: @Sendable (inout T) -> Bool
+    let validate: @Sendable async (inout T) -> Bool
 
     // Who waits for the last object to go, once the pool is closed.
     let drained: WaitList
@@ -362,7 +362,11 @@ final class AsyncPoolCore<T> {
                         return cell
                     }
 
-                    drop(cell)
+                    // Refused, it has had its turn, and does not wait again
+                    // behind those that came after it: the room is its own.
+                    if keepRoom(cell) {
+                        return try await made()
+                    }
                 }
                 case .Make => {
                     return try await made()
@@ -581,6 +585,19 @@ final class AsyncPoolCore<T> {
     fn drop(_ cell: Int) {
         destroy(cell)
         giveRoomBack()
+    }
+
+    // The object a rent refused dropped: true, and its room kept to make
+    // another in, unless the pool closed, the task was cancelled or one is
+    // idle to try first (none waits then), when the room is given back.
+    fn keepRoom(_ cell: Int) -> Bool {
+        destroy(cell)
+        if !Task.isCancelled && state.withLock({ !$0.closed && $0.idle.isEmpty }) {
+            return true
+        }
+
+        giveRoomBack()
+        return false
     }
 
     // Room for one more: to the first waiting, who makes it, or counted.

@@ -1,0 +1,168 @@
+module Main
+
+// A declaration moved to another file or module (#1201), as the files that
+// an editor moves are (Moves.sb).
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    /// The declaration at the top of its file whose name a place is at.
+    static fn topDeclaration(_ place: RefactoringPlace) -> (node: SyntaxNode, name: String)? {
+        guard let (node, symbol) = place.declared(), let list = node.parent, list.isList, let unit = list.parent, CompilationUnitSyntax.cast(unit) != none else {
+            return none
+        }
+
+        return (node: node, name: symbol.name)
+    }
+
+    fn moveToOwnFile(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, name) = LanguageServer.topDeclaration(place), GeneratorRequests.typeParts(node) != none else {
+            return none
+        }
+
+        let folder = LanguageServer.folderOf(place.document.file.path)
+        let file = name + ".sb"
+        if Path.fileName(place.document.file.path).lowercased() == file.lowercased() {
+            return none
+        }
+
+        place.title = "Move '\(name)' to \(file)"
+        let path = folder + file
+        if place.snapshot.documents[LspWorkspace.keyOf(LspWorkspace.uriOf(path))] != none || File.exists(path) {
+            throw place.no("there is a \(file) already")
+        }
+
+        if place.offering {
+            return EditPlan()
+        }
+
+        return try moveCode(place, node, name, path, LanguageServer.moduleOf(place.document))
+    }
+
+    /// The folder of a path, with its last separator, as it is written.
+    static fn folderOf(_ path: String) -> String => String(path.dropLast(Path.fileName(path).count))
+
+    fn moveDeclaration(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, name) = LanguageServer.topDeclaration(place) else {
+            return none
+        }
+
+        place.title = "Move '\(name)' to another file"
+        if place.offering {
+            return EditPlan()
+        }
+
+        guard let to = Lsp.string(place.options, "to") else {
+            throw LspError(LspError.invalidParams, "no 'to', the file '\(name)' is to be in")
+        }
+
+        if !to.hasSuffix(".sb") {
+            throw LspError(LspError.invalidParams, "'\(to)' is no .sb file")
+        }
+
+        let path = LspWorkspace.pathOf(to) ?? (Path.isAbsolute(to) ? to : LanguageServer.folderOf(place.document.file.path) + to)
+        let full = LspWorkspace.fullPath(path)
+        if full == LspWorkspace.fullPath(place.document.file.path) {
+            throw place.no("it is there already")
+        }
+
+        let target = place.snapshot.documents[LspWorkspace.keyOf(LspWorkspace.uriOf(full))]
+        if target == none && File.exists(full) {
+            throw place.no("\(Path.fileName(full)) is not a file of the workspace")
+        }
+
+        // A new file is of its folder's module, or the one asked for.
+        var named = target.map { LanguageServer.moduleOf($0) } ?? none
+        if target == none {
+            var found: String[] = []
+            for (_, other) in place.snapshot.documents where LanguageServer.folderKey(other.file.path) == LanguageServer.folderKey(full) {
+                if let each = LanguageServer.moduleOf(other), !found.contains(each) {
+                    found.append(each)
+                }
+            }
+
+            let own = LanguageServer.moduleOf(place.document)
+            named = Lsp.string(place.options, "module") ?? (found.count == 1 ? found[0] : own)
+            if Lsp.string(place.options, "module") == none, let known = own, found.contains(known) {
+                named = known
+            }
+        }
+
+        return try moveCode(place, node, name, full, named)
+    }
+
+    /// Takes a declaration out of its file and writes it at the end of
+    /// another, or in one that is made.
+    fn moveCode(_ place: RefactoringPlace, _ node: SyntaxNode, _ name: String, _ path: String, _ moduleName: String?) throws(LspError) -> EditPlan {
+        let document = place.document
+        guard let unit = CompilationUnitSyntax.cast(place.root) else {
+            throw place.no("the file cannot be read")
+        }
+
+        let plan = EditPlan()
+        plan.names.insert(name)
+        let key = LspWorkspace.keyOf(LspWorkspace.uriOf(path))
+        let target = place.snapshot.documents[key]
+        let planner = MovePlanner(self, place.snapshot, plan, [MovedCode(document: document, node: node, path: path, moduleName: moduleName)])
+        try planner.run()
+
+        // What it needs of what its file imports: each that turns out to be
+        // needed; and as the file has it, with an alias or a list.
+        var lines = planner.needed[key] ?? []
+        for importing in unit.imports {
+            let line = importing.node.span.of(document.text)
+            let plain = "import \(importing.name.node.text.trimmed())"
+            if importing.name.node.text.trimmed() == moduleName {
+                lines.removeAll(where: { $0 == plain })
+                continue
+            }
+
+            if line != plain {
+                lines.removeAll(where: { $0 == plain })
+            }
+
+            if !lines.contains(line) {
+                lines.append(line)
+                plan.tentative[key, default: []].append(line)
+            }
+        }
+
+        lines.removeAll(where: { $0 == "import \(moduleName ?? "")" })
+        lines.sort(by: { compareText($0, $1) < 0 })
+        let own = LanguageServer.declarationSpan(document, node)
+        plan.remove(document, LanguageServer.removalSpan(document, node))
+        if let file = target {
+            LanguageServer.addImports(plan, file, lines, own: moduleName)
+            let has = Set(LanguageServer.importLines(file))
+            plan.tentative[key]?.removeAll(where: { has.contains($0) })
+            let bytes = file.lines.bytes
+            var end = bytes.count
+            while end > 0 && (bytes[end - 1] == 0x0A || bytes[end - 1] == 0x0D || bytes[end - 1] == 0x20) {
+                end -= 1
+            }
+
+            plan.change(file, TextSpan(from: end, to: bytes.count), "\n\n\(plan.copy(document, own))\n")
+        } else {
+            var text = ""
+            if let named = moduleName {
+                text += "module \(named)\n\n"
+            }
+
+            if !lines.isEmpty {
+                text += lines.map { $0 + "\n" }.joined(separator: "") + "\n"
+            }
+
+            plan.created.append((path: path, text: text + plan.copy(document, own) + "\n", like: document))
+        }
+
+        planner.needed[key] = none
+        planner.addImports()
+        return plan
+    }
+}

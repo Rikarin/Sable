@@ -242,3 +242,84 @@ fn whatAFailedCaseReadIsNotRead() throws {
     let both: Either[] = [.Single(a: 1), .Pair(a: 2, b: "y")]
     assertEqual(try Json.decode(Either[].self, from: nested, options: exact()), both)
 }
+
+// ---- A byte order mark ---------------------------------------------------------
+
+let mark = "\u{FEFF}"
+
+fn total<S: AsyncSequence>(_ values: S) async throws -> Int where S.Element == Int {
+    var sum = 0
+    for try await value in values {
+        sum += value
+    }
+
+    return sum
+}
+
+// One at the start is passed over (#1637).
+@test
+fn aByteOrderMarkAtTheStartIsPassedOver() throws {
+    assertEqual(try Json.decode(Int.self, fromBytes: [0xEF, 0xBB, 0xBF, 0x31]), 1)
+    assertEqual(try Json.decode(Int[].self, from: mark + " [1, 2]"), [1, 2])
+    let text = mark + #"{"sensor": "a", "value": 7}"#
+    assertEqual(try Json.decode(Reading.self, from: text, options: exact()), Reading { sensor: "a", value: 7 })
+    assertEqual(render(try parse(bytes: utf8(text))), text.trimmingPrefix(mark).replacing(": ", with: ":").replacing(", ", with: ","))
+    assertEqual(try JsonLines.decode(Int.self, from: mark + "1\n2\n"), [1, 2])
+    assertEqual(try JsonLines.decode(Int.self, from: mark + "\r\n2"), [2])
+    assertEqual(try JsonLines.decode(Int.self, from: mark), [])
+}
+
+@test(arguments: [1, 2, 3, 4, 100])
+fn aByteOrderMarkIsPassedOverInPieces(size: Int) async throws {
+    assertEqual(try await total(JsonLines.values(of: Int.self, reading: Pieces(mark + "1\n2\n", size: size))), 3)
+    assertEqual(try await total(Json.elements(of: Int.self, reading: Pieces(mark + "[1, 2]", size: size))), 3)
+    var reader = JsonReader.streaming()
+    let source = Pieces(mark + "[1,\n x]", size: size)
+    assertEqual(try await reader.next(from: source), .BeginArray)
+    assertEqual(reader.position.column, 1)
+    assertEqual(try await reader.next(from: source), .Number)
+    assertEqual(reader.position.column, 2)
+    let error = await expectThrows(JsonStreamError.self) { _ = try await reader.next(from: source) }
+    expect(error?.description().contains("line 2, column 2") == true)
+}
+
+// A second one, one after anything else, and a part of one are errors.
+@test(arguments: ["\u{FEFF}\u{FEFF}1", " \u{FEFF}1", "1\u{FEFF}", "[\u{FEFF}1]", "[1,\u{FEFF}2]", "\u{FEFF}"])
+fn aByteOrderMarkAnywhereElseIsAnError(text: String) async {
+    _ = expectThrows(SerializeError.self) { _ = try Json.decode(JsonValue.self, from: text) }
+    _ = expectThrows(JsonError.self) { _ = try parse(bytes: utf8(text)) }
+    for size in 1...4 {
+        _ = await expectThrows(JsonStreamError.self) { _ = try await total(Json.elements(of: Int.self, reading: Pieces(text, size: size))) }
+        if text != mark {
+            _ = await expectThrows(JsonStreamError.self) { _ = try await total(JsonLines.values(of: Int.self, reading: Pieces(text, size: size))) }
+        }
+    }
+}
+
+@test
+fn aByteOrderMarkOnALaterLineIsAnError() async {
+    let text = "1\n" + mark + "2\n"
+    expectThrows(saying: "line 2: not JSON: line 1, column 1: found '\u{FEFF}' where a value was expected") {
+        _ = try JsonLines.decode(Int.self, from: text)
+    }
+    _ = await expectThrows(JsonStreamError.self) { _ = try await total(JsonLines.values(of: Int.self, reading: Pieces(text, size: 2))) }
+}
+
+@test
+fn aPartOfAByteOrderMarkIsAnError() async {
+    let parts: U8[][] = [[0xEF], [0xEF, 0xBB], [0xEF, 0xBB, 0x31], [0xEF, 0xBB, 0xBE, 0x31]]
+    for bytes in parts {
+        _ = expectThrows(SerializeError.self) { _ = try Json.decode(Int.self, fromBytes: bytes) }
+        var reader = JsonReader.streaming()
+        reader.append(bytes)
+        reader.finish()
+        _ = expectThrows(JsonError.self) { _ = try reader.next() }
+        _ = await expectThrows(JsonStreamError.self) { _ = try await total(Json.elements(of: Int.self, reading: Pieces(chunks: [bytes]))) }
+    }
+}
+
+@test
+fn noByteOrderMarkIsWritten() throws {
+    assertEqual(try Json.encodeBytes(1), [0x31])
+    assertEqual(try JsonLines.encode([1]), "1\n")
+}

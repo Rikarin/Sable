@@ -1,0 +1,211 @@
+module Sable.Crypto
+
+import Sable.IO
+
+// The format of EncryptingWriter and DecryptingReader: Tink's streaming AEAD
+// AES-GCM-HKDF, an instance of STREAM (Hoang, Reyhanitabar, Rogaway and
+// Vizár, "Online Authenticated-Encryption and its Nonce-Reuse Misuse-
+// Resistance", 2015). It is
+//
+//     header | segment 0 | segment 1 | ... | last segment
+//
+// where the header is its own length (a byte), a random salt as long as the
+// key, and 7 random bytes; and a segment is AES-GCM's ciphertext and tag
+// under a key of the stream's own, HKDF-SHA-256 of the key, the salt and the
+// associated data. A segment's nonce is the header's 7 bytes, its number in
+// 4 bytes, and a byte that is 1 for the last segment and 0 for the others:
+// a segment in another's place, or taken for the last where it was not, or
+// the other way about, has a wrong tag. Every segment but the last, the
+// first with the header, is as long as was agreed.
+
+/// How many bytes at the start of every nonce are the header's, its last
+/// ones.
+let segmentNoncePrefix = 7
+
+/// The least and the most a segment may be.
+let segmentLengths: ClosedRange<Int> = 64...(1 << 30)
+
+/// What both directions have: the stream's own key and its next nonce.
+struct SegmentCipher {
+    let cipher: AesGcm
+    var nonce: U8[]
+
+    /// The number of the next segment.
+    var number: Int = 0
+
+    /// For the stream of a header, whose length has been looked at.
+    init(_ key: SymmetricKey, header: U8[:], associatedData: U8[:]) throws(CryptoError) {
+        let salt = header[1..<1 + key.byteCount]
+        cipher = try AesGcm(key: try Hkdf<Sha256>.deriveKey(from: key, salt: salt, info: associatedData, byteCount: key.byteCount))
+        nonce = header[(1 + key.byteCount)...].toArray()
+        nonce.append(repeating: 0, count: 5)
+    }
+
+    /// The nonce of the next segment, which no other has.
+    mutating fn advance(isLast: Bool) throws(CryptoError) {
+        if number > 0xFFFFFFFF {
+            throw .LimitExceeded(reason: "a stream has at most 4294967296 segments")
+        }
+
+        nonce.writeU32(U32(number), at: segmentNoncePrefix, endian: .Big)
+        nonce[segmentNoncePrefix + 4] = isLast ? 1 : 0
+        number += 1
+    }
+
+    /// How long a key's header is, or why it is no key of one.
+    static fn headerByteCount(_ key: SymmetricKey, _ segmentByteCount: Int) throws(CryptoError) -> Int {
+        if key.byteCount != 16 && key.byteCount != 32 {
+            throw .InvalidParameter(reason: "a stream's key has 16 or 32 bytes, not \(key.byteCount)")
+        }
+
+        if !segmentLengths.contains(segmentByteCount) {
+            throw .InvalidParameter(reason: "a stream's segments have \(segmentLengths.lowerBound) to \(segmentLengths.upperBound) bytes, not \(segmentByteCount)")
+        }
+
+        return 1 + key.byteCount + segmentNoncePrefix
+    }
+}
+
+/// The segment that is being filled, and is sealed where it lies.
+struct SegmentSealer {
+    var cipher: SegmentCipher
+
+    /// The header, if it is the first, then the plaintext, and room for the
+    /// tag.
+    var buffer: U8[]
+
+    /// Where the plaintext begins, and where it ends so far.
+    var start: Int
+    var filled: Int
+
+    init(_ key: SymmetricKey, associatedData: U8[:], segmentByteCount: Int) throws(CryptoError) {
+        let count = try SegmentCipher.headerByteCount(key, segmentByteCount)
+        buffer = U8[](repeating: 0, count: segmentByteCount)
+        var header = SecureRandom.bytes(count)
+        header[0] = U8(count)
+        cipher = try SegmentCipher(key, header: header, associatedData: associatedData)
+        buffer[..<count].copy(from: header)
+        start = count
+        filled = count
+    }
+
+    /// As much of the bytes as there is room for: how many. None, of some,
+    /// is for the segment to be sealed, which is not the last then.
+    mutating fn take(_ bytes: U8[:]) -> Int {
+        let count = bytes.count.min(other: buffer.count - 16 - filled)
+        buffer[filled..<filled + count].copy(from: bytes[..<count])
+        filled += count
+        return count
+    }
+
+    /// The segment sealed: how much of the buffer's start is to be written
+    /// before anything else is taken.
+    mutating fn seal(isLast: Bool) throws(CryptoError) -> Int {
+        try cipher.advance(isLast: isLast)
+        var tag = U8[](repeating: 0, count: 16)
+        try cipher.cipher.seal(inPlace: &buffer[start..<filled], nonce: cipher.nonce, associatedData: [], tag: &tag)
+        let end = filled + 16
+        buffer[filled..<end].copy(from: tag)
+        start = 0
+        filled = 0
+        return end
+    }
+}
+
+/// The segment that is being read, and is opened where it lies.
+struct SegmentOpener {
+    let key: SymmetricKey
+    let associatedData: U8[]
+    let headerByteCount: Int
+    let segmentByteCount: Int
+    var cipher: SegmentCipher?
+
+    /// The bytes read, one more than a segment has: whether there is one
+    /// says if the segment is the last. Once it is opened, the plaintext not
+    /// given yet is buffer[position..<end].
+    var buffer: U8[]
+    var filled: Int = 0
+    var position: Int = 0
+    var end: Int = 0
+
+    /// The last segment was opened, and is all given once position is end.
+    var isLast: Bool = false
+
+    /// A segment was not one of the stream, and nothing more is given.
+    var hasFailed: Bool = false
+
+    init(_ key: SymmetricKey, associatedData: U8[:], segmentByteCount: Int) throws(CryptoError) {
+        headerByteCount = try SegmentCipher.headerByteCount(key, segmentByteCount)
+        self.key = key
+        self.associatedData = associatedData.toArray()
+        self.segmentByteCount = segmentByteCount
+        cipher = none
+        buffer = U8[](repeating: 0, count: segmentByteCount + 1)
+    }
+
+    /// Plaintext that is there to be given: how much was put at the start of
+    /// the bytes.
+    mutating fn give(into bytes: inout U8[:]) -> Int {
+        let count = bytes.count.min(other: end - position)
+        if count > 0 {
+            bytes[..<count].copy(from: buffer[position..<position + count])
+            position += count
+        }
+
+        return count
+    }
+
+    /// Whether bytes are to be read into buffer[filled...]: false at the
+    /// stream's end, once it is all given.
+    var needsMore: Bool => !isLast
+
+    /// What was read opened, the source having ended if there is not a byte
+    /// more than the segment.
+    mutating fn open() throws(IoError) {
+        if hasFailed {
+            throw SegmentOpener.failure
+        }
+
+        hasFailed = true
+        let hasEnded = filled <= segmentByteCount
+        let segmentEnd = hasEnded ? filled : segmentByteCount
+        var start = 0
+        if cipher == none {
+            if segmentEnd < headerByteCount + 16 || Int(buffer[0]) != headerByteCount {
+                throw SegmentOpener.failure
+            }
+
+            start = headerByteCount
+        } else if segmentEnd < 16 {
+            throw SegmentOpener.failure
+        }
+
+        do {
+            var own = try cipher ?? SegmentCipher(key, header: buffer[..<headerByteCount], associatedData: associatedData)
+            try own.advance(isLast: hasEnded)
+            let tag = buffer[segmentEnd - 16..<segmentEnd].toArray()
+            try own.cipher.open(inPlace: &buffer[start..<segmentEnd - 16], nonce: own.nonce, associatedData: [], tag: tag)
+            cipher = own
+        } catch {
+            throw SegmentOpener.failure
+        }
+
+        position = start
+        end = segmentEnd - 16
+        isLast = hasEnded
+        hasFailed = false
+    }
+
+    /// The byte read past the segment that has been given put first, for the
+    /// next to be read after it.
+    mutating fn next() {
+        if filled > segmentByteCount {
+            buffer[0] = buffer[segmentByteCount]
+            filled = 1
+            position = 0
+            end = 0
+        }
+    }
+
+    static var failure: IoError => .InvalidData(what: "what was read is not what was encrypted with this key and associated data, or not all of it")
+}

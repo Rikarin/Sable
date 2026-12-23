@@ -11,6 +11,18 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
+/// How a type is written out.
+public enum TypeSpelling {
+    /// As in source, a dictionary as '[Key: Value]'.
+    Source
+
+    /// Without a dictionary's sugar.
+    Plain
+
+    /// Plain, and each type in it by its whole name.
+    Whole
+}
+
 /// Any type.
 public abstract class TypeSymbol: Symbol {
     override init(_ declaration: SyntaxNode? = none) {
@@ -34,27 +46,66 @@ public abstract class TypeSymbol: Symbol {
 
     /// The type as it would be written in source, with its sugar: a
     /// dictionary as '[Key: Value]'. What every message names it by.
-    public fn toDisplayString() -> String => spelled(false)
+    public fn toDisplayString() -> String => spelled(.Source)
 
     /// The type spelled without a dictionary's sugar, 'Dictionary<Key,
     /// Value>': what code's names and keys are made of (SilGen's types,
     /// functions and reflection, a generator's type table), so they are
     /// what they were before the sugar.
-    public fn toPlainString() -> String => spelled(true)
+    public fn toPlainString() -> String => spelled(.Plain)
 
-    /// The type written out; 'plain' leaves a dictionary's sugar off.
-    public abstract fn spelled(_ plain: Bool) -> String
+    /// The type spelled as 'toPlainString' has it, each type in it with its
+    /// module and the types it is declared in, 'Main.A.X': what tells one
+    /// type from another, where 'A.X' and 'B.X' are both written 'X'
+    /// (#1586). A type of Sable.Core is its name alone, as in SIL, which no
+    /// other then has: the rest have a '.'.
+    public fn toWholeString() -> String => spelled(.Whole)
+
+    /// The type written out.
+    public abstract fn spelled(_ how: TypeSpelling) -> String
 
     /// The type as written before a suffix such as '?' or '[]': a union, a
     /// function or a composition takes parentheses.
-    public fn toSuffixedDisplayString() -> String => suffixed(false)
+    public fn toSuffixedDisplayString() -> String => suffixed(.Source)
 
-    fn suffixed(_ plain: Bool) -> String {
-        if self is StructuralUnionTypeSymbol || self is FunctionTypeSymbol || self is CompositionTypeSymbol || self is ExistentialTypeSymbol || self is OpaqueTypeSymbol {
-            return "(" + spelled(plain) + ")"
+    /// A declaration's name after its module's and those of the types it is
+    /// in, 'Main.Outer.Inner'; one of Sable.Core's own by its name alone. A
+    /// type an extension declares is of the extension's module, which may
+    /// not be the extended type's, and one declared in a body is named
+    /// after the path to it.
+    static fn wholeName(_ given: Symbol) -> String {
+        let symbol = (given as? NamedTypeSymbol).map { $0.originalDefinition as Symbol } ?? given
+        if let home = symbol.containingSymbol as? ModuleSymbol, home.name == CoreLibrary.moduleName {
+            return symbol.name
         }
 
-        return spelled(plain)
+        return TypeSymbol.path(symbol)
+    }
+
+    static fn path(_ symbol: Symbol) -> String {
+        guard let container = symbol.containingSymbol else {
+            return symbol.name
+        }
+
+        if let extended = container as? ExtensionSymbol {
+            let type = extended.extendedType.originalDefinition
+            let path = "\(TypeSymbol.path(type)).\(symbol.name)"
+            guard let home = extended.declaringModule, home !== Visibility.moduleOf(type) else {
+                return path
+            }
+
+            return "\(home.name)+\(path)"
+        }
+
+        return container is ModuleSymbol && container.name.isEmpty ? symbol.name : "\(TypeSymbol.path(container)).\(symbol.name)"
+    }
+
+    fn suffixed(_ how: TypeSpelling) -> String {
+        if self is StructuralUnionTypeSymbol || self is FunctionTypeSymbol || self is CompositionTypeSymbol || self is ExistentialTypeSymbol || self is OpaqueTypeSymbol {
+            return "(" + spelled(how) + ")"
+        }
+
+        return spelled(how)
     }
 
     /// Whether the two are the same type.
@@ -389,6 +440,35 @@ public final class NamedTypeSymbol: TypeSymbol {
         }
     }
 
+    /// 'Self' in a member of a class that is not 'final' and gives one: the
+    /// class the member is called on, a subclass where that is one. None for
+    /// any other type, whose Self is the type.
+    public var dynamicSelf: TypeParameterSymbol? {
+        get => declared.dynamicSelf
+        set {
+            declared.dynamicSelf = newValue
+        }
+    }
+
+    /// What this class makes each superclass's 'dynamicSelf', and its own.
+    public fn dynamicSelves(_ given: TypeSymbol) -> TypeSubstitution {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        var at: NamedTypeSymbol? = originalDefinition
+        while let type = at {
+            if let own = type.dynamicSelf {
+                if map[own] != none {
+                    break
+                }
+
+                map[own] = given
+            }
+
+            at = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol)?.typeKind == .Class }).flatMap({ ($0 as? NamedTypeSymbol)?.originalDefinition })
+        }
+
+        return TypeSubstitution(map)
+    }
+
     /// A protocol's 'associatedtype' declarations.
     public var associatedTypes: TypeParameterSymbol[] {
         get {
@@ -478,22 +558,23 @@ public final class NamedTypeSymbol: TypeSymbol {
         return NamedTypeSymbol(constructing: originalDefinition, arguments)
     }
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         if let array = originalDefinition.extendedArray {
-            return array.spelled(plain)
+            return array.spelled(how)
         }
 
+        let written = how == .Whole ? TypeSymbol.wholeName(self) : typeName
         if typeArguments.isEmpty {
-            return typeName
+            return written
         }
 
         // Sable.Core's Dictionary is written '[Key: Value]', as it is in
         // source.
-        if !plain && typeArguments.count == 2 && isCoreDictionary {
-            return "[" + typeArguments[0].spelled(plain) + ": " + typeArguments[1].spelled(plain) + "]"
+        if how == .Source && typeArguments.count == 2 && isCoreDictionary {
+            return "[" + typeArguments[0].spelled(how) + ": " + typeArguments[1].spelled(how) + "]"
         }
 
-        return typeName + "<" + TypeSymbol.join(typeArguments, ", ", plain) + ">"
+        return written + "<" + TypeSymbol.join(typeArguments, ", ", how) + ">"
     }
 
     /// Sable.Core's Dictionary, or a construction of it.
@@ -536,6 +617,7 @@ final class TypeDeclaration {
     var isFlags: Bool = false
     var isFinal: Bool = false
     var isAbstract: Bool = false
+    var dynamicSelf: TypeParameterSymbol? = none
 }
 
 public enum VarianceKind: U8 {
@@ -654,7 +736,7 @@ public final class TypeParameterSymbol: TypeSymbol {
     /// True for a value generic parameter, 'N: Int'.
     public var isValue: Bool => valueType != none
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         return parameterName
     }
 }
@@ -686,8 +768,8 @@ public final class DependentMemberTypeSymbol: TypeSymbol {
 
     public override var containingSymbol: Symbol? => associated.containingSymbol
 
-    public override fn spelled(_ plain: Bool) -> String {
-        return baseType.spelled(plain) + "." + associated.name
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        return baseType.spelled(how) + "." + associated.name
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -745,8 +827,8 @@ public final class ArrayTypeSymbol: TypeSymbol {
     /// The element; a capacity is no type.
     public override var componentTypes: TypeSymbol[] => [elementType]
 
-    public override fn spelled(_ plain: Bool) -> String {
-        let element = elementType.suffixed(plain)
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        let element = elementType.suffixed(how)
         // An inline array extension's own capacity is not written: 'T[..]'.
         var size = capacityParameter?.name ?? capacity.map { "\($0)" } ?? ""
         if size == TypeParameterSymbol.capacityName {
@@ -785,14 +867,14 @@ extension TypeSymbol {
     }
 
     /// The types written out, between each and the next the separator.
-    static fn join(_ types: TypeSymbol[], _ separator: String, _ plain: Bool) -> String {
+    static fn join(_ types: TypeSymbol[], _ separator: String, _ how: TypeSpelling) -> String {
         var text = ""
         for i in 0..<types.count {
             if i > 0 {
                 text += separator
             }
 
-            text += types[i].spelled(plain)
+            text += types[i].spelled(how)
         }
 
         return text
@@ -820,8 +902,8 @@ public final class OptionalTypeSymbol: TypeSymbol {
 
     public override var componentTypes: TypeSymbol[] => [underlyingType]
 
-    public override fn spelled(_ plain: Bool) -> String {
-        return underlyingType.suffixed(plain) + (isImplicitlyUnwrapped ? "!" : "?")
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        return underlyingType.suffixed(how) + (isImplicitlyUnwrapped ? "!" : "?")
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -857,7 +939,7 @@ public final class ReferenceTypeSymbol: TypeSymbol {
 
     public override var componentTypes: TypeSymbol[] => [referencedType]
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         var suffix = ""
         if let width = relativeWidth {
             if let from = pool {
@@ -867,7 +949,7 @@ public final class ReferenceTypeSymbol: TypeSymbol {
             }
         }
 
-        return referencedType.spelled(plain) + "&" + suffix
+        return referencedType.spelled(how) + "&" + suffix
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -897,7 +979,7 @@ public final class TupleTypeSymbol: TypeSymbol {
 
     public override var componentTypes: TypeSymbol[] => elementTypes
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         var text = "("
         for i in 0..<elementTypes.count {
             if i > 0 {
@@ -908,7 +990,7 @@ public final class TupleTypeSymbol: TypeSymbol {
                 text += label + ": "
             }
 
-            text += elementTypes[i].spelled(plain)
+            text += elementTypes[i].spelled(how)
         }
 
         return text + ")"
@@ -1000,7 +1082,7 @@ public final class FunctionTypeSymbol: TypeSymbol {
         return []
     }
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         var text = isAsync ? "async (" : "("
         for i in 0..<parameterTypes.count {
             if i > 0 {
@@ -1015,17 +1097,17 @@ public final class FunctionTypeSymbol: TypeSymbol {
                 text += "@escaping "
             }
 
-            text += parameterTypes[i].spelled(plain)
+            text += parameterTypes[i].spelled(how)
         }
 
         text += ")"
         if isRethrows {
             text += " rethrows"
         } else if let thrown = thrownType {
-            text += " throws(" + thrown.spelled(plain) + ")"
+            text += " throws(" + thrown.spelled(how) + ")"
         }
 
-        return text + " -> " + returnType.spelled(plain)
+        return text + " -> " + returnType.spelled(how)
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -1093,9 +1175,41 @@ public final class StructuralUnionTypeSymbol: TypeSymbol {
             }
         }
 
-        distinct.sort { $0.toPlainString() < $1.toPlainString() }
+        // By name, so that 'A | B' and 'B | A' are one type; two types of one
+        // name by where each is declared.
+        distinct.sort { left, right in
+            let (first, second) = (left.toPlainString(), right.toPlainString())
+            return first == second ? left.toWholeString() < right.toWholeString() : first < second
+        }
+
         self.cases = distinct
         super.init(none)
+    }
+
+    /// How a message names a case: as it is written, but where another case is
+    /// written the same, with as much of the path to it as tells them apart,
+    /// 'A.X' and 'B.X', or 'One.Color' and 'Two.Color' (#1587).
+    public fn shown(_ type: TypeSymbol) -> String {
+        let written = type.toDisplayString()
+        let alike = cases.filter { $0.toDisplayString() == written }
+        if alike.count < 2 {
+            return written
+        }
+
+        var whole = type.toWholeString()
+        var others = alike.map { $0.toWholeString() }
+        while let dot = whole.firstIndex(of: '.') {
+            // Past a '<' it is an argument's.
+            let first = String(whole[...dot])
+            if first.contains('<') || first.contains('(') || !others.allSatisfy({ $0.hasPrefix(first) }) {
+                break
+            }
+
+            whole = String(whole.dropFirst(first.count))
+            others = others.map { String($0.dropFirst(first.count)) }
+        }
+
+        return whole
     }
 
     /// Whether each member of another union is one of this.
@@ -1163,8 +1277,8 @@ public final class StructuralUnionTypeSymbol: TypeSymbol {
 
     public override var componentTypes: TypeSymbol[] => cases
 
-    public override fn spelled(_ plain: Bool) -> String {
-        return TypeSymbol.join(cases, " | ", plain)
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        return TypeSymbol.join(cases, " | ", how)
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -1200,8 +1314,8 @@ public final class RecursiveUnionTypeSymbol: TypeSymbol {
     /// None: it is its alias's name, and its cases lead back to it.
     public override var componentTypes: TypeSymbol[] => []
 
-    public override fn spelled(_ plain: Bool) -> String {
-        return aliasSymbol.name
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        return how == .Whole ? TypeSymbol.wholeName(aliasSymbol) : aliasSymbol.name
     }
 }
 
@@ -1222,13 +1336,15 @@ public final class ExistentialTypeSymbol: TypeSymbol {
 
     public override var componentTypes: TypeSymbol[] => [constraint]
 
-    public override var isReferenceType: Bool => true
+    /// One is a value, which holds another and changes where it is; only of
+    /// a protocol classes alone meet is it an object (#1392, #1595).
+    public override var isReferenceType: Bool => ClassBound.holdsClass(constraint)
 
     /// For 'any P.Type', the P; none for any other.
     public var metatypeOf: TypeSymbol? => (constraint as? MetatypeTypeSymbol)?.instanceType
 
-    public override fn spelled(_ plain: Bool) -> String {
-        return "any " + constraint.spelled(plain)
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        return "any " + constraint.spelled(how)
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -1350,12 +1466,12 @@ public final class OpaqueTypeSymbol: TypeSymbol {
         return OpaqueTypeSymbol(constraint, origin: origin, context: context, arguments: arguments)
     }
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         if arguments.isEmpty {
-            return "some " + constraint.spelled(plain)
+            return "some " + constraint.spelled(how)
         }
 
-        return "some " + constraint.spelled(plain) + "<" + TypeSymbol.join(arguments, ", ", plain) + ">"
+        return "some " + constraint.spelled(how) + "<" + TypeSymbol.join(arguments, ", ", how) + ">"
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -1388,8 +1504,8 @@ public final class MetatypeTypeSymbol: TypeSymbol {
 
     public override var isError: Bool => instanceType.isError
 
-    public override fn spelled(_ plain: Bool) -> String {
-        return instanceType.suffixed(plain) + ".Type"
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        return instanceType.suffixed(how) + ".Type"
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {
@@ -1404,7 +1520,9 @@ public final class MetatypeTypeSymbol: TypeSymbol {
 /// Stands in for a type that could not be resolved, so that binding
 /// continues and one mistake does not cascade.
 public final class ErrorTypeSymbol: TypeSymbol {
-    public static let instance: ErrorTypeSymbol = ErrorTypeSymbol()
+    /// One of no name. Each is its own object, since a symbol keeps what is
+    /// asked of it, which two threads would do to one at once.
+    public static var instance: ErrorTypeSymbol => ErrorTypeSymbol()
 
     let errorName: String
 
@@ -1423,7 +1541,7 @@ public final class ErrorTypeSymbol: TypeSymbol {
 
     public override var isError: Bool => true
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         return errorName
     }
 
@@ -1450,7 +1568,7 @@ public final class ValueTypeArgumentSymbol: TypeSymbol {
 
     public override var componentTypes: TypeSymbol[] => []
 
-    public override fn spelled(_ plain: Bool) -> String {
+    public override fn spelled(_ how: TypeSpelling) -> String {
         return "\(value)"
     }
 
@@ -1517,8 +1635,8 @@ public final class CompositionTypeSymbol: TypeSymbol {
         return [constraint]
     }
 
-    public override fn spelled(_ plain: Bool) -> String {
-        return parts.isEmpty ? "Any" : TypeSymbol.join(parts, " & ", plain)
+    public override fn spelled(_ how: TypeSpelling) -> String {
+        return parts.isEmpty ? "Any" : TypeSymbol.join(parts, " & ", how)
     }
 
     public override fn equals(_ other: TypeSymbol?) -> Bool {

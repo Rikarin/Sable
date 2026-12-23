@@ -178,3 +178,122 @@ async fn aCacheThatDoesNotLinkTakesNoneOfThem() {
     source.cancel()
     expect(pages.get("index") == "page" && rows.get(1) == none && !pages.linksEntries)
 }
+
+// A key that counts how many of it there are: a handler left with a token
+// holds the one it is to take out.
+@immutable
+final class CountedKey: Hashable, Sendable {
+    let number: Int
+    let alive: Atomic<Int>
+
+    init(_ number: Int, _ alive: Atomic<Int>) {
+        self.number = number
+        self.alive = alive
+        alive.add(1)
+    }
+
+    deinit {
+        alive.add(-1)
+    }
+
+    operator == (a: CountedKey, b: CountedKey) -> Bool {
+        return a.number == b.number
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(number)
+    }
+}
+
+// How an entry leaves.
+@derive(Equatable, Debug)
+enum Leaving {
+    Crowded
+    Refused
+    TooBig
+    Expired
+    Replaced
+    Removed
+    Cleared
+    CacheGone
+    OtherToken
+}
+
+// Ten thousand entries of a token that outlives them, each of which leaves:
+// nothing is left with the token (#1446). Those taken out are let go of a
+// few at a time, once no reader can be reading them, so that the cache holds
+// some for a while; without the cache, there is none.
+@test(arguments: [Leaving.Crowded, .Refused, .TooBig, .Expired, .Replaced, .Removed, .Cleared, .CacheGone, .OtherToken])
+async fn whatLeavesLeavesNothingWithItsToken(leaving: Leaving) {
+    let count = 10_000
+    let source = CancellationTokenSource()
+    let other = CancellationTokenSource()
+    let alive = Atomic(0)
+    let clock = TestClock()
+    var cache: MemoryCache<CountedKey, Int>? = MemoryCache(
+        capacity: leaving == .Crowded || leaving == .Refused || leaving == .TooBig ? 100 : none,
+        eviction: leaving == .Refused ? .WTinyLfu : .Lru,
+        clock: clock
+    )
+    for i in 0..<count {
+        var options = tokens(leaving == .OtherToken ? [source, other] : [source])
+        options.expiresAfter = leaving == .Expired ? .seconds(1) : none
+        options.size = leaving == .TooBig ? 1000 : 1
+        let key = CountedKey(leaving == .Replaced ? 0 : i, alive)
+        cache!.set(key, i, options: options)
+        if leaving == .Removed {
+            cache!.remove(key)
+        }
+    }
+
+    match leaving {
+        case .Expired => {
+            await clock.advance(by: .seconds(2))
+            expect(cache!.removeExpired() == count)
+        }
+        case .Cleared    => cache!.clear()
+        case .OtherToken => other.cancel()
+        case _           => { }
+    }
+
+    if leaving != .CacheGone {
+        expect(cache!.count <= 100)
+        expect(alive.load() < count / 2, "\(alive.load()) keys are held")
+    }
+
+    cache = none
+    expect(alive.load() == 0, "\(alive.load()) keys are held")
+    source.cancel()
+}
+
+// A key set again as its old entry leaves has the new setting's tokens.
+@test
+fn aTokenStillTakesOutWhatIsThere() {
+    let source = CancellationTokenSource()
+    let cache = MemoryCache<Int, Int>(capacity: 100, eviction: .Lru)
+    for i in 0..<1000 {
+        cache.set(i, i, options: tokens([source]))
+    }
+
+    expect(cache.count == 100)
+    source.cancel()
+    expect(cache.count == 0)
+}
+
+@test
+async fn whatGetOrCreateFindsExpiredIsTold() {
+    let gone = Mutex<String[]>([])
+    let clock = TestClock()
+    let cache = MemoryCache<String, Int>(clock: clock, onEvicted: { key, value, reason in
+        gone.withLock { $0.append("\(key)=\(value):\(reason)") }
+    })
+
+    cache.set("a", 1, options: CacheEntryOptions(expiresAfter: .seconds(1)))
+    await clock.advance(by: .seconds(2))
+    let value = try! await cache.getOrCreate("a") {
+        expect(gone.withLock { $0 } == ["a=1:Expired"])
+        return 2
+    }
+
+    expect(value == 2)
+}

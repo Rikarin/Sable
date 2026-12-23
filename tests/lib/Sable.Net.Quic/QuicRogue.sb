@@ -1,0 +1,233 @@
+module QuicRogue
+
+// A client made by hand for the tests of Sable.Net.Quic that need a peer
+// that breaks the rules: its transport parameters and its frames are
+// whatever a test gives it, and a QuicEngine takes them as a server. It is
+// never lost a datagram, and keeps no more of the protocol than its
+// handshake needs.
+
+import QuicSupport
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Time
+
+/// What a peer may put in any variable-length integer (RFC 9000 §16), at
+/// the ends of what each is checked against: 2^60 is the most streams.
+public let varintLimits: Int[] = [0, 1, 1 << 60, (1 << 60) + 1, QuicVarint.max - 1, QuicVarint.max]
+
+/// The bytes, and the numbers after them as variable-length integers.
+public fn varints(_ first: U8[], _ numbers: Int[]) -> U8[] {
+    var bytes = first
+    for number in numbers {
+        QuicVarint.append(number, to: &bytes)
+    }
+
+    return bytes
+}
+
+/// A client by hand and the server it speaks to, a value: a copy of one
+/// whose handshake is done begins each case of a test.
+public struct RogueClient {
+    public var server: QuicEngine
+    public var now: Instant = .origin
+    var tls: TlsClientConnection
+    let source: U8[] = pattern(8)
+    let first: U8[] = [1, 2, 3, 4, 5, 6, 7, 8]
+
+    /// The secret its 1-RTT packets are sealed with, once it has one.
+    var application: SymmetricKey? = none
+
+    /// How many datagrams of the server's were drained since the handshake.
+    var sent: Int = 0
+
+    /// The next packet number of the 1-RTT packets.
+    var number: Int = 0
+
+    /// Its handshake with a server of the options, as far as it goes: a
+    /// server that refuses its parameters says so in `server.error`.
+    public init(_ identity: QuicTestIdentity, parameters given: QuicTransportParameters = QuicTransportParameters(), serverOptions: QuicListenerOptions? = none) {
+        var parameters = given
+        parameters.initialSourceConnectionId = pattern(8)
+        self.init(identity, encoded: parameters.encoded(), serverOptions: serverOptions)
+    }
+
+    /// The same with the transport parameters' bytes, which must give
+    /// `pattern(8)` as initial_source_connection_id to be taken.
+    public init(_ identity: QuicTestIdentity, encoded: U8[], serverOptions: QuicListenerOptions? = none) {
+        var options = identity.clientOptions().tls
+        // One group, whose ClientHello one datagram holds.
+        options.groups = [.X25519]
+        tls = TlsClientConnection(host: "localhost", options: options, quicTransportParameters: encoded)
+        var hello: U8[] = []
+        for data in tls.takeHandshakeData() {
+            hello.append(contentsOf: data.bytes)
+        }
+
+        let datagram = initialDatagram(destination: first, source: source, frames: RogueClient.crypto(hello))
+        server = QuicEngine.accepting(datagram, from: clientAddress, options: serverOptions ?? identity.serverOptions(), now: now)!
+        handshake()
+    }
+
+    static fn crypto(_ bytes: U8[]) -> U8[] {
+        return joined(varints([0x06], [0, bytes.count]), bytes)
+    }
+
+    /// The server's flight read, and answered with the client's Finished.
+    mutating fn handshake() {
+        var secrets: TlsLevelSecret[] = []
+        while let datagram = server.poll(now: now) {
+            var at = 0
+            while at < datagram.count && (datagram[at] & 0x80) != 0 {
+                // A long header (RFC 9000 §17.2): its ids, an Initial's
+                // token, and its length.
+                let isInitial = (datagram[at] & 0x30) == 0
+                var p = at + 5
+                p += 1 + Int(datagram[p])
+                p += 1 + Int(datagram[p])
+                if isInitial {
+                    let token = QuicVarint.read(datagram, at: &p)!
+                    p += token
+                }
+
+                let length = QuicVarint.read(datagram, at: &p)!
+                let packet = datagram[at..<p + length].toArray()
+                let numberAt = p - at
+                at = p + length
+                var keys = QuicPacketKeys.initial(connectionId: first, client: false)
+                if !isInitial {
+                    guard let secret = secrets.first(where: { $0.level == .Handshake && !$0.isOwn }) else {
+                        return
+                    }
+
+                    keys = QuicPacketKeys(tls.cipherSuite!, secret: secret.secret)
+                }
+
+                let (header, numberLength) = keys.unmaskHeader(packet, numberAt: numberAt)!
+                var packetNumber = 0
+                for i in 0..<numberLength {
+                    packetNumber = packetNumber << 8 | Int(header[numberAt + i])
+                }
+
+                let payload = keys.open(header: header, packetNumber: packetNumber, payload: packet[header.count..<packet.count])!
+                if !takeCrypto(payload, at: isInitial ? .Initial : .Handshake) {
+                    return
+                }
+
+                secrets.append(contentsOf: tls.takeSecrets())
+            }
+        }
+
+        guard let own = secrets.first(where: { $0.level == .Handshake && $0.isOwn }), tls.isHandshakeComplete else {
+            return
+        }
+
+        application = secrets.first(where: { $0.level == .Application && $0.isOwn })!.secret
+        var finished: U8[] = []
+        for data in tls.takeHandshakeData() {
+            finished.append(contentsOf: data.bytes)
+        }
+
+        let frames = RogueClient.crypto(finished)
+        let destination = server.localConnectionIds[0]
+        var header = [0xE3, 0, 0, 0, 1, U8(destination.count)]
+        header.append(contentsOf: destination)
+        header.append(U8(source.count))
+        header.append(contentsOf: source)
+        let length = 4 + frames.count + 16
+        header.append(contentsOf: [U8(0x40 | length >> 8), U8(length & 0xFF), 0, 0, 0, 0])
+        let keys = QuicPacketKeys(tls.cipherSuite!, secret: own.secret)
+        server.receive(keys.protect(header: header, numberLength: 4, packetNumber: 0, payload: frames), from: clientAddress, now: now)
+    }
+
+    /// The CRYPTO frames of a payload given to TLS: false for a payload
+    /// that has other frames than a handshake's, a CONNECTION_CLOSE.
+    mutating fn takeCrypto(_ payload: U8[], at level: TlsEncryptionLevel) -> Bool {
+        var at = 0
+        while at < payload.count {
+            let type = payload[at]
+            at += 1
+            match type {
+                case 0x00, 0x01 => { }
+                case 0x02 => {
+                    // The ACK of a client whose packets all came: no range
+                    // but the first.
+                    for _ in 0..<4 {
+                        _ = QuicVarint.read(payload, at: &at)
+                    }
+                }
+                case 0x06 => {
+                    _ = QuicVarint.read(payload, at: &at)
+                    let count = QuicVarint.read(payload, at: &at)!
+                    try! tls.receive(payload[at..<at + count], at: level)
+                    at += count
+                }
+                default => return false
+            }
+        }
+
+        return true
+    }
+
+    /// A 1-RTT packet of the frames given to the server, from the address.
+    public mutating fn send(_ frames: U8[], from address: SocketAddress = clientAddress) {
+        server.receive(packet(frames), from: address, now: now)
+    }
+
+    /// So many packet numbers passed over, as if the packets were lost.
+    public mutating fn skip(_ count: Int = 1) {
+        number += count
+    }
+
+    /// A 1-RTT packet of the frames, padded for its header's sample.
+    public mutating fn packet(_ frames: U8[]) -> U8[] {
+        var header: U8[] = [0x43]
+        header.append(contentsOf: server.localConnectionIds[0])
+        header.append(contentsOf: [0, 0, U8(number >> 8 & 0xFF), U8(number & 0xFF)])
+        let keys = QuicPacketKeys(tls.cipherSuite!, secret: application!)
+        let packet = keys.protect(header: header, numberLength: 4, packetNumber: number, payload: frames)
+        number += 1
+        return packet
+    }
+
+    /// A datagram of the server's was taken by the test, not drained.
+    public mutating fn passed() {
+        sent += 1
+    }
+
+    /// What the server sends now, dropped: how many bytes.
+    @discardable
+    public mutating fn drain() -> Int {
+        var count = 0
+        while let datagram = server.poll(now: now) {
+            count += datagram.count
+            sent += 1
+        }
+
+        return count
+    }
+
+    /// Every 1-RTT packet the server sent so far, all of them drained, one
+    /// to a datagram, acknowledged with the delay.
+    public mutating fn acknowledge(delay: Int = 0) {
+        send(varints([0x02], [sent - 1, delay, 0, sent - 1]))
+    }
+
+    /// The server's timers gone off, so many of them, and what it sends
+    /// dropped.
+    public mutating fn turn(_ count: Int = 3) {
+        for _ in 0..<count {
+            drain()
+            guard let next = server.nextTimeout else {
+                return
+            }
+
+            if now < next {
+                now = next
+            }
+
+            server.handleTimeout(now: now)
+        }
+    }
+}

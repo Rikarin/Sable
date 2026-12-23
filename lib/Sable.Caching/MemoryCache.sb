@@ -25,7 +25,8 @@ import Sable.Time
 /// crowd out, as .NET's keeps out what does not fit (`CacheEviction`).
 ///
 /// An entry set with tokens (`CacheEntryOptions.expiresWhen`) goes as one
-/// of them is cancelled. With `linksEntries`, what `getOrCreate` makes
+/// of them is cancelled; one that has left, for whatever reason, leaves
+/// nothing with its tokens, however long they live. With `linksEntries`, what `getOrCreate` makes
 /// takes the expirations of the entries set while it is made, in this
 /// cache or another, as .NET's linked entries do: its tokens are theirs
 /// too, and it lasts no longer than the shortest `expiresAfter` of them.
@@ -74,8 +75,8 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     public let linksEntries: Bool
 
     // How long after it was made it is now, on its clock.
-    let now: () -> Duration
-    let onEvicted: (Key, Value, EvictionReason) -> Void
+    let now: @Sendable () -> Duration
+    let onEvicted: @Sendable ((Key, Value, EvictionReason) -> Void)?
     let requests: Counter<Int>?
     let evictions: Counter<Int>?
 
@@ -92,7 +93,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         name: String = "",
         meter: Meter? = none,
         linksEntries: Bool = false,
-        onEvicted: ((Key, Value, EvictionReason) -> Void)? = none
+        onEvicted: @Sendable ((Key, Value, EvictionReason) -> Void)? = none
     ) {
         precondition((capacity ?? 1) > 0, "a cache's capacity is more than 0")
         self.linksEntries = linksEntries
@@ -130,7 +131,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         timed = Atomic(entryOptions.expiresAfter != none || entryOptions.sliding != none)
         let start = clock.now()
         now = { clock.now().durationSince(start) }
-        self.onEvicted = onEvicted ?? { _key, _value, _reason in }
+        self.onEvicted = onEvicted
         requests = meter?.counter("cache.requests", unit: "{request}", description: "What the cache was asked for")
         evictions = meter?.counter("cache.evictions", unit: "{entry}", description: "What the cache let go of for room or for its age")
     }
@@ -143,7 +144,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         name: String = "",
         meter: Meter? = none,
         linksEntries: Bool = false,
-        onEvicted: ((Key, Value, EvictionReason) -> Void)? = none
+        onEvicted: @Sendable ((Key, Value, EvictionReason) -> Void)? = none
     ) {
         self.init(capacity: capacity, eviction: eviction, entryOptions: entryOptions, clock: MonotonicClock(), name: name, meter: meter, linksEntries: linksEntries, onEvicted: onEvicted)
     }
@@ -153,6 +154,12 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             for i in 0...mask {
                 let lock = locks.load(at: i)
                 let part = MemoryCache.shard(lock).move()
+                if let triggers = part.store.triggers {
+                    for (_, trigger) in triggers.of {
+                        MemoryCache.undo(trigger.registrations)
+                    }
+                }
+
                 part.store.release()
                 Runtime.lockFree(lock)
             }
@@ -186,16 +193,15 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         Runtime.epochUnpin()
-        var gone: Evicted<Key, Value>[] = []
         if stale {
             // What has expired goes, under the lock, unless it was set again.
-            let (again, taken) = withShard(i) { (held: inout CacheStore<Key, Value>) in
+            let (again, left) = withShard(i) { (held: inout CacheStore<Key, Value>) in
                 let value = held.read(key, time)
                 return (value, held.taken())
             }
 
             found = again
-            gone = taken
+            tell(left)
         }
 
         // One read in sixteen of the thread's is counted in the sketch: every
@@ -213,14 +219,18 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             requests.add(1, [KeyValue("cache.request.type", found == none ? "miss" : "hit"), KeyValue("cache.name", name)])
         }
 
-        tell(gone)
         return found
     }
 
     /// Sets the key's value, with the entry options, or the cache's own.
     /// Where there is no room, an entry goes; it may be this one.
     public fn set(_ key: Key, _ value: Value, options: CacheEntryOptions? = none) {
-        let entry = options ?? entryOptions
+        put(key, value, options ?? entryOptions, madeBy: none)
+    }
+
+    // Sets the key's value; one that a flight made, only if the key was
+    // neither set nor removed meanwhile, and the flight has landed.
+    fn put(_ key: Key, _ value: Value, _ entry: CacheEntryOptions, madeBy flight: CacheFlight<Value>?) {
         if (entry.expiresAfter != none || entry.sliding != none) && !timed.load(ordering: .Relaxed) {
             timed.store(true)
         }
@@ -229,21 +239,26 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         Runtime.share(key)
         Runtime.share(value)
         let tokens = entry.expiresWhen
-        let (gone, undone, stamp) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
-            held.set(key, value, entry, time)
-            let undone = held.untrigger(key)
-            let stamp = tokens.isEmpty ? 0 : held.trigger(key)
+        let (left, stamp) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+            if let flight = flight {
+                if !held.land(key, flight) {
+                    return (held.taken(), 0)
+                }
+            } else {
+                held.supersede(key)
+            }
 
-            return (held.taken(), undone, stamp)
+            held.set(key, value, entry, time)
+            let stamp = tokens.isEmpty ? 0 : held.trigger(key)
+            return (held.taken(), stamp)
         }
 
         CacheLink.note(entry)
-        MemoryCache.undo(undone)
         if stamp != 0 {
             trigger(key, stamp, tokens)
         }
 
-        tell(gone)
+        tell(left)
     }
 
     // The tokens told to expire the setting of the key: each one's handler
@@ -267,12 +282,12 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
     // The setting of the key goes, if it is still the key's.
     fn expire(_ key: Key, _ stamp: Int) {
-        let gone = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+        let left = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
             held.expire(key, stamp: stamp)
             return held.taken()
         }
 
-        tell(gone)
+        tell(left)
     }
 
     static fn undo(_ registrations: CancellationRegistration[]) {
@@ -281,16 +296,18 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
-    /// Takes the key's entry out: its value, if it had one.
+    /// Takes the key's entry out: its value, if it had one that had not
+    /// expired, as a read would say.
     @discardable
     public fn remove(_ key: Key) -> Value? {
-        let (value, gone, undone) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
-            let value = held.remove(key)
-            return (value, held.taken(), held.untrigger(key))
+        let time = self.time()
+        let (value, left) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+            held.supersede(key)
+            let value = held.remove(key, time)
+            return (value, held.taken())
         }
 
-        MemoryCache.undo(undone)
-        tell(gone)
+        tell(left)
         return value
     }
 
@@ -308,12 +325,12 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             return node != 0
         }
 
-        let (found, gone) = withShard(i) { (held: inout CacheStore<Key, Value>) in
+        let (found, left) = withShard(i) { (held: inout CacheStore<Key, Value>) in
             let found = held.find(key, time) != 0
             return (found, held.taken())
         }
 
-        tell(gone)
+        tell(left)
         return found
     }
 
@@ -321,6 +338,16 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// options where there is none. However many ask for a key at a time,
     /// it is made once, and those who ask while it is wait for it: what it
     /// throws, they all do, and nothing is set.
+    ///
+    /// It is made in a task of its own, with the task-locals of the first who
+    /// asked: a caller that is cancelled ends its own wait, with
+    /// CancellationError, and not that of the others. Once all of them are,
+    /// the making is cancelled, and who asks next has it made anew.
+    ///
+    /// What is being made while its key is set or removed, or the cache
+    /// cleared, was made of what was there before: those who asked for it
+    /// before get it, and it is not kept, so that whoever asks after gets
+    /// what was set, or what is made after the removal.
     ///
     /// ```sable
     /// let cache = MemoryCache<Int, String>()
@@ -332,39 +359,50 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// let again = try! await cache.getOrCreate(1) { "uno" }
     /// assert(first == "one" && again == "one" && made.load() == 1)
     /// ```
-    public async fn getOrCreate(_ key: Key, options: CacheEntryOptions? = none, _ make: async () throws -> Value) throws -> Value {
+    public async fn getOrCreate(_ key: Key, options: CacheEntryOptions? = none, _ make: @escaping @Sendable async () throws -> Value) throws -> Value {
         if let found = get(key) {
             return found
         }
 
+        // Who is cancelled already starts nothing.
+        try Task.checkCancellation()
         let time = self.time()
-        let (found, flight, isOwn) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, Promise<Value, any Error>, Bool) in
+        let (found, waiting, isOwn, left) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, (CacheFlight<Value>, Oneshot<Outcome<Value, any Error>>)?, Bool, CacheLeft<Key, Value>) in
             let node = held.find(key, time)
             if node != 0 {
-                return (CacheStore<Key, Value>.valueOf(node), Promise(), false)
+                return (CacheStore<Key, Value>.valueOf(node), none, false, held.taken())
             }
 
-            if let flight = held.flights[key] {
-                return (none, flight, false)
+            if let flight = held.flights[key], let reply = flight.join() {
+                return (none, (flight, reply), false, held.taken())
             }
 
-            let flight = Promise<Value, any Error>()
+            let flight = CacheFlight<Value>()
+            let reply = flight.join()!
             Runtime.share(key)
             held.flights[key] = flight
             held.changed = true
-            return (none, flight, true)
+            return (none, (flight, reply), true, held.taken())
         }
 
+        tell(left)
         if let found = found {
             return found
         }
 
-        if !isOwn {
-            return try await flight.value()
+        let (flight, reply) = waiting!
+        if isOwn {
+            let entry = options ?? entryOptions
+            flight.start { await self.fly(key, flight, entry, make) }
         }
 
+        return try await flight.value(reply)
+    }
+
+    // The value made and set, and those who wait told: the flight's work.
+    async fn fly(_ key: Key, _ flight: CacheFlight<Value>, _ options: CacheEntryOptions, _ make: async () throws -> Value) {
         do {
-            var entry = options ?? entryOptions
+            var entry = options
             var made: Value? = none
             if linksEntries {
                 let link = CacheLink()
@@ -375,21 +413,11 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
                 made = try await make()
             }
 
-            set(key, made!, options: entry)
-            landed(key)
-            flight.succeed(made!)
-            return made!
+            put(key, made!, entry, madeBy: flight)
+            flight.land(.Ok(made!))
         } catch {
-            landed(key)
-            flight.fail(error)
-            throw error
-        }
-    }
-
-    fn landed(_ key: Key) {
-        withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
-            held.flights.remove(key)
-            held.changed = true
+            withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in _ = held.land(key, flight) }
+            flight.land(.Err(error))
         }
     }
 
@@ -425,13 +453,13 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let time = self.time()
         var removed = 0
         for i in 0...mask {
-            let (part, gone) = withShard(i) { (held: inout CacheStore<Key, Value>) in
+            let (part, left) = withShard(i) { (held: inout CacheStore<Key, Value>) in
                 let part = held.removeExpired(time)
                 return (part, held.taken())
             }
 
             removed += part
-            tell(gone)
+            tell(left)
         }
 
         return removed
@@ -440,14 +468,12 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Lets go of every entry.
     public fn clear() {
         for i in 0...mask {
-            let (gone, undone) = withShard(i) { (held: inout CacheStore<Key, Value>) in
+            let left = withShard(i) { (held: inout CacheStore<Key, Value>) in
                 held.clear()
-                return (held.taken(), held.untriggerAll())
+                return held.taken()
             }
 
-            MemoryCache.undo(undone)
-
-            tell(gone)
+            tell(left)
         }
     }
 
@@ -492,19 +518,24 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         return timed.load(ordering: .Relaxed) ? now() : .zero
     }
 
-    fn tell(_ gone: Evicted<Key, Value>[]) {
-        if gone.isEmpty {
+    // What left told of, and its tokens' handlers undone.
+    fn tell(_ left: CacheLeft<Key, Value>) {
+        if !left.undone.isEmpty {
+            MemoryCache.undo(left.undone)
+        }
+
+        if left.gone.isEmpty {
             return
         }
 
-        for each in gone {
+        for each in left.gone {
             if each.reason == .Expired || each.reason == .Capacity {
                 if let evictions = evictions {
                     evictions.add(1, [KeyValue("cache.name", name)])
                 }
             }
 
-            onEvicted(each.key, each.value, each.reason)
+            onEvicted?(each.key, each.value, each.reason)
         }
     }
 }

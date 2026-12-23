@@ -63,11 +63,68 @@ fn aPrivateKeysThumbprintIsItsPublicKeys() throws {
 @test
 fn whatIsSaidOfAKeyIsWritten() throws {
     var key = JsonWebKey(SymmetricKey([1, 2, 3]), keyId: "a", algorithm: "A128KW", use: "enc")
-    key.operations = ["wrapKey", "unwrapKey"]
+    key.operations = [.WrapKey, .UnwrapKey]
     expect(key.json == #"{"kty":"oct","k":"AQID","kid":"a","alg":"A128KW","use":"enc","key_ops":["wrapKey","unwrapKey"]}"#)
     expect(try JsonWebKey.parse(key.json) == key)
     let pair = Ed25519PrivateKey.generate()
     expect(JsonWebKey(pair.publicKey.anyKey, keyId: "p").publicKey! == pair.publicKey.anyKey)
+}
+
+// RFC 7517 §4.3: the operations come in pairs, one of the private key and
+// the other of the public one.
+@test(arguments: [
+    (["sign"], ["verify"]),
+    (["decrypt", "unwrapKey"], ["encrypt", "wrapKey"]),
+    (["sign", "verify"], ["verify"]),
+    (["deriveKey", "deriveBits"], []),
+    (["x-own"], ["x-own"]),
+])
+fn aPublicKeysOperationsAreTheOthersOfThePairs(_ own: String[], _ others: String[]) throws {
+    var key = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    expect(key.publicJwk!.operations == none)
+    key.operations = own.map({ .named($0) })
+    let published = try JsonWebKey.parse(key.publicJwk!.json)
+    assertEqual(published.operations!.map({ $0.name }), others)
+    expect(published == published.publicJwk!)
+}
+
+@test
+fn aPublishedKeyDoesWhatItsPrivateKeysOtherHalfDoes() throws {
+    var signing = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey, keyId: "1")
+    signing.operations = [.Sign]
+    var jws = JsonWebSignature(payload: [1, 2, 3])
+    try jws.sign(with: signing, algorithm: .Es256)
+    let read = try JsonWebSignature.parse(compact: try jws.compact())
+    _ = try read.verify(with: signing.publicJwk!, algorithms: [.Es256])
+
+    let rsa = JsonWebKey(.Private(RsaPrivateKey.generate(bits: 2048).anyKey), operations: [.UnwrapKey])
+    let agreeing = JsonWebKey(.Private(EcdsaPrivateKey<P256>.generate().anyKey), operations: [.DeriveBits])
+    for (key, algorithm) in [(rsa, JweAlgorithm.RsaOaep256), (agreeing, .EcdhEs), (agreeing, .EcdhEsA128Kw)] {
+        let jwe = try JsonWebEncryption.encrypt([1, 2, 3], for: key.publicJwk!, algorithm: algorithm, encryption: .A128Gcm)
+        assertEqual(try jwe.decrypt(with: key, algorithms: [algorithm], encryptions: [.A128Gcm]), [1, 2, 3])
+    }
+
+    // A key of no operation at all does nothing else.
+    signing.operations = []
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose operations are none of sign")) { try jws.sign(with: signing, algorithm: .Es256) }
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose operations are none of verify")) { _ = try read.verify(with: signing.publicJwk!, algorithms: [.Es256]) }
+    let idle = JsonWebKey(rsa.publicJwk!.material, operations: [])
+    expectThrows(JoseError.self) { _ = try JsonWebEncryption.encrypt([1], for: idle, algorithm: .RsaOaep256, encryption: .A128Gcm) }
+}
+
+@test
+fn operationsHaveOneTableOfNamesAndNumbers() {
+    for (name, number) in [("sign", 1), ("verify", 2), ("encrypt", 3), ("decrypt", 4), ("wrapKey", 5), ("unwrapKey", 6), ("deriveKey", 7), ("deriveBits", 8)] {
+        expect(KeyOperation.named(name) == .numbered(number), name)
+        expect(KeyOperation.named(name).name == name && KeyOperation.numbered(number).identifier == number)
+    }
+
+    // COSE's two of a secret key's codes, which a JWK has no names for.
+    expect(KeyOperation.numbered(9) == .MacCreate && KeyOperation.numbered(10) == .MacVerify)
+    expect(KeyOperation.MacCreate.name == "sign" && KeyOperation.MacVerify.name == "verify")
+    let other = KeyOperation.numbered(-70000)
+    expect(other == .Numbered(-70000) && other.identifier == -70000 && other.name == "-70000")
+    expect(KeyOperation.named("x-own").identifier == none)
 }
 
 @test(arguments: [
@@ -77,6 +134,7 @@ fn whatIsSaidOfAKeyIsWritten() throws {
     (#"{"kty":"oct"}"#, "a JWK of a secret key without 'k'"),
     (#"{"kty":"oct","k":"A+B"}"#, "'k' of a JWK is not Base64url"),
     (#"{"kty":"oct","k":"AQID","key_ops":[1]}"#, "'key_ops' of a JWK is not a list of names"),
+    (#"{"kty":"oct","k":"AQID","key_ops":"sign"}"#, "'key_ops' of a JWK is not a list of names"),
     (#"{"kty":"EC","crv":"P-192","x":"AA","y":"AA"}"#, "a JWK of a curve the library does not have: 'P-192'"),
     (#"[1]"#, "a JWK is not a JSON object"),
     (#"{"kty":"oct","k":"AQID","k":"AQID"}"#, "a JWK is not JSON"),

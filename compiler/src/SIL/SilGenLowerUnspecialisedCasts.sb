@@ -207,13 +207,15 @@ extension FunctionLowering {
     }
 
     /// A type whose values are told by it alone: no object, whose class may
-    /// be derived, and nothing that may hold another's.
+    /// be derived, and nothing that may hold another's. A union declared by
+    /// a name is one, of no type but its own ('value as? Shape' of an
+    /// object, #1336); an 'Int | String' is not.
     static fn isPlain(_ type: TypeSymbol) -> Bool {
         guard let named = type as? NamedTypeSymbol else {
             return false
         }
 
-        return named.typeKind == .Struct || named.typeKind == .Enum || named.typeKind == .Builtin
+        return named.typeKind == .Struct || named.typeKind == .Enum || named.typeKind == .Builtin || named.typeKind == .Union && StructuralUnionTypeSymbol.of(named) == none
     }
 
     /// A type known here whose values go in an 'any Any' as they are: a
@@ -423,7 +425,12 @@ extension FunctionLowering {
 
         current = absent
         destroy(unwrapped)
-        branch(after, [emit(EnumInst(optional, optional.caseIndex("None"), none))])
+        // A 'none' is one of any optional.
+        if target is OptionalTypeSymbol, let wanted = optional.cases[optional.caseIndex("Some")].payload as? EnumType {
+            branch(after, [emit(EnumInst(optional, optional.caseIndex("Some"), emit(EnumInst(wanted, wanted.caseIndex("None"), none))))])
+        } else {
+            branch(after, [emit(EnumInst(optional, optional.caseIndex("None"), none))])
+        }
 
         current = after
         return (result: result, optional: optional)
@@ -806,7 +813,7 @@ extension FunctionLowering {
         }
 
         // The code, generic as this function is.
-        let line = source.linePosition(closureExpression.syntax.span.start).line
+        let line = lineOf(closureExpression.syntax)
         var bodyParameters = thick.signature.parameters
         var at = hiddenAt
         while at < contextClass.fields.count {
@@ -903,12 +910,8 @@ extension FunctionLowering {
             let pointee = (fieldAddress.type as! AddressType).pointee
             if let array = pointee as? ArrayType, indirect.contains(where: { held in held.capture === capture }) {
                 _ = emit(StoreInst(emit(BuiltinInst("array_literal", array, [owned(value)])), fieldAddress, .Init))
-            } else if pointee is WeakStorageType {
-                _ = emit(StoreWeakInst(value, fieldAddress))
-                destroy(value)
-            } else if pointee is UnownedStorageType {
-                _ = emit(StoreUnownedInst(value, fieldAddress))
-                destroy(value)
+            } else if pointee is WeakStorageType || pointee is UnownedStorageType {
+                storeHeld(value, fieldAddress)
             } else {
                 _ = emit(StoreInst(owned(value), fieldAddress, .Assign))
             }

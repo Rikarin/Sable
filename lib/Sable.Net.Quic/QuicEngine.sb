@@ -60,6 +60,9 @@ public struct QuicEngine: Sendable {
     /// Where the peer is: where datagrams go.
     public private(set) var remoteAddress: SocketAddress
 
+    /// The peer's address as the connection was made.
+    let firstAddress: SocketAddress
+
     let options: QuicConnectionOptions
     let resetKey: SymmetricKey?
     var tls: QuicTls
@@ -134,10 +137,21 @@ public struct QuicEngine: Sendable {
     var localIds: LocalConnectionId[] = []
     var nextLocalSequence: Int = 0
     var newIdPending: Int[] = []
+
+    /// The highest sequence number of an id the peer was sent.
+    var sentLocalSequence: Int = 0
     var peerIds: PeerConnectionId[] = []
     var peerIdInUse: Int = 0
+
+    /// The peer's ids retired whose RETIRE_CONNECTION_ID is owed, and all
+    /// those retired that the peer has not acknowledged, each once.
     var retirePending: Int[] = []
+    var retiring: Int[] = []
     var peerRetiredBelow: Int = 0
+
+    /// The ids of the peer's from 'peerRetiredBelow' on that this end
+    /// retired of its own, as it moved: not to be used if they come again.
+    var retiredIds: QuicRanges = QuicRanges()
 
     /// The client's first Destination Connection ID, which the Initial
     /// keys are of until a Retry.
@@ -175,11 +189,20 @@ public struct QuicEngine: Sendable {
     var handshakeConfirmed: Bool = false
     var handshakeDonePending: Bool = false
 
-    /// Whether the peer's address is validated; until it is, a server
-    /// sends three times what it received at most.
+    /// Whether the peer's address, `remoteAddress`, is validated; until it
+    /// is, a server sends it three times what it received from it at most
+    /// (RFC 9000 §8.1, §9.3.1): the bytes counted here, from when it began
+    /// to send there.
     var addressValidated: Bool
     var bytesReceived: Int = 0
     var bytesSent: Int = 0
+
+    /// How long the datagram being taken in is.
+    var receivingCount: Int = 0
+
+    /// The last addresses a server's client moved from that were validated,
+    /// four at most: one it goes back to is not limited again.
+    var validatedAddresses: SocketAddress[] = []
 
     // ---- Closing -------------------------------------------------------------
 
@@ -202,6 +225,12 @@ public struct QuicEngine: Sendable {
     var lastActivity: Instant
     var elicitingSentSinceReceive: Bool = false
 
+    /// How many times over the application has the connection in use: while
+    /// it is not 0, a PING is sent once half the idle timeout has gone by
+    /// with nothing from the peer, which keeps the connection from ending by
+    /// it as long as the peer answers (RFC 9000 §10.1.2).
+    public var useCount: Int = 0
+
     // ---- Flow control ------------------------------------------------------------
 
     var sendLimit: Int = 0
@@ -216,6 +245,10 @@ public struct QuicEngine: Sendable {
     // ---- Streams ------------------------------------------------------------------
 
     var streams: Dictionary<Int, QuicStreamRecord> = Dictionary()
+
+    /// The streams the peer reset or asked to stop since they were last
+    /// taken; none where nobody takes them.
+    var abortedStreams: Int[]? = none
 
     /// How many of each kind this end opened, and may open.
     var openedBidi: Int = 0
@@ -238,10 +271,30 @@ public struct QuicEngine: Sendable {
 
     var datagramsOut: U8[][] = []
     var datagramsIn: U8[][] = []
-    var pathResponses: U8[][] = []
+    var pathAnswers: PathAnswer[] = []
+
+    /// The path asked whether it answers while another is in use.
+    var pathProbe: PathProbe? = none
+
+    /// On a server, whether the client's last packets came to the preferred
+    /// address, and the client's address that answered from there.
+    var clientIsAtPreferred: Bool = false
+    var answeredPreferred: SocketAddress? = none
     var pathChallenge: U8[]? = none
     var pathChallengePending: Bool = false
     var pathDeadline: Instant? = none
+
+    /// When the path in use is challenged again, if it has not answered.
+    var pathChallengeAgain: Instant? = none
+
+    /// Whether the challenge went in a datagram shorter than 1200 bytes, as
+    /// a server may send no more to an address not validated: its answer
+    /// says nothing of the path's MTU.
+    var pathChallengeShort: Bool = false
+
+    /// Whether the packet put together validates a path, so that its
+    /// datagram is to be 1200 bytes long.
+    var validatesPath: Bool = false
     var previousAddress: SocketAddress? = none
 
     /// How the last path challenged came out: none while it is, or before
@@ -249,17 +302,19 @@ public struct QuicEngine: Sendable {
     var pathValidated: Bool? = none
 
     /// Whether a PING is owed: a client that moved sends one, so that the
-    /// server moves too.
+    /// server moves too, and either end one that keeps the connection.
     var pingPending: Bool = false
 
     /// Whether the path in use is to the server's preferred address (RFC
     /// 9000 §9.6): on a client, that it moved there; on a server, that what
-    /// it sends goes from there, as the client's last packets came there.
+    /// it sends goes from there, as the client's last packets came there and
+    /// the path from there answered.
     public private(set) var usesPreferredAddress: Bool = false
 
     /// Whether the datagram being taken in came to the server's preferred
-    /// address.
+    /// address, and where from.
     var receivingViaPreferred: Bool = false
+    var receivingFrom: SocketAddress
 
     /// How many packets were sent, received, and lost.
     public private(set) var packetsSent: Int = 0
@@ -301,6 +356,15 @@ public struct QuicEngine: Sendable {
     var earlyState: QuicEarlyState = .None
     var peerParametersRemembered: Bool = false
 
+    /// How many ranges of packet numbers are kept to be acknowledged: with
+    /// more gaps, those before the last so many are forgotten (RFC 9000
+    /// §13.2.3).
+    static var maxReceivedRanges: Int => 64
+
+    /// How many of the peer's ids may be retired and not acknowledged: four
+    /// times as many as are kept, where RFC 9000 §5.1.2 asks for twice.
+    static var maxRetiring: Int => 16
+
     /// The length of the connection ids this end issues.
     static var idLength: Int => 8
 
@@ -310,6 +374,8 @@ public struct QuicEngine: Sendable {
         self.firstVersion = version
         self.versions = QuicEngine.spoken(options)
         self.remoteAddress = remote
+        self.receivingFrom = remote
+        self.firstAddress = remote
         self.options = options
         self.resetKey = resetKey
         self.tls = tls
@@ -415,6 +481,7 @@ public struct QuicEngine: Sendable {
         if options.preferredAddress != none {
             localIds.append(LocalConnectionId(sequence: 1, id: preferredId, token: preferredToken))
             nextLocalSequence = 2
+            sentLocalSequence = 1
         }
 
         spaces[0].readKeys = .initial(connectionId: destination, client: true, version: version)
@@ -518,6 +585,10 @@ public struct QuicEngine: Sendable {
     /// sent on it.
     public var isClosing: Bool => phase == .Closing || phase == .Draining || phase == .Closed
 
+    /// Whether nothing more is sent, what still comes from the peer being
+    /// waited out.
+    var isDraining: Bool => phase == .Draining
+
     /// The application protocol the handshake chose.
     public var applicationProtocol: String? => tls.applicationProtocol
 
@@ -558,10 +629,12 @@ public struct QuicEngine: Sendable {
     public var congestionWindow: Int => congestion.window
 
     /// The largest DATAGRAM payload the peer takes, once the handshake has
-    /// said; none if it takes none, or this end does not.
+    /// said; none if it takes none, or this end does not. A peer whose
+    /// largest frame is shorter than the three bytes a frame's type and
+    /// length may take is one that takes none, as 0 says (RFC 9221 §3).
     public var maxDatagramPayload: Int? {
         get {
-            guard let parameters = peerParameters, let most = parameters.maxDatagramFrameSize, options.maxDatagramFrameSize != none else {
+            guard let parameters = peerParameters, let most = parameters.maxDatagramFrameSize, options.maxDatagramFrameSize != none, most >= 3 else {
                 return none
             }
 
@@ -585,7 +658,13 @@ public struct QuicEngine: Sendable {
 
             QuicEngine.earliest(&earliest, lossTimer)
             QuicEngine.earliest(&earliest, idleDeadline)
+            QuicEngine.earliest(&earliest, keepAliveDeadline)
             QuicEngine.earliest(&earliest, pathDeadline)
+            QuicEngine.earliest(&earliest, pathChallengeAgain)
+            if let probe = pathProbe {
+                QuicEngine.earliest(&earliest, probe.due < probe.deadline ? probe.due : probe.deadline)
+            }
+
             for space in spaces {
                 if space.ackPending && !space.isDiscarded && !isChoosingVersion {
                     QuicEngine.earliest(&earliest, space.ackDeadline)
@@ -604,17 +683,30 @@ public struct QuicEngine: Sendable {
         }
     }
 
-    /// When the connection times out for idleness, if it can.
-    var idleDeadline: Instant? {
+    /// The idle timeout in nanoseconds, the shorter of both ends'; 0 if
+    /// neither has one.
+    var idleNanoseconds: Int {
         get {
             var timeout = idleTimeout
             if let parameters = peerParameters, parameters.maxIdleTimeout > 0 {
-                let peer = parameters.maxIdleTimeout * 1_000_000
+                // In milliseconds, any number up to 2^62 - 1 (RFC 9000
+                // §18.2), more nanoseconds than an Int holds.
+                let peer = parameters.maxIdleTimeout.saturatingMul(1_000_000)
                 if timeout == 0 || peer < timeout {
                     timeout = peer
                 }
             }
 
+            // 146 years, so that the time it is added to stays an Instant.
+            let longest = 1 << 62
+            return timeout > longest ? longest : timeout
+        }
+    }
+
+    /// When the connection times out for idleness, if it can.
+    var idleDeadline: Instant? {
+        get {
+            let timeout = idleNanoseconds
             if timeout == 0 {
                 return none
             }
@@ -624,8 +716,26 @@ public struct QuicEngine: Sendable {
         }
     }
 
+    /// When a PING is sent to keep the connection from timing out: once half
+    /// the idle timeout has gone by with nothing from the peer, while the
+    /// connection is in use. None while something the peer must acknowledge
+    /// is on its way: it answers that, or has gone, and the idle timeout,
+    /// which one unanswered PING puts off once and no more, ends the
+    /// connection.
+    var keepAliveDeadline: Instant? {
+        get {
+            if useCount == 0 || phase != .Established || elicitingSentSinceReceive || pingPending {
+                return none
+            }
+
+            let timeout = idleNanoseconds
+            return timeout == 0 ? none : lastActivity + Duration.nanoseconds(timeout / 2)
+        }
+    }
+
     /// What is done when the time has come: a probe, a loss found, an
-    /// acknowledgement owed, a path given up, or the connection ended.
+    /// acknowledgement owed, a path given up, a PING owed to keep the
+    /// connection, or the connection ended.
     public mutating fn handleTimeout(now: Instant) {
         if phase == .Closed {
             return
@@ -649,11 +759,26 @@ public struct QuicEngine: Sendable {
         }
 
         if let deadline = pathDeadline, !(now < deadline) {
-            pathFailed()
+            pathFailed(now)
+        }
+
+        if let again = pathChallengeAgain, !(now < again) {
+            // The challenge, or its answer, may have been lost (RFC 9000
+            // §8.2.1).
+            pathChallengePending = true
+            pathChallengeAgain = again + Duration.nanoseconds(pathTimeout.totalNanoseconds / 3)
+        }
+
+        if let probe = pathProbe, !(now < probe.deadline) {
+            probeFailed()
         }
 
         if let deadline = lossTimer, !(now < deadline) {
             lossTimeout(now)
+        }
+
+        if let deadline = keepAliveDeadline, !(now < deadline) {
+            pingPending = true
         }
     }
 
@@ -661,7 +786,8 @@ public struct QuicEngine: Sendable {
 
     /// The connection closed by the application with a code of its
     /// protocol: CONNECTION_CLOSE sent, and the connection ended after
-    /// three probe timeouts. Streams and datagrams stop at once.
+    /// three probe timeouts. Streams and datagrams stop at once. A reason
+    /// too long for one datagram reaches the peer cut short.
     public mutating fn close(errorCode: Int, reason: String = "", now: Instant) {
         if isClosing {
             return

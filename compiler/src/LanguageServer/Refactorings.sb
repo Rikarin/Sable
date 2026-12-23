@@ -24,6 +24,22 @@ struct Refactoring {
     let title: String
     let kind: String
     let changes: TextChange[]
+
+    /// The ids there are.
+    static var ids: String[] => ["explicit-type", "extract-local", "inline-local", "extract-function", "organize-imports"]
+
+    /// What it is asked for by ('sable/refactor', 'sable refactor').
+    var id: String => Refactoring.idOf(kind)
+
+    static fn idOf(_ kind: String) -> String {
+        return match kind {
+            case "refactor.rewrite"          => "explicit-type"
+            case "refactor.extract.variable" => "extract-local"
+            case "refactor.inline"           => "inline-local"
+            case "refactor.extract.function" => "extract-function"
+            case _                           => "organize-imports"
+        }
+    }
 }
 
 extension LanguageServer {
@@ -32,7 +48,7 @@ extension LanguageServer {
     /// 'codeAction/resolve' needs to find it again.
     fn refactoringActions(_ snapshot: LspSnapshot, _ document: LspDocument, _ selection: TextSpan, _ wanted: (String) -> Bool) throws(LspError) -> JsonValue[] {
         let kinds = ["refactor.extract.variable", "refactor.extract.function", "refactor.inline", "refactor.rewrite", "source.organizeImports"]
-        if !kinds.contains(where: { wanted($0) }) || LanguageServer.hasSyntaxErrors(document) {
+        if !(kinds.contains(where: { wanted($0) }) || LanguageServer.plannedRefactorings.contains(where: { wanted($0.kind) })) || LanguageServer.hasSyntaxErrors(document) {
             return []
         }
 
@@ -58,6 +74,7 @@ extension LanguageServer {
             }
         }
 
+        actions.append(contentsOf: try plannedActions(snapshot, analysis, document, selection, wanted))
         return actions
     }
 
@@ -70,6 +87,13 @@ extension LanguageServer {
         }
 
         let data = Lsp.get(action, "data")
+        if Lsp.string(data, "id") != none {
+            let edit = try plannedEdit(snapshot, data).edit
+            var whole = membersOf(action).filter { $0.key != "data" }
+            whole.append(member("edit", edit))
+            return object(whole)
+        }
+
         guard let uri = Lsp.string(data, "uri"), let title = Lsp.string(action, "title"), let document = snapshot.find(uri), !LanguageServer.hasSyntaxErrors(document) else {
             return action
         }
@@ -444,40 +468,15 @@ extension LanguageServer {
                 return none
             }
 
-            if let conditional = ConditionalExpressionSyntax.cast(node), conditional.condition.node != child {
+            if LanguageServer.runsOnlySometimes(child, of: node) {
                 return none
             }
 
-            if let binary = BinaryExpressionSyntax.cast(node), binary.right.node == child {
-                let kind = binary.operatorToken.kind
-                if kind == SableKind.AmpersandAmpersandToken.raw || kind == SableKind.PipePipeToken.raw || kind == SableKind.QuestionQuestionToken.raw {
-                    return none
-                }
-            }
-
-            if let invocation = InvocationExpressionSyntax.cast(node), invocation.expression.node != child, LanguageServer.isOptionalChain(invocation.expression.node, invocation.questionToken) {
+            if TryExpressionSyntax.cast(node) != none, calls {
                 return none
-            }
-
-            if let access = ElementAccessExpressionSyntax.cast(node), access.expression.node != child, LanguageServer.isOptionalChain(access.expression.node, access.questionToken) {
-                return none
-            }
-
-            if let attempt = TryExpressionSyntax.cast(node) {
-                if attempt.expression.node != child || calls {
-                    return none
-                }
             }
 
             if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AwaitKeyword.raw, calls {
-                return none
-            }
-
-            if let statement = IfStatementSyntax.cast(node), !statement.conditions.isEmpty, statement.conditions[0].node != child {
-                return none
-            }
-
-            if let statement = GuardStatementSyntax.cast(node), !statement.conditions.isEmpty, statement.conditions[0].node != child {
                 return none
             }
 
@@ -490,6 +489,61 @@ extension LanguageServer {
         }
 
         return none
+    }
+
+    /// Whether a part of a node may not run when the node does: the right of
+    /// '&&', '||' and '??', an arm of '?:', what follows the first condition
+    /// of an 'if' or 'guard', a case, a 'catch', and what is given to a
+    /// member after '?.'.
+    static fn runsOnlySometimes(_ part: SyntaxNode, of node: SyntaxNode) -> Bool {
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return conditional.condition.node != part
+        }
+
+        if let binary = BinaryExpressionSyntax.cast(node) {
+            let kind = binary.operatorToken.kind
+            return binary.right.node == part
+                && (kind == SableKind.AmpersandAmpersandToken.raw || kind == SableKind.PipePipeToken.raw || kind == SableKind.QuestionQuestionToken.raw)
+        }
+
+        if let assignment = AssignmentExpressionSyntax.cast(node) {
+            return assignment.right.node == part
+                && (assignment.operatorToken.kind == SableKind.QuestionQuestionEqualsToken.raw || LanguageServer.isOptionalChain(assignment.left.node, none))
+        }
+
+        if let invocation = InvocationExpressionSyntax.cast(node) {
+            return invocation.expression.node != part && LanguageServer.isOptionalChain(invocation.expression.node, invocation.questionToken)
+        }
+
+        if let access = ElementAccessExpressionSyntax.cast(node) {
+            return access.expression.node != part && LanguageServer.isOptionalChain(access.expression.node, access.questionToken)
+        }
+
+        if let attempt = TryExpressionSyntax.cast(node) {
+            return attempt.expression.node != part
+        }
+
+        if let statement = IfStatementSyntax.cast(node) {
+            return statement.conditions.isEmpty || statement.conditions[0].node != part
+        }
+
+        if let statement = GuardStatementSyntax.cast(node) {
+            return statement.conditions.isEmpty || statement.conditions[0].node != part
+        }
+
+        if let statement = SwitchStatementSyntax.cast(node) {
+            return statement.expression.node != part
+        }
+
+        if let expression = MatchExpressionSyntax.cast(node) {
+            return expression.expression.node != part
+        }
+
+        if let statement = DoStatementSyntax.cast(node) {
+            return statement.body.node != part
+        }
+
+        return false
     }
 
     /// Whether a call's callee goes through '?.' or the call is 'f?()':
@@ -529,7 +583,8 @@ extension LanguageServer {
     /// its declaration gone. Only where that evaluates the value as often
     /// and, as far as anyone could tell, when it was: not into a loop or a
     /// closure; and a value that calls anything or reads what can change
-    /// only into the statement right after, before any other call there.
+    /// only into the statement right after, before any other call there and
+    /// where it always runs.
     static fn inlineLocal(_ model: SemanticModel, _ document: LspDocument, _ member: SyntaxNode, _ selection: TextSpan) -> Refactoring? {
         let source = document.text
         let bytes = source.utf8Bytes()
@@ -574,6 +629,7 @@ extension LanguageServer {
         var child = useNode
         var at = useNode.parent
         var useStatement: SyntaxNode? = none
+        var sometimes = false
         while let node = at {
             if node.isList && node.parent == owner {
                 useStatement = child
@@ -590,6 +646,7 @@ extension LanguageServer {
             }
 
             if !node.isList {
+                sometimes = sometimes || LanguageServer.runsOnlySometimes(child, of: node)
                 child = node
             }
 
@@ -601,8 +658,9 @@ extension LanguageServer {
         }
 
         if !LanguageServer.isSteady(model, value) {
-            // Right after, and before any other call of that statement.
-            guard let next = LanguageServer.statementAfter(statement.node, owner), next == reading else {
+            // Right after, before any other call of that statement, and
+            // where it runs whenever the statement does.
+            guard !sometimes, let next = LanguageServer.statementAfter(statement.node, owner), next == reading else {
                 return none
             }
 
@@ -769,12 +827,18 @@ extension LanguageServer {
                     return none
                 }
 
-                if let attempt = TryExpressionSyntax.cast(node), attempt.questionOrBangToken == none, attempt.catchKeyword == none, !LanguageServer.isCaught(node, each) {
+                if let attempt = TryExpressionSyntax.cast(node), attempt.questionOrBangToken == none, attempt.catchKeyword == none, !LanguageServer.isCaught(model, node, each) {
+                    throwing = true
+                }
+
+                // One that leaves the selection by no 'do' of it is an exit
+                // point, refused above; this one passes that 'do''s catches.
+                if ThrowStatementSyntax.cast(node) != none || ThrowExpressionSyntax.cast(node) != none, !LanguageServer.isCaught(model, node, each) {
                     throwing = true
                 }
 
                 if let loop = ForStatementSyntax.cast(node) {
-                    if loop.tryKeyword != none && !LanguageServer.isCaught(node, each) {
+                    if loop.tryKeyword != none && !LanguageServer.isCaught(model, node, each) {
                         throwing = true
                     }
 
@@ -890,6 +954,11 @@ extension LanguageServer {
         var mutable = false
         for symbol in usedAfter {
             guard let local = symbol as? LocalSymbol, let type = LanguageServer.typeOf(symbol) else {
+                return none
+            }
+
+            // Given back, it would be a copy of what the closure changes.
+            if local.isMutable && flow.captured.contains(where: { $0 === symbol }) {
                 return none
             }
 
@@ -1019,19 +1088,22 @@ extension LanguageServer {
         return none
     }
 
-    /// Whether a node in a statement is inside a closure of it, or a 'do'
-    /// with a 'catch' of it: whether a 'try' there throws out of it.
-    static fn isCaught(_ node: SyntaxNode, _ statement: SyntaxNode) -> Bool {
+    /// Whether an error thrown at a node in a statement stays in it: the
+    /// node is in a closure of it, or in the body of a 'do' of it whose
+    /// catches take every error. One in a catch clause leaves that 'do'.
+    static fn isCaught(_ model: SemanticModel, _ node: SyntaxNode, _ statement: SyntaxNode) -> Bool {
+        var child = node
         var at = node.parent
         while let outer = at, outer != statement.parent {
             if ClosureExpressionSyntax.cast(outer) != none || BraceClosureExpressionSyntax.cast(outer) != none {
                 return true
             }
 
-            if let attempt = DoStatementSyntax.cast(outer), !attempt.catches.isEmpty {
+            if let attempt = DoStatementSyntax.cast(outer), attempt.body.node == child, let bound = model.getBoundNode(outer) as? BoundDo, bound.catchesEverything {
                 return true
             }
 
+            child = outer
             at = outer.parent
         }
 

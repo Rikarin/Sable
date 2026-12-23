@@ -1,0 +1,164 @@
+module Main
+
+// The code generation of a build compiled separately (#703): each unit's IR
+// compiled to its objects as soon as it is emitted, on threads of this
+// process, by the LLVM in the compiler, so that it goes on while the next
+// unit is lowered, rather than after all of them.
+
+import Compiler.CodeGen
+import Sable.Concurrency
+import Sable.Time
+
+/// What compiling one object came to, and how long it took on its thread.
+struct ObjectCompiled {
+    let result: NativeBuildResult
+    let nanoseconds: Int
+}
+
+/// The objects one unit is compiled to, as the record of the build has them
+/// (BuildSteps): the unit is one step of its program's, done as the last of
+/// its objects is, however many it has.
+@immutable
+final class UnitObjects {
+    let step: BuildStep
+    let left: Atomic<Int>
+    let plan: ProgramPlan?
+
+    init(_ step: BuildStep, _ count: Int, _ plan: ProgramPlan?) {
+        self.step = step
+        left = Atomic(count)
+        self.plan = plan
+    }
+
+    fn began(_ name: String) {
+        step.work.begins(name)
+    }
+
+    fn ended(_ nanoseconds: Int) {
+        step.spent.add(nanoseconds)
+        step.work.ends()
+        if left.subtract(1) == 1 {
+            step.end()
+            plan?.step()
+        }
+    }
+}
+
+/// The threads that compile a build's objects, each started as its IR is
+/// handed over, at most '-j' at once (one a core by default): one handed
+/// over while that many run waits for one to end. What each gave is kept in
+/// the order they were handed over, so that what the build says, and what it
+/// links, does not depend on which ended first.
+///
+/// Work that waits for a task (a library unit's archive: NativeBuild.run's
+/// 'in:' runs its archiver in one) is done on the calling thread where
+/// there is no pool of workers (`SABLE_WORKERS=0`): the main thread runs
+/// every task then, and a thread that waited for one while the main thread
+/// waits for it would wait for ever.
+final class CodegenPool {
+    let slots: Semaphore
+    let pooled: Bool
+    let timings: BuildTimings?
+
+    /// How many run at once.
+    let jobs: Int
+
+    // The program they are of: a step of its plan done with each unit.
+    let plan: ProgramPlan?
+    var units: (name: String, library: Bool, handle: JoinHandle<ObjectCompiled, Never>?, done: ObjectCompiled?)[] = []
+
+    init(_ timings: BuildTimings?, _ plan: ProgramPlan? = none) {
+        // Where clang is, for a package's C, found once, here, before any
+        // thread asks.
+        _ = NativeBuild.compilerPath
+        jobs = (GlobalOptions.current.jobs ?? Thread.availableParallelism).max(other: 1)
+        slots = Semaphore(permits: jobs)
+        pooled = WorkerPool.count > 0
+        self.timings = timings
+        self.plan = plan
+    }
+
+    /// The unit named about to be compiled to so many objects, which 'start'
+    /// is then given one by one: none for a unit every object of which is
+    /// kept, which is done with now.
+    fn unit(_ packageName: String, _ name: String, objects: Int) -> UnitObjects? {
+        if objects == 0 {
+            plan?.step()
+            return none
+        }
+
+        let step = BuildSteps.current.begin(.Codegen, of: packageName, unit: name, counts: "objects", total: objects, threads: objects < jobs ? objects : jobs, jobs: jobs)
+        return UnitObjects(step, objects, plan)
+    }
+
+    /// Starts 'work', which compiles one object of 'unit', once fewer than
+    /// '-j' run; on this thread when it 'waitsForTasks' and there is no pool.
+    /// How long this thread waited for one to end is 'codegen (units, waited
+    /// for)'.
+    fn start(_ name: String, _ unit: UnitObjects?, library: Bool, waitsForTasks: Bool = false, _ work: @Sendable () -> NativeBuildResult) {
+        let waiting = BuildTimings.start(timings)
+        slots.acquire()
+        BuildTimings.end(timings, "codegen (units, waited for)", waiting)
+        let free = slots
+        if waitsForTasks && !pooled {
+            unit?.began(name)
+            let started = MonotonicClock().now()
+            let result = work()
+            let took = MonotonicClock().now().durationSince(started).totalNanoseconds
+            free.release()
+            unit?.ended(took)
+            units.append((name: name, library: library, handle: none, done: ObjectCompiled(result: result, nanoseconds: took)))
+            return
+        }
+
+        let handle = Thread.spawn(name: "codegen") {
+            unit?.began(name)
+            let started = MonotonicClock().now()
+            let result = work()
+            let took = MonotonicClock().now().durationSince(started).totalNanoseconds
+            free.release()
+            unit?.ended(took)
+            return ObjectCompiled(result: result, nanoseconds: took)
+        }
+
+        units.append((name: name, library: library, handle: handle, done: none))
+    }
+
+    /// Waits for every object: the first library unit, in the order
+    /// they were handed over, that failed, else the first other one, and
+    /// what it said. The time each took on its thread is summed under
+    /// 'codegen (units, summed)', with no processor time: this process's is
+    /// counted in the phases they ran beside.
+    fn finish() -> (String, String)? {
+        let waiting = BuildTimings.start(timings)
+        let started = units
+        units = []
+        var results: NativeBuildResult[] = []
+        var summed = 0
+        for unit in started {
+            let done = unit.done ?? unit.handle!.join()
+            results.append(done.result)
+            summed += done.nanoseconds
+        }
+
+        BuildTimings.end(timings, "codegen (units, waited for)", waiting)
+        if let owner = timings, !started.isEmpty {
+            owner.add("codegen (units, summed)", nanoseconds: summed)
+        }
+
+        var failed: (String, String)? = none
+        for i in 0..<started.count {
+            if !results[i].succeeded {
+                if started[i].library {
+                    return (started[i].name, results[i].output)
+                }
+
+                if failed == none {
+                    failed = (started[i].name, results[i].output)
+                }
+            }
+        }
+
+        return failed
+    }
+}

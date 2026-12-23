@@ -50,8 +50,13 @@ That is so wherever the box is made: in generic code with `T` the union, in
 code compiled once for every type (docs/06 §6.2), and in another unit or
 package, as the code that asks the box cannot know which type was written
 where it was made. Only the value itself is so: an array, a tuple or an
-optional of unions is boxed as the type it is (a boxed `(Int | String)?` is
-no `Int`, as a boxed `Int?` is none).
+optional of unions is boxed as the type it is. A box holding an optional keeps
+it, so `type(of:)` one is `Int?`, but `is`, `as?`, `as!` and the patterns ask
+the optional first and then what it holds, at any depth: a boxed `(3 as Int?)`
+or `(3 as (Int | String)?)` is an `Int`, and a boxed `none` is not
+(SYNTAX.md §16, "Casts and tests"). It is one of any optional asked for, as a
+`none` is where its type is known (§3.5): a boxed `none as Puppy?` is a `Dog?`,
+and gives `none`.
 
 The other way, a value is one of a union where it is one of the union's
 types: `x is (Int | String)`, `x as? (Int | String)` and the patterns ask an
@@ -107,6 +112,51 @@ The escape hatch for the third-party case is a wrapper struct:
 struct JsonWrapper<T>: Serializable { let inner: T }
 ```
 
+### Which member meets a requirement
+
+A type's member meets a requirement of a protocol, is its *witness*, where a
+call of the requirement can be a call of the member for every value the
+conformance is of. The checker and the code generator ask one rule
+(`ConformanceRoute.sb`). A member is one where:
+
+- it is of the requirement's kind: a method, a property, a subscript, an
+  initialiser or an operator, `static` where the requirement is and not where
+  it is not;
+- it takes and gives the requirement's types, `Self` being the type and each
+  associated type the one the type has;
+- its arguments have the requirement's labels: `fn f(y: Int)` does not meet
+  `fn f(x: Int)`. A subscript's index has only the label it declares, so
+  `subscript(index: Int)` meets `subscript(position: Int)`;
+- a parameter is `inout` or `out` where the requirement's is, and not where it
+  is not;
+- it does nothing the requirement does not say: it is not `mutating`, `async`
+  or `throws` for one that is none of these. The other way round is fine: a
+  member that does not change the value meets a `mutating` requirement;
+- it asks no more of its type parameters than the requirement does of its
+  own: `fn f<T: Equatable>(_ x: T)` does not meet `fn f<T>(_ x: T)`, which may
+  be called with a `T` that is not `Equatable`, and nor does one with a `where`
+  condition that does not follow from the requirement's. One that asks less
+  does;
+- every type the conformance covers has it. A member of `extension W where T:
+  Sized` meets no requirement of `extension W: Named`, which is of a `W` of
+  anything, though some have it. It does meet one of `extension W: Named where
+  T: Sized`. The same goes for the defaults a protocol's extension gives:
+  one of `extension Named where Self: Sized` is there only for the types that
+  are known to be `Sized`.
+
+Where no member of the type does, the protocol's own default is the witness,
+for a generic and for an `any P` alike, and a member of the same name that
+differs is an overload beside it: with `extension P { fn f() -> Int { return 1
+} }` and `struct S: P { fn f() -> String }`, `f` of an `any P` that holds an
+`S` is 1. A property is no overload: a type's own of another type is an error
+beside a default too. Where there is no default either, the conformance is an error that
+says what differs (S3027), or what the member asks (S3023).
+
+An associated type, inferred or given by an `alias`, has to meet what the
+protocol, and any it refines, says of it: `associatedtype T: Equatable` and
+`associatedtype T: Sequence where T.Element == Int` are checked where the
+conformance is declared (S3023).
+
 ### Representation
 
 A **witness table** is a static, read-only record:
@@ -132,7 +182,17 @@ fn makeIterator() -> some Iterator<Int>
 The concrete type is fixed at the definition site and hidden from the caller.
 The caller monomorphises against the real type, so this costs nothing — it is an
 abstraction barrier, not an indirection. Two calls to the same function return
-the same concrete type; the compiler knows it, the programmer does not.
+the same concrete type; the compiler knows it, the programmer does not. The
+function's `return`s say which it is, so one that gives only what the function
+itself returns, straight, through other functions or as part of another value,
+and one with no value to return, has none and is an error (S3166).
+
+Only the whole result of a function, an operator, a subscript or a computed
+property is hidden so. A `some P` inside a result's type (`(some P)[]`,
+`(some P)?`, `() -> some P`), or as a stored property's type, a union case's
+payload, what a function throws or a closure's result, is an error (S3115):
+nothing there says which type it is. `any P` or the concrete type does, and a
+struct can be made that conforms to a protocol of its own.
 
 As a parameter's type, `some P` is the other way round: the caller picks the
 type, and the parameter is an anonymous type parameter. Each `some` parameter
@@ -147,7 +207,10 @@ be of different types, and in the body they are two types. A function that
 wants one type for both names it: `fn both<T: Named>(_ a: T, _ b: T)`. Only a
 parameter's whole type can be `some P`: one inside it (`() -> some P`,
 `(some P) -> Int`, `(some P)[]`, `some P...`) or in a closure's parameter is
-no type a call could choose, and is an error (S3115). Taken as a value, such
+no type a call could choose, and is an error (S3115). So is one in a type a
+body writes, `some P.self`, `f<some P>()` or `x is some P`, where nothing
+says what it is: `any P.self`, or the concrete type's, does. A local's whole
+type can be one, that of its value. Taken as a value, such
 a function is given its types by the function type wanted, as a generic one
 is: `let f: (S) -> String = name` for `fn name(_ x: some Named) -> String`.
 A `some P` result that hides a `some` parameter's type
@@ -175,6 +238,32 @@ the three-word threshold is the right one empirically.
 a `T[]` field has no statically known size, so it cannot go in the inline
 buffer and cannot be boxed without copying to a fixed layout. This is a
 restriction the programmer sees as a diagnostic, and it is the price of Pillar 5.
+
+### An existential as a type argument
+
+Generic code given one existential for a type parameter opens it: `T` is the
+type of the value it holds (spec/SYNTAX.md, "Opening an existential"). Where it
+cannot, as for an `(any P)[]` given for a `T[]`, or two existentials for two
+parameters of one `T`, `T` is `any P` itself, and so is what is written for a
+type parameter, `Box<any P>`. That needs `any P` to be a type that conforms to
+`P`, and it is one only where `P`, and each protocol it refines, asks nothing
+of the conforming type itself. Then every requirement is a call through the
+value. It is not one where `P` has
+
+- a `static` member or an initialiser, as an existential is no type that has
+  one;
+- a requirement that takes `Self`, as two existentials may hold values of two
+  types;
+- an associated type a member is of, as each value has its own.
+
+So an `any Shape` with `fn area() -> Int` is a `Shape`, and `total(shapes)` for
+`fn total<T: Shape>(_ all: T[])` runs with `T` the existential. An `any
+Equatable`, `any Hashable` or `any Comparable` is not itself one: `Set(xs)` of an
+`(any Hashable)[]`, a `[any Hashable: V]`, and `same(e, f)` for `fn
+same<T: Equatable>(_ a: T, _ b: T)` are refused, with the requirement that is in
+the way (S3007, S3023). What to do instead is give the values one at a time
+(`for x in xs { show(x) }`), or a type of one's own that says when two are
+equal.
 
 ### Associated types and recursive constraints
 
@@ -521,6 +610,29 @@ protocol Producer<out T> { fn next() -> T? }    // covariant: T only in output
 protocol Consumer<in T>  { fn accept(_ x: T) }  // contravariant: T only in input
 ```
 
+A type that conforms to `Producer<Dog>` is then an `any Producer<Animal>`, and
+so is an `any Producer<Dog>` already held, wherever a value is converted: in an
+assignment, an argument, a `return`, an optional or an element of an array
+literal. An `any Consumer<Animal>` is an `any Consumer<Dog>`. The arguments
+may differ as `Dog` and its base class do, or as a type and an existential it
+conforms to (`any Producer<Cat>` is an `any Producer<any Pet>`), the way the
+parameter varies.
+
+Where they differ only in classes the same reference is passed either way, so
+the value keeps its box, its metadata and its witnesses. Where one is held in
+another way, as a struct and the existential that boxes it, the value gets
+witnesses that convert each argument and the result and call its own; one held
+as an existential is boxed as it is, and a cast, a test or `type(of:)` asks
+about the value behind it: an `any Producer<any Pet>` made of an `any
+Producer<Cat>` that holds a `Cats` is a `Cats`. That is not possible for a protocol with a
+requirement that takes or gives the parameter inside a type that does not
+convert, such as `(T, Int)`, nor for one with static members, an
+initialiser, or `Self` in a parameter, and there the conversion is refused.
+
+A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
+by a type that conforms to `Producer<Dog>`. Nor does `Type.isSubtype(of:)`
+follow variance, which asks which conformances the program declares.
+
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
 not appear in an input position. Use-site variance is not supported — it
 complicates inference for a case that is rare in practice.
@@ -560,7 +672,14 @@ context: the right operand of `+`, `*`, `==` and the other operators whose
 operands share a type is bound expecting the left's type, and a left operand
 that only its context can type — `.zero`, `Complex.i`, `Complex.polar(…)`,
 `two()` — is bound after the right and takes its type
-(`Complex.i + z`, `two() * x`). Evaluation is still left to right.
+(`Complex.i + z`, `two() * x`). An operand that starts with a dot is of the
+type an operator that takes the other operand has there, which may be another:
+`instant + .seconds(2)` is a `Duration`'s. Evaluation is still left to right.
+
+An array literal for an `S: Sequence` is typed by what a requirement says of
+its elements: for `where S.Element == K`, `[.A, .B]` is a `K[]`, and S that
+array (`Set<K>([.A, .B])`). So is a dictionary literal, where the elements are
+pairs. Where nothing says what the elements are, the literal's own do.
 
 **Public signatures are always fully explicit.** This is a hard rule: it makes
 module interfaces stable, makes error messages local, and makes parallel
@@ -689,6 +808,8 @@ The subtyping relation is deliberately small:
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
   S            <: Base         when S: Base  (a type parameter bounded by a class, and S? <: Base?)
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
+  any P<A>     <: any P<B>     when P<out T> and A <: B, or P<in T> and B <: A
+                                          (declared variance: §3.4)
   T?           <: (any P)?     when T: P  (mapped: none stays none, a value is boxed;
                                            a T?? boxes the T? it holds, and a T?
                                            where an 'any P' is wanted is boxed whole)
@@ -701,6 +822,7 @@ The subtyping relation is deliberately small:
   () -> T      <: () throws -> T          (effects: one that throws less,
   () throws(E) -> T  <: () throws -> T     or does not suspend, is one
   () -> T      <: async () -> T            that may)
+  F?           <: G?           when F <: G, both function types   (none stays none)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
 

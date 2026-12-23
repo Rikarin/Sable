@@ -14,7 +14,7 @@ extension Binder {
 
         // 'Sable.Math.gcd' and 'M.gcd': the left names a module, not a value.
         if isDot, let named = moduleNamedBy(syntax.expression) {
-            return bindModuleMember(syntax, named, Binder.writtenName(syntax.name.node, raw: true))
+            return bindModuleMember(syntax, named, Binder.writtenName(syntax.name.node))
         }
 
         var receiver = typeWrittenAsValue(syntax.expression) ?? bindExpression(syntax.expression)
@@ -30,7 +30,7 @@ extension Binder {
         }
 
         // 's.`lazy`' names what 's.lazy' does: the member called 'lazy'.
-        let name = Binder.writtenName(syntax.name.node, raw: false)
+        let name = Binder.writtenName(syntax.name.node)
 
         // 'p.' with the name missing: the parser has said so.
         if receiver.hasError {
@@ -77,7 +77,9 @@ extension Binder {
                     return BoundGenericType(node, definition, genericType)
                 }
 
-                return BoundMetatype(node, typeExpression.referencedType)
+                // An alias may name a 'some P': 'Hidden.self'.
+                let type = writtenType(typeExpression.referencedType, syntax.expression.node.span)
+                return type.isError ? BoundError(node) : BoundMetatype(node, type)
             }
 
             // 'Complex.i' where a Complex<F64> is wanted: a static property
@@ -102,7 +104,10 @@ extension Binder {
                         return BoundError(node, [receiver])
                     }
 
-                    return bindMemberGroup(node, none, seen, onType.owner, onType.substitution)
+                    // 'T.init(…)' of a T that is a class makes one of the
+                    // class T is, as 'T(…)' does.
+                    let ofClass = name == "init" && onType.owner.typeKind == .Class && AssociatedTypes.isAbstract(typeExpression.referencedType)
+                    return bindMemberGroup(node, ofClass ? typeExpression : none, seen, onType.owner, onType.substitution)
                 }
 
                 error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is an instance member of '\(typeExpression.referencedType.toDisplayString())', so it needs a value to read it from")
@@ -112,28 +117,34 @@ extension Binder {
             if let unmetOnType = unmetRequirement {
                 error(.ERR_DoesNotConform, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has '\(name)' only where \(unmetOnType)")
             } else if !reportUnseen(typeExpression.referencedType, name, syntax.name.node) {
-                error(.ERR_NameNotFound, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has no member named '\(name)'")
+                error(.ERR_NameNotFound, syntax.name.node.span, "'\(typeExpression.referencedType.toDisplayString())' has no member named '\(name)'\(explicitHint(typeExpression.referencedType, name))")
             }
 
             return BoundError(node, [receiver])
         }
 
         if let superAccess = receiver as? BoundSuperAccess {
+            // What a member inherited gives as Self is of this object's class.
+            var ofSuper = TypeSubstitution.forType(superAccess.baseType)
+            if let enclosing = enclosingType() {
+                ofSuper = Binder.combine(ofSuper, enclosing.dynamicSelves(ownSelf(enclosing)))
+            }
+
             let baseMembers = reached(superAccess.baseType.members(named: name))
             if !baseMembers.isEmpty {
-                return bindMemberGroup(node, receiver, baseMembers, superAccess.baseType, .forType(superAccess.baseType))
+                return bindMemberGroup(node, receiver, baseMembers, superAccess.baseType, ofSuper)
             }
 
             // A member the superclass inherits rather than declares.
             if name != "init", let inherited = lookupMember(superAccess.baseType, name), !inherited.members.isEmpty {
-                return bindMemberGroup(node, receiver, inherited.members, inherited.owner, inherited.substitution)
+                return bindMemberGroup(node, receiver, inherited.members, inherited.owner, Binder.combine(ofSuper, inherited.substitution))
             }
 
             if reportUnseen(superAccess.baseType, name, syntax.name.node) {
                 return BoundError(node, [receiver])
             }
 
-            error(.ERR_NameNotFound, syntax.name.node.span, "'\(superAccess.baseType.toDisplayString())' has no member named '\(name)'")
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(superAccess.baseType.toDisplayString())' has no member named '\(name)'\(explicitHint(superAccess.baseType, name, value: none))")
             return BoundError(node, [receiver])
         }
 
@@ -243,7 +254,7 @@ extension Binder {
             let throughType = receiverType.equals(core.type)
                 ? "; a 'Type' is known only at run time, so it reaches no static member of the type it holds: pass a 'T.Type' to reach them"
                 : ""
-            error(.ERR_NameNotFound, syntax.name.node.span, "'\(receiverType.toDisplayString())' has no member named '\(name)'\(throughType)\(otherArrayKindHint(receiverType, name))\(Binder.namedFunctionHint([receiver]))")
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(receiverType.toDisplayString())' has no member named '\(name)'\(throughType)\(explicitHint(receiverType, name, value: receiver is BoundSelfAccess ? "self" : "value"))\(otherArrayKindHint(receiverType, name))\(Binder.namedFunctionHint([receiver]))")
             return BoundError(node, [receiver])
         }
 
@@ -365,7 +376,8 @@ extension Binder {
             return none
         }
 
-        let result = BoundTypeExpression(node, sub(type))
+        let written = writtenType(sub(type), node.span)
+        let result: BoundExpression = written.isError ? BoundError(node) : BoundTypeExpression(node, written)
         record(node, result)
         return result
     }
@@ -471,10 +483,9 @@ extension Binder {
         return written.referencedType
     }
 
-    /// The name a member access writes: an identifier's or a generic name's.
-    /// With 'raw', as written, backticks and all ('M.`lazy`' finds nothing
-    /// else in a module); otherwise the name it stands for.
-    static fn writtenName(_ name: SyntaxNode, raw: Bool) -> String {
+    /// The name a member access writes, an identifier's or a generic name's,
+    /// without the backticks it may be written in.
+    static fn writtenName(_ name: SyntaxNode) -> String {
         var token: SyntaxToken? = none
         if let identifier = IdentifierNameSyntax.cast(name) {
             token = identifier.identifier
@@ -482,18 +493,7 @@ extension Binder {
             token = generic.identifier
         }
 
-        guard let written = token else {
-            return ""
-        }
-
-        if !raw, let value = written.green.value {
-            match value {
-                case .Text(let text) => return text
-                default              => { }
-            }
-        }
-
-        return written.text
+        return token.map({ $0.name }) ?? ""
     }
 
     /// True when 'receiver' is optional only because a '?.' before it made

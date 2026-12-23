@@ -61,7 +61,7 @@ union Input<T> {
 
 @immutable
 final class Worker<T: Sendable> {
-    let work: async (Input<T>) -> Int
+    let work: @Sendable async (Input<T>) -> Int
 
     init(_ work: @escaping @Sendable async (Input<T>) -> Int) {
         self.work = work
@@ -131,11 +131,11 @@ class Chart {
     fn magnitude(at exponent: Int) -> F64 => F64(columns.count) * powersOfTen[exponent]
 }
 
-let wind = Chart(columns: [1, 2, 3])
+unsafe let wind = Chart(columns: [1, 2, 3])
 
 @main
 fn main() {
-    print("\(wind.value(at: 2)) \(wind.magnitude(at: 2))")
+    unsafe { print("\(wind.value(at: 2)) \(wind.magnitude(at: 2))") }
 }
 //=== a-some-parameter-through-an-existential
 //@ agree: interpret
@@ -1171,3 +1171,254 @@ fn main() {
     print(trailing("x") { .A(4) })
     print(trailing("x", parameters: { P(v: .A(1)) }))
 }
+//=== a-mutating-call-is-given-an-element-of-another-fields-array
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The bytes are lent out of 'paths' for the call, which writes 'server': the
+// verifier took the two for one storage (#1692). Where the call may reach the
+// array, by the same field, a class or an element, what it is given is kept.
+module Test
+
+struct Address {
+    let ip: U8[]
+    let port: Int
+}
+
+struct Out {
+    let bytes: U8[]
+    let flag: Bool
+}
+
+struct End {
+    var got: Int = 0
+    var log: String[] = []
+    var own: Out[] = [Out(bytes: [3, 4, 5], flag: true)]
+
+    @inline(never)
+    mutating fn receive(_ b: U8[:], from: Address, now: Int, via: Bool = false) {
+        got += b.count + now
+        log.append("\(from.port) \(via)")
+    }
+
+    /// Replaces the array its bytes may be out of.
+    @inline(never)
+    mutating fn replace(_ b: U8[:], from: Address) {
+        own = []
+        log.append("\(b) \(from.port)")
+    }
+}
+
+struct Pair {
+    var server: End = End()
+    var paths: Out[] = [Out(bytes: [1, 2], flag: true)]
+    var now: Int = 1
+}
+
+struct Outer {
+    var pair: Pair = Pair()
+    var other: Pair = Pair()
+}
+
+final class Hub {
+    var pair: Pair = Pair()
+    var ends: End[] = [End(), End()]
+
+    @inline(never)
+    fn drop(_ b: U8[:], from: Address) {
+        pair.paths = []
+        ends = []
+        print("\(b) \(from.port)")
+    }
+}
+
+fn address() -> Address => Address(ip: [9], port: 1)
+
+fn local() {
+    var pair = Pair()
+    pair.server.receive(pair.paths[0].bytes, from: address(), now: pair.now, via: true)
+    print("another field \(pair.server.got) \(pair.server.log)")
+    pair.server.replace(pair.server.own[0].bytes, from: address())
+    print("the same \(pair.server.own.count) \(pair.server.log)")
+}
+
+fn nested(_ outer: inout Outer) {
+    outer.pair.server.receive(outer.pair.paths[0].bytes, from: address(), now: outer.other.now)
+    outer.other.server.replace(outer.pair.server.own[0].bytes, from: address())
+    outer.pair.server.replace(outer.pair.server.own[0].bytes, from: address())
+    print("nested \(outer.pair.server.got) \(outer.pair.server.log) \(outer.other.server.log)")
+}
+
+fn object(_ hub: Hub) {
+    hub.pair.server.receive(hub.pair.paths[0].bytes, from: address(), now: hub.pair.now)
+    hub.pair.server.replace(hub.pair.server.own[0].bytes, from: address())
+    hub.ends[1].receive(hub.ends[0].own[0].bytes, from: address(), now: 1)
+    hub.ends[1].replace(hub.ends[1].own[0].bytes, from: address())
+    print("object \(hub.pair.server.got) \(hub.pair.server.log) \(hub.ends[1].got) \(hub.ends[1].log)")
+    hub.drop(hub.pair.paths[0].bytes, from: address())
+}
+
+fn elements() {
+    var ends = [End(), End()]
+    ends[0].receive(ends[1].own[0].bytes, from: address(), now: 1)
+    ends[1].replace(ends[1].own[0].bytes, from: address())
+    print("element \(ends[0].got) \(ends[1].log)")
+}
+
+fn main() {
+    local()
+    var outer = Outer()
+    nested(&outer)
+    object(Hub())
+    elements()
+}
+//=== a-mutating-call-is-given-an-element-of-another-fields-array-optimised
+//@ source: a-mutating-call-is-given-an-element-of-another-fields-array
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-mutating-call-is-given-an-element-of-another-fields-array-unchecked
+//@ source: a-mutating-call-is-given-an-element-of-another-fields-array
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-mutating-call-on-an-element-is-given-a-part-of-it
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The element is lent for the call, which lets go of what it held: what is
+// given with it is kept. The element's address is made before the array is
+// borrowed, and was not seen to be in it (#1692).
+module Test
+
+final class R {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+struct Out {
+    var bytes: U8[]
+    var name: String
+    var r: R
+    var o: Int[]?
+}
+
+struct End {
+    var own: Out[] = [Out(bytes: [3, 4, 5], name: "a name\(1)", r: R(7), o: [5])]
+    var name: String = "end \(2)"
+    var r: R = R(8)
+    var o: Int[]? = [6]
+
+    @inline(never)
+    mutating fn bytes(_ b: U8[]) {
+        clear()
+        print("\(b)")
+    }
+
+    @inline(never)
+    mutating fn string(_ b: String) {
+        clear()
+        print("\(b)")
+    }
+
+    @inline(never)
+    mutating fn object(_ b: R) {
+        clear()
+        print("\(b.n)")
+    }
+
+    @inline(never)
+    mutating fn whole(_ b: Out) {
+        clear()
+        print("\(b.bytes) \(b.name) \(b.r.n)")
+    }
+
+    @inline(never)
+    mutating fn list(_ b: Out[]) {
+        clear()
+        print("\(b[0].bytes) \(b[0].name)")
+    }
+
+    @inline(never)
+    mutating fn optional(_ b: Int[]?) {
+        clear()
+        print("\(b ?? [])")
+    }
+
+    @inline(never)
+    mutating fn itself(_ b: End) {
+        clear()
+        print("\(b.name) \(b.own.count)")
+    }
+
+    @inline(never)
+    mutating fn clear() {
+        own = []
+        name = "\(own.count)"
+        r = R(0)
+        o = none
+    }
+}
+
+struct Hold {
+    var ends: End[] = [End(), End()]
+    var more: End[] = [End()]
+}
+
+@inline(never)
+fn local() {
+    var e = [End(), End()]
+    e[1].bytes(e[1].own[0].bytes)
+    e = [End(), End()]
+    e[1].string(e[1].own[0].name)
+    e[0].string(e[0].name)
+    e = [End(), End()]
+    e[1].object(e[1].own[0].r)
+    e[0].object(e[0].r)
+    e = [End(), End()]
+    e[1].whole(e[1].own[0])
+    e[0].list(e[0].own)
+    e = [End(), End()]
+    e[1].optional(e[1].own[0].o)
+    e[0].optional(e[0].o)
+    e = [End(), End()]
+    e[1].itself(e[1])
+    for x in e[0].own {
+        e[0].whole(x)
+    }
+    e = [End(), End()]
+    let t = e[1].own[0]
+    e[1].whole(t)
+    if let o = e[0].o {
+        e[0].optional(o)
+    }
+}
+
+@inline(never)
+fn nested(_ h: inout Hold) {
+    h.ends[1].bytes(h.ends[1].own[0].bytes)
+    h.ends = [End(), End()]
+    h.ends[1].string(h.ends[1].own[0].name)
+    h.ends[0].object(h.ends[0].r)
+    h.ends = [End(), End()]
+    h.ends[1].whole(h.ends[1].own[0])
+    h.ends[0].list(h.ends[0].own)
+    h.more[0].bytes(h.ends[0].own.isEmpty ? [1] : h.ends[0].own[0].bytes)
+    h.ends = [End(), End()]
+    h.ends[1].itself(h.ends[1])
+    if let o = h.ends[0].o {
+        h.ends[0].optional(o)
+    }
+}
+
+fn main() {
+    local()
+    var h = Hold()
+    nested(&h)
+    var own = Hold()
+    own.ends[1].bytes(own.ends[1].own[0].bytes)
+    own.ends[0].string(own.ends[0].name)
+    own.more[0].whole(own.more[0].own[0])
+}
+//=== a-mutating-call-on-an-element-is-given-a-part-of-it-optimised
+//@ source: a-mutating-call-on-an-element-is-given-a-part-of-it
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1

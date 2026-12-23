@@ -80,19 +80,58 @@ struct BenchCommand {
 
     /// '--emit sil' and '--emit asm': what the benchmarks chosen were compiled to, in
     /// place of a run.
-    static var sil: Bool = false
-    static var asm: Bool = false
+    static let silKept: Atomic<Bool> = Atomic(false)
+
+    static var sil: Bool {
+        get { return silKept.load() }
+        set { silKept.store(newValue) }
+    }
+
+    static let asmKept: Atomic<Bool> = Atomic(false)
+
+    static var asm: Bool {
+        get { return asmKept.load() }
+        set { asmKept.store(newValue) }
+    }
 
     /// '--function <name>': what else '--emit' prints, the library's
     /// functions among them (#783), each a SIL name ('Module.Type.method'),
     /// which takes it and its closures and specialisations; one ending in
     /// '*', every function whose name starts with what is before it.
-    static var functions: String[] = []
+    static let functionsKept: Mutex<String[]> = Mutex([])
+
+    static var functions: String[] {
+        get {
+            return functionsKept.withLock { $0 }
+        }
+        set {
+            functionsKept.withLock { $0 = newValue }
+        }
+    }
 
     /// The harness just built, for '--emit'; none for one kept
     /// from before.
-    static var built: HarnessResult? = none
-    static var native: NativeOptions = NativeOptions()
+    static let builtKept: Mutex<HarnessResult?> = Mutex(none)
+
+    static var built: HarnessResult? {
+        get {
+            return builtKept.withLock { $0 }
+        }
+        set {
+            builtKept.withLock { $0 = newValue }
+        }
+    }
+
+    static let nativeKept: Mutex<NativeOptions> = Mutex(NativeOptions())
+
+    static var native: NativeOptions {
+        get {
+            return nativeKept.withLock { $0 }
+        }
+        set {
+            nativeKept.withLock { $0 = newValue }
+        }
+    }
 
     /// What LLVM's loop vectoriser made of the harness's loops, the
     /// library's among them, as 'sable build --vectorize-report' says it;
@@ -388,8 +427,20 @@ struct BenchCommand {
             }
         }
 
+        let steps = BuildSteps.current
+        // The harness checked, lowered, compiled and linked.
+        steps.start()
+        steps.expect(1)
+        let plan = steps.program()
+        plan.add(2)
+        defer {
+            steps.finish()
+        }
+
         let own = program.own
         var result = TestHarness.compile(program.trees, kind: .Bench, documented: { file in own.contains(file) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug || options.vectorizeReport ? program.directory : none, optLevel: options.optLevel, apart: !BenchCommand.keepsHarness, profile: profile)
+        plan.step()
+        plan.step()
         for warning in result.warnings {
             Lines.error(warning)
             Lines.error("")
@@ -419,7 +470,7 @@ struct BenchCommand {
         BenchCommand.native = native
         // '--emit asm' compiles the harness again after the build: a module
         // is compiled once, so it is emitted again (HarnessResult.again).
-        let build = NativeBuild.build(result.emitted!, executable, native)
+        let build = BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
         if !build.succeeded {
             Lines.error(build.setup ? "sable: \(build.output)" : "internal error: the native build failed:")
             if !build.setup {
@@ -463,7 +514,7 @@ struct BenchCommand {
             adding.append("--describe")
             let asked = adding
             let done = try Thread.blockOn {
-                try await Command(executable).arguments(asked).stderr(.Inherit).output()
+                try await Interrupts.endingWithThis(Command(executable), tree: true).arguments(asked).stderr(.Inherit).output()
             }
 
             described = done.output

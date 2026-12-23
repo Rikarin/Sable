@@ -194,3 +194,95 @@ fn aControlIsolatesAndClosesItsBreakers() async {
     control.close()
     expect(await succeed(second).isSuccess)
 }
+
+// A call that ends as the gate says: 1 succeeds, 0 fails, and -1 is
+// cancelled.
+async fn gated(_ pipeline: ResiliencePipeline<Int>, _ gate: Channel<Int>) -> Outcome<Int, any Error> {
+    return await pipeline.executeOutcome {
+        let how = await gate.receive() ?? -1
+        if how == 1 {
+            return 1
+        }
+
+        if how == 0 {
+            throw Broken.Down
+        }
+
+        throw CancellationError()
+    }
+}
+
+@test(arguments: [1, 0, -1])
+fn aTryThatEndsAfterItWasClosedByHandChangesNothing(_ how: Int) async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = await opened(clock, events, control)
+    await clock.advance(by: .seconds(10))
+    let gate = Channel<Int>()
+    let probe = Task.spawn { await gated(pipeline, gate) }
+    await Task.settle()
+    assertEqual(control.state, .HalfOpen)
+    control.close()
+    assertEqual(control.state, .Closed)
+    // Three failures: a fourth call that fails opens it, unless the try
+    // clears them or is one of them.
+    for _ in 0..<3 {
+        expect(await fail(pipeline).error is Broken)
+    }
+
+    await gate.send(how)
+    _ = await probe.value
+    assertEqual(control.state, .Closed)
+    assertEqual(events.text, "CircuitBreaker.OnCircuitOpened 10s, CircuitBreaker.OnCircuitHalfOpened")
+    _ = await fail(pipeline)
+    assertEqual(control.state, .Open)
+}
+
+@test
+fn aTryDoesNotEndTheNextBreaksTry() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = await opened(clock, events, control)
+    await clock.advance(by: .seconds(10))
+    let first = Channel<Int>()
+    let old = Task.spawn { await gated(pipeline, first) }
+    await Task.settle()
+    control.close()
+    for _ in 0..<4 {
+        _ = await fail(pipeline)
+    }
+
+    await clock.advance(by: .seconds(10))
+    let second = Channel<Int>()
+    let probe = Task.spawn { await gated(pipeline, second) }
+    await Task.settle()
+    await first.send(1)
+    _ = await old.value
+    // Half open still, for the second try alone.
+    assertEqual(control.state, .HalfOpen)
+    assertEqual(await succeed(pipeline).error as? CircuitBreakerError, .Open(.zero))
+    await second.send(1)
+    expect(await probe.value.isSuccess)
+    assertEqual(control.state, .Closed)
+}
+
+@test
+fn aCallOfBeforeTheBreakIsNotCountedAfterIt() async {
+    let clock = TestClock()
+    let events = EventLog()
+    let control = CircuitBreakerControl()
+    let pipeline = breaker(clock, events, control)
+    let gate = Channel<Int>()
+    let slow = Task.spawn { await gated(pipeline, gate) }
+    await Task.settle()
+    control.close()
+    for _ in 0..<3 {
+        _ = await fail(pipeline)
+    }
+
+    await gate.send(0)
+    _ = await slow.value
+    assertEqual(control.state, .Closed)
+}

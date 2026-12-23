@@ -18,7 +18,9 @@ final class ConnectionEnlistment: TransactionResource {
     let id: String
 
     init(_ transaction: DataTransaction, _ id: String) {
-        held = Mutex(transaction)
+        // The connection has it too, and leaves it to the ambient transaction
+        // from here on.
+        held = Mutex(unsafe { transaction })
         self.id = id
     }
 
@@ -38,11 +40,20 @@ final class ConnectionEnlistment: TransactionResource {
     }
 
     fn commitSinglePhase() async throws {
+        let transaction = self.transaction
         do {
             try await transaction.commit()
-        } catch let error as DataError {
-            if error.kind == .Connection {
-                throw TransactionError.InDoubt(error)
+        } catch {
+            // Refused before the database was asked (the task cancelled, rows
+            // still being read), it is open, and nothing else ends it.
+            if transaction.isActive {
+                await transaction.rollBackQuietly()
+            }
+
+            if let failure = error as? DataError {
+                if failure.kind == .Connection {
+                    throw TransactionError.InDoubt(failure)
+                }
             }
 
             throw error

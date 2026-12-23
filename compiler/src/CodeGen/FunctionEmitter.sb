@@ -60,6 +60,17 @@ public final class FunctionEmitter {
     /// The instruction after the one being written, in its block, or none after the last.
     var next: SilInstruction? = none
 
+    /// The place in its block of the instruction being written.
+    var at: Int = 0
+
+    /// The block 'takingReleases' was last asked of, and what it has.
+    var takingMade: (block: SilBlock, releases: (place: Int, release: DestroyValueInst)[])? = none
+
+    var onlyPredecessorsMade: OnlyPredecessors? = none
+
+    /// What is found of the function once: writing it changes nothing in it.
+    let facts: StackHeadersFacts
+
     /// Instructions an earlier one has written already, as part of its own.
     var folded: Set<SilInstruction> = Set()
 
@@ -67,6 +78,9 @@ public final class FunctionEmitter {
     /// need (LlvmEmitterInstructions.sb): its 'target-features', with a
     /// build's own.
     var instructionFeatures: Set<String> = Set()
+
+    /// The features it is compiled for, once found ('compiledFor').
+    var compiledForMade: Set<String>? = none
 
     /// Whether it is compiled for SSSE3, once found ('hasSsse3').
     var ssse3Known: Bool? = none
@@ -135,6 +149,7 @@ public final class FunctionEmitter {
         self.emitter = emitter
         builder = LlvmBuilder(emitter.llvm)
         self.function = function
+        facts = StackHeadersFacts(function)
         self.suffix = suffix
         self.copy = copy
         self.entered = entered
@@ -197,7 +212,7 @@ extension FunctionEmitter {
             }
 
             let emitter = self.emitter
-            let made = emitter.debug == none ? StackHeaders.find(function, { emitter.headerReaders }, { emitter.flagLookers }) : .empty
+            let made = emitter.debug == none ? StackHeaders.find(facts, { emitter.facts!.headerReaders }, { emitter.facts!.flagLookers }) : .empty
             headerlessMade = made
             return made
         }
@@ -211,7 +226,7 @@ extension FunctionEmitter {
             }
 
             let emitter = self.emitter
-            let made = emitter.debug == none ? StackHeaders.findArrays(function, { emitter.headerReaders }) : .empty
+            let made = emitter.debug == none ? StackHeaders.findArrays(facts, { emitter.facts!.headerReaders }) : .empty
             frameArraysMade = made
             return made
         }
@@ -267,7 +282,7 @@ extension FunctionEmitter {
                 return made
             }
 
-            let made = emitter.debug == none ? StackHeaders.findBlocks(function, soleBlocks, soleBlockSlots, room: FunctionEmitter.frameBlockRoom) : .empty
+            let made = emitter.debug == none ? StackHeaders.findBlocks(facts, soleBlocks, soleBlockSlots, room: FunctionEmitter.frameBlockRoom) : .empty
             bareBlocksMade = made
             return made
         }
@@ -1664,6 +1679,7 @@ extension FunctionEmitter {
             sole.removeAll()
             let instructions = block.instructions
             for i in 0..<instructions.count {
+                at = i
                 next = i + 1 < instructions.count ? instructions[i + 1] : none
                 if !FunctionEmitter.keepsSole(instructions[i]) {
                     sole.removeAll()
@@ -1848,6 +1864,12 @@ extension FunctionEmitter {
             cold = Inliner.cold(function)
         }
 
+        // One that asks for its instructions is called by what asked, which
+        // is compiled for less (LlvmEmitterGuarded.sb).
+        if !emitter.guarded(function).isEmpty {
+            always = false
+        }
+
         if !instructionFeatures.isEmpty {
             // Those the build or copy is not already compiled for.
             let had = "," + (built ?? "") + ","
@@ -1914,19 +1936,26 @@ extension FunctionEmitter {
                     }
 
                     let shown = FunctionEmitter.shownName(fieldName)
+                    let declared = frame.declaredAt[fieldName] ?? line
+                    if frame.declaredAt[fieldName] != none {
+                        info.declares(function.header, suffix, shown, declared)
+                    }
+
                     // One whose type only metadata knows: its address is in the frame.
                     if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
                         let loaded = builder.atEntry { builder.load(.pointer, builder.advance(given, by: builder.integer(.i64, offset), .i8)) }
-                        declareDynamic(builder.name(given, ".\(offset).debug"), loaded, address.pointee, shown, subprogram, file, line, 0, entryLocation)
+                        declareDynamic(builder.name(given, ".\(offset).debug"), loaded, address.pointee, shown, subprogram, file, declared, 0, entryLocation)
                         continue
                     }
 
                     if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
-                        declarations.append((variable: info.variable(shown, subprogram, file, line, inner), steps: boxedIn(offset)))
+                        declarations.append((variable: info.variable(shown, subprogram, file, declared, inner), steps: boxedIn(offset)))
                     } else {
-                        declarations.append((variable: info.variable(shown, subprogram, file, line, fieldType), steps: field(offset)))
+                        declarations.append((variable: info.variable(shown, subprogram, file, declared, fieldType), steps: field(offset)))
                     }
                 }
+
+                info.describes(frame, of: function.header, suffix)
             } else if i < function.parameterNames.count && SilType.isIndirect(pointee) {
                 // A value whose type only metadata knows, and an inout
                 // parameter of one: given by address either way.
@@ -2511,8 +2540,22 @@ extension FunctionEmitter {
         builder.branch(if: condition, trap, ok)
         builder.start(trap)
         builder.call("sable_trap_at", .void, [builder.named(emitter.trapMessageName(message)), site])
-        builder.unreachable(placed: false)
+        neverBack()
         builder.start(ok)
+    }
+
+    /// After a call that does not come back. In an unoptimised build with
+    /// debug information an instruction follows it, at the call's place, so
+    /// that the address the call would return to has the line: a debugger
+    /// that looks up that address, not the one before it as lldb's own
+    /// backtrace does, else finds the next block's or none (#1173).
+    fn neverBack() {
+        let marked = debug.map { !$0.optimised } ?? false
+        if marked {
+            builder.call("llvm.trap", .void, [])
+        }
+
+        builder.unreachable(placed: marked)
     }
 
     /// Before a call into the runtime that can trap: tells it where the call

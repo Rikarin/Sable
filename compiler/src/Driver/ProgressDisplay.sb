@@ -1,7 +1,7 @@
 module Main
 
-// The progress line 'sable build' and 'sable test' draw while they work
-// (#711): Sable.CommandLine's ProgressBar on standard error, where it is a
+// The progress line 'sable build' (BuildSteps.sb) and 'sable test' draw while
+// they work (#711): Sable.CommandLine's ProgressBar on standard error, where it is a
 // terminal and nothing asks for plain output. Elsewhere none is made, and
 // what is written is exactly what it was without it, so that every
 // tests/compiler case, which reads the compiler through a pipe, sees the
@@ -27,6 +27,12 @@ struct ProgressDisplay {
 
         return (Environment.variable("NO_COLOR") ?? "").isEmpty
     }
+
+    /// Whether this command draws bars (`wanted`, on a terminal).
+    static var draws: Bool => ProgressDisplay.wanted(.current) && ProgressTarget.standardError().isDrawn
+
+    /// Whether one is drawn now.
+    static var isShown: Bool => ProgressDisplay.shown.withLock { $0 != none }
 
     /// A bar of so many steps, drawn from now on, below what is written to
     /// standard error after; none where none is drawn (`wanted`), or one is
@@ -74,98 +80,6 @@ struct ProgressDisplay {
     }
 }
 
-/// The line 'sable build' draws while its units compile: each unit a step
-/// once its clang is done, the binding of the program one before them; the
-/// unit being lowered and how many clangs run, after the counts. Where
-/// messages are JSON, each step is an object instead (#1176):
-/// '{"type":"progress","what":"build","done":n,"total":m,"unit":...}'.
-@immutable
-final class BuildProgress {
-    let bar: ProgressBar?
-    let total: Int
-    let done: Atomic<Int>
-    let lowering: Mutex<String>
-    let running: Atomic<Int>
-
-    init(_ bar: ProgressBar?, total: Int) {
-        self.bar = bar
-        self.total = total
-        done = Atomic(0)
-        lowering = Mutex("checking")
-        running = Atomic(0)
-    }
-
-    /// The line for a build of so many units, where one is drawn, or the
-    /// objects where messages are JSON.
-    static fn start(units: Int) -> BuildProgress? {
-        if GlobalOptions.current.messageFormat == "json" {
-            let progress = BuildProgress(none, total: units + 1)
-            progress.say(0)
-            return progress
-        }
-
-        guard let bar = ProgressDisplay.start(total: units + 1, label: "Building", message: "checking") else {
-            return none
-        }
-
-        return BuildProgress(bar, total: units + 1)
-    }
-
-    /// The program bound and checked.
-    fn checked() {
-        step()
-    }
-
-    /// A unit's lowering begun.
-    fn lowers(_ unit: String) {
-        lowering.withLock { $0 = unit }
-        refresh()
-    }
-
-    /// A unit's clang begun.
-    fn clangStarted() {
-        running.add(1)
-        refresh()
-    }
-
-    /// A unit's clang ended: a step done.
-    fn clangEnded() {
-        running.subtract(1)
-        step()
-        refresh()
-    }
-
-    fn step() {
-        let now = done.add(1) + 1
-        if let drawn = bar {
-            drawn.advance()
-        } else {
-            say(now)
-        }
-    }
-
-    fn refresh() {
-        guard let drawn = bar else {
-            return
-        }
-
-        let unit = lowering.withLock { $0 }
-        let clangs = running.load()
-        drawn.setMessage(clangs == 0 ? unit : "\(unit), clang \(clangs)")
-    }
-
-    /// The object of a step.
-    fn say(_ count: Int) {
-        let json = JsonLine()
-        json.string("type", "progress")
-        json.string("what", "build")
-        json.number("done", count)
-        json.number("total", total)
-        json.string("unit", lowering.withLock { $0 })
-        Lines.out(json.build())
-    }
-}
-
 /// The line 'sable test' draws while its tests run: a step a test ended,
 /// and how many passed, failed and were skipped after the counts. A
 /// failure's report is printed above it as the test ends, not only at the
@@ -186,6 +100,7 @@ final class TestProgress {
 
     /// The line for a run of so many tests, where one is drawn.
     static fn start(_ count: Int) -> TestProgress? {
+        BuildSteps.current.finish()
         guard let bar = ProgressDisplay.start(total: count, label: "Testing") else {
             return none
         }

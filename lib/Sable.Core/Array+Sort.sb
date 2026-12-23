@@ -22,6 +22,10 @@ module Sable.Core
 // no input takes O(n^2). It allocates nothing. 'selectNth' and
 // 'partialSort' are its partition again.
 //
+// A comparison that is no strict weak order, answering at random say, gives
+// no order but always a permutation of the elements: each loop here is
+// bounded by its own indices, never by what a comparison said before.
+//
 // A comparison may throw, and then so does the sort, leaving the array with
 // the elements in no particular order — a stable sort's merge may leave
 // some of them twice, and others not at all.
@@ -50,6 +54,11 @@ extension<Element> Element[:] {
     /// n - 1 comparisons; O(n log n) comparisons at most, fewer for few
     /// distinct values, and a scratch array of half the count (Rust's
     /// sort_by, a driftsort; Swift's sort(by:)).
+    ///
+    /// The closure must be a strict weak order: false for an element and
+    /// itself, never true both ways round, and the same each time it is
+    /// asked, so '<' and not '<='. With one that is not, the elements are
+    /// all still there, each once, in no particular order.
     ///
     /// ```sable
     /// var words: String[] = ["pear", "fig", "banana"]
@@ -145,6 +154,11 @@ extension<Element> Element[:] {
     /// comparisons at most, linear for an array in order or in the
     /// opposite order and for few distinct values, and no allocation
     /// (Rust's sort_unstable_by; .NET's Sort is an introsort).
+    ///
+    /// The closure must be a strict weak order: false for an element and
+    /// itself, never true both ways round, and the same each time it is
+    /// asked, so '<' and not '<='. With one that is not, the elements are
+    /// all still there, each once, in no particular order.
     ///
     /// ```sable
     /// var xs: Int[] = [5, 1, 4, 2, 3]
@@ -563,7 +577,11 @@ extension<Element> Element[:] {
     // starts. One pass counts them; the second moves the larger side
     // along the array and the smaller to the scratch array, which then
     // comes back, writing each element to both and stepping one of the
-    // two without a branch on the comparison.
+    // two without a branch on the comparison. Once the smaller side has as
+    // many as were counted, the rest are the larger's and are not asked
+    // about: the inner loop goes on for as many elements as the side still
+    // lacks, and so tests one thing a turn. Where a closure that answers
+    // otherwise the second time gives it fewer, it is as many as it got.
     mutating fn stablePartition(_ low: Int, _ high: Int, _ pivot: Element, _ scratch: inout Element[:], by before: (Element, Element) throws -> Bool) rethrows -> Int {
         var count = 0
         var k = low
@@ -580,23 +598,38 @@ extension<Element> Element[:] {
             var write = high - 1
             var kept = count
             var read = high - 1
+            while read >= low && kept > 0 {
+                let stop = read - kept < low ? low - 1 : read - kept
+                while read > stop {
+                    let value = self[read]
+                    let below = try before(value, pivot)
+                    scratch[kept] = value
+                    self[write] = value
+                    let step = below ? 1 : 0
+                    kept = kept - step
+                    write = write - 1 + step
+                    read = read - 1
+                }
+            }
+
             while read >= low {
-                let value = self[read]
-                let below = try before(value, pivot)
-                scratch[kept] = value
-                self[write] = value
-                let step = below ? 1 : 0
-                kept = kept - step
-                write = write - 1 + step
+                self[write] = self[read]
+                write = write - 1
                 read = read - 1
             }
 
-            self[low..<low + count] = scratch[1..<count + 1]
-        } else {
-            var write = low
-            var kept = 0
-            var read = low
-            while read < high {
+            let start = write + 1
+            self[low..<start] = scratch[kept + 1..<count + 1]
+            return start
+        }
+
+        let others = high - low - count
+        var write = low
+        var kept = 0
+        var read = low
+        while read < high && kept < others {
+            let stop = high - read < others - kept ? high : read + others - kept
+            while read < stop {
                 let value = self[read]
                 let below = try before(value, pivot)
                 self[write] = value
@@ -606,11 +639,16 @@ extension<Element> Element[:] {
                 kept = kept + 1 - step
                 read = read + 1
             }
-
-            self[write..<high] = scratch[0..<high - write]
         }
 
-        return low + count
+        while read < high {
+            self[write] = self[read]
+            write = write + 1
+            read = read + 1
+        }
+
+        self[write..<high] = scratch[0..<kept]
+        return write
     }
 
     // As 'stablePartition', with the elements the pivot does not go before
@@ -631,23 +669,38 @@ extension<Element> Element[:] {
             var write = high - 1
             var kept = count
             var read = high - 1
+            while read >= low && kept > 0 {
+                let stop = read - kept < low ? low - 1 : read - kept
+                while read > stop {
+                    let value = self[read]
+                    let notAfter = !(try before(pivot, value))
+                    scratch[kept] = value
+                    self[write] = value
+                    let step = notAfter ? 1 : 0
+                    kept = kept - step
+                    write = write - 1 + step
+                    read = read - 1
+                }
+            }
+
             while read >= low {
-                let value = self[read]
-                let notAfter = !(try before(pivot, value))
-                scratch[kept] = value
-                self[write] = value
-                let step = notAfter ? 1 : 0
-                kept = kept - step
-                write = write - 1 + step
+                self[write] = self[read]
+                write = write - 1
                 read = read - 1
             }
 
-            self[low..<low + count] = scratch[1..<count + 1]
-        } else {
-            var write = low
-            var kept = 0
-            var read = low
-            while read < high {
+            let start = write + 1
+            self[low..<start] = scratch[kept + 1..<count + 1]
+            return start
+        }
+
+        let others = high - low - count
+        var write = low
+        var kept = 0
+        var read = low
+        while read < high && kept < others {
+            let stop = high - read < others - kept ? high : read + others - kept
+            while read < stop {
                 let value = self[read]
                 let notAfter = !(try before(pivot, value))
                 self[write] = value
@@ -657,11 +710,16 @@ extension<Element> Element[:] {
                 kept = kept + 1 - step
                 read = read + 1
             }
-
-            self[write..<high] = scratch[0..<high - write]
         }
 
-        return low + count
+        while read < high {
+            self[write] = self[read]
+            write = write + 1
+            read = read + 1
+        }
+
+        self[write..<high] = scratch[0..<kept]
+        return write
     }
 
     // [low, high) by a merge sort, for a part whose keys are mostly

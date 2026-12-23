@@ -36,10 +36,22 @@ struct Issuer {
     let key: EcdsaPrivateKey<P256>
 }
 
+// A subject as WebAuthn Level 3 §8.2.1 has an attestation certificate's.
+fn vendor(_ name: String, country: String? = "AA", organization: String? = "Example", unit: String? = "Authenticator Attestation") -> DistinguishedName {
+    var parts: NameAttribute[] = []
+    for (type, text) in [(ObjectIdentifier.countryName, country), (.organizationName, organization), (.organizationalUnitName, unit), (.commonName, name)] {
+        if let text, !text.isEmpty {
+            parts.append(NameAttribute(type, text))
+        }
+    }
+
+    return DistinguishedName(parts)
+}
+
 // A certificate in its time at `start`, of the key, by the issuer or by
-// itself.
-fn issued(_ name: String, _ key: EcdsaPrivateKey<P256>, by issuer: Issuer? = none, isAuthority: Bool = false, from: Int = -1, to: Int = 10) -> Certificate {
-    var builder = CertificateBuilder(subject: DistinguishedName(commonName: name), isAuthority: isAuthority)
+// itself; an authenticators' batch's, or of a common name alone.
+fn issued(_ name: String, _ key: EcdsaPrivateKey<P256>, by issuer: Issuer? = none, isAuthority: Bool = false, isBatch: Bool = false, from: Int = -1, to: Int = 10) -> Certificate {
+    var builder = CertificateBuilder(subject: isBatch ? vendor(name) : DistinguishedName(commonName: name), isAuthority: isAuthority)
     builder.notBefore = start.adding(.days(from))
     builder.notAfter = start.adding(.days(to))
     if let issuer {
@@ -267,13 +279,11 @@ fn aPackedAttestationIsHeldToItsAuthenticatorsStatement() {
     let data = attestedData(p256Key(credential))
     let root = authority("Attestation Root")
     let attesting = EcdsaPrivateKey<P256>.generate()
-    let leaf = issued("Batch", attesting, by: root)
+    let leaf = issued("Batch", attesting, by: root, isBatch: true)
     let full = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: leaf.der)])]
     let own = [algorithm(-7), signature(credential.sign(signedData(data)).der)]
     assertEqual(heldTo(statement(["basic_full"], [root.certificate]), "packed", data, full), "accepted")
     assertEqual(heldTo(statement(["basic_surrogate"], []), "packed", data, own), "accepted")
-    // No attestation asks nothing of the metadata.
-    assertEqual(heldTo(AuthenticatorMetadata(), "none", data, []), "accepted")
     // The statement must name the authenticator, trust it, and list its type.
     assertEqual(heldTo(AuthenticatorMetadata(), "packed", data, full), "no metadata statement names the authenticator")
     assertEqual(heldTo(statement(["basic_full"], [root.certificate], statuses: ["FIDO_CERTIFIED", "USER_VERIFICATION_BYPASS"]), "packed", data, full), "the authenticator's metadata reports USER_VERIFICATION_BYPASS")
@@ -284,12 +294,50 @@ fn aPackedAttestationIsHeldToItsAuthenticatorsStatement() {
     let rooted = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: leaf.der), .Bytes(value: root.certificate.der)])]
     assertEqual(heldTo(statement(["basic_full"], [root.certificate]), "packed", data, rooted), "the attestation's certificates include a root")
     // A batch certificate that is itself the statement's root, in its time.
-    let anchor = issued("Batch Anchor", attesting)
+    let anchor = issued("Batch Anchor", attesting, isBatch: true)
     let anchored = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: anchor.der)])]
     assertEqual(heldTo(statement(["basic_full"], [anchor]), "packed", data, anchored), "accepted")
-    let expired = issued("Batch Anchor", attesting, from: -10, to: -1)
+    let expired = issued("Batch Anchor", attesting, isBatch: true, from: -10, to: -1)
     let late = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: expired.der)])]
     assertEqual(heldTo(statement(["basic_full"], [expired]), "packed", data, late), "the attestation certificate is not of this time")
+}
+
+// WebAuthn Level 3 §7.1: "verify that attestation statement format "none" is
+// acceptable under Relying Party policy". A site that asks what
+// authenticators are is told by none of them that way, a revoked one's.
+@test
+fn aPasskeyOfNoAttestationIsRefusedUnlessItIsNotRequired() throws {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let data = attestedData(p256Key(credential))
+    let trusted = statement(["basic_surrogate"], [])
+    let revoked = statement(["basic_surrogate"], [], statuses: ["REVOKED"])
+    let own = [algorithm(-7), signature(credential.sign(signedData(data)).der)]
+    assertEqual(heldTo(trusted, "none", data, []), "the credential has no attestation")
+    assertEqual(heldTo(AuthenticatorMetadata(), "none", data, []), "the credential has no attestation")
+    let register = { (party: RelyingParty, format: String, entries: CborEntry[]) in
+        let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject(format, data, .Map(entries: entries)))
+        return rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) }
+    }
+
+    var party = site()
+    party.requiresAttestation = false
+    party.metadata = trusted
+    assertEqual(register(party, "none", []), "accepted")
+    // What is attested is held to the metadata all the same, and one that
+    // says it is of a revoked model is believed that far.
+    party.metadata = AuthenticatorMetadata()
+    assertEqual(register(party, "packed", own), "no metadata statement names the authenticator")
+    party.metadata = revoked
+    assertEqual(register(party, "packed", own), "the authenticator's metadata reports REVOKED")
+    assertEqual(register(party, "none", []), "the authenticator's metadata reports REVOKED")
+    // By the roots, too.
+    party.metadata = none
+    party.attestationRoots = TrustStore([])
+    assertEqual(register(party, "none", []), "accepted")
+    assertEqual(register(party, "packed", own), "accepted")
+    party.requiresAttestation = true
+    assertEqual(register(party, "none", []), "the credential has no attestation")
+    assertEqual(register(party, "packed", own), "the credential's attestation is its own")
 }
 
 @test

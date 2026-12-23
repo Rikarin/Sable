@@ -8,7 +8,7 @@
 # quinn). The runner's logs, qlogs, pcaps and results are uploaded; the
 # summary is a table of them (tools/conformance/quic/results.py), and a case
 # asked for that did not pass for a pair, unsupported (127) included, fails
-# the run. On request only (gh workflow run quic-interop.yml --ref <branch>,
+# the run, but for those results.py says why the peer cannot pass. On request only (gh workflow run quic-interop.yml --ref <branch>,
 # `-f cases=handshake,retry -f peers=quinn` to narrow it): it runs others'
 # images from Docker Hub, and their latest, so it is neither a pull
 # request's check nor a nightly one.
@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       cases:
-        description: The runner's test cases, comma-separated; each must pass both ways with each peer
+        description: The runner's test cases, comma-separated; each must pass both ways with each peer, but where results.py explains why not
         required: false
         default: handshake,transfer,retry,resumption,zerortt,chacha20,multiplexing,connectionmigration
       peers:
@@ -111,22 +111,36 @@ jobs:
             docker pull -q "$image"
           done
 
-      # Each way its own log directory and results; the runner's exit status
-      # (the number of failed cases) is not the verdict, the results are:
-      # a pair it skipped has none. -n: no case of a peer that failed with
-      # every other is marked unsupported in its place.
+      # Each case of each pair is a run of the runner of its own, with its
+      # own log directory and results, once what the one before left is gone:
+      # a case that ran out of its time leaves the simulator's container up,
+      # and those after it went through that and failed too (#1193). The
+      # runner's exit status (the number of failed cases) is not the
+      # verdict, the results are: a pair it skipped has none. -n: no case of
+      # a peer that failed with every other is marked unsupported in its
+      # place.
       - name: Sable's server, the peers' clients
         working-directory: ${{ runner.temp }}/quic-interop-runner
         run: |
-          python run.py -d -s sable -c "$PEERS" -t "$CASES" -n "sable,$PEERS" \
-            -l logs/sable-server -j sable-server.json 2>&1 | tee sable-server.txt || true
+          for peer in ${PEERS//,/ }; do
+            for case in ${CASES//,/ }; do
+              docker rm -f sim client server > /dev/null 2>&1 || true
+              python run.py -d -s sable -c "$peer" -t "$case" -n "sable,$peer" \
+                -l "logs/sable-server-$peer-$case" -j "sable-server-$peer-$case.json" 2>&1 | tee -a sable-server.txt || true
+            done
+          done
 
       - name: The peers' servers, Sable's client
         if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}/quic-interop-runner
         run: |
-          python run.py -d -s "$PEERS" -c sable -t "$CASES" -n "sable,$PEERS" \
-            -l logs/sable-client -j sable-client.json 2>&1 | tee sable-client.txt || true
+          for peer in ${PEERS//,/ }; do
+            for case in ${CASES//,/ }; do
+              docker rm -f sim client server > /dev/null 2>&1 || true
+              python run.py -d -s "$peer" -c sable -t "$case" -n "sable,$peer" \
+                -l "logs/sable-client-$peer-$case" -j "sable-client-$peer-$case.json" 2>&1 | tee -a sable-client.txt || true
+            done
+          done
 
       - name: Keep the logs
         if: ${{ !cancelled() }}
@@ -147,5 +161,5 @@ jobs:
             echo "### Sable against $PEERS (quic-interop-runner ${RUNNER_COMMIT:0:12})"
             echo
             python3 -I tools/conformance/quic/results.py --cases "$CASES" --peers "$PEERS" \
-              "$RUNNER/sable-server.json" "$RUNNER/sable-client.json"
+              "$RUNNER"/sable-*.json
           } | tee -a "$GITHUB_STEP_SUMMARY"

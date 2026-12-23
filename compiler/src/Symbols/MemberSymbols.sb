@@ -168,6 +168,11 @@ public final class FunctionSymbol: Symbol {
     /// the member's self; any other holds a copy of it.
     public var isContainedClosure: Bool = false
 
+    /// True for a closure that another task or thread may run, as one given
+    /// to a '@Sendable' parameter is, and an 'async let''s: its code runs on
+    /// no actor, wherever it is written.
+    public var isTaskBody: Bool = false
+
     /// '@polymorphic' (docs/03 §3.4): compiled once, each type parameter a
     /// box with its witness table.
     public var isPolymorphic: Bool = false
@@ -176,6 +181,10 @@ public final class FunctionSymbol: Symbol {
 
     /// 'final': no subclass may override it.
     public var isFinal: Bool = false
+
+    /// 'required init': one each subclass has too, so that a class known only
+    /// by its superclass, or by a protocol, is made with it.
+    public var isRequired: Bool = false
 
     /// 'const fn': it may run in the compiler.
     public var isConst: Bool = false
@@ -203,10 +212,56 @@ public final class FunctionSymbol: Symbol {
     /// The 'where C.Item: P' requirements on associated types.
     public var conformanceRequirements: ConformanceRequirement[] = []
 
+    /// Its class's 'dynamicSelf' where its result is, or holds, Self: its body
+    /// is then compiled for each class it is called on. None otherwise.
+    public var dynamicSelf: TypeParameterSymbol? {
+        get {
+            var container = containingSymbol
+            if functionKind == .Accessor {
+                container = container?.containingSymbol
+            }
+
+            let owner = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol
+            guard let own = owner?.dynamicSelf, functionKind != .Initializer, TypeSubstitution.mentions(returnType, own) else {
+                return none
+            }
+
+            return own
+        }
+    }
+
     /// An operator with type parameters of its own, or with requirements of
     /// its own on its type's: chosen and called as a generic function is
     /// (BinderGenericOperators.sb).
-    var isGenericOperator: Bool => functionKind == .Operator && (!typeParameters.isEmpty || !conformanceRequirements.isEmpty || !sameTypeRequirements.isEmpty)
+    var isGenericOperator: Bool => functionKind == .Operator && (declaresGeneric || takesProtocolsTypes)
+
+    var declaresGeneric: Bool => !typeParameters.isEmpty || !conformanceRequirements.isEmpty || !sameTypeRequirements.isEmpty
+
+    /// Whether it is a protocol's operator that takes or gives a type the
+    /// protocol leaves open, one of its type parameters or associated types:
+    /// 'operator * (a: Self, b: T) -> Int' of a 'Scales<T>', which a call
+    /// settles by the conformance, as it settles a generic function's
+    /// (#1699).
+    var takesProtocolsTypes: Bool {
+        get {
+            if let known = takesProtocolsTypesKnown {
+                return known
+            }
+
+            var answer = false
+            let owner = (containingSymbol as? ExtensionSymbol)?.extendedType ?? containingSymbol as? NamedTypeSymbol
+            if let proto = owner?.originalDefinition, proto.typeKind == .Protocol {
+                var open = AssociatedTypes.all(proto)
+                open.append(contentsOf: proto.typeParameters)
+                answer = !open.isEmpty && (Binder.mentionsOwn(returnType, open) || parameters.contains(where: { Binder.mentionsOwn($0.type, open) }))
+            }
+
+            takesProtocolsTypesKnown = answer
+            return answer
+        }
+    }
+
+    var takesProtocolsTypesKnown: Bool? = none
 
     /// Types and aliases declared inside the body, visible from anywhere in
     /// it, whose members may name the function's 'some P' result:
@@ -428,6 +483,10 @@ public final class FunctionSymbol: Symbol {
         }
     }
 
+    /// Its name as its declaration writes it: 'render', or 'Drawable.render'
+    /// for an explicit implementation.
+    public var writtenName: String => explicitProtocol.map { "\($0.toDisplayString()).\(name)" } ?? name
+
     public var returnType: TypeSymbol {
         get {
             if let known = returnTypeKnown {
@@ -514,6 +573,54 @@ public final class FunctionSymbol: Symbol {
         return opaqueTypeParameters.first(where: { $0.opaqueParameter.map({ opaque.equals($0) }) ?? false })
     }
 
+    /// This function's own type parameters, each with the one of another's
+    /// that it stands for where one meets the other: 'fn f<T: P>(_ x: T)'
+    /// and 'fn f(_ x: some P)' are written two ways and are one signature
+    /// (#1665). Those of a 'some P' parameter, of either, are told by the
+    /// parameter they are the type of; the others by their order. None where
+    /// they do not answer to each other.
+    public fn paired(with other: FunctionSymbol) -> (mine: TypeParameterSymbol, theirs: TypeParameterSymbol)[]? {
+        let mine = ownTypeParameters
+        let theirs = other.ownTypeParameters
+        if mine.count != theirs.count || parameters.count != other.parameters.count {
+            return none
+        }
+
+        var pairs: (mine: TypeParameterSymbol, theirs: TypeParameterSymbol)[] = []
+        for i in 0..<parameters.count where parameters[i].type is OpaqueTypeSymbol || other.parameters[i].type is OpaqueTypeSymbol {
+            guard let own = ownParameter(typing: parameters[i]), let answering = other.ownParameter(typing: other.parameters[i]),
+                !pairs.contains(where: { $0.mine === own || $0.theirs === answering }) else {
+                return none
+            }
+
+            pairs.append((mine: own, theirs: answering))
+        }
+
+        let left = mine.filter { parameter in
+            !pairs.contains(where: { $0.mine === parameter })
+        }
+
+        let answers = theirs.filter { parameter in
+            !pairs.contains(where: { $0.theirs === parameter })
+        }
+
+        for i in 0..<left.count {
+            pairs.append((mine: left[i], theirs: answers[i]))
+        }
+
+        return pairs
+    }
+
+    /// The type parameter of this function's own that a parameter's type is,
+    /// a 'some P' as the one that stands for it.
+    fn ownParameter(typing parameter: ParameterSymbol) -> TypeParameterSymbol? {
+        if let opaque = parameter.type as? OpaqueTypeSymbol {
+            return standing(for: opaque)
+        }
+
+        return typeParameters.first(where: { $0.equals(parameter.type) })
+    }
+
     /// A type of this function's, its type or its result's hidden type,
     /// with each 'some P' parameter's type as what 'substitution' gives the
     /// type parameter standing for it, where it gives one: '(some P) ->
@@ -547,6 +654,11 @@ public final class ParameterSymbol: TypedSymbol {
     public let label: String?
 
     public let ordinal: Int
+
+    /// What a call labels its argument: '_' for one it does not. A
+    /// subscript's index has only the label it declares, 'subscript(at
+    /// index: Int)'.
+    public var passedLabel: String => label ?? ((container as? FunctionSymbol)?.functionKind == .Subscript ? "_" : parameterName)
 
     public var hasDefaultValue: Bool = false
     public var isVariadic: Bool = false
@@ -642,6 +754,10 @@ public final class FieldSymbol: TypedSymbol {
     /// '@immortal static let'.
     public var isImmortal: Bool = false
 
+    /// 'unsafe var': a global or a static whose uses, in 'unsafe', vouch
+    /// that no two tasks change it at once.
+    public var isUnsafe: Bool = false
+
     /// 'override var'.
     public var isOverride: Bool = false
 
@@ -670,6 +786,10 @@ public final class FieldSymbol: TypedSymbol {
     /// empties both as the compilation goes.
     // sable:allow reference_cycle
     public var backingField: FieldSymbol? = none
+
+    /// 'const var': a computed property the compiler may read, as it may
+    /// call a 'const fn'.
+    public var isConst: Bool = false
 
     /// The concrete type a computed property's 'some P' hides.
     public var hiddenType: TypeSymbol? = none
@@ -803,7 +923,26 @@ public final class EnumCaseSymbol: Symbol {
     public var hasExplicitValue: Bool = false
 
     /// The integer the case is: the one it writes, or the one it follows on to.
-    public var rawValue: I64 = 0
+    public var rawValue: I64 {
+        get {
+            if let give = pendingValue {
+                give()
+            }
+
+            return value
+        }
+        set {
+            pendingValue = none
+            value = newValue
+        }
+    }
+
+    var value: I64 = 0
+
+    /// What gives the enum's cases their values, as the integer type they
+    /// are to fit may not be bound yet; none once it has run
+    /// (Compilation.giveCaseValues).
+    var pendingValue: (() -> Void)? = none
 
     public init(_ name: String, _ container: NamedTypeSymbol, _ declaration: SyntaxNode?) {
         caseName = name
@@ -852,6 +991,10 @@ public final class LocalSymbol: TypedSymbol {
     /// A reference that may be written through: one a local was given from
     /// '&x', a 'mutating' member's result, or a region's allocation.
     public var isWritableReference: Bool = false
+
+    /// The 'self' of the member around it under the closure's own name:
+    /// '[weak self]', and what 'guard let self' makes of that.
+    public var isSelf: Bool = false
 
     /// The concrete type a 'let s: some P = …' hides.
     public var hiddenType: TypeSymbol? = none

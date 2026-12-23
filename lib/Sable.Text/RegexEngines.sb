@@ -1,0 +1,283 @@
+module Sable.Text
+
+/// What one thread searches a text with for a regex: its engines, made when
+/// first needed, and what they write as they go. The pattern itself, compiled,
+/// is the regex's: every thread's engines read the same.
+final class RegexEngines {
+    let root: RegexNode
+    let classes: RegexCharClass[]
+    let program: RegexProgram
+    let names: String[]
+    let backtracking: Bool
+
+    // Every match starts at the start of the text.
+    let anchoredStart: Bool
+
+    // What every match starts with, exactly; and whether it is the whole pattern.
+    let leading: String
+    let literal: Bool
+
+    // The character every match has in it, with what comes before it.
+    let inner: RegexInner?
+
+    var forwardEngine: RegexDfa? = none
+    var reverseEngine: RegexDfa? = none
+    var pikeEngine: RegexPikeVM? = none
+    var backtrackEngine: RegexBacktracker? = none
+    var wholeEngine: RegexPikeVM? = none
+    var wholeBacktracker: RegexBacktracker? = none
+    var slots: Int[]
+    let budget: RegexBudget
+
+    init(_ program: RegexProgram, _ root: RegexNode, _ options: RegexOptions, _ stepLimit: Int?) {
+        self.root = root
+        self.program = program
+        classes = program.classes
+        names = program.names
+        budget = RegexBudget(stepLimit ?? 9223372036854775807)
+        backtracking = options.contains(.Backtracking)
+        anchoredStart = anchoredAtStart(root)
+        var codes: Int[] = []
+        literal = literalPrefix(root, into: &codes) && program.groupCount == 0 && !codes.isEmpty
+        leading = stringOfScalars(codes)
+        inner = codes.isEmpty && !anchoredStart && !backtracking ? innerLiteral(root, classes: program.classes, names: program.names) : none
+        slots = filled(-1, program.slotCount)
+    }
+
+    /// The bytes a match can start with; none where every one can. Not for the
+    /// backtracking engine, whose programs RegexStarts does not read whole.
+    fn firstBytes() -> RegexStarts? {
+        if backtracking {
+            return none
+        }
+
+        let starts = RegexStarts(program)
+        return starts.useful ? starts : none
+    }
+
+    // ---- Searching -----------------------------------------------------------
+
+    /// Whether there is a match in the text from 'start' to 'end'.
+    fn isMatch(_ text: String, _ start: Int, _ end: Int) -> Bool {
+        if literal || backtracking {
+            return find(text, start, end, start, anchored: false) != none
+        }
+
+        if anchoredStart {
+            return forward().findEnd(text, start, end, start, anchored: true, earliest: true, leading: "") >= 0
+        }
+
+        let (tried, triedEnd) = forward().findByStarts(text, start, end, start, leading, inner, earliest: true)
+        if triedEnd >= 0 || tried < 0 {
+            return triedEnd >= 0
+        }
+
+        return forward().findEnd(text, start, end, tried, anchored: false, earliest: true, leading: leading) >= 0
+    }
+
+    /// The match of all of the text from 'start' to 'end', with its groups.
+    fn wholeMatch(_ text: String, _ start: Int, _ end: Int) -> RegexCaptures? {
+        var found = filled(-1, program.slotCount)
+        if backtracking {
+            if wholeBacktracker == none {
+                wholeBacktracker = RegexBacktracker(program, budget)
+            }
+
+            if !wholeBacktracker!.search(text, start, end, start, anchored: true, requiredEnd: end, leading: "", &found) {
+                return none
+            }
+        } else {
+            if wholeEngine == none {
+                let whole = RegexNode.Concat(items: [.Look(kind: lookStartText), root, .Look(kind: lookEndText)])
+                wholeEngine = RegexPikeVM(try! RegexProgram.compile(whole, classes: classes, groupCount: program.groupCount, names: names, reverse: false))
+            }
+
+            if !wholeEngine!.search(text, start, end, start, anchored: true, &found) {
+                return none
+            }
+        }
+
+        return RegexCaptures(base: text, slots: found, names: names, searchStart: start, searchEnd: end)
+    }
+
+    /// Where the last match that ends at 'at' starts, in the text from 'low' to
+    /// 'high'.
+    fn matchStart(_ text: String, _ low: Int, _ high: Int, _ at: Int) -> String.Index? {
+        if literal {
+            let from = at - leading.utf8Count
+            if from >= low && text.hasUtf8(from: from, to: at, equalTo: leading) {
+                return String.Index(utf8Offset: from)
+            }
+
+            return none
+        }
+
+        if backtracking {
+            var from = low
+            while from <= at {
+                if backtracker().search(text, low, high, from, anchored: true, requiredEnd: at, leading: "", &slots) {
+                    return String.Index(utf8Offset: from)
+                }
+
+                if from == at || budget.exceeded {
+                    break
+                }
+
+                from += scalarAt(text, from) >> 21
+            }
+
+            return none
+        }
+
+        let from = reverse().findStart(text, low, high, at, limit: low)
+        return from < 0 ? none : String.Index(utf8Offset: from)
+    }
+
+    // ---- The engines -----------------------------------------------------------
+
+    fn forward() -> RegexDfa {
+        if let engine = forwardEngine {
+            return engine
+        }
+
+        let engine = RegexDfa(program, longest: false)
+        forwardEngine = engine
+        return engine
+    }
+
+    fn reverse() -> RegexDfa {
+        if let engine = reverseEngine {
+            return engine
+        }
+
+        let reversed = try! RegexProgram.compile(root, classes: classes, groupCount: program.groupCount, names: names, reverse: true)
+        let engine = RegexDfa(reversed, longest: true)
+        reverseEngine = engine
+        return engine
+    }
+
+    fn pike() -> RegexPikeVM {
+        if let engine = pikeEngine {
+            return engine
+        }
+
+        let engine = RegexPikeVM(program)
+        pikeEngine = engine
+        return engine
+    }
+
+    fn backtracker() -> RegexBacktracker {
+        if let engine = backtrackEngine {
+            return engine
+        }
+
+        let engine = RegexBacktracker(program, budget)
+        backtrackEngine = engine
+        return engine
+    }
+
+    /// The leftmost-first match in the text from 'start' to 'end' that
+    /// starts at or after 'from' — at 'from', when anchored: its start
+    /// and end offsets.
+    fn find(_ text: String, _ start: Int, _ end: Int, _ from: Int, anchored: Bool) -> (Int, Int)? {
+        if from > end {
+            return none
+        }
+
+        var anchoredHere = anchored
+        if anchoredStart {
+            if from > start {
+                return none
+            }
+
+            anchoredHere = true
+        }
+
+        if literal {
+            let length = leading.utf8Count
+            if anchoredHere {
+                if from + length <= end && text.hasUtf8(from: from, to: from + length, equalTo: leading) {
+                    return (from, from + length)
+                }
+
+                return none
+            }
+
+            let at = Runtime.findUtf8(text, from, end, leading, 0, length)
+            return at < 0 ? none : (at, at + length)
+        }
+
+        if backtracking {
+            if backtracker().search(text, start, end, from, anchored: anchoredHere, requiredEnd: -1, leading: leading, &slots) {
+                return (slots[0], slots[1])
+            }
+
+            return none
+        }
+
+        if anchoredHere {
+            let matchEnd = forward().findEnd(text, start, end, from, anchored: true, earliest: false, leading: "")
+            return matchEnd < 0 ? none : (from, matchEnd)
+        }
+
+        let (tried, triedEnd) = forward().findByStarts(text, start, end, from, leading, inner)
+        if triedEnd >= 0 {
+            return (tried, triedEnd)
+        }
+
+        if tried < 0 {
+            return none
+        }
+
+        let matchEnd = forward().findEnd(text, start, end, tried, anchored: false, earliest: false, leading: leading)
+        if matchEnd < 0 {
+            return none
+        }
+
+        return (reverse().findStart(text, start, end, matchEnd, limit: tried), matchEnd)
+    }
+
+    /// The match's groups, found by matching again from its start.
+    fn capturesOf(_ text: String, _ start: Int, _ end: Int, _ span: (Int, Int)) -> RegexCaptures {
+        var found = filled(-1, program.slotCount)
+        if program.groupCount == 0 {
+            found[0] = span.0
+            found[1] = span.1
+        } else if backtracking {
+            _ = backtracker().search(text, start, end, span.0, anchored: true, requiredEnd: -1, leading: "", &found)
+        } else {
+            _ = pike().search(text, start, end, span.0, anchored: true, &found)
+        }
+
+        return RegexCaptures(base: text, slots: found, names: names, searchStart: start, searchEnd: end)
+    }
+
+    /// The next match for an iteration over the text, from 'at', which it
+    /// moves past the match; 'lastEnd' is where the match before ended.
+    // Part of the loop over the matches, as 'count(in:)' has: a call would be
+    // a twentieth of what a short match costs.
+    @inline(always)
+    fn nextSpan(_ text: String, _ start: Int, _ end: Int, _ at: inout Int, _ lastEnd: inout Int) -> (Int, Int)? {
+        while at <= end {
+            guard let span = find(text, start, end, at, anchored: false) else {
+                at = end + 1
+                return none
+            }
+
+            if span.1 > span.0 {
+                at = span.1
+            } else {
+                at = span.1 < end ? span.1 + (scalarAt(text, span.1) >> 21) : end + 1
+                if span.1 == lastEnd {
+                    // An empty match right after another match is not one.
+                    continue
+                }
+            }
+
+            lastEnd = span.1
+            return span
+        }
+
+        return none
+    }
+}

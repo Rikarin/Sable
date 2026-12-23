@@ -40,7 +40,7 @@ struct RegionFlow {
     static fn dataFlow(_ statements: BoundStatement[], _ body: BoundBlock) -> DataFlowAnalysis {
         var names = RegionNames()
         for statement in statements {
-            RegionFlow.collect(statement, &names, false)
+            RegionFlow.collect(statement, &names, none)
         }
 
         var inside = Set<BoundNode>()
@@ -119,19 +119,6 @@ struct RegionFlow {
         into.insert(node)
         for child in node.children {
             RegionFlow.addAll(child, &into)
-        }
-
-        // A catch clause's pieces are not among a 'do''s children.
-        if let doStatement = node as? BoundDo {
-            for clause in doStatement.catches {
-                if let pattern = clause.pattern {
-                    RegionFlow.addAll(pattern, &into)
-                }
-
-                if let guarded = clause.guardExpression {
-                    RegionFlow.addAll(guarded, &into)
-                }
-            }
         }
     }
 
@@ -347,70 +334,56 @@ struct RegionFlow {
         return result
     }
 
-    static fn collect(_ node: BoundNode, _ names: inout RegionNames, _ insideClosure: Bool) {
+    /// Collects what a node's own text does. In a closure, 'closureStart' is
+    /// how many names were declared before it: those after are its own, and
+    /// any other it names is captured.
+    static fn collect(_ node: BoundNode, _ names: inout RegionNames, _ closureStart: Int?) {
         if let declaration = node as? BoundLocalDeclaration {
             names.declared.append(declaration.local)
             if let initializer = declaration.initializer {
                 names.written.append(declaration.local)
-                RegionFlow.collect(initializer, &names, insideClosure)
+                RegionFlow.collect(initializer, &names, closureStart)
             }
 
             return
         }
 
         if let declaration = node as? BoundPatternDeclaration {
-            RegionFlow.collect(declaration.initializer, &names, insideClosure)
+            RegionFlow.collect(declaration.initializer, &names, closureStart)
             RegionFlow.declarePattern(declaration.pattern, &names)
             return
         }
 
         if let access = node as? BoundLocalAccess {
             names.read.append(access.local)
-            // A name the closure declared itself is not a capture.
-            if insideClosure && !names.declared.contains(access.local) {
-                names.captured.append(access.local)
-            }
+            RegionFlow.capture(access.local, &names, closureStart)
 
             return
         }
 
         if let access = node as? BoundParameterAccess {
             names.read.append(access.parameter)
-            if insideClosure && !names.declared.contains(access.parameter) {
-                names.captured.append(access.parameter)
-            }
+            RegionFlow.capture(access.parameter, &names, closureStart)
 
             return
         }
 
         if let assignment = node as? BoundAssignment {
-            RegionFlow.collect(assignment.value, &names, insideClosure)
+            RegionFlow.collect(assignment.value, &names, closureStart)
 
-            var target: Symbol? = none
-            if let local = assignment.target as? BoundLocalAccess {
-                target = local.local
-            } else if let parameter = assignment.target as? BoundParameterAccess {
-                target = parameter.parameter
-            } else {
-                // 'q.x = 1' writes q, since a struct's field is part of it;
-                // the receiver itself is still evaluated.
-                target = RegionFlow.baseBinding(assignment.target)
-            }
-
-            guard let written = target else {
-                RegionFlow.collect(assignment.target, &names, insideClosure)
-                return
-            }
-
-            names.written.append(written)
-            if insideClosure && !names.declared.contains(written) {
-                names.captured.append(written)
+            // 'q.x = 1' writes q, since a struct's field is part of it; what
+            // else the target evaluates, 'i' in 'q[i] = 1', is read.
+            RegionFlow.collectTarget(assignment.target, &names, closureStart)
+            if let written = RegionFlow.baseBinding(assignment.target) {
+                names.written.append(written)
+                RegionFlow.capture(written, &names, closureStart)
             }
 
             return
         }
 
         if let closure = node as? BoundClosure {
+            let start = names.declared.count
             for parameter in closure.symbol.parameters {
                 names.declared.append(parameter)
                 names.written.append(parameter)
@@ -418,7 +391,7 @@ struct RegionFlow {
 
             for capture in closure.captures {
                 if let value = capture.initializer {
-                    RegionFlow.collect(value, &names, insideClosure)
+                    RegionFlow.collect(value, &names, closureStart)
                 }
 
                 // '[copied = n]' declares a name of its own.
@@ -430,7 +403,7 @@ struct RegionFlow {
                 names.captured.append(capture.symbol)
             }
 
-            RegionFlow.collect(closure.body, &names, true)
+            RegionFlow.collect(closure.body, &names, start)
             return
         }
 
@@ -454,10 +427,51 @@ struct RegionFlow {
                     RegionFlow.declarePattern(pattern, &names)
                 }
             }
+        } else if let attempt = node as? BoundDo {
+            for clause in attempt.catches {
+                if let pattern = clause.pattern {
+                    RegionFlow.declarePattern(pattern, &names)
+                }
+
+                // A bare 'catch' declares 'error'.
+                if let error = clause.errorLocal {
+                    names.declared.append(error)
+                    names.written.append(error)
+                }
+            }
         }
 
         for child in node.children {
-            RegionFlow.collect(child, &names, insideClosure)
+            RegionFlow.collect(child, &names, closureStart)
+        }
+    }
+
+    /// Records a name a closure uses that is not one of its own.
+    static fn capture(_ symbol: Symbol, _ names: inout RegionNames, _ closureStart: Int?) {
+        if let start = closureStart, !names.declared[start...].contains(symbol) {
+            names.captured.append(symbol)
+        }
+    }
+
+    /// Collects what an assignment's target evaluates besides the binding it
+    /// writes in: its index arguments, and a receiver that is no part of a
+    /// binding, 'f(x)' in 'f(x).y = 1'.
+    static fn collectTarget(_ target: BoundExpression, _ names: inout RegionNames, _ closureStart: Int?) {
+        if target is BoundLocalAccess || target is BoundParameterAccess {
+            return
+        }
+
+        if let field = target as? BoundFieldAccess, let receiver = field.receiver {
+            RegionFlow.collectTarget(receiver, &names, closureStart)
+        } else if let tuple = target as? BoundTupleElementAccess {
+            RegionFlow.collectTarget(tuple.receiver, &names, closureStart)
+        } else if let index = target as? BoundIndexAccess {
+            RegionFlow.collectTarget(index.receiver, &names, closureStart)
+            for argument in index.indices {
+                RegionFlow.collect(argument, &names, closureStart)
+            }
+        } else {
+            RegionFlow.collect(target, &names, closureStart)
         }
     }
 

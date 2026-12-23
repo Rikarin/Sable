@@ -41,12 +41,18 @@ struct Recorder: DrawingSink {
     var calls: String[] = []
     var runs: GlyphRun[] = []
     var images: Image<Rgba8>[] = []
+    var transforms: Matrix3x2[] = [.identity]
+
+    /// Where each glyph's origin is drawn, with the first byte of its text.
+    var places: (U8, PointF)[] = []
 
     mutating fn pushTransform(_ transform: Matrix3x2) {
+        transforms.append(transform * transforms[transforms.count - 1])
         calls.append("transform \(transform.m11) \(transform.m12) \(transform.m21) \(transform.m22) \(transform.m31) \(transform.m32)")
     }
 
     mutating fn popTransform() {
+        transforms.removeLast()
         calls.append("pop transform")
     }
 
@@ -94,6 +100,12 @@ struct Recorder: DrawingSink {
     mutating fn drawGlyphs(_ run: GlyphRun, with paint: Paint) {
         calls.append("glyphs \(run.text)")
         runs.append(run)
+        let bytes = run.text.utf8.toArray()
+        var pen = run.origin.x
+        for g in run.glyphs {
+            places.append((bytes[g.cluster], transforms[transforms.count - 1].transform(PointF(x: pen, y: run.origin.y))))
+            pen += F32(g.xAdvance) * run.font.metrics.scale(forSize: run.size)
+        }
     }
 }
 
@@ -547,6 +559,16 @@ fn degenerateGradientsPaintTheirLastStopOrNothing() {
 }
 
 @test
+fn degenerateGradientsKeepATranslucentStopsColour() {
+    // SVG 2 14.2.2 and 14.2.3: x1 = x2 and y1 = y2, or r = 0, paint the
+    // last stop's colour and opacity.
+    let stops = "<stop stop-color='red'/><stop offset='1' stop-color='rgb(128,64,0)' stop-opacity='0.5'/>"
+    let image = render("<linearGradient id='flat' x2='0'>\(stops)</linearGradient><radialGradient id='zero' r='0'>\(stops)</radialGradient><rect width='10' height='20' fill='url(#flat)'/><rect x='10' width='10' height='20' fill='url(#zero)'/>")
+    let want = Rgba8(r: 128, g: 64, b: 0, a: 128)
+    expect(near(image[5, 5], want) && near(image[15, 5], want), "\(image[5, 5]) \(image[15, 5])")
+}
+
+@test
 fn stopsTakeCurrentColorAndOpacity() {
     let image = render("<linearGradient id='g' color='lime'><stop offset='0' stop-color='currentColor' stop-opacity='0.5'/><stop offset='1' stop-color='currentColor' stop-opacity='0.5'/></linearGradient><rect width='20' height='20' fill='url(#g)'/>")
     expect(near(image[10, 10], Rgba8(r: 0, g: 255, b: 0, a: 128), within: 1))
@@ -842,6 +864,67 @@ fn textOnAPathFollowsItAndStopsAtItsEnd() {
     expect(image.pixels.contains { $0.a != 0 })
 }
 
+/// Where `a`, `b`, `c` and `d` are along the text path, moved by `dx`, less
+/// where they would be on a line from 10: 0 for one in its place; none for
+/// one hidden. On a straight line across a character's middle is its origin
+/// and half its width along, so its origin is where a line of text has it,
+/// to within the half a unit a length along a curve is found to.
+fn alongPath(_ path: String, _ dx: F32[]) -> F32?[] {
+    let list = dx.map { "\($0)" }.joined(separator: " ")
+    let recorder = record(svg("<text font-size='10' dx='\(list)'><textPath path='\(path)' startOffset='10'>abcd</textPath></text>"), options: withFont())
+    var found: F32?[] = []
+    var expected: F32 = 10
+    let letters = ['a', 'b', 'c', 'd']
+    for (k, letter) in "abcd".utf8.toArray().enumerated() {
+        expected += dx[k]
+        var place: F32? = none
+        for (byte, at) in recorder.places {
+            if byte == letter {
+                expect((at.y - 15).abs() < 0.001)
+                place = at.x - expected
+            }
+        }
+
+        found.append(place)
+        expected += F32(testFont.advance(of: testFont.glyph(for: letters[k])!)) * testFont.metrics.scale(forSize: 10)
+    }
+
+    return found
+}
+
+fn inPlace(_ found: F32?[], _ shown: Bool[]) -> Bool {
+    for k in 0..<found.count {
+        if let d = found[k] {
+            if !shown[k] || d.abs() > 0.5 {
+                return false
+            }
+        } else if shown[k] {
+            return false
+        }
+    }
+
+    return found.count == shown.count
+}
+
+@test(arguments: [
+    // Each in its place, within one line and over two.
+    ("M 0 15 H 200", [F32(0), 0, 0, 0], [true, true, true, true]),
+    // `c` is moved to before the path's start, `d` back onto it.
+    ("M 0 15 H 200", [0, 0, -40, 50], [true, true, false, true]),
+    // `b` is past its end, and `c` back on it.
+    ("M 0 15 H 60", [0, 100, -100, 0], [true, false, true, true]),
+    // `a` is past its end alone.
+    ("M 0 15 H 60", [100, -100, 0, 0], [false, true, true, true]),
+    // `b` is on the second line, and `c` before `a` on the first.
+    ("M 0 15 H 30 H 200", [0, 60, -76, 0], [true, true, true, true]),
+    // Every one before the start but the last.
+    ("M 0 15 H 30 H 200", [-90, 0, 0, 120], [false, false, false, true]),
+])
+fn eachCharacterOfATextPathHasItsOwnPlace(_ path: String, _ dx: F32[], _ shown: Bool[]) {
+    let found = alongPath(path, dx)
+    expect(inPlace(found, shown), "\(path), dx \(dx): \(found)")
+}
+
 @test
 fn textLengthSpreadsOrSquashesTheText() {
     let plain = record(svg("<text y='10'>abc</text>"), options: withFont()).runs
@@ -881,6 +964,110 @@ fn baselineShiftsMoveSpansUpAndDown() {
     require(runOf(runs, "b") != none && runOf(runs, "c") != none && runOf(runs, "d") != none && runOf(runs, "e") != none)
     expect(runOf(runs, "b")!.origin.y < 10 && runOf(runs, "c")!.origin.y > 10)
     expect((runOf(runs, "d")!.origin.y - 8).abs() < 0.01 && (runOf(runs, "e")!.origin.y - 2).abs() < 0.01)
+}
+
+@test
+fn aFontWithoutOS2ShiftsAFifthDownAndTwoFifthsUp() {
+    // The test font with its OS/2 table's record named otherwise.
+    var bytes = try! File.readBytes(drawingData("fonts/SableTestSans.ttf"))
+    var renamed = 0
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        if bytes.readU32(at: at, endian: .Big) == 0x4F532F32 {
+            bytes[at + 3] = 0x58
+            renamed += 1
+        }
+    }
+
+    expect(renamed == 1)
+    let font = try! Font(bytes)
+    var options = SvgRenderOptions()
+    options.fonts = { _ in font }
+    // CSS Inline 3 5.2.2: with no metric for them, sub is a fifth of the em
+    // down, and super two fifths here (after Inkscape and usvg) up: 20 × 0.2
+    // = 4 and 20 × 0.4 = 8, whole or on a path.
+    for text in ["<text y='50' font-size='20'>a<tspan baseline-shift='super'>b</tspan><tspan baseline-shift='sub'>c</tspan></text>", "<text font-size='20'><textPath path='M 0 50 H 200'>a<tspan baseline-shift='super'>b</tspan><tspan baseline-shift='sub'>c</tspan></textPath></text>"] {
+        let places = record(svg(text), options: options).places
+        require(places.count == 3)
+        let ys = places.map { $0.1.y }
+        expect((ys[0] - 50).abs() < 0.02 && (ys[1] - 42).abs() < 0.02 && (ys[2] - 54).abs() < 0.02, "\(ys)")
+    }
+}
+
+// The font's OS/2 with a subscript 300 units down, a superscript 500 up and
+// a strikeout 700 up, in place of its own; and the two test fonts, so
+// marked, as the faces of one collection.
+@test
+fn aCollectionsFaceIsPlacedByItsOwnOS2() {
+    fn marked(_ name: String, _ sub: I16, _ superscript: I16, _ strikeout: I16) -> U8[] {
+        var bytes = try! File.readBytes(drawingData("fonts/\(name)"))
+        for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+            let at = 12 + 16 * k
+            if bytes.readU32(at: at, endian: .Big) == 0x4F532F32 {
+                let table = Int(bytes.readU32(at: at + 8, endian: .Big))
+                for (place, value) in [(16, sub), (24, superscript), (28, strikeout)] {
+                    bytes[table + place] = .truncating(value >> 8)
+                    bytes[table + place + 1] = .truncating(value)
+                }
+            }
+        }
+
+        return bytes
+    }
+
+    let names = ["SableTestSans.ttf", "SableTestCff.otf"]
+    let faces = [marked(names[0], 300, 500, 700), marked(names[1], 100, 250, 400)]
+    // The collection's header, then each font with its tables' places moved.
+    var bytes: U8[] = [0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 2]
+    var start = 20
+    for face in faces {
+        bytes.append(contentsOf: [U8(start >> 24), U8(start >> 16 & 0xFF), U8(start >> 8 & 0xFF), U8(start & 0xFF)])
+        start += (face.count + 3) & ~3
+    }
+
+    for face in faces {
+        let base = bytes.count
+        var moved = face
+        for k in 0..<Int(face.readU16(at: 4, endian: .Big)) {
+            let at = 12 + 16 * k + 8
+            let place = Int(face.readU32(at: at, endian: .Big)) + base
+            for i in 0..<4 {
+                moved[at + i] = U8(place >> (24 - 8 * i) & 0xFF)
+            }
+        }
+
+        bytes.append(contentsOf: moved)
+        while bytes.count % 4 != 0 {
+            bytes.append(0)
+        }
+    }
+
+    for index in 0..<2 {
+        let alone = try! Font(faces[index])
+        let inCollection = try! Font(bytes, index: index)
+        let units = F32(alone.metrics.unitsPerEm)
+        var ys: F32[][] = []
+        var strikes: Image<Rgba8>[] = []
+        for font in [alone, inCollection, try! Font.load(drawingData("fonts/\(names[index])"))] {
+            var options = SvgRenderOptions()
+            options.fonts = { _ in font }
+            let text = svg("<text y='50' font-size='20'>a<tspan baseline-shift='super'>a</tspan><tspan baseline-shift='sub'>a</tspan></text>")
+            ys.append(record(text, options: options).places.map { $0.1.y })
+            strikes.append(render("<text y='18' font-size='20' text-decoration='line-through'>a</text>", options: options))
+        }
+
+        ys.removeLast()
+        require(ys[0].count == 3 && ys[1].count == 3)
+        let up = F32(index == 0 ? 500 : 250) * 20 / units
+        let down = F32(index == 0 ? 300 : 100) * 20 / units
+        for y in ys {
+            expect((y[0] - 50).abs() < 0.02 && (y[1] - 50 + up).abs() < 0.02 && (y[2] - 50 - down).abs() < 0.02, "\(y)")
+        }
+
+        // The line where the face alone has it, which is not where the font
+        // as it was made does.
+        expect(strikes[0] == strikes[1] && strikes[0] != strikes[2])
+    }
 }
 
 @test
@@ -1040,6 +1227,90 @@ fn turbulenceMakesNoise(_ kind: String, _ stitch: String) {
     expect(differ)
 }
 
+/// Noise in the subregion from (4, 6), 12 by 10, of a filter's region of 20
+/// by 20, `scale` pixels to the unit.
+fn noiseTile(_ stitch: String, scale: Int) -> Image<Rgba8> {
+    let document = svg("<filter id='t' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='20' color-interpolation-filters='sRGB'><feTurbulence x='4' y='6' width='12' height='10' type='fractalNoise' baseFrequency='0.2 0.17' numOctaves='2' seed='3' stitchTiles='\(stitch)'/></filter><rect width='20' height='20' filter='url(#t)'/>")
+    return document.rasterize(width: 20 * scale)
+}
+
+@test
+fn stitchedNoiseIsTheSpecificationsForItsSubregion() {
+    // Worked out with the reference code of SVG 1.1 15.24, its tile the
+    // primitive's subregion (fTileX 4, fTileY 6, fTileWidth 12, fTileHeight
+    // 10). The tile has 12 × 0.2 = 2.4 cells across, so the frequency is
+    // 2/12 (0.2 / (2/12) = 1.2 is less than (3/12) / 0.2 = 1.25), and 10 ×
+    // 0.17 = 1.7 down, so 2/10. The colour is (noise × 255 + 255) / 2.
+    let image = noiseTile("stitch", scale: 1)
+    let wanted = [
+        (4, 6, Rgba8(r: 187, g: 124, b: 88, a: 191)),
+        (9, 8, Rgba8(r: 108, g: 131, b: 188, a: 139)),
+        (15, 6, Rgba8(r: 169, g: 128, b: 53, a: 208)),
+        (15, 11, Rgba8(r: 162, g: 106, b: 87, a: 126)),
+        (6, 15, Rgba8(r: 128, g: 128, b: 128, a: 128)),
+        (15, 15, Rgba8(r: 175, g: 115, b: 68, a: 174)),
+    ]
+    for (x, y, want) in wanted {
+        expect(near(image[x, y], want), "(\(x), \(y)): \(image[x, y]), not \(want)")
+    }
+
+    expect(image[3, 8] == clear && image[16, 8] == clear && image[8, 5] == clear && image[8, 16] == clear)
+}
+
+/// The most a channel of the two pixels differs by, premultiplied.
+fn step(_ a: Rgba8, _ b: Rgba8) -> Int {
+    let p = a.premultiplied()
+    let q = b.premultiplied()
+    return (Int(p.r) - Int(q.r)).abs().max((Int(p.g) - Int(q.g)).abs()).max((Int(p.b) - Int(q.b)).abs()).max((Int(p.a) - Int(q.a)).abs())
+}
+
+@test
+fn theEdgesOfStitchedNoiseMeet() {
+    // Ten pixels to the unit, the noise changes little from one pixel to the
+    // next; where a tile is put beside itself, the last column is next to
+    // the first and the last row to the first, and changes no more.
+    var seams: Int[] = []
+    for stitch in ["stitch", "noStitch"] {
+        let image = noiseTile(stitch, scale: 10)
+        var within = 0
+        var seam = 0
+        for y in 60..<160 {
+            for x in 40..<159 {
+                within = within.max(step(image[x, y], image[x + 1, y]))
+            }
+
+            seam = seam.max(step(image[159, y], image[40, y]))
+        }
+
+        for x in 40..<160 {
+            for y in 60..<159 {
+                within = within.max(step(image[x, y], image[x, y + 1]))
+            }
+
+            seam = seam.max(step(image[x, 159], image[x, 60]))
+        }
+
+        expect(within <= 12, "\(stitch): neighbours \(within) apart")
+        seams.append(seam)
+    }
+
+    expect(seams[0] <= 12 && seams[1] > 40, "the edges are \(seams) apart")
+}
+
+@test
+fn noiseOfASubregionOrAFrequencyOfAnySizeIsDrawn() {
+    for given in ["x='-1e30' width='2e30'", "x='1e30'", "width='1e-30'", "y='-1e12' height='2e12'", "baseFrequency='1e30'", "baseFrequency='1e30' stitchTiles='noStitch'", "numOctaves='100'", "numOctaves='100' stitchTiles='noStitch'"] {
+        var attributes = given
+        for (name, value) in [("baseFrequency", "0.2"), ("numOctaves", "40"), ("stitchTiles", "stitch")] {
+            if !given.contains(name) {
+                attributes += " \(name)='\(value)'"
+            }
+        }
+
+        _ = render("<filter id='t' filterUnits='userSpaceOnUse' x='0' y='0' width='20' height='20'><feTurbulence \(attributes)/></filter><rect width='20' height='20' filter='url(#t)'/>")
+    }
+}
+
 @test
 fn feImageDrawsAnElementOrAnImageAndTheBackgroundIsTheSource() {
     let url = pngDataUrl(Image(width: 2, height: 1, pixels: [lime, blue]))
@@ -1122,4 +1393,70 @@ fn resvgsCasesAreDrawnAsResvgDrawsThem() throws {
     }
 
     expect(failed.isEmpty, "\(failed)")
+}
+
+// ---- Numbers of any size ---------------------------------------------------
+
+let hugeSizes = ["1e39", "-1e39", "3e38", "-3e38", "1e30", "1e-39", "1e4000", "0e4000"]
+
+// Each ~ is one of the sizes.
+@test(arguments: [
+    "<rect x='~' width='160' height='160'/>", "<rect x='1' width='~' height='~' rx='~' ry='~'/>", "<circle cx='~' cy='5' r='9'/>",
+    "<circle cx='5' cy='5' r='~' stroke='red' stroke-width='~'/>", "<ellipse cx='~%' cy='~em' rx='~mm' ry='~in'/>",
+    "<path d='M0 0L~ 0a5 5 0 0 1 10 10z'/>", "<path d='M0 0L10 10h~' stroke='red' stroke-dasharray='~ 1' stroke-dashoffset='~'/>",
+    "<polygon points='0 0 ~ 5 5 ~'/>", "<line x1='~' x2='-~' y2='9' stroke='red' stroke-miterlimit='~'/>",
+    "<g transform='scale(~)'><rect x='~' width='9' height='9'/></g>", "<g transform='matrix(~ ~ ~ ~ ~ ~)'><circle cx='~' r='5'/></g>",
+    "<g transform='rotate(~) skewX(~) translate(~ ~)'><rect width='9' height='9'/></g>", "<svg viewBox='0 0 ~ ~' width='9' height='~'><rect width='9' height='9'/></svg>",
+    "<svg viewBox='~ ~ 9 9' x='~'><rect width='9' height='9'/></svg>", "<text x='~ 3' y='~' dx='~' rotate='~' font-size='9'>Hi</text>",
+    "<text y='9' font-size='~' letter-spacing='~' textLength='~' baseline-shift='~'>Hi</text>",
+    "<linearGradient id='a' x1='~' x2='~' gradientTransform='scale(~)'><stop offset='~' stop-color='red'/><stop offset='1' stop-opacity='~'/></linearGradient><rect width='9' height='9' fill='url(#a)'/>",
+    "<radialGradient id='a' cx='~' r='~' fx='~' fr='~' gradientUnits='userSpaceOnUse'><stop stop-color='red'/><stop offset='1'/></radialGradient><rect width='9' height='9' fill='url(#a)'/>",
+    "<pattern id='a' width='~' height='9' x='~' viewBox='0 0 ~ 9'><rect width='9' height='9'/></pattern><rect width='9' height='9' fill='url(#a)'/>",
+    "<filter id='a' x='~' width='~'><feGaussianBlur stdDeviation='~'/><feOffset dx='~' dy='~'/><feMorphology radius='~'/></filter><rect width='9' height='9' filter='url(#a)'/>",
+    "<clipPath id='a'><rect x='~' width='~' height='9'/></clipPath><mask id='b' x='~' width='~'><rect width='~' height='9' fill='white'/></mask><rect width='9' height='9' clip-path='url(#a)' mask='url(#b)'/>",
+    "<marker id='a' markerWidth='~' refX='~' viewBox='0 0 ~ 9' orient='~'><rect width='9' height='9'/></marker><path d='M1 1L9 9' marker-end='url(#a)' stroke='red' stroke-width='~'/>",
+    "<symbol id='a' viewBox='0 0 ~ 9'><rect width='9' height='9'/></symbol><use href='#a' x='~' width='~' height='9'/>",
+    "<rect width='9' height='9' fill='hsl(~, 50%, 50%)' opacity='~'/>",
+])
+fn aNumberPastTheRangeDrawsSomething(_ body: String) {
+    for size in hugeSizes {
+        let document = svg(body.replacing("~", with: size))
+        expect(document.rasterize(width: 40, height: 40, options: withFont()).width == 40)
+    }
+}
+
+@test
+fn aNumberPastTheRangeIsTheRangesEnd() {
+    // From far left of the canvas to far right of it.
+    let image = render("<rect x='-1e39' y='5' width='1e39' height='5'/><path d='M-1e39 12H1e39V15H-1e39z' fill='lime'/>")
+    expect(image[0, 0] == clear && image[10, 13] == lime)
+    // A nested viewport of no size, or of less, has nothing to see.
+    let nothing = render("<svg height='-5' width='9'><rect width='9' height='9'/></svg><svg width='-1e39'><rect width='9' height='9'/></svg>")
+    expect(nothing == render(""))
+    expect(SvgLength.parse("1e39")! == SvgLength(.greatestFiniteMagnitude))
+    expect(SvgLength.parse("1e38in")!.resolved(relativeTo: 0) == .greatestFiniteMagnitude)
+    expect(SvgLength.parse("-1e38in")!.resolved(relativeTo: 0) == -F32.greatestFiniteMagnitude)
+}
+
+// A document's own size is made an image no larger than the limits.
+@test
+fn aDocumentsOwnSizeIsHeldToTheLimits() {
+    var options = SvgRenderOptions()
+    options.imageLimits = ImageLimits(maximumWidth: 100, maximumHeight: 50, maximumBytes: 4 * 1000)
+    fn size(_ attributes: String, width: Int? = none, height: Int? = none) -> (Int, Int) {
+        let image = svg("<rect width='100%' height='100%'/>", attributes).rasterize(width: width, height: height, options: options)
+        return (image.width, image.height)
+    }
+
+    expect(size("width='30' height='20'") == (30, 20))
+    // In its shape: 200 by 50 is 100 by 25, but of 1000 pixels at most.
+    expect(size("width='200' height='10'") == (100, 5))
+    expect(size("width='1e6' height='1e6'") == (31, 31))
+    expect(size("width='1e39' height='10'") == (100, 1))
+    expect(size("width='1e39' height='1e39'") == (31, 31))
+    expect(size("viewBox='0 0 1 1e39'") == (1, 50))
+    // The side given is as given, the other no longer than fits.
+    expect(size("width='10' height='1e39'", width: 40) == (40, 25))
+    expect(size("width='1e39' height='10'", height: 5) == (100, 5))
+    expect(size("width='1e39' height='10'", width: 200, height: 100) == (200, 100))
 }

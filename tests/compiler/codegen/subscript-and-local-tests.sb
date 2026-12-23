@@ -41,11 +41,12 @@ fn main() {
     print(pair.count)
 }
 //=== a-closure-captures-an-inout-parameter-by-copy-in-copy-out
+// What is kept may only read it (S3205): it is read as the call left it.
 module Test
 union Oops: Error { Bad }
 
 fn bump(_ x: inout Int) {
-    let f = () => { x += 1 }
+    fn f() { x += 1 }
     f()
     f()
     x += 10
@@ -53,7 +54,7 @@ fn bump(_ x: inout Int) {
 }
 
 fn names(_ s: inout String, _ fail: Bool) throws {
-    let add = (t: String) => { s = s + t }
+    fn add(_ t: String) { s = s + t }
     add("a")
     fn more() {
         add("b")
@@ -66,10 +67,7 @@ fn names(_ s: inout String, _ fail: Bool) throws {
 }
 
 fn later(_ x: inout Int) -> () -> Int {
-    let g = () => {
-        x += 100
-        return x
-    }
+    let g = () => x + 100
     x = 5
     return g
 }
@@ -779,4 +777,184 @@ fn wraps() {
     fn g(_ n: @autoclosure (Int) -> Int) -> Int => n(1)
     fn h(_ n: @escaping Int) -> Int => n
     fn i(_ n: @Sendable Int) -> Int => n
+}
+//=== a-subscripts-index-left-out-takes-its-default
+// #1395: read, written and compounded, with labels and without, of a struct,
+// a class and a generic type, through a chain, beside a variadic parameter;
+// a default is evaluated for each use.
+module Test
+
+struct Grid {
+    var cells: Int[] = [1, 2, 3, 4, 5, 6]
+
+    subscript(x: Int, y: Int = 1) -> Int {
+        get => cells[y * 3 + x]
+        set => cells[y * 3 + x] = newValue
+    }
+
+    subscript(at i: Int, or other: Int = -1, plus: Int = 10) -> Int {
+        get => i < cells.count ? cells[i] + plus : other
+    }
+}
+
+class Words {
+    var words: [String: String] = [:]
+
+    subscript(key: String, default fallback: String = "none") -> String {
+        get => words[key] ?? fallback
+        set => words[key] = newValue + "/" + fallback
+    }
+}
+
+fn next() -> Int {
+    print("default")
+    return 3
+}
+struct Scale {
+    subscript(i: Int, by: Int = next()) -> Int => i * by
+    subscript(from from: Int = 1, to to: Int) -> Int => from * 10 + to
+    subscript(all all: Int..., last last: Int = 9) -> Int => all.count * 10 + last
+}
+struct Named<T> {
+    let held: T
+    subscript(i: Int, n: Int = 4) -> String => "\(held) \(i) \(n)"
+}
+
+@main
+fn main() {
+    var g = Grid()
+    print(g[0])
+    print(g[0, 0])
+    g[2] = 60
+    g[2] += 1
+    g[1, 0] += 5
+    print(g.cells)
+    print(g[at: 1])
+    print(g[at: 9])
+    print(g[at: 9, or: 7])
+    print(g[at: 1, plus: 100])
+    let w = Words()
+    print(w["a"])
+    print(w["a", default: "b"])
+    w["a"] = "x"
+    w["a"] += "y"
+    print(w["a"])
+    let s = Scale()
+    print("\(s[2]) \(s[to: 2]) \(s[from: 3, to: 2]) \(s[all: 1, 2, 3]) \(s[all: 1, 2, last: 1])")
+    print("\(Named { held: "a" }[1]) \(Named { held: 2.5 }[1, 2])")
+    let maybe: Scale? = s
+    print(maybe?[5] ?? 0)
+}
+//=== a-static-subscript-indexes-the-type
+// #1384: read, stored through and changed in place, of a struct, a class, an
+// enum, a generic type and an extension's, a protocol's through a type
+// parameter; beside a subscript of the values; 'Self[…]' in the type.
+module Test
+
+struct Count {
+    unsafe static var held = [1, 2, 3]
+    static subscript(i: Int) -> Int {
+        get { unsafe { return held[i] } }
+        set { unsafe { held[i] = newValue } }
+    }
+}
+
+struct Color {
+    let code: Int
+    unsafe static var made = 0
+    static let table: [String: Int] = ["red": 1, "blue": 2]
+
+    static subscript(name: String) -> Color? {
+        get => table[name].map { Color { code: $0 } }
+    }
+
+    static subscript(code n: Int, scale: Int = 2) -> Color => Color { code: n * scale }
+
+    subscript(i: Int) -> Int => code + i
+
+    static fn twice(_ name: String) -> Int => (Self[name]?.code ?? 0) * 2
+}
+
+class Registry {
+    unsafe static var items: [String: Int[]] = [:]
+
+    static subscript(key: String) -> Int[] {
+        get {
+            print("get \(key)")
+            unsafe { return items[key] ?? [] }
+        }
+        set {
+            print("set \(key)")
+            unsafe { items[key] = newValue }
+        }
+    }
+}
+
+enum Level { 
+    Low, High
+    static subscript(n: Int) -> Level => n > 5 ? .High : .Low
+}
+
+struct Pair<T> {
+    let a: T
+    static subscript(x: T) -> Pair<T> => Pair { a: x }
+}
+
+extension Int {
+    static subscript(text: String) -> Int => text.count
+}
+
+protocol Named { static fn named(_ s: String) -> Self }
+extension Named { static subscript(s: String) -> Self => named(s) }
+struct Tag: Named { let s: String; static fn named(_ s: String) -> Tag => Tag { s: s } }
+
+fn make<T: Named>(_ type: T.Type) -> T => T["generic"]
+
+@main
+fn main() {
+    print(Color["red"]?.code ?? -1)
+    print(Color["green"]?.code ?? -1)
+    print(Color[code: 4].code)
+    print(Color[code: 4, 10].code)
+    print(Color[code: 4][1])
+    print(Color.twice("blue"))
+    Registry["a"] = [1]
+    Registry["a"] = Registry["a"].map { $0 * 2 }
+    Registry["a"].append(3)
+    Registry["a"][0] = 9
+    print(Registry["a"])
+    print("\(Level[9]) \(Level[1])")
+    print(Pair<Int>[5].a)
+    print(Pair<String>["s"].a)
+    print(Int["four"])
+    Count[0] = 5
+    Count[1] += 40
+    Count[2] *= Count[1]
+    unsafe { print("\(Count[0]) \(Count[1]) \(Count.held)") }
+    print(Tag["x"].s)
+    print(make(Tag.self).s)
+    print("\(Pair["bare"].a) \(Pair[2.5].a)")
+}
+//=== a-static-subscript-and-one-of-the-values-are-not-each-other
+//@ run: check
+// #1384.
+module Test
+struct OfType {
+    static subscript(i: Int) -> Int => i
+}
+struct OfValues {
+    subscript(i: Int) -> Int => i
+}
+struct Empty<T> {
+    static subscript(i: Int) -> T? => none
+}
+protocol Table {
+    static subscript(i: Int) -> Int { get }
+}
+fn use(_ a: OfType, _ b: OfValues) {
+    print(a[1])
+    print(OfValues[1])
+    OfType[1] = 2
+    print(Empty[1] == none)
+    print(b[1] + OfType[1])
 }

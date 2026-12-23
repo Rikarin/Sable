@@ -10,12 +10,19 @@ of the sizes the runner uses in a directory of its own, and runs its client
 checks that every file came whole, and what the client says of the case:
 that the second connection resumed (resumption), that its early data was
 taken (zerortt), the version (v2), the suite (chacha20), that it moved to
-the preferred address (connectionmigration). A case it does not know must
+the preferred address (connectionmigration); and, of the client's qlog
+traces, what the runner reads from its pcaps: how many connections were
+made, that a Retry was answered with the packet numbers going on, how much
+went in 0-RTT and in 1-RTT packets (of the latter the runner allows 5000
+bytes: over loopback the handshake may be over before the last requests are
+made, so how many there are is said and not judged), that the server challenged the new path
+and the client changed its connection id there. A case it does not know must
 end the endpoint with 127. No network but loopback, and nothing else is
 run: the runner itself, with Docker and the other implementations, is
 README.md's. It prints a line a case, how many passed and failed, and
 exits with 1 if any failed."""
 
+import json
 import os
 import pathlib
 import socket
@@ -32,21 +39,77 @@ HERE = pathlib.Path(__file__).resolve().parent
 KB = 1024
 MB = 1024 * 1024
 
+# A variable of Windows' environment holds 32767 characters, and REQUESTS is
+# one; and a path 260.
+WINDOWS = os.name == "nt"
+
 # Each case: the sizes of the files fetched, and what the client must say.
 CASES = {
     "handshake": ([1 * KB], []),
     "transfer": ([2 * MB, 3 * MB, 5 * MB], []),
     "chacha20": ([3 * MB], ["ChaCha20Poly1305Sha256"]),
-    "multiplexing": ([32] * 1000, []),
+    "multiplexing": ([32] * (1000 if WINDOWS else 1999), []),
     "retry": ([10 * KB], []),
     "resumption": ([5 * KB, 10 * KB, 20 * KB], ["resumed: true"]),
-    "zerortt": ([5 * KB, 1 * KB, 1 * KB, 1 * KB], ["resumed: true", "early data accepted: true"]),
+    "zerortt": ([32] * 40, ["resumed: true", "early data accepted: true"]),
     "keyupdate": ([3 * MB], []),
     "v2": ([1 * KB], ["QUICv2"]),
     "connectionmigration": ([2 * MB], ["moved to the preferred address: true"]),
     "multiconnect": ([1 * KB] * 5, []),
     "ecn": ([1 * MB], []),
 }
+
+# How long the files' names are: in zerortt, so that the requests are what
+# is sent early.
+NAMES = {"zerortt": 100 if WINDOWS else 250}
+
+
+def traces(directory):
+    """The qlog events of each connection a client left a trace of."""
+    found = []
+    for path in sorted(pathlib.Path(directory).glob("*.sqlog"), key=lambda path: path.stat().st_ctime):
+        records = path.read_text(encoding="utf-8").split("\x1e")
+        found.append([json.loads(record) for record in records if record.strip()])
+    return found
+
+
+def packets(trace, kind, way="sent"):
+    """The packets of the type a connection sent, or received."""
+    name = f"transport:packet_{way}"
+    return [event["data"] for event in trace if event.get("name") == name and event["data"]["header"]["packet_type"] == kind]
+
+
+def has(packet, frame):
+    return any(each["frame_type"] == frame for each in packet["frames"])
+
+
+def checked(case, connections):
+    """What the runner reads of a case from its pcap, of the client's traces:
+    none if it is as it should be, else what is not."""
+    wanted = {"multiconnect": len(CASES["multiconnect"][0]), "resumption": 2, "zerortt": 2}.get(case, 1)
+    if len(connections) != wanted:
+        return f"{len(connections)} connections, not {wanted}"
+    last = connections[-1]
+    if case == "retry":
+        initial = packets(last, "initial")
+        numbers = [packet["header"]["packet_number"] for packet in initial]
+        if numbers != list(range(len(numbers))):
+            return f"the Initial packets' numbers do not go on: {numbers}"
+        first = [packet for packet in initial for frame in packet["frames"] if frame["frame_type"] == "crypto" and frame["offset"] == 0]
+        if len(first) < 2:
+            return "the ClientHello was sent once: there was no Retry"
+    if case == "zerortt":
+        early = sum(packet["raw"]["length"] for packet in packets(last, "0RTT"))
+        late = sum(packet["raw"]["length"] for packet in packets(last, "1RTT"))
+        print(f"   {early} bytes in 0-RTT packets, {late} in 1-RTT packets")
+        if early == 0:
+            return "nothing went in 0-RTT packets"
+    if case == "connectionmigration":
+        if not any(has(packet, "path_challenge") for packet in packets(last, "1RTT", "received")):
+            return "the server did not challenge the new path"
+        if not any(has(packet, "retire_connection_id") for packet in packets(last, "1RTT")):
+            return "the client went on with the same connection id"
+    return None
 
 
 def free_udp_port():
@@ -91,11 +154,12 @@ def run_case(endpoint, certs, case):
     with tempfile.TemporaryDirectory(prefix="sable-quic-") as scratch:
         www = pathlib.Path(scratch) / "www"
         downloads = pathlib.Path(scratch) / "downloads"
+        qlog = pathlib.Path(scratch) / "qlog"
         www.mkdir()
         downloads.mkdir()
         names = []
         for index, size in enumerate(sizes):
-            name = f"f{index}-{size}"
+            name = f"{index:x}".rjust(NAMES.get(case, 1), "f")
             (www / name).write_bytes(os.urandom(size))
             names.append(name)
 
@@ -108,7 +172,7 @@ def run_case(endpoint, certs, case):
             requests = " ".join(f"https://127.0.0.1:{port}/{name}" for name in names)
             try:
                 done = subprocess.run(
-                    [str(endpoint)], env=environment(ROLE="client", TESTCASE=case, REQUESTS=requests, DOWNLOADS=downloads),
+                    [str(endpoint)], env=environment(ROLE="client", TESTCASE=case, REQUESTS=requests, DOWNLOADS=downloads, QLOGDIR=qlog),
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
             except subprocess.TimeoutExpired:
                 return "the client took more than 180 s"
@@ -123,7 +187,7 @@ def run_case(endpoint, certs, case):
             for text in said:
                 if text not in output:
                     return f"the client did not say '{text}': {output.strip()}"
-            return None
+            return checked(case, traces(qlog))
         finally:
             stop(server)
 

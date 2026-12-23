@@ -76,6 +76,15 @@ struct QuicCongestion: Sendable {
     var windowAtEpoch: Int = 0
     var renoWindow: Int = 0
 
+    /// When the window last held back data there was to send: the packets
+    /// sent by then are those of a window in full use, whose
+    /// acknowledgements grow it.
+    var fullAt: Instant? = none
+
+    /// Since when the window has not been in full use, till it is again:
+    /// time that does not count towards the epoch.
+    var idleSince: Instant? = none
+
     init(_ algorithm: QuicCongestionControl, datagramSize: Int) {
         self.algorithm = algorithm
         self.datagramSize = datagramSize
@@ -103,6 +112,19 @@ struct QuicCongestion: Sendable {
         bytesInFlight += size
     }
 
+    /// There is data to send and no room in the window for it. CUBIC's
+    /// epoch goes on, the time the window was not in full use left out of it
+    /// (RFC 9438 §5.8): else the window would grow at once by all it might
+    /// have in that time.
+    mutating fn full(_ now: Instant) {
+        fullAt = now
+        if let since = idleSince, let start = epochStart {
+            epochStart = start + (now - (start < since ? since : start))
+        }
+
+        idleSince = none
+    }
+
     /// A packet in flight that is gone from the count without being
     /// acknowledged or lost: its keys were discarded.
     mutating fn removed(_ size: Int) {
@@ -110,10 +132,17 @@ struct QuicCongestion: Sendable {
     }
 
     /// A packet in flight acknowledged: the window grows, unless the
-    /// packet was sent before the recovery began.
+    /// packet was sent before the recovery began, or since the window was
+    /// last full: a window not used says nothing of what the path carries
+    /// (RFC 9002 §7.8).
     mutating fn acknowledged(_ size: Int, sent: Instant, now: Instant, rtt: QuicRtt) {
         removed(size)
-        if inRecovery(sent) {
+        let isUsed = fullAt != none && !(fullAt! < sent)
+        if idleSince == none && (!isUsed || bytesInFlight == 0) {
+            idleSince = isUsed ? now : sent
+        }
+
+        if !isUsed || inRecovery(sent) {
             return
         }
 
@@ -156,14 +185,12 @@ struct QuicCongestion: Sendable {
         let target = (0.4 * (t - k) * (t - k) * (t - k) + wMax) * mss
         // Reno's estimate, alpha 3(1 - beta)/(1 + beta) with beta 0.7.
         renoWindow += Int(0.529 * mss * F64(size) / F64(renoWindow))
-        var goal = Int(target)
+        // At most half the window again in a round trip (RFC 9438 §4.2):
+        // before the target is made an Int, which its cube may not fit.
+        let highest = window + window / 2
+        var goal = target < F64(highest) ? Int(target) : highest
         if goal < renoWindow {
-            goal = renoWindow
-        }
-
-        // At most half the window again in a round trip (RFC 9438 §4.2).
-        if goal > window + window / 2 {
-            goal = window + window / 2
+            goal = renoWindow < highest ? renoWindow : highest
         }
 
         if goal > window {

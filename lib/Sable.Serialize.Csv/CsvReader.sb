@@ -1,5 +1,6 @@
 module Sable.Serialize.Csv
 
+import Sable.IO
 import Sable.Serialize
 import Sable.Text
 
@@ -13,7 +14,8 @@ import Sable.Text
 /// kept apart (`header`, `field(named:)`). Blank lines and comments are
 /// skipped. A record's bytes must be UTF-8; a quote in a field that is not
 /// quoted is taken as it is, and anything but a delimiter or a line break
-/// after a closing quote is an error.
+/// after a closing quote is an error. A byte order mark that the bytes begin
+/// with, as Excel's "CSV UTF-8" files do, is passed over.
 ///
 /// ```sable
 /// var reader = CsvReader("name,qty\nwidget,3\n\"bolt, large\",12\n")
@@ -38,6 +40,9 @@ public struct CsvReader {
     let quote: Int
     let escape: Int
     let comment: Int
+
+    // Whether the first bytes were looked at for a byte order mark.
+    var isBegun: Bool = false
 
     // Whether no more bytes will come.
     var isFinal: Bool
@@ -307,19 +312,43 @@ public struct CsvReader {
         throw syntax(starts[index], "the field is not an integer")
     }
 
-    /// The field at the position as a number.
+    /// The field at the position as a number; an error, at the field, when
+    /// it is not one or is written with digits and past an F64's range.
     public fn float(_ index: Int) throws(CsvError) -> F64 {
         // A plain decimal, as most are, read where its bytes are; anything
         // else F64.parse is given as text.
         if !escaped[index] && csvIsPlainDecimal(bytes, starts[index], ends[index]) {
-            return jsonFloat(bytes, starts[index], ends[index])
+            let value = jsonFloat(bytes, starts[index], ends[index])
+            if value.isFinite {
+                return value
+            }
+        } else if let value = finiteF64(field(index)) {
+            return value
         }
 
-        guard let value = try? F64.parse(field(index)) else {
-            throw syntax(starts[index], "the field is not a number")
+        let isNumber = (try? F64.parse(field(index))) != none
+        throw syntax(starts[index], isNumber ? "the number is out of range" : "the field is not a number")
+    }
+
+    // Lets a byte order mark at the start go, so that no position counts it:
+    // false when what there is yet may be a part of one.
+    mutating fn begin() -> Bool {
+        let count = bytes.count
+        if !isFinal && count < 3 && (count == 0 || bytes[0] == 0xEF && (count == 1 || bytes[1] == 0xBB)) {
+            return false
         }
 
-        return value
+        isBegun = true
+        if let found = TextEncoding.detect(byteOrderMark: bytes), found.encoding == .Utf8 {
+            if buffer.isEmpty {
+                bytes = bytes[found.length...]
+            } else {
+                buffer = buffer[found.length...].toArray()
+                bytes = buffer
+            }
+        }
+
+        return true
     }
 
     // Reads a record from 'at' into 'starts' and 'ends': true when it did,
@@ -328,6 +357,10 @@ public struct CsvReader {
         starts.removeAll(keepingCapacity: true)
         ends.removeAll(keepingCapacity: true)
         escaped.removeAll(keepingCapacity: true)
+        if !isBegun && !begin() {
+            return none
+        }
+
         let count = bytes.count
         var p = at
 

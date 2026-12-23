@@ -98,7 +98,7 @@ final class TestIssuer {
                     headers.set("Cache-Control", value)
                 }
 
-                var reply = Http1.responseHead(Http1ResponseHead(HttpStatus(code: status), headers: headers))
+                var reply = try! Http1.responseHead(Http1ResponseHead(HttpStatus(code: status), headers: headers))
                 reply.append(contentsOf: bytes)
                 try await tcp.write(reply)
             }
@@ -390,6 +390,92 @@ fn tasksAskingAtOnceShareOneFetch() async throws {
     expect(issuer.keyFetches == 1)
 }
 
+/// A handler that says a request has come and sends it on only once let
+/// through, a value on the gate for each: cancelled, it throws as a
+/// connection's does.
+@immutable
+final class GatedHandler: HttpHandler {
+    let inner: FakeHttpHandler
+    let gate: Channel<Bool> = Channel(capacity: 8)
+    let came: Channel<Bool> = Channel(capacity: 8)
+
+    init(_ inner: FakeHttpHandler) {
+        self.inner = inner
+    }
+
+    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        await came.send(true)
+        if await gate.receive() == none {
+            throw .Cancelled
+        }
+
+        return try await inner.send(request)
+    }
+}
+
+@test
+fn aCallerCancelledStopsItsOwnWaitAlone() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: JsonWebKeySet([signingKey("a").publicJwk!]).json, always: true)
+    let gated = GatedHandler(fake)
+    let time = clock()
+    let keys = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(gated), clock: time)
+    let first = Task.spawn { await failure { _ = try await keys.keys() } }
+    _ = await gated.came.receive()
+    let second = Task.spawn { (try? await keys.keys(forKeyId: "a"))?.keys.count ?? -1 }
+    // The one who began the fetch gives up while it is under way.
+    first.cancel()
+    assertEqual(await first.value, .Unavailable(reason: "the JWK Set at 'https://id.example.com/keys' could not be fetched: the request was cancelled"))
+    expect(keys.current == none)
+    await gated.gate.send(true)
+    assertEqual(await second.value, 1)
+    // Nor is it held against who asks next.
+    assertEqual(try await keys.keys(forKeyId: "a").keys.count, 1)
+    assertEqual(fake.requests.count, 1)
+}
+
+@test
+fn aFetchWhoseEveryCallerIsCancelledServesTheNext() async throws {
+    let fake = FakeHttpHandler()
+    let old = signingKey("old").publicJwk!
+    fake.respond(.ok, text: JsonWebKeySet([old]).json)
+    fake.respond(.ok, text: JsonWebKeySet([old, signingKey("new").publicJwk!]).json)
+    let gated = GatedHandler(fake)
+    let time = clock()
+    let keys = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(gated), clock: time)
+    await gated.gate.send(true)
+    expect(try await keys.keys(forKeyId: "old").key(id: "old") != none)
+    _ = await gated.came.receive()
+    await time.advance(by: .minutes(5))
+    // A key rotated in is asked for by one who gives up, and has the set
+    // there is.
+    let gone = Task.spawn { (try? await keys.keys(forKeyId: "new"))?.keys.count ?? -1 }
+    _ = await gated.came.receive()
+    gone.cancel()
+    assertEqual(await gone.value, 1)
+    await gated.gate.send(true)
+    expect(try await keys.keys(forKeyId: "new").key(id: "new") != none)
+    assertEqual(fake.requests.count, 2)
+}
+
+@test
+fn whoIsCancelledAlreadyFetchesNothing() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "{\"keys\":[]}", always: true)
+    let keys = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(fake), clock: clock())
+    let begin = Channel<Bool>(capacity: 1)
+    let task = Task.spawn {
+        _ = await begin.receive()
+        return await failure { _ = try await keys.keys() }
+    }
+
+    task.cancel()
+    expect(await task.value != none)
+    expect(fake.requests.isEmpty)
+    _ = try await keys.keys()
+    assertEqual(fake.requests.count, 1)
+}
+
 @test
 fn theLastGoodSetServesWhileAFetchFails() async throws {
     let issuer = TestIssuer()
@@ -416,7 +502,7 @@ fn theLastGoodSetServesWhileAFetchFails() async throws {
 }
 
 @test
-fn withNoSetEverFetchedTheFailureIsThrownAndNotRetriedAtOnce() async throws {
+fn withNoSetEverFetchedTheFailureIsThrownAndRetriedAfterAShortWhile() async throws {
     let issuer = TestIssuer()
     issuer.set { $0.statuses = [503] }
     let time = clock()
@@ -430,8 +516,11 @@ fn withNoSetEverFetchedTheFailureIsThrownAndNotRetriedAtOnce() async throws {
         expect(error == .Unavailable(reason: "the JWK Set at '\(uri)' could not be fetched: the answer was 503"))
     }
 
+    // Tried again sooner than a set that came would be.
+    await time.advance(by: .seconds(9))
+    expect(await failure { _ = try await keys.keys() } != none)
     expect(issuer.keyFetches == 1)
-    await time.advance(by: .minutes(5))
+    await time.advance(by: .seconds(1))
     let read = try await keys.keys(forKeyId: "a")
     await issuer.stop()
     expect(read.keys.isEmpty && issuer.keyFetches == 2)
@@ -485,5 +574,5 @@ fn theCacheOfADiscoveredIssuerFetchesItsJwksUri() async throws {
 fn theSystemsClockIsTheDefault() {
     let keys = JsonWebKeySetCache(uri: "https://id.example.com/keys")
     expect(keys.uri == "https://id.example.com/keys" && keys.defaultMaxAge == .hours(1))
-    expect(keys.maximumMaxAge == .days(1) && keys.refetchInterval == .minutes(5))
+    expect(keys.maximumMaxAge == .days(1) && keys.refetchInterval == .minutes(5) && keys.retryInterval == .seconds(10))
 }

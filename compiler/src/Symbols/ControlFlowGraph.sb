@@ -26,6 +26,18 @@ public enum FlowOpKind {
 
     /// A binding comes into scope with no value, as on each pass round a loop.
     Declare
+
+    /// In an initialiser, a stored field of self its body need not set (one
+    /// with an initial value, or a superclass's) is read or written.
+    Touch
+
+    /// In an initialiser, 'self.init(…)' (the symbol is the type) or
+    /// 'super.init(…)' (the superclass) is called.
+    Delegate
+
+    /// The initialiser called by a 'Delegate' threw, and the body goes on: a
+    /// class's object is gone.
+    Abandon
 }
 
 /// One step: what happens, to which binding, and the bound node it came from.
@@ -77,9 +89,14 @@ public final class InitializedSelf {
     /// has it called for it.
     public let superclassInitIsImplicit: Bool
 
-    public init(_ type: NamedTypeSymbol, _ fields: FieldSymbol[], superclass: NamedTypeSymbol? = none, superclassInitIsImplicit: Bool = false, whole: Symbol? = none) {
+    /// The type's own stored 'let's with an initial value, which the body
+    /// may not set again.
+    public let given: FieldSymbol[]
+
+    public init(_ type: NamedTypeSymbol, _ fields: FieldSymbol[], given: FieldSymbol[] = [], superclass: NamedTypeSymbol? = none, superclassInitIsImplicit: Bool = false, whole: Symbol? = none) {
         self.type = type
         self.fields = fields
+        self.given = given
         self.superclass = superclass
         self.superclassInitIsImplicit = superclassInitIsImplicit
         self.whole = whole
@@ -88,12 +105,26 @@ public final class InitializedSelf {
     /// The field as tracked, if it is one the body has to set; a generic
     /// type's own fields are read through its constructed self.
     public fn tracked(_ field: FieldSymbol) -> FieldSymbol? {
-        for candidate in fields {
-            if candidate === field {
-                return candidate
-            }
+        return InitializedSelf.find(field, fields, type)
+    }
 
-            if candidate.name == field.name, let owner = field.containingSymbol as? NamedTypeSymbol, owner.originalDefinition === type.originalDefinition {
+    /// The 'let' with an initial value the field is, if it is one.
+    fn givenLet(_ field: FieldSymbol) -> FieldSymbol? {
+        return InitializedSelf.find(field, given, type)
+    }
+
+    /// Whether the field is one the type declares itself, not a superclass's.
+    static fn declares(_ type: NamedTypeSymbol, _ field: FieldSymbol) -> Bool {
+        if let owner = field.containingSymbol as? NamedTypeSymbol {
+            return owner.originalDefinition === type.originalDefinition
+        }
+
+        return true
+    }
+
+    static fn find(_ field: FieldSymbol, _ among: FieldSymbol[], _ type: NamedTypeSymbol) -> FieldSymbol? {
+        for candidate in among {
+            if candidate === field || candidate.name == field.name && InitializedSelf.declares(type, field) {
                 return candidate
             }
         }
@@ -255,6 +286,9 @@ final class ControlFlowGraphBuilder {
     /// In an initialiser's body: the stored fields it must set, whose reads
     /// and writes are steps too.
     let initialized: InitializedSelf?
+
+    /// The 'self.init(…)' and 'super.init(…)' calls met so far.
+    var delegations: Int = 0
 
     init(_ initialized: InitializedSelf?) {
         self.initialized = initialized
@@ -542,7 +576,7 @@ final class ControlFlowGraphBuilder {
             return none
         }
 
-        let label = labeled.label.text
+        let label = labeled.label.name
         return label.isEmpty ? none : label
     }
 
@@ -853,6 +887,8 @@ final class ControlFlowGraphBuilder {
             if let access = expression as? BoundFieldAccess, let receiver = access.receiver, receiver is BoundSelfAccess, !access.field.isComputed {
                 if let read = initialized.tracked(access.field) {
                     op(.Read, read, access)
+                } else {
+                    op(.Touch, access.field, access)
                 }
 
                 return
@@ -873,8 +909,12 @@ final class ControlFlowGraphBuilder {
                         self.expression(argument)
                     }
 
+                    delegations += 1
                     if receiver is BoundSelfAccess {
+                        op(.Delegate, initialized.type, call)
                         writeEveryField(initialized, call)
+                    } else if let superclass = initialized.superclass {
+                        op(.Delegate, superclass, call)
                     }
 
                     if let superclass = initialized.superclass {
@@ -932,6 +972,11 @@ final class ControlFlowGraphBuilder {
             if let access = target as? BoundFieldAccess, let receiver = access.receiver, receiver is BoundSelfAccess, !access.field.isComputed {
                 if let field = initialized.tracked(access.field) {
                     op(.Write, field, access)
+                } else {
+                    op(.Touch, access.field, access)
+                    if let given = initialized.givenLet(access.field) {
+                        op(.Write, given, access)
+                    }
                 }
 
                 return
@@ -939,6 +984,7 @@ final class ControlFlowGraphBuilder {
 
             // 'self = other' in a struct's initialiser sets every field.
             if target is BoundSelfAccess {
+                op(.Write, initialized.type, target)
                 writeEveryField(initialized, target)
                 return
             }
@@ -1017,14 +1063,32 @@ final class ControlFlowGraphBuilder {
 
     /// BoundTry: C#'s Try.
     fn tryCatch(_ tryExpression: BoundTry) {
+        let before = delegations
         expression(tryExpression.expression)
+
+        // 'try super.init(…)': on the way out by its error nothing is built.
+        let delegated = delegations != before
 
         // 'try e' may leave for the nearest catch, or the caller. The block
         // ends here, so that what comes after the 'try' is not on the way to
         // the catch: edges leave from a block's end.
         if tryExpression.tryKind == .Propagate {
             let next = newBlock()
-            ControlFlowGraphBuilder.edge(current, throwTarget)
+            if delegated {
+                ControlFlowGraphBuilder.edge(abandoned(tryExpression), throwTarget)
+            } else {
+                ControlFlowGraphBuilder.edge(current, throwTarget)
+            }
+
+            ControlFlowGraphBuilder.edge(current, next)
+            current = next
+            return
+        }
+
+        // 'try? super.init(…)' goes on either way.
+        if tryExpression.tryKind == .Optional && delegated {
+            let next = newBlock()
+            ControlFlowGraphBuilder.edge(abandoned(tryExpression), next)
             ControlFlowGraphBuilder.edge(current, next)
             current = next
             return
@@ -1036,7 +1100,7 @@ final class ControlFlowGraphBuilder {
             let after = newBlock()
             let handlerBlock = newBlock()
             ControlFlowGraphBuilder.edge(current, after)
-            ControlFlowGraphBuilder.edge(current, handlerBlock)
+            ControlFlowGraphBuilder.edge(delegated ? abandoned(tryExpression) : current, handlerBlock)
 
             current = handlerBlock
             if let error = tryExpression.errorLocal {
@@ -1051,6 +1115,15 @@ final class ControlFlowGraphBuilder {
             ControlFlowGraphBuilder.edge(current, after)
             current = after
         }
+    }
+
+    /// A block after the current one, where the initialiser just called has
+    /// thrown.
+    fn abandoned(_ node: BoundNode) -> BasicBlock {
+        let failed = newBlock()
+        ControlFlowGraphBuilder.edge(current, failed)
+        failed.ops.append(FlowOp(.Abandon, none, node))
+        return failed
     }
 
     /// BoundMatch: C#'s Match.

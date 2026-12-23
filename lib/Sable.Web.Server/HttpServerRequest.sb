@@ -22,8 +22,19 @@ public final class HttpServerRequest {
     /// The request-target as it was sent: "/path?query" mostly.
     public let target: String
 
-    /// The target's path, as it was sent (not percent-decoded); "*" for
-    /// `OPTIONS *`, the authority for CONNECT.
+    /// The target's path, not percent-decoded; "*" for `OPTIONS *`, the
+    /// authority for CONNECT. It is as it was sent (`target` always is) but
+    /// for its dot segments, which are removed as RFC 3986 §5.2.4 says,
+    /// written plainly or as "%2E": "/files/../x" and "/files/%2E%2E/x" are
+    /// "/x", over every version of HTTP, so that no route's value goes up a
+    /// directory by a segment of its path. A server refuses a request whose
+    /// path has a '\' in it; an escaped one, "%5C", is a byte of a segment
+    /// and separates none.
+    ///
+    /// ```sable
+    /// assert(HttpServerRequest(.get, "/files/a/../../x").path == "/x")
+    /// assert(HttpServerRequest(.get, "/files/%2e%2E/./x?a=..").path == "/x")
+    /// ```
     public let path: String
 
     /// The target's query, without its '?'; empty if it has none.
@@ -113,6 +124,10 @@ public final class HttpServerRequest {
         made.upgrader = upgrader
         made.pusher = pusher
         made.route = route
+        if let other = body {
+            bodyState.replacement = other
+        }
+
         return made
     }
 
@@ -141,13 +156,93 @@ public final class HttpServerRequest {
         return await pushing(target, headers)
     }
 
+    /// How many dots the segment that begins at 'from' is, "." and "%2E"
+    /// alike, and where it ends; none if it is anything but one or two.
+    static fn dots(_ path: U8[:], _ from: Int) -> (Int, Int)? {
+        var i = from
+        var count = 0
+        while i < path.count && path[i] != 0x2F {
+            if path[i] == 0x2E {
+                i += 1
+            } else if path[i] == 0x25 && i + 2 < path.count && path[i + 1] == 0x32 && (path[i + 2] | 0x20) == 0x65 {
+                i += 3
+            } else {
+                return none
+            }
+
+            count += 1
+            if count > 2 {
+                return none
+            }
+        }
+
+        return count == 0 ? none : (count, i)
+    }
+
+    /// Whether a segment of the path may be a dot segment: one that begins
+    /// with a '.' or a '%'. Most have none, and are taken as they are.
+    static fn mayHaveDots(_ path: String) -> Bool {
+        var before: U8 = 0x2F
+        for b in path.utf8 {
+            if before == 0x2F && (b == 0x2E || b == 0x25) {
+                return true
+            }
+
+            before = b
+        }
+
+        return false
+    }
+
+    /// The path without its dot segments (RFC 3986 §5.2.4): "." is dropped,
+    /// and ".." with the segment before it, if there is one.
+    static fn withoutDots(_ path: String) -> String {
+        if !HttpServerRequest.mayHaveDots(path) {
+            return path
+        }
+
+        let bytes = path.utf8Bytes()
+        var kept: U8[] = []
+        kept.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            // At a segment's start: what is kept is empty or ends with '/'.
+            if let (count, end) = HttpServerRequest.dots(bytes, i) {
+                if count == 2 && !kept.isEmpty {
+                    // To the '/' before the last segment; a first '/' stays.
+                    var to = kept.count - 1
+                    while to > 0 && kept[to - 1] != 0x2F {
+                        to -= 1
+                    }
+
+                    if to > 0 || kept[0] != 0x2F {
+                        kept.removeLast(kept.count - to)
+                    }
+                }
+
+                i = end + 1
+                continue
+            }
+
+            while i < bytes.count {
+                kept.append(bytes[i])
+                i += 1
+                if bytes[i - 1] == 0x2F {
+                    break
+                }
+            }
+        }
+
+        return .fromUtf8Lossy(kept)
+    }
+
     /// The path and the query of a target: an absolute one's after its
     /// authority.
     static fn split(_ target: String) -> (String, String) {
         // The origin form of no query, as most requests are: the target is
         // its path.
         if target.hasPrefix("/") && !target.contains("?") {
-            return (target, "")
+            return (withoutDots(target), "")
         }
 
         var bytes = target.utf8Bytes()
@@ -172,13 +267,13 @@ public final class HttpServerRequest {
         var i = 0
         while i < bytes.count {
             if bytes[i] == 0x3F {
-                return (.fromUtf8Lossy(bytes[0..<i]), .fromUtf8Lossy(bytes[i + 1...]))
+                return (withoutDots(.fromUtf8Lossy(bytes[0..<i])), .fromUtf8Lossy(bytes[i + 1...]))
             }
 
             i += 1
         }
 
-        return (.fromUtf8Lossy(bytes), "")
+        return (withoutDots(.fromUtf8Lossy(bytes)), "")
     }
 
     static fn find(_ bytes: U8[:], _ what: U8[:]) -> Int? {
@@ -209,16 +304,34 @@ public final class HttpServerRequest {
         }
     }
 
-    /// The fewest bytes a second the body must come at once it has begun,
-    /// the server's `minRequestBodyDataRate` unless set before the body is
-    /// first read; none for a body that comes when it comes, as a stream
-    /// of gRPC's does.
+    /// The fewest bytes a second the body must come at while it is waited
+    /// for, the server's `minRequestBodyDataRate` unless set; none for a body
+    /// that comes when it comes, as a stream of gRPC's does.
     public var minBodyDataRate: Int? {
         get {
             return bodyState.rate
         }
         set {
             bodyState.rate = newValue
+        }
+    }
+
+    /// The fewest bytes a second the client must take the response at while
+    /// it is waited for, the server's `minResponseDataRate` unless set before
+    /// the response is returned; none lets it take as long as it likes.
+    ///
+    /// ```sable
+    /// fn patient(_ request: HttpServerRequest) async throws -> HttpResponse {
+    ///     request.minResponseDataRate = none
+    ///     return HttpResponse(.ok, body: HttpBody(text: "as slowly as you like"))
+    /// }
+    /// ```
+    public var minResponseDataRate: Int? {
+        get {
+            return bodyState.responseRate
+        }
+        set {
+            bodyState.responseRate = newValue
         }
     }
 
@@ -264,9 +377,13 @@ public final class HttpServerRequest {
     /// test server's) calls it with the connection.
     public var upgradeHandler: (async (UpgradedConnection) -> ())? => upgrader
 
-    /// Whether reading the body ran past its limit: what reads it answers
-    /// 413.
-    public var isBodyTooLarge: Bool => bodyState.tooLarge
+    /// Whether reading the body ran past its limit, the server's or the one
+    /// a handler gave `HttpBody.bytes`: what reads it answers 413.
+    public var isBodyTooLarge: Bool => bodyState.tooLarge || body.isPastLimit || (bodyState.replacement?.isPastLimit ?? false)
+
+    /// Whether reading the body found it malformed or cut short, as a chunk
+    /// of a size that is none is: what reads it answers 400.
+    public var isBodyMalformed: Bool => bodyState.malformed
 }
 
 /// A connection taken over by an upgrade: the request's head, what reads

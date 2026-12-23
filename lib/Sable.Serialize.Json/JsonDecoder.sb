@@ -98,15 +98,27 @@ public struct JsonDecoder: Decoder {
     }
 
     // The bytes read through once as the options have JSON: a decoder of
-    // the value they are, or why they are not one.
+    // the value they are, or why they are not one. Those read with an input
+    // kept are a part of a stream, whose byte order mark was passed over.
     static fn checked(_ bytes: U8[:], _ options: ParseOptions, isText: Bool, reusing kept: JsonInput? = none) throws(SerializeError) -> JsonDecoder {
+        let input = kept ?? JsonInput(bytes, comments: options.allowComments)
+        if kept != none {
+            input.reset(bytes, comments: options.allowComments)
+        }
+
         var reader = JsonReader(bytes, options, isFinal: true, isText: isText)
+        reader.isWhole = kept == none
+        let mayRepeat = !options.rejectDuplicateKeys
         var values = 0
         do {
             while true {
                 let outside = reader.depth == 0
                 guard let token = try reader.next() else {
                     break
+                }
+
+                if mayRepeat {
+                    input.noteKeys(token, reader)
                 }
 
                 if outside && token != .Comment && token != .EndObject && token != .EndArray {
@@ -125,16 +137,12 @@ public struct JsonDecoder: Decoder {
             throw .Syntax(reason: "not JSON: \(describeError(error))")
         }
 
-        let input = kept ?? JsonInput(bytes, comments: options.allowComments)
-        if kept != none {
-            input.reset(bytes, comments: options.allowComments)
-        }
-
         if options.rejectUnknownMembers {
             input.consumed = U64[](repeating: 0, count: (bytes.count + 63) / 64)
         }
 
-        input.root = input.space(0)
+        input.endKeys()
+        input.root = input.space(reader.markEnd)
         return JsonDecoder(input, input.root, depth: 0)
     }
 
@@ -371,6 +379,18 @@ public struct JsonDecoder: Decoder {
     public fn decodeFloat() throws(SerializeError) -> F64 {
         try expect(0x30, "a number")
         let value = jsonFloat(input.bytes, at, numberEnd)
+        if !value.isFinite {
+            throw invalid("\(numberText) is out of range")
+        }
+
+        return value
+    }
+
+    /// A number, finite as an F32 too.
+    public fn decodeF32() throws(SerializeError) -> F32 {
+        try expect(0x30, "a number")
+        let wide = jsonFloat(input.bytes, at, numberEnd)
+        let value = isBetweenF32s(wide) ? (try? F32.parse(numberText)) ?? F32(wide) : F32(wide)
         if !value.isFinite {
             throw invalid("\(numberText) is out of range")
         }

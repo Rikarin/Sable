@@ -8,8 +8,10 @@ module Compiler.CodeGen
 //     sable test compiler/src compiler/tests
 
 import Compiler.Syntax
+import Sable.Concurrency
 import Sable.Interop
 import Sable.IO
+import Sable.Process
 import Sable.Testing
 import Sable.Text
 
@@ -344,6 +346,98 @@ fn anAppleTripleIsWrittenAsClangWritesIt(_ normalised: String, _ written: String
     expect(NativeTarget.asClangWritesIt(normalised) == written, NativeTarget.asClangWritesIt(normalised))
 }
 
+/// 'fn <name>()': 'blocks' blocks, each going on to the next, and 'slots'
+/// slots, where it starts, each used there and in the last block, or in
+/// one alone where 'near'.
+fn wideFunction(_ n: LlvmNative, _ name: String, blocks: Int, slots: Int, near: Bool = false, always: Bool = false) {
+    let c = n.c
+    let function = name.withCString { c.addFunction(n.llvmModule, $0.pointer, c.functionType(n.void, n.list([]), 0, 0)) }
+    if always {
+        c.addAttributeAtIndex(function, .truncating(-1), n.attribute(.AlwaysInline))
+    }
+
+    let builder = c.createBuilderInContext(n.context)
+    let made = (0..<blocks).map({ _ in
+        "".withCString { c.createBasicBlockInContext(n.context, $0.pointer) }
+    }).toArray()
+
+    for block in made {
+        c.appendExistingBasicBlock(function, block)
+    }
+
+    c.positionBuilderAtEnd(builder, made[0])
+    let held = (0..<slots).map({ _ in
+        "".withCString { c.buildAlloca(builder, n.i64, $0.pointer) }
+    }).toArray()
+
+    for i in 0..<blocks {
+        c.positionBuilderAtEnd(builder, made[i])
+        if near || i == 0 || i == blocks - 1 {
+            for k in 0..<slots where !near || k % blocks == i {
+                _ = c.buildStore(builder, c.constInt(n.i64, 0, 0), held[k])
+            }
+        }
+
+        if i + 1 < blocks {
+            _ = c.buildBr(builder, made[i + 1])
+        }
+    }
+
+    _ = c.buildRetVoid(builder)
+    c.disposeBuilder(builder)
+}
+
+/// A function whose optimising would take LLVM minutes, by its slots and
+/// the blocks each is used across, is compiled unoptimised in an optimised
+/// build; one long alone, one with as many slots and no blocks, or whose
+/// slots are each used in one, is optimised, and one LLVM must inline is
+/// left as it is (#1408).
+@test(arguments: [("2", true), ("s", true), ("z", true), ("0", false)])
+fn aFunctionLlvmWouldTakeMinutesOverIsNotOptimised(_ level: String, _ marked: Bool) throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.optLevel = level
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.targetOrHost, name: "program")
+    // Named after the level, as a function is said once a process.
+    wideFunction(n, "both \(level)", blocks: 4000, slots: 4000)
+    wideFunction(n, "long", blocks: 4000, slots: 10)
+    wideFunction(n, "wide", blocks: 10, slots: 4000)
+    wideFunction(n, "near", blocks: 4000, slots: 4000, near: true)
+    wideFunction(n, "inlined", blocks: 4000, slots: 4000, always: true)
+    // The build says which it was, and why (#1682).
+    let noted: Mutex<String[]> = Mutex([])
+    let before = NativeBuild.noteLog
+    NativeBuild.noteLog = { said in
+        noted.withLock({ $0.append(said) })
+    }
+
+    defer {
+        NativeBuild.noteLog = before
+    }
+
+    let path = Path.join("\(root.path)", "program.ll")
+    let printed = LlvmCompile.compile(EmittedIr(n), path, options, unit: "program", as: .Text)
+    require(printed.succeeded, printed.output)
+    let notes = noted.withLock({ $0 })
+    let said = "note: 'both \(level)' is too large to optimise, and is compiled as at -O0: its values are live across 15.9 million blocks in all, and at most 6 million are optimised; make several functions of it"
+    expect(notes == (marked ? [said] : []), "\(notes)")
+    let lines = try File.readLines(path)
+    var unoptimised: String[] = []
+    let groups = lines.filter { $0.hasPrefix("attributes #") && $0.contains(" optnone") }.map { String($0.split(" ")[1]) }
+    for line in lines where line.hasPrefix("define ") {
+        if groups.contains(where: { line.contains("\($0) ") }) {
+            unoptimised.append(String(String(line.split("@")[1]).split("(")[0]))
+        }
+    }
+
+    expect(unoptimised == (marked ? ["\"both \(level)\""] : []), "\(unoptimised)")
+}
+
 /// A function of 64 KB of frame, which hands its frame to 'use' (so that
 /// the frame stays), its stack probed as "probe-stack" says.
 fn bigFrame(_ n: LlvmNative, _ name: String, probe: String) {
@@ -483,4 +577,106 @@ fn aMacOSObjectsConstructorsRunInClangsOrder() throws {
     }
 
     expect(order == ["_sanitizes", "_starts", "_registers"], assembly)
+}
+
+@test
+fn aLinkAFatalErrorStoppedSaysWhatLldSaidAndThatItFailed() {
+    expect(LlvmCompile.afterFatal("lld-link: error: a.lib: truncated archive\n") == "lld-link: error: a.lib: truncated archive\nerror: linking failed: lld stopped at a fatal error\n")
+    expect(LlvmCompile.afterFatal("") == "error: linking failed: lld stopped at a fatal error\n")
+}
+
+/// An optimised function with a loop for Windows on ARM is written, its
+/// unwind information with it: no loop is aligned there, as LLVM cannot
+/// write the length of a function with padding in it (#1110, #1680).
+@test(arguments: ["0", "2", "3", "s"])
+fn aLoopForWindowsOnArmIsWrittenWithItsUnwindInformation(_ level: String) throws {
+    let c = LlvmLibrary.chosen()
+    var options = NativeOptions.of(true, false)
+    options.target = .of("aarch64-pc-windows-msvc")
+    options.optLevel = level
+    options.lto = .Off
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let n = LlvmNative(c, options.target, name: "program")
+    loopingFunction(n, "turns")
+    let object = Path.join("\(root.path)", "program.obj")
+    let built = LlvmCompile.compile(EmittedIr(n), object, options, unit: "program")
+    require(built.succeeded, built.output)
+    let names = String.fromUtf8Lossy(try File.readBytes(object))
+    expect(names.contains(".pdata") && names.contains(".xdata"))
+}
+
+/// What LLVM ends the process with is said with the function it was
+/// compiling, here one of 40 (LlvmFatal): where it is met as the function is
+/// compiled, and where LLVM meets it only as it writes the object, all of
+/// them compiled. The test runs itself again, as the process ends.
+@test(skip(if: Runtime.executablePath().isEmpty, "the interpreter runs no test again"))
+async fn aFatalErrorOfLlvmsNamesTheFunction() throws {
+    if let asked = Runtime.environment("SABLE_TEST_LLVM_FATAL") {
+        let c = LlvmLibrary.chosen()
+        var options = NativeOptions.of(true, false)
+        options.target = .of(asked == "probe" ? "arm64-apple-darwin" : "aarch64-pc-windows-msvc")
+        options.optLevel = asked == "probe" ? "0" : "2" // no loop is aligned at -O0
+        options.lto = .Off
+        let n = LlvmNative(c, options.target, name: "program")
+        if asked == "length" {
+            // Its loop aligned, as no build does for this target; those after it are not.
+            loopingFunction(n, "sable.M.bad")
+            LlvmCompile.alignLoops(n)
+        }
+
+        for i in 0..<40 {
+            loopingFunction(n, "sable.M.f\(i)")
+        }
+
+        if asked == "probe" {
+            bigFrame(n, "sable.M.bad", probe: "__chkstk_darwin")
+        }
+
+        loopingFunction(n, "sable.M.last")
+
+        let object = Path.join(Runtime.environment("SABLE_TEST_LLVM_AT")!, "program.obj")
+        let built = LlvmCompile.compile(EmittedIr(n), object, options, unit: "program")
+        print("written: \(built.succeeded)")
+        return
+    }
+
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    for (kind, reason) in [("probe", "Unsupported stack probing method"), ("length", "Failed to evaluate function length in SEH unwind info")] {
+        let done = try await Command(Runtime.executablePath()).arguments(["--run-test", "Compiler.CodeGen.aFatalErrorOfLlvmsNamesTheFunction"])
+            .environment("SABLE_TEST_LLVM_FATAL", kind).environment("SABLE_TEST_LLVM_AT", "\(root.path)").output()
+        let said = done.output + done.errors
+        expect(!done.status.success, said)
+        expect(said.contains("error: LLVM could not compile the function 'M.bad' of unit 'program' (a compiler bug): \(reason)"), said)
+    }
+}
+
+/// The SDK's version is SDKSettings.json's own 'Version', wherever it is in
+/// the file, and none where the file is not there or says none (#1315).
+@test
+fn anApplesSdksVersionIsReadFromItsSettings() throws {
+    let root = try Temp.directory()
+    defer {
+        _ = try? root.remove()
+    }
+
+    let sdk = "\(root.path)"
+    let settings = Path.join(sdk, "SDKSettings.json")
+    expect(AppleLinkFiles.version(sdk) == none)
+    // As Xcode's is written: others' versions, in tables of their own, before the SDK's.
+    try File.write(settings, """
+        {"CanonicalName":"macosx15.2","DefaultDeploymentTarget":"15.2","SupportedTargets":{"macosx":{"Version":"9.9","Archs":["x86_64","arm64"]}},"Version": "15.2","VersionMap":{"macOS_iOSMac":{"11.0":"14.0"}}}
+        """)
+    expect(AppleLinkFiles.version(sdk) == "15.2")
+    try File.write(settings, "{\"CanonicalName\":\"macosx15.2\"}")
+    expect(AppleLinkFiles.version(sdk) == none)
+    try File.write(settings, "Version = 15.2")
+    expect(AppleLinkFiles.version(sdk) == none)
 }

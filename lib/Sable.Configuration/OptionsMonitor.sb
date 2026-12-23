@@ -42,19 +42,18 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
 
     /// Which of the type's they are: "" for the one without a name.
     public let name: String
-    let check: async (T) throws -> Void
+    let check: @Sendable async (T) throws -> Void
     let steps: OptionsStep<T>[]
     let values: Watch<T>
-    let refused: Mutex<String?>
+    let latest: Mutex<OptionsVerdict>
 
-    init(_ section: ConfigurationSection, _ name: String, _ steps: OptionsStep<T>[], _ check: @escaping @Sendable async (T) throws -> Void, _ value: T) {
+    init(_ section: ConfigurationSection, _ name: String, _ steps: OptionsStep<T>[], _ check: @escaping @Sendable async (T) throws -> Void, _ value: T, at version: Int) {
         self.section = section
         self.name = name
         self.steps = steps
         self.check = check
         values = Watch(value)
-        let nothing: String? = none
-        refused = Mutex(nothing)
+        latest = Mutex(OptionsVerdict { version: version, refusal: none })
     }
 
     /// Options bound from the section now, and again at each change of its
@@ -95,7 +94,8 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
     /// Options bound from the section and set by the steps that apply to
     /// their name (`OptionsStep.apply`), which the closure must not throw
     /// for, now or at a change: what binding, a step or the closure throws,
-    /// this throws.
+    /// this throws. A change that comes while the closure runs is taken, or
+    /// refused, before this returns.
     ///
     /// ```sable
     /// @derive(Serializable)
@@ -111,9 +111,11 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
     /// assert(server.value.port == 8080)
     /// ```
     public static fn bind(_ type: T.Type, from section: ConfigurationSection, named name: String = "", steps: OptionsStep<T>[] = [], validate: @escaping @Sendable async (T) throws -> Void) async throws -> OptionsMonitor<T> {
+        // Before the section is read: a change after it is another version.
+        let version = section.configuration.version
         let value = try OptionsStep.apply(steps, to: try section.bind(type), named: name)
         try await validate(value)
-        let monitor = OptionsMonitor(section, name, steps, validate, value)
+        let monitor = OptionsMonitor(section, name, steps, validate, value, at: version)
         section.configuration.listen(ConfigurationListener(tell: [weak monitor] () => {
             guard let monitor = monitor else {
                 return false
@@ -122,6 +124,11 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
             await monitor.refresh()
             return true
         }, held: [weak monitor] () => monitor != none))
+
+        // One that came since, before the monitor listened.
+        if section.configuration.version != version {
+            await monitor.refresh()
+        }
 
         return monitor
     }
@@ -134,18 +141,20 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
 
     /// Why the latest change of the configuration was not taken: its
     /// binding's or its check's error, in words; none once one is.
-    public var refusal: String? => refused.withLock { (why: inout String?) in why }
+    public var refusal: String? => latest.withLock { $0.refusal }
 
     /// The options as they are now, and their name.
     public var options: Options<T> => Options(value, name: name)
 
-    // Bound and checked again: taken, or refused.
+    // Bound and checked again: taken, or refused, unless what came of a
+    // later version is known by then, as where a check waits.
     fn refresh() async {
+        let version = section.configuration.version
         var bound: T? = none
         do {
             bound = try OptionsStep.apply(steps, to: try section.bind(T.self), named: name)
         } catch {
-            refuse(error.description())
+            settle(none, refusal: error.description(), at: version)
             return
         }
 
@@ -153,20 +162,35 @@ public final class OptionsMonitor<T: Serializable & Sendable>: AsyncSequence {
         do {
             try await check(value)
         } catch {
-            refuse(error.description())
+            settle(none, refusal: error.description(), at: version)
             return
         }
 
-        values.send(value)
-        refused.withLock { (why: inout String?) in why = none }
+        settle(value, refusal: none, at: version)
     }
 
-    fn refuse(_ said: String) {
-        refused.withLock { (why: inout String?) in why = said }
+    fn settle(_ value: T?, refusal: String?, at version: Int) {
+        latest.withLock { (latest: inout OptionsVerdict) in
+            if version <= latest.version {
+                return
+            }
+
+            latest = OptionsVerdict { version: version, refusal: refusal }
+            if let taken = value {
+                values.send(taken)
+            }
+        }
     }
 
     /// The options taken from now on, as they are.
     public fn makeAsyncIterator() -> WatchReceiver<T> {
         return values.subscribe()
     }
+}
+
+// What came of the latest version of the configuration a monitor has done
+// with: why it was refused, or none where it was taken.
+struct OptionsVerdict: Sendable {
+    let version: Int
+    let refusal: String?
 }

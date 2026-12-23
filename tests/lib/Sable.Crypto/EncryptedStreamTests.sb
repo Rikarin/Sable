@@ -1,0 +1,269 @@
+module EncryptedStreamTests
+
+// Streams encrypted a segment at a time (Sable.Crypto): bytes that a few
+// lines of Python over the cryptography package make in the format of Tink's
+// AES-GCM-HKDF streaming AEAD, and what is not the stream that was written.
+
+import CryptoSupport
+import Sable.Crypto
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+
+struct Stream: Sendable, Debug {
+    let keyByteCount: Int
+    let segmentByteCount: Int
+    let count: Int
+    let bytes: String
+
+    /// 0, 1, 2 and so on.
+    var key: SymmetricKey => SymmetricKey(U8[]((0..<keyByteCount).map({ U8($0) })))
+
+    fn debugDescription() -> String => "\(count) bytes in \(segmentByteCount)"
+}
+
+let streams: Stream[] = [
+    Stream(keyByteCount: 32, segmentByteCount: 64, count: 0, bytes: "286465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283c8c9cacbcccdcee2ea4ef71bc3650ea2a35dd7897375ff"),
+    Stream(keyByteCount: 32, segmentByteCount: 64, count: 8, bytes: "286465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283c8c9cacbcccdcea7edd95248a4850a3cad237a176be4412df951fad3b407f4"),
+    Stream(keyByteCount: 32, segmentByteCount: 64, count: 56, bytes: "286465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283c8c9cacbcccdceef815c019d5c4ce5ba0e4e8ca3147c3d333cf9b3f21dfade21a8e061bceec7e7d173d03e38093ea49f342e4051276d6206b4feb0b5f7f940bc960e7185676d3f469b447a64b479381977976d40035eaff5ec80116de38feb"),
+    Stream(keyByteCount: 32, segmentByteCount: 64, count: 57, bytes: "286465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283c8c9cacbcccdceef815c019d5c4ce5ba0e4e8ca3147c3d333cf9b3f21dfadeb3cbca6b2295a567a90074d32f19eb42782b261ae922d2b5d3940d291d022efc91abcd0899dfa3e8fff4fef3a9ec009ac13d65e7d90fcee4d2d69b941a393185c420d368e3e46cff1699142346a20e7efb"),
+    Stream(keyByteCount: 16, segmentByteCount: 100, count: 200, bytes: "186465666768696a6b6c6d6e6f70717273c8c9cacbcccdce55b73e74a039a62a578f503bc578e645fec641bdbcd5d0aa3164a2c4bbb575b2d16de8da49b79ee874f32263f18824d7a1bbeeea8a41d3ed655edcd168638f513b3d6fa22c0afdf72eac7af1b5e89f5c46c8f129690ff7bc89496d43fcf0b993645d942dc65f5df021206184ec005899c36abfc3040fdb837e73c247650de2525fa066ab25aaa3e7988d6e4a502ce3be415be288b374254c5b094898e6b32476c426eb19928523f2d0108bc0ca5900675f1f3575f2a213c9d6ee17a29c8270de7ac0c1ec0e324e3331cf50a6a927867011da299ee44f4fed194077f30bdd2ba5573df999a0be4d613ef6dcdc91c48500eb6cddf0156e983a"),
+]
+
+/// A reader that gives a few bytes at a time.
+struct Trickle: Reader {
+    var bytes: U8[]
+    var at: Int = 0
+
+    init(_ bytes: U8[]) {
+        self.bytes = bytes
+    }
+
+    mutating fn read(into room: inout U8[:]) throws(IoError) -> Int {
+        let count = (bytes.count - at).min(other: room.count).min(other: 7)
+        room[..<count].copy(from: bytes[at..<at + count])
+        at += count
+        return count
+    }
+}
+
+/// A writer that fails once.
+struct Failing: Writer {
+    var left: Int
+    var written: U8[] = []
+
+    init(after count: Int) {
+        left = count
+    }
+
+    mutating fn write(_ bytes: U8[:]) throws(IoError) {
+        left -= 1
+        if left == -1 {
+            throw .Disconnected
+        }
+
+        written.append(contentsOf: bytes)
+    }
+
+    mutating fn flush() throws(IoError) { }
+}
+
+@test(arguments: streams)
+fn anothersStreamIsRead(_ one: Stream) throws {
+    let reader = try DecryptingReader(MemoryStream(hex(one.bytes)), key: one.key, associatedData: text("associated"), segmentByteCount: one.segmentByteCount)
+    assertEqual(try reader.readToEnd(), message(one.count))
+    let slow = try DecryptingReader(Trickle(hex(one.bytes)), key: one.key, associatedData: text("associated"), segmentByteCount: one.segmentByteCount)
+    assertEqual(try slow.readToEnd(), message(one.count))
+    var room = U8[](repeating: 0, count: 1)
+    assertEqual(try slow.read(into: &room[0...]), 0)
+}
+
+fn sealed(_ plaintext: U8[], key: SymmetricKey, by step: Int, segment: Int) throws -> U8[] {
+    let writer = try EncryptingWriter(MemoryStream(), key: key, associatedData: [1, 2], segmentByteCount: segment)
+    var at = 0
+    while at < plaintext.count {
+        let end = (at + step).min(other: plaintext.count)
+        try writer.write(plaintext[at..<end])
+        at = end
+    }
+
+    try writer.flush()
+    try writer.finish()
+    try writer.finish()
+    return writer.inner.bytes
+}
+
+fn opened(_ bytes: U8[], key: SymmetricKey, associatedData: U8[] = [1, 2], segment: Int) throws -> U8[] {
+    return try (try DecryptingReader(MemoryStream(bytes), key: key, associatedData: associatedData, segmentByteCount: segment)).readToEnd()
+}
+
+@test
+fn streamsOfEveryLengthRoundTrip() throws {
+    for keyByteCount in [16, 32] {
+        let key = SymmetricKey.random(byteCount: keyByteCount)
+        for count in 0..<260 {
+            let stream = try sealed(message(count), key: key, by: 1 + count % 90, segment: 80)
+            // The header, and a tag for each segment: the first has room for
+            // 80 bytes less both, the others less the tag.
+            let header = 8 + keyByteCount
+            let first = 64 - header
+            let segments = count <= first ? 1 : 1 + (count - first + 63) / 64
+            require(stream.count == header + count + 16 * segments, "\(count)")
+            require(try opened(stream, key: key, segment: 80) == message(count), "\(count)")
+        }
+    }
+
+    let key = SymmetricKey.random(byteCount: 32)
+    expect(try sealed([], key: key, by: 1, segment: 80) != sealed([], key: key, by: 1, segment: 80))
+    let large = message(200_000)
+    let writer = try EncryptingWriter(MemoryStream(), key: key)
+    try writer.write(large)
+    try writer.finish()
+    expect(try DecryptingReader(MemoryStream(writer.inner.bytes), key: key).readToEnd() == large)
+}
+
+@test
+fn aStreamCutShortIsAnErrorWhereverItIs() throws {
+    let key = SymmetricKey.random(byteCount: 16)
+    let stream = try sealed(message(200), key: key, by: 200, segment: 80)
+    for count in 0..<stream.count {
+        require((try? opened(stream[..<count].toArray(), key: key, segment: 80)) == none, "\(count)")
+    }
+
+    // One that was not finished is one cut short.
+    let writer = try EncryptingWriter(MemoryStream(), key: key, segmentByteCount: 80)
+    try writer.write(message(200))
+    expect(writer.inner.bytes.count == 240)
+    expectThrows(IoError.self) { _ = try DecryptingReader(MemoryStream(writer.inner.bytes), key: key, segmentByteCount: 80).readToEnd() }
+}
+
+@test
+fn aStreamChangedIsAnErrorAndGivesNothingOfWhatWasChanged() throws {
+    let key = SymmetricKey.random(byteCount: 16)
+    let plaintext = message(200)
+    let stream = try sealed(plaintext, key: key, by: 200, segment: 80)
+    for at in 0..<stream.count {
+        var changed = stream
+        changed[at] = changed[at] ^ 0x40
+        let reader = try DecryptingReader(MemoryStream(changed), key: key, associatedData: [1, 2], segmentByteCount: 80)
+        var got: U8[] = []
+        var room = U8[](repeating: 0, count: 33)
+        var isRefused = false
+        while !isRefused {
+            if let count = try? reader.read(into: &room[0...]) {
+                require(count > 0, "the end, of a stream changed at \(at)")
+                got.append(contentsOf: room[..<count])
+            } else {
+                isRefused = true
+            }
+        }
+
+        // The segments before it, whole, and nothing of its own or after.
+        let before = at < 80 ? 0 : 40 + (at / 80 - 1) * 64
+        require(got == plaintext[..<before], "\(at): \(got.count) of \(before)")
+        require((try? reader.read(into: &room[0...])) == none, "\(at)")
+    }
+
+    // After its end, a segment twice, two in each other's places, one left out.
+    var other = stream
+    other.append(0)
+    expect((try? opened(other, key: key, segment: 80)) == none)
+    let parts = [stream[..<80].toArray(), stream[80..<160].toArray(), stream[160..<240].toArray(), stream[240...].toArray()]
+    for order in [[0, 1, 1, 2, 3], [0, 2, 1, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2, 2], [1, 2, 3]] {
+        var mixed: U8[] = []
+        for i in order {
+            mixed.append(contentsOf: parts[i])
+        }
+
+        expect((try? opened(mixed, key: key, segment: 80)) == none, "\(order)")
+    }
+
+    expect(try opened(stream, key: key, segment: 80) == plaintext)
+    expect((try? opened(stream, key: .random(byteCount: 16), segment: 80)) == none)
+    expect((try? opened(stream, key: .random(byteCount: 32), segment: 80)) == none)
+    expect((try? opened(stream, key: key, associatedData: [1], segment: 80)) == none)
+    expect((try? opened(stream, key: key, segment: 81)) == none && (try? opened(stream, key: key, segment: 1000)) == none)
+}
+
+// The first segment of one stream and the rest of another, both of one key.
+@test
+fn twoStreamsAreNotMixed() throws {
+    let key = SymmetricKey.random(byteCount: 16)
+    var one = try sealed(message(200), key: key, by: 200, segment: 80)
+    let other = try sealed(message(200), key: key, by: 200, segment: 80)
+    one.replaceSubrange(80..<one.count, with: other[80...])
+    expect((try? opened(one, key: key, segment: 80)) == none)
+}
+
+@test
+fn aWriterThatFailedDoesNotGoOn() throws {
+    let writer = try EncryptingWriter(Failing(after: 1), key: .random(byteCount: 16), segmentByteCount: 80)
+    try writer.write(message(100))
+    expectThrows(IoError.self) { try writer.write(message(100)) }
+    expectThrows(IoError.self) { try writer.finish() }
+    expect(writer.inner.written.count == 80)
+}
+
+@test
+fn keysAndLengthsThatAreNoneAreRefused() {
+    for count in [0, 15, 24, 33] {
+        expectThrows(CryptoError.self) { _ = try EncryptingWriter(MemoryStream(), key: .random(byteCount: count)) }
+        expectThrows(CryptoError.self) { _ = try DecryptingReader(MemoryStream(), key: .random(byteCount: count)) }
+    }
+
+    for length in [-1, 0, 63, (1 << 30) + 1] {
+        expectThrows(CryptoError.self) { _ = try EncryptingWriter(MemoryStream(), key: .random(byteCount: 16), segmentByteCount: length) }
+        expectThrows(CryptoError.self) { _ = try DecryptingReader(MemoryStream(), key: .random(byteCount: 16), segmentByteCount: length) }
+    }
+}
+
+@test
+fn tasksReadAndWriteTheSame() async throws {
+    let key = SymmetricKey.random(byteCount: 32)
+    for count in [0, 1, 23, 24, 25, 200, 1000] {
+        let pipe = Pipe()
+        let writer = try AsyncEncryptingWriter(pipe.writer, key: key, associatedData: [1, 2], segmentByteCount: 80)
+        try await writer.write(message(count))
+        try await writer.finish()
+        try await writer.finish()
+        await pipe.writer.complete()
+        let reader = try AsyncDecryptingReader(pipe.reader, key: key, associatedData: [1, 2], segmentByteCount: 80)
+        var got: U8[] = []
+        while true {
+            let bytes = try await reader.read(upTo: 50)
+            if bytes.isEmpty {
+                break
+            }
+
+            got.append(contentsOf: bytes)
+        }
+
+        expect(got == message(count), "\(count)")
+        expect(try await reader.read(upTo: 0).isEmpty)
+    }
+
+    // What the one writes the other reads.
+    let stream = try sealed(message(300), key: key, by: 11, segment: 80)
+    for isCut in [false, true] {
+        let pipe = Pipe()
+        try await pipe.writer.write(isCut ? stream[..<240] : stream[0...])
+        await pipe.writer.complete()
+        let reader = try AsyncDecryptingReader(pipe.reader, key: key, associatedData: [1, 2], segmentByteCount: 80)
+        var count = 0
+        var isRefused = false
+        while !isRefused {
+            guard let bytes = try? await reader.read(upTo: 1000) else {
+                isRefused = true
+                break
+            }
+
+            if bytes.isEmpty {
+                break
+            }
+
+            count += bytes.count
+        }
+
+        expect(isRefused == isCut && count == (isCut ? 88 : 300), "\(count)")
+    }
+}

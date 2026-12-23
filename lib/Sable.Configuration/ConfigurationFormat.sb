@@ -106,16 +106,23 @@ public enum ConfigurationFormat: Sendable {
     }
 
     /// The text's values; Malformed, saying the source, when it is not in
-    /// the format.
+    /// the format. A byte order mark the text starts with, as some editors
+    /// save one, is no part of it.
+    ///
+    /// ```sable
+    /// assert(try! ConfigurationFormat.Ini.parse("\u{FEFF}Port = 80").value("Port") == "80")
+    /// ```
     public fn parse(_ text: String, source: String = "") throws(ConfigurationError) -> ConfigurationValues {
         var values = ConfigurationValues()
         do {
+            // The other formats' parsers pass over the mark themselves; INI and
+            // .env would have it as part of the first key.
             match self {
                 case .Toml   => try flattenRoot(TomlDecoder.parse(text), &values)
                 case .Json   => try flattenRoot(JsonDecoder.parse(text, options: relaxed()), &values)
                 case .Yaml   => try flattenRoot(YamlDecoder.parse(text), &values)
-                case .DotEnv => try parseDotEnv(text, &values)
-                case .Ini    => try parseIni(text, &values)
+                case .DotEnv => try parseDotEnv(text.trimmingPrefix("\u{FEFF}"), &values)
+                case .Ini    => try parseIni(text.trimmingPrefix("\u{FEFF}"), &values)
                 case .Xml    => try parseXml(text, &values)
             }
         } catch {
@@ -275,15 +282,16 @@ fn flattenXml(_ element: XmlElement, _ path: String, _ values: inout Configurati
     }
 
     // Its own text, where it has some; an element with nothing, "".
-    var own = ""
+    var parts: String[] = []
     for child in element.children {
         match child {
-            case .Text(let part)  => own += part
-            case .CData(let part) => own += part
+            case .Text(let part)  => parts.append(part)
+            case .CData(let part) => parts.append(part)
             default               => { }
         }
     }
 
+    let own = parts.joined(separator: "")
     if !own.trimmed().isEmpty || !written && !path.isEmpty {
         try setOnce(&values, path, own.trimmed().isEmpty ? "" : own, "<\(element.name)>")
     }
@@ -311,11 +319,16 @@ fn parseDotEnv(_ text: String, _ values: inout ConfigurationValues) throws(Seria
             throw .Syntax(reason: "line \(i + 1): no name before '='")
         }
 
-        values.set(key.replacing("__", with: ConfigurationPath.separator), try dotEnvValue(rest.trimmed(), i + 1))
+        // White space after the '=' counts before a '#': 'KEY= # note' is
+        // empty, 'KEY=#x' is "#x", as dotenv has them.
+        let spaced = rest.trimmedStart() != rest
+        values.set(key.replacing("__", with: ConfigurationPath.separator), try dotEnvValue(rest.trimmed(), i + 1, spaced: spaced))
     }
 }
 
-fn dotEnvValue(_ text: String, _ line: Int) throws(SerializeError) -> String {
+// The value written after the '=', its white space trimmed: 'spaced'
+// whether there was some before it.
+fn dotEnvValue(_ text: String, _ line: Int, spaced before: Bool) throws(SerializeError) -> String {
     if text.hasPrefix("'") {
         let inside = text.trimmingPrefix("'")
         guard let (value, _) = inside.splitOnce("'") else {
@@ -326,41 +339,47 @@ fn dotEnvValue(_ text: String, _ line: Int) throws(SerializeError) -> String {
     }
 
     if text.hasPrefix("\"") {
-        var value = ""
-        var escaped = false
-        var first = true
-        for c in text {
-            if first {
-                first = false
-                continue
-            }
+        guard let value = dotEnvUnescaped(text.trimmingPrefix("\"")) else {
+            throw .Syntax(reason: "line \(line): a quote is not closed")
+        }
 
+        return value
+    }
+
+    // A comment begins at a '#' after white space.
+    var spaced = before
+    let value = text.prefix(while: { c in
+        if c == '#' && spaced {
+            return false
+        }
+
+        spaced = c == ' ' || c == '\t'
+        return true
+    })
+
+    return value.trimmed()
+}
+
+// The text up to the first quote that is not escaped, its escapes read;
+// none where there is no such quote. Written once, into room for all of it.
+fn dotEnvUnescaped(_ text: String) -> String? {
+    unsafe {
+        var value = StringWriter.allocate(capacity: text.utf8Count)
+        var escaped = false
+        for c in text {
             if escaped {
-                value = value + (c == 'n' ? "\n" : c == 't' ? "\t" : c == 'r' ? "\r" : "\(c)")
+                value.append(codePoint: (c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c).codePoint)
                 escaped = false
             } else if c == '\\' {
                 escaped = true
             } else if c == '"' {
-                return value
+                return value.finish()
             } else {
-                value = value + "\(c)"
+                value.append(codePoint: c.codePoint)
             }
         }
 
-        throw .Syntax(reason: "line \(line): a quote is not closed")
+        _ = value.finish()
+        return none
     }
-
-    // A comment begins at a '#' after white space.
-    var value = ""
-    var spaced = false
-    for c in text {
-        if c == '#' && spaced {
-            break
-        }
-
-        spaced = c == ' ' || c == '\t'
-        value = value + "\(c)"
-    }
-
-    return value.trimmed()
 }

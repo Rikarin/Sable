@@ -34,7 +34,7 @@ extension Binder {
 
         // 'assert(c)' for an '@autoclosure' 'c' passes a closure where its
         // value is wanted: forwarding it is calling it, in the new closure.
-        if let name = IdentifierNameSyntax.cast(bare), let forwarded = lookupLocal(name.identifier.text) as? ParameterSymbol, forwarded.isAutoclosure,
+        if let name = IdentifierNameSyntax.cast(bare), let forwarded = lookupLocal(name.identifier.name) as? ParameterSymbol, forwarded.isAutoclosure,
             conversions.classify(forwarded.type, type.returnType, false) == none {
             error(
                 .ERR_AutoclosureForwarded,
@@ -46,6 +46,7 @@ extension Binder {
         }
 
         let symbol = FunctionSymbol("", containingSymbol, syntax.node, .Private, .Ordinary)
+        symbol.isTaskBody = isTaskBody(syntax.node)
         symbol.parameters = []
         var thrown = type.thrownType
         if let unsettled = type.thrownType, isOpen(unsettled) {
@@ -116,7 +117,7 @@ extension Binder {
 
         var braced = false
         if isArrow, let parent = Compilation.syntaxParent(syntax.node), ExpressionStatementSyntax.cast(parent) != none, let outer = Compilation.syntaxParent(parent),
-            let brace = BraceClosureExpressionSyntax.cast(outer), brace.header == none, brace.statements.count == 1 {
+            let brace = BraceClosureExpressionSyntax.cast(outer), brace.header == none, Binder.saying(brace.statements).count == 1 {
             braced = true
         }
 
@@ -182,8 +183,16 @@ extension Binder {
         hasParameterList: Bool
     ) -> BoundExpression {
         let expected = Binder.expand(expectedType) as? FunctionTypeSymbol
+        let isOfFailed = closureOfFailedCall == syntax.node
+        let wasInFailed = isInFailedCall
+        isInFailedCall = isOfFailed
+        closureOfFailedCall = none
+        defer {
+            isInFailedCall = wasInFailed
+        }
 
         let symbol = FunctionSymbol("", containingSymbol, syntax.node, .Private, .Ordinary)
+        symbol.isTaskBody = isTaskBody(syntax.node)
 
         // A closure is async where the context wants one, or where its
         // header says so, '(x: Int) async -> Int in', even if it never
@@ -243,7 +252,7 @@ extension Binder {
             // '(k: @escaping () -> Int) in' may keep the closure it is given;
             // so may a 'k' whose type the context gives as
             // '(@escaping () -> Int) -> ()'.
-            let parameter = ParameterSymbol(parameterSyntax.identifier.text, none, symbol, parameterSyntax.node, i)
+            let parameter = ParameterSymbol(parameterSyntax.identifier.name, none, symbol, parameterSyntax.node, i)
             parameter.modifier = inOut ? .InOut : .None
             if let written = parameterSyntax.type {
                 parameter.isEscaping = TypeBinder.isEscaping(written)
@@ -263,8 +272,8 @@ extension Binder {
                 }
             } else if let wanted = expected, i < wanted.parameterTypes.count, !isOpen(wanted.parameterTypes[i]) {
                 parameterType = wanted.parameterTypes[i]
-            } else {
-                error(.ERR_CannotInferType, parameterSyntax.node.span, "the type of '\(parameterSyntax.identifier.text)' cannot be inferred here, so write it")
+            } else if !isOfFailed {
+                error(.ERR_CannotInferType, parameterSyntax.node.span, "the type of '\(parameterSyntax.identifier.name)' cannot be inferred here, so write it")
             }
 
             let resolvedType = parameterType
@@ -324,7 +333,9 @@ extension Binder {
     ) -> BoundExpression {
         var returnType: TypeSymbol? = none
         if let declaredReturn = returnTypeSyntax {
-            returnType = headerType(declaredReturn, symbol)
+            // The type a generator's closure makes is its own; no other
+            // closure's body gives a 'some P' one (#1698).
+            returnType = writtenType(headerType(declaredReturn, symbol), declaredReturn.node.span, ofValue: Generators.yields(body))
         } else if let wanted = expected, !mentionsOpen(wanted.returnType) {
             returnType = wanted.returnType
         }
@@ -459,7 +470,7 @@ extension Binder {
                 }
 
                 let elementType = tuple.elementTypes[i]
-                let element = LocalSymbol(name.text, symbol, name.parent ?? body, false)
+                let element = LocalSymbol(name.name, symbol, name.parent ?? body, false)
                 element.typeResolver = { elementType }
                 declare(element.name, element)
                 elements.append(element)
@@ -548,14 +559,21 @@ extension Binder {
         return value
     }
 
-    /// A brace closure's statements, in the closure's own scope.
+    /// A brace closure's statements, in a scope inside its parameters' and
+    /// captures', as a function's body is: 'guard let self else { … }' names
+    /// the strong one anew (#1685).
     fn bindBraceBody(_ brace: BraceClosureExpressionSyntax, _ inferring: Bool) -> BoundBlock {
         let node = brace.node
+        pushScope()
+        defer {
+            popScope()
+        }
 
         // '{ $0 * 2 }' is a value, not a statement that throws one away: a
         // brace closure whose body is one expression returns it, which is
         // what makes the shorthand mean anything.
-        if brace.statements.count == 1, let only = ExpressionStatementSyntax.cast(brace.statements[0].node),
+        let said = Binder.saying(brace.statements)
+        if said.count == 1, let only = ExpressionStatementSyntax.cast(said[0].node),
             MatchExpressionSyntax.cast(only.expression.node) == none && AssignmentExpressionSyntax.cast(only.expression.node) == none {
             var value = bindExpression(only.expression, expectedType: inferring ? none : returnType)
             if inferring {
@@ -569,7 +587,7 @@ extension Binder {
         }
 
         var statements: BoundStatement[] = []
-        for statement in brace.statements {
+        for statement in said {
             statements.append(bindStatement(statement))
         }
 
@@ -639,7 +657,7 @@ extension Binder {
                 kind = .Unowned
             }
 
-            let name = item.identifier.text
+            let name = item.identifier.name
             if kind == .Weak || kind == .Unowned {
                 if let held = bindHeldCapture(item, name, kind) {
                     captures.append(held)
@@ -653,6 +671,7 @@ extension Binder {
                 let local = LocalSymbol(name, containingSymbol, item.node, false)
                 let type = value.type
                 local.typeResolver = { type }
+                local.isSelf = name == "self" && Binder.isSelf(value)
                 captures.append(BoundCapture(item.node, local, kind, value))
                 continue
             }
@@ -660,7 +679,10 @@ extension Binder {
             // A bare name in a capture list has to name something already in
             // scope; 'self' is the one that needs no local.
             if name == "self" || item.identifier.kind == SableKind.SelfKeyword.raw {
-                if let enclosing = enclosingType() {
+                if let outer = lookupLocal("self") as? LocalSymbol {
+                    // What '[weak self]' of a closure around it, unwrapped, is.
+                    captures.append(BoundCapture(item.node, outer, kind, BoundLocalAccess(item.node, outer, narrowing(of: outer))))
+                } else if let enclosing = enclosingType() {
                     captures.append(BoundCapture(item.node, enclosing, kind, BoundSelfAccess(item.node, Binder.selfTypeOf(enclosing), isMutable: selfIsMutable(enclosing))))
                 }
 
@@ -716,11 +738,11 @@ extension Binder {
             objectType = optional.underlyingType
         }
 
-        if !ClassBound.isClass(objectType) {
+        if !ClassBound.canBeHeld(objectType) {
             error(
                 isWeak ? .ERR_WeakNeedsOptionalClass : .ERR_UnownedNeedsClass,
                 item.node.span,
-                "'\(item.specifierToken?.text ?? "")' holds an object without keeping it alive, so it captures a class instance; '\(name)' is '\(value.type.toDisplayString())'"
+                "'\(item.specifierToken?.text ?? "")' holds an object without keeping it alive, so it captures a class instance; '\(name)' is '\(value.type.toDisplayString())'\(ClassBound.howToHold(objectType))"
             )
             return none
         }
@@ -728,6 +750,7 @@ extension Binder {
         let type = isWeak ? OptionalTypeSymbol(objectType) : objectType
         let local = LocalSymbol(name, containingSymbol, item.node, false)
         local.typeResolver = { type }
+        local.isSelf = name == "self" && Binder.isSelf(value)
         return BoundCapture(item.node, local, kind, convert(value, type, item.node))
     }
 
@@ -737,8 +760,28 @@ extension Binder {
             return BoundParameterAccess(syntax.node, parameter)
         }
 
-        error(.ERR_NameNotFound, syntax.node.span, "'\(name)' is only available inside a closure whose parameter types are known")
+        if !isInFailedCall {
+            error(.ERR_NameNotFound, syntax.node.span, "'\(name)' is only available inside a closure whose parameter types are known")
+        }
+
         return BoundError(syntax.node)
+    }
+
+    /// Binds the closures of a call that is an error, so that their bodies
+    /// are checked still. What only the call would say, the types of their
+    /// parameters or what '.On' is, is not asked for again (#1686).
+    fn bindClosuresAnyway(_ syntaxes: ExpressionSyntax[]) {
+        for syntax in syntaxes where Binder.isClosure(syntax) {
+            if Binder.isFunctionSyntax(syntax) {
+                closureOfFailedCall = Binder.unparenthesised(syntax).node
+                _ = bindExpression(syntax)
+                closureOfFailedCall = none
+            } else {
+                diagnosticBag.suppress()
+                _ = bindExpression(syntax)
+                diagnosticBag.unsuppress()
+            }
+        }
     }
 
     /// True for a type inference has not settled yet.
@@ -792,7 +835,7 @@ extension Binder {
     fn bindLabeledReference(_ syntax: LabeledReferenceExpressionSyntax) -> BoundExpression {
         var written: String[] = []
         for label in syntax.labels {
-            written.append(label.nameToken.text)
+            written.append(label.nameToken.name)
         }
 
         let named = bindExpression(syntax.expression)
@@ -908,7 +951,11 @@ extension Binder {
             return BoundError(group.syntax, [opened])
         }
 
-        var substitution = group.substitution ?? TypeSubstitution.empty
+        // Of several instances of its protocol, the one of the type wanted.
+        guard var substitution = instanceTaken(group, Binder.expand(expected) as? FunctionTypeSymbol) else {
+            return BoundError(group.syntax)
+        }
+
         var chosen: FunctionSymbol? = none
 
         if let wanted = Binder.expand(expected) as? FunctionTypeSymbol {
@@ -949,7 +996,7 @@ extension Binder {
             chosen = only
 
             // Nothing says what a generic function's own type parameters are.
-            if let first = only.ownTypeParameters.first {
+            if let first = only.ownTypeParameters.first ?? Binder.unsaidOfType(only, substitution).first {
                 error(
                     .ERR_CannotInferTypeArgument,
                     group.syntax.span,
@@ -960,6 +1007,10 @@ extension Binder {
         }
 
         guard let function = chosen else {
+            if let wanted = Binder.expand(expected) as? FunctionTypeSymbol, let type = group.memberOf, let method = group.needSelf.first(where: { conversions.classify(Binder.ownFunctionType($0, substitution), wanted, false) != none }) {
+                return noSelfFor(group.syntax, method, type)
+            }
+
             if group.candidates.count == 2 && Visibility.areRivals(group.candidates[0], group.candidates[1]) {
                 diagnosticBag.add(Visibility.givenTwice(group.candidates[0], group.candidates[1], group.syntax.span))
             } else if group.candidates.count > 1 {
@@ -982,7 +1033,7 @@ extension Binder {
         }
 
         // 'counter.bump' would change a copy the closure keeps, not counter.
-        if let receiver = through, function.isMutating && !isObject(receiver.type) {
+        if let receiver = through, function.isMutating && !isObject(group.isOptionalChain ? (receiver.type as? OptionalTypeSymbol)?.underlyingType ?? receiver.type : receiver.type) {
             error(
                 .ERR_NotAValue,
                 group.syntax.span,
@@ -992,12 +1043,15 @@ extension Binder {
         }
 
         // 'counter.bump' of an actor: a closure called later, anywhere,
-        // would call into the actor without waiting its turn (Swift's rule).
-        if through != none && !function.isStatic && function.functionKind == .Ordinary && !Binder.onMainActor(function) && Binder.isActorIsolated(function) && isolatedFromHere(function) {
+        // would call into the actor without waiting its turn (Swift's rule);
+        // so would the main actor's functions and initialisers taken off it.
+        // Where it may be taken, it stays: a closure is not Sendable (#1612).
+        let ofMain = Binder.onMainActor(function)
+        if Binder.isIsolable(function) && (function.functionKind == .Ordinary || function.functionKind == .Initializer && ofMain) && isolatedFromHere(function, through) {
             error(
                 .ERR_IsolatedWitness,
                 group.syntax.span,
-                "'\(function.name)' is isolated to \(Binder.isolation(function)), so it cannot be taken as a value: a call through it would not wait for the actor; call it in an async closure instead, which waits"
+                "'\(function.functionKind == .Initializer ? "\(Binder.initializedType(function)?.name ?? "").init" : function.name)' is isolated to \(Binder.isolation(function)), so it cannot be taken as a value here: a call through it would not wait for the actor; call it in an async closure instead, which waits"
             )
             return BoundError(group.syntax)
         }
@@ -1008,7 +1062,9 @@ extension Binder {
             return called
         }
 
-        let reference = BoundFunctionReference(group.syntax, Binder.ownFunctionType(function, substitution), through, function)
+        // 'a?.save' is there only where 'a' is, as 'a?.count' is (#1661).
+        let type = Binder.ownFunctionType(function, substitution)
+        let reference = BoundFunctionReference(group.syntax, group.isOptionalChain ? OptionalTypeSymbol(type) : type, through, function)
         reference.substitution = substitution
         return reference
     }
@@ -1230,7 +1286,8 @@ extension Binder {
     /// A 'some P' parameter's is settled as a declared one is: 'let f: (S)
     /// -> String = one' for 'fn one(_ x: some P)' as for '<T: P>(_ x: T)'.
     fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
-        let own = candidate.ownTypeParameters
+        var own = candidate.ownTypeParameters
+        own.append(contentsOf: Binder.unsaidOfType(candidate, known))
         if own.isEmpty {
             return known
         }
@@ -1267,11 +1324,16 @@ extension Binder {
     /// A function's type with these type arguments, each 'some P'
     /// parameter's among them (FunctionSymbol.applyOwn).
     static fn ownFunctionType(_ function: FunctionSymbol, _ substitution: TypeSubstitution) -> FunctionTypeSymbol {
-        if function.opaqueTypeParameters.isEmpty {
-            return Binder.apply(function.functionType, substitution)
+        var type = function.functionType
+        if function.functionKind == .Initializer {
+            type = Binder.makingItsType(type)
         }
 
-        return function.applyOwn(function.functionType, substitution) as! FunctionTypeSymbol
+        if function.opaqueTypeParameters.isEmpty {
+            return Binder.apply(type, substitution)
+        }
+
+        return function.applyOwn(type, substitution) as! FunctionTypeSymbol
     }
 
     // -----------------------------------------------------------------------
@@ -1390,7 +1452,7 @@ extension Binder {
 
             let defaults = Binder(compilation, scope, function).forDeclaredDefault(parameter)
             defaults.locals = function.declaredAmong
-            _ = defaults.bindDefaultValue(clause.value, parameter, parameter.type)
+            _ = defaults.asTaskBody(clause.value.node, parameter.isSendable, { defaults.bindDefaultValue(clause.value, parameter, parameter.type) })
             for diagnostic in defaults.diagnostics {
                 diagnosticBag.add(diagnostic)
             }
@@ -1419,6 +1481,10 @@ extension Binder {
         }
 
         exitNestedBody(outerNarrowing)
+
+        if let bound = body {
+            localBodies[function] = bound
+        }
 
         let result = BoundLocalFunction(statement.node, function, body)
         record(statement.node, result)

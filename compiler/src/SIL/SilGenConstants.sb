@@ -17,6 +17,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
 import Sable.Syntax
+import Sable.Text
 
 /// A constant's value as compile-time evaluation computed it: what the
 /// C#'s interpreter gives, a number, a Bool, a Char, a string, the parts of
@@ -47,6 +48,16 @@ public union ComputedValue {
     /// An enum's case and its payload, Nothing for none (SilInterpreter.EnumValue).
     Case(Int, ComputedValue)
 
+    /// A value only the program has, by its number, or the part of it that
+    /// the fields named lead to (CarriedValue).
+    Carried(Int, Int[])
+
+    /// A value as 'any P': its type, and it.
+    Boxed(SilType, ComputedValue)
+
+    /// A type, as a value.
+    TypeOf(SilType)
+
     /// One no literal can say: an object, a closure (SilInterpreter.Opaque).
     Opaque
 }
@@ -65,6 +76,10 @@ final class ConstantTable {
     var values: Dictionary<FieldSymbol, ComputedValue> = [:]
 
     var diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile)[] = []
+
+    /// What runs code while the program is lowered, while a lowering that
+    /// asked for it is (SilGenComputing.sb).
+    weak var computing: Computing? = none
 
     init() { }
 }
@@ -166,9 +181,13 @@ final class Evaluation {
     /// each is when code that calls its slot is.
     var waiting: Dictionary<String, String[]> = [:]
     var byName: Dictionary<String, FunctionSymbol> = [:]
-    var compileErrors: (site: SyntaxNode, tree: SourceFile)[] = []
+    var compileErrors: (site: SyntaxNode, tree: SourceFile, code: ErrorCode)[] = []
 
     var interpreter: SilInterpreter? = none
+
+    /// The types lowered as values, by what each is lowered to: what writes
+    /// a value of one out (SilGenComputing.sb).
+    var described: Dictionary<SilType, TypeSymbol> = [:]
 
     /// Set when code being lowered reads a constant that could not be
     /// computed: that has been reported, and what reads it is not run, to
@@ -229,6 +248,40 @@ extension SilGen {
         })
     }
 
+    /// Where the text has the word, no letter, digit or '_' beside it.
+    static fn placesOf(_ word: String, _ text: String) -> Int[] {
+        if !text.contains(word) {
+            return []
+        }
+
+        let bytes = text.utf8Bytes()
+        let wanted = word.utf8Bytes()
+        var places: Int[] = []
+        var i = 0
+        while i + wanted.count <= bytes.count {
+            if bytes[i] != wanted[0] || i > 0 && isWord(bytes[i - 1]) || i + wanted.count < bytes.count && isWord(bytes[i + wanted.count]) {
+                i += 1
+                continue
+            }
+
+            var same = 1
+            while same < wanted.count && bytes[i + same] == wanted[same] {
+                same += 1
+            }
+
+            if same == wanted.count {
+                places.append(i)
+            }
+
+            i += same
+        }
+
+        return places
+    }
+
+    static fn isWord(_ byte: U8) -> Bool =>
+        byte >= 0x61 && byte <= 0x7A || byte >= 0x41 && byte <= 0x5A || byte >= 0x30 && byte <= 0x39 || byte == 0x5F || byte >= 0x80
+
     fn evaluate() -> ConstantTable {
         let evaluation = self.evaluation!
         var constants: (field: FieldSymbol, syntax: ConstDeclarationSyntax, model: SemanticModel)[] = []
@@ -241,9 +294,10 @@ extension SilGen {
             // time. A file the lowering does not check has its constants
             // bound alone ('bodyModel'). A 'comptime' block may be in a body,
             // so it is looked for by its keyword. The text is searched
-            // first: walking every file's tree for either was most of a
-            // small edit's lowering, the standard library's files having
-            // neither. A library taken from its interface has no block, and
+            // first, for the word on its own, and the tree walked only down
+            // to where one is: walking every file's tree for either, or each
+            // file's whose comments have one, was most of a small edit's
+            // lowering. A library taken from its interface has no block, and
             // says which of its constants are computed.
             if compilation.isFromInterface(tree) {
                 for declared in compilation.interfaceDeclarations(tree) {
@@ -272,17 +326,19 @@ extension SilGen {
                 continue
             }
 
-            let text = tree.text
             var declarations: ConstDeclarationSyntax[] = []
-            if text.contains("const") {
-                for node in tree.root.descendantNodes() {
-                    if let declaration = ConstDeclarationSyntax.cast(node) {
+            for start in SilGen.placesOf("const", tree.text) {
+                for node in tree.root.descendantNodes(within: TextSpan(start: start, length: 1)) {
+                    if let declaration = ConstDeclarationSyntax.cast(node), declaration.constKeyword.span.start == start {
                         declarations.append(declaration)
                     }
                 }
             }
 
-            let comptime = text.contains("comptime") && tree.root.descendantTokens().contains(where: { $0.kind == SableKind.ComptimeKeyword.raw })
+            let comptime = SilGen.placesOf("comptime", tree.text).contains(where: { start in
+                tree.root.descendantTokens(within: TextSpan(start: start, length: 1)).contains(where: { $0.kind == SableKind.ComptimeKeyword.raw })
+            })
+
             if declarations.isEmpty && !comptime {
                 continue
             }
@@ -342,9 +398,11 @@ extension SilGen {
             }
         }
 
-        evaluation.interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
+        let interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
+        interpreter.isCompileTime = true
+        evaluation.interpreter = interpreter
 
-        for constant in constants {
+        for constant in constants where !dependsOnType(constant.field) {
             ensureEvaluated(constant.field)
         }
 
@@ -391,15 +449,23 @@ extension SilGen {
         return lowered
     }
 
-    fn lowerNow(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ model: SemanticModel) -> Bool {
+    fn lowerNow(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ model: SemanticModel) -> Bool =>
+        lowerNow(name, symbol, body, model.tree, .unit, .empty, [])
+
+    /// Lowers a function that runs 'body' and gives a value of the type, in
+    /// the instance 'substitution' says. 'given' are the parts of the body
+    /// only the program has the values of.
+    fn lowerNow(_ name: String, _ symbol: FunctionSymbol, _ body: BoundBlock, _ tree: SourceFile, _ result: SilType, _ substitution: TypeSubstitution, _ given: BoundExpression[]) -> Bool {
         let before = diagnosticBag.count
-        lastLowered = model.tree
-        let function = SilFunction(name, FunctionType([], .unit))
-        function.sourceFile = model.tree.path
+        lastLowered = tree
+        let function = SilFunction(name, FunctionType([], result))
+        function.sourceFile = tree.path
         let evaluation = self.evaluation!
         let outer = evaluation.inInitialiser
         evaluation.inInitialiser = true
-        FunctionLowering(self, symbol, function, textOf(model.tree), .empty).lower(body)
+        let lowering = FunctionLowering(self, symbol, function, textOf(tree), substitution)
+        lowering.given = given
+        lowering.lower(body)
         evaluation.inInitialiser = outer
 
         function.removeUnreachableBlocks()
@@ -478,8 +544,56 @@ extension SilGen {
             return
         }
 
-        evaluation.table.values[field] = interpreter.globalValue(global.name) ?? .Nothing
+        let value = interpreter.globalValue(global.name) ?? .Nothing
+        evaluation.table.values[field] = lower(field.type).map({ SilGen.holdsHashes(value, $0) }) ?? false ? .Opaque : value
     }
+
+    /// Whether the value holds a dictionary that has entries. Where they are
+    /// in its table depends on the hash seed, which a program draws as it
+    /// starts: so no literal can say one, and the constant is computed again
+    /// as the program starts, with the program's seed (#1609).
+    static fn holdsHashes(_ value: ComputedValue, _ type: SilType) -> Bool {
+        match value {
+            case .Parts(let parts) => {
+                if let structType = type as? StructType {
+                    if structType.name.hasPrefix("Sable.Core.Dictionary$of$") {
+                        return SilGen.elementsIn(value) > 0
+                    }
+
+                    return parts.count == structType.fields.count && (0..<parts.count).contains(where: { SilGen.holdsHashes(parts[$0], structType.fields[$0].type) })
+                }
+
+                if let tuple = type as? TupleType {
+                    return parts.count == tuple.elements.count && (0..<parts.count).contains(where: { SilGen.holdsHashes(parts[$0], tuple.elements[$0]) })
+                }
+
+                if let fixed = type as? FixedArrayType {
+                    return parts.contains(where: { SilGen.holdsHashes($0, fixed.element) })
+                }
+
+                return false
+            }
+            case .Elements(let elements) => {
+                guard let arrayType = type as? ArrayType, SilGen.mayHoldHashes(arrayType.element) else {
+                    return false
+                }
+
+                return elements.contains(where: { SilGen.holdsHashes($0, arrayType.element) })
+            }
+            case .Case(let index, let payload) => {
+                guard let enumType = type as? EnumType, index < enumType.cases.count, let payloadType = enumType.cases[index].payload else {
+                    return false
+                }
+
+                return SilGen.holdsHashes(payload, payloadType)
+            }
+            default => return false
+        }
+    }
+
+    /// Whether a value of the type has parts to look into: a constant
+    /// array of a great many numbers has none.
+    static fn mayHoldHashes(_ type: SilType) -> Bool => type is StructType || type is TupleType || type is FixedArrayType || type is ArrayType || type is EnumType
 
     fn modelOf(_ syntax: SyntaxNode) -> SemanticModel? {
         guard let tree = compilation.treeOf(syntax) else {
@@ -500,32 +614,53 @@ extension SilGen {
         }
     }
 
+    /// The error a trap of 'compileError("...")', or of an 'ExpressionError',
+    /// asks for, and where; none for another trap.
+    fn compileErrorSaid(_ message: String) -> (code: ErrorCode, site: SyntaxNode, tree: SourceFile, message: String)? {
+        let marker = SilGen.compileErrorPrefix + " #"
+        guard message.hasPrefix(marker), let evaluation = self.evaluation else {
+            return none
+        }
+
+        let rest = message.slice(from: marker.count, to: message.count)
+        var colon = -1
+        var position = 0
+        for c in rest {
+            if c == ':' {
+                colon = position
+                break
+            }
+
+            position += 1
+        }
+
+        guard colon >= 0, let index = rest.slice(from: 0, to: colon).toInt(), index >= 0 && index < evaluation.compileErrors.count else {
+            return none
+        }
+
+        let at = evaluation.compileErrors[index]
+        return (code: at.code, site: at.site, tree: at.tree, message: rest.slice(from: colon + 1, to: rest.count).trimmed())
+    }
+
     /// What Run does when the interpreter traps
     /// (src/Sable.SIL/SilGen.Constants.cs:326-347): says why, and is false.
     /// A 'compileError("...")' is reported at its call.
     fn reportTrap(_ message: String, _ at: SyntaxNode, _ tree: SourceFile, _ what: String) -> Bool {
         let evaluation = self.evaluation!
         let table = evaluation.table
-        let marker = SilGen.compileErrorPrefix + " #"
-        if message.hasPrefix(marker) {
-            let rest = message.slice(from: marker.count, to: message.count)
-            var colon = -1
-            var position = 0
-            for c in rest {
-                if c == ':' {
-                    colon = position
-                    break
-                }
+        if let said = compileErrorSaid(message) {
+            table.diagnostics.append((diagnostic: .error(said.code, said.site.span, said.message), tree: said.tree))
+            return false
+        }
 
-                position += 1
-            }
-
-            if colon >= 0, let index = rest.slice(from: 0, to: colon).toInt(), index < evaluation.compileErrors.count {
-                let site = evaluation.compileErrors[index]
-                let said = rest.slice(from: colon + 1, to: rest.count)
-                table.diagnostics.append((diagnostic: .error(.ERR_CompileError, site.site.span, said.trimmed()), tree: site.tree))
-                return false
-            }
+        // What a constant function of the library asked, that the rules the
+        // binder holds code to (CompileTimeRules) could not see from its name.
+        if message.hasPrefix(SilInterpreter.askedSystem) {
+            table.diagnostics.append((
+                diagnostic: .error(.ERR_NotConstant, at.span, "\(what) cannot be computed while compiling: it \(message), and each build would differ"),
+                tree: tree,
+            ))
+            return false
         }
 
         // Arithmetic that overflows or divides by zero is what the binder's
@@ -673,7 +808,7 @@ extension SilGen {
     /// none, when it is read from its global. In compile-time evaluation,
     /// it is computed first, and read from its global.
     public fn constantRead(_ field: FieldSymbol) -> ConstantReading? {
-        if !field.isConstant {
+        if !field.isConstant || dependsOnType(field) {
             return none
         }
 
@@ -807,7 +942,7 @@ extension SilGen {
                 output.compact(index)
                 return SilGen.encode(payload, output)
             }
-            case .Opaque => return false
+            case .Opaque, .Carried(_, _), .Boxed(_, _), .TypeOf(_) => return false
         }
 
         return true
@@ -973,9 +1108,14 @@ extension SilGen {
                     return false
                 }
 
+                // One whose deinit runs as it goes is made where it is read.
+                if let held = payloadType as? StructType, held.deinitFunction != none {
+                    return false
+                }
+
                 return SilGen.isLiteral(payload, payloadType)
             }
-            case .Opaque => return false
+            case .Opaque, .Carried(_, _), .Boxed(_, _), .TypeOf(_) => return false
         }
     }
 }
@@ -1050,7 +1190,7 @@ extension FunctionLowering {
                     return emit(EnumInst(enumType, index, payloadValue))
                 }
             }
-            case .Opaque => { }
+            case .Opaque, .Carried(_, _), .Boxed(_, _), .TypeOf(_) => { }
         }
 
         fatalError("a constant of type \(type.description) is not a literal")
@@ -1069,7 +1209,7 @@ extension FunctionLowering {
         var reason: String
         if let evaluation = generator.evaluation {
             reason = "\(SilGen.compileErrorPrefix) #\(evaluation.compileErrors.count): \(message)"
-            evaluation.compileErrors.append((site: call.syntax, tree: generator.modelOf(call.syntax)?.tree ?? generator.compilation.syntaxTrees[0]))
+            evaluation.compileErrors.append((site: call.syntax, tree: generator.modelOf(call.syntax)?.tree ?? generator.compilation.syntaxTrees[0], code: .ERR_CompileError))
         } else {
             reason = "\(SilGen.compileErrorPrefix): \(message)"
         }

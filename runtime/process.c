@@ -197,10 +197,21 @@ static void child_main(void *argument) {
 // program's. 8192: three more after those — the account's name it runs as
 // (Windows), its password's address, at which are its UTF-8 bytes and a
 // NUL, and their count; the bytes are zeroed here once it is started, or
-// is not.
+// is not. 16384: the last of 'files' is the terminal it is started in, and a
+// stream that is a handle and has no number is that. 32768: the first of
+// 'arguments' is no argument but the ProcessSpec's 'raw', of those after it.
 int64_t sable_process_spawn(const SableString *program, const SableArray *arguments, const SableArray *environment, int64_t flags,
     const SableString *directory, const SableArray *files) {
     ProcessSpec spec = { .argv = c_strings(program, arguments) };
+    char *raw = NULL;
+    if ((flags & 32768) != 0 && spec.argv[1] != NULL) {
+        raw = spec.argv[1];
+        for (char **at = spec.argv + 1; *at != NULL; at++) {
+            at[0] = at[1];
+        }
+    }
+
+    spec.raw = raw;
     char **variables = (flags & 64) != 0 ? c_strings(NULL, environment) : NULL;
     char *start = directory->length == 0 ? NULL : c_string(directory);
     char **names = c_strings(NULL, files);
@@ -210,6 +221,14 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         spec.stdio[i] = (flags & (128 << i)) != 0 ? STDIO_HANDLE : (int)(flags >> (2 * i)) & 3;
         spec.files[i] = names[i];
         spec.handles[i] = spec.stdio[i] == STDIO_HANDLE ? (intptr_t)strtoll(names[i], NULL, 10) : -1;
+        if (spec.stdio[i] == STDIO_HANDLE && names[i][0] == '\0') {
+            spec.stdio[i] = STDIO_TERMINAL;
+        }
+    }
+
+    if ((flags & 16384) != 0) {
+        spec.has_terminal = true;
+        spec.terminal = (intptr_t)strtoll(names[files->count - 1], NULL, 10);
     }
 
     spec.session = (flags & 1024) != 0;
@@ -250,6 +269,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
     }
 
     free_strings(spec.argv);
+    free(raw);
     free_strings(names);
     free(start);
     if (variables != NULL) {

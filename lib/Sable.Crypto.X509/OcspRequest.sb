@@ -1,0 +1,195 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+
+/// A request to an authority's responder: whether certificates are revoked
+/// (the Online Certificate Status Protocol, RFC 6960). Its `der` is what is
+/// sent, as HTTP's `application/ocsp-request`; the answer is an
+/// `OcspResponse`.
+///
+/// The nonce, random bytes the answer is to repeat (RFC 9654), shows that
+/// an answer was made for this request and is not an old one that someone
+/// sends again. Many responders answer with what they signed before for all
+/// who ask, and leave it out; `OcspResponse.check` is told whether it must
+/// be there.
+///
+/// ```sable
+/// let key = Ed25519PrivateKey.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+/// let request = try! OcspRequest(for: root, issuer: root)
+/// let read = try! OcspRequest.parse(der: request.der)
+/// assert(read == request && read.nonce!.count == 32)
+/// assert(read.certificates == [try! OcspCertificateId(root, issuer: root)])
+/// ```
+@derive(Equatable, Debug)
+public struct OcspRequest: Sendable {
+    /// The most bytes a nonce has (RFC 9654).
+    static let maximumNonce: Int = 128
+
+    /// The most certificates a request that is read is about.
+    static let maximumCertificates: Int = 1000
+
+    /// The most bytes a request that is read has.
+    static let maximumBytes: Int = 1 << 20
+
+    /// Which certificates are asked about.
+    public let certificates: OcspCertificateId[]
+
+    /// The nonce; none if there is none.
+    public let nonce: U8[]?
+
+    /// A request about the certificate, of its issuer. The nonce is random
+    /// unless another is given, or none.
+    public init(for certificate: Certificate, issuer: Certificate, nonce: U8[]? = OcspRequest.randomNonce()) throws(CertificateError) {
+        try self.init([try OcspCertificateId(certificate, issuer: issuer)], nonce: nonce)
+    }
+
+    /// A request about each of the certificates. The nonce has 1 to 128
+    /// bytes.
+    public init(_ certificates: OcspCertificateId[:], nonce: U8[]? = OcspRequest.randomNonce()) throws(CertificateError) {
+        if certificates.isEmpty {
+            throw .Invalid(reason: "an OCSP request about no certificate")
+        }
+
+        if let nonce {
+            if nonce.isEmpty || nonce.count > OcspRequest.maximumNonce {
+                throw .Invalid(reason: "an OCSP nonce of \(nonce.count) bytes, not 1 to \(OcspRequest.maximumNonce)")
+            }
+        }
+
+        self.certificates = certificates.toArray()
+        self.nonce = nonce
+    }
+
+    /// Thirty-two random bytes, as RFC 9654 asks.
+    public static fn randomNonce() -> U8[] {
+        return SecureRandom.bytes(32)
+    }
+
+    /// The request in DER.
+    public var der: U8[] {
+        get {
+            // What is written is of checked values, which no writing fails.
+            return try! self.written()
+        }
+    }
+
+    fn written() throws(AsnError) -> U8[] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.beginSequence()
+        for each in certificates {
+            try writer.beginSequence()
+            try each.write(writer)
+            try writer.endSequence()
+        }
+
+        try writer.endSequence()
+        if let nonce {
+            try writer.beginExplicit(.context(2))
+            try writer.beginSequence()
+            try OcspRequest.nonceExtension(nonce).write(writer)
+            try writer.endSequence()
+            try writer.endExplicit()
+        }
+
+        try writer.endSequence()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    static fn nonceExtension(_ nonce: U8[:]) throws(AsnError) -> CertificateExtension {
+        return try CertificateBuilder.value(KnownExtensions.ocspNonce, isCritical: false) { (value) throws(AsnError) in
+            try value.writeOctetString(nonce)
+        }
+    }
+
+    /// The extensions' nonce, if it is there.
+    static fn readNonce(_ extensions: CertificateExtension[:]) throws(AsnError) -> U8[]? {
+        for each in extensions {
+            if each.identifier == KnownExtensions.ocspNonce {
+                var value = AsnReader(each.value, rules: .Der)
+                let nonce = (try value.readOctetString()).toArray()
+                try value.finish()
+                if nonce.isEmpty || nonce.count > OcspRequest.maximumNonce {
+                    throw .OutOfRange(at: 0, reason: "a nonce of \(nonce.count) bytes")
+                }
+
+                return nonce
+            }
+        }
+
+        return none
+    }
+
+    /// A request in DER, as a responder is sent it: of 1000 certificates and
+    /// a mebibyte at most. Who asks, and a signature of theirs, are read past
+    /// and not told; a critical extension that is not the nonce is refused.
+    public static fn parse(der: U8[:]) throws(CertificateError) -> OcspRequest {
+        if der.count > OcspRequest.maximumBytes {
+            throw .LimitExceeded(reason: "an OCSP request of \(der.count) bytes")
+        }
+
+        var certificates: OcspCertificateId[] = []
+        var nonce: U8[]? = none
+        do {
+            var reader = AsnReader(der, rules: .Der)
+            var outer = try reader.readSequence()
+            try reader.finish()
+            var request = try outer.readSequence()
+            if outer.isNext(.context(0)) {
+                _ = try outer.readEncoded()
+            }
+
+            try outer.finish()
+            if request.isNext(.context(0)) {
+                throw AsnError.Malformed(at: 0, reason: "an OCSP request of another version than 1")
+            }
+
+            if request.isNext(.context(1)) {
+                _ = try request.readEncoded()
+            }
+
+            var list = try request.readSequence()
+            while !list.isAtEnd {
+                if certificates.count == OcspRequest.maximumCertificates {
+                    throw AsnError.OutOfRange(at: 0, reason: "more than \(OcspRequest.maximumCertificates) certificates")
+                }
+
+                var one = try list.readSequence()
+                certificates.append(try OcspCertificateId(reading: &one))
+                if one.isNext(.context(0)) {
+                    var tagged = try one.readExplicit(.context(0))
+                    try OcspRequest.checkKnown(try CertificateExtension.readAll(&tagged))
+                    try tagged.finish()
+                }
+
+                try one.finish()
+            }
+
+            if request.isNext(.context(2)) {
+                var tagged = try request.readExplicit(.context(2))
+                let extensions = try CertificateExtension.readAll(&tagged)
+                try tagged.finish()
+                try OcspRequest.checkKnown(extensions)
+                nonce = try OcspRequest.readNonce(extensions)
+            }
+
+            try request.finish()
+        } catch {
+            throw .Malformed(reason: "not an OCSP request: \(error.description())")
+        }
+
+        return try OcspRequest(certificates, nonce: nonce)
+    }
+
+    static fn checkKnown(_ extensions: CertificateExtension[:]) throws(AsnError) {
+        for each in extensions {
+            if each.isCritical && each.identifier != KnownExtensions.ocspNonce {
+                throw .Malformed(at: 0, reason: "a critical extension that is not known: \(each.identifier)")
+            }
+        }
+    }
+}

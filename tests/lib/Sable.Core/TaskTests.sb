@@ -303,6 +303,156 @@ fn aCancellationHandlersOperationMayThrow() async {
     }
 }
 
+@test
+fn aShieldHidesACancellationThatCameBeforeIt() async {
+    let cancelled = Latch()
+    let task = Task.spawn {
+        await cancelled.wait()
+        let before = Task.isCancelled
+        let inside = await withTaskCancellationShield {
+            await Task.yield()
+            return Task.isCancelled || (try? Task.checkCancellation()) == none
+        }
+
+        return [before, inside, Task.isCancelled]
+    }
+
+    task.cancel()
+    await cancelled.open()
+    assertEqual(await task.value, [true, false, true])
+}
+
+@test
+fn aCancellationInAShieldIsSeenAfterTheOutermost() async {
+    let entered = Latch()
+    let cancelled = Latch()
+    let task = Task.spawn {
+        var seen: Bool[] = []
+        await withTaskCancellationShield {
+            await withTaskCancellationShield {
+                await entered.open()
+                await cancelled.wait()
+                seen.append(Task.isCancelled)
+            }
+
+            seen.append(Task.isCancelled)
+        }
+
+        seen.append(Task.isCancelled)
+        return seen
+    }
+
+    await entered.wait()
+    task.cancel()
+    expect(task.isCancellationRequested)
+    await cancelled.open()
+    assertEqual(await task.value, [false, false, true])
+}
+
+@test
+fn aShieldInATaskNotCancelledChangesNothing() async {
+    let task = Task.spawn {
+        let inside = await withTaskCancellationShield { Task.isCancelled }
+        return inside || Task.isCancelled
+    }
+
+    expect(!(await task.value))
+}
+
+@test
+fn aHandlerAroundAShieldRunsAtOnceAndOneInItNever() async {
+    let around = Atomic(0)
+    let within = Atomic(0)
+    let entered = Latch()
+    let cancelled = Latch()
+    let task = Task.spawn {
+        await withTaskCancellationHandler(operation: {
+            await withTaskCancellationShield {
+                await withTaskCancellationHandler(operation: {
+                    await entered.open()
+                    await cancelled.wait()
+                }, onCancel: { within.store(1) })
+            }
+        }, onCancel: { around.store(1) })
+    }
+
+    await entered.wait()
+    task.cancel()
+    assertEqual(around.load(), 1)
+    await cancelled.open()
+    await task.value
+    assertEqual(within.load(), 0)
+}
+
+@test
+fn childrenOfAShieldAreCancelledAsItEndsAndOthersAtOnce() async {
+    let entered = Latch()
+    let cancelled = Latch()
+    let task = Task.spawn {
+        let before = Task.spawn {
+            while !Task.isCancelled {
+                await Task.yield()
+            }
+        }
+
+        let (within, seen) = await withTaskCancellationShield {
+            let within = Task.spawn {
+                while !Task.isCancelled {
+                    await Task.yield()
+                }
+            }
+
+            await entered.open()
+            await cancelled.wait()
+            // Cancelled already, so it ends.
+            await before.value
+
+            // In a shield of the cancelled task a group is not cancelled, and
+            // may be by itself.
+            let group = await withTaskGroup(of: Bool.self) { group in
+                group.spawn { Task.isCancelled }
+                let first = await group.next()
+                group.cancelAll()
+                group.spawn { Task.isCancelled }
+                let second = await group.next()
+                return first == false && second == true
+            }
+
+            return (within, group && !within.isCancellationRequested)
+        }
+
+        // The shield is over.
+        await within.value
+        return seen && within.isCancellationRequested
+    }
+
+    await entered.wait()
+    task.cancel()
+    await cancelled.open()
+    expect(await task.value)
+}
+
+@test
+fn aShieldEndsWhereItsWorkThrows() async {
+    let cancelled = Latch()
+    let task = Task.spawn {
+        await cancelled.wait()
+        do {
+            try await withTaskCancellationShield { () throws(Refusal) in
+                throw .No
+            }
+        } catch {
+            return Task.isCancelled && error == .No
+        }
+
+        return false
+    }
+
+    task.cancel()
+    await cancelled.open()
+    expect(await task.value)
+}
+
 class Flag {
     var value: Bool = false
 

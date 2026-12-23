@@ -1,0 +1,183 @@
+module Compiler.Symbols
+
+// An actor's 'init' runs beside nobody only while nobody else has the actor
+// (docs/02 §2.7, #1687): it takes no turn, as a method called from outside
+// does. Once 'self' has been given to anything, a task among it, another may
+// be running on the actor, and its state is the actor's as it is from
+// outside. Swift's rule, by the same flow through the body.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What an actor's initialiser does with 'self' as a whole.
+struct GivenSelf {
+    /// The member each use of 'self' reaches, where it is one of a member.
+    var members: Dictionary<BoundNode, Symbol> = [:]
+
+    /// What is in the closures a task runs, which wait their turn.
+    var inTasks = Set<BoundNode>()
+
+    init(_ body: BoundNode) {
+        var pending = [(body, false)]
+        while let (node, inTask) = pending.popLast() {
+            if inTask {
+                inTasks.insert(node)
+            }
+
+            if let call = node as? BoundCall, let receiver = call.receiver {
+                members[receiver] = call.function
+            } else if let access = node as? BoundFieldAccess, let receiver = access.receiver {
+                members[receiver] = access.field
+            } else if let access = node as? BoundIndexAccess, let called = access.subscriptFunction {
+                members[access.receiver] = called
+            } else if let call = node as? BoundCall {
+                members[call] = call.function
+            }
+
+            let within = inTask || ((node as? BoundClosure)?.symbol.isTaskBody ?? false)
+            for child in node.children {
+                pending.append((child, within))
+            }
+        }
+    }
+
+    /// Whether a step gives the actor to code that may run beside this.
+    fn gives(_ op: FlowOp, _ type: NamedTypeSymbol) -> Bool {
+        if op.kind != .Read && op.kind != .Delegate && op.kind != .Touch {
+            return false
+        }
+
+        // A task's closure that names any of the actor's state has it.
+        if inTasks.contains(op.node) {
+            return op.symbol is FieldSymbol || op.symbol === type
+        }
+
+        guard op.symbol === type else {
+            return false
+        }
+
+        var member = members[op.node]
+        if op.kind == .Delegate {
+            member = (op.node as? BoundCall)?.function
+        }
+
+        guard let used = member else {
+            return true
+        }
+
+        var seen = Set<Symbol>()
+        return GivenSelf.mayGive(used, type, &seen)
+    }
+
+    /// Whether a member of the actor may give 'self' to other code, by what
+    /// it is written with: 'self' other than to reach a member, a closure,
+    /// which may be a task's, a member's name that is not called, or a call
+    /// of another member that may.
+    static fn mayGive(_ member: Symbol, _ type: NamedTypeSymbol, _ seen: inout Set<Symbol>) -> Bool {
+        if !seen.insert(member) {
+            return false
+        }
+
+        // A memberwise or implicit initialiser gives nothing away.
+        guard let declaration = member.declaringSyntax.first else {
+            return !member.isSynthesized
+        }
+
+        var pending = [declaration]
+        while let node = pending.popLast() {
+            if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none {
+                return true
+            }
+
+            pending.append(contentsOf: node.childNodes)
+        }
+
+        let tokens = declaration.descendantTokens().toArray()
+        for i in 0..<tokens.count {
+            let next = i + 1 < tokens.count ? tokens[i + 1].kind : 0
+            if tokens[i].kind == SableKind.SelfKeyword.raw {
+                if next != SableKind.DotToken.raw {
+                    return true
+                }
+            } else if tokens[i].kind == SableKind.IdentifierToken.raw {
+                for named in type.originalDefinition.members(named: tokens[i].text) {
+                    if named === member {
+                        continue
+                    }
+
+                    if let function = named as? FunctionSymbol, !function.isStatic {
+                        if next != SableKind.OpenParenToken.raw || GivenSelf.mayGive(function, type, &seen) {
+                            return true
+                        }
+                    } else if let field = named as? FieldSymbol, field.isComputed, GivenSelf.mayGive(field, type, &seen) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+}
+
+extension Binder {
+    /// The actor's state used in its 'init' after 'self' has been given to
+    /// other code on some way there.
+    fn checkActorInitializer(_ body: BoundBlock, _ graph: ControlFlowGraph, _ object: InitializedSelf) {
+        let type = object.type
+        let given = GivenSelf(body)
+        let blocks = graph.blocks
+        let reachable = graph.reachable()
+        var leaving = Bool[](repeating: false, count: blocks.count)
+        var changed = true
+        while changed {
+            changed = false
+            for block in blocks where reachable[block.ordinal] && !leaving[block.ordinal] {
+                if block.predecessors.contains(where: { leaving[$0.ordinal] }) || block.ops.contains(where: { given.gives($0, type) }) {
+                    leaving[block.ordinal] = true
+                    changed = true
+                }
+            }
+        }
+
+        var reported = Set<Symbol>()
+        for block in blocks where reachable[block.ordinal] {
+            var isGiven = block.predecessors.contains(where: { leaving[$0.ordinal] })
+            for op in block.ops {
+                if isGiven, !given.inTasks.contains(op.node), !ScopeChecker.inUnsafe(op.node.syntax), let state = Binder.actorState(op, given, type), reported.insert(state) {
+                    error(
+                        .ERR_ActorStateFromOutside,
+                        op.node.syntax.span,
+                        "'\(state.name)' is the state of the actor '\(type.name)', and 'self' was given to other code before this, which may be running on the actor now: an 'init' does not wait for its turn; "
+                        + "do this before 'self' is given, or in a method that is called with 'await'"
+                    )
+                }
+
+                isGiven = isGiven || given.gives(op, type)
+            }
+        }
+    }
+
+    /// The isolated member of the actor a step of its 'init' uses: a stored
+    /// property another may change, or that is not Sendable, or a method.
+    static fn actorState(_ op: FlowOp, _ given: GivenSelf, _ type: NamedTypeSymbol) -> Symbol? {
+        if op.kind != .Read && op.kind != .Write && op.kind != .Touch {
+            return none
+        }
+
+        if let field = op.symbol as? FieldSymbol {
+            return field.isStatic || field.isNonisolated || !field.isMutable && (op.kind == .Write || Sendability.isSendable(field.type)) ? none : field
+        }
+
+        guard op.symbol === type, let member = given.members[op.node], Binder.isIsolable(member), Binder.isActorIsolated(member) else {
+            return none
+        }
+
+        if let field = member as? FieldSymbol, !field.isComputed {
+            return none
+        }
+
+        return member
+    }
+}

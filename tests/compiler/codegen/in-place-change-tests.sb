@@ -1,0 +1,135 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// What changes in place, and what the caller sees of it (#1342, #1343,
+// #1344, #1349, #1369, #1392, #1405).
+//=== a-variable-of-an-existential-type-changes-and-its-copies-do-not
+module Test
+protocol Counter {
+    var n: Int { get set }
+    mutating fn bump()
+}
+struct Plain: Counter {
+    var n = 0
+    mutating fn bump() { n += 1 }
+}
+class Holder { var kept: any Counter = Plain() }
+fn up(_ c: inout any Counter) { c.bump() }
+fn main() {
+    var c: any Counter = Plain()
+    let before = c
+    c.bump()
+    c.n += 5
+    up(&c)
+    print("\(c.n) \(before.n)")
+    let holder = Holder()
+    holder.kept.bump()
+    up(&holder.kept)
+    print("\(holder.kept.n)")
+}
+//=== a-closure-that-does-not-escape-changes-the-callers-inout
+module Test
+final class Box { var get: (() -> Int)? = none }
+fn each(_ n: Int, _ body: (Int) -> Void) { for i in 0..<n { body(i) } }
+fn sum(_ x: inout Int) {
+    each(4) { i in x += i }
+    fn twice() { x *= 2 }
+    twice()
+    each(1) { _ in twice() }
+}
+fn keep(_ x: inout Int, _ b: Box) {
+    b.get = { x }
+    x += 1
+}
+fn main() {
+    var v = 1
+    sum(&v)
+    print("\(v)")
+    let b = Box()
+    keep(&v, b)
+    v = 5
+    print("\(b.get!()) \(v)")
+}
+//=== a-narrowed-binding-is-lent-as-it-was-declared
+module Test
+class Animal { var name: String => "animal" }
+final class Dog: Animal { override var name: String => "dog" }
+fn replace(_ a: inout Animal) { a = Animal() }
+fn clear(_ o: inout Int?) { o = none }
+fn change(_ f: (inout Int?) -> Void, _ o: inout Int?) { f(&o) }
+fn main() {
+    var a: Animal = Dog()
+    print(a.name)
+    if a is Dog { replace(&a) }
+    print(a.name)
+    var o: Int? = 3
+    if o != none {
+        clear(&o)
+        print(o == none ? "none" : "some")
+    }
+    o = 4
+    if o != none { change(clear, &o) }
+    print(o == none ? "none" : "some")
+}
+//=== a-nonisolated-member-waits-for-the-actor
+module Test
+import Sable.Concurrency
+actor Tally {
+    var n = 0
+    var names: String[] = []
+    let id = 7
+    fn bump() { n += 1 }
+    fn add(_ name: String) { names.append(name) }
+    nonisolated fn label() -> String => "tally \(id)"
+    nonisolated fn twice() async -> Int {
+        await bump()
+        await add("a")
+        return await n * 10 + await names.count
+    }
+}
+fn main() async {
+    let t = Tally()
+    print(t.label())
+    print("\(await t.twice())")
+}
+//=== the-main-actors-globals-are-reached-on-it
+module Test
+import Sable.Concurrency
+@MainActor private var total = 0
+@MainActor private var names: String[] = []
+@MainActor
+final class Window {
+    static var opened = 0
+    var title = "w"
+    static fn open() { opened += 1 }
+}
+@MainActor private let window = Window()
+@MainActor fn add(_ n: Int) { total += n; names.append("n\(n)") }
+fn work(_ n: Int) async -> Int {
+    for _ in 0..<100 {
+        await add(n)
+        await Window.open()
+        _ = await total + await names.count
+    }
+    return await names[0].count
+}
+fn main() async {
+    let tasks = (0..<8).map { i in Task.detached { await work(i) } }
+    var lengths = 0
+    for task in tasks { lengths += await task.value }
+    let later = Task.spawn { await add(1); await Window.open() }
+    await later.value
+    print("\(total) \(names.count) \(Window.opened) \(lengths) \(window.title)")
+}
+//=== an-unsafe-variable-is-used-where-the-code-vouches
+module Test
+unsafe private var level = 0
+struct Settings { unsafe static var depth = 1 }
+unsafe fn raise() -> Int { level += 1; return level }
+fn main() {
+    unsafe {
+        level = 3
+        Settings.depth += 1
+        print("\(raise()) \(Settings.depth)")
+    }
+}

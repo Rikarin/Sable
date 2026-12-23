@@ -131,89 +131,130 @@ public final class OnlyPredecessors {
 /// found for all of them when one is first asked after.
 public final class LoopBlocks {
     let function: SilFunction
-    var found: Set<SilBlock>? = none
+    var found: (looping: Set<SilBlock>, ranks: Dictionary<SilBlock, Int>)? = none
 
     public init(_ function: SilFunction) {
         self.function = function
     }
 
-    public fn contains(_ block: SilBlock) -> Bool {
-        if found == none {
-            found = LoopBlocks.looping(function)
+    public fn contains(_ block: SilBlock) -> Bool => blocks().looping.contains(block)
+
+    /// The block's rank (FlowRanks): one ranked above another cannot be reached from it.
+    public fn rank(_ block: SilBlock) -> Int => blocks().ranks[block]!
+
+    fn blocks() -> (looping: Set<SilBlock>, ranks: Dictionary<SilBlock, Int>) {
+        if let known = found {
+            return known
         }
 
-        return found!.contains(block)
+        let made = LoopBlocks.looping(function)
+        found = made
+        return made
     }
 
-    /// The blocks of each strongly connected component of more than one,
-    /// or of one that leads to itself, by Kosaraju's two walks: the blocks
-    /// in postorder, then, from the last back, what leads to each.
-    static fn looping(_ function: SilFunction) -> Set<SilBlock> {
-        var successors: Dictionary<SilBlock, SilBlock[]> = [:]
-        var predecessors: Dictionary<SilBlock, SilBlock[]> = [:]
-        var looping = Set<SilBlock>()
-        for block in function.blocks {
-            let next = block.successors
-            successors[block] = next
-            for successor in next {
-                predecessors[successor, default: []].append(block)
-                if successor === block {
-                    looping.insert(block)
-                }
-            }
+    /// The blocks ranked as another is, or that lead to themselves; and each block's rank.
+    static fn looping(_ function: SilFunction) -> (looping: Set<SilBlock>, ranks: Dictionary<SilBlock, Int>) {
+        let blocks = function.blocks
+        var index: Dictionary<SilBlock, Int> = [:]
+        index.reserveCapacity(blocks.count)
+        for i in 0..<blocks.count {
+            index[blocks[i]] = i
         }
 
-        var postorder: SilBlock[] = []
-        var visited = Set<SilBlock>()
-        for root in function.blocks {
-            if !visited.insert(root) {
+        var looping = Set<SilBlock>()
+        var successors: Int[][] = []
+        successors.reserveCapacity(blocks.count)
+        for i in 0..<blocks.count {
+            var next: Int[] = []
+            for successor in blocks[i].successors {
+                next.append(index[successor]!)
+                if successor === blocks[i] {
+                    looping.insert(successor)
+                }
+            }
+
+            successors.append(next)
+        }
+
+        let ranks = FlowRanks.of(successors)
+        var ranked = Int[](repeating: 0, count: blocks.count)
+        for rank in ranks {
+            ranked[rank] += 1
+        }
+
+        for i in 0..<blocks.count {
+            if ranked[ranks[i]] > 1 {
+                looping.insert(blocks[i])
+            }
+
+            index[blocks[i]] = ranks[i]
+        }
+
+        return (looping: looping, ranks: index)
+    }
+}
+
+/// The blocks of a function ranked by which leads to which.
+public struct FlowRanks {
+    /// For each block, given by its number the numbers of those it leads
+    /// to, a rank no less than theirs, and the same for blocks that lead to
+    /// one another: so what a block reaches is ranked no higher than it.
+    /// The ranks are Tarjan's strongly connected components, numbered from
+    /// 0 as they are found, each after all that it leads to.
+    public static fn of(_ successors: Int[][]) -> Int[] {
+        let blocks = successors.count
+        var rank = Int[](repeating: -1, count: blocks)
+        var number = Int[](repeating: -1, count: blocks)
+        var lowest = Int[](repeating: 0, count: blocks)
+        var following = Int[](repeating: 0, count: blocks)
+        var found: Int[] = []
+        var path: Int[] = []
+        var numbers = 0
+        var next = 0
+        for root in 0..<blocks {
+            if number[root] >= 0 {
                 continue
             }
 
-            var walk = [(block: root, next: 0)]
-            while !walk.isEmpty {
-                let top = walk.count - 1
-                let (block, next) = walk[top]
-                let targets = successors[block] ?? []
-                if next < targets.count {
-                    walk[top].next = next + 1
-                    if visited.insert(targets[next]) {
-                        walk.append((block: targets[next], next: 0))
+            path.append(root)
+            while let b = path.last {
+                if number[b] < 0 {
+                    number[b] = numbers
+                    lowest[b] = numbers
+                    numbers += 1
+                    found.append(b)
+                }
+
+                if following[b] < successors[b].count {
+                    let s = successors[b][following[b]]
+                    following[b] += 1
+                    if number[s] < 0 {
+                        path.append(s)
+                    } else if rank[s] < 0 {
+                        lowest[b] = lowest[b].min(other: number[s])
                     }
 
                     continue
                 }
 
-                walk.removeLast()
-                postorder.append(block)
-            }
-        }
+                path.removeLast()
+                if let from = path.last {
+                    lowest[from] = lowest[from].min(other: lowest[b])
+                }
 
-        var placed = Set<SilBlock>()
-        for root in postorder.reversed() {
-            if !placed.insert(root) {
-                continue
-            }
-
-            var component = [root]
-            var n = 0
-            while n < component.count {
-                for predecessor in predecessors[component[n]] ?? [] {
-                    if placed.insert(predecessor) {
-                        component.append(predecessor)
+                if lowest[b] == number[b] {
+                    while let member = found.popLast() {
+                        rank[member] = next
+                        if member == b {
+                            break
+                        }
                     }
-                }
 
-                n += 1
-            }
-
-            if component.count > 1 {
-                for block in component {
-                    looping.insert(block)
+                    next += 1
                 }
             }
         }
 
-        return looping
+        return rank
     }
 }

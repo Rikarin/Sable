@@ -129,9 +129,21 @@ public final class Parser {
     /// How deeply expressions, types, patterns and statements may nest.
     static let maxNesting: Int = 256
 
+    /// How many operators, calls and members may follow one another in one
+    /// expression, 'a + b + c' or 'a.b().c': each holds all that is before
+    /// it, so what goes through the tree goes as deep as they are many
+    /// (#1380). Chains within the operands of others count together.
+    static let maxChain: Int = 5_000
+
+    /// The links of the longest chain read since the expression's start.
+    var chained: Int = 0
+
     var nesting: Int = 0
     var reportedTooDeep: Bool = false
     var tooDeepCount: Int = 0
+
+    /// Whether the nesting limit was reported, and nothing is after it.
+    var cutShort: Bool = false
 
     var answers: Dictionary<LookaheadKey, LookaheadAnswer> = [:]
 
@@ -354,17 +366,56 @@ public final class Parser {
     }
 
     /// Past the nesting limit: reports it once, then skips to the bracket
-    /// that closes the group this level is in.
+    /// that closes the group this level is in. Nothing the parser says of
+    /// the file after that is said: it is of the text it left out.
     fn skipTooDeep() {
         tooDeepCount += 1
         if !reportedTooDeep {
             reportedTooDeep = true
             reportUnexpected(.ERR_NestedTooDeeply, "this is nested more than \(Parser.maxNesting) levels deep; the rest of it is not parsed")
+            stopReportingIfCutShort()
         }
 
         var depth = 0
         while !at(.EndOfFile) {
             let kind = currentKind
+            if kind == .OpenParenToken || kind == .OpenBracketToken || kind == .OpenBraceToken {
+                depth += 1
+            } else if kind == .CloseParenToken || kind == .CloseBracketToken || kind == .CloseBraceToken {
+                if depth == 0 {
+                    return
+                }
+
+                depth -= 1
+            }
+
+            skipCurrentToken()
+        }
+    }
+
+    /// Reports nothing more of the file once it was said to be nested too
+    /// deeply, here or in a string's hole. What a lookahead meets is met
+    /// again by the parse after it.
+    fn stopReportingIfCutShort() {
+        if lookahead == 0 && !cutShort && diagnostics.items.last?.code == .ERR_NestedTooDeeply {
+            cutShort = true
+            diagnostics.suppress()
+        }
+    }
+
+    /// At a link past 'maxChain': says so, and skips the rest of the
+    /// expression, up to what ends it.
+    fn skipLongChain() {
+        giveUpIfWrong()
+        tooDeepCount += 1
+        reportUnexpected(.ERR_NestedTooDeeply, "this is a chain of more than \(Parser.maxChain) operators, calls or members; the rest of it is not parsed")
+        var depth = 0
+        while !at(.EndOfFile) {
+            let kind = currentKind
+            if depth == 0 && (atStatementStart || kind == .CommaToken || kind == .OpenBraceToken && noBrace) {
+                return
+            }
+
             if kind == .OpenParenToken || kind == .OpenBracketToken || kind == .OpenBraceToken {
                 depth += 1
             } else if kind == .CloseParenToken || kind == .CloseBracketToken || kind == .CloseBraceToken {
@@ -417,6 +468,7 @@ public final class Parser {
         let savedMissingAt = missingAt
         let savedReportedTooDeep = reportedTooDeep
         let savedTooDeepCount = tooDeepCount
+        let savedChained = chained
         let errors = diagnostics.suppressedErrors
         let savedErrorLimit = errorLimit
         let savedGaveUp = gaveUp
@@ -465,6 +517,7 @@ public final class Parser {
         reportedAt = savedReportedAt
         missingAt = savedMissingAt
         reportedTooDeep = savedReportedTooDeep
+        chained = savedChained
         diagnostics.suppressedErrors = errors
         errorLimit = savedErrorLimit
         gaveUp = savedGaveUp
@@ -671,13 +724,24 @@ public final class Parser {
     /// One left-associative level: operands of the next tighter level,
     /// joined by this level's operators.
     fn parseBinary(_ level: BinaryLevel) -> GreenNode {
+        let around = chained
+        chained = 0
         var left = parseOperand(level)
         while Parser.levelOf(currentKind) == level && !atStatementStart {
+            let before = chained
+            if before >= Parser.maxChain {
+                skipLongChain()
+                break
+            }
+
             let op = eatToken()
+            chained = 0
             let right = parseOperand(level)
+            chained = 1 + (before > chained ? before : chained)
             left = BinaryExpressionSyntax.make(left: left, operatorToken: op, right: right)
         }
 
+        chained = around > chained ? around : chained
         return left
     }
 
@@ -783,7 +847,18 @@ public final class Parser {
 
     fn parsePostfix(_ start: GreenNode) -> GreenNode {
         var expression = start
+        var links = -1
+        defer {
+            chained += links
+        }
+
         while true {
+            links += 1
+            if chained + links > Parser.maxChain {
+                skipLongChain()
+                return expression
+            }
+
             // A new line that starts a statement: '(1, 2)' or '[0]' there is
             // not a call or a subscript of what came before.
             if atStatementStart {
@@ -1698,7 +1773,8 @@ public final class Parser {
         return .list(items)
     }
 
-    static fn hasInterpolation(_ token: GreenNode) -> Bool {
+    /// Whether a string literal's token has a hole, '\(…)'.
+    public static fn hasInterpolation(_ token: GreenNode) -> Bool {
         for part in token.parts {
             if part.kind == .Interpolation {
                 return true

@@ -11,6 +11,7 @@ import Sable.Concurrency
 import Sable.Interop
 import Sable.IO
 import Sable.Process
+import Sable.Serialize.Json
 import Sable.Text
 
 /// What the emitter made of a module: the module built through LLVM's API,
@@ -20,9 +21,15 @@ import Sable.Text
 public final class EmittedIr {
     let held: Mutex<LlvmNative?>
 
-    init(_ native: LlvmNative) {
+    /// The program's functions the module names and does not define, by
+    /// their names in SIL: of a unit's or a part's.
+    public let names: String[]
+
+    init(_ native: LlvmNative, names: String[] = []) {
+        self.names = names
         native.handOver()
-        held = Mutex(native)
+        // The emitter's alone, which uses it no more once it is handed over.
+        held = Mutex(unsafe { native })
     }
 
     /// The module as LLVM prints it, which lets go of it: for what reads IR
@@ -204,6 +211,10 @@ public struct LlvmCompile {
                 return none
             }
 
+            if done.insert("fatal errors") {
+                LlvmFatal.install(c)
+            }
+
             if let problem = c.initializeTarget(arch) {
                 return problem
             }
@@ -225,7 +236,7 @@ public struct LlvmCompile {
         }
 
         return ready.withLock({ (done: inout Set<String>) in
-            if NativeBuild.alignsCode(options) && done.insert("-align-loops") {
+            if NativeBuild.alignsLoops(options) && done.insert("-align-loops") {
                 let arguments = ["sable", "-align-loops=\(NativeBuild.loopAlignment)"]
                 arguments.withCStrings { strings in
                     "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
@@ -297,18 +308,6 @@ public struct LlvmCompile {
     /// (NativeTarget.processor).
     static fn processor(_ target: NativeTarget) -> (cpu: String, features: String) => NativeTarget.processor(target)
 
-    /// The value of '"key"="value"' in attributes as clang prints them.
-    static fn quoted(_ attributes: String, _ key: String) -> String? {
-        let start = "\"\(key)\"=\""
-        let at = RuntimeProfiles.find(attributes, start, 0)
-        if at < 0 {
-            return none
-        }
-
-        let from = at + start.utf8Count
-        return RuntimeProfiles.piece(attributes, from, RuntimeProfiles.find(attributes, "\"", from))
-    }
-
     /// A target machine for the options' target, or what LLVM said.
     /// 'objectName': the object's path, which CodeView names it by.
     static fn targetMachine(_ c: LlvmApi, _ options: NativeOptions, _ settings: LlvmCompileSettings, _ triple: String, objectName: String) -> (machine: LlvmRef, problem: String) {
@@ -374,6 +373,83 @@ public struct LlvmCompile {
         }
 
         return (machine: machine, problem: "")
+    }
+
+    /// The most the blocks a function's values are live across may come to,
+    /// added up, for LLVM to optimise it ('work').
+    static let mostWork: Int = 6_000_000
+
+    /// The blocks the function's values are live across, added up, or 0 for
+    /// one of few blocks: more than 'mostWork', and optimising it would take
+    /// LLVM far longer than it could be worth, as its time grows with the
+    /// values live across each of its blocks. A thousand lines that each make a node, give it a closure
+    /// and add it to another, as a generator writes a page's view, are
+    /// 14,000 blocks with 2,000 slots live from their line to the end: 80
+    /// seconds and more, where one unoptimised takes 5 (#1408). Such a
+    /// function is compiled as at '-O0', what it calls as ever. One as large
+    /// whose values are each used in a few blocks, a switch of many cases,
+    /// is not one.
+    static fn work(_ n: LlvmNative, _ function: LlvmRef) -> Int {
+        let c = n.c
+        var places: Dictionary<Int, Int> = [:]
+        var block = c.getFirstBasicBlock(function)
+        while !block.isNull {
+            places[block.address] = places.count
+            block = c.getNextBasicBlock(block)
+        }
+
+        // Of so few blocks none takes long.
+        if places.count < 1000 {
+            return 0
+        }
+
+        // Each value from the block that makes it to the last that uses it,
+        // in the order the function is written.
+        var across = 0
+        var here = 0
+        block = c.getFirstBasicBlock(function)
+        while !block.isNull {
+            var instruction = c.getFirstInstruction(block)
+            while !instruction.isNull {
+                // A slot is live from its first use, not from where all
+                // are made.
+                let isSlot = !c.isAAllocaInst(instruction).isNull
+                var first = isSlot ? .max : here
+                var last = here
+                var use = c.getFirstUse(instruction)
+                while !use.isNull {
+                    let place = places[c.getInstructionParent(c.getUser(use)).address] ?? here
+                    first = first.min(other: place)
+                    last = last.max(other: place)
+                    use = c.getNextUse(use)
+                }
+
+                across += first < last ? last - first : 0
+                instruction = c.getNextInstruction(instruction)
+            }
+
+            here += 1
+            block = c.getNextBasicBlock(block)
+        }
+
+        return across
+    }
+
+    /// The functions said to be left unoptimised, by their names: several
+    /// units may each have a copy of one.
+    static let saidUnoptimised: Mutex<Set<String>> = Mutex(Set())
+
+    /// Says once a process that the function is compiled as at '-O0', and
+    /// why (NativeBuild.noteLog).
+    static fn sayUnoptimised(_ name: String, _ work: Int) {
+        guard let log = NativeBuild.noteLog, saidUnoptimised.withLock({ $0.insert(name) }) else {
+            return
+        }
+
+        // One the compiler writes for a type, '$reflect.describe$M.Table', is nobody's to divide.
+        let own = !name.hasPrefix("$")
+        let tenths = work / 100_000
+        log("note: '\(name)' is too large to optimise, and is compiled as at -O0: its values are live across \(tenths / 10).\(tenths % 10) million blocks in all, and at most \(LlvmCompile.mostWork / 1_000_000) million are optimised\(own ? "; make several functions of it" : "")")
     }
 
     /// A unit's module made ready for the options' build: each function it
@@ -443,12 +519,16 @@ public struct LlvmCompile {
                     c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("uwtable"), 2))
                 }
 
-                if level.contains("optsize") {
-                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("optsize"), 0))
+                // Not optimised at all, or for the size asked.
+                let work = options.optimise ? LlvmCompile.work(n, function) : 0
+                let unoptimised = work > LlvmCompile.mostWork && c.getEnumAttributeAtIndex(function, everything, n.kind("alwaysinline")).isNull
+                if unoptimised {
+                    LlvmCompile.sayUnoptimised(LlvmFatal.shown(n, function), work)
                 }
 
-                if level.contains("minsize") {
-                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind("minsize"), 0))
+                let marks = unoptimised ? ["noinline", "optnone"] : ["optsize", "minsize"].filter { level.contains($0) }
+                for mark in marks {
+                    c.addAttributeAtIndex(function, everything, c.createEnumAttribute(n.context, n.kind(mark), 0))
                 }
 
                 for name in adding {
@@ -670,7 +750,9 @@ public struct LlvmCompile {
                 c.contextSetDiagnosticHandler(n.context, .null, .null)
             }
         } else {
-            failed = passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+            failed = LlvmFatal.during(n, .null, unit: unit, path: "") {
+                passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+            }
         }
 
         c.disposePassBuilderOptions(given)
@@ -678,7 +760,7 @@ public struct LlvmCompile {
             return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
         }
 
-        if (settings.output == .Object || settings.output == .Assembly) && NativeBuild.alignsCode(options) {
+        if (settings.output == .Object || settings.output == .Assembly) && NativeBuild.alignsLoops(options) {
             LlvmCompile.alignLoops(n)
         }
 
@@ -706,10 +788,12 @@ public struct LlvmCompile {
                 case .ThinBitcode => temporary.withCString { t in
                     "".withCString { c.sableThinBitcode(n.llvmModule, machine, $0.pointer, t.pointer, said) }
                 }
-                case .Bitcode  => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
-                case .Object   => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 1, said) }
-                case .Assembly => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 0, said) }
-                case .Text     => CInt((try? File.write(temporary, n.print(heading: ""))) == none ? 1 : 0)
+                case .Bitcode => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+                case .Object, .Assembly => LlvmFatal.during(n, machine, unit: unit, path: temporary + ".try") {
+                    // LLVMAssemblyFile (0), LLVMObjectFile (1).
+                    temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, settings.output == .Object ? 1 : 0, said) }
+                }
+                case .Text => CInt((try? File.write(temporary, n.print(heading: ""))) == none ? 1 : 0)
             }
 
             let message = said.load(at: 0)
@@ -1503,13 +1587,35 @@ public struct LlvmCompile {
     }
 
     /// One link at a time, in the directory it is to run in: lld reads
-    /// relative paths from the process's, and a PDB names it.
-    static let linking: Mutex<Int> = Mutex(0)
+    /// relative paths from the process's, and a PDB names it. Holds what
+    /// lld said where a fatal error stopped it: its state is then not one
+    /// it can link again with.
+    static let linking: Mutex<String?> = Mutex(none)
+
+    /// Whether lld has linked in this process, and so may have threads.
+    static let hasLinked: Atomic<Bool> = Atomic(false)
+
+    /// Ends lld's threads, before the process does; nothing is compiled or
+    /// linked after. Windows ends every other thread before a library's
+    /// destructors run, and LLVM's then wait for good for a pool one of whose
+    /// threads was still starting the others, as after a short link.
+    public static fn finish() {
+        if !hasLinked.load() {
+            return
+        }
+
+        linking.withLock { _ in
+            if let api = LlvmLibrary.loaded.api {
+                api.shutdown()
+            }
+        }
+    }
 
     /// Links with lld in this process, in 'directory', as clang's driver
     /// would with 'arguments' (lldArguments): a Windows program or DLL, a
     /// Linux or macOS program, shared library or relocatable object. None
-    /// where it does not, which is clang's to link.
+    /// where it does not, which is clang's to link, as every link is once
+    /// lld met a fatal error in this process.
     public static fn link(_ arguments: String[], in directory: String, _ target: NativeTarget) -> (Int, String)? {
         guard let lld = LlvmCompile.lldArguments(arguments, target) else {
             return none
@@ -1522,20 +1628,29 @@ public struct LlvmCompile {
 
     /// lld run in this process with 'arguments', its flavour the first's,
     /// in 'directory': its status and what it said.
-    static fn lld(_ api: LlvmApi, _ arguments: String[], in directory: String) -> (Int, String) {
+    /// None where a fatal error stopped lld before and there is a C
+    /// compiler, whose own lld says what is wrong with this link.
+    static fn lld(_ api: LlvmApi, _ arguments: String[], in directory: String) -> (Int, String)? {
         let lld = arguments
-        return linking.withLock({ (_: inout Int) in
+        return linking.withLock({ (stopped: inout String?) in
+            if let said = stopped {
+                return NativeObjects.compilerAvailable ? none : (1, said)
+            }
+
             let before = Process.currentDirectory()
             if !Process.changeDirectory(directory) {
                 return (-1, "could not link in '\(directory)'")
             }
 
+            hasLinked.store(true)
+
             defer {
                 _ = Process.changeDirectory(before)
             }
 
-            return unsafe {
+            let (exitCode, output, canRunAgain) = unsafe {
                 let again = RawPtr<CInt>.allocate(count: 1)
+                again.store(1, at: 0)
                 let said = RawPtr<RawPtr<CChar>>.allocate(count: 1)
                 said.store(.null, at: 0)
                 let status = lld.withCStrings { api.sableLink($0, CInt(lld.count), again, said) }
@@ -1545,11 +1660,27 @@ public struct LlvmCompile {
                     api.disposeMessage(message)
                 }
 
+                let goesOn = again.load(at: 0) != 0
                 again.deallocate()
                 said.deallocate()
-                return (Int(status), text)
+                (Int(status), text, goesOn)
             }
+
+            if canRunAgain {
+                return (exitCode, output)
+            }
+
+            let whole = LlvmCompile.afterFatal(output)
+            stopped = whole
+            return (exitCode == 0 ? 1 : exitCode, whole)
         })
+    }
+
+    /// What is said of a link a fatal error of lld's stopped: what lld
+    /// said, and that the link failed (#1646).
+    static fn afterFatal(_ said: String) -> String {
+        let text = said.trimmed()
+        return (text.isEmpty ? "" : text + "\n") + "error: linking failed: lld stopped at a fatal error\n"
     }
 
     /// Archives 'names', files of 'directory', as 'output' in this process,
@@ -1834,9 +1965,15 @@ public struct AppleLinkFiles {
             return none
         }
 
-        let settings = try? File.read(Path.join(sdk, "SDKSettings.json"))
-        let version = settings.flatMap { LlvmCompile.quoted($0, "Version") }
+        let version = AppleLinkFiles.version(sdk)
         let builtins = NativeBuild.clangsBuiltins(target).flatMap { File.exists($0) ? $0 : none }
         return AppleLinkFiles(sdk: sdk, sdkVersion: version, builtins: builtins)
+    }
+
+    /// The SDK's version, 'Version' of its SDKSettings.json; none where the
+    /// file is not there or does not say.
+    public static fn version(_ sdk: String) -> String? {
+        let settings = (try? File.read(Path.join(sdk, "SDKSettings.json"))).flatMap { try? parse($0) }
+        return settings.flatMap { field($0, "Version") }.flatMap { asText($0) }
     }
 }

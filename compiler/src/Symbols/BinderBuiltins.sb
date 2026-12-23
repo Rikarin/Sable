@@ -12,6 +12,7 @@ module Compiler.Symbols
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Generators
 import Sable.Math
 import Sable.Syntax
 import Sable.Text
@@ -97,7 +98,7 @@ extension Binder {
         var values: String[] = []
         var isBytes = false
         for (i, argument) in list.arguments.enumerated() {
-            if argument.nameToken?.text == "bytes" && i == list.arguments.count - 1 && i > 0 {
+            if argument.nameToken?.name == "bytes" && i == list.arguments.count - 1 && i > 0 {
                 guard let literal = LiteralExpressionSyntax.cast(argument.expression.node), let value = literal.token.green.value, case .Boolean(let given) = value else {
                     return failEmbed(node, argument.node.span, "'bytes:' of '#embed' is 'true' or 'false'")
                 }
@@ -110,7 +111,7 @@ extension Binder {
                 return failEmbed(node, argument.node.span, "what '#embed' embeds is named by a string literal")
             }
 
-            labels.append(argument.nameToken?.text)
+            labels.append(argument.nameToken?.name)
             values.append(value)
         }
 
@@ -207,7 +208,7 @@ extension Binder {
     /// Binds '#file' and the rest, per spec/lexical.md §9.
     fn bindBuiltin(_ syntax: BuiltinExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let node = syntax.node
-        let name = syntax.nameToken.text
+        let name = syntax.nameToken.name
         if name == "expression" {
             return bindExpressionBuiltin(syntax, expectedType)
         }
@@ -248,17 +249,39 @@ extension Binder {
             type = sub(compilation.typeBinder.bindDefinition(qualified, containingSymbol, scope))
         }
 
-        let result = BoundTypeExpression(node, type ?? sub(compilation.typeBinder.bindType(written.type, containingSymbol, scope)))
+        let result = BoundTypeExpression(node, type ?? writtenType(sub(compilation.typeBinder.bindType(written.type, containingSymbol, scope)), node.span))
         record(node, result)
         return result
     }
 
-    /// Reports an integer literal that its type cannot hold, 'let x: I8 =
-    /// 200', where the type is given to it, rather than leaving lowering to
-    /// find out.
-    fn checkIntegerFits(_ literal: BoundLiteral, _ type: TypeSymbol) {
-        guard let range = core.integerRange(type), let value = literal.value else {
-            return
+    /// A type written in a body, which a 'some P' is no part of: it stands
+    /// for a type a call chooses, as a parameter's, or a value gives, as a
+    /// result's or a local's, and in 'some P.self' or 'f<some P>()' there is
+    /// neither (S3115, #1683). 'ofValue' where the whole of it may be one, as
+    /// 'let s: some P = value' is.
+    fn writtenType(_ type: TypeSymbol, _ span: TextSpan, ofValue: Bool = false) -> TypeSymbol {
+        // A 'some' parameter's own has its position.
+        guard let loose = TypeBinder.someParameterIn(type), loose.position == 0, !(ofValue && type is OpaqueTypeSymbol) else {
+            return type
+        }
+
+        let name = loose.toDisplayString()
+        let place = type is OpaqueTypeSymbol ? "" : " in '\(type.toDisplayString())'"
+        error(.ERR_SomeNotAParameter, span, "'\(name)'\(place) stands for no type here, where no call or value gives one: write 'any \(loose.constraint.toDisplayString())', or the concrete type")
+        return ErrorTypeSymbol.instance
+    }
+
+    /// Reports a literal that its type cannot hold, 'let x: I8 = 200' or
+    /// 'let y: F32 = 1e39', where the type is given to it, rather than
+    /// leaving lowering to find out. Whether it fits.
+    @discardable
+    fn checkLiteralFits(_ literal: BoundLiteral, _ type: TypeSymbol) -> Bool {
+        guard let value = literal.value else {
+            return true
+        }
+
+        guard let range = core.integerRange(type) else {
+            return checkFloatFits(literal, value, type)
         }
 
         var number: BigInt? = none
@@ -278,7 +301,61 @@ extension Binder {
 
         if let written = number, written < range.low || written > range.high {
             error(.ERR_IntegerDoesNotFit, literal.syntax.span, "'\(written)' does not fit in '\(type.toDisplayString())', which holds \(range.low) through \(range.high)")
+            return false
         }
+
+        return true
+    }
+
+    /// Reports a literal that rounds to an infinity in the floating-point
+    /// type it is of: 'F64.infinity' is how one is written. One that rounds
+    /// to zero, or to fewer digits, is rounded.
+    fn checkFloatFits(_ literal: BoundLiteral, _ value: LiteralValue, _ type: TypeSymbol) -> Bool {
+        // The first number that rounds up to 2 to the type's greatest
+        // exponent and one, halfway from its greatest finite number, and
+        // that number.
+        var limit = F64.infinity
+        var greatest = "1.7976931348623157e+308"
+        if type.equals(core.f16) {
+            limit = 65520.0
+            greatest = "65504"
+        } else if type.equals(core.bf16) {
+            limit = 3.3961775292304602e38
+            greatest = "3.3895313892515355e+38"
+        } else if type.equals(core.f32) {
+            limit = 3.4028235677973366e38
+            greatest = "3.4028235e+38"
+        } else if !type.equals(core.f64) {
+            return true
+        }
+
+        var number = 0.0
+        match value {
+            case .Int64(let n) => {
+                number = F64(n)
+            }
+            case .Int128(let n) => {
+                number = F64(n)
+            }
+            case .Token(let token) => {
+                match token {
+                    case .Integer(let n) => {
+                        number = F64(n)
+                    }
+                    case .Float(let n) => {
+                        number = n
+                    }
+                    default => { }
+                }
+            }
+        }
+
+        if number.abs() >= limit {
+            error(.ERR_IntegerDoesNotFit, literal.syntax.span, "'\(literal.syntax.text.trimmed())' does not fit in '\(type.toDisplayString())', which holds -\(greatest) through \(greatest)")
+            return false
+        }
+
+        return true
     }
 
     // -----------------------------------------------------------------------
@@ -486,9 +563,9 @@ extension Binder {
             if !plain {
                 error(.ERR_FormatKindNotForType, at, "\(letter) writes a number, and '\(name)' is written as it is, or with ? as a literal is")
             } else if spec.hasNumberOptions {
-                error(.ERR_FormatOptionNotForType, at, "a sign, '#', '0' or a separator is for a number, not a '\(name)'")
+                error(.ERR_FormatOptionNotForType, at, "a sign, '#', '0' or a separator is for a number, not \("'\(name)'".withArticle())")
             } else if spec.precision != none && !type.equals(core.string) {
-                error(.ERR_FormatOptionNotForType, at, "a precision means nothing to a '\(name)': only a string's keeps that many of its scalars")
+                error(.ERR_FormatOptionNotForType, at, "a precision means nothing to \("'\(name)'".withArticle()): only a string's keeps that many of its scalars")
             }
 
             return
@@ -542,7 +619,7 @@ extension Binder {
         }
 
         if let written = Binder.rootOf(syntax).type {
-            root = sub(compilation.typeBinder.bindType(written, containingSymbol, scope))
+            root = writtenType(sub(compilation.typeBinder.bindType(written, containingSymbol, scope)), written.node.span)
         }
 
         guard let start = root, !mentionsOpen(start) else {
@@ -568,7 +645,10 @@ extension Binder {
             reading = given
         }
 
-        let closure = bindClosure(ExpressionSyntax.cast(node)!, none, SeparatedSyntaxList(none), false, none, none, syntax.body.node, reading, hasParameterList: false)
+        // A KeyPath is Sendable, so any task may read through it.
+        let closure = asTaskBody(node, function == none, {
+            self.bindClosure(ExpressionSyntax.cast(node)!, none, SeparatedSyntaxList(none), false, none, none, syntax.body.node, reading, hasParameterList: false)
+        })
         openTypeParameters = savedOpen
         if function != none {
             return closure
@@ -646,11 +726,11 @@ extension Binder {
         while let access = MemberAccessExpressionSyntax.cast(expression.node) {
             var name = access.name.node.text.trimmed()
             if let identifier = IdentifierNameSyntax.cast(access.name.node) {
-                name = identifier.identifier.text
+                name = identifier.identifier.name
                 if let value = identifier.identifier.green.value {
                     match value {
                         case .Text(let text) => name = text
-                        default              => name = identifier.identifier.text
+                        default              => name = identifier.identifier.name
                     }
                 }
             }
@@ -972,8 +1052,8 @@ final class ExpressionCapture {
         }
 
         // An object is told only if it says how: all it reaches would say
-        // little.
-        if !whole && type.isReferenceType {
+        // little. So is an 'any P', which may hold one.
+        if !whole && (type.isReferenceType || type is ExistentialTypeSymbol) {
             guard let describes = debug, Conversions.satisfies(type, describes) else {
                 return inner
             }

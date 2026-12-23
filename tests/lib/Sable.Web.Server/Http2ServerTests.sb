@@ -160,6 +160,7 @@ fn faultyFrames(_ name: String, _ raw: RawHttp2) -> U8[] {
         case "a window past 2^31-1"          => Http2Frame(.settings, payload: [0, 4, 0x80, 0, 0, 0]).encoded()
         case "a continuation of nothing"     => Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: [0x82]).encoded()
         case "a block HPACK cannot read"     => Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: [0xFF, 0xFF, 0xFF]).encoded()
+        case "an integer past an Int's"      => Http2Frame(.headers, flags: Http2Frame.endHeaders | Http2Frame.endStream, streamId: 1, payload: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]).encoded()
         case "a push promise"                => Http2Frame(.pushPromise, flags: Http2Frame.endHeaders, streamId: 1, payload: [0, 0, 0, 2, 0x82]).encoded()
         case "a frame past the most"         => Http2Frame(.data, streamId: 1, payload: U8[](repeating: 0, count: 20000)).encoded()
         case "a settings ack with a body"    => Http2Frame(.settings, flags: Http2Frame.ack, payload: [0, 1, 0, 0, 0, 0]).encoded()
@@ -181,6 +182,7 @@ fn faultyFrames(_ name: String, _ raw: RawHttp2) -> U8[] {
     ("a window past 2^31-1", 3),
     ("a continuation of nothing", 1),
     ("a block HPACK cannot read", 9),
+    ("an integer past an Int's", 9),
     ("a push promise", 1),
     ("a frame past the most", 6),
     ("a settings ack with a body", 6),
@@ -457,5 +459,465 @@ fn aProtocolOfAnythingButAWellFormedConnectResetsTheStream(_ method: String, _ n
 
     expect((await raw.reset())?.1 == .protocolError)
     raw.close()
+    await running.stop()
+}
+
+// RFC 9113 §8.2.1: such a request is malformed, a stream error, whether the
+// field is before its body or after it.
+@test(arguments: malformedFields)
+fn aRequestWithAFieldThatIsNotOneIsReset(_ name: String, _ value: String) async {
+    let running = await start { request in
+        _ = try? await request.body.bytes()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "GET", ":scheme", "http", ":path", "/", ":authority", "a", name, value]))
+    let (stream, code) = (await raw.reset())!
+    expect(stream == 1 && code == .protocolError)
+    await raw.send(raw.get(3, end: false))
+    await raw.send(raw.headers(3, [name, value]))
+    let (after, why) = (await raw.reset())!
+    expect(after == 3 && why == .protocolError)
+    raw.close()
+    await running.stop()
+}
+
+// The pseudo-fields' values are held to the same.
+@test(arguments: [":method", ":scheme", ":path", ":authority"])
+fn aPseudoFieldThatIsNotOneIsReset(_ name: String) async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    var pairs = [":method", "GET", ":scheme", "http", ":path", "/", ":authority", "a"]
+    pairs[pairs.firstIndex(of: name)! + 1] += "\r\nx-admin: yes"
+    await raw.send(raw.headers(1, pairs))
+    let (stream, code) = (await raw.reset())!
+    expect(stream == 1 && code == .protocolError)
+    raw.close()
+    await running.stop()
+}
+
+// RFC 9113 §6.9: what a request's body took of the connection's window is
+// given back when nobody reads it.
+@test
+fn bodiesNobodyReadsDoNotShutTheConnectionsWindow() async throws {
+    let running = await start { request in text("ok") }
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    // Three times the window of 1 MiB, one after another on one connection.
+    for i in 0..<5 {
+        let response = try await client.send(priorKnowledge(.post, running.base + "/", body: HttpBody(bytes: counting(600 * 1024))))
+        expect(try await response.body.text() == "ok", "\(i)")
+    }
+
+    expect(running.server.connectionCount == 1)
+    connections.closeConnections()
+    await running.stop()
+}
+
+/// DATA of so many bytes on the stream, in frames of at most 16 KiB.
+fn sendData(_ raw: RawHttp2, _ id: Int, _ count: Int, end: Bool) async {
+    var left = count
+    while left > 0 {
+        let size = left < 16384 ? left : 16384
+        left -= size
+        await raw.send(Http2Frame(.data, flags: end && left == 0 ? Http2Frame.endStream : 0, streamId: id, payload: counting(size)))
+    }
+}
+
+/// The WINDOW_UPDATEs of the connection read until they come to so many
+/// bytes; false if the connection ends first.
+fn credited(_ raw: RawHttp2, _ count: Int) async -> Bool {
+    var left = count
+    while left > 0 {
+        guard let frame = await raw.next(.windowUpdate) else {
+            return false
+        }
+
+        if frame.streamId == 0 {
+            left -= Int(frame.payload[0]) << 24 | Int(frame.payload[1]) << 16 | Int(frame.payload[2]) << 8 | Int(frame.payload[3])
+        }
+    }
+
+    return true
+}
+
+// Whichever way a stream is let go: its request answered, reset by the
+// client, or reset by the server.
+@test(arguments: ["answered", "the client's reset", "the server's reset"])
+fn aStreamLetGoGivesItsUnreadDataBack(_ how: String) async {
+    var options = HttpServerOptions()
+    options.limits.http2ConnectionWindow = 65535
+    options.limits.http2StreamWindow = 65535
+    let gate = Gate()
+    let running = await start(options) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let fields = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "40000"]
+    await raw.send(raw.headers(1, fields, end: false))
+    await gate.waitedAt()
+    if how == "answered" {
+        await sendData(raw, 1, 40000, end: true)
+        await raw.send(Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0]))
+        expect(await raw.next(.ping) != none)
+        gate.open()
+    } else if how == "the client's reset" {
+        await sendData(raw, 1, 40000, end: false)
+        await raw.send(.rstStream(1, .cancel))
+    } else {
+        // An empty frame that ends the body before its length is a fault.
+        await sendData(raw, 1, 39999, end: false)
+        await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1))
+    }
+
+    expect(await credited(raw, how == "the server's reset" ? 39999 : 40000))
+    gate.open()
+    raw.close()
+    await running.stop()
+}
+
+// A reset lets go of what is queued of a body, whose end may have come: a
+// handler that reads on is told so, and does not take the part it has for
+// the whole.
+@test
+fn aBodyResetAfterItsEndIsNoWholeOne() async {
+    let gate = Gate()
+    let told = Promise<String, Never>()
+    let running = await start { request in
+        do {
+            let first = try await request.body.read(upTo: 5)
+            await gate.pass()
+            let rest = try await request.body.read(upTo: 100)
+            told.succeed("read \(first.count) and \(rest.count)")
+        } catch {
+            told.succeed("failed")
+        }
+
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"], end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "first".utf8Bytes()))
+    await gate.waitedAt()
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: "second".utf8Bytes()))
+    await raw.send(.rstStream(1, .cancel))
+    await raw.send(Http2Frame(.ping, payload: [0, 0, 0, 0, 0, 0, 0, 0]))
+    expect(await raw.next(.ping) != none)
+    gate.open()
+    expect(await told.value() == "failed")
+    raw.close()
+    await running.stop()
+}
+
+// RFC 9113 §8.1.1: END_STREAM after fewer bytes than its content-length
+// says would call the body whole.
+@test(arguments: [(100, 5, false), (100_000, 5, false), (100_000, 70_000, false), (100, 5, true), (100_000, 70_000, true)])
+fn aBodyShorterThanItsLengthResetsItsStream(_ length: Int, _ count: Int, _ byField: Bool) async {
+    let running = await start { request in request.path == "/" ? await promising(length, having: count, byField: byField) : text("next") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(.windowUpdate(0, 1 << 20))
+    await raw.send(raw.get(1))
+    await raw.send(.windowUpdate(1, 1 << 20))
+    expect(await raw.response(1) == none)
+    await raw.send(raw.get(3, "/next"))
+    expect((await raw.response(3))?.1 == "next")
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: [(5, 100, false), (70_000, 100_000, false), (5, 100_000, false), (5, 100, true), (70_000, 100_000, true)])
+fn nothingPastABodysLengthIsSent(_ length: Int, _ count: Int, _ byField: Bool) async {
+    let running = await start { request in request.path == "/" ? await promising(length, having: count, byField: byField) : text("next") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(.windowUpdate(0, 1 << 20))
+    await raw.send(raw.get(1))
+    await raw.send(.windowUpdate(1, 1 << 20))
+    let (fields, body) = (await raw.response(1))!
+    expect(fields["content-length"] == "\(length)" && body.utf8Count == length)
+    await raw.send(raw.get(3, "/next"))
+    expect((await raw.response(3))?.1 == "next")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aHandlerThatWorksLongAfterTheBodyIsAnswered() async {
+    let clock = TestClock()
+    let gate = Gate()
+    let running = await start(clock: clock) { request in
+        let first = try await request.body.read(upTo: 100)
+        await gate.pass()
+        return text("\(first.count + (try await request.body.bytes()).count)")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "5"], end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "abcde".utf8Bytes()))
+    await gate.waitedAt()
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(600))
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 1, payload: []))
+    gate.open()
+    expect((await raw.response(1))?.1 == "5")
+    raw.close()
+    await running.stop()
+}
+
+// The rate is each stream's: the end of another's body does not turn it
+// off, and the slow one alone is reset (RFC 9113 §7, ENHANCE_YOUR_CALM).
+@test
+fn aBodyThatComesTooSlowlyHasItsStreamReset() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let cut = Atomic(false)
+    let running = await start(options, clock: clock) { request in
+        do {
+            return text("read \((try await request.body.bytes()).count)")
+        } catch {
+            cut.store(true)
+            throw error
+        }
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let fields = [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a"]
+    await raw.send(raw.headers(1, fields, end: false))
+    await raw.send(Http2Frame(.data, streamId: 1, payload: "ab".utf8Bytes()))
+    await raw.send(raw.headers(3, fields, end: false))
+    await raw.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 3, payload: "abc".utf8Bytes()))
+    expect((await raw.response(3))?.1 == "read 3")
+    await advance(clock, until: { cut.load() })
+    let (stream, code) = (await raw.reset())!
+    expect(stream == 1 && code == .enhanceYourCalm)
+    await raw.send(raw.get(5))
+    expect((await raw.response(5))?.1 == "read 0")
+    raw.close()
+    await running.stop()
+}
+
+// CVE-2019-9517, CVE-2019-9511: a client that never opens its window has
+// the stream reset, and one that opens the connection's goes on.
+@test
+fn aClientThatNeverOpensItsWindowHasItsStreamReset() async {
+    let clock = TestClock()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let gone = Atomic(false)
+    let running = await start(options, clock: clock) { request in
+        return request.path == "/endless" ? HttpResponse(.ok, body: HttpBody(stream: Endless(gone))) : text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1, "/endless"))
+    let head = (await raw.next(.headers))!
+    _ = try! raw.decoder.decode(head.headerBlock())
+    await advance(clock, until: { gone.load() })
+    let (stream, code) = (await raw.reset())!
+    expect(stream == 1 && code == .enhanceYourCalm)
+    await raw.send(Http2Frame(.windowUpdate, streamId: 0, payload: [0, 0, 0x40, 0]))
+    await raw.send(raw.get(3))
+    expect((await raw.response(3))?.1 == "ok")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aQuietEventStreamIsNotCutOffOverHttp2() async {
+    let clock = TestClock()
+    let pipe = Pipe()
+    let running = await start(clock: clock) { request in
+        return HttpResponse(.ok, body: HttpBody(stream: pipe.reader, contentType: "text/event-stream"))
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    try! await pipe.writer.write("data: 1\n\n".utf8Bytes())
+    expect((await raw.next(.data))?.payload == "data: 1\n\n".utf8Bytes())
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(3600))
+    try! await pipe.writer.write("data: 2\n\n".utf8Bytes())
+    expect((await raw.next(.data))?.payload == "data: 2\n\n".utf8Bytes())
+    await pipe.writer.complete()
+    raw.close()
+    await running.stop()
+}
+
+// A read a handler cancels is no end of the body.
+@test(timeout: .seconds(60))
+fn aReadOfARequestsBodyThatIsCancelledThrows() async {
+    let running = await start { request in
+        let body = request.body
+        unsafe {
+            let reading = Task.spawn {
+                do {
+                    _ = try await body.read(upTo: 10)
+                } catch {
+                    return error.description()
+                }
+
+                return "ended"
+            }
+
+            reading.cancel()
+            return text(await reading.value)
+        }
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1, end: false))
+    expect((await raw.response(1))?.1 == IoError.Cancelled.description())
+    raw.close()
+    await running.stop()
+}
+
+// A head that begins and does not end holds the connection, whose other
+// streams can send nothing: it is closed once the head's time is over,
+// with another stream open too, which has no deadline of its own.
+@test(arguments: ["a block without end", "a continuation without end", "a frame cut short"], timeout: .seconds(60))
+fn aHeadThatDoesNotEndInTimeClosesTheHttp2Connection(_ what: String) async {
+    let clock = TestClock()
+    let gate = Gate()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(raw.get(1))
+    await gate.waitedAt()
+    let whole = raw.get(3)
+    var bytes = Http2Frame(.headers, flags: Http2Frame.endStream, streamId: 3, payload: whole.payload[0..<2].toArray()).encoded()
+    if what == "a continuation without end" {
+        bytes.append(contentsOf: Http2Frame(.continuation, streamId: 3, payload: whole.payload[2..<3].toArray()).encoded())
+    } else if what == "a frame cut short" {
+        bytes = whole.encoded()
+        bytes.removeLast(1)
+    }
+
+    await raw.send(bytes)
+    let closed = Atomic(false)
+    unsafe {
+        let waiting = Task.spawn {
+            _ = await raw.next(.goaway)
+            closed.store(true)
+        }
+
+        await advance(clock, until: { closed.load() })
+        await waiting.value
+    }
+
+    gate.open()
+    raw.close()
+    await running.stop()
+}
+
+// One that ends in time, in as many frames as it likes, is answered, and
+// leaves no time running.
+@test
+fn aHeadInPartsIsAnsweredAndItsTimeForgotten() async {
+    let clock = TestClock()
+    let gate = Gate()
+    var options = HttpServerOptions()
+    options.limits.keepAliveTimeout = .days(365)
+    let running = await start(options, clock: clock) { request in
+        await gate.pass()
+        return text("ok")
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    let whole = raw.get(1)
+    await raw.send(Http2Frame(.headers, flags: Http2Frame.endStream, streamId: 1, payload: whole.payload[0..<2].toArray()))
+    await raw.send(Http2Frame(.continuation, flags: Http2Frame.endHeaders, streamId: 1, payload: whole.payload[2..<whole.payload.count].toArray()))
+    await gate.waitedAt()
+    for _ in 0..<3 {
+        try! await clock.waitForSleepers()
+        await clock.advance(by: .seconds(300))
+    }
+
+    gate.open()
+    expect((await raw.response(1))?.1 == "ok")
+    raw.close()
+    await running.stop()
+}
+
+// Of two header table sizes in one SETTINGS frame, the smaller is said as
+// well as the last (RFC 7541 §4.2).
+@test
+fn theSmallestTableSizeOfOneSettingsFrameIsSaid() async {
+    let running = await start { request in text("ok") }
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(Http2Frame(.settings, payload: [0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 16, 0]))
+    await raw.send(raw.get(1))
+    let head = await raw.next(.headers)
+    expect(head?.payload[0..<4].toArray() == [0x20, 0x3F, 0xE1, 0x1F])
+    raw.stream.close()
+    await running.stop()
+}
+
+// A WebSocket's or a tunnel's handler cancelled as it writes leaves no
+// part of a frame behind: what it wrote goes on as the window opens, and
+// other streams are answered meanwhile.
+@test(timeout: .seconds(60))
+fn aTunnelsWriteThatIsCancelledLeavesWholeFrames() async throws {
+    let cut = Gate()
+    let running = await start { request in
+        if request.path == "/other" {
+            return text("other")
+        }
+
+        let pipe = Pipe()
+        let writer = pipe.writer
+        let writing = Task.spawn {
+            _ = try? await writer.write(U8[](repeating: 7, count: 200_000))
+            return Task.isCancelled
+        }
+
+        _ = Task.spawn {
+            await cut.pass()
+            writing.cancel()
+            _ = await writing.value
+            await writer.complete()
+        }
+
+        return HttpResponse(.ok, body: HttpBody(stream: pipe.reader))
+    }
+
+    let raw = await RawHttp2.connect(running.port)
+    await raw.send(extendedConnect(raw, 1))
+    // The whole of the window, and then nothing more.
+    var got = 0
+    while got < 65535, let frame = await raw.next(.data) {
+        expect(frame.streamId == 1 && frame.payload.allSatisfy { $0 == 7 })
+        got += frame.payload.count
+    }
+
+    cut.open()
+    await raw.send(raw.get(3, "/other"))
+    let head = await raw.next(.headers)
+    expect(head?.streamId == 3)
+    await raw.send(.windowUpdate(0, 1_000_000))
+    await raw.send(.windowUpdate(1, 1_000_000))
+    var other = 0
+    var ended = false
+    while !ended, let frame = await raw.next(.data) {
+        if frame.streamId == 3 {
+            other += frame.payload.count
+            continue
+        }
+
+        expect(frame.payload.allSatisfy { $0 == 7 })
+        got += frame.payload.count
+        ended = frame.has(Http2Frame.endStream)
+    }
+
+    expect(ended && other == 5 && got == 200_000)
+    raw.stream.close()
     await running.stop()
 }

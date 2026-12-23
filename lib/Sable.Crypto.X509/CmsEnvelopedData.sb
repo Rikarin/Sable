@@ -95,7 +95,7 @@ public struct CmsEnvelopedData: Sendable {
     }
 
     /// The content encrypted to each certificate's key: RSA's by the
-    /// padding, a NIST curve's by ECDH with X9.63's derivation of SHA-256.
+    /// padding, a curve's by ECDH with X9.63's derivation of SHA-256.
     /// The content's key is AES's of so many bytes: 16, 24 or 32.
     ///
     /// ```sable
@@ -176,6 +176,11 @@ public struct CmsEnvelopedData: Sendable {
     /// certificate names, if it is given, or each the key may be. Where
     /// none is, or the message is not whole, the error says no more than
     /// that it could not be, so as not to tell an attacker which.
+    ///
+    /// Give the certificate where messages may come from anyone: with more
+    /// than one RSA recipient to try, which of them is the key's can be
+    /// told only by their padding, and so whether a padding was right is
+    /// then told by whether the content is read (see below).
     public fn decrypt(with key: PrivateKey, certificate: Certificate? = none) throws(CertificateError) -> U8[] {
         var keyCount = 0
         var i = 0
@@ -191,14 +196,43 @@ public struct CmsEnvelopedData: Sendable {
             throw .Unsupported(reason: "a CMS EnvelopedData of content encrypted by \(contentAlgorithm)")
         }
 
+        // What a caller who makes messages may learn (RFC 3218 §2.3,
+        // RFC 8017 §7.1.2 and §7.2.2): neither the error nor whether there
+        // is one may say whether an RSA padding was right, or a caller
+        // learns to decrypt (Bleichenbacher's attack on PKCS #1 v1.5,
+        // Manger's on OAEP). So where one RSA recipient is left to try, a
+        // wrong padding gives a key all the same, made from the private key
+        // and the encrypted key (RFC 3218 §2.3.2's random key, made the
+        // same each time, as RFC 8017's successor drafts' implicit
+        // rejection is, so that sending a message again tells nothing
+        // either): the content is then deciphered with a key that is not
+        // the sender's, and fails as content of a wrong key or garbage
+        // content fails, the same error after the same work, or reads as
+        // garbage one time in 256 (CBC's padding passes), whether the RSA
+        // padding was right or not.
+        //
+        // Where several are left to try (no certificate names one), that
+        // cannot hold: a key made for each recipient that is not this
+        // key's would pass CBC's check one time in 256 and be taken for the
+        // sender's, and the right recipient after it never tried (#1269).
+        // A recipient whose padding is wrong is then passed over, as it is
+        // not the key's; a caller who makes a message of several recipients
+        // learns whether one's padding was right only by its content's
+        // being read, one time in 256, the cost OpenSSL documents for
+        // CMS_decrypt without a certificate. The certificate closes it.
+        var rsaCount = 0
         for recipient in recipients {
-            if let certificate {
-                if !recipient.identifier.names(certificate) {
-                    continue
-                }
+            if recipient.padding != none && recipient.isNamed(by: certificate) {
+                rsaCount += 1
+            }
+        }
+
+        for recipient in recipients {
+            if !recipient.isNamed(by: certificate) {
+                continue
             }
 
-            guard var contentKey = recipient.contentKey(key, keyCount) else {
+            guard var contentKey = recipient.contentKey(key, keyCount, rejectingImplicitly: rsaCount == 1) else {
                 continue
             }
 
@@ -354,11 +388,23 @@ struct CmsRecipient: Sendable {
         return .Oaep(hash)
     }
 
+    /// Whether the certificate, if one is given, is this recipient's.
+    fn isNamed(by certificate: Certificate?) -> Bool {
+        if let certificate {
+            return identifier.names(certificate)
+        }
+
+        return true
+    }
+
     /// The content's key, as the private key deciphers it, or none where
-    /// the key is not of the recipient's kind. Where RSA's PKCS #1 padding
-    /// is wrong, a random key, so that the error is the content's and says
-    /// nothing of the padding (RFC 3218 §2.3.2).
-    fn contentKey(_ key: PrivateKey, _ count: Int) -> U8[]? {
+    /// the key is not of the recipient's kind. Where RSA's padding is
+    /// wrong, or the key not of the content's length, none, or, rejecting
+    /// implicitly, a key made of the private key and the encrypted key,
+    /// the same each time, so that the error is the content's and says
+    /// nothing of the padding (RFC 3218 §2.3.2; CmsEnvelopedData.decrypt
+    /// says when).
+    fn contentKey(_ key: PrivateKey, _ count: Int, rejectingImplicitly: Bool) -> U8[]? {
         if let padding {
             let found: RsaPrivateKey? = match key {
                 case .Rsa(let own) => own
@@ -369,13 +415,15 @@ struct CmsRecipient: Sendable {
                 return none
             }
 
+            var made = rejectingImplicitly ? CmsRecipient.rejectionKey(key, encryptedKey, count) : []
             if let opened = try? rsa.decrypt(encryptedKey, padding: padding) {
                 if opened.count == count {
+                    secureZero(&made)
                     return opened
                 }
             }
 
-            return SecureRandom.bytes(count)
+            return rejectingImplicitly ? made : none
         }
 
         guard let shared = CmsRecipient.agree(key, point) else {
@@ -390,13 +438,30 @@ struct CmsRecipient: Sendable {
         return unwrapped.bytes()
     }
 
+    /// A key of so many bytes for an encrypted key whose padding is wrong:
+    /// HMAC-SHA-256 of it, keyed with a hash of the private key, which no
+    /// one without that key can tell from a random one, and which is the
+    /// same for the same message.
+    static fn rejectionKey(_ key: PrivateKey, _ encryptedKey: U8[:], _ count: Int) -> U8[] {
+        var own = key.pkcs8()
+        var secret = Sha256.hash(own).bytes
+        secureZero(&own)
+        let code = Hmac<Sha256>.authenticationCode(for: encryptedKey, using: SymmetricKey(secret))
+        secureZero(&secret)
+        return code.bytes[..<count].toArray()
+    }
+
     /// ECDH's shared secret of the private key and a point of its curve.
     static fn agree(_ key: PrivateKey, _ point: U8[:]) -> U8[]? {
         return match key {
-            case .P256(let own) => try? CmsRecipient.shared(Sable.Crypto.P256.self, own.bytes(), point)
-            case .P384(let own) => try? CmsRecipient.shared(Sable.Crypto.P384.self, own.bytes(), point)
-            case .P521(let own) => try? CmsRecipient.shared(Sable.Crypto.P521.self, own.bytes(), point)
-            default             => none
+            case .P256(let own)            => try? CmsRecipient.shared(Sable.Crypto.P256.self, own.bytes(), point)
+            case .P384(let own)            => try? CmsRecipient.shared(Sable.Crypto.P384.self, own.bytes(), point)
+            case .P521(let own)            => try? CmsRecipient.shared(Sable.Crypto.P521.self, own.bytes(), point)
+            case .Secp256k1(let own)       => try? CmsRecipient.shared(Sable.Crypto.Secp256k1.self, own.bytes(), point)
+            case .BrainpoolP256r1(let own) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP256r1.self, own.bytes(), point)
+            case .BrainpoolP384r1(let own) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP384r1.self, own.bytes(), point)
+            case .BrainpoolP512r1(let own) => try? CmsRecipient.shared(Sable.Crypto.BrainpoolP512r1.self, own.bytes(), point)
+            default                        => none
         }
     }
 
@@ -451,10 +516,14 @@ struct CmsRecipient: Sendable {
                 let encrypted = try CmsRecipient.rsa(rsa, contentKey, padding)
                 return (try! CmsRecipient.writeTransport(certificate, padding, encrypted), false)
             }
-            case .P256(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P256.self, own.bytes), contentKey), true)
-            case .P384(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P384.self, own.bytes), contentKey), true)
-            case .P521(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P521.self, own.bytes), contentKey), true)
-            default             => throw .Unsupported(reason: "a CMS recipient of a key that neither encrypts nor agrees: \(certificate.subject)")
+            case .P256(let own)            => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P256.self, own.bytes), contentKey), true)
+            case .P384(let own)            => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P384.self, own.bytes), contentKey), true)
+            case .P521(let own)            => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P521.self, own.bytes), contentKey), true)
+            case .Secp256k1(let own)       => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.Secp256k1.self, own.bytes), contentKey), true)
+            case .BrainpoolP256r1(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.BrainpoolP256r1.self, own.bytes), contentKey), true)
+            case .BrainpoolP384r1(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.BrainpoolP384r1.self, own.bytes), contentKey), true)
+            case .BrainpoolP512r1(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.BrainpoolP512r1.self, own.bytes), contentKey), true)
+            default                        => throw .Unsupported(reason: "a CMS recipient of a key that neither encrypts nor agrees: \(certificate.subject)")
         }
     }
 

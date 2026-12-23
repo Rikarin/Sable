@@ -322,8 +322,12 @@ extension FunctionLowering {
     /// here not to be a class, and of an existential's box, an 'any Error' or
     /// a value only its metadata knows, whether its dynamic type is a class.
     fn objectTest(_ test: BoundTypeTest) -> SilValue? {
+        if isExistential(test.operand.type) {
+            return existentialTest(test)
+        }
+
         let known = sub(test.operand.type)
-        let held = isExistential(test.operand.type) || isAnyError(test.operand.type)
+        let held = isAnyError(test.operand.type)
         let opaque = isOpaqueHere(test.operand.type)
         if !held && !opaque {
             if known is TypeParameterSymbol {
@@ -339,7 +343,7 @@ extension FunctionLowering {
 
         var metadata: SilValue
         if held {
-            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [boxHolding(value)]))
+            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [value]))
         } else {
             guard let opaqueMetadata = metadataOf(known) else {
                 end(value)
@@ -355,8 +359,9 @@ extension FunctionLowering {
     }
 
     /// 'x is Named', 'x is Name' of a value only its metadata knows: of an
-    /// optional, at any depth, whether what it holds is one, none not, as
-    /// 'x as? Named' asks; of any other, whether its dynamic type is one.
+    /// optional, at any depth, and of an existential, which may hold one
+    /// (#1386), whether what it holds is one, none not, as 'x as? Named'
+    /// asks; of any other, whether its dynamic type is one.
     fn opaqueTest(_ test: BoundTypeTest, _ metadata: SilValue, _ wanted: SilType) -> SilValue? {
         guard let value = borrow(test.operand), let opaque = value.type as? OpaqueType else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
@@ -368,7 +373,8 @@ extension FunctionLowering {
         let answer = after.addArgument(.bool)
         let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
         let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
-        jump(CondBranchInst(optional, held, [], plain, []))
+        let existential = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Existential.value))]))
+        jump(CondBranchInst(emit(BuiltinInst("or_Bool", .bool, [optional, existential])), held, [], plain, []))
 
         current = held
         generator.erasesAny()
@@ -677,7 +683,7 @@ extension FunctionLowering {
         var stored: SilValue[] = []
         for i in 0..<fields.count {
             let fieldType = structType.fields[i].type
-            stored.append(SilGen.intoField(fieldType, asFunction(fields[i]!, fieldType), { emit($0) }))
+            stored.append(intoField(fieldType, asFunction(fields[i]!, fieldType)))
         }
 
         return emit(StructInst(structType, stored))
@@ -861,17 +867,18 @@ extension FunctionLowering {
     /// range, is its own getter. An array's is the one an array extension
     /// gives that meets it ('subscript(key:)'); its elements are its own
     /// indexing (asArrayIndexing).
-    fn subscriptWitness(_ subscriptFunction: FunctionSymbol, _ receiver: BoundExpression) -> FunctionSymbol {
+    fn subscriptWitness(_ subscriptFunction: FunctionSymbol, _ index: BoundIndexAccess) -> FunctionSymbol {
         guard let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !SilGen.isExtensionOnly(subscriptFunction) else {
             return subscriptFunction
         }
 
-        let known = sub(receiver.type)
+        let known = sub(index.receiver.type)
         if let array = known as? ArrayTypeSymbol {
             return generator.arraySubscript(array, subscriptFunction) ?? subscriptFunction
         }
 
-        if let concrete = nominal(known), let own = SilGen.implementation(concrete, subscriptFunction), own.functionKind == .Subscript {
+        if let concrete = nominal(known),
+            let own = implementationByArguments(concrete, subscriptFunction, index.substitution, index.indices.map { sub($0.type) }) ?? SilGen.implementation(concrete, subscriptFunction), own.functionKind == .Subscript {
             return own
         }
 
@@ -970,7 +977,7 @@ extension FunctionLowering {
 
         // A generic type's, 'Complex<F64>.zero', is the instance for its arguments.
         let witness = BoundFieldAccess(access.syntax, none, own, type: access.type)
-        witness.substitution = .forType(concrete)
+        witness.substitution = SilGen.withSelf(.forType(concrete), concrete, concrete)
         return witness
     }
 
@@ -989,10 +996,11 @@ extension FunctionLowering {
     /// a protocol's.
     static fn staticField(_ concrete: NamedTypeSymbol, meeting requirement: FieldSymbol) -> FieldSymbol? {
         var sight = ConformanceSight(concrete, meeting: requirement)
+        let rule = WitnessRule(concrete, requirement)
         var at: NamedTypeSymbol? = concrete.originalDefinition
         while let type = at {
             for member in type.members {
-                if let found = member as? FieldSymbol, found.name == requirement.name, found.isStatic, sight.counts(found) {
+                if let found = member as? FieldSymbol, found.name == requirement.name, found.isStatic, sight.counts(found), rule.allows(found) {
                     return found
                 }
             }
@@ -1026,7 +1034,7 @@ extension FunctionLowering {
     fn existentialIndexRead(_ index: BoundIndexAccess, _ indexer: FunctionSymbol) -> SilValue? {
         let key = SilGen.subscriptKey(indexer, "get")
         if isRequirementOf(index.receiver, key) && !FunctionLowering.opensForResult(indexer, indexer.returnType, none) {
-            return existentialCall(index.receiver, key, index.indices, index, indexer)
+            return existentialCall(index.receiver, key, index.indices, index, indexer, of: instanceAsked(indexer, index.substitution))
         }
 
         return openedExistential(index.receiver, indexer, false, index, { selfExpression, opened in
@@ -1061,7 +1069,7 @@ extension FunctionLowering {
             }
 
             let requirement = subscriptFunction
-            subscriptFunction = subscriptWitness(subscriptFunction, index.receiver)
+            subscriptFunction = subscriptWitness(subscriptFunction, index)
             guard let getter = generator.subscriptGetter(subscriptFunction) else {
                 return missing(index, "indexing '\(index.receiver.type.toDisplayString())'")
             }

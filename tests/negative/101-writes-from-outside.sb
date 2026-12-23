@@ -1,0 +1,113 @@
+module Negative.WritesFromOutside
+
+// A change made in place writes the property it is made in, as an
+// assignment does: to an actor's state only the actor makes one (#1369), and
+// to a property whose setter is not seen nobody outside does (#1349).
+
+import Sable.Concurrency
+
+struct Inner {
+    var v = 0
+    mutating fn bump() { v += 1 }
+}
+
+actor Holder {
+    var n = 0
+    var items: Int[] = []
+    var inner = Inner()
+    var maybe: Inner? = none
+
+    fn own() {
+        items.append(1)
+        inner.bump()
+        change(&n)
+    }
+}
+
+fn change(_ x: inout Int) { x += 10 }
+fn fill(_ x: inout Int[]) { x.append(1) }
+
+fn fromOutside(_ a: Holder) async {
+    await a.items.append(3)          //! S3206 'items' is the state of the actor 'Holder'
+    await a.inner.bump()             //! S3206 'inner' is the state of the actor 'Holder'
+    a.n += 1                         //! S3206 'n' is the state
+    await a.n += 1                   //! S3206 'n' is the state
+    await a.items[0] = 9             //! S3206 'items' is the state
+    await a.inner.v = 5              //! S3206 'inner' is the state
+    await change(&a.n)               //! S3206 'n' is the state
+    await fill(&a.items)             //! S3206 'items' is the state
+    await change(&a.items[0])        //! S3206 'items' is the state
+    await change(&a.inner.v)         //! S3206 'inner' is the state
+    let size = await a.items.count
+}
+
+@MainActor
+class Window {
+    var titles: String[] = []
+}
+
+fn offTheMainActor(_ w: Window) async {
+    await w.titles.append("x")       //! S3206 'titles' is the state of the main actor
+}
+
+@MainActor
+fn onTheMainActor(_ w: Window) {
+    w.titles.append("x")
+}
+
+struct Sealed {
+    private(set) var v = 0
+    private(set) var a: Int[] = [1]
+    private(set) var i = Inner()
+    private(set) var d: Dictionary<String, Int> = [:]
+    private(set) var o: Inner? = none
+    private(set) var t: (Int, Inner) = (1, Inner())
+    private(set) var box = Open()
+
+    mutating fn own() {
+        a.append(1)
+        i.bump()
+        d["k"] = 1
+    }
+}
+
+class Open { var n = 0 }
+
+final class SealedObject {
+    private(set) var a: Int[] = [1]
+    private(set) var i = Inner()
+    private(set) var d: Dictionary<String, Int> = [:]
+}
+
+fn intoASealedStruct(_ s: inout Sealed) {
+    s.v = 5                          //! S3010 'v' can be read here but not written: its setter is private
+    s.v += 1                         //! S3010 'v' can be read here but not written
+    s.a.append(2)                    //! S3010 'a' can be read here but not written
+    s.a[0] = 9                       //! S3010 'a' can be read here but not written
+    s.a[0] += 9                      //! S3010 'a' can be read here but not written
+    s.i.bump()                       //! S3010 'i' can be read here but not written
+    s.i.v = 7                        //! S3010 'i' can be read here but not written
+    s.i.v += 7                       //! S3010 'i' can be read here but not written
+    s.d["k"] = 1                     //! S3010 'd' can be read here but not written
+    s.o?.bump()                      //! S3010 'o' can be read here but not written
+    s.o?.v = 1                       //! S3010 'o' can be read here but not written
+    s.t.0 = 1                        //! S3010 't' can be read here but not written
+    s.t.1.bump()                     //! S3010 't' can be read here but not written
+    change(&s.v)                     //! S3010 'v' can be read here but not written
+    change(&s.a[0])                  //! S3010 'a' can be read here but not written
+    change(&s.i.v)                   //! S3010 'i' can be read here but not written
+    (s.v, _) = (1, 2)                //! S3010 'v' can be read here but not written
+    let r = &s.v
+    r = 4                            //! S3010 only reads
+    s.box.n = 3
+    print(s.a.count)
+}
+
+fn intoASealedObject(_ c: SealedObject) {
+    c.a.append(5)                    //! S3010 'a' can be read here but not written
+    c.a[0] = 9                       //! S3010 'a' can be read here but not written
+    c.i.bump()                       //! S3010 'i' can be read here but not written
+    c.i.v = 4                        //! S3010 'i' can be read here but not written
+    c.d["k"] = 1                     //! S3010 'd' can be read here but not written
+    change(&c.i.v)                   //! S3010 'i' can be read here but not written
+}

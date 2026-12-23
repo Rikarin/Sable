@@ -1,0 +1,585 @@
+module Main
+
+// "Change the signature" of a function, a method or an initialiser (#1201):
+// parameters added, removed, renamed, moved, their labels and defaults
+// changed, in its declaration and in each that is bound to it — a
+// protocol's requirement, what meets it, an override — and every call
+// given the arguments it then takes. And the two that make a parameter or a
+// constant of an expression.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A parameter a function is to have.
+struct NewParameter {
+    /// Which of its parameters it was; none for a new one.
+    var from: Int?
+
+    /// Its label, where it has one apart from its name: '_' for none.
+    var label: String?
+    var name: String
+    var type: String
+    var defaultValue: String?
+
+    /// What each call gives a new one: an expression.
+    var value: String? = none
+
+    /// The label calls give, '_' for none.
+    var passedLabel: String => label ?? name
+
+    /// Whether a call may leave the label out.
+    var labelIsOptional: Bool => label == none
+}
+
+extension LanguageServer {
+    static fn parameterList(_ declaration: SyntaxNode) -> ParameterListSyntax? {
+        return FunctionDeclarationSyntax.cast(declaration)?.parameters ?? InitDeclarationSyntax.cast(declaration)?.parameters
+    }
+
+    /// The function, method or initialiser whose signature a place is at:
+    /// one called there, or whose declaration's head it is in.
+    static fn signatureAt(_ place: RefactoringPlace) -> FunctionSymbol? {
+        guard let token = place.token else {
+            return none
+        }
+
+        if let call = LanguageServer.callAround(token), let bound = LanguageServer.boundCall(place.source, call), !bound.function.declarations.isEmpty {
+            return bound.function
+        }
+
+        let declaration = place.around({ node in LanguageServer.parameterList(node) != none ? node : none })
+        guard let node = declaration, let list = LanguageServer.parameterList(node), token.span.start < list.node.span.end else {
+            return none
+        }
+
+        return place.analysis.compilation.getDeclaredSymbol(node) as? FunctionSymbol
+    }
+
+    /// A function's parameters, as 'sable.changeSignature' shows them: the
+    /// text between the parentheses.
+    fn signatureOf(_ place: RefactoringPlace) -> JsonValue {
+        guard let function = LanguageServer.signatureAt(place), let declaration = function.declarations.first, let list = LanguageServer.parameterList(declaration) else {
+            return text("")
+        }
+
+        return text(list.parameters.map { $0.node.text.trimmed() }.joined(separator: ", "))
+    }
+
+    /// A symbol with every other bound to it by its name, in each package
+    /// that has one, each once.
+    fn family(_ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol) throws(LspError) -> (analysis: Analysis, symbol: Symbol)[] {
+        var found: (analysis: Analysis, symbol: Symbol)[] = []
+        var pending = [(analysis: analysis, symbol: symbol)]
+        var seen = Set<String>()
+        var next = 0
+        while next < pending.count {
+            let (owner, member) = pending[next]
+            next += 1
+            if !seen.insert(LanguageServer.placeOf(owner, member).text) {
+                continue
+            }
+
+            found.append((analysis: owner, symbol: member))
+            for (other, same) in try counterparts(snapshot, owner, member) {
+                for relative in LanguageServer.relatives(other, same) {
+                    guard let declaration = relative.declarations.first, let tree = other.treeOf(declaration), !other.isLibrary(tree), other.documentOf(declaration) != none else {
+                        throw LspError(LspError.requestFailed, "'\(symbol.name)' is bound to one that is not the workspace's to change")
+                    }
+
+                    pending.append((analysis: other, symbol: relative))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The parameters asked for: 'parameters', the text between the
+    /// parentheses, in which one of a name there is already is that one;
+    /// 'renames', the old name of each that has a new one; and 'values',
+    /// what calls give each new one.
+    static fn askedParameters(_ place: RefactoringPlace, _ function: FunctionSymbol) throws(LspError) -> NewParameter[] {
+        guard let written = Lsp.string(place.options, "parameters") else {
+            throw LspError(LspError.invalidParams, "no 'parameters' for '\(function.name)'")
+        }
+
+        let parsed = ParsedFile.parse("fn f(\(written)) { }", place.document.file.parsed.options)
+        if let error = parsed.diagnostics.first(where: { $0.severity == .Error }) {
+            throw LspError(LspError.invalidParams, "'\(written)' is no list of parameters: \(error.message)")
+        }
+
+        var asked: NewParameter[] = []
+        let declaration = SyntaxNode(parsed.root).descendantNodes().compactMap({ FunctionDeclarationSyntax.cast($0) }).first(where: { _ in true })
+        for parameter in declaration?.parameters.parameters.map({ $0 }) ?? [] {
+            let name = parameter.identifier.text
+            let old = Lsp.string(Lsp.get(place.options, "renames"), name) ?? name
+            let from = function.parameters.firstIndex(where: { $0.name == old })
+            let type = TextBuilder()
+            if let modifier = parameter.modifierToken {
+                type.append(modifier.text + " ")
+            }
+
+            type.append(parameter.type.node.text.trimmed() + (parameter.ellipsisToken?.text ?? ""))
+            if asked.contains(where: { $0.name == name || (from != none && $0.from == from) }) {
+                throw LspError(LspError.invalidParams, "two parameters '\(name)'")
+            }
+
+            asked.append(NewParameter(from: from, label: parameter.label?.text, name: name, type: type.build(), defaultValue: parameter.defaultValue?.value.node.text.trimmed(),
+                value: Lsp.string(Lsp.get(place.options, "values"), name)))
+        }
+
+        return asked
+    }
+
+    fn changeSignature(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let function = LanguageServer.signatureAt(place), !function.declarations.isEmpty else {
+            return none
+        }
+
+        if place.analysis.documentOf(function.declarations[0]) == none {
+            return none
+        }
+
+        place.title = "Change the signature of '\(function.functionKind == .Initializer ? "init" : function.name)'"
+        if LanguageServer.parameterList(function.declarations[0]) == none {
+            throw place.no("only a function's, a method's or an initialiser's signature can be changed")
+        }
+
+        if place.offering {
+            return EditPlan()
+        }
+
+        let plan = EditPlan()
+        try resign(place, plan, function, try LanguageServer.askedParameters(place, function))
+        if plan.isEmpty {
+            throw place.no("the parameters are as they were")
+        }
+
+        return plan
+    }
+
+    /// Gives a function, and each bound to it, other parameters, and every
+    /// call what it then takes.
+    fn resign(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ parameters: NewParameter[]) throws(LspError) {
+        var name = function.name
+        if function.functionKind == .Initializer, let holder = function.containingSymbol {
+            name = (holder as? ExtensionSymbol)?.extendedType.name ?? holder.name
+        }
+
+        plan.names.insert(name)
+        if let last = function.parameters.last, last.isVariadic || function.parameters.contains(where: { $0.isVariadic }) {
+            let isKept = parameters.count == function.parameters.count && parameters.enumerated().allSatisfy({ i, each in each.from == i })
+            if !isKept {
+                throw place.no("'\(function.name)' has a variadic parameter")
+            }
+        }
+
+        for (owner, symbol) in try family(place.snapshot, place.analysis, function) {
+            guard let member = symbol as? FunctionSymbol, let declaration = member.declarations.first, let document = owner.documentOf(declaration), let list = LanguageServer.parameterList(declaration) else {
+                throw place.no("'\(symbol.name)' is bound to one that has no parameters to change")
+            }
+
+            let source = CodeSource(owner, document, document.file, owner.compilation)
+            try LanguageServer.resign(place, plan, source, function, member, declaration, list, parameters)
+            let (calls, others) = try calls(place.snapshot, owner, member)
+            for call in calls {
+                try LanguageServer.regive(place, plan, member, call, parameters)
+            }
+
+            let sameType = parameters.count == function.parameters.count
+                && parameters.enumerated().allSatisfy({ i, each in each.from == i && each.passedLabel == function.parameters[i].passedLabel && each.type == LanguageServer.writtenTypeOf(function.parameters[i]) })
+            if !sameType, let other = others.first {
+                throw place.no("'\(function.name)' is used without being called at \(other.source.place(other.token.parent!))")
+            }
+        }
+    }
+
+    /// A parameter's type as its declaration writes it.
+    static fn writtenTypeOf(_ parameter: ParameterSymbol) -> String {
+        guard let syntax = parameter.declarations.first.flatMap({ ParameterSyntax.cast($0) }) else {
+            return ""
+        }
+
+        return (syntax.modifierToken.map { $0.text + " " } ?? "") + syntax.type.node.text.trimmed() + (syntax.ellipsisToken?.text ?? "")
+    }
+
+    /// Changes one declaration's parameters.
+    static fn resign(_ place: RefactoringPlace, _ plan: EditPlan, _ source: CodeSource, _ asked: FunctionSymbol, _ member: FunctionSymbol, _ declaration: SyntaxNode, _ list: ParameterListSyntax,
+        _ parameters: NewParameter[]) throws(LspError) {
+        let document = source.document
+        let model = source.modelOf(declaration)
+        let own = list.parameters.map { $0 }
+        var written: String[] = []
+        for parameter in parameters {
+            guard let from = parameter.from else {
+                let label = parameter.label.map { $0 + " " } ?? ""
+                let tag = "\(LanguageServer.placeOf(source.analysis, member).text) \(parameter.name)"
+                written.append("\(label)\(EditPlan.declaring(tag, parameter.name)): \(parameter.type)" + (parameter.defaultValue.map { " = " + $0 } ?? ""))
+                continue
+            }
+
+            let syntax = own[from]
+            let symbol = member.parameters[from]
+            let was = asked.parameters[from]
+
+            // Its own name, where it has another than the one asked about.
+            let name = symbol.name == was.name ? parameter.name : symbol.name
+            let text = TextBuilder()
+            if !syntax.attributes.isEmpty {
+                text.append(plan.copy(document, TextSpan(from: syntax.node.span.start, to: syntax.attributes[syntax.attributes.count - 1].node.span.end)) + " ")
+            }
+
+            let label = parameter.passedLabel
+            if parameter.label != none || name != label {
+                text.append(label + " ")
+            }
+
+            if name == symbol.name {
+                text.append(plan.copy(document, syntax.identifier.span))
+            } else {
+                let tag = "\(LanguageServer.placeOf(source.analysis, member).text) \(name)"
+                text.append(EditPlan.declaring(tag, name))
+                for token in declaration.descendantTokens() where token.text == symbol.name && token.span != syntax.identifier.span {
+                    if SemanticModel.sameSymbol(model.getSymbolOfToken(token), symbol) {
+                        plan.change(document, token.span, EditPlan.using(tag, name))
+                    }
+                }
+            }
+
+            let typeEnd = (syntax.ellipsisToken?.span ?? syntax.type.node.span).end
+            if parameter.type == LanguageServer.writtenTypeOf(was) {
+                text.append(plan.copy(document, TextSpan(from: syntax.colonToken.span.start, to: typeEnd)))
+            } else {
+                text.append(": " + parameter.type)
+            }
+
+            let earlier = was.declarations.first.flatMap { ParameterSyntax.cast($0) }?.defaultValue?.value.node.text.trimmed()
+            if parameter.defaultValue == earlier {
+                if let kept = syntax.defaultValue {
+                    text.append(" " + plan.copy(document, kept.node.span))
+                }
+            } else if let value = parameter.defaultValue {
+                text.append(" = " + value)
+            }
+
+            written.append(text.build())
+        }
+
+        for (i, symbol) in member.parameters.enumerated() where !parameters.contains(where: { $0.from == i }) {
+            for token in declaration.descendantTokens() where token.text == symbol.name && token.span != own[i].identifier.span {
+                if SemanticModel.sameSymbol(model.getSymbolOfToken(token), symbol) && !plan.changes[plan.source(document)].contains(where: { $0.span.contains(token.span) }) {
+                    throw place.no("'\(symbol.name)' is still used at \(LanguageServer.placeText(document, token.span.start))")
+                }
+            }
+        }
+
+        let inside = TextSpan(from: list.openToken.span.end, to: list.closeToken.span.start)
+        let unchanged = parameters.count == own.count && parameters.enumerated().allSatisfy({ i, each in
+            each.from == i && each.name == asked.parameters[i].name && each.label == asked.parameters[i].label && each.type == LanguageServer.writtenTypeOf(asked.parameters[i])
+                && each.defaultValue == asked.parameters[i].declarations.first.flatMap({ ParameterSyntax.cast($0) })?.defaultValue?.value.node.text.trimmed()
+        })
+
+        if unchanged {
+            return
+        }
+
+        plan.change(document, inside, LanguageServer.laidOut(written, as: inside, document))
+    }
+
+    /// A list's elements between its parentheses: on lines of their own
+    /// where the list's were.
+    static fn laidOut(_ written: String[], as inside: TextSpan, _ document: LspDocument) -> String {
+        let old = inside.of(document.text)
+        if written.isEmpty || !old.trimmedStart().hasPrefix("\n") && !(old.hasPrefix("\n") || old.hasPrefix("\r")) {
+            return written.joined(separator: ", ")
+        }
+
+        let first = LanguageServer.firstSolid(document.lines.bytes, inside.start + 1)
+        let margin = LanguageServer.spaces(LanguageServer.indentAt(document, first))
+        let close = LanguageServer.spaces(LanguageServer.indentAt(document, inside.end))
+        return "\n" + written.map { margin + $0 }.joined(separator: ",\n") + "\n" + close
+    }
+
+    /// Changes one call's arguments to those the parameters take.
+    static fn regive(_ place: RefactoringPlace, _ plan: EditPlan, _ function: FunctionSymbol, _ call: CodeCall, _ parameters: NewParameter[]) throws(LspError) {
+        let source = call.source
+        let at = source.place(call.syntax.node)
+        if function.parameters.contains(where: { $0.isVariadic }) {
+            return
+        }
+
+        guard let given = LanguageServer.arguments(call), given.count == function.parameters.count else {
+            throw place.no("the arguments of the call at \(at) cannot be told apart")
+        }
+
+        let copy = { (span: TextSpan) in plan.copy(source.document, source.inDocument(span)) }
+        let list = call.syntax.argumentList
+        let argumentOf = { (node: SyntaxNode) in
+            node.parent.flatMap { ArgumentSyntax.cast($0) }
+        }
+
+        let order = parameters.compactMap { $0.from }.filter { given[$0] != none }
+        for (i, node) in given.enumerated() {
+            if let argument = node, !order.contains(i), LanguageServer.callsAnything(argument) {
+                throw place.no("the argument for '\(function.parameters[i].name)' of the call at \(at) calls something, and would be gone")
+            }
+        }
+
+        // What calls anything stays in its order.
+        let calling = order.filter { LanguageServer.callsAnything(given[$0]!) && !LanguageServer.isClosure(given[$0]!) }
+        if calling != calling.sorted() {
+            throw place.no("the arguments of the call at \(at) call something, and would be evaluated in another order")
+        }
+
+        // The closures after the parentheses stay there while they are the
+        // last given, in their order.
+        var trailing: Int[] = []
+        for i in order.reversed() {
+            guard argumentOf(given[i]!) == none, trailing.isEmpty || i < trailing[0] else {
+                break
+            }
+
+            trailing.insert(i, at: 0)
+        }
+
+        if let closure = call.syntax.trailingClosure, let first = given.firstIndex(where: { $0 == closure.node }), !trailing.isEmpty && trailing[0] != first {
+            trailing = []
+        }
+
+        // One added after them that a call has to give goes before them.
+        var written: String[] = []
+        var gap = false
+        for parameter in parameters {
+            let label = parameter.passedLabel
+            guard let from = parameter.from else {
+                if let value = parameter.value {
+                    written.append(label == "_" ? value : "\(label): \(value)")
+                } else if parameter.defaultValue == none {
+                    throw place.no("nothing says what the call at \(at) gives '\(parameter.name)': it needs a default, or a value for the calls")
+                } else {
+                    gap = gap || label == "_" || parameter.labelIsOptional
+                }
+
+                continue
+            }
+
+            guard let node = given[from] else {
+                gap = gap || label == "_" || parameter.labelIsOptional
+                continue
+            }
+
+            if trailing.contains(from) {
+                if parameter.passedLabel != function.parameters[from].passedLabel, let labelled = node.parent.flatMap({ LabeledClosureSyntax.cast($0) }) {
+                    plan.change(source.document, source.inDocument(labelled.nameToken.span), label)
+                }
+
+                continue
+            }
+
+            guard let argument = argumentOf(node) else {
+                written.append(label == "_" ? copy(node.span) : "\(label): \(copy(node.span))")
+                continue
+            }
+
+            let value = copy(TextSpan(from: argument.modifierToken?.span.start ?? argument.expression.node.span.start, to: argument.node.span.end))
+            let isLabelled = argument.nameToken != none
+            if label == "_" {
+                if gap {
+                    throw place.no("the call at \(at) leaves an argument out before the one for '\(parameter.name)', which has no label to tell it by")
+                }
+
+                written.append(value)
+            } else {
+                written.append(!parameter.labelIsOptional || isLabelled || gap ? "\(label): \(value)" : value)
+            }
+        }
+
+        if let known = list {
+            let inside = TextSpan(from: known.openToken.span.end, to: known.closeToken.span.start)
+            let new = LanguageServer.laidOut(written, as: source.inDocument(inside), source.document)
+            if plan.text(made: new).text != inside.of(source.tree.text) {
+                plan.change(source.document, source.inDocument(inside), new)
+            }
+        } else if !written.isEmpty {
+            plan.insert(source.document, source.inDocument(call.syntax.expression.node.span.end), "(" + written.joined(separator: ", ") + ")")
+        }
+    }
+
+    static fn isClosure(_ node: SyntaxNode) -> Bool => ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none
+
+    // A parameter or a constant of an expression
+    // -----------------------------------------------------------------------
+
+    /// The expression a selection covers, that has a value to name; none
+    /// where it covers none.
+    static fn chosenExpression(_ place: RefactoringPlace) -> (node: SyntaxNode, bound: BoundExpression)? {
+        let wanted = LanguageServer.trimmedSpan(place.document.lines.bytes, place.selection)
+        guard !wanted.isEmpty, let chosen = LanguageServer.expressionAt(place.root, wanted), let bound = place.model.getBoundNode(chosen) as? BoundExpression, !bound.type.isError else {
+            return none
+        }
+
+        if let parent = chosen.parent {
+            if AssignmentExpressionSyntax.cast(parent)?.left.node == chosen || InvocationExpressionSyntax.cast(parent)?.expression.node == chosen || ExpressionStatementSyntax.cast(parent) != none
+                || PrefixUnaryExpressionSyntax.cast(parent)?.operatorToken.kind == SableKind.AmpersandToken.raw || ArgumentSyntax.cast(parent)?.modifierToken != none {
+                return none
+            }
+        }
+
+        return (node: chosen, bound: bound)
+    }
+
+    /// Why an expression is not the same wherever and whenever it is
+    /// evaluated, or none: it calls something, or reads what can change or
+    /// what only its function has.
+    static fn unsteadiness(_ model: SemanticModel, _ value: SyntaxNode) -> String? {
+        for node in value.descendantNodesAndSelf() {
+            if InvocationExpressionSyntax.cast(node) != none || ElementAccessExpressionSyntax.cast(node) != none {
+                if model.getBoundNode(node).flatMap({ SemanticModel.unconverted($0) as? BoundUnionCaseConstruction }) == none {
+                    return "it calls '\(node.text.trimmed())', which may give something else each time"
+                }
+            }
+
+            if LanguageServer.isClosure(node) || SelfExpressionSyntax.cast(node) != none || AssignmentExpressionSyntax.cast(node) != none || TryExpressionSyntax.cast(node) != none
+                || ImplicitParameterExpressionSyntax.cast(node) != none {
+                return "it is more than a constant: '\(node.text.trimmed())'"
+            }
+        }
+
+        for token in value.descendantTokens() where SyntaxFacts.canName(token.kind as SableKind) {
+            guard let symbol = model.getSymbolOfToken(token) else {
+                continue
+            }
+
+            if symbol is LocalSymbol || symbol is ParameterSymbol || symbol is TypeParameterSymbol {
+                return "it reads '\(symbol.name)', which only its function has"
+            }
+
+            if let field = symbol as? FieldSymbol, !field.isConstant, field.isMutable || field.isComputed || (!field.isStatic && !(field.containingSymbol is ModuleSymbol)) {
+                return "it reads '\(field.name)', which can change"
+            }
+        }
+
+        return none
+    }
+
+    fn extractParameter(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (chosen, bound) = LanguageServer.chosenExpression(place), let member = place.member, let list = LanguageServer.parameterList(member), chosen.span.start > list.node.span.end,
+            let function = place.analysis.compilation.getDeclaredSymbol(member) as? FunctionSymbol else {
+            return none
+        }
+
+        place.title = "Extract to a parameter of '\(function.name)'"
+        if let reason = LanguageServer.unsteadiness(place.model, chosen) {
+            throw place.no("the callers cannot give it: \(reason)")
+        }
+
+        guard let type = LanguageServer.writtenType(bound.type) else {
+            throw place.no("its type cannot be written")
+        }
+
+        if place.offering {
+            return EditPlan()
+        }
+
+        let name = try place.name("name", LanguageServer.freshName("value", member))
+        let plan = EditPlan()
+        var parameters: NewParameter[] = []
+        for (i, parameter) in function.parameters.enumerated() {
+            let syntax = ParameterSyntax.cast(parameter.declarations[0])!
+            parameters.append(NewParameter(from: i, label: syntax.label?.text, name: parameter.name, type: LanguageServer.writtenTypeOf(parameter), defaultValue: syntax.defaultValue?.value.node.text.trimmed()))
+        }
+
+        // Before a closure at the end, which calls write after the parentheses.
+        var at = parameters.count
+        while at > 0 && function.parameters[at - 1].type is FunctionTypeSymbol {
+            at -= 1
+        }
+
+        let labelled = function.parameters.contains(where: { $0.passedLabel != "_" }) || function.functionKind == .Initializer
+        parameters.insert(NewParameter(from: none, label: labelled ? none : "_", name: name, type: type, defaultValue: none, value: plan.copy(place.document, chosen.span)), at: at)
+        let tag = "\(LanguageServer.placeOf(place.analysis, function).text) \(name)"
+        plan.replace(place.document, chosen.span, EditPlan.using(tag, name))
+        try resign(place, plan, function, parameters)
+        for index in 0..<plan.sources.count where plan.sources[index].uri != place.document.uri && !plan.changes[index].isEmpty {
+            LanguageServer.addImports(plan, plan.sources[index], LanguageServer.modulesNamed(place.source, chosen), tentative: true)
+        }
+
+        return plan
+    }
+
+    fn extractConstant(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (chosen, bound) = LanguageServer.chosenExpression(place), let member = place.member else {
+            return none
+        }
+
+        if ConstDeclarationSyntax.cast(member) != none || FieldDeclarationSyntax.cast(member)?.accessors == none && FieldDeclarationSyntax.cast(member) != none && member.parent.flatMap({ $0.parent }).flatMap({ CompilationUnitSyntax.cast($0) }) != none {
+            return none
+        }
+
+        place.title = "Extract to a constant"
+        if let reason = LanguageServer.unsteadiness(place.model, chosen) {
+            throw place.no(reason)
+        }
+
+        guard let type = LanguageServer.writtenType(bound.type) else {
+            throw place.no("its type cannot be written")
+        }
+
+        // In the type it is in, unless that cannot have one: at the top of
+        // the file then, before the declaration it is in.
+        var outer = member
+        var holder: TypeDeclarationParts? = none
+        var generic = false
+        while let parent = outer.parent, CompilationUnitSyntax.cast(parent) == none {
+            if let parts = GeneratorRequests.typeParts(parent) {
+                if holder == none && parts.keyword != "protocol" {
+                    holder = parts
+                }
+
+                generic = generic || parts.typeParameters != none
+            } else if ExtensionDeclarationSyntax.cast(parent) != none || FunctionDeclarationSyntax.cast(parent) != none {
+                generic = true
+            }
+
+            outer = parent
+        }
+
+        let name = try place.name("name", LanguageServer.freshName("value", place.root))
+        let plan = EditPlan()
+        let document = place.document
+        // Only a literal's type may be left out there.
+        let typed = LiteralExpressionSyntax.cast(chosen) != none && LanguageServer.naturalType(place.model, chosen) == type ? "" : ": \(type)"
+        let value = plan.copy(document, chosen.span)
+        if let parts = holder, !generic {
+            plan.names.insert(name)
+            let bytes = document.lines.bytes
+            let first = parts.members.isEmpty ? none : LanguageServer.declarationSpan(document, parts.members[0]) as TextSpan?
+            guard let start = first?.start, LanguageServer.startsLine(bytes, start) else {
+                throw place.no("the members of '\(parts.identifier.text)' are on one line")
+            }
+
+            let isCase = UnionCaseDeclarationSyntax.cast(parts.members[0]) != none || EnumCaseDeclarationSyntax.cast(parts.members[0]) != none
+            let margin = LanguageServer.spaces(LanguageServer.indentAt(document, start))
+            let written = "private static let \(EditPlan.declaring("constant", name))\(typed) = \(value)"
+            if isCase {
+                let last = LanguageServer.declarationSpan(document, parts.members[parts.members.count - 1])
+                plan.insert(document, last.end, "\n\n\(margin)\(written)")
+            } else {
+                plan.insert(document, start, "\(written)\n\(FieldDeclarationSyntax.cast(parts.members[0]) == none ? "\n" : "")\(margin)")
+            }
+
+            plan.replace(document, chosen.span, "\(plan.copy(document, parts.identifier.span)).\(EditPlan.using("constant", name))")
+            return plan
+        }
+
+        plan.names.insert(name)
+        let start = LanguageServer.declarationSpan(document, outer).start
+        plan.insert(document, start, "private let \(EditPlan.declaring("constant", name))\(typed) = \(value)\n\n")
+        plan.replace(document, chosen.span, EditPlan.using("constant", name))
+        return plan
+    }
+}

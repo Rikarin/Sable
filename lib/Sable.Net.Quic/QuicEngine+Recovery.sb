@@ -53,7 +53,11 @@ extension QuicEngine {
 
         if newest.number == largest && anyEliciting {
             let exponent = peerParameters?.ackDelayExponent ?? 3
-            let ackDelay = index == 2 ? (delay << exponent) * 1000 : 0
+            // In microseconds, any number up to 2^62 - 1 and an exponent up
+            // to 20: held to 2^40, days longer than any delay, before it is
+            // scaled, so that neither the shift nor the product overflows.
+            let longest = (1 << 40) >> exponent
+            let ackDelay = index == 2 ? ((delay < longest ? delay : longest) << exponent) * 1000 : 0
             rtt.update(sample: (now - newest.time).totalNanoseconds, ackDelay: ackDelay, maxAckDelay: peerMaxAckDelay, handshakeConfirmed: handshakeConfirmed)
         }
 
@@ -106,6 +110,9 @@ extension QuicEngine {
                     stream.resetAcked = true
                     putBack(id, stream)
                 }
+            }
+            case .RetireConnectionId(let sequence) => {
+                retiring.removeAll { $0 == sequence }
             }
             case .MtuProbe(let size) => {
                 mtuProbeAcknowledged(size)
@@ -177,13 +184,17 @@ extension QuicEngine {
             }
             case .NewConnectionId(let sequence) => {
                 for each in localIds {
-                    if each.sequence == sequence {
+                    if each.sequence == sequence && !newIdPending.contains(sequence) {
                         newIdPending.append(sequence)
                     }
                 }
             }
             case .RetireConnectionId(let sequence) => {
-                retirePending.append(sequence)
+                // Not one another copy's acknowledgement was for, nor one
+                // queued already.
+                if retiring.contains(sequence) && !retirePending.contains(sequence) {
+                    retirePending.append(sequence)
+                }
             }
             case .HandshakeDone => {
                 handshakeDonePending = true

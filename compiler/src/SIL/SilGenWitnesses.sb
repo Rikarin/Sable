@@ -24,10 +24,11 @@ extension SilGen {
     /// a superclass's.
     static fn findField(_ concrete: NamedTypeSymbol, meeting requirement: FieldSymbol) -> FieldSymbol? {
         var sight = ConformanceSight(concrete, meeting: requirement)
+        let rule = WitnessRule(concrete, requirement)
         var type: NamedTypeSymbol? = concrete.originalDefinition
         while let at = type {
             for member in at.members {
-                if let found = member as? FieldSymbol, found.name == requirement.name && !found.isStatic && sight.counts(found) {
+                if let found = member as? FieldSymbol, found.name == requirement.name && !found.isStatic && sight.counts(found) && rule.allows(found) {
                     return found
                 }
             }
@@ -279,9 +280,10 @@ extension SilGen {
         }
 
         // An operator is static wherever it is written; a requirement's says nothing.
+        let rule = compilation.arrayRule(array, requirement, SilGen.owner(requirement))
         var own: FunctionSymbol[] = []
         for member in compilation.arrayMembersMeeting(array, requirement, SilGen.owner(requirement)) {
-            if let f = member as? FunctionSymbol, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, SilGen.sameLabels(f, requirement) {
+            if let f = member as? FunctionSymbol, f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, SilGen.sameLabels(f, requirement), rule?.allows(f) ?? true {
                 own.append(f)
             }
         }
@@ -294,14 +296,14 @@ extension SilGen {
             var defaults: FunctionSymbol[] = []
             for member in protocolType.originalDefinition.members {
                 if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
-                    f.parameters.count == requirement.parameters.count, compilation.arraySees(array, f, protocolType) {
+                    f.parameters.count == requirement.parameters.count, compilation.arraySees(array, f, protocolType), rule?.allows(f) ?? true {
                     defaults.append(f)
                 }
             }
 
             let wanted = protocolType.originalDefinition
             let supertypes = compilation.arraySupertypes(array, conformingTo: wanted)
-            let sees = { (f: Symbol) in self.compilation.arraySees(array, f, wanted) }
+            let sees = { (f: Symbol) in self.compilation.arraySees(array, f, wanted) && (rule?.allows(f) ?? true) }
             return SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: true, sees) ?? SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] })
                 ?? SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: false, sees)
         }
@@ -371,14 +373,18 @@ extension SilGen {
             return none
         }
 
-        return SilGen.defaultProperty(of: array, compilation.arraySupertypes(array, conformingTo: proto), proto, requirement, { f in self.compilation.arraySees(array, f, proto) })
+        let rule = compilation.arrayRule(array, requirement, proto)
+        return SilGen.defaultProperty(
+            of: array, compilation.arraySupertypes(array, conformingTo: proto), proto, requirement, { f in self.compilation.arraySees(array, f, proto) && (rule?.allows(f) ?? true) }
+        )
     }
 
     /// The instance property an array extension gives arrays of this kind
     /// that meets a protocol's.
     public fn arrayProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
+        let rule = compilation.arrayRule(array, requirement, ConformanceSight.protocolOf(requirement))
         for member in compilation.arrayMembersMeeting(array, requirement, ConformanceSight.protocolOf(requirement)) {
-            if let f = member as? FieldSymbol, !f.isStatic {
+            if let f = member as? FieldSymbol, !f.isStatic, rule?.allows(f) ?? true {
                 return f
             }
         }
@@ -389,8 +395,9 @@ extension SilGen {
     /// The static property an array extension gives arrays of this kind that
     /// meets a protocol's.
     public fn arrayStaticProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
+        let rule = compilation.arrayRule(array, requirement, ConformanceSight.protocolOf(requirement))
         for member in compilation.arrayMembersMeeting(array, requirement, ConformanceSight.protocolOf(requirement)) {
-            if let f = member as? FieldSymbol, f.isStatic {
+            if let f = member as? FieldSymbol, f.isStatic, rule?.allows(f) ?? true {
                 return f
             }
         }
@@ -451,6 +458,35 @@ extension SilGen {
         return false
     }
 
+    /// The initialiser of a class that a superclass's, 'required', stands
+    /// for: the one with its labels and types, declared or inherited.
+    static fn requiredInitializer(_ made: NamedTypeSymbol, _ asked: FunctionSymbol) -> FunctionSymbol? {
+        let wanted = SilGen.owner(asked)?.originalDefinition
+        if made.originalDefinition === wanted {
+            return asked
+        }
+
+        guard wanted != none, let through = SilGen.constructedOwner(made, asked) else {
+            return none
+        }
+
+        let seen = TypeSubstitution.forType(through)
+        let own = TypeSubstitution.forType(made)
+        for member in made.originalDefinition.members {
+            guard let initializer = member as? FunctionSymbol, initializer.functionKind == .Initializer, initializer.parameters.count == asked.parameters.count,
+                SilGen.sameLabels(initializer, asked) else {
+                continue
+            }
+
+            let fits = (0..<asked.parameters.count).allSatisfy { own.apply(initializer.parameters[$0].type).equals(seen.apply(asked.parameters[$0].type)) }
+            if fits {
+                return initializer
+            }
+        }
+
+        return none
+    }
+
     /// The member of a concrete type that implements a protocol's method:
     /// its own, or a superclass's. Of what extensions give, only what the
     /// file that declares the conformance sees (ConformanceSight).
@@ -464,6 +500,7 @@ extension SilGen {
 
         let requiredProtocol = SilGen.owner(requirement)?.originalDefinition
         var sight = ConformanceSight(concrete, requiredProtocol, asking: requirement)
+        let rule = WitnessRule(concrete, requirement)
         var type: NamedTypeSymbol? = concrete.originalDefinition
         while let at = type {
             // An operator is static wherever it is written; a requirement's
@@ -489,7 +526,7 @@ extension SilGen {
                     }
                 }
 
-                if SilGen.implementsOverload(f, requirement, requiredProtocol) || !sight.counts(f) {
+                if SilGen.implementsOverload(f, requirement, requiredProtocol) || !sight.counts(f) || !rule.allows(f) {
                     continue
                 }
 
@@ -524,13 +561,13 @@ extension SilGen {
             var defaults: FunctionSymbol[] = []
             for member in protocolType.originalDefinition.members {
                 if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic,
-                    f.parameters.count == requirement.parameters.count, sight.counts(f) {
+                    f.parameters.count == requirement.parameters.count, sight.counts(f), rule.allows(f) {
                     defaults.append(f)
                 }
             }
 
             let found = SilGen.firstBest(defaults, { f in
-                [!SilGen.sameLabels(f, requirement), f.typeParameters.count != requirement.typeParameters.count, !SilGen.parametersFit(f, requirement)]
+                [!SilGen.sameLabels(f, requirement), f.paired(with: requirement) == none, !SilGen.parametersFit(f, requirement)]
             })
 
             return found ?? SilGen.refinedDefault(concrete, protocolType.originalDefinition, requirement)
@@ -559,7 +596,8 @@ extension SilGen {
         }
 
         var sight = ConformanceSight(concrete, requiredProtocol)
-        return SilGen.defaultProperty(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, { sight.counts($0) })
+        let rule = WitnessRule(concrete, requirement)
+        return SilGen.defaultProperty(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, { sight.counts($0) && rule.allows($0) })
     }
 
     /// The same for a type that has these supertypes, of the defaults that
@@ -620,7 +658,8 @@ extension SilGen {
     /// '+' from AdditiveArithmetic's extension, the built-in one.
     static fn refinedDefault(_ concrete: NamedTypeSymbol, _ requiredProtocol: NamedTypeSymbol, _ requirement: FunctionSymbol, relatedOnly: Bool = false) -> FunctionSymbol? {
         var sight = ConformanceSight(concrete, requiredProtocol, asking: requirement)
-        return SilGen.refinedDefault(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, relatedOnly: relatedOnly, { sight.counts($0) })
+        let rule = WitnessRule(concrete, requirement)
+        return SilGen.refinedDefault(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, relatedOnly: relatedOnly, { sight.counts($0) && rule.allows($0) })
     }
 
     /// The same for a type that has these supertypes, of the defaults that
@@ -663,8 +702,9 @@ extension SilGen {
     /// derives from: the most specific witnesses are found first. Generic
     /// types are not among them; only their instances are concrete. In a
     /// unit, those it sees (sees); for code that tries each of them in turn,
-    /// the whole program's, but in a library's (noteTriesEach).
-    fn conformingTypes(_ constraint: TypeSymbol, tryingEach: Bool = false) -> NamedTypeSymbol[] {
+    /// the whole program's, but in a library's (noteTriesEach). With
+    /// 'generic', the generic types instead, as they are declared.
+    fn conformingTypes(_ constraint: TypeSymbol, tryingEach: Bool = false, generic: Bool = false) -> NamedTypeSymbol[] {
         var found: NamedTypeSymbol[] = []
         let every = tryingEach && unit?.compilesGenerics != true
 
@@ -674,7 +714,7 @@ extension SilGen {
                     continue
                 }
 
-                if !type.typeParameters.isEmpty {
+                if type.typeParameters.isEmpty == generic {
                     continue
                 }
 
@@ -834,16 +874,22 @@ extension SilGen {
     /// what the box holds ('registryCast'); an instance of a generic
     /// protocol, whose slots may be variant, has each type of the program
     /// that conforms tried in turn instead, the first the box holds given
-    /// Q's witnesses for it. Made once per type, the same in every unit of a
-    /// program, since every unit sees every declaration.
-    public fn existentialCast(_ target: TypeSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+    /// Q's witnesses for it. Of a box that holds an optional, what that holds
+    /// is asked next, 'none' none ('looksInOptionals', #1386). Made once per
+    /// type, the same in every unit of a program, since every unit sees every
+    /// declaration.
+    ///
+    /// With 'testing', the function that asks only whether it is one, for
+    /// 'is' and a pattern that binds nothing: a Bool, what the box holds
+    /// looked at where it is, neither copied nor shared (#1004).
+    public fn existentialCast(_ target: TypeSymbol, _ at: SyntaxNode, testing: Bool = false) -> (name: String, type: FunctionType)? {
         guard let wanted = lower(target), let optional = lower(OptionalTypeSymbol(target)) as? EnumType else {
             return none
         }
 
         let root = existentialBoxRoot()
-        let name = "$cast$to$\(SilGen.sanitise(wanted.description))"
-        let type = FunctionType([root], optional)
+        let name = "$cast$\(testing ? "is" : "to")$\(SilGen.sanitise(metadataType(target, wanted).description))"
+        let type = FunctionType([root], testing ? .bool : optional)
         if silModule.find(name) != none {
             return (name: name, type: type)
         }
@@ -851,14 +897,25 @@ extension SilGen {
         let cast = SilFunction(name, type)
         let entry = cast.addBlock()
         let box = entry.addArgument(root)
+        if ClassBound.isAnyObjectProtocol(target) {
+            heldObjectCast(cast, entry, box, testing ? none : optional)
+            _ = silModule.add(cast)
+            return (name: name, type: type)
+        }
+
         if target.equals(core.anyError) || wanted == anyErrorType() {
-            heldErrorCast(entry, box, optional, at)
+            if testing {
+                heldErrorTest(cast, entry, box, at)
+            } else {
+                heldErrorCast(entry, box, optional, at)
+            }
+
             madeBoxCast(cast, target, at)
             return (name: name, type: type)
         }
 
         let joined = cast.addBlock()
-        _ = joined.append(ReturnInst(joined.addArgument(optional)))
+        _ = joined.append(ReturnInst(joined.addArgument(type.result)))
         let someIndex = optional.caseIndex("Some")
         let noneIndex = optional.caseIndex("None")
 
@@ -871,7 +928,16 @@ extension SilGen {
                 guard let payload = enumType.cases[i].payload, let member = unionType.cases.first(where: { c in
                     self.lower(c).map({ $0 == payload }) ?? false
                 }),
-                    let heldCast = existentialCast(member, at), let heldOptional = heldCast.type.result as? EnumType else {
+                    let heldCast = existentialCast(member, at, testing: testing) else {
+                    continue
+                }
+
+                if testing {
+                    block = asked(cast, block, box, heldCast, joined)
+                    continue
+                }
+
+                guard let heldOptional = heldCast.type.result as? EnumType else {
                     continue
                 }
 
@@ -892,13 +958,13 @@ extension SilGen {
                 block = other
             }
 
-            _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, noneIndex, none))]))
+            _ = block.append(BranchInst(joined, [SilGen.answer(block, optional, testing, noneIndex, none)]))
             return (name: name, type: type)
         }
 
         let layout = target is ExistentialTypeSymbol ? wanted as? StructType : none
         if let known = layout, let tabled = tabledProtocols(known) {
-            registryCast(cast, entry, box, joined, optional, known, tabled, at)
+            registryCast(cast, entry, box, joined, optional, known, tabled, at, testing: testing)
             madeBoxCast(cast, target, at)
             return (name: name, type: type)
         }
@@ -908,6 +974,12 @@ extension SilGen {
         if layout == none && wanted is ClassType, let openClass = target as? NamedTypeSymbol, openClass.typeKind == .Class && isInherited(openClass.originalDefinition) {
             let held = entry.append(BuiltinInst("box_metadata", .metadata, [box]))
             let derives = entry.append(BuiltinInst("metadata_is_subtype", .bool, [held, entry.append(MetadataInst(wanted))]))
+            if testing {
+                _ = entry.append(BranchInst(joined, [derives]))
+                madeBoxCast(cast, target, at)
+                return (name: name, type: type)
+            }
+
             let one = cast.addBlock()
             let other = cast.addBlock()
             _ = entry.append(CondBranchInst(derives, one, [], other, []))
@@ -943,13 +1015,14 @@ extension SilGen {
             // Q's witness tables for the type, made first: a type whose
             // witnesses cannot all be made yet is passed over, and says
             // nothing about it.
-            let candidateBox = existentialBox(value)
+            let described = metadataType(candidate, value)
+            let candidateBox = existentialBox(described)
             if let known = layout {
                 var complete = true
                 for protocolType in layoutProtocolsOf(known) {
                     var made = false
                     if let table = witnessTable(candidate, value, protocolType, at) {
-                        made = missingWitness(table, SilGen.conformanceTo(candidate, protocolType) ?? protocolType) == none
+                        made = missingWitness(table, conformanceTo(candidate, protocolType) ?? protocolType) == none
                     }
 
                     complete = complete && made
@@ -963,7 +1036,7 @@ extension SilGen {
             // The existential of Q a box of the type is: the box, the type's
             // metadata, and its tables — constants where the type is known.
             fn witnessed(_ into: SilBlock, _ own: SilValue) -> SilValue {
-                let metadata = into.append(MetadataInst(metadataType(candidate, value)))
+                let metadata = into.append(MetadataInst(described))
                 var fields = [own, metadata]
                 for protocolType in layoutProtocolsOf(layout!) {
                     fields.append(into.append(BuiltinInst("witness_table_known:\(tableName(candidate, protocolType))", .witnessTable, [metadata])))
@@ -975,15 +1048,15 @@ extension SilGen {
             // Where a box may hold it: its own; and an object, the box of
             // any class it derives from, holding it as that class, or an
             // 'AnyObject''s, of a class not known where it was made (#941).
-            var holders = [value]
+            var holders = [described]
             if value is ClassType, let named = candidate as? NamedTypeSymbol {
-                var ancestor = SilGen.superclassOf(named)
+                var ancestor = SilGen.superclassHeld(named)
                 while let above = ancestor {
                     if let heldAs = lower(above) {
                         holders.append(heldAs)
                     }
 
-                    ancestor = SilGen.superclassOf(above)
+                    ancestor = SilGen.superclassHeld(above)
                 }
 
                 holders.append(.object)
@@ -995,7 +1068,7 @@ extension SilGen {
             for heldAs in holders {
                 inBoxes.append((heldAs: heldAs, holder: existentialBox(heldAs)))
                 if layout != none && heldAs != .object && Conversions.satisfies(candidate, core.error) {
-                    inBoxes.append((heldAs: heldAs, holder: errorBox(heldAs)))
+                    inBoxes.append((heldAs: heldAs, holder: errorBox(value == FlagsType.stored(heldAs) ? value : heldAs)))
                 }
             }
 
@@ -1006,15 +1079,31 @@ extension SilGen {
                 _ = block.append(CondBranchInst(isA, yes, [], no, []))
                 block = no
 
+                if testing {
+                    // An object held as a class it derives from is asked, as it is, whether it is one of the candidate's class.
+                    if heldAs != described {
+                        let held = yes.append(LoadBorrowInst(yes.append(RefElementAddrInst(yes.append(UncheckedRefCastInst(box, holder)), 0))))
+                        let isOne = yes.append(BuiltinInst("class_is:\((value as! ClassType).name)", .bool, [held]))
+                        _ = yes.append(EndBorrowInst(held))
+                        let matched = cast.addBlock()
+                        _ = yes.append(CondBranchInst(isOne, matched, [], no, []))
+                        _ = matched.append(BranchInst(joined, [matched.append(IntegerLiteralInst(.bool, 1))]))
+                    } else {
+                        _ = yes.append(BranchInst(joined, [yes.append(IntegerLiteralInst(.bool, 1))]))
+                    }
+
+                    continue
+                }
+
                 var current = yes
                 var produced: SilValue
-                if heldAs == value && layout != none {
+                if heldAs == described && layout != none {
                     // Its own box, shared, with Q's tables.
                     produced = witnessed(current, current.append(CopyValueInst(box)))
                 } else {
                     let held = current.append(LoadInst(current.append(RefElementAddrInst(current.append(UncheckedRefCastInst(box, holder)), 0))))
                     var item: SilValue = held
-                    if heldAs != value {
+                    if heldAs != described {
                         // An object held as a class it derives from: one of the candidate's class?
                         let valueClass = value as! ClassType
                         let isOne = current.append(BuiltinInst("class_is:\(valueClass.name)", .bool, [held]))
@@ -1052,7 +1141,9 @@ extension SilGen {
 
         // To an optional, 'x as! Int?': a box holding no Int? but an Int
         // gives that Int, as some (#509). The optional itself is asked first.
-        if let optionalTarget = target as? OptionalTypeSymbol, wanted is EnumType, let heldCast = existentialCast(optionalTarget.underlyingType, at),
+        if testing, let optionalTarget = target as? OptionalTypeSymbol, wanted is EnumType, let heldTest = existentialCast(optionalTarget.underlyingType, at, testing: true) {
+            block = asked(cast, block, box, heldTest, joined)
+        } else if let optionalTarget = target as? OptionalTypeSymbol, wanted is EnumType, let heldCast = existentialCast(optionalTarget.underlyingType, at),
             let heldOptional = heldCast.type.result as? EnumType, heldOptional == wanted {
             let held = block.append(ApplyInst(block.append(FunctionRefInst(heldCast.name, heldCast.type)), heldOptional, [box]))
             let one = cast.addBlock()
@@ -1071,9 +1162,26 @@ extension SilGen {
             block = other
         }
 
-        _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, noneIndex, none))]))
+        _ = block.append(BranchInst(joined, [SilGen.answer(block, optional, testing, noneIndex, none)]))
         madeBoxCast(cast, target, at)
         return (name: name, type: type)
+    }
+
+    /// What a cast function answers: a case of the optional, or, 'testing',
+    /// whether that is its some.
+    static fn answer(_ block: SilBlock, _ optional: EnumType, _ testing: Bool, _ caseIndex: Int, _ payload: SilValue?) -> SilValue {
+        return testing ? block.append(IntegerLiteralInst(.bool, caseIndex == optional.caseIndex("Some") ? 1 : 0)) : block.append(EnumInst(optional, caseIndex, payload))
+    }
+
+    /// The box asked by another type's test ('existentialCast', testing):
+    /// true where it says so; the block left for where it does not.
+    fn asked(_ cast: SilFunction, _ block: SilBlock, _ box: SilValue, _ test: (name: String, type: FunctionType), _ joined: SilBlock) -> SilBlock {
+        let isOne = block.append(ApplyInst(block.append(FunctionRefInst(test.name, test.type)), .bool, [box]))
+        let one = cast.addBlock()
+        let other = cast.addBlock()
+        _ = block.append(CondBranchInst(isOne, one, [], other, []))
+        _ = one.append(BranchInst(joined, [one.append(IntegerLiteralInst(.bool, 1))]))
+        return other
     }
 
     /// A cast function made, which looks in an 'any Error' the box holds
@@ -1091,6 +1199,115 @@ extension SilGen {
             looksInErrors(cast, target, at)
         } else if silModule.unit != none {
             _ = existentialBox(anyErrorType())
+        }
+
+        if silModule.holdsOptionals || silModule.unit != none {
+            looksInOptionals(cast, target)
+        }
+    }
+
+    /// 'x as? AnyObject' of an existential's box: the object it holds, or
+    /// the object an optional it holds does, where that is one; whether there
+    /// is one, for a test, which has no optional (existentialCast, testing).
+    fn heldObjectCast(_ cast: SilFunction, _ entry: SilBlock, _ box: SilValue, _ optional: EnumType?) {
+        let metadata = entry.append(BuiltinInst("box_dynamic_type", .metadata, [box]))
+        let kind = entry.append(BuiltinInst("metadata_kind", .int, [metadata]))
+        let isClass = entry.append(BuiltinInst("cmp_eq_Int", .bool, [kind, entry.append(IntegerLiteralInst(.int, MetadataKind.Class.value))]))
+        let isObject = entry.append(BuiltinInst("metadata_equal", .bool, [metadata, entry.append(MetadataInst(.object))]))
+        let yes = cast.addBlock()
+        let no = cast.addBlock()
+        _ = entry.append(CondBranchInst(entry.append(BuiltinInst("or_Bool", .bool, [isClass, isObject])), yes, [], no, []))
+        if let given = optional {
+            let object = yes.append(BuiltinInst("opaque_copy_as", .object, [yes.append(BuiltinInst("box_held", SilGen.heldValue, [box]))]))
+            _ = yes.append(ReturnInst(yes.append(EnumInst(given, given.caseIndex("Some"), object))))
+        } else {
+            _ = yes.append(ReturnInst(yes.append(IntegerLiteralInst(.bool, 1))))
+        }
+
+        asksUnwrapped(cast, no, box, optional)
+    }
+
+    /// An existential may hold an optional from now on (#1386): every cast
+    /// function made, and each made later, looks in it.
+    fn optionalsHeld() {
+        if silModule.holdsOptionals {
+            return
+        }
+
+        silModule.holdsOptionals = true
+        if silModule.unit == none {
+            for each in boxCasts {
+                looksInOptionals(each.function, each.target)
+            }
+        }
+    }
+
+    /// Has a cast function that finds what the box holds is not asked for
+    /// ask what that holds, where it is an optional: 'x as? Int' of an 'any
+    /// Any' made of an 'Int?' (#1386). The optional itself is asked first,
+    /// so 'x as? Int?' gives it as it is.
+    fn looksInOptionals(_ cast: SilFunction, _ target: TypeSymbol) {
+        // None for a test, whose answer is a Bool (existentialCast, testing).
+        let optional = cast.type.result as? EnumType
+        let box = cast.blocks[0].arguments[0]
+        var returning: (block: SilBlock, value: SilValue)[] = []
+        for block in cast.blocks {
+            // One that gives some, or none for good, asks nothing more.
+            if let last = block.instructions.last as? ReturnInst, let value = last.value, !(value is EnumInst || value is IntegerLiteralInst) {
+                returning.append((block: block, value: value))
+            }
+        }
+
+        for each in returning {
+            let one = cast.addBlock()
+            let other = cast.addBlock()
+            each.block.instructions.removeLast()
+            if let given = optional {
+                let someIndex = given.caseIndex("Some")
+                _ = FunctionLowering.payload(one, given.cases[someIndex].payload)
+                _ = each.block.append(SwitchEnumInst(each.value, [(caseIndex: someIndex, target: one)], other))
+                _ = one.append(ReturnInst(each.value))
+                if !given.isTrivial {
+                    _ = other.append(DestroyValueInst(each.value))
+                }
+            } else {
+                _ = each.block.append(CondBranchInst(each.value, one, [], other, []))
+                _ = one.append(ReturnInst(one.append(IntegerLiteralInst(.bool, 1))))
+            }
+
+            asksUnwrapped(cast, other, box, optional, target)
+        }
+    }
+
+    /// The end of a cast function that has found nothing in the box itself:
+    /// itself asked of the box of what an optional the box holds does, or
+    /// none: false, of a test, which has no optional. A 'none' it holds is
+    /// one of any optional asked for, as it is where the type is known
+    /// (docs/03 §3.5, #1518).
+    fn asksUnwrapped(_ cast: SilFunction, _ block: SilBlock, _ box: SilValue, _ optional: EnumType?, _ target: TypeSymbol? = none) {
+        let boxes = optionalBoxRoot()
+        let unwrapped = block.append(BuiltinInst("box_unwrapped", boxes, [box]))
+        let present = cast.addBlock()
+        var absent = cast.addBlock()
+        let held = FunctionLowering.payload(present, existentialBoxRoot())
+        _ = block.append(SwitchEnumInst(unwrapped, [(caseIndex: boxes.caseIndex("Some"), target: present)], absent))
+        let found = present.append(ApplyInst(present.append(FunctionRefInst(cast.name, cast.type)), cast.type.result, [held]))
+        _ = present.append(DestroyValueInst(unwrapped))
+        _ = present.append(ReturnInst(found))
+        _ = absent.append(DestroyValueInst(unwrapped))
+        if target is OptionalTypeSymbol, let wanted = lower(target!) as? EnumType {
+            let nothing = cast.addBlock()
+            let other = cast.addBlock()
+            _ = absent.append(CondBranchInst(absent.append(BuiltinInst("box_holds_none", .bool, [box])), nothing, [], other, []))
+            let made = optional == none ? none : nothing.append(EnumInst(wanted, wanted.caseIndex("None"), none)) as SilValue?
+            _ = nothing.append(ReturnInst(SilGen.answer(nothing, optional ?? wanted, optional == none, (optional ?? wanted).caseIndex("Some"), made)))
+            absent = other
+        }
+
+        if let given = optional {
+            _ = absent.append(ReturnInst(absent.append(EnumInst(given, given.caseIndex("None"), none))))
+        } else {
+            _ = absent.append(ReturnInst(absent.append(IntegerLiteralInst(.bool, 0))))
         }
     }
 }

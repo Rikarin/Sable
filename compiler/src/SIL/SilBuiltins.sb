@@ -5,6 +5,7 @@ module Compiler.SIL
 // libm's functions as builtins, whose signatures the table holds.
 
 import Sable.Collections
+import Sable.Concurrency
 
 /// The operations 'builtin' may name: arithmetic, comparison and logic on
 /// the scalar types, the string and character operations the runtime
@@ -32,7 +33,8 @@ public struct SilBuiltins {
     }
 
     /// An 'array_literal' of numbers, Bools, Chars and strings, and of
-    /// structs and tuples of them, every one written as a literal: natively
+    /// structs, tuples, enums' values and constant arrays of them, every one
+    /// written as a literal: natively
     /// a constant in read-only memory, made once and never counted (#265).
     public static fn isConstantArray(_ literal: BuiltinInst) -> Bool {
         guard literal.name == "array_literal", let array = literal.type as? ArrayType else {
@@ -51,6 +53,12 @@ public struct SilBuiltins {
             }
         } else if let tuple = type as? TupleType {
             return !tuple.elements.isEmpty && tuple.elements.allSatisfy({ SilBuiltins.isConstantElement($0) })
+        } else if let enumType = type as? EnumType {
+            // What its cases hold, 'isConstant' asks of each value's.
+            return !enumType.isNoncopyable && !SilType.isIndirect(enumType) && !SilType.isInMemory(enumType)
+        } else if type is ArrayType {
+            // One of its own, asked about as it is met.
+            return true
         }
 
         return type == .int || type == .bool || type == .char || type == .f64 || type == .f32 || type == .string
@@ -66,7 +74,24 @@ public struct SilBuiltins {
             return (value as! SilInstruction).operands.allSatisfy({ SilBuiltins.isConstant($0) })
         }
 
+        if let made = value as? EnumInst {
+            return made.payload.map { SilBuiltins.isConstantElement($0.type) && SilBuiltins.isConstant($0) } ?? true
+        }
+
+        if let array = value as? BuiltinInst {
+            return array.name == "array_empty" && array.type is ArrayType || SilBuiltins.isConstantArray(array)
+        }
+
         return false
+    }
+
+    /// Whether the constant is an array, or holds one.
+    public static fn holdsArray(_ value: SilValue) -> Bool {
+        if let made = value as? BuiltinInst {
+            return made.type is ArrayType
+        }
+
+        return (value is StructInst || value is TupleInst || value is EnumInst) && (value as! SilInstruction).operands.contains(where: { SilBuiltins.holdsArray($0) })
     }
 
     /// The library's calls into the runtime that are C functions and no
@@ -244,7 +269,13 @@ public struct SilBuiltins {
         }
     }
 
-    static let table: Dictionary<String, Signature> = SilBuiltins.build()
+    static var table: Dictionary<String, Signature> => SilBuiltins.mine.value
+
+    /// The table, made once and only read from then on, by every thread:
+    /// each takes it out of the lock once, so that a look-up needs none.
+    static let kept: Mutex<Dictionary<String, Signature>> = Mutex(SilBuiltins.build())
+
+    static let mine: ThreadLocal<Dictionary<String, Signature>> = ThreadLocal { SilBuiltins.kept.withLock { $0 } }
 
     /// The names whose signature depends on the element type of the array
     /// they work on. Those that read elements, or write one in place, work
@@ -293,6 +324,10 @@ public struct SilBuiltins {
     /// first use, to set it up then (SilGen.startedGlobals): the address's
     /// 'global_addr' does it, and this does nothing more, but keeps it.
     public static let globalSetUp: String = "global_set_up"
+
+    /// What the test of an object's class is called before the class's name:
+    /// 'class_is:M.Dog'. The class may be named nowhere else in the code.
+    public static let classTest: String = "class_is:"
 
     /// A builtin with fixed operand types, by name.
     public static fn find(_ name: String) -> Signature? => SilBuiltins.table[name]
@@ -650,6 +685,12 @@ public struct SilBuiltins {
             return count == 1 && operands[0] is AddressType ? Signature([operands[0]], .int) : none
         }
 
+        // An address, where it is in the slot at the second one, as far into
+        // the place at the third; any other as it is (LentAddresses).
+        if name == LentAddresses.builtin {
+            return count == 3 && operands[0] is AddressType && operands[1] is AddressType && operands[1] == operands[2] ? Signature([operands[0], operands[1], operands[2]], operands[0]) : none
+        }
+
         // Where a field of the object that the variable at the address keeps
         // is ('&c.n'; '&z' of a 'z' closures share, in its box): good while
         // the variable keeps it, and no reference to the object of its own.
@@ -743,13 +784,14 @@ public struct SilBuiltins {
         // superclass, conforms to each protocol named — the conformance
         // registry (docs/06 §6.2). 'x is Dog': whether the object is of the
         // class named, or a subclass of it.
-        if name.hasPrefix("class_conforms:") || name.hasPrefix("class_is:") {
+        if name.hasPrefix("class_conforms:") || name.hasPrefix(SilBuiltins.classTest) {
             return count == 1 && SilType.isObjectReference(operands[0]) ? Signature([operands[0]], .bool) : none
         }
 
         // The dynamic exclusivity markers (docs/02 §2.3): an access to
         // storage begins, read or modify, and ends — a conflict with one in
-        // progress traps.
+        // progress traps. And an array held for a call that has its
+        // elements, and put back (HeldStorage).
         if SharedStorage.isMarker(name) {
             return count == 1 && operands[0] is AddressType ? Signature([operands[0]], .unit) : none
         }
@@ -779,6 +821,9 @@ public struct SilBuiltins {
     public static fn keptField(_ name: String) -> Int? {
         return name.hasPrefix(keptFieldPrefix) ? name.slice(from: keptFieldPrefix.count, to: name.count).toInt() : none
     }
+
+    /// Whether a builtin is the one that moves an address with its value (LentAddresses).
+    public static fn movesAddress(_ name: String) -> Bool => name == LentAddresses.builtin
 
     /// Whether an instruction is one.
     static fn isKeptField(_ instruction: SilValue) -> Bool {
@@ -824,6 +869,20 @@ public struct SilBuiltins {
         }
 
         return ArrayType.elementOf(type)
+    }
+
+    /// An array operation whose array is none: 'array_count' of an optional
+    /// one. What is one is told at once, as every one made is asked.
+    static fn lacksArray(_ builtin: BuiltinInst) -> Bool {
+        guard builtin.name.hasPrefix("array_"), let first = builtin.operands.first else {
+            return false
+        }
+
+        if ArrayType.elementOf((first.type as? AddressType)?.pointee ?? first.type) != none {
+            return false
+        }
+
+        return SilBuiltins.arrayOperations.contains(builtin.name) && SilBuiltins.resolve(builtin.name, builtin.operands.map({ $0.type }), builtin.type) == none
     }
 
     /// An array that grows within room of its own: a growable one, or a
@@ -1166,7 +1225,7 @@ public struct SilBuiltins {
             }
 
             let more = [
-                "access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify", "task_spawn", "task_wait", "task_release", "task_cancel",
+                "access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify", HeldStorage.hold, HeldStorage.putBack, HeldStorage.holdWhole, HeldStorage.putBackWhole, "task_spawn", "task_wait", "task_release", "task_cancel",
                 "task_yield", "task_sleep", "task_drain", "task_handler_push", "task_blocking", "thread_start", "thread_loop", "thread_local_set", "task_local_push", "no_context",
                 "profile_count", "function_is", "closure_context", "closure_context_borrowed", "object_unmade", Coverage.builtin,
             ]
@@ -1460,6 +1519,19 @@ public struct SilBuiltins {
                     return Signature([operands[0]], held)
                 }
             }
+            // The box of the value itself, of one that may hold an
+            // existential whose witnesses convert (#1399), borrowed.
+            case "box_innermost" => {
+                if count == 1 && operands[0] is ClassType && result == operands[0] {
+                    return Signature([operands[0]], operands[0])
+                }
+            }
+            // An error about to be thrown, borrowed, for a debugger to stop at (#1186).
+            case "will_throw" => {
+                if count == 1 {
+                    return Signature([operands[0]], .unit)
+                }
+            }
             case "box_metadata", "object_metadata" => {
                 if count == 1 && (operands[0] is ClassType || name == "object_metadata" && SilType.isObjectReference(operands[0])) {
                     return Signature([operands[0]], metadata)
@@ -1595,6 +1667,19 @@ public struct SilBuiltins {
                     return Signature([operands[0], metadata], given)
                 }
             }
+            // What the optional a box holds does, in a box of its own; none
+            // where it holds no optional, or 'none' (#1386).
+            case "box_unwrapped" => {
+                if count == 1 && operands[0] is ClassType, let given = result, let optional = FunctionLowering.optionalOf(given), optional.payload is ClassType {
+                    return Signature([operands[0]], given)
+                }
+            }
+            // Whether a box holds the 'none' of an optional (#1518).
+            case "box_holds_none" => {
+                if count == 1 && operands[0] is ClassType {
+                    return Signature([operands[0]], .bool)
+                }
+            }
             // 'e as? T' of a type only its metadata knows: what the box holds
             // copied to the address, if it is one.
             case "existential_cast" => {
@@ -1656,13 +1741,13 @@ public struct SilBuiltins {
 
     static fn build() -> Dictionary<String, Signature> {
         var table: Dictionary<String, Signature> = [:]
-        let int = SilType.int
-        let bool = SilType.bool
-        let string = SilType.string
-        let unit = SilType.unit
-        let char = SilType.char
-        let metadata = SilType.metadata
-        let u8 = SilType.u8
+        let int: SilType = .int
+        let bool: SilType = .bool
+        let string: SilType = .string
+        let unit: SilType = .unit
+        let char: SilType = .char
+        let metadata: SilType = .metadata
+        let u8: SilType = .u8
         let bytes: SilType = SliceType(.u8)
         let byteArray: SilType = ArrayType(.u8)
         let strings: SilType = ArrayType(.string)

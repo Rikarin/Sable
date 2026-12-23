@@ -158,6 +158,18 @@ fn theLibrarysMessagesAreDecrypted(_ keyByteCount: Int) throws {
     expectThrows { _ = try onlyRsa.decrypt(with: rsaKey, certificate: ecCertificate) }
 }
 
+// RFC 5753 agrees on any curve; brainpool's are the ones Germany's e-mail
+// between health services has (RFC 5639's).
+@test
+fn messagesAreForKeysOfTheOtherCurvesToo() throws {
+    for key in [EcdsaPrivateKey<Secp256k1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP256r1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP384r1>.generate().anyKey, EcdsaPrivateKey<BrainpoolP512r1>.generate().anyKey] {
+        let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "x")).selfSigned(with: key)
+        let message = try CmsEnvelopedData.encrypt(content, to: [certificate])
+        expect(try message.decrypt(with: key, certificate: certificate) == content, "\(key:?)")
+        expect((try? message.decrypt(with: ecKey)) == none, "\(key:?)")
+    }
+}
+
 @test
 fn whatCannotBeEncryptedIsRefused() throws {
     let key = Ed25519PrivateKey.generate().anyKey
@@ -189,4 +201,48 @@ fn openSslReadsTheLibrarysMessages() throws {
     expect(verified.succeeded && verified.output.utf8Bytes() == content)
     let decrypted = try Process.run("openssl", ["cms", "-decrypt", "-binary", "-inform", "DER", "-in", enveloped, "-recip", certificateFile, "-inkey", keyFile])
     expect(decrypted.succeeded && decrypted.output.utf8Bytes() == content)
+}
+
+// A message to many RSA recipients, this key's last: no other's key, which
+// passes CBC's check one time in 256 where its padding is not taken for
+// wrong, is taken for the sender's (#1269). 40 recipients in 30 messages
+// would give one wrong key's garbage all but surely.
+@test
+fn aWrongRecipientDoesNotStopDecryption() throws {
+    let other = RsaPrivateKey.generate(bits: 2048).anyKey
+    let otherCertificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Other")).selfSigned(with: other)
+    var certificates = Certificate[](repeating: otherCertificate, count: 40)
+    certificates.append(rsaCertificate)
+    for _ in 0..<30 {
+        let message = try CmsEnvelopedData.encrypt(content, to: certificates, keyByteCount: 16, rsaPadding: .Pkcs1)
+        expect(try message.decrypt(with: rsaKey) == content)
+        expect(try message.decrypt(with: rsaKey, certificate: rsaCertificate) == content)
+    }
+}
+
+// With one recipient to try, a wrong RSA padding gives a key all the same,
+// the same each time: the message fails as one of a wrong key fails, or
+// reads as the same garbage each time it is sent.
+@test
+fn aWrongPaddingIsRejectedImplicitly() throws {
+    let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate], rsaPadding: .Pkcs1)
+    var der = message.der
+    var at = 0
+    while at + 4 < der.count && !(der[at] == 0x04 && der[at + 1] == 0x82 && der[at + 2] == 0x01 && der[at + 3] == 0x00) {
+        at += 1
+    }
+
+    require(at + 4 < der.count)
+    for i in 0..<8 {
+        der[at + 4 + 30 * i] ^= 0x5A
+        let tampered = try CmsEnvelopedData.parse(der: der)
+        let first = try? tampered.decrypt(with: rsaKey)
+        expect(first != content)
+        expect((try? tampered.decrypt(with: rsaKey)) == first)
+        if first == none {
+            expectThrows(CertificateError.Invalid(reason: "no recipient of the message is this key's, or the message is not whole")) {
+                _ = try tampered.decrypt(with: rsaKey, certificate: rsaCertificate)
+            }
+        }
+    }
 }

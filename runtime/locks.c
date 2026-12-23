@@ -116,6 +116,11 @@ static inline void lock_wake_timed(void *mutex) {
 // more threads than cores that may be the holder (#931). And the lock is
 // looked at before it is tried (mutex_looks_free), as a try that fails takes
 // the line from the holder too.
+//
+// Measured on Intel's and AMD's processors, a desktop's among them, and on
+// ARM (#1023; the table is benchmarks/README.md's, 'Locks'): the longest
+// pause costs two threads that only hand over to each other up to a tenth on
+// some of AMD's, and halves what eight at one lock take.
 #if defined(__aarch64__)
 enum { LOCK_SPINS = 40, LOCK_FIRST_PAUSES = 8, LOCK_MOST_PAUSES = 8, LOCK_YIELDS_FROM = 9 };
 #else
@@ -244,6 +249,9 @@ void sable_condition_broadcast(void *condition) {
 // it sleeps ('readers_asleep', 'writer_asleep') and then looks once more,
 // under 'inner'; whoever changes what is waited for does so and then looks
 // who sleeps: again one sees the other.
+//
+// tools/bench/rw-lock-model.py goes through every order of these steps, for a
+// few threads: it is changed with them.
 enum { RW_CROWDED = 64, RW_MOST_SLOTS = 64 };
 
 typedef struct RwSlot {

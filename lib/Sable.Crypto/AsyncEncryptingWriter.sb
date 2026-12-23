@@ -1,0 +1,89 @@
+module Sable.Crypto
+
+import Sable.IO
+
+/// What is written to it written to another writer, encrypted and
+/// authenticated a segment at a time, by a task that suspends while it
+/// waits: `EncryptingWriter`, whose format it writes, over a connection or a
+/// pipe. `finish()` writes the last segment, and must be called.
+///
+/// ```sable
+/// import Sable.IO
+///
+/// let key = SymmetricKey.random(byteCount: 32)
+/// let pipe = Pipe()
+/// let writer = try! AsyncEncryptingWriter(pipe.writer, key: key)
+/// try! await writer.write([1, 2, 3])
+/// try! await writer.finish()
+/// await pipe.writer.complete()
+/// let reader = try! AsyncDecryptingReader(pipe.reader, key: key)
+/// assert(try! await reader.read(upTo: 10) == [1, 2, 3])
+/// assert(try! await reader.read(upTo: 10).isEmpty)
+/// ```
+public final class AsyncEncryptingWriter<Inner: AsyncWriter>: AsyncWriter {
+    var sealer: SegmentSealer
+
+    /// The writer it writes to.
+    public let inner: Inner
+    var isFinished: Bool
+
+    /// What a write to the inner one failed with: the stream has a hole.
+    var failure: IoError?
+
+    /// Encrypting under a key of 16 or 32 bytes, and writing to the writer;
+    /// as `EncryptingWriter`'s.
+    public init(_ inner: Inner, key: SymmetricKey, associatedData: U8[:] = [], segmentByteCount: Int = 65536) throws(CryptoError) {
+        sealer = try SegmentSealer(key, associatedData: associatedData, segmentByteCount: segmentByteCount)
+        self.inner = inner
+        isFinished = false
+        failure = none
+    }
+
+    deinit {
+        secureZero(&sealer.buffer)
+    }
+
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        precondition(!isFinished, "writing after the end of the stream")
+        var rest = bytes
+        while !rest.isEmpty {
+            let taken = sealer.take(rest)
+            if taken == 0 {
+                try await self.pass(isLast: false)
+            }
+
+            rest = rest[taken...]
+        }
+    }
+
+    /// The last segment written. Nothing can be written after; finishing
+    /// again does nothing.
+    public fn finish() async throws(IoError) {
+        if isFinished {
+            return
+        }
+
+        try await self.pass(isLast: true)
+        isFinished = true
+    }
+
+    fn pass(isLast: Bool) async throws(IoError) {
+        if let failure {
+            throw failure
+        }
+
+        var count = 0
+        do {
+            count = try sealer.seal(isLast: isLast)
+        } catch {
+            throw .Unsupported(what: error.description())
+        }
+
+        do {
+            try await inner.write(sealer.buffer[..<count])
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+}

@@ -158,7 +158,8 @@ fn anyValueIsADocument(_ text: String, _ tokens: String) {
     ("[]]", "line 1, column 3: text after the value"),
     ("// x\n1", "line 1, column 1: found '/' where a value was expected"),
     ("\u{0C}1", "line 1, column 1: found U+000c where a value was expected"),
-    ("\u{FEFF}1", "line 1, column 1: found '\u{FEFF}' where a value was expected"),
+    ("\u{FEFF}\u{FEFF}1", "line 1, column 1: found '\u{FEFF}' where a value was expected"),
+    (" \u{FEFF}1", "line 1, column 2: found '\u{FEFF}' where a value was expected"),
     ("trie", "line 1, column 3: found 'i' where 'true' was expected"),
     ("falsé", "line 1, column 5: found 'é' where 'false' was expected"),
     ("nul", "line 1, column 4: the text ends where 'null' was expected"),
@@ -898,4 +899,67 @@ fn everyStopOfAStringAtEveryPlaceFromEveryStartIsWhereAByteLoopFindsIt() {
             }
         }
     }
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Access {
+    var role: String
+    var level: Int?
+    var inner: Access[]?
+}
+
+/// An object of so many other members, then the two of "role".
+fn wide(_ count: Int) -> String {
+    var text = #"{"role":"user""#
+    for i in 0..<count {
+        text += ",\"k\(i)\":[\(i),{\"role\":\"no\"}]"
+    }
+
+    return text + #","role":"admin"}"#
+}
+
+// RFC 8259 §4 leaves open which value a key given twice has. The last, as in
+// JavaScript, Python, Go and .NET, by every way there is to read it.
+@test
+fn aKeyTwiceHasItsLastValue() throws {
+    for text in [#"{"role":"user","role":"admin"}"#, #"{"role":"user","\u0072ole":"admin"}"#, #"{"r\u006fle":"user","level":null,"role":"admin"}"#, wide(3), wide(31), wide(32), wide(200)] {
+        let value = try parse(text)
+        expect(asText(field(value, "role")!) == "admin", text)
+        expect(asText(try resolve(value, "/role")) == "admin", text)
+        expect(try Json.decode(Access.self, from: text).role == "admin", text)
+        expect(asText(field(try Json.decode(JsonValue.self, from: text), "role")!) == "admin", text)
+        // The tokens are all there, in order: who keeps the last keeps that.
+        var reader = JsonReader(text)
+        var last = ""
+        while let token = try reader.next() {
+            if token == .Key && reader.depth == 1 && reader.valueEquals("role") {
+                _ = try reader.next()
+                last = try reader.string()
+            }
+        }
+
+        expect(last == "admin", text)
+        expect((try? Json.decode(Access.self, from: text, options: exact())) == none, text)
+    }
+
+    expect(try Json.decode(Dictionary<String, Int>.self, from: #"{"a":1,"b":2,"a":3}"#)["a"] == 3)
+    let deep = #"{"role":"a","inner":[{"role":"b","role":"c","level":1,"level":2}],"level":7}"#
+    let decoded = try Json.decode(Access.self, from: deep)
+    expect(decoded.role == "a" && decoded.level == 7 && decoded.inner![0].role == "c" && decoded.inner![0].level == 2)
+}
+
+@test
+fn aKeyTwiceIsNoUnknownMember() throws {
+    let options = ParseOptions(rejectUnknownMembers: true)
+    expect(try Json.decode(Access.self, from: #"{"role":"user","role":"admin"}"#, options: options).role == "admin")
+    expect((try? Json.decode(Access.self, from: #"{"role":"user","role":"admin","x":1}"#, options: options)) == none)
+}
+
+@test
+fn whatChangesAKeyGivenTwiceChangesWhatIsRead() throws {
+    let value = try parse(#"{"a":1,"a":2}"#)
+    assertEqual(render(try replacing(value, "/a", number(3))), #"{"a":1,"a":3}"#)
+    assertEqual(render(mergePatch(try parse("{}"), value)), #"{"a":2}"#)
+    assertEqual(render(mergePatch(try parse("{}"), try parse(#"{"a":1,"a":null}"#))), "{}")
+    assertEqual(render(try JsonPath("$.a").first(value)!), "2")
 }

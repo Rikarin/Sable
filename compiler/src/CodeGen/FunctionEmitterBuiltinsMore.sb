@@ -121,6 +121,29 @@ extension FunctionEmitter {
                 builder.start(go)
             }
 
+            // The runtime told where the error is and what type it is of: a
+            // value in registers stored first, the metadata null where it is
+            // not known without asking the registry (declareDynamic).
+            case "will_throw" => {
+                let type = builtin.operands[0].type
+                var address = builder.null()
+                if SilType.isInMemory(type) {
+                    address = given(0)
+                } else if type != .unit {
+                    address = builder.slot(LlvmEmitter.llvmType(type), align: LlvmEmitter.storageAlign(type))
+                    builder.store(given(0), address)
+                }
+
+                var metadata = builder.null()
+                if !SilType.mentionsOpaque(type) {
+                    metadata = builder.named(emitter.typeMetadataName(type))
+                } else if metadataAtHand(type, Set()) {
+                    metadata = opaqueMetadata(type)
+                }
+
+                callRuntime("sable_will_throw", .void, [address, metadata])
+            }
+
             // A function of the runtime's of the builtin's name: traps and
             // the debugger; files by handle (runtime/io.c); the file system
             // by path (runtime/fs.c), and watching it (runtime/watch.c);
@@ -461,15 +484,29 @@ extension FunctionEmitter {
     /// An array of elements on the heap.
     fn arrayLiteral(_ builtin: BuiltinInst) {
         // An array of constants: the immortal one in read-only memory.
-        if SilBuiltins.isConstantArray(builtin) {
-            let constants = builtin.operands.compactMap { self.constant($0) }
-            if constants.count == builtin.operands.count {
-                define(builtin, builder.named(emitter.arrayConstantName(builtin.type as! ArrayType, constants, of: builder)))
-                return
-            }
+        if SilBuiltins.isConstantArray(builtin), let array = constantArray(builtin) {
+            define(builtin, array)
+            return
         }
 
         appendedLiteral(builtin)
+    }
+
+    /// The array of constants, in read-only memory; none where an element
+    /// has no constant.
+    fn constantArray(_ builtin: BuiltinInst) -> LlvmValue? {
+        let type = builtin.type as! ArrayType
+        let inMemory = !(builtin.operands.allSatisfy { !FunctionEmitter.holdsEnum($0) && !SilBuiltins.holdsArray($0) })
+        var elements: LlvmValue[] = []
+        for operand in builtin.operands {
+            guard let element = inMemory ? constantInMemory(operand) : constant(operand) else {
+                return none
+            }
+
+            elements.append(element)
+        }
+
+        return builder.named(emitter.arrayConstantName(type, elements, inMemory: inMemory, of: builder))
     }
 
     /// Elements that are not all literals: appended, one by one;
@@ -506,7 +543,7 @@ extension FunctionEmitter {
         // Room is left for the appends it is proved to have
         // (StackHeaders.Room): its capacity is theirs too, so that
         // they append where it is and nothing moves to the heap.
-        let room = StackHeaders.room(builtin, LlvmEmitter.size(element))
+        let room = StackHeaders.room(builtin, LlvmEmitter.size(element), facts)
         let type = LlvmEmitter.llvmType(element)
         let layout = LlvmType.structure([.array(48, .i8), .array(count + room, type)])
         let memory = scratch(layout, align: LlvmEmitter.heapAlign)
@@ -1061,7 +1098,7 @@ extension FunctionEmitter {
         }
 
         let block = read.block!
-        guard let at = block.instructions.firstIndex(where: { $0 === read }) else {
+        guard let at = place(of: read, in: block) else {
             return none
         }
 

@@ -27,10 +27,19 @@ fn record(_ name: String, attributes: KeyValue[:] = [], events: SpanEvent[:] = [
 fn theRatioIsKeptBetweenNoneAndAll() {
     expect(TraceIdRatioSampler(-1.0).ratio == 0.0)
     expect(TraceIdRatioSampler(2.0).ratio == 1.0)
+    expect(TraceIdRatioSampler(.infinity).ratio == 1.0 && TraceIdRatioSampler(-F64.infinity).ratio == 0.0)
     let all = TraceIdRatioSampler(1.0)
     expect(all.shouldSample(traceId: TraceId(high: 0, low: 0x00FF_FFFF_FFFF_FFFF), parent: none, name: "a", kind: .Internal) == .RecordAndSample)
     expect(AlwaysOnSampler().description == "AlwaysOnSampler" && AlwaysOffSampler().description == "AlwaysOffSampler")
     expect(TraceIdRatioSampler(0.25).description == "TraceIdRatioBased{0.25}")
+}
+
+// NaN is no share: none are sampled, where the first span trapped (#1492).
+@test
+fn aRatioOfNaNSamplesNone() {
+    let sampler = TraceIdRatioSampler(.nan)
+    expect(sampler.ratio == 0.0)
+    expect(sampler.shouldSample(traceId: TraceId(high: 1, low: 0), parent: none, name: "x", kind: .Internal) == .Drop)
 }
 
 @test
@@ -126,6 +135,21 @@ fn aFullQueueDropsAndCounts() {
     expect(blocked.dropped == 1 && blocked.queued == 0)
 }
 
+// A queue of no room or less is one of 1, and the batch no bigger than
+// that, not 0: a span is exported on a flush (#1273).
+@test(arguments: [0, -3])
+fn aQueueOfNoRoomStillExports(_ size: Int) {
+    let exporter = InMemorySpanExporter()
+    let processor = BatchSpanProcessor(exporter, maxQueueSize: size)
+    expect(processor.maxQueueSize == 1 && processor.maxExportBatchSize == 1)
+    processor.ended(record("a"))
+    processor.flush()
+    expect(exporter.spans.map { $0.name } == ["a"])
+    processor.ended(record("b"))
+    processor.shutdown()
+    expect(exporter.spans.map { $0.name } == ["a", "b"] && processor.dropped == 0)
+}
+
 @test
 fn aBatchProcessorSamplesAsItIsTold() {
     let exporter = InMemorySpanExporter()
@@ -148,6 +172,34 @@ fn spansAreExportedEverySoOften() async {
     task.cancel()
     await task.value
     expect(exporter.spans.map { $0.name } == ["queued"])
+}
+
+// An interval of nothing, or backwards, is a millisecond: the task sleeps
+// between exports, where it went round without a pause (#1575).
+@test(arguments: [Duration.zero, .seconds(-1), .nanoseconds(1)])
+fn periodicExportsPauseForAMillisecondAtLeast(_ interval: Duration) async {
+    let clock = TestClock()
+    let exporter = InMemorySpanExporter()
+    let processor = BatchSpanProcessor(exporter)
+    processor.ended(record("queued"))
+    let task = processor.exportPeriodically(every: interval, clock: clock)
+    try! await clock.waitForSleepers()
+    expect(clock.nextDeadline == clock.now() + Duration.milliseconds(1))
+    expect(exporter.spans.isEmpty)
+    await clock.advance(by: .milliseconds(1))
+    try! await clock.waitForSleepers()
+    expect(exporter.spans.count == 1 && clock.nextDeadline == clock.now() + Duration.milliseconds(1))
+    task.cancel()
+    await task.value
+
+    let reader = MetricReader()
+    let lines = Atomic(0)
+    let periodic = reader.exportPeriodically(to: ConsoleExporter { _ in lines.add(1) }, every: interval, clock: clock)
+    try! await clock.waitForSleepers()
+    expect(clock.nextDeadline == clock.now() + Duration.milliseconds(1) && lines.load() == 0)
+    periodic.cancel()
+    await periodic.value
+    reader.shutdown()
 }
 
 @test

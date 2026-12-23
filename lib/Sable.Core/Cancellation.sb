@@ -14,10 +14,58 @@ module Sable.Core
 ///     })
 /// }
 /// ```
-public fn withTaskCancellationHandler<T, E: Error>(operation: async () throws(E) -> T, onCancel: () -> ()) async throws(E) -> T {
-    Task<T>.installCancellationHandler(onCancel)
+public fn withTaskCancellationHandler<T, E: Error>(operation: async () throws(E) -> T, onCancel: @Sendable () -> ()) async throws(E) -> T {
+    Task.installCancellationHandler(onCancel)
     defer {
-        Task<T>.removeCancellationHandler()
+        Task.removeCancellationHandler()
+    }
+
+    return try await operation()
+}
+
+/// Runs 'operation' as if the running task were not cancelled: for what must
+/// be finished all the same, a protocol's exchange read to its end or a
+/// rollback, which otherwise needs a detached task. In it `Task.isCancelled`
+/// is false, `Task.checkCancellation()` throws nothing, and no wait is cut
+/// short by a cancellation, on a socket, a timer, a channel, a lock or a
+/// task, whether it came before or comes meanwhile. After it the task is
+/// cancelled again. Swift's `withTaskCancellationShield` (SE-0504).
+///
+/// A child task or a task group started in the shield is not cancelled with
+/// the task until the shield ends, and may be cancelled by itself. A task
+/// started before it is, at once. An `onCancel` handler installed around the
+/// shield runs as the task is cancelled, at once too: it may ask the other
+/// side to stop, while the shield reads what it answers. One installed in the
+/// shield does not run. `isCancellationRequested` of the task's handle says
+/// that it was cancelled, shield or not. Of several shields, one in another,
+/// the outermost counts.
+///
+/// Work in a shield cannot be stopped, so give it an end of its own: a limit
+/// (`withTimeout`, inside the shield) where another side may not answer.
+///
+/// ```sable
+/// fn finish() async -> Bool {
+///     let task = Task.spawn {
+///         while !Task.isCancelled {
+///             await Task.yield()
+///         }
+///
+///         let seen = await withTaskCancellationShield {
+///             await Task.yield()
+///             return Task.isCancelled
+///         }
+///
+///         return !seen && Task.isCancelled
+///     }
+///
+///     task.cancel()
+///     return await task.value
+/// }
+/// ```
+public fn withTaskCancellationShield<T, E: Error>(_ operation: async () throws(E) -> T) async throws(E) -> T {
+    Task.enterCancellationShield()
+    defer {
+        Task.leaveCancellationShield()
     }
 
     return try await operation()

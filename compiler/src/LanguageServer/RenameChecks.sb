@@ -77,10 +77,10 @@ extension LanguageServer {
     /// program wrong, or none: each package the edits touch (and the one
     /// asked from) compiled again with them made, the documents that are
     /// edited or name 'newName' already are held to what they were — no
-    /// error they had not, each renamed use naming the renamed declaration,
+    /// error they had not, each renamed use naming a renamed declaration,
     /// each use of 'newName' naming what it named.
     fn renameCollision(
-        _ snapshot: LspSnapshot, _ keys: String[], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)?
+        _ snapshot: LspSnapshot, _ keys: String[], _ symbol: Symbol, _ newName: String, _ edits: Dictionary<String, RenameEdits>, _ declared: (uri: String, start: Int)[]
     ) throws(LspError) -> String? {
         let grown = newName.utf8Count - symbol.name.utf8Count
         var documents = snapshot.documents
@@ -108,6 +108,12 @@ extension LanguageServer {
             }
 
             return "\(path)\n\(start)"
+        }
+
+        var targets = Set<String>()
+        for (uri, start) in declared {
+            let declaredPath = LspWorkspace.fullPath(LspWorkspace.pathOf(uri) ?? uri)
+            targets.insert("\(declaredPath)\n\(renamedFiles[declaredPath]?.toNew(start, grown) ?? start)")
         }
 
         for key in keys {
@@ -143,16 +149,14 @@ extension LanguageServer {
                 let model = after.model(document.file)
                 let renamedHere = edit?.spans.map { edit!.toNew($0.start, grown) } ?? []
 
-                // Each renamed use names the renamed declaration.
-                if let (uri, start) = declared {
-                    let declaredPath = LspWorkspace.fullPath(LspWorkspace.pathOf(uri) ?? uri)
-                    let target = "\(declaredPath)\n\(renamedFiles[declaredPath]?.toNew(start, grown) ?? start)"
+                // Each renamed use names a renamed declaration.
+                if !targets.isEmpty {
                     for at in renamedHere {
                         guard let now = model.getSymbolAt(at) else {
                             continue
                         }
 
-                        if placeOf(after, now, true) != target {
+                        if !targets.contains(placeOf(after, now, true) ?? "") {
                             return "the use at \(Path.fileName(document.file.path)):\(after.positionText(document.file, at)) would name \(LanguageServer.described(after, now))"
                         }
                     }
@@ -184,8 +188,12 @@ extension LanguageServer {
 
     /// What a new name clashes with: the declaration of that name in scope
     /// where the renamed one is, if there is one.
-    static fn clashOf(_ analysis: Analysis, _ declared: (uri: String, start: Int)?, _ newName: String) -> String {
-        if let (uri, start) = declared, let owner = analysis.snapshot.find(uri), analysis.contains(owner.file) {
+    static fn clashOf(_ analysis: Analysis, _ declared: (uri: String, start: Int)[], _ newName: String) -> String {
+        for (uri, start) in declared {
+            guard let owner = analysis.snapshot.find(uri), analysis.contains(owner.file) else {
+                continue
+            }
+
             for symbol in analysis.model(owner.file).lookupSymbols(start) {
                 if symbol.name == newName {
                     return "it would clash with \(LanguageServer.described(analysis, symbol))"
@@ -204,35 +212,70 @@ extension LanguageServer {
             place = " (\(Path.fileName(tree.path)):\(analysis.positionText(tree, start)))"
         }
 
-        return "'\(SymbolDisplay.signature(symbol))'\(place)"
+        let said = LanguageServer.isAssociatedType(symbol) ? "associatedtype \(symbol.name)" : SymbolDisplay.signature(symbol)
+        return "'\(said)'\(place)"
     }
 
     // Documentation
     // -----------------------------------------------------------------------
 
-    /// The uses of a symbol in the examples of the doc comments of an
-    /// analysis's documents: each example compiled, as 'sable test --doc'
-    /// compiles it, with the package, and its names that name the symbol
-    /// found in the comment they were written in.
-    static fn exampleReferences(_ analysis: Analysis, _ symbol: Symbol) -> (document: LspDocument, span: TextSpan)[] {
+    /// The uses of symbols, all of one name, in the examples of the doc
+    /// comments of an analysis's documents: each example compiled, as
+    /// 'sable test --doc' compiles it, with the package, and its names that
+    /// name one of the symbols, or label an argument with it, found in the
+    /// comment they were written in.
+    static fn exampleReferences(_ analysis: Analysis, _ symbols: Symbol[]) -> (document: LspDocument, span: TextSpan)[] {
         var found: (document: LspDocument, span: TextSpan)[] = []
+        guard let name = symbols.first?.name else {
+            return found
+        }
+
+        for source in LanguageServer.exampleSources(analysis, mentioning: { $0.contains(name) }) {
+            let model = source.model
+            let root = source.tree.root
+            var uses: TextSpan[] = []
+            for token in root.descendantTokens() where token.text == name {
+                if let named = model.getSymbolAt(token.span.start), symbols.contains(where: { SemanticModel.sameSymbol(named, $0) }) {
+                    uses.append(token.span)
+                }
+            }
+
+            for symbol in symbols where LanguageServer.labelsArguments(symbol) {
+                uses.append(contentsOf: LanguageServer.argumentLabels(root, { member in model.getMemberModel(member) }, symbol))
+            }
+
+            for use in uses {
+                let span = source.inDocument(use)
+                if span.end <= source.document.text.utf8Count && span.of(source.document.text) == name {
+                    found.append((document: source.document, span: span))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The examples of the doc comments of an analysis's documents, or of
+    /// those given, that mention what is asked for: each compiled, as 'sable test
+    /// --doc' compiles it, with the package.
+    static fn exampleSources(_ analysis: Analysis, mentioning isMentioned: (String) -> Bool, of documents: LspDocument[]? = none) -> CodeSource[] {
         var examples: (document: LspDocument, tree: SourceFile)[] = []
         var counts: Dictionary<String, Int> = [:]
-        for document in analysis.documents {
+        for document in documents ?? analysis.documents {
             let text = document.text
-            if !text.contains("```sable") || !text.contains(symbol.name) {
+            if !text.contains("```sable") || !isMentioned(text) {
                 continue
             }
 
             for tree in DocExamples.extract(document.file, &counts) {
-                if tree.text.contains(symbol.name) {
+                if isMentioned(tree.text) {
                     examples.append((document: document, tree: tree))
                 }
             }
         }
 
         if examples.isEmpty {
-            return found
+            return []
         }
 
         var trees = analysis.compilation.syntaxTrees
@@ -246,29 +289,7 @@ extension LanguageServer {
         }
 
         let compilation = Compilation(trees, analysis.compilation.options)
-        for (document, tree) in examples {
-            let model = compilation.getSemanticModel(tree)
-            let lines = SourceLines(tree.text)
-            let own = SourceLines(document.text)
-            for token in tree.root.descendantTokens() {
-                if token.text != symbol.name || !SemanticModel.sameSymbol(model.getSymbolAt(token.span.start), symbol) {
-                    continue
-                }
-
-                // The example's line is the comment's, without its '/// '.
-                let position = lines.linePosition(token.span.start)
-                let lineStart = own.position(position.line, 1)
-                let comment = own.lineText(position.line)
-                let column = token.span.start - lines.position(position.line, 1)
-                let start = lineStart + LanguageServer.docPrefixLength(comment) + column
-                let span = TextSpan(start: start, length: token.span.length)
-                if span.end <= document.text.utf8Count && span.of(document.text) == symbol.name {
-                    found.append((document: document, span: span))
-                }
-            }
-        }
-
-        return found
+        return examples.map { CodeSource(analysis, $0.document, $0.tree, compilation) }
     }
 
     /// How many bytes of a doc comment's line come before its text: the
@@ -334,7 +355,7 @@ extension LanguageServer {
     }
 
     /// Where a name stands in a text's backquoted code spans that are a
-    /// name, a dotted name or a call: as their last name, before any
+    /// name, a dotted name or a call: as any of the names in it, before any
     /// parentheses.
     static fn quotedNames(_ text: String, _ name: String) -> Int[] {
         let bytes = text.utf8Bytes()
@@ -356,39 +377,21 @@ extension LanguageServer {
                 break
             }
 
-            // The code's name: up to any '(' or '<', its last dotted part.
+            // The code's name: up to any '(' or '<', all of it words.
             var end = i + 1
-            while end < j && bytes[end] != 0x28 && bytes[end] != 0x3C {
+            while end < j && (Analysis.isWordByte(bytes[end]) || bytes[end] == 0x2E) {
                 end += 1
             }
 
-            var start = end
-            while start > i + 1 && bytes[start - 1] != 0x2E {
-                start -= 1
-            }
-
-            var whole = end - start == wanted.count
-            if whole {
-                for k in 0..<wanted.count {
-                    if bytes[start + k] != wanted[k] {
-                        whole = false
-                        break
+            if end == j || bytes[end] == 0x28 || bytes[end] == 0x3C {
+                var start = i + 1
+                for at in i + 1...end where at == end || bytes[at] == 0x2E {
+                    if at - start == wanted.count && bytes[start..<at].elementsEqual(wanted) {
+                        found.append(start)
                     }
-                }
-            }
 
-            // The rest a dotted name of words.
-            if whole {
-                for k in i + 1..<start {
-                    if !(Analysis.isWordByte(bytes[k]) || bytes[k] == 0x2E) {
-                        whole = false
-                        break
-                    }
+                    start = at + 1
                 }
-            }
-
-            if whole {
-                found.append(start)
             }
 
             i = j + 1

@@ -30,6 +30,11 @@ The differences, as a reason each (REASONS):
 - A spacing mark that extends a grapheme cluster (Mc with
   Other_Grapheme_Extend, as U+09BE BENGALI VOWEL SIGN AA): Sable 0, the
   character before it taking the cluster's column.
+- U+1734 HANUNOO SIGN PAMUDPOD, such a mark since Unicode 14 (Mn before):
+  Sable 0, the 1 of a glibc that has it as Mc.
+- The circled numbers on black squares (U+3248 to U+324F), which are
+  ambiguous (East_Asian_Width A): Sable 1, as every ambiguous one unless
+  asked wide; glibc takes these eight, alone of them, for 2.
 - A Hangul medial vowel or final consonant (Grapheme_Cluster_Break V or T:
   U+1160 to U+11FF, U+D7B0 to U+D7FF): Sable 0, as the part of the syllable
   before it; macOS's wcwidth() gives Hangul Jamo Extended-B's 1.
@@ -44,7 +49,9 @@ The differences, as a reason each (REASONS):
 
 Run on macOS 27 (wcwidth() of an older Unicode, Python's unicodedata of
 15.1): 285977 scalars the same, none different without a reason; 825345
-of the rest unassigned or unprintable there, the others as above.
+of the rest unassigned or unprintable there, the others as above. On
+glibc 2.35 (Unicode 14; Python's unicodedata of 13, C.UTF-8): 281977 the
+same, none different without a reason, 829837 unassigned or unprintable.
 """
 
 import locale
@@ -62,6 +69,12 @@ from common import Tally, build
 # Marks Unicode 16 made spacing (Mc, Grapheme_Cluster_Break SpacingMark),
 # which older tables have as nonspacing (Mn).
 UNICODE_16_SPACING = {0x1171E}
+
+# A mark Unicode 14 made spacing, with Other_Grapheme_Extend.
+UNICODE_14_SPACING = {0x1734}
+
+# Ambiguous scalars glibc's own script (utf8_gen.py) makes wide.
+GLIBC_WIDE = range(0x3248, 0x3250)
 
 
 def reason(code, ours, theirs):
@@ -82,6 +95,10 @@ def reason(code, ours, theirs):
         return "Hangul vowel or final consonant (Grapheme_Cluster_Break V, T): 0"
     if code in UNICODE_16_SPACING and ours == 1 and theirs == 0:
         return "a mark Unicode 16 made a spacing one (Mc): 1"
+    if code in UNICODE_14_SPACING and ours == 0 and theirs == 1:
+        return "a mark Unicode 14 made a spacing one that extends a cluster: 0"
+    if code in GLIBC_WIDE and ours == 1 and theirs == 2:
+        return "ambiguous, which glibc makes wide (U+3248 to U+324F): 1"
     if category in ("Cn", "Co") or theirs == -1:
         return "not assigned, or not printable, in the C library's Unicode"
     if ours == 2 and theirs == 1 and unicodedata.east_asian_width(chr(code)) == "N":

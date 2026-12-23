@@ -187,7 +187,7 @@ extension Parser {
             }
             // A declaration used as a statement: a nested function or type.
             case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword, .AliasKeyword, .TypealiasKeyword, .ConstKeyword => {
-                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([])))
+                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
             // Attributes on a local ('@marked var x = 0', which the binder
             // refuses: a local takes none), or on a nested declaration.
@@ -211,7 +211,7 @@ extension Parser {
                     return parseModifiedLocalDeclaration(attributes, declared)
                 }
 
-                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(attributes))
+                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(attributes, isFree: true))
             }
             default => { }
         }
@@ -230,7 +230,7 @@ extension Parser {
         // 'unsafe fn' in a body: a local function the caller must vouch for.
         if kind == .UnsafeKeyword {
             if isUnsafeFunctionModifier() {
-                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([])))
+                return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(.list([]), isFree: true))
             }
 
             let unsafeKeyword = eatToken()
@@ -358,7 +358,7 @@ extension Parser {
             return parseLocalDeclaration(attributes, asyncKeyword, none)
         }
 
-        return DeclarationStatementSyntax.make(declaration: parseDeclaration(attributes, .list(modifiers)))
+        return DeclarationStatementSyntax.make(declaration: parseDeclaration(attributes, .list(modifiers), isFree: true))
     }
 
     /// Why a modifier does not apply to a local declaration, or none where it
@@ -599,8 +599,18 @@ extension Parser {
             imports.append(parseImportDeclaration())
         }
 
+        var start = moduleDeclaration?.width ?? 0
+        for declaration in imports {
+            start += declaration.width
+        }
+
         let members = parseMembers(attributes, { pending in self.parseTopLevelMember(pending) }, .EndOfFile, .TopLevel)
         let eof = eatToken()
+        if !Parser.holdsStatements(members) {
+            reportStraySemicolons(members, start)
+            return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: members, endOfFileToken: eof)
+        }
+
         return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: Parser.topLevelBindings(members), endOfFileToken: eof)
     }
 
@@ -610,7 +620,7 @@ extension Parser {
     /// statement, it is not an error at each of its tokens.
     fn parseTopLevelMember(_ leading: GreenNode) -> GreenNode {
         if leading.slotCount > 0 || !atTopLevelStatement() {
-            return parseMemberDeclaration(leading)
+            return parseMemberDeclaration(leading, isFree: true)
         }
 
         let reported = diagnostics.count
@@ -635,7 +645,9 @@ extension Parser {
     /// a modifier nor an attribute, and is not the terse field 'x: F32'
     /// ('outer: for' is a labelled loop). A 'let' or 'var' is parsed as a
     /// declaration here, and made a statement once the file is known to
-    /// hold statements (topLevelBindings).
+    /// hold statements (topLevelBindings). A ';' is an empty statement, and
+    /// an error where the file turns out to hold no other
+    /// (reportStraySemicolons).
     fn atTopLevelStatement() -> Bool {
         if atSoftKeywordAsValue() {
             return true
@@ -650,7 +662,7 @@ extension Parser {
             case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .ComptimeKeyword, .ConstKeyword, .LetKeyword, .VarKeyword        => return false
             case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword, .PrefixKeyword, .PostfixKeyword                         => return false
             case .ImportKeyword, .ModuleKeyword, .AtToken, .CaseKeyword, .DefaultKeyword, .ElseKeyword, .CatchKeyword, .WhereKeyword        => return false
-            case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .SemicolonToken, .BadToken, .EndOfFile                             => return false
+            case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .BadToken, .EndOfFile                                              => return false
             case let kind where SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken                                                     => return atTopLevelLabel()
             default                                                                                                                         => return true
         }
@@ -720,23 +732,46 @@ extension Parser {
         }
     }
 
-    /// A file's members, its 'let' and 'var' declarations made statements
-    /// when it holds any: the top-level bindings of a program's entry file
-    /// are locals of its 'main' (docs/01 §1.7), not globals. One with a
-    /// modifier, accessors or a ',' after it stays a declaration.
-    static fn topLevelBindings(_ members: GreenNode) -> GreenNode {
-        var holdsStatements = false
+    /// Whether a file's members hold a statement: a ';' alone makes no
+    /// file a program's.
+    static fn holdsStatements(_ members: GreenNode) -> Bool {
         for i in 0..<members.slotCount {
-            if let member = members.slot(i), member.isKind(.TopLevelStatement) {
-                holdsStatements = true
-                break
+            if let member = members.slot(i), member.isKind(.TopLevelStatement) && !Parser.isStraySemicolon(member) {
+                return true
             }
         }
 
-        if !holdsStatements {
-            return members
-        }
+        return false
+    }
 
+    /// Whether a member of a file is a ';' on its own.
+    static fn isStraySemicolon(_ member: GreenNode) -> Bool {
+        return member.isKind(.TopLevelStatement) && (member.slot(0)?.isKind(.EmptyStatement) ?? false)
+    }
+
+    /// Among declarations alone a ';' separates nothing, as among a type's
+    /// members: each is no declaration.
+    fn reportStraySemicolons(_ members: GreenNode, _ start: Int) {
+        var at = start
+        for i in 0..<members.slotCount {
+            guard let member = members.slot(i) else {
+                continue
+            }
+
+            if Parser.isStraySemicolon(member) {
+                diagnostics.error(.ERR_ExpectedDeclaration, TextSpan(start: at + member.leadingWidth, length: 1), "expected a declaration but found ';'")
+            }
+
+            at += member.width
+        }
+    }
+
+    /// The members of a file that holds statements, its 'let' and 'var'
+    /// declarations made statements too: the top-level bindings of a
+    /// program's entry file are locals of its 'main' (docs/01 §1.7), not
+    /// globals. One with a modifier, accessors or a ',' after it stays a
+    /// declaration.
+    static fn topLevelBindings(_ members: GreenNode) -> GreenNode {
         var items: GreenNode[] = []
         for i in 0..<members.slotCount {
             if let member = members.slot(i) {
@@ -921,20 +956,21 @@ extension Parser {
         return .list(items)
     }
 
-    /// 'const fn' and 'const init'.
+    /// 'const fn', 'const init' and, of a computed property, 'const var'.
     fn isConstFunctionModifier() -> Bool {
-        return at(.ConstKeyword) && (peekKind(1) == .FnKeyword || peekKind(1) == .InitKeyword)
+        return at(.ConstKeyword) && (peekKind(1) == .FnKeyword || peekKind(1) == .InitKeyword || peekKind(1) == .VarKeyword)
     }
 
-    /// 'unsafe fn', 'unsafe static fn', 'unsafe init': where a function, an
-    /// initialiser or another modifier follows it, not a brace.
+    /// 'unsafe fn', 'unsafe static fn', 'unsafe init', 'unsafe var': where a
+    /// function, an initialiser, a variable or another modifier follows it,
+    /// not a brace.
     fn isUnsafeFunctionModifier() -> Bool {
         if !at(.UnsafeKeyword) {
             return false
         }
 
         let next = peekKind(1)
-        return next == .FnKeyword || next == .InitKeyword || Parser.isModifier(next) || (next == .ConstKeyword && peekKind(2) == .FnKeyword)
+        return next == .FnKeyword || next == .InitKeyword || next == .VarKeyword || next == .LetKeyword || Parser.isModifier(next) || (next == .ConstKeyword && peekKind(2) == .FnKeyword)
     }
 
     static fn isModifier(_ kind: SableKind) -> Bool {
@@ -985,7 +1021,8 @@ extension Parser {
             // What a member's parse reads is noted member by member (the
             // enclosing member's include its members'), and kept for the
             // next incremental parse; one that did not start clean, or met
-            // the nesting limit, has no note and is never reused.
+            // the nesting limit, has no note and is never reused, nor is
+            // one after it, whose errors were not said.
             let tooDeepBefore = tooDeepCount
             let outerLowest = lowestRead
             let outerHighest = highestRead
@@ -1003,7 +1040,7 @@ extension Parser {
             member = outerMember
             lastReportedAt = reportedAt
             // One that took no token has no width, and is never reused.
-            if clean && tooDeepCount == tooDeepBefore && highestRead >= 0 && index > before {
+            if clean && !cutShort && tooDeepCount == tooDeepBefore && highestRead >= 0 && index > before {
                 memberExtents.record(parsed, TokenExtent(lowest: lowestRead, highest: highestRead, nesting: nesting))
             }
 
@@ -1024,20 +1061,21 @@ extension Parser {
         return .list(items)
     }
 
-    fn parseMemberDeclaration(_ leadingAttributes: GreenNode) -> GreenNode {
+    /// 'isFree': at a file's top level or in a body, and no type's member.
+    fn parseMemberDeclaration(_ leadingAttributes: GreenNode, isFree: Bool = false) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        return parseDeclaration(attributes, parseModifiers())
+        return parseDeclaration(attributes, parseModifiers(), isFree: isFree)
     }
 
     /// A declaration whose attributes and modifiers are read.
-    fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+    fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, isFree: Bool = false) -> GreenNode {
         // The terse field form inside a type body: 'x: F32', 'lazy: Bool'.
         if SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken {
             return parseFieldDeclaration(attributes, modifiers, none)
         }
 
         match currentKind {
-            case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers)
+            case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers, isFree: isFree)
             case .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword => return parseTypeDeclaration(attributes, modifiers)
             case .UnionKeyword                                                  => return parseUnionDeclaration(attributes, modifiers)
             case .EnumKeyword                                                   => return parseEnumDeclaration(attributes, modifiers)
@@ -1119,6 +1157,19 @@ extension Parser {
     }
 
     fn parseFieldDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, _ keyword: GreenNode?) -> GreenNode {
+        // 'var V<Int>.value: Int': only a function is written for one
+        // protocol (SYNTAX.md §7, #1699). The rest is read as the property.
+        let segments = keyword == none ? 0 : countProtocolSegments()
+        if segments > 0 {
+            reportUnexpected(.ERR_ExpectedIdentifier, "a property is the type's own and cannot be written for one protocol, as 'fn P.f()' is: give it its name alone, and where two protocols want it with different types, have one require a function")
+            for _ in 0..<segments {
+                // The name, its type arguments and the '.'.
+                for _ in 0...(peekKind(1) == .LessToken ? afterTypeArguments(1) : 1) {
+                    skipCurrentToken()
+                }
+            }
+        }
+
         let declarator = parseVariableDeclarator()
         var accessors: GreenNode? = none
         if at(.OpenBraceToken) {
@@ -1132,16 +1183,21 @@ extension Parser {
         return FieldDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, letOrVarKeyword: keyword, declarator: declarator, accessors: accessors, separatorToken: separator)
     }
 
-    fn parseFunctionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+    fn parseFunctionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode, isFree: Bool = false) -> GreenNode {
         let fnKeyword = eatToken(.FnKeyword)
         var explicitProtocol: GreenNode? = none
         var dot: GreenNode? = none
-        if at(.IdentifierToken) && peekKind(1) == .DotToken {
-            explicitProtocol = parseTypeNameSegments(countNameSegments() - 1)
+        let segments = countProtocolSegments()
+        if segments > 0 {
+            explicitProtocol = parseTypeNameSegments(segments, generic: true)
             dot = eatToken(.DotToken)
         }
 
-        let identifier = eatMemberName()
+        // A method is called after a '.', where a keyword is a name; a free
+        // function by its name alone, where it is the keyword; but 'move(x)'
+        // is a call to a function of that name (#511).
+        let isKeyword = isFree && SyntaxFacts.isReservedKeyword(currentKind) && currentKind != .MoveKeyword && (peekKind(1) == .OpenParenToken || peekKind(1) == .LessToken)
+        let identifier = isKeyword ? eatKeywordAsName() : eatMemberName()
         let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
         let parameters = parseParameterList()
         let asyncKeyword = atNextsAsync() ? none : tryEatToken(.AsyncKeyword)
@@ -1818,6 +1874,8 @@ extension Parser {
                 diagnostics.add(diagnostic)
             }
 
+            stopReportingIfCutShort()
+
             return known.node
         }
 
@@ -1825,6 +1883,8 @@ extension Parser {
         for diagnostic in hole.diagnostics {
             diagnostics.add(diagnostic)
         }
+
+        stopReportingIfCutShort()
 
         // Read for good, it is not read again.
         if lookahead > 0 {

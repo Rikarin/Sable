@@ -1,0 +1,100 @@
+module Sable.Net.Http
+
+import Sable.Collections
+import Sable.Net
+import Sable.Text
+
+/// The domains under which anyone may register a name — `com`, `co.uk` —
+/// and which no one site may therefore set cookies for (RFC 6265 §5.3): what
+/// a `CookieJar` refuses in a `Domain` attribute.
+///
+/// The library has no copy of the Public Suffix List, which changes by the
+/// week. What it has built in needs none: every domain of a single label, and
+/// the labels most countries register names under (`co.uk`, `com.au`,
+/// `ac.jp`). A program that has the list gives its text for the rest,
+/// `github.io` among it.
+///
+/// ```sable
+/// let builtIn = PublicSuffixes.builtIn
+/// assert(builtIn.contains("com") && builtIn.contains("co.uk") && !builtIn.contains("example.co.uk"))
+/// let given = PublicSuffixes(list: "// a comment\ngithub.io\n*.ck\n!www.ck\n")
+/// assert(given.contains("github.io") && given.contains("any.ck") && !given.contains("www.ck"))
+/// assert(CookieJar(publicSuffixes: given).cookies.isEmpty)
+/// ```
+public struct PublicSuffixes: Sendable {
+    /// The list's rules: names, `*.` before one whose every child is a
+    /// suffix, `!` before one that is none all the same.
+    var rules: Set<String> = Set()
+
+    /// Whether the labels countries register names under are taken as such.
+    var guesses: Bool
+
+    /// What the library knows without the list.
+    public static var builtIn: PublicSuffixes => PublicSuffixes()
+
+    init() {
+        guesses = true
+    }
+
+    /// The rules of the Public Suffix List, in the format its
+    /// `public_suffix_list.dat` has (https://publicsuffix.org/list/): one a
+    /// line, up to the first white space, a line of `//` a comment. A rule
+    /// that is not ASCII is matched as the host names of URLs are written
+    /// (`xn--…`); one that is no domain is left out.
+    public init(list: String) {
+        guesses = false
+        for line in list.split('\n') {
+            let text = line.trimmed().toString()
+            if text.isEmpty || text.hasPrefix("//") {
+                continue
+            }
+
+            var rule = text.split(where: { $0 == ' ' || $0 == '\t' })[0].toString()
+            var mark = ""
+            for prefix in ["!", "*."] {
+                if rule.hasPrefix(prefix) {
+                    mark = prefix
+                    rule = rule.dropFirst(prefix.count)
+                    break
+                }
+            }
+
+            if let name = Idna.toAscii(rule) {
+                rules.insert(mark + name)
+            }
+        }
+    }
+
+    /// Whether the domain, in lower case and ASCII as a URL's host is, is a
+    /// public suffix: a rule names it, or its parent's children, and no
+    /// exception does; or it is a single label.
+    public fn contains(_ domain: String) -> Bool {
+        guard let (label, parent) = domain.splitOnce(".") else {
+            return true
+        }
+
+        if rules.contains("!" + domain) {
+            return false
+        }
+
+        if rules.contains(domain) || rules.contains("*." + parent) {
+            return true
+        }
+
+        return guesses && PublicSuffixes.isRegistry(label, under: parent)
+    }
+
+    /// Whether a country's top-level domain most often has names registered
+    /// under the label, and not the label itself.
+    static fn isRegistry(_ label: String, under country: String) -> Bool {
+        if country.utf8Count != 2 {
+            return false
+        }
+
+        return match label {
+            case "ac", "co", "com", "edu", "gob", "gouv", "gov", "govt", "mil", "net", "org" => true
+            case "go", "ne", "or"                                                            => ["id", "jp", "ke", "kr", "th", "tz", "ug"].contains(country)
+            default                                                                          => false
+        }
+    }
+}

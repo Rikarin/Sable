@@ -289,6 +289,59 @@ fn clientCredentialsAreExchangedForAToken() async throws {
     await expectThrows { try await badUrl.token(after: none) }
 }
 
+// #1525: RFC 6749 §2.3.1.
+@test(arguments: [
+    ("app:1", "a%b+c \u{E9}*", true, "Basic YXBwJTNBMTphJTI1YiUyQmMrJUMzJUE5Kg=="),
+    ("app", "a%b+c \u{E9}*", false, "Basic YXBwOmElYitjIMOpKg=="),
+    ("app-1_x.y", "s3cret", true, "Basic YXBwLTFfeC55OnMzY3JldA=="),
+])
+fn aClientsCredentialsAreFormEncoded(_ id: String, _ secret: String, _ encodes: Bool, _ sent: String) async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, text: "{\"access_token\":\"abc\"}")
+    let tokens = RefreshingTokenSource.clientCredentials(
+        HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: id, clientSecret: secret, encodesCredentials: encodes, clock: TestClock())
+    expect(try await tokens.token(after: none) == "abc")
+    expect(server.requests[0].headers["Authorization"] == sent)
+}
+
+// #1490: what a Duration cannot hold is a long life, 2^31 seconds.
+@test(arguments: ["2147483648", "99999999999", "9223372036854775807", "99999999999999999999999999", "1e300"])
+fn aTokenOfAnyLifeIsKeptThatLong(_ life: String) async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, text: "{\"access_token\":\"a\",\"expires_in\":" + life + "}")
+    server.respond(.ok, text: "{\"access_token\":\"b\",\"expires_in\":" + life + "}")
+    let clock = TestClock()
+    let tokens = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s", clock: clock)
+    expect(try await tokens.token(after: none) == "a")
+    await clock.advance(by: .seconds(2147483617))
+    expect(try await tokens.token(after: none) == "a")
+    await clock.advance(by: .seconds(1))
+    expect(try await tokens.token(after: none) == "b")
+}
+
+@test(arguments: ["0", "-1", "-99999999999", "-99999999999999999999999999"])
+fn aTokenOfNoLifeIsFetchedAgain(_ life: String) async throws {
+    let server = FakeHttpHandler()
+    server.respond(.ok, text: "{\"access_token\":\"a\",\"expires_in\":" + life + "}", always: true)
+    let tokens = RefreshingTokenSource.clientCredentials(HttpClient(server), tokenUrl: "https://auth.example.com/token", clientId: "app", clientSecret: "s", clock: TestClock())
+    for _ in 0..<2 {
+        expect(try await tokens.token(after: none) == "a")
+    }
+
+    expect(server.requests.count == 2)
+}
+
+@test
+fn aTokenThatLastsAsLongAsADurationHoldsIsKept() async throws {
+    let clock = TestClock()
+    let start = clock.now()
+    let tokens = RefreshingTokenSource(clock: clock) { AccessToken(clock.now() == start.adding(.hours(1)) ? "early" : "late", expiresIn: .max) }
+    await clock.advance(by: .hours(1))
+    expect(try await tokens.token(after: none) == "early")
+    await clock.advance(by: .hours(1))
+    expect(try await tokens.token(after: none) == "early")
+}
+
 @test
 fn basicCredentialsAreAddedUnlessTheRequestHasItsOwn() async throws {
     let fake = FakeHttpHandler()
@@ -309,7 +362,7 @@ fn retriesGoThroughTheResilienceStepsOfANamedClient() async throws {
     factory.configure("api") { options in
         options.primaryHandler { fake }
         options.addHandler { inner in
-            RetryHandler(inner, clock: TestClock(), policy: { attempt, outcome in
+            RetryHandler(inner, clock: TestClock(), policy: { _, attempt, outcome in
                 if case .Ok(let status) = outcome {
                     if status.code >= 500 && attempt < 3 {
                         return .RetryAfter(.zero)
@@ -359,6 +412,34 @@ fn logsRedactCredentialsAndCookies() async throws {
     _ = try await HttpClient(HttpLoggingHandler(fake, logger: quiet, options: options)).get("https://api.example.com/?page=2")
     expect(quiet.lines()[0].contains("url=\"https://api.example.com/?page=2\"") || quiet.lines()[0].contains("url=https://api.example.com/?page=2"))
     expect(!quiet.lines()[0].contains("request."))
+}
+
+// #1527: a sign-in's redirect carries its code in the query.
+@test(arguments: [
+    ("https://user:pw@app.example.com/cb?code=secret#frag", "https://app.example.com/cb", "https://app.example.com/cb?code=secret"),
+    ("/cb?code=secret", "/cb", "/cb?code=secret"),
+    ("?code=secret", "", "?code=secret"),
+    ("//user@example.com?next=a@b", "//example.com", "//example.com?next=a@b"),
+    ("/users/@me", "/users/@me", "/users/@me"),
+    ("https://example.com/@me//@you", "https://example.com/@me//@you", "https://example.com/@me//@you"),
+])
+fn aRedirectsQueryIsLoggedOnlyIfAskedFor(_ location: String, _ bare: String, _ whole: String) {
+    var options = HttpLoggingOptions()
+    let headers = HttpHeaders([HttpField("location", location)])
+    expect(options.fields(of: headers, named: "response", showing: options.responseHeaders).map { "\($0.value)" } == [bare])
+    options.logQuery = true
+    expect(options.fields(of: headers, named: "response", showing: options.responseHeaders).map { "\($0.value)" } == [whole])
+}
+
+@test
+fn aHandlerThatDoesNotFollowARedirectLogsItsLocationBare() async throws {
+    let log = Logger("http.client", sinks: [])
+    log.keepLines()
+    let fake = FakeHttpHandler()
+    fake.respond(.found, headers: HttpHeaders([HttpField("Location", "https://app.example.com/cb?code=secret")]))
+    _ = try await HttpClient(HttpLoggingHandler(fake, logger: log, clock: TestClock())).get("https://auth.example.com/authorize")
+    let line = log.lines()[0]
+    expect(line.contains("response.location=https://app.example.com/cb") && !line.contains("secret"))
 }
 
 @test

@@ -1,0 +1,82 @@
+module Main
+
+// What a large function and a large struct are lowered to (#1682, #1417).
+
+import Compiler.SIL
+import Sable.Testing
+
+/// How many instructions 'main.M.name' is lowered to.
+fn lengthOf(_ silModule: SilModule, _ name: String) -> Int {
+    var count = 0
+    for function in silModule.functions where function.name.contains(name) {
+        for block in function.blocks {
+            count += block.instructions.count
+        }
+    }
+
+    return count
+}
+
+/// A function of n calls that may throw, each result kept to its end, by
+/// each way out: an error, a return, a break and a continue.
+fn keeping(_ n: Int) -> String {
+    var text = "class Box { let n: Int; init(_ n: Int) { self.n = n } }\n"
+    text += "fn made(_ n: Int) throws -> Box => Box(n)\n"
+    text += "fn keepsMany(_ stop: Int) throws -> Int {\n    var total = 0\n    for i in 0..<3 {\n"
+    for i in 0..<n {
+        text += "        let a\(i) = try made(\(i))\n"
+        text += match i % 4 {
+            case 0  => "        if stop == \(i) { return a\(i).n }\n"
+            case 1  => "        if stop == \(i) { break }\n"
+            case 2  => "        if stop == \(i) { continue }\n"
+            default => ""
+        }
+    }
+
+    return text + "        total += a0.n + i\n    }\n    return total\n}\nfn main() { }\n"
+}
+
+/// The instructions grow with the function, not with its square: four times
+/// the calls are about four times as many, where they were fourteen.
+@test
+fn aFunctionOfManyCallsThatMayThrowGrowsWithTheirNumber() {
+    let few = lengthOf(lowered(keeping(100)), "keepsMany")
+    let many = lengthOf(lowered(keeping(400)), "keepsMany")
+    expect(few > 1000, "\(few)")
+    expect(many < 6 * few, "\(few), then \(many)")
+}
+
+/// A table of functions, as a C library's binding keeps them.
+fn table(_ n: Int) -> String {
+    var text = "struct Api {\n"
+    for i in 0..<n {
+        text += "    var f\(i): ((Int) -> Int)? = none\n"
+    }
+
+    text += "    fn call(_ n: Int) -> Int => f0!(n)\n}\n"
+    text += "class Library { let api: Api; init(_ api: Api) { self.api = api } }\n"
+    return text + "fn uses(_ library: Library) -> Int => library.api.call(1) + library.api.call(2)\nfn main() { }\n"
+}
+
+/// A method called on a large struct an object keeps borrows it there, as
+/// lowered, before any pass: neither copied nor destroyed.
+@test
+fn aLargeStructOfAnObjectsIsLentWhereItIs() {
+    let silModule = lowered(table(100))
+    var lent = 0
+    for function in silModule.functions where function.name.contains("uses") {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let borrow = instruction as? LoadBorrowInst, borrow.type is StructType {
+                    lent += 1
+                }
+
+                if let load = instruction as? LoadInst, load.type is StructType {
+                    fail("copied: \(load)")
+                }
+            }
+        }
+    }
+
+    expect(lent == 2, "\(lent)")
+}

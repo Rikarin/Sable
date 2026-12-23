@@ -73,15 +73,14 @@ public final class LlvmEmitter {
     /// The objects '@immortal' globals hold that are laid out as globals of
     /// their own, and the globals that are constants so (#761).
     var staticObjects: StaticObjects = .empty
+
+    /// What is found of the whole module, shared by the parts it is written in.
     var reachable: Set<String>? = none
     var inherited: Set<ClassType>? = none
 
-    /// Which parameters' headers each function may read (StackHeaders),
-    /// once a function makes an object in its frame.
-    var headerReadersMade: Dictionary<String, Bool[]>? = none
-
-    /// Which parameters' flags word each function may look at (StackHeaders.flagLookers), with them.
-    var flagLookersMade: Dictionary<String, Bool[]>? = none
+    /// What is worked out once from the whole module, for every part of it
+    /// (ModuleFacts): given by what writes the parts, else made here.
+    var facts: ModuleFacts? = none
 
     var countedReferences: Dictionary<SilType, Int[][]?> = [:]
 
@@ -117,6 +116,15 @@ public final class LlvmEmitter {
     /// featureCopies).
     var copyFeatures: Dictionary<String, String> = [:]
 
+    /// The processor's instructions each function asks for before it uses
+    /// them (LlvmEmitterGuarded.sb's guarded), by its name.
+    var guardedKnown: Dictionary<String, Set<SilInstruction>> = [:]
+
+    /// The functions of one instruction each that the functions written so
+    /// far call (LlvmEmitterGuarded.sb's apart), and those yet to be written.
+    var apartNames: Set<String> = Set()
+    var apartPending: (name: String, builtin: BuiltinInst, within: SilFunction)[] = []
+
     /// The part of a unit compiled in parts this emitter writes, or none
     /// for the whole module (LlvmEmitterParts.sb).
     var part: EmitPart? = none
@@ -127,6 +135,13 @@ public final class LlvmEmitter {
     /// part does not, and LLVM's optimiser drops a 'linkonce_odr' definition
     /// its module leaves unused.
     var optimisedPart = false
+
+    /// The functions the module written has, in the SIL module's order:
+    /// the part's, or all.
+    var written: SilFunction[] = []
+
+    /// The functions the module names and does not define (EmittedIr.names).
+    var namedElsewhere: String[] = []
 
     /// An emitter of a module for the target, built through LLVM's API: a
     /// compiler without the library stops here (LlvmLibrary.chosen).
@@ -180,9 +195,11 @@ extension LlvmEmitter {
     /// A unit of a build, as 'emit' or with debug information in
     /// 'debugDirectory' as 'emitWithDebugInfo': the module itself, for
     /// LlvmCompile.compile.
-    /// 'part': only that part of the unit (LlvmEmitterParts.sb).
-    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, part: EmitPart? = none) -> EmittedIr {
+    /// 'part': only that part of the unit (LlvmEmitterParts.sb), 'facts'
+    /// those of the module, the same for each.
+    public static fn emitUnit(_ silModule: SilModule, debugDirectory: String?, target: NativeTarget, optimised: Bool, sources: Dictionary<String, String>?, part: EmitPart? = none, facts: ModuleFacts? = none) -> EmittedIr {
         let emitter = LlvmEmitter(target)
+        emitter.facts = facts
         emitter.part = part
         emitter.optimisedPart = part != none && optimised
         if let directory = debugDirectory {
@@ -269,34 +286,6 @@ extension LlvmEmitter {
         return list
     }
 
-    /// Which parameters' headers each function may read (StackHeaders), once
-    /// a function makes an object in its frame.
-    var headerReaders: Dictionary<String, Bool[]> {
-        get {
-            if let made = headerReadersMade {
-                return made
-            }
-
-            let made = StackHeaders.summarise(silModule!)
-            headerReadersMade = made
-            return made
-        }
-    }
-
-    /// Which parameters' flags word each function may look at, of those
-    /// whose header it does not read: an object lent to one has the word.
-    var flagLookers: Dictionary<String, Bool[]> {
-        get {
-            if let made = flagLookersMade {
-                return made
-            }
-
-            let made = StackHeaders.flagLookers(silModule!, headerReaders)
-            flagLookersMade = made
-            return made
-        }
-    }
-
     /// True for a class no other class inherits from, in a whole program;
     /// one unit of a program compiled separately cannot know the others'.
     fn isLeaf(_ type: ClassType) -> Bool {
@@ -327,14 +316,16 @@ extension LlvmEmitter {
 
         AsyncLowering.run(silModule)
         self.silModule = silModule
-        staticObjects = .of(silModule)
+        if facts == none {
+            facts = ModuleFacts(silModule)
+        }
+
+        staticObjects = facts!.staticObjects
 
         // Code compiled once, for a call that opens a Type or polymorphic recursion, may make a generic class's object.
         silModule.unspecialisedGenerics = silModule.functions.contains(where: { $0.isUnspecialised })
 
         inherited = none
-        headerReadersMade = none
-        flagLookersMade = none
         TypeLayout.pointerBytes = arch == "wasm32" ? 4 : 8
         LlvmEmitter.halfBitsSet.value = arch == "wasm32"
         relative = !windows && arch != "wasm32"
@@ -347,16 +338,14 @@ extension LlvmEmitter {
         reachable = silModule.unit == none ? SilPassManager.reachable(silModule) : silModule.unit!.reached
 
         var emittedFunctions: SilFunction[] = []
-        for function in silModule.functions {
+        written = part.map({ facts!.functions($0) }) ?? silModule.functions
+        for function in written {
             if let reached = reachable, !reached.contains(function.name) {
                 continue
             }
 
-            if let only = part, !only.writes(function.name) {
-                continue
-            }
-
             self.function(function)
+            writeApart()
             emittedFunctions.append(function)
         }
 
@@ -377,7 +366,7 @@ extension LlvmEmitter {
         // writes for its own functions, and declares the globals.
         if part?.shared == false {
             emitPartRest(silModule)
-            return EmittedIr(native)
+            return EmittedIr(native, names: namedElsewhere)
         }
 
         if let entry = silModule.entryPoint, let main = silModule.find(entry) {
@@ -524,7 +513,7 @@ extension LlvmEmitter {
         foreignFunctions(silModule)
         exportedFunctions(silModule)
         if let unit = silModule.unit {
-            LlvmEmitter.externalDeclarations(llvm, unit, native, parted: part == none ? none : silModule)
+            namedElsewhere = LlvmEmitter.externalDeclarations(llvm, unit, native, parted: part == none ? none : silModule)
         }
 
         for name in comdatNames {
@@ -544,7 +533,7 @@ extension LlvmEmitter {
             hotExports(silModule, into: llvm)
         }
 
-        return EmittedIr(native)
+        return EmittedIr(native, names: namedElsewhere)
     }
 
     /// A 'declare' for every function the unit refers to and does not
@@ -554,15 +543,21 @@ extension LlvmEmitter {
     ///
     /// 'parted': the unit's module, where this is one part of it: a
     /// function another part defines is declared with its own signature.
-    static fn externalDeclarations(_ external: LlvmModule, _ unit: SilUnitInfo, _ native: LlvmNative, parted: SilModule? = none) {
+    ///
+    /// Their names, as SIL has them.
+    static fn externalDeclarations(_ external: LlvmModule, _ unit: SilUnitInfo, _ native: LlvmNative, parted: SilModule? = none) -> String[] {
+        var names: String[] = []
         let prefix = "\"" + LlvmEmitter.symbolPrefix
         for given in native.undeclared() {
             if given.hasPrefix(prefix) {
                 let name = LlvmNative.unquoted(given)
                 let function = name.slice(from: LlvmEmitter.symbolPrefix.count, to: name.count)
                 LlvmEmitter.declareExternal(external, function, unit.external[function] ?? parted?.find(function)?.type)
+                names.append(function)
             }
         }
+
+        return names
     }
 
     /// Retain and release, inline: the runtime's 'sable_retain' and
@@ -883,6 +878,7 @@ extension LlvmEmitter {
         llvm.declare("sable_debugger_attached", .i1, [], attributes: LlvmAttributes(result: [.ZeroExtended]))
         llvm.declare("sable_watchdog", .void, [.i64, .i64, .pointer])
         llvm.declare("llvm.debugtrap", .void, [])
+        llvm.declare("sable_will_throw", .void, [.pointer, .pointer])
         llvm.declareVariable("sable_trap_site", .pointer, threadLocal: true)
         llvm.declare("sable_destroy_uncounted", .void, [.pointer])
         llvm.declare("sable_heap_visit", .void, [.pointer])

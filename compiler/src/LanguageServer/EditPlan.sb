@@ -1,0 +1,435 @@
+module Main
+
+// What a refactoring would do to the workspace's files (#1201, #1430):
+// changes in some, files made, moved and gone, each written as text in
+// which what is taken from a file is a copy of a place in it rather than
+// its letters. So the plan can be made into files, compiled and compared
+// with what there was before any of it is given to the editor: a name that
+// was copied must still name the declaration it named, wherever both are
+// now (EditPlanChecks.sb).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A change of a file's text: a span of it, and what is written in its
+/// place, with copies in it (EditPlan.copy).
+final class PlannedChange {
+    let span: TextSpan
+    let text: String
+
+    /// What is taken out to go elsewhere: a copy of what it spans, or of
+    /// more, still has it.
+    let removes: Bool
+
+    /// It is part of what follows it, and goes where that goes.
+    let joins: Bool
+
+    init(_ span: TextSpan, _ text: String, removes: Bool, joins: Bool = false) {
+        self.joins = joins
+        self.span = span
+        self.text = text
+        self.removes = removes
+    }
+}
+
+/// A run of a planned text that was copied: where it is, and from where.
+struct CopiedRun {
+    let start: Int
+    let length: Int
+    let source: Int
+    let from: Int
+}
+
+/// A name a plan writes, which is to name the same as each other of its tag.
+struct TaggedName {
+    let start: Int
+    let tag: String
+    let declares: Bool
+}
+
+/// A file's text as a plan makes it.
+struct PlannedText {
+    var bytes: U8[] = []
+    var runs: CopiedRun[] = []
+    var names: TaggedName[] = []
+
+    var text: String => .fromUtf8Lossy(bytes)
+
+    /// The place an offset was copied from.
+    fn origin(_ offset: Int) -> (source: Int, offset: Int)? {
+        var low = 0
+        var high = runs.count
+        while low < high {
+            let middle = (low + high) / 2
+            if runs[middle].start + runs[middle].length <= offset {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low < runs.count && runs[low].start <= offset {
+            return (source: runs[low].source, offset: runs[low].from + offset - runs[low].start)
+        }
+
+        return none
+    }
+}
+
+/// A plan of changes over the documents of one snapshot.
+final class EditPlan {
+    /// The documents it changes or copies from; a copy names one by where
+    /// it is here.
+    var sources: LspDocument[] = []
+    var changes: PlannedChange[][] = []
+
+    /// The files it makes: a path, its text, and the document it follows
+    /// in whether it is formatted.
+    var created: (path: String, text: String, like: LspDocument)[] = []
+
+    /// The files that are elsewhere after, by where they are in 'sources':
+    /// moved by the plan, or, with 'movedAlready', by whoever asked.
+    var moved: Dictionary<Int, String> = [:]
+    var movedAlready = false
+
+    /// The names whose uses may be another's after: a file that has none of
+    /// them, and that the plan does not touch, is as it was.
+    var names = Set<String>()
+
+    /// What stands for a declaration the plan drops, by its place: the tag
+    /// of the name it writes instead.
+    var standsFor: Dictionary<String, String> = [:]
+
+    /// The changes to be confirmed, which are more than the refactoring
+    /// itself: a declaration made public. By source, their spans.
+    var toConfirm: (source: Int, span: TextSpan)[] = []
+
+    /// The imports it writes that go again if they turn out unused: by file
+    /// key, the modules.
+    var tentative: Dictionary<String, String[]> = [:]
+
+    /// The import lines it has added to each file already, by its key; and
+    /// the files that had none, which have a blank line before them now.
+    var importsAdded: Dictionary<String, String[]> = [:]
+    var importsPlaced = Set<String>()
+
+    init() { }
+
+    var isEmpty: Bool => created.isEmpty && moved.isEmpty && !changes.contains(where: { !$0.isEmpty })
+
+    /// Where a document is in 'sources', put there if it is not.
+    fn source(_ document: LspDocument) -> Int {
+        if let known = sources.firstIndex(where: { $0.file === document.file }) {
+            return known
+        }
+
+        sources.append(document)
+        changes.append([])
+        return sources.count - 1
+    }
+
+    /// Writes a text in place of a span of a document.
+    fn change(_ document: LspDocument, _ span: TextSpan, _ text: String) {
+        changes[source(document)].append(PlannedChange(span, text, removes: false))
+    }
+
+    fn insert(_ document: LspDocument, _ offset: Int, _ text: String) {
+        change(document, TextSpan(start: offset, length: 0), text)
+    }
+
+    /// Writes a text right before what is at an offset, to go with it.
+    fn attach(_ document: LspDocument, _ offset: Int, _ text: String) {
+        changes[source(document)].append(PlannedChange(TextSpan(start: offset, length: 0), text, removes: false, joins: true))
+    }
+
+    /// Takes a span of a document out.
+    fn remove(_ document: LspDocument, _ span: TextSpan) {
+        changes[source(document)].append(PlannedChange(span, "", removes: true))
+    }
+
+    /// Writes a text in place of a span that is copied elsewhere: the copy
+    /// has what was there.
+    fn replace(_ document: LspDocument, _ span: TextSpan, _ text: String) {
+        changes[source(document)].append(PlannedChange(span, text, removes: true))
+    }
+
+    /// A span of a document, as it is once the changes in it are made, to be
+    /// written somewhere: the letters are put in when the plan is made into
+    /// text. With 'from' and 'to', its lines after the first are indented by
+    /// 'to' spaces where they were by 'from'.
+    fn copy(_ document: LspDocument, _ span: TextSpan, from: Int = 0, to: Int = 0) -> String {
+        return "\u{1}C\(source(document));\(span.start);\(span.end);\(from);\(to)\u{2}"
+    }
+
+    /// A name the plan makes up: where it is declared, and where it is used.
+    static fn declaring(_ tag: String, _ name: String) -> String => "\u{1}D\(tag)\u{3}\(name)\u{2}"
+
+    static fn using(_ tag: String, _ name: String) -> String => "\u{1}U\(tag)\u{3}\(name)\u{2}"
+
+    /// A document's text once the changes are made.
+    fn text(of source: Int) -> PlannedText {
+        let writer = PlanWriter(self)
+        writer.region(source, TextSpan(start: 0, length: sources[source].text.utf8Count), whole: true)
+        return writer.made
+    }
+
+    /// A made file's text.
+    fn text(made text: String) -> PlannedText {
+        let writer = PlanWriter(self)
+        writer.write(text)
+        return writer.made
+    }
+}
+
+/// Makes a plan's texts.
+final class PlanWriter {
+    let plan: EditPlan
+    var made: PlannedText = PlannedText()
+
+    /// The changes being written, which a copy inside one does not make again.
+    var open: PlannedChange[] = []
+
+    /// How the copy being written is indented anew.
+    var shift: (from: Int, to: Int) = (from: 0, to: 0)
+
+    init(_ plan: EditPlan) {
+        self.plan = plan
+    }
+
+    /// Writes a region of a document with the changes in it made.
+    fn region(_ source: Int, _ span: TextSpan, whole: Bool) {
+        var inside: (index: Int, change: PlannedChange)[] = []
+        for (i, change) in plan.changes[source].enumerated() {
+            if change.span.start >= span.start && change.span.end <= span.end && (whole || !change.removes) && !open.contains(where: { $0 === change }) {
+                inside.append((index: i, change: change))
+            }
+        }
+
+        // What was written before a declaration that is taken out is with it.
+        if whole {
+            inside = inside.filter { each in
+                !each.change.joins || !inside.contains(where: { $0.change.removes && $0.change.text.isEmpty && $0.change.span.start == each.change.span.start })
+            }
+        }
+
+        inside.sort(by: { a, b in
+            if a.change.span.start != b.change.span.start {
+                return a.change.span.start < b.change.span.start
+            }
+
+            if a.change.span.isEmpty != b.change.span.isEmpty {
+                return a.change.span.isEmpty
+            }
+
+            return a.change.span.length != b.change.span.length ? a.change.span.length > b.change.span.length : a.index < b.index
+        })
+
+        var at = span.start
+        for (_, change) in inside {
+            if change.span.start < at {
+                continue
+            }
+
+            raw(source, at, change.span.start)
+            open.append(change)
+            write(change.text)
+            open.removeLast()
+            at = change.span.end
+        }
+
+        raw(source, at, span.end)
+    }
+
+    /// Copies letters as they are, but for the indentation.
+    fn raw(_ source: Int, _ from: Int, _ to: Int) {
+        if from >= to {
+            return
+        }
+
+        let bytes = plan.sources[source].lines.bytes
+        if shift.from == shift.to {
+            made.runs.append(CopiedRun(start: made.bytes.count, length: to - from, source: source, from: from))
+            made.bytes.append(contentsOf: bytes[from..<to])
+            return
+        }
+
+        var at = from
+        while at < to {
+            var end = at
+            while end < to && bytes[end] != 0x0A {
+                end += 1
+            }
+
+            let next = end < to ? end + 1 : end
+            made.runs.append(CopiedRun(start: made.bytes.count, length: next - at, source: source, from: at))
+            made.bytes.append(contentsOf: bytes[at..<next])
+            at = next
+            if end >= to {
+                break
+            }
+
+            // The next line's indentation, unless it is blank.
+            var spaces = 0
+            while at + spaces < bytes.count && spaces < shift.from && bytes[at + spaces] == 0x20 {
+                spaces += 1
+            }
+
+            if at + spaces < bytes.count && bytes[at + spaces] != 0x0A && at + spaces <= to {
+                at += spaces
+                for _ in 0..<(shift.to + spaces - shift.from).max(other: 0) {
+                    made.bytes.append(0x20)
+                }
+            }
+        }
+    }
+
+    /// Writes a text, its copies and its tagged names among it.
+    fn write(_ text: String) {
+        let bytes = text.utf8Bytes()
+        var at = 0
+        while at < bytes.count {
+            if bytes[at] != 0x01 {
+                var end = at
+                while end < bytes.count && bytes[end] != 0x01 {
+                    end += 1
+                }
+
+                made.bytes.append(contentsOf: bytes[at..<end])
+                at = end
+                continue
+            }
+
+            var end = at + 2
+            while bytes[end] != 0x02 {
+                end += 1
+            }
+
+            let body = String.fromUtf8Lossy(bytes[at + 2..<end])
+            if bytes[at + 1] == 0x43 {
+                let numbers = body.split(";").map { String($0).toInt() ?? 0 }
+                let outer = shift
+                if numbers[3] != numbers[4] {
+                    shift = (from: numbers[3], to: numbers[4])
+                }
+
+                let span = TextSpan(from: numbers[1], to: numbers[2])
+                self.region(numbers[0], span, whole: false)
+                shift = outer
+            } else {
+                let parts = body.split("\u{3}").map { String($0) }
+                made.names.append(TaggedName(start: made.bytes.count, tag: parts[0], declares: bytes[at + 1] == 0x44))
+                made.bytes.append(contentsOf: parts[1].utf8Bytes())
+            }
+
+            at = end + 1
+        }
+    }
+}
+
+/// The lines two texts differ in: each run of the first's lines that is not
+/// in the second, with the second's in its place, in order, and neither
+/// holding a line both have (Myers's shortest edit).
+struct LineDifference {
+    /// The first text's lines, from the first of the run to past its last.
+    let old: Range<Int>
+    let new: Range<Int>
+
+    /// A text's lines, each with its newline.
+    static fn lines(_ text: String) -> String[] {
+        var lines: String[] = []
+        let bytes = text.utf8Bytes()
+        var start = 0
+        for i in 0..<bytes.count where bytes[i] == 0x0A {
+            lines.append(.fromUtf8Lossy(bytes[start...i]))
+            start = i + 1
+        }
+
+        if start < bytes.count {
+            lines.append(.fromUtf8Lossy(bytes[start..<bytes.count]))
+        }
+
+        return lines
+    }
+
+    static fn between(_ a: String[], _ b: String[]) -> LineDifference[] {
+        var head = 0
+        while head < a.count && head < b.count && a[head] == b[head] {
+            head += 1
+        }
+
+        var tail = 0
+        while tail < a.count - head && tail < b.count - head && a[a.count - tail - 1] == b[b.count - tail - 1] {
+            tail += 1
+        }
+
+        let n = a.count - head - tail
+        let m = b.count - head - tail
+        if n == 0 && m == 0 {
+            return []
+        }
+
+        // Past this many differences, one run says it as well.
+        let most = 400
+        var furthest = [1: 0]
+        var trace: Dictionary<Int, Int>[] = []
+        var found = false
+        for d in 0...(n + m).min(other: most) {
+            trace.append(furthest)
+            var k = -d
+            while k <= d {
+                var x = k == -d || (k != d && (furthest[k - 1] ?? -1) < (furthest[k + 1] ?? -1)) ? furthest[k + 1] ?? 0 : (furthest[k - 1] ?? 0) + 1
+                var y = x - k
+                while x < n && y < m && a[head + x] == b[head + y] {
+                    x += 1
+                    y += 1
+                }
+
+                furthest[k] = x
+                if x >= n && y >= m {
+                    found = true
+                    break
+                }
+
+                k += 2
+            }
+
+            if found {
+                break
+            }
+        }
+
+        if !found {
+            return [LineDifference(old: head..<head + n, new: head..<head + m)]
+        }
+
+        // Back along the edit, each step a line gone or a line come.
+        var runs: LineDifference[] = []
+        var x = n
+        var y = m
+        var d = trace.count - 1
+        while d > 0 {
+            let before = trace[d]
+            let k = x - y
+            let down = k == -d || (k != d && (before[k - 1] ?? -1) < (before[k + 1] ?? -1))
+            let previousX = before[down ? k + 1 : k - 1] ?? 0
+            let previousY = previousX - (down ? k + 1 : k - 1)
+            let old = head + previousX..<head + previousX + (down ? 0 : 1)
+            let new = head + previousY..<head + previousY + (down ? 1 : 0)
+            if let last = runs.last, last.old.lowerBound == old.upperBound, last.new.lowerBound == new.upperBound {
+                runs[runs.count - 1] = LineDifference(old: old.lowerBound..<last.old.upperBound, new: new.lowerBound..<last.new.upperBound)
+            } else {
+                runs.append(LineDifference(old: old, new: new))
+            }
+
+            x = previousX
+            y = previousY
+            d -= 1
+        }
+
+        runs.reverse()
+        return runs
+    }
+}

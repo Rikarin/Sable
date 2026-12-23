@@ -31,7 +31,8 @@ public struct Plane: Hashable, Sendable {
         d = coefficients.w
     }
 
-    /// The plane through the point, its normal that way (and made unit).
+    /// The plane through the point, its normal that way (and made unit, as
+    /// `Vector3.normalized()` has it: zero where it is zero).
     public init(point: Vector3, normal: Vector3) {
         let unit = normal.normalized()
         self.normal = unit
@@ -46,7 +47,45 @@ public struct Plane: Hashable, Sendable {
     /// assert(plane.normal == .up)
     /// ```
     public init(through a: Vector3, _ b: Vector3, _ c: Vector3) {
-        self = Plane(point: a, normal: (b - a).cross(c - a))
+        let one = b - a
+        let other = c - a
+        let across = one.cross(other)
+        // As long as the edges' lengths multiplied, times the sine between
+        // them: a line against those lengths, not against a unit's, so that
+        // a small triangle has a plane as a large one has. In F64, where no
+        // F32's square leaves the range.
+        let squared = F64(across.x) * F64(across.x) + F64(across.y) * F64(across.y) + F64(across.z) * F64(across.z)
+        let edges = F64(one.lengthSquared) * F64(other.lengthSquared)
+        if unlikely(!(edges >= leastEdges && edges < mostEdges)) {
+            self = .wide(through: a, b, c)
+            return
+        }
+
+        if !(squared > flatness * edges) {
+            self = Plane(.zero, 0)
+            return
+        }
+
+        let length = squared.squareRoot()
+        let unit = Vector3(F32(F64(across.x) / length), F32(F64(across.y) / length), F32(F64(across.z) / length))
+        self = Plane(unit, -unit.dot(a))
+    }
+
+    // The same in F64, for a triangle so small or so large that the products
+    // of its edges are not in F32's range.
+    @inline(never)
+    static fn wide(through a: Vector3, _ b: Vector3, _ c: Vector3) -> Plane {
+        let from = Vector3D(a)
+        let one = Vector3D(b) - from
+        let other = Vector3D(c) - from
+        let across = one.cross(other)
+        let squared = across.lengthSquared
+        if !(squared > flatness * one.lengthSquared * other.lengthSquared) {
+            return Plane(.zero, 0)
+        }
+
+        let unit = (across / squared.squareRoot()).toF32
+        return Plane(unit, -unit.dot(a))
     }
 
     /// How many components there are: 4.
@@ -55,15 +94,21 @@ public struct Plane: Hashable, Sendable {
     /// The normal and d as one vector.
     public var coefficients: Vector4 => Vector4(normal, d)
 
-    /// The same plane, its normal of length 1; as it is if it has none.
+    /// The same plane, its normal of length 1, however short or long it is;
+    /// as it is if the normal is zero, or so short that the plane is further
+    /// from the origin than an F32 can say. NaNs where the normal is
+    /// infinite or NaN.
     public fn normalized() -> Plane {
-        let length = normal.length
-        if length < zeroTolerance {
-            return self
-        }
-
-        let inverse = 1 / length
-        return Plane(normal * inverse, d * inverse)
+        // Without a branch or a call, which made a loop over a frustum's
+        // planes slower.
+        let squared = normal.lengthSquared
+        let scale = squared < leastSquare ? upscale : squared < F32.infinity ? 1 : downscale
+        let scaled = normal * scale
+        let length = scaled.lengthSquared.squareRoot()
+        let inverse = length < F32.infinity ? 1 / length : .nan
+        let distance = d * inverse * scale
+        let isOutOfRange = d.isFinite && distance.abs() == .infinity
+        return length == 0 || isOutOfRange ? self : Plane(scaled * inverse, distance)
     }
 
     /// The dot product of the coefficients with a homogeneous point.

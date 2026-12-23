@@ -33,7 +33,9 @@ public struct ConnectionString: Sendable {
     public var count: Int => names.count
 
     /// The key's value, matched whatever its case; none where it has none.
-    /// Set to none, the key is taken out.
+    /// Set to none, the key is taken out. A key set that it has not must be
+    /// one `isKey` takes, or the program traps: ADO.NET's builder refuses
+    /// it too, as no connection string could hold it.
     public subscript(key: String) -> String? {
         get {
             if let i = position(key) {
@@ -51,10 +53,34 @@ public struct ConnectionString: Sendable {
                     values.remove(at: i)
                 }
             } else if let value = newValue {
+                precondition(ConnectionString.isKey(key), "'\(key.debugDescription())' cannot be a connection string's key")
                 names.append(key)
                 values.append(value)
             }
         }
+    }
+
+    /// Whether the text can be a key, which `description` writes so that
+    /// `parse` reads it back: not empty, without a `;` or a control
+    /// character, and no white space at an end. Check a key that comes from
+    /// input before setting it.
+    ///
+    /// ```sable
+    /// assert(ConnectionString.isKey("Application Name") && ConnectionString.isKey("a=b"))
+    /// assert(!ConnectionString.isKey("Name;Password") && !ConnectionString.isKey(" spaced ") && !ConnectionString.isKey(""))
+    /// ```
+    public static fn isKey(_ text: String) -> Bool {
+        if text.isEmpty || text.trimmed() != text {
+            return false
+        }
+
+        for c in text {
+            if c == ';' || c.codePoint < 0x20 || c.codePoint == 0x7F {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// Whether it has the key, matched whatever its case.
@@ -91,19 +117,55 @@ public struct ConnectionString: Sendable {
         return none
     }
 
-    /// The same with every secret's value written `***`: the keys
-    /// `Password`, `Pwd` and any with `password`, `secret` or `token` in
-    /// its name, whatever their case. What a log or an error shows.
+    /// The same with every value that may be a secret written `***`: what a
+    /// log or an error shows. A value is shown only where its key is one of
+    /// those known to be harmless, whatever their case, spaces, `_` and
+    /// `-`: where the database is (`Host`, `Port`, `Database`, `Data
+    /// Source`…), who asks (`User Id`, `Application Name`…), and how the
+    /// connection is made, kept and pooled (`SSL Mode`, `Timeout`, `Max
+    /// Pool Size`…). A key this does not know is taken for a secret's, as a
+    /// driver may name one anything (`Passwd`, `Passphrase`, `Api Key`),
+    /// and so is a harmless one's value that has settings in it or a URL's
+    /// user.
+    ///
+    /// ```sable
+    /// let settings = try! ConnectionString.parse("Server=db;User Id=me;Passwd=1;Api Key=2;Pin=3")
+    /// assert(settings.redacted().description() == "Server=db;User Id=me;Passwd=***;Api Key=***;Pin=***")
+    /// ```
     public fn redacted() -> ConnectionString {
         var copy = self
         for i in 0..<names.count {
-            let name = names[i].lowercased()
-            if name == "pwd" || name.contains("password") || name.contains("secret") || name.contains("token") {
+            if !harmlessKeys.contains(plain(names[i])) || hasSettingsOrUser(values[i]) {
                 copy.values[i] = "***"
             }
         }
 
         return copy
+    }
+
+    /// Whether the text, of which it is not known what it is, may have a
+    /// secret in it that a log or a view should not show: a connection
+    /// string of which `redacted` hides a value, any other text with a `=`,
+    /// or a URL with a user.
+    ///
+    /// ```sable
+    /// assert(ConnectionString.mayHoldSecret("Host=db;Username=app;Password=hunter2"))
+    /// assert(ConnectionString.mayHoldSecret("postgres://app:hunter2@db/parts"))
+    /// assert(!ConnectionString.mayHoldSecret("Host=db;Port=5432"))
+    /// assert(!ConnectionString.mayHoldSecret("https://example.com/parts"))
+    /// ```
+    public static fn mayHoldSecret(_ text: String) -> Bool {
+        if !hasSettingsOrUser(text) {
+            return false
+        }
+
+        guard let settings = try? ConnectionString.parse(text) else {
+            return true
+        }
+
+        // None hidden, each setting has one '=': more are of a key given
+        // twice, whose first value is in the text all the same.
+        return settings.redacted() != settings || text.split(separator: '=').count != settings.count + 1
     }
 
     /// The settings as a connection string `parse` reads back:
@@ -191,6 +253,10 @@ extension ConnectionString: Parsable {
                 throw .Malformed(at: start, reason: "a value with no key")
             }
 
+            if !ConnectionString.isKey(name) {
+                throw .Malformed(at: start, reason: "the key '\(name.debugDescription())' has a control character")
+            }
+
             // The value: quoted, or to the next ';'.
             while i < end && isSpace(chars[i]) {
                 i += 1
@@ -248,6 +314,39 @@ extension ConnectionString: Parsable {
     }
 }
 
+// The keys whose values `redacted` shows, as `plain` has them: those of
+// Npgsql, Microsoft.Data.Sqlite, MySqlConnector and Microsoft.Data.SqlClient
+// that say where, who and how, and none that takes free text for the server.
+let harmlessKeys: String[] = [
+    // Where.
+    "host", "hostaddr", "server", "servername", "datasource", "address", "addr", "networkaddress", "port", "protocol",
+    "connectionprotocol", "failoverpartner", "database", "databasename", "dbname", "initialcatalog", "filename",
+    "attachdbfilename", "searchpath",
+    // Who.
+    "user", "userid", "username", "uid", "role", "applicationname", "workstationid",
+    // How.
+    "sslmode", "ssl", "encrypt", "trustservercertificate", "trustedconnection", "integratedsecurity",
+    "persistsecurityinfo", "timeout", "connecttimeout", "connectiontimeout", "commandtimeout", "defaultcommandtimeout",
+    "defaulttimeout", "cancellationtimeout", "keepalive", "tcpkeepalive", "pooling", "maximumpoolsize", "maxpoolsize",
+    "minimumpoolsize", "minpoolsize", "connectionidlelifetime", "connectionidletimeout", "connectionlifetime",
+    "loadbalancetimeout", "validateconnection", "connectionreset", "enlist", "multipleactiveresultsets",
+    "multisubnetfailover", "applicationintent", "targetsessionattributes", "loadbalancehosts", "mode", "cache",
+    "foreignkeys", "recursivetriggers", "readonly", "packetsize", "usecompression", "charset", "characterset",
+    "encoding", "clientencoding", "timezone", "currentlanguage",
+]
+
+// A key without its case, spaces, '_' and '-'.
+fn plain(_ key: String) -> String {
+    return key.lowercased().replacing(" ", with: "").replacing("_", with: "").replacing("-", with: "")
+}
+
+// Whether a harmless key's value may have a secret in it all the same: other
+// settings (libpq's dbname takes a whole connection string, SQLite's Data
+// Source a URI's query), or a URL with a user and a password.
+fn hasSettingsOrUser(_ value: String) -> Bool {
+    return value.contains("=") || value.contains("://") && value.contains("@")
+}
+
 fn isSpace(_ c: Char) -> Bool {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
@@ -284,7 +383,8 @@ fn quotedValue(_ value: String) -> String {
     }
 
     if !chars.isEmpty {
-        if chars[0] == '"' || chars[0] == '\'' || isSpace(chars[0]) || isSpace(chars[chars.count - 1]) {
+        // White space as parse trims it, Unicode's.
+        if chars[0] == '"' || chars[0] == '\'' || chars[0].isWhitespace || chars[chars.count - 1].isWhitespace {
             needs = true
         }
     }

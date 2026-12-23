@@ -9,6 +9,7 @@ module Compiler.Symbols
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Generators
 import Sable.Syntax
 
 extension Binder {
@@ -18,7 +19,7 @@ extension Binder {
 
     fn bindCast(_ syntax: CastExpressionSyntax) -> BoundExpression {
         let node = syntax.node
-        guard let named = bindCastTarget(syntax.type, syntax.expression) else {
+        guard let named = bindCastTarget(syntax.type, syntax.expression, ofValue: syntax.questionOrBangToken == none) else {
             return BoundError(node, [bindExpression(syntax.expression)])
         }
 
@@ -428,7 +429,7 @@ extension Binder {
             diagnosticBag.add(.warning(
                 .WRN_CastAlwaysFails,
                 syntax.span,
-                "no '\(source.toDisplayString())' is ever a '\(target.toDisplayString())', so '\(written)' \(outcome)"
+                "no '\(source.toDisplayString())' is ever \("'\(target.toDisplayString())'".withArticle()), so '\(written)' \(outcome)"
             ))
         } else {
             // A conformance it has under a condition alone, which it does
@@ -439,7 +440,7 @@ extension Binder {
                 diagnosticBag.add(.warning(
                     .WRN_CastAlwaysFails,
                     syntax.span,
-                    "'\(source.toDisplayString())' is not a '\(target.toDisplayString())', so '\(written)' \(outcome)\(condition)"
+                    "'\(source.toDisplayString())' is not \("'\(target.toDisplayString())'".withArticle()), so '\(written)' \(outcome)\(condition)"
                 ))
             }
         }
@@ -481,7 +482,7 @@ extension Binder {
 
     fn castAlwaysSucceeds(_ syntax: SyntaxNode, _ source: TypeSymbol, _ target: TypeSymbol, _ written: String) {
         let outcome = written == "is" ? "is always true; drop the test" : "always succeeds; write 'as', which cannot fail"
-        diagnosticBag.add(.warning(.WRN_CastAlwaysSucceeds, syntax.span, "a '\(source.toDisplayString())' is always a '\(target.toDisplayString())', so '\(written)' \(outcome)"))
+        diagnosticBag.add(.warning(.WRN_CastAlwaysSucceeds, syntax.span, "\("'\(source.toDisplayString())'".withArticle()) is always \("'\(target.toDisplayString())'".withArticle()), so '\(written)' \(outcome)"))
     }
 
     /// Whether a value of one type may, as the program runs, be one of the
@@ -550,9 +551,9 @@ extension Binder {
     /// to a type written out, and a type known only at run time tests a
     /// value with 't.isInstance(x)'. None then, so that the cast is an error
     /// and no more is said of it.
-    fn bindCastTarget(_ syntax: TypeSyntax, _ operand: ExpressionSyntax) -> TypeSymbol? {
+    fn bindCastTarget(_ syntax: TypeSyntax, _ operand: ExpressionSyntax, ofValue: Bool = false) -> TypeSymbol? {
         if let simple = SimpleNameTypeSyntax.cast(syntax.node), simple.typeArgumentList == none {
-            let name = simple.identifier.text
+            let name = simple.identifier.name
             var held: TypeSymbol? = none
             if let found = lookupLocal(name) {
                 if let local = found as? LocalSymbol {
@@ -573,7 +574,7 @@ extension Binder {
             }
         }
 
-        return sub(compilation.typeBinder.bindType(syntax, containingSymbol, scope))
+        return writtenType(sub(compilation.typeBinder.bindType(syntax, containingSymbol, scope)), syntax.node.span, ofValue: ofValue)
     }
 
     // -----------------------------------------------------------------------
@@ -622,6 +623,96 @@ extension Binder {
         }
     }
 
+    /// Whether a place may be lent to a call that takes an 'inout T', which
+    /// reads a T there and may store any other: it holds a T, no more and no
+    /// less, and nothing it converts to. A growable array lends its elements
+    /// as an 'inout T[:]', which stores to them and not to the array, and an
+    /// 'any P' the value it holds as a T of its own (SE-0352).
+    fn lends(_ argument: BoundExpression, as wanted: TypeSymbol) -> Bool {
+        if argument is BoundUnboundClosure || argument.hasError {
+            return true
+        }
+
+        var given = argument.type
+        if let reference = given as? ReferenceTypeSymbol, reference.relativeWidth == none, !(wanted is ReferenceTypeSymbol) {
+            given = reference.referencedType
+        }
+
+        // Narrowed, it is still kept as it was declared: an 'Int?' known to
+        // hold an Int has no Int to lend. An object is one word either way.
+        if declaredPlace(argument, wanted) != none {
+            return true
+        }
+
+        if let declared = declaredIfNarrowed(argument), !(ClassBound.isClass(declared) && ClassBound.isClass(given)) {
+            return false
+        }
+
+        let kind = conversions.classify(given, wanted, false)
+
+        // A parameter's 'some P' is the type of what it is given, as a
+        // type parameter is.
+        if let opaque = wanted as? OpaqueTypeSymbol, opaque.origin == none {
+            return kind != none
+        }
+
+        return kind == .Identity || kind == .ArrayView || kind == .Open
+    }
+
+    /// The type a binding a test narrowed was declared with; none for one
+    /// that is not narrowed.
+    fn declaredIfNarrowed(_ expression: BoundExpression) -> TypeSymbol? {
+        if let local = expression as? BoundLocalAccess, local.isNarrowed {
+            return local.local.type
+        }
+
+        if let parameter = expression as? BoundParameterAccess, parameter.isNarrowed {
+            return parameter.parameter.type
+        }
+
+        return none
+    }
+
+    /// Why a place cannot be lent as an 'inout T'.
+    fn lentMisfit(_ what: String, _ argument: BoundExpression, _ wanted: TypeSymbol, _ taker: String) -> String {
+        let type = wanted.toDisplayString()
+        let held = (declaredIfNarrowed(argument) ?? argument.type).toDisplayString()
+        return "\(what) is '\(held)', and \(taker) is 'inout \(type)': the call may store any '\(type)' in it, so it must be of that type itself"
+    }
+
+    /// A binding a test narrowed, as the place it was declared, where that is
+    /// what an 'inout' parameter takes: 'clear(&o)' in 'if o != none', with
+    /// 'o' an 'Int?', lends the 'Int?'.
+    fn declaredPlace(_ argument: BoundExpression, _ wanted: TypeSymbol) -> BoundExpression? {
+        if let local = argument as? BoundLocalAccess, local.isNarrowed, conversions.equivalence.areSame(local.local.type, wanted) {
+            return BoundLocalAccess(local.syntax, local.local)
+        }
+
+        if let parameter = argument as? BoundParameterAccess, parameter.isNarrowed, conversions.equivalence.areSame(parameter.parameter.type, wanted) {
+            return BoundParameterAccess(parameter.syntax, parameter.parameter)
+        }
+
+        return none
+    }
+
+    /// An argument for an 'inout' parameter: the place it names, whole, of
+    /// which what a test found is no longer known once the call may have
+    /// stored something else there.
+    fn lentArgument(_ argument: BoundExpression, _ wanted: TypeSymbol) -> BoundExpression {
+        guard let whole = declaredPlace(argument, wanted) else {
+            return argument
+        }
+
+        record(whole.syntax, whole)
+        if let local = whole as? BoundLocalAccess {
+            dropNarrowing(local.local)
+        } else if let parameter = whole as? BoundParameterAccess {
+            dropNarrowing(parameter.parameter)
+        }
+
+        return whole
+    }
+
     /// An argument for a 'T&' parameter: the place it names, or a value with
     /// no place, which the call holds in a temporary of its own for the
     /// length of the call.
@@ -660,8 +751,8 @@ extension Binder {
             )
         } else if !place.isAssignable && !initialisesLetField(place) {
             error(.ERR_NotAssignable, argument.syntax.span, "an '\(keyword)' argument is written by the call, so it must be a mutable binding")
-        } else if let field = place as? BoundFieldAccess, let setter = field.field.setterAccessibility, !isAccessible(field.field, setter) {
-            error(.ERR_NotAssignable, argument.syntax.span, "'\(field.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
+        } else {
+            checkWriteAccess(place, argument.syntax)
         }
     }
 }

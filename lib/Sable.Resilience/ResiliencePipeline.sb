@@ -59,9 +59,15 @@ public final class ResiliencePipeline<T>: Sendable {
     /// or the strategy's own (TimeoutError, CircuitBreakerError,
     /// RateLimiterRejectedError).
     public fn execute(_ body: @escaping @Sendable async () throws -> T) async throws -> T {
+        return try await execute(repeats: true, body)
+    }
+
+    // As 'execute(_:)'; unless it 'repeats', the call is made once at most,
+    // no retry or hedge making it again.
+    fn execute(repeats: Bool, _ body: @escaping @Sendable async () throws -> T) async throws -> T {
         let start = context.clock.now()
         do {
-            let value = try await run(0, body)
+            let value = try await run(0, repeats, body)
             context.telemetry.finished(context.clock.now() - start, failed: false)
             return value
         } catch {
@@ -76,32 +82,40 @@ public final class ResiliencePipeline<T>: Sendable {
     }
 
     // The call as the strategies from the one at this place on make it.
-    fn run(_ at: Int, _ body: @escaping @Sendable async () throws -> T) async throws -> T {
+    fn run(_ at: Int, _ repeats: Bool, _ body: @escaping @Sendable async () throws -> T) async throws -> T {
         if at == strategies.count {
             return try await body()
         }
 
         match strategies[at] {
             case .Retry(let retry) => {
-                return try await retry.execute({ try await self.run(at + 1, body) }, context)
+                if !repeats {
+                    return try await run(at + 1, repeats, body)
+                }
+
+                return try await retry.execute({ try await self.run(at + 1, repeats, body) }, context)
             }
             case .CircuitBreaker(let breaker) => {
-                return try await breaker.execute({ try await self.run(at + 1, body) }, context)
+                return try await breaker.execute({ try await self.run(at + 1, repeats, body) }, context)
             }
             case .Timeout(let timeout) => {
-                return try await timeout.execute({ try await self.run(at + 1, body) }, context)
+                return try await timeout.execute({ try await self.run(at + 1, repeats, body) }, context)
             }
             case .RateLimiter(let limiter) => {
-                return try await limiter.execute({ try await self.run(at + 1, body) }, context)
+                return try await limiter.execute({ try await self.run(at + 1, repeats, body) }, context)
             }
             case .Hedging(let hedging) => {
-                return try await hedging.execute({ try await self.run(at + 1, body) }, context)
+                if !repeats {
+                    return try await run(at + 1, repeats, body)
+                }
+
+                return try await hedging.execute({ try await self.run(at + 1, repeats, body) }, context)
             }
             case .Fallback(let fallback) => {
-                return try await fallback.execute({ try await self.run(at + 1, body) }, context)
+                return try await fallback.execute({ try await self.run(at + 1, repeats, body) }, context)
             }
             case .Chaos(let chaos) => {
-                return try await chaos.execute({ try await self.run(at + 1, body) }, context)
+                return try await chaos.execute({ try await self.run(at + 1, repeats, body) }, context)
             }
         }
     }
@@ -167,7 +181,7 @@ final class PipelineContext<T>: Sendable {
 // A predicate of outcomes, kept to be run on any task.
 @immutable
 final class OutcomeTest<T>: Sendable {
-    let test: (Outcome<T, any Error>) -> Bool
+    let test: @Sendable (Outcome<T, any Error>) -> Bool
 
     init(_ test: @escaping @Sendable (Outcome<T, any Error>) -> Bool) {
         self.test = test
@@ -177,7 +191,7 @@ final class OutcomeTest<T>: Sendable {
 // A retry's delay after an attempt with an outcome, where it says one.
 @immutable
 final class DelayRule<T>: Sendable {
-    let rule: (Int, Outcome<T, any Error>) -> Duration?
+    let rule: @Sendable (Int, Outcome<T, any Error>) -> Duration?
 
     init(_ rule: @escaping @Sendable (Int, Outcome<T, any Error>) -> Duration?) {
         self.rule = rule
@@ -187,7 +201,7 @@ final class DelayRule<T>: Sendable {
 // Numbers in 0..<1, for jitter and chaos.
 @immutable
 final class RandomSource: Sendable {
-    let next: () -> F64
+    let next: @Sendable () -> F64
 
     init(_ next: @escaping @Sendable () -> F64) {
         self.next = next
@@ -197,7 +211,7 @@ final class RandomSource: Sendable {
 // What is done with a value let go.
 @immutable
 final class Discarder<T>: Sendable {
-    let discard: (T) -> Void
+    let discard: @Sendable (T) -> Void
 
     init(_ discard: @escaping @Sendable (T) -> Void) {
         self.discard = discard
@@ -217,8 +231,8 @@ async fn capture<T>(_ body: async () throws -> T) async -> Outcome<T, any Error>
 // one type, whatever clock the builder was given.
 @immutable
 final class ElapsedClock: Clock {
-    let elapsed: () -> Duration
-    let sleeper: async (Duration) throws -> ()
+    let elapsed: @Sendable () -> Duration
+    let sleeper: @Sendable async (Duration) throws -> ()
 
     init<C: Clock>(_ clock: C) {
         let start = clock.now()

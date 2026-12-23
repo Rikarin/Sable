@@ -14,13 +14,13 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import common
 
-CURVES = {"secp256r1", "secp384r1", "secp521r1", "P-256", "P-384", "P-521"}
-NAMES = {"P-256": "secp256r1", "P-384": "secp384r1", "P-521": "secp521r1"}
+CURVES = {"secp256r1", "secp384r1", "secp521r1", "P-256", "P-384", "P-521", "P-256K", "secp256k1", "brainpoolP256r1", "brainpoolP384r1", "brainpoolP512r1"}
+NAMES = {"P-256": "secp256r1", "P-256K": "secp256k1", "P-384": "secp384r1", "P-521": "secp521r1"}
 HASHES = {"SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-384", "SHA3-512"}
 
 # What the library has nothing for; the symmetric ones are crypto/run.py's.
 OTHERS = {
-    "DsaVerify": "DSA", "DsaP1363Verify": "DSA", "EcdsaBitcoinVerify": "secp256k1", "JsonWebSignature": "JWS, of which the library has only JWK", "JsonWebKey": "JWK sets and JWS",
+    "DsaVerify": "DSA", "DsaP1363Verify": "DSA", "EcdsaBitcoinVerify": "Bitcoin's rule that s is the lower of the two", "JsonWebSignature": "JWS, of which the library has only JWK", "JsonWebKey": "JWK sets and JWS",
     "JsonWebCrypto": "JWS and JWE", "JsonWebEncryption": "JWE", "HpkeTest": "HPKE", "HpkeEncapTest": "HPKE", "HpkeSequenceTest": "HPKE",
     "EddsaToXdh": "Ed25519 keys made X25519 ones", "EcCurveTest": "curves by their parameters",
     "BlsSigVerify": "BLS", "BlsHashToG2": "BLS", "BlsAggregateVerify": "BLS", "RistrettoScalarTest": "Ristretto",
@@ -33,6 +33,9 @@ asked = []
 
 
 def word(value):
+    # The name a draft had for the curve RFC 8812 registers as secp256k1.
+    if isinstance(value, dict) and value.get("crv") == "P-256K":
+        value = {**value, "crv": "secp256k1"}
     if isinstance(value, (dict, list)):
         value = json.dumps(value)
     return value.encode().hex() or "-"

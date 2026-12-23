@@ -1,0 +1,107 @@
+module Main
+
+// What a build says of each look into its caches (BuildSteps.looked): what
+// it found kept, and of what it did not, which field of the key changed
+// since the entry it would have used was made (#1416). The shared cache's
+// entries say themselves what they are keyed by ('entry.txt'); beside a
+// workspace's own units, whose objects are named by a hash alone, the fields
+// each was compiled with last are kept in 'target/<profile>/cache/keys/'.
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.IO
+import Sable.Text
+
+extension IncrementalBuild {
+    /// The settings of a build, a field each: 'settingsKey' taken apart.
+    static fn settingFields(_ settingsKey: String) -> KeyFields {
+        var fields = KeyFields()
+        for (i, part) in settingsKey.split("|", omittingEmpty: false).enumerated() {
+            if i == 1 {
+                fields.add("compiler", "\(part)")
+            } else if i == 2 {
+                fields.add("profile", "\(part)")
+            } else if let (name, value) = part.splitOnce("=") {
+                fields.add("setting", name: "\(name)", "\(value)")
+            } else {
+                // One of the native build's, or the cache's format.
+                fields.add("setting", name: "#\(i)", "\(part)")
+            }
+        }
+
+        return fields
+    }
+
+    /// Where the fields a unit, or a program, was built with last are kept.
+    static fn fieldsPath(_ cacheDirectory: String, _ name: String) -> String {
+        return Path.join(Path.join(cacheDirectory, "keys"), IncrementalBuild.sanitise(name) + ".txt")
+    }
+
+    static fn writeFields(_ path: String, _ key: String, _ fields: KeyFields) {
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        _ = try? File.write(path, "\(key)\n\(fields.text)")
+    }
+
+    /// The look for something of the program's own under 'key', which was
+    /// not there: compared with what was built last under the name.
+    static fn missed(_ packageName: String, _ unit: String, _ described: String, _ path: String, _ key: String, _ fields: KeyFields, reason: String? = none) -> CacheLookup {
+        var lookup = CacheLookup(packageName: packageName, unit: unit, described: described, hit: false, key: key)
+        guard let text = try? File.read(path), let (before, rest) = text.splitOnce("\n") else {
+            return lookup
+        }
+
+        lookup.against = "\(before)"
+        lookup.changed = fields.changes(from: .parse("\(rest)"))
+        lookup.reason = reason ?? (lookup.changed.isEmpty ? "what it made is no longer there" : none)
+        return lookup
+    }
+
+    /// The look for an entry of the shared cache.
+    static fn look(_ cache: BuildCache, _ key: CacheKey, _ hit: Bool, unit: String, profile: String) -> CacheLookup {
+        let described = "\(key.packageName) \(key.version) \(key.kind) \(profile)".trimmed()
+        var lookup = CacheLookup(packageName: key.packageName, unit: unit, described: described, hit: hit, key: key.hash)
+        if !hit, let (directory, changes) = cache.nearest(key) {
+            lookup.against = Path.fileName(directory)
+            lookup.changed = changes
+        }
+
+        return lookup
+    }
+
+    /// Each unit's look, said once it is known which are compiled again.
+    static fn sayLooked(_ own: BuildUnit[], _ standard: BuildUnit, _ cacheDirectory: String, _ cache: BuildCache, _ profile: String) {
+        let steps = BuildSteps.current
+        if !steps.isShown {
+            return
+        }
+
+        for unit in [[standard], own].flatMap({ $0 }) {
+            if let entry = unit.entry {
+                steps.looked(IncrementalBuild.look(cache, entry, unit.cached, unit: unit.name, profile: profile))
+                continue
+            }
+
+            let described = "\(unit.name) \(profile)"
+            if unit.cached {
+                steps.looked(CacheLookup(packageName: unit.packageName, unit: unit.name, described: described, hit: true, key: unit.key))
+            } else {
+                steps.looked(IncrementalBuild.missed(unit.packageName, unit.name, described, IncrementalBuild.fieldsPath(cacheDirectory, unit.name), unit.key, unit.fields, reason: unit.missed))
+            }
+        }
+    }
+
+    /// Has the shared cache tell of what else is looked for in it: the
+    /// runtime, dependencies' interfaces. A library's unit is told of with
+    /// the program's (sayLooked).
+    static fn tellOfCache(_ profile: String) {
+        if !BuildSteps.current.isShown {
+            return
+        }
+
+        BuildCache.looked = { cache, key, hit in
+            if key.kind != "library" {
+                BuildSteps.current.looked(IncrementalBuild.look(cache, key, hit, unit: "", profile: profile))
+            }
+        }
+    }
+}

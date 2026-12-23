@@ -50,7 +50,7 @@ fn aTransientAnswerIsRetriedWithTheBodySentAgain() async {
     fake.respond(.ok, text: "done")
     let client = HttpClient(ResilienceHandler(fake, pipeline: retrying(clock)))
     let response = Task.spawn {
-        let got = try! await client.post("https://example.com/", body: HttpBody(text: "payload"))
+        let got = try! await client.put("https://example.com/", body: HttpBody(text: "payload"))
         return try! await got.body.text()
     }
 
@@ -61,6 +61,67 @@ fn aTransientAnswerIsRetriedWithTheBodySentAgain() async {
     for request in requests {
         assertEqual(try! await request.body!.text(), "payload")
     }
+}
+
+// A pipeline that hedges and retries, and counts what it lets go.
+fn hedging(_ clock: TestClock<Instant>) -> ResiliencePipeline<HttpResponse> {
+    return ResiliencePipelineBuilder<HttpResponse>(clock: clock)
+        .addTimeout(.seconds(5))
+        .addRetry(RetryOptions(maxRetryAttempts: 2, delay: .zero, shouldHandle: ResiliencePipeline<HttpResponse>.isTransient))
+        .addHedging(HedgingOptions(maxHedgedAttempts: 1, delay: .zero, shouldHandle: ResiliencePipeline<HttpResponse>.isTransient))
+        .build()
+}
+
+// RFC 9110 §9.2.2: what may have been done is not asked for again.
+@test
+fn aPostGoesThroughThePipelineOnce() async throws {
+    var asked = HttpHeaders()
+    asked["Retry-After"] = "0"
+    let body = "an order"
+    for pipeline in [hedging(TestClock()), .standardHttp(clock: TestClock())] {
+        let fake = FakeHttpHandler()
+        fake.respond(.serviceUnavailable, headers: asked, always: true)
+        let client = HttpClient(ResilienceHandler(fake, pipeline: pipeline), timeout: none)
+        expect((try await client.post("https://example.com/orders", body: HttpBody(text: body))).status == .serviceUnavailable)
+        expect(fake.requests.count == 1)
+        let failing = FakeHttpHandler()
+        failing.fail(with: .Io(.TimedOut), always: true)
+        await expectThrows(HttpError.self) {
+            _ = try await HttpClient(ResilienceHandler(failing, pipeline: pipeline), timeout: none).post("https://example.com/orders", body: HttpBody(text: body))
+        }
+
+        expect(failing.requests.count == 1)
+        // Marked as safe to send twice, by its key or by who made the handler.
+        var headers = HttpHeaders()
+        headers["Idempotency-Key"] = "\"k1\""
+        _ = try await client.post("https://example.com/orders", body: HttpBody(text: body), headers: headers)
+        expect(fake.requests.count > 2)
+    }
+
+    let any = FakeHttpHandler()
+    any.respond(.serviceUnavailable, headers: asked, always: true)
+    let willing = ResilienceHandler(any, pipeline: .standardHttp(clock: TestClock()), repeats: { _ in true })
+    _ = try await HttpClient(willing, timeout: none).post("https://example.com/orders", body: HttpBody(text: body))
+    expect(any.requests.count == 4)
+}
+
+// The pipeline's timeout holds for what is sent once too.
+@test
+fn aPostKeepsToThePipelinesTimeout() async throws {
+    let clock = TestClock()
+    let handler = ResilienceHandler(GatedHandler(Channel(), FakeHttpHandler()), pipeline: hedging(clock))
+    let waiting = Task.spawn {
+        do {
+            _ = try await handler.send(HttpRequest(.post, try! Url.parse("https://example.com/")))
+            return "answered"
+        } catch {
+            return error.description()
+        }
+    }
+
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(5))
+    expect(await waiting.value == HttpError.Timeout(.seconds(5)).description())
 }
 
 @test
@@ -170,6 +231,11 @@ fn retryAfterIsReadInSecondsOrAsADate() {
     expect(ResiliencePipeline<HttpResponse>.retryAfter(0, .Ok(busy)) == none)
     busy.headers["Retry-After"] = " 12 "
     assertEqual(ResiliencePipeline.retryAfter(0, .Ok(busy)), .seconds(12))
+    // More than a Duration holds is a long wait (#1488).
+    busy.headers["Retry-After"] = "99999999999"
+    assertEqual(ResiliencePipeline.retryAfter(0, .Ok(busy)), .seconds(2147483648))
+    busy.headers["Retry-After"] = "Fri, 31 Dec 9999 23:59:59 GMT"
+    assertEqual(ResiliencePipeline.retryAfter(0, .Ok(busy)), .seconds(2147483648))
     busy.headers["Retry-After"] = "-3"
     expect(ResiliencePipeline<HttpResponse>.retryAfter(0, .Ok(busy)) == none)
     busy.headers["Retry-After"] = "soon"

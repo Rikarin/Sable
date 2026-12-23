@@ -6,6 +6,7 @@ module VolumeTests
 // all that is close. Ports of the Vixen engine's, and what they leave out.
 
 import Sable.Collections
+import Sable.Math
 import Sable.Math.Geometry
 import Sable.Serialize.Json
 import Sable.Testing
@@ -39,6 +40,22 @@ fn aPlaneThroughThreePointsFacesTheirWinding() {
     let line = Plane(through: .zero, .one, Vector3.one * 2)
     assertEqual(line.normal, .zero)
     assertEqual(line.normalized(), line)
+}
+
+// A ray and a plane of a scene of any size (#1635).
+@test(arguments: [1e-40, 1e-20, 1e-7, 1, 1e19, 1e37])
+fn aRayAndAPlaneHaveTheDirectionOfAVectorOfAnyLength(_ scale: F32) {
+    let ray = Ray(.zero, Vector3(scale, 0, 0))
+    expect(ray.direction.nearEqual(.unitX), "\(ray)")
+    let plane = Plane(point: Vector3(0, 2, 0), normal: Vector3(0, scale, 0))
+    expect(plane.nearEqual(Plane(.up, -2)), "\(plane)")
+    let unit = Plane(Vector3(0, scale, 0), -2 * scale).normalized()
+    expect(unit.nearEqual(Plane(.up, -2), tolerance: 0.00001), "\(unit)")
+    for far in [Plane(Vector3(0, 1e-30, 0), 1e10), Plane(Vector3(0, 1e-14, 0), 1e30)] {
+        assertEqual(far.normalized(), far)
+    }
+
+    expect(Plane(Vector3(0, F32.infinity, 0), 1).normalized().normal.isNaN)
 }
 
 @test
@@ -307,4 +324,189 @@ fn volumesAreWrittenAsTheirFields() {
     assertEqual(box.debugDescription(), "BoundingBox(Vector3(-2.0, -2.0, -2.0), Vector3(2.0, 2.0, 2.0))")
     assertEqual(sphere.debugDescription(), "BoundingSphere(Vector3(1.0, 1.0, 1.0), 2.0)")
     expect(frustum.debugDescription().starts(with: "BoundingFrustum(near: Plane("))
+}
+
+// ---- Of any scale -----------------------------------------------------------
+
+// A place and a size: numbers from -1 to 1; and how large both are: a power
+// of ten.
+let unitNumbers: Gen<F32> = Gen.float(in: -1.0...1.0).map { F32($0) }
+let unitVectors: Gen<Vector3> = unitNumbers.array(count: 3...3).map { Vector3($0[0], $0[1], $0[2]) }
+let scales: Gen<F32> = Gen.float(in: -4.0...4.0).map { F32(F64.pow(10, $0)) }
+
+@test
+fn aSphereContainsTheBoxItWasMadeOf() {
+    forAll(unitVectors, unitVectors, scales, cases: 1000) { (a, b, scale) in
+        // Far from the origin for its size, as well as about it.
+        for place in [.zero, a * (scale * 1000)] {
+            let box = BoundingBox(a.min(b) * scale + place, a.max(b) * scale + place)
+            let sphere = BoundingSphere(containing: box)
+            expect(sphere.contains(box) == .Contains)
+            expect(sphere.radius <= box.extent.length * 1.0001 + place.length * 0.000001)
+        }
+    }
+}
+
+@test
+fn mergedSpheresContainBoth() {
+    forAll(unitVectors, unitVectors, scales.zip(scales), cases: 1000) { (a, b, large) in
+        let (scale, other) = large
+        let one = BoundingSphere(a * scale, (b.x * scale).abs())
+        let two = BoundingSphere(b * other, (a.y * other).abs())
+        for both in [one.merged(with: two), two.merged(with: one)] {
+            expect(both.contains(one) == .Contains)
+            expect(both.contains(two) == .Contains)
+            let smallest = ((one.center.distance(to: two.center) + one.radius + two.radius) / 2).maximum(one.radius).maximum(two.radius)
+            expect(both.radius <= smallest * 1.00001)
+        }
+    }
+}
+
+@test
+fn noRayMeetsAnEmptyBox() {
+    let empties = [.empty, BoundingBox(Vector3(5, 5, 5), Vector3(3, 3, 3)), BoundingBox(Vector3(-1, 1, -1), Vector3(1, -1, 1))]
+    for box in empties {
+        expect(box.isEmpty)
+        for direction in [Vector3(1, 1, 1), Vector3(-1, -1, -1), .unitX, .unitY, -Vector3.unitY, .unitZ, Vector3(0, 1, 1), Vector3(0.3, -0.2, 0.9)] {
+            for origin in [.zero, Vector3(4, 4, 4), Vector3(-9, 0, 0)] {
+                assertEqual(Ray(origin, direction).intersection(with: box), none)
+            }
+        }
+    }
+
+    // One of no thickness is not empty.
+    assertEqual(Ray(.zero, .unitX).intersection(with: BoundingBox(Vector3(3, -1, -1), Vector3(3, 1, 1))), 3)
+}
+
+@test
+fn aTriangleOfAnySizeIsMetAndHasAPlane() {
+    forAll(unitVectors, scales) { (turned, scale) in
+        let turn = Quaternion(axis: Vector3(1, 2, 3), angle: turned.x * 3)
+        let a = turn.transform(Vector3(0, 0, 0))
+        let b = turn.transform(Vector3(scale, 0, 0))
+        let c = turn.transform(Vector3(0, scale, 0))
+        let normal = turn.transform(.unitZ)
+        // Inside it, from its front at once its size and a hundred times.
+        let inside = (b + c) * 0.25
+        for away in [scale, scale * 100] {
+            for side in [normal, -normal] {
+                let hit = Ray(inside + side * away, -side).intersection(withTriangle: a, b, c)
+                expect(hit != none && (hit! - away).abs() <= away * 0.0001)
+            }
+
+            // Past its longest edge, and along its plane.
+            expect(Ray((b + c) * 0.6 + normal * away, -normal).intersection(withTriangle: a, b, c) == none)
+        }
+
+        let plane = Plane(through: a, b, c)
+        expect(plane.normal.nearEqual(normal, tolerance: 0.0001) && plane.d.abs() <= scale * 0.0001)
+        // A line's points have none, at any scale.
+        expect(Plane(through: a, inside, inside * 2).normal == .zero)
+        expect(Ray(inside + normal, -normal).intersection(withTriangle: a, inside, inside * 2) == none)
+    }
+
+    // A sliver, a ten-thousandth as wide as it is long, is a triangle too;
+    // and an edge on ray meets none.
+    for scale in [F32(0.0001), 1, 10000] {
+        let long = Vector3(scale, 0, 0)
+        let short = Vector3(0, scale * 0.0001, 0)
+        assertEqual(Plane(through: .zero, long, short).normal, .unitZ)
+        expect(Ray(Vector3(scale * 0.25, scale * 0.00002, scale), -Vector3.unitZ).intersection(withTriangle: .zero, long, short) != none)
+        assertEqual(Ray(Vector3(-scale, 0, 0), .unitX).intersection(withTriangle: .zero, long, Vector3(0, scale, 0)), none)
+    }
+
+    assertEqual(Plane(through: .one, .one, .one).normal, .zero)
+}
+
+@test
+fn aSmallSphereFarAwayIsMetOnlyWhereItIs() {
+    for distance in [F32(10), 1000, 3000, 10000, 100000] {
+        let ray = Ray(.zero, .unitX)
+        assertEqual(ray.intersection(with: BoundingSphere(Vector3(distance, 0.2, 0), 0.1)), none)
+        let hit = ray.intersection(with: BoundingSphere(Vector3(distance, 0.05, 0), 0.1))
+        // Its near side is the square root of 0.01 - 0.0025 before its middle.
+        expect(hit != none && (hit! - (distance - 0.0866025)).abs() <= distance * 0.0000001)
+    }
+
+    // Whatever way it goes and however large all of it is.
+    forAll(unitVectors, unitVectors, scales) { (way, across, scale) in
+        let forward = way.normalized()
+        let aside = forward.cross(across).normalized()
+        if forward == .zero || aside == .zero {
+            return
+        }
+
+        let ray = Ray(.zero, forward)
+        let center = forward * (1000 * scale)
+        expect(ray.intersection(with: BoundingSphere(center + aside * (0.002 * scale), 0.001 * scale)) == none)
+        expect(ray.intersection(with: BoundingSphere(center + aside * (0.0005 * scale), 0.001 * scale)) != none)
+    }
+}
+
+@test
+fn aTurnOfAnySizeIsTheOneAskedFor() {
+    // A thousand thousandths of a radian are one.
+    for (step, count) in [(0.001, 1000), (0.0001, 10000), (0.002, 500)] as (F64, Int)[] {
+        var all = Quaternion.identity
+        var last = Vector3.unitX
+        for i in 1...count {
+            let angle = F64(i) * step
+            let next = Vector3(F32(F64.cos(angle)), F32(F64.sin(angle)), 0)
+            all = all * Quaternion(from: last, to: next)
+            last = next
+        }
+
+        let turned = all.normalized().transform(.unitX)
+        expect(turned.nearEqual(last, tolerance: 0.001), "\(step): \(turned)")
+    }
+
+    // From the smallest up to half a turn, each takes the one to the other.
+    forAll(unitVectors, unitVectors, Gen.float(in: -7.0...0.0), cases: 500) { (way, across, power) in
+        let from = way.normalized()
+        let aside = from.cross(across).normalized()
+        if from == .zero || aside == .zero {
+            return
+        }
+
+        let small = F64.pow(10, power) * F64.pi
+        for angle in [small, F64.pi - small] {
+            let to = from * F32(F64.cos(angle)) + aside * F32(F64.sin(angle))
+            let turn = Quaternion(from: from * 3, to: to * 5)
+            expect(turn.transform(from).nearEqual(to, tolerance: 0.000002), "\(angle)")
+            expect(nearEqual(turn.length, 1))
+        }
+    }
+
+    assertEqual(Quaternion(from: .unitX, to: .unitX), .identity)
+    assertEqual(Quaternion(from: .zero, to: .unitX), .identity)
+    assertEqual(Quaternion(from: .unitX, to: .zero), .identity)
+    for axis in [.unitX, .unitY, .unitZ, Vector3(0.99999, 0.004, 0).normalized()] {
+        expect(Quaternion(from: axis, to: -axis).transform(axis).nearEqual(-axis))
+    }
+}
+
+// Triangles whose edges' products are not in F32's range, and long and short
+// edges together (#1642).
+@test(arguments: [(1e-37, 1e-37), (1e-24, 1e-24), (1e-20, 1e-20), (1e-16, 1e-14), (1e-15, 1e-15), (1e-9, 1e-9), (1, 1), (1e-20, 1e20), (1e15, 1e15), (1e18, 1e18), (1e19, 1e19), (1e30, 1e30)])
+fn aTriangleOfAnySizeHasAPlaneAndIsMet(one: F32, other: F32) {
+    let a = Vector3(0, 0, 0)
+    let b = Vector3(one, 0, 0)
+    let c = Vector3(0, other, 0)
+    let plane = Plane(through: a, b, c)
+    assertEqual(plane.normal, .unitZ)
+    assertEqual(plane.d, 0)
+    assertEqual(Plane(through: a, c, b).normal, -Vector3.unitZ)
+
+    let above = Vector3(one * 0.25, other * 0.25, 5)
+    expect(nearEqual(Ray(above, -Vector3.unitZ).intersection(withTriangle: a, b, c) ?? -1, 5))
+    expect(Ray(above, .unitZ).intersection(withTriangle: a, b, c) == none)
+    expect(nearEqual(Ray(above - Vector3.unitZ * 10, .unitZ).intersection(withTriangle: a, b, c) ?? -1, 5))
+    expect(Ray(Vector3(one * 0.75, other * 0.75, 5), -Vector3.unitZ).intersection(withTriangle: a, b, c) == none)
+    expect(Ray(Vector3(one * -0.25, other * 0.25, 5), -Vector3.unitZ).intersection(withTriangle: a, b, c) == none)
+    expect(Ray(Vector3(one * 0.25, other * -0.25, 5), -Vector3.unitZ).intersection(withTriangle: a, b, c) == none)
+    // Edge on, and of no area.
+    expect(Ray(Vector3(-1, 0, 0), .unitX).intersection(withTriangle: a, b, c) == none)
+    expect(Ray(above, -Vector3.unitZ).intersection(withTriangle: a, b, b * 2) == none)
+    assertEqual(Plane(through: a, b, b * 2).normal, .zero)
+    assertEqual(Plane(through: a, b, a).normal, .zero)
 }

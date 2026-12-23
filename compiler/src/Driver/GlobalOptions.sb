@@ -22,15 +22,23 @@ enum Verbosity {
     Quiet
     Normal
 
-    /// '-v': also the commands it runs (clang, the linker).
+    /// '-v': also what a build is doing, step by step (BuildSteps), and the
+    /// commands it runs (clang, the linker).
     Verbose
 }
 
 /// The options of this process.
 struct GlobalOptions {
     var verbosity: Verbosity = .Normal
+
+    /// '-vv': each file and each function's body too, as a build comes to it.
+    var isDetailed: Bool = false
     var color: String = "auto"
     var messageFormat: String = "human"
+
+    /// Its JSON objects are its answer alone, with none of its progress:
+    /// 'sable check --json' (#1236), as an agent reads it.
+    var answersOnly: Bool = false
 
     /// '-j N': at most this many jobs at once; none for one a core.
     var jobs: Int? = none
@@ -39,7 +47,16 @@ struct GlobalOptions {
     var offline: Bool = false
 
     /// The options of this process, as 'read' found them.
-    static var current = GlobalOptions()
+    static let currentKept: Mutex<GlobalOptions> = Mutex(GlobalOptions())
+
+    static var current: GlobalOptions {
+        get {
+            return currentKept.withLock { $0 }
+        }
+        set {
+            currentKept.withLock { $0 = newValue }
+        }
+    }
 
     /// The parser with the options every command takes, which its
     /// subcommands take too, before or after their names.
@@ -60,6 +77,7 @@ struct GlobalOptions {
         var options = GlobalOptions()
         if parsed.flag("verbose") {
             options.verbosity = .Verbose
+            options.isDetailed = parsed.count("verbose") > 1
         } else if parsed.flag("quiet") {
             options.verbosity = .Quiet
         }
@@ -79,6 +97,11 @@ struct GlobalOptions {
             }
 
             options.messageFormat = format
+        }
+
+        if parsed.flag("json") && parsed.command.count > 1 && parsed.command[1] == "check" {
+            options.messageFormat = "json"
+            options.answersOnly = true
         }
 
         if let text = parsed.value("jobs") {
@@ -136,6 +159,8 @@ struct GlobalOptions {
         if options.verbosity == .Verbose {
             NativeBuild.commandLog = { Lines.error($0) }
         }
+
+        NativeBuild.noteLog = options.verbosity == .Quiet ? none : { Lines.error($0) }
     }
 
     /// What the options change about the output, as Program.cs sets it up
@@ -152,6 +177,7 @@ struct GlobalOptions {
 
     /// What the writers hold back, written: the output's, then the errors'.
     static fn finish() {
+        BuildSteps.current.finish()
         Lines.output.withLock({ held in
             held?.flush()
             held = none

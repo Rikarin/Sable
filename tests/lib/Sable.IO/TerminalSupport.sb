@@ -11,8 +11,26 @@ import Sable.Text
 import Sable.Time
 
 /// Whether a test that needs a terminal cannot have one here: a
-/// pseudoterminal the runtime can make, and a process to run it in.
+/// pseudoterminal the runtime can make that has a file, whose mode this
+/// process can ask, and a process to run it in. Windows' has none.
 public fn noTerminal() -> Bool {
+    if Runtime.executablePath().isEmpty {
+        return true
+    }
+
+    let pty = Runtime.ptyOpen()
+    if pty == 0 {
+        return true
+    }
+
+    let isFile = !Runtime.ptyName(pty).isEmpty
+    _ = Runtime.ptyCall(pty, 0, 0)
+    return !isFile
+}
+
+/// Whether the runtime has no pseudoterminal to start a process in, with a
+/// file or without, as Windows' is.
+public fn noPseudoterminal() -> Bool {
     if Runtime.executablePath().isEmpty {
         return true
     }
@@ -27,14 +45,13 @@ public fn noTerminal() -> Bool {
 }
 
 /// Whether this process is a test run again under a terminal: its streams
-/// made the terminal's, now, if so.
+/// made the terminal's, now, if it was not started in it.
 public fn isUnderTerminal() -> Bool {
     guard let name = Runtime.environment("SABLE_TEST_TERMINAL") else {
         return false
     }
 
-    let controlling = Runtime.environment("SABLE_TEST_CONTROLLING") == "1"
-    if !Runtime.ptyAttach(name, controlling) {
+    if name != "its own" && !Runtime.ptyAttach(name, false) {
         fatalError("the test could not be put under the terminal \(name)")
     }
 
@@ -144,8 +161,9 @@ public final class TerminalRun {
 }
 
 /// The test of the name run again, alone, under a pseudoterminal of 80
-/// columns and 24 rows, with the variables; the terminal its own, to signal
-/// it as Ctrl+C does, if 'controlling'.
+/// columns and 24 rows, with the variables; started in it, the terminal its
+/// own, to signal it as Ctrl+C does, if 'controlling'. Otherwise it is of this
+/// process's session, as a shell's job is, so that it can be stopped.
 public fn runUnderTerminal(_ test: String, controlling: Bool = false, environment: [String: String] = [:]) throws -> TerminalRun {
     let pty = Runtime.ptyOpen()
     if pty == 0 {
@@ -154,15 +172,12 @@ public fn runUnderTerminal(_ test: String, controlling: Bool = false, environmen
 
     _ = Runtime.ptyCall(pty, 3, (80 << 32) | 24)
     var command = Command(Runtime.executablePath()).arguments(["--run-test", test])
-        .environment("SABLE_TEST_TERMINAL", Runtime.ptyName(pty))
-        .environment("SABLE_TEST_CONTROLLING", controlling ? "1" : "0")
+        .environment("SABLE_TEST_TERMINAL", controlling ? "its own" : Runtime.ptyName(pty))
         .environment("TERM", "xterm-256color")
         .removeEnvironment("NO_COLOR")
         .removeEnvironment("CLICOLOR_FORCE")
         .removeEnvironment("COLORTERM")
-        .stdin(.Null)
-        .stdout(.Null)
-        .stderr(.Null)
+    command = controlling ? command.terminal(Runtime.ptyCall(pty, 5, 0)) : command.stdin(.Null).stdout(.Null).stderr(.Null)
     for (name, value) in environment {
         command = command.environment(name, value)
     }

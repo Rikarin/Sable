@@ -8,6 +8,7 @@ module Compiler.CodeGen
 // (tools/llvm/release.txt pins it).
 
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Interop
 import Sable.IO
 import Sable.Process
@@ -42,31 +43,16 @@ public struct LlvmLibrary {
 
     /// Where the library is looked for, in order: the file SABLE_LLVM_LIBRARY
     /// names, where it is set; beside the running compiler (a release's
-    /// layout), the link it was started by followed; and the pinned build's
-    /// directory under 'home' ($SABLE_HOME), where 'bootstrap.py fetch-llvm'
-    /// puts it for a compiler built from compiler/. A compiler started by
-    /// its bare name was found on PATH, and is looked for there the same way
-    /// ('onPath'), as its 'executable' is then only that name.
-    public static fn candidates(_ setting: String?, beside started: String, home: String, onPath: (String) -> String? = { DeviceRun.onPath($0) }) -> String[] {
+    /// layout), whose 'executable' is its file, however it was started; and
+    /// the pinned build's directory under 'home' ($SABLE_HOME), where
+    /// 'bootstrap.py fetch-llvm' puts it for a compiler built from compiler/.
+    public static fn candidates(_ setting: String?, beside executable: String, home: String) -> String[] {
         if let said = setting, !said.isEmpty {
             return [said]
         }
 
-        var executable = started
-        if !started.isEmpty, !started.contains("/"), !started.contains("\\"), let found = onPath(started) {
-            executable = found
-        }
-
         var found: String[] = []
-        var directory = executable.isEmpty ? "." : Path.directory(executable)
-        #if !os(windows)
-        // A link to a release's 'sable' (Homebrew's, a package's) is
-        // followed to the directory the library is in.
-        if !executable.isEmpty, let real = try? FilePath(executable).canonical() {
-            directory = Path.directory("\(real)")
-        }
-        #endif
-
+        let directory = executable.isEmpty ? "." : Path.directory(executable)
         found.append(Path.join(directory, LlvmLibrary.fileName))
         found.append(Path.join(Path.join(Path.join(home, "llvm"), LlvmLibrary.pinned), LlvmLibrary.fileName))
         return found
@@ -120,8 +106,12 @@ public struct LlvmLibrary {
     }
 
     /// The library, loaded once a process, and what was wrong where it is
-    /// not there or not the one it should be.
-    static let loaded: (api: LlvmApi?, problem: String?) = LlvmLibrary.load(LlvmLibrary.chosenPath)
+    /// not there or not the one it should be. Every thread is given the
+    /// same: it is only read, and what it holds are C's functions, which hold
+    /// nothing.
+    static let held: Mutex<(api: LlvmApi?, problem: String?)> = Mutex(LlvmLibrary.load(LlvmLibrary.chosenPath))
+
+    static var loaded: (api: LlvmApi?, problem: String?) => LlvmLibrary.held.withLock { $0 }
 
     /// What the library is, as a key of what is compiled through it says
     /// it: LLVM's version, and whether it has the shim's second target
@@ -192,6 +182,7 @@ final class LlvmApi {
     let setSourceFileName: (LlvmRef, RawPtr<CChar>, U64) -> ()
     let printModuleToString: (LlvmRef) -> RawPtr<CChar>
     let disposeMessage: (RawPtr<CChar>) -> ()
+    let shutdown: () -> ()
     let verifyModule: (LlvmRef, CInt, RawPtr<RawPtr<CChar>>) -> CInt
     let createBuilderInContext: (LlvmRef) -> LlvmRef
     let disposeBuilder: (LlvmRef) -> ()
@@ -363,6 +354,7 @@ final class LlvmApi {
     let getFirstUse: (LlvmRef) -> LlvmRef
     let getNextUse: (LlvmRef) -> LlvmRef
     let getUser: (LlvmRef) -> LlvmRef
+    let getInstructionParent: (LlvmRef) -> LlvmRef
     let getOperand: (LlvmRef, CUnsignedInt) -> LlvmRef
     let setOperand: (LlvmRef, CUnsignedInt, LlvmRef) -> ()
     let getNumOperands: (LlvmRef) -> CInt
@@ -390,6 +382,7 @@ final class LlvmApi {
     let isNull: (LlvmRef) -> CInt
     let constIntGetZExtValue: (LlvmRef) -> U64
     let getComdat: (LlvmRef) -> LlvmRef
+    let getEnumAttributeAtIndex: (LlvmRef, CUnsignedInt, CUnsignedInt) -> LlvmRef
     let getStringAttributeAtIndex: (LlvmRef, CUnsignedInt, RawPtr<CChar>, CUnsignedInt) -> LlvmRef
     let removeStringAttributeAtIndex: (LlvmRef, CUnsignedInt, RawPtr<CChar>, CUnsignedInt) -> ()
     let getStringAttributeValue: (LlvmRef, RawPtr<CUnsignedInt>) -> RawPtr<CChar>
@@ -474,6 +467,10 @@ final class LlvmApi {
     let getMdNodeNumOperands: (LlvmRef) -> CUnsignedInt
     let getMdNodeOperands: (LlvmRef, RawPtr<LlvmRef>) -> ()
 
+    // LLVM's fatal errors, said with the function (LlvmFatal).
+    let installFatalErrorHandler: (CFunction<(RawPtr<CChar>) -> ()>) -> ()
+    let cloneModule: (LlvmRef) -> LlvmRef
+
     /// The shim's machine with what clang sets that the first has no
     /// parameter for (UseInitArray, EmitAddrsig, the debugger's tuning,
     /// CodeView's object name), where the library has it: none in
@@ -497,6 +494,7 @@ final class LlvmApi {
             setSourceFileName = try opened.function("LLVMSetSourceFileName")
             printModuleToString = try opened.function("LLVMPrintModuleToString")
             disposeMessage = try opened.function("LLVMDisposeMessage")
+            shutdown = try opened.function("LLVMShutdown")
             verifyModule = try opened.function("LLVMVerifyModule")
             createBuilderInContext = try opened.function("LLVMCreateBuilderInContext")
             disposeBuilder = try opened.function("LLVMDisposeBuilder")
@@ -654,6 +652,7 @@ final class LlvmApi {
             getFirstUse = try opened.function("LLVMGetFirstUse")
             getNextUse = try opened.function("LLVMGetNextUse")
             getUser = try opened.function("LLVMGetUser")
+            getInstructionParent = try opened.function("LLVMGetInstructionParent")
             getOperand = try opened.function("LLVMGetOperand")
             setOperand = try opened.function("LLVMSetOperand")
             getNumOperands = try opened.function("LLVMGetNumOperands")
@@ -679,6 +678,7 @@ final class LlvmApi {
             isNull = try opened.function("LLVMIsNull")
             constIntGetZExtValue = try opened.function("LLVMConstIntGetZExtValue")
             getComdat = try opened.function("LLVMGetComdat")
+            getEnumAttributeAtIndex = try opened.function("LLVMGetEnumAttributeAtIndex")
             getStringAttributeAtIndex = try opened.function("LLVMGetStringAttributeAtIndex")
             removeStringAttributeAtIndex = try opened.function("LLVMRemoveStringAttributeAtIndex")
             getStringAttributeValue = try opened.function("LLVMGetStringAttributeValue")
@@ -747,8 +747,10 @@ final class LlvmApi {
             getMetadata = try opened.function("LLVMGetMetadata")
             getMdNodeNumOperands = try opened.function("LLVMGetMDNodeNumOperands")
             getMdNodeOperands = try opened.function("LLVMGetMDNodeOperands")
-            sableTargetMachine2 = opened.symbol("SableLlvmTargetMachine2")
-            sableDIBuilderCreateTrampoline = opened.symbol("SableLlvmDIBuilderCreateTrampoline")
+            installFatalErrorHandler = try opened.function("LLVMInstallFatalErrorHandler")
+            cloneModule = try opened.function("LLVMCloneModule")
+            sableTargetMachine2 = try? opened.function("SableLlvmTargetMachine2")
+            sableDIBuilderCreateTrampoline = try? opened.function("SableLlvmDIBuilderCreateTrampoline")
         }
 
         // LLVM's own C library has the C API, and only sable-llvm the shim.

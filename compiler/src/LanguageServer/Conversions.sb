@@ -1,0 +1,781 @@
+module Main
+
+// The refactorings that write a thing the other way (#1201): a property as
+// a function and back, a closure as a local function and back, 'if let' as
+// 'guard let' and back, a chain of 'if's as a 'match' and back, a closure
+// after a call as its argument and back.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+extension LanguageServer {
+    // Properties and functions
+    // -----------------------------------------------------------------------
+
+    fn propertyToFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (_, symbol) = place.declared(), let field = symbol as? FieldSymbol, field.isComputed else {
+            return none
+        }
+
+        place.title = "Convert '\(field.name)' to a function"
+        if field.hasSetter {
+            throw place.no("'\(field.name)' can be set")
+        }
+
+        if field.isAsyncGetter {
+            throw place.no("the getter of '\(field.name)' is 'async'")
+        }
+
+        if place.offering {
+            return EditPlan()
+        }
+
+        let plan = EditPlan()
+        plan.names.insert(field.name)
+        for (owner, member) in try family(place.snapshot, place.analysis, field) {
+            guard let declaration = member.declarations.first, let document = owner.documentOf(declaration), let syntax = FieldDeclarationSyntax.cast(declaration), let keyword = syntax.letOrVarKeyword,
+                let type = syntax.declarator.typeAnnotation, let accessors = syntax.accessors, let each = member as? FieldSymbol, !each.hasSetter else {
+                throw place.no("'\(member.name)' in '\(member.containingSymbol?.name ?? "")' is no computed property that is only read")
+            }
+
+            let list = accessors.accessors.map { $0 }
+            guard list.count == 1, list[0].modifiers.isEmpty, list[0].attributes.isEmpty else {
+                throw place.no("the getter of '\(member.name)' has more to it than a body")
+            }
+
+            plan.change(document, keyword.span, "fn")
+            plan.change(document, TextSpan(from: syntax.declarator.pattern.node.span.end, to: type.type.node.span.start), "() -> ")
+            let rest = TextSpan(from: type.type.node.span.end, to: accessors.node.span.end)
+            if let body = list[0].expressionBody {
+                plan.change(document, rest, " => " + plan.copy(document, body.node.span))
+            } else if let body = list[0].body {
+                let from = LanguageServer.indentAt(document, body.node.span.start)
+                plan.change(document, rest, " " + plan.copy(document, body.node.span, from: from, to: LanguageServer.indentAt(document, syntax.node.span.start)))
+            } else {
+                plan.change(document, rest, "")
+            }
+
+            for use in try uses(place.snapshot, owner, member) {
+                if LanguageServer.isDeclaring(use) {
+                    continue
+                }
+
+                if use.token.parent.map({ LanguageServer.isIn($0, { KeyPathExpressionSyntax.cast($0) != none }) }) ?? false {
+                    throw place.no("a key path names it at \(use.source.place(use.token.parent!))")
+                }
+
+                plan.insert(use.source.document, use.source.inDocument(use.token.span.end), "()")
+            }
+        }
+
+        return plan
+    }
+
+    /// Whether a use is a declaration's own name.
+    static fn isDeclaring(_ use: CodeUse) -> Bool {
+        guard let symbol = use.source.model.getSymbolAt(use.token.span.start) else {
+            return false
+        }
+
+        return symbol.declarations.contains(where: { $0.root == use.source.tree.root && Symbol.nameTokenOf(symbol, $0)?.span == use.token.span })
+    }
+
+    /// Whether a function is declared in another's body.
+    static fn isLocal(_ declaration: SyntaxNode) -> Bool {
+        return declaration.parent.map({ LanguageServer.isIn($0, { BlockSyntax.cast($0) != none || LanguageServer.isClosure($0) || MatchCaseBlockSyntax.cast($0) != none }) }) ?? false
+    }
+
+    fn functionToProperty(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, symbol) = place.declared(), let function = symbol as? FunctionSymbol, FunctionDeclarationSyntax.cast(node) != none, function.parameters.isEmpty, !LanguageServer.isLocal(node) else {
+            return none
+        }
+
+        if LanguageServer.isVoid(function.returnType) {
+            return none
+        }
+
+        place.title = "Convert '\(function.name)' to a property"
+        if function.isAsync || function.thrownType != none {
+            throw place.no("'\(function.name)' is 'async' or throws")
+        }
+
+        if function.isMutating {
+            throw place.no("'\(function.name)' is 'mutating'")
+        }
+
+        if !function.typeParameters.isEmpty {
+            throw place.no("'\(function.name)' is generic")
+        }
+
+        if node.descendantNodes().contains(where: { YieldStatementSyntax.cast($0) != none }) {
+            throw place.no("'\(function.name)' is a generator")
+        }
+
+        if place.offering {
+            return EditPlan()
+        }
+
+        let plan = EditPlan()
+        plan.names.insert(function.name)
+        for (owner, member) in try family(place.snapshot, place.analysis, function) {
+            guard let declaration = member.declarations.first, let document = owner.documentOf(declaration), let syntax = FunctionDeclarationSyntax.cast(declaration), let returned = syntax.returnClause,
+                let each = member as? FunctionSymbol, syntax.explicitProtocol == none else {
+                throw place.no("'\(member.name)' in '\(member.containingSymbol?.name ?? "")' cannot be a property")
+            }
+
+            plan.change(document, syntax.fnKeyword.span, "var")
+            plan.change(document, TextSpan(from: syntax.identifier.span.end, to: returned.type.node.span.start), ": ")
+            if let body = syntax.body {
+                let own = LanguageServer.indentAt(document, syntax.node.span.start)
+                let margin = LanguageServer.spaces(own)
+                plan.change(document, body.node.span, "{\n\(margin)    get " + plan.copy(document, body.node.span, from: own, to: own + 4) + "\n\(margin)}")
+            } else if syntax.expressionBody == none {
+                plan.insert(document, returned.type.node.span.end, " { get }")
+            }
+
+            let (calls, others) = try calls(place.snapshot, owner, each)
+            if let other = others.first {
+                throw place.no("'\(function.name)' is used without being called at \(other.source.place(other.token.parent!))")
+            }
+
+            for call in calls {
+                guard let list = call.syntax.argumentList, call.syntax.trailingClosure == none, call.syntax.questionToken == none else {
+                    throw place.no("the call at \(call.source.place(call.syntax.node)) cannot be a property's use")
+                }
+
+                plan.change(call.source.document, call.source.inDocument(list.node.span), "")
+                if ExpressionStatementSyntax.cast(call.syntax.node.parent ?? list.node) != none {
+                    plan.insert(call.source.document, call.source.inDocument(call.syntax.node.span.start), "_ = ")
+                }
+            }
+        }
+
+        return plan
+    }
+
+    // Closures and local functions
+    // -----------------------------------------------------------------------
+
+    fn closureToFunction(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let statement = LanguageServer.localDeclarationAt(place.document, place.selection.start), statement.asyncKeyword == none, statement.usingKeyword == none,
+            let binding = BindingPatternSyntax.cast(statement.declarator.pattern.node), let value = statement.declarator.initializer?.value.node, LanguageServer.isClosure(value) else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Convert '\(binding.identifier.text)' to a local function"
+        if statement.letOrVarKeyword.kind == SableKind.VarKeyword.raw {
+            throw place.no("'\(binding.identifier.text)' is a 'var'")
+        }
+
+        if CaptureListSyntax.cast(value.childNodes.first(where: { CaptureListSyntax.cast($0) != none }) ?? value) != none {
+            throw place.no("the closure has a capture list")
+        }
+
+        guard let type = place.model.getTypeOf(value) as? FunctionTypeSymbol ?? place.model.getDeclaredTypeOf(value) as? FunctionTypeSymbol else {
+            throw place.no("the type of the closure is not known")
+        }
+
+        // Its parameters: named, or '$0' and on, which get names.
+        let plan = EditPlan()
+        var names: String[] = []
+        var body = ""
+        if let arrow = ClosureExpressionSyntax.cast(value) {
+            names = arrow.signature.parameters.map { plan.copy(document, $0.identifier.span) }
+            let block = BlockSyntax.cast(arrow.body)
+            body = (block == none ? "=> " : "") + plan.copy(document, arrow.body.span)
+        } else if let brace = BraceClosureExpressionSyntax.cast(value) {
+            if let header = brace.header {
+                names = header.parameters.map { plan.copy(document, $0.identifier.span) }
+            } else {
+                for i in 0..<type.parameterTypes.count {
+                    let base = type.parameterTypes.count == 1 ? "value" : ["first", "second", "third"].count > i ? ["first", "second", "third"][i] : "value\(i + 1)"
+                    let name = LanguageServer.freshName(base, place.member ?? place.root)
+                    names.append(EditPlan.declaring(name, name))
+                    for node in value.descendantNodes() where ImplicitParameterExpressionSyntax.cast(node) != none && node.text.trimmed() == "$\(i)" && LanguageServer.closureAround(node) == value {
+                        plan.change(document, node.span, EditPlan.using(name, name))
+                    }
+                }
+            }
+
+            let statements = brace.statements.map { $0.node }
+            let first = brace.header?.inKeyword.span.end ?? brace.openBraceToken.span.end
+            let inside = TextSpan(from: first, to: brace.closeBraceToken.span.start)
+            if statements.count == 1, let only = ExpressionStatementSyntax.cast(statements[0]), inside.of(document.text).trimmed() == only.expression.node.text.trimmed() {
+                body = "=> " + plan.copy(document, only.expression.node.span)
+            } else {
+                body = "{" + plan.copy(document, inside) + "}"
+            }
+        }
+
+        if names.count != type.parameterTypes.count {
+            throw place.no("the closure's parameters cannot be told")
+        }
+
+        var parameters: String[] = []
+        for (i, each) in type.parameterTypes.enumerated() {
+            guard let written = LanguageServer.writtenType(each) else {
+                throw place.no("the type of its parameter cannot be written")
+            }
+
+            parameters.append("_ \(names[i]): \(type.isInOut(i) ? "inout " : "")\(written)")
+        }
+
+        var head = "fn \(plan.copy(document, binding.identifier.span))(\(parameters.joined(separator: ", ")))"
+        if type.isAsync {
+            head += " async"
+        }
+
+        if let thrown = type.thrownType {
+            guard let written = LanguageServer.writtenType(thrown) else {
+                throw place.no("the type it throws cannot be written")
+            }
+
+            head += " throws(\(written))"
+        }
+
+        if !LanguageServer.isVoid(type.returnType) {
+            guard let written = LanguageServer.writtenType(type.returnType) else {
+                throw place.no("the type it returns cannot be written")
+            }
+
+            head += " -> \(written)"
+        }
+
+        plan.change(document, statement.node.span, "\(head) \(body)")
+        return plan
+    }
+
+    /// The closure a node is in.
+    static fn closureAround(_ node: SyntaxNode) -> SyntaxNode? {
+        var at = node.parent
+        while let each = at {
+            if LanguageServer.isClosure(each) {
+                return each
+            }
+
+            at = each.parent
+        }
+
+        return none
+    }
+
+    fn functionToClosure(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let (node, symbol) = place.declared(), let function = symbol as? FunctionSymbol, let syntax = FunctionDeclarationSyntax.cast(node), LanguageServer.isLocal(node) else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Convert '\(function.name)' to a closure"
+        if !function.typeParameters.isEmpty {
+            throw place.no("'\(function.name)' is generic")
+        }
+
+        if function.parameters.contains(where: { $0.hasDefaultValue || $0.isVariadic || $0.isAutoclosure }) {
+            throw place.no("'\(function.name)' has a parameter with a default, or a variadic one")
+        }
+
+        let plan = EditPlan()
+        for token in (place.member ?? place.root).descendantTokens() where token.text == function.name && token.span != syntax.identifier.span {
+            guard SemanticModel.sameSymbol(place.model.getSymbolOfToken(token), function) else {
+                continue
+            }
+
+            if node.span.contains(token.span) {
+                throw place.no("'\(function.name)' calls itself")
+            }
+
+            if token.span.start < node.span.start {
+                throw place.no("'\(function.name)' is used before it is declared")
+            }
+
+            // A closure's call gives no labels.
+            if let call = LanguageServer.callAround(token), let bound = LanguageServer.boundCall(place.source, call) {
+                guard let given = LanguageServer.arguments(CodeCall(source: place.source, syntax: call, bound: bound)) else {
+                    throw place.no("the arguments of the call at \(place.source.place(call.node)) cannot be told apart")
+                }
+
+                for argument in call.argumentList.map({ $0.arguments.map { $0 } }) ?? [] {
+                    if let name = argument.nameToken {
+                        plan.change(document, TextSpan(from: name.span.start, to: argument.modifierToken?.span.start ?? argument.expression.node.span.start), "")
+                    }
+                }
+
+                // Arguments in another order than the parameters'.
+                let starts = given.compactMap { $0?.span.start }
+                if starts != starts.sorted() {
+                    throw place.no("the call at \(place.source.place(call.node)) gives its arguments in another order")
+                }
+            }
+        }
+
+        var types: String[] = []
+        for parameter in function.parameters {
+            types.append(LanguageServer.writtenTypeOf(parameter))
+        }
+
+        var effects = ""
+        if function.isAsync {
+            effects += " async"
+        }
+
+        if let thrown = syntax.throwsSpec {
+            effects += " " + plan.copy(document, thrown.node.span)
+        }
+
+        let returned = syntax.returnClause.map { plan.copy(document, $0.type.node.span) } ?? "Void"
+        let names = syntax.parameters.parameters.map { plan.copy(document, $0.identifier.span) }.joined(separator: ", ")
+        let header = names.isEmpty ? "" : " \(names) in"
+        var body = ""
+        if let expression = syntax.expressionBody {
+            body = "{\(header) \(plan.copy(document, expression.node.span)) }"
+        } else if let block = syntax.body {
+            body = "{\(header)" + plan.copy(document, TextSpan(from: block.openBraceToken.span.end, to: block.node.span.end))
+        } else {
+            throw place.no("'\(function.name)' has no body")
+        }
+
+        plan.change(document, node.span, "let \(plan.copy(document, syntax.identifier.span)): (\(types.joined(separator: ", ")))\(effects) -> \(returned) = \(body)")
+        return plan
+    }
+
+    // 'if' and 'guard'
+    // -----------------------------------------------------------------------
+
+    /// What is between a block's braces, without the blank around it; none
+    /// for one with nothing in it.
+    static fn inside(_ document: LspDocument, _ block: BlockSyntax) -> TextSpan? {
+        return LanguageServer.inside(document, block.openBraceToken.span.end, block.closeBraceToken.span.start)
+    }
+
+    static fn inside(_ document: LspDocument, _ from: Int, _ to: Int) -> TextSpan? {
+        let span = LanguageServer.trimmedSpan(document.lines.bytes, TextSpan(from: from, to: to))
+        return span.isEmpty ? none : span
+    }
+
+    /// Whether control never runs past the end of a block's statements.
+    static fn exits(_ model: SemanticModel, _ statements: SyntaxNode[]) -> Bool {
+        guard let last = statements.last else {
+            return false
+        }
+
+        if ReturnStatementSyntax.cast(last) != none || ThrowStatementSyntax.cast(last) != none || BreakStatementSyntax.cast(last) != none || ContinueStatementSyntax.cast(last) != none {
+            return true
+        }
+
+        if let expression = ExpressionStatementSyntax.cast(last)?.expression.node, let bound = model.getBoundNode(expression) as? BoundExpression {
+            return SymbolDisplay.type(bound.type) == "Never"
+        }
+
+        return false
+    }
+
+    /// Whether statements have a 'defer' or a 'using' of their own, which
+    /// run where their block ends.
+    static fn runsAtEnd(_ statements: SyntaxNode[]) -> Bool {
+        return statements.contains(where: { DeferStatementSyntax.cast($0) != none || LocalDeclarationStatementSyntax.cast($0)?.usingKeyword != none })
+    }
+
+    /// How a body is left early as at its end: 'return' in a function or a
+    /// closure that gives nothing, 'continue' in a loop.
+    static fn leaving(_ place: RefactoringPlace, _ container: SyntaxNode) -> String? {
+        let owner = LanguageServer.syntaxParent(container)
+        if let loop = owner, ForStatementSyntax.cast(loop) != none || WhileStatementSyntax.cast(loop) != none || RepeatStatementSyntax.cast(loop) != none {
+            return "continue"
+        }
+
+        if LanguageServer.isClosure(container) {
+            return (place.model.getTypeOf(container) as? FunctionTypeSymbol).map({ LanguageServer.isVoid($0.returnType) }) ?? false ? "return" : none
+        }
+
+        if let declaration = owner {
+            if let function = FunctionDeclarationSyntax.cast(declaration) {
+                return function.returnClause == none ? "return" : none
+            }
+
+            if let made = InitDeclarationSyntax.cast(declaration) {
+                return made.questionToken == none ? "return" : none
+            }
+
+            if DeinitDeclarationSyntax.cast(declaration) != none {
+                return "return"
+            }
+        }
+
+        return none
+    }
+
+    /// The node whose statements a statement is one of, and those after it.
+    static fn siblings(_ statement: SyntaxNode) -> (container: SyntaxNode, after: SyntaxNode[])? {
+        guard let list = statement.parent, list.isList, let container = list.parent,
+            BlockSyntax.cast(container) != none || BraceClosureExpressionSyntax.cast(container) != none || MatchCaseBlockSyntax.cast(container) != none || SwitchCaseSyntax.cast(container) != none else {
+            return none
+        }
+
+        return (container: container, after: list.childNodes.filter { $0.span.start > statement.span.start })
+    }
+
+    /// The statement whose head — from its keyword to its body — the caret
+    /// is in.
+    static fn headed<T>(_ place: RefactoringPlace, _ cast: (SyntaxNode) -> T?, _ body: (T) -> Int) -> T? {
+        guard let token = place.token, let found = place.around(cast), token.span.start <= body(found) else {
+            return none
+        }
+
+        return found
+    }
+
+    fn ifToGuard(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let statement = LanguageServer.headed(place, { IfStatementSyntax.cast($0) }, { $0.body.openBraceToken.span.start }), let (container, after) = LanguageServer.siblings(statement.node) else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Convert to 'guard'"
+        guard let inner = LanguageServer.inside(document, statement.body) else {
+            throw place.no("the 'if' has nothing in it")
+        }
+
+        let plan = EditPlan()
+        let own = LanguageServer.indentAt(document, statement.node.span.start)
+        let margin = LanguageServer.spaces(own)
+        var otherwise = ""
+        if let clause = statement.elseClause {
+            guard let block = BlockSyntax.cast(clause.body.node) else {
+                throw place.no("it has an 'else if'")
+            }
+
+            if !LanguageServer.exits(place.model, LanguageServer.nodesOf(block.statements)) {
+                // Its 'else' is all there is left to do.
+                guard after.isEmpty, let leave = LanguageServer.leaving(place, container) else {
+                    throw place.no("its 'else' runs on to what follows")
+                }
+
+                let written = LanguageServer.inside(document, block).map { plan.copy(document, $0) + "\n\(margin)    " } ?? ""
+                otherwise = "{\n\(margin)    \(written)\(leave)\n\(margin)}"
+            } else {
+                otherwise = plan.copy(document, block.node.span)
+            }
+        } else {
+            if !after.isEmpty {
+                throw place.no("what follows it runs whether it holds or not")
+            }
+
+            guard let leave = LanguageServer.leaving(place, container) else {
+                throw place.no("there is nothing to leave here where it does not hold")
+            }
+
+            otherwise = "{\n\(margin)    \(leave)\n\(margin)}"
+        }
+
+        if !after.isEmpty && LanguageServer.runsAtEnd(LanguageServer.nodesOf(statement.body.statements)) {
+            throw place.no("a 'defer' or a 'using' in it would run later")
+        }
+
+        let conditions = TextSpan(from: statement.ifKeyword.span.end, to: statement.body.node.span.start)
+        let from = LanguageServer.indentAt(document, LanguageServer.nodesOf(statement.body.statements)[0].span.start)
+        plan.change(document, statement.node.span, "guard\(plan.copy(document, conditions))else \(otherwise)\n\n\(margin)\(plan.copy(document, inner, from: from, to: own))")
+        return plan
+    }
+
+    fn guardToIf(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let statement = LanguageServer.headed(place, { GuardStatementSyntax.cast($0) }, { $0.body.openBraceToken.span.start }), let (container, after) = LanguageServer.siblings(statement.node) else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Convert to 'if'"
+        guard let last = after.last else {
+            throw place.no("nothing follows it")
+        }
+
+        let bytes = document.lines.bytes
+        let own = LanguageServer.indentAt(document, statement.node.span.start)
+        let margin = LanguageServer.spaces(own)
+        guard let rest = LanguageServer.inside(document, statement.node.span.end, LanguageServer.lineEndOf(bytes, last.span.end).min(other: LanguageServer.closeOf(container))) else {
+            throw place.no("nothing follows it")
+        }
+
+        let plan = EditPlan()
+        let otherwise = LanguageServer.nodesOf(statement.body.statements)
+        let leave = LanguageServer.leaving(place, container)
+        let isPlain = otherwise.count == 1 && leave != none && LanguageServer.inside(document, statement.body)?.of(document.text) == leave
+        let conditions = TextSpan(from: statement.guardKeyword.span.end, to: statement.elseKeyword.span.start)
+        let ending = isPlain ? "" : " else \(plan.copy(document, statement.body.node.span))"
+        plan.change(document, TextSpan(from: statement.node.span.start, to: rest.end),
+            "if\(plan.copy(document, conditions)){\n\(margin)    \(plan.copy(document, rest, from: own, to: own + 4))\n\(margin)}\(ending)")
+        return plan
+    }
+
+    /// Where a node's statements end: at its last brace, or with it.
+    static fn closeOf(_ container: SyntaxNode) -> Int {
+        return BlockSyntax.cast(container)?.closeBraceToken.span.start ?? BraceClosureExpressionSyntax.cast(container)?.closeBraceToken.span.start ?? container.span.end
+    }
+
+    // 'if' and 'match'
+    // -----------------------------------------------------------------------
+
+    /// What a condition compares and the patterns that say as much:
+    /// 'x == .Red || x == .Blue', 'case .Some(let n) = x'.
+    static fn patterns(_ place: RefactoringPlace, _ plan: EditPlan, _ condition: SyntaxNode) -> (subject: SyntaxNode, patterns: String[])? {
+        let document = place.document
+        if let tested = CasePatternConditionSyntax.cast(condition) {
+            return (subject: tested.expression.node, patterns: [plan.copy(document, tested.pattern.node.span)])
+        }
+
+        guard let node = ExpressionConditionSyntax.cast(condition)?.expression.node ?? (ExpressionSyntax.cast(condition) != none ? condition : none), let binary = BinaryExpressionSyntax.cast(node) else {
+            return none
+        }
+
+        if binary.operatorToken.kind == SableKind.PipePipeToken.raw {
+            guard let left = LanguageServer.patterns(place, plan, binary.left.node), let right = LanguageServer.patterns(place, plan, binary.right.node), left.subject.text.trimmed() == right.subject.text.trimmed() else {
+                return none
+            }
+
+            var both = left.patterns
+            both.append(contentsOf: right.patterns)
+            return (subject: left.subject, patterns: both)
+        }
+
+        guard binary.operatorToken.kind == SableKind.EqualsEqualsToken.raw, let type = place.model.getDeclaredTypeOf(binary.left.node) ?? place.model.getTypeOf(binary.left.node) else {
+            return none
+        }
+
+        let value = binary.right.node
+        if type.typeKind == .Enum {
+            if let member = ImplicitMemberAccessExpressionSyntax.cast(value), (place.model.getSymbolAt(member.name.node.span.start) as? EnumCaseSymbol)?.containingSymbol === type {
+                return (subject: binary.left.node, patterns: [plan.copy(document, value.span)])
+            }
+
+            if let member = MemberAccessExpressionSyntax.cast(value), (place.model.getSymbolAt(member.name.node.span.start) as? EnumCaseSymbol)?.containingSymbol === type {
+                return (subject: binary.left.node, patterns: ["." + plan.copy(document, member.name.node.span)])
+            }
+
+            return none
+        }
+
+        if ["Int", "String", "Char", "Bool", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64"].contains(SymbolDisplay.type(type)) {
+            let literal = PrefixUnaryExpressionSyntax.cast(value)?.operand.node ?? value
+            if LiteralExpressionSyntax.cast(literal) != none {
+                return (subject: binary.left.node, patterns: [plan.copy(document, value.span)])
+            }
+        }
+
+        return none
+    }
+
+    fn ifToMatch(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let statement = LanguageServer.headed(place, { IfStatementSyntax.cast($0) }, { $0.body.openBraceToken.span.start }), LanguageServer.siblings(statement.node) != none else {
+            return none
+        }
+
+        let document = place.document
+        let plan = EditPlan()
+        let own = LanguageServer.indentAt(document, statement.node.span.start)
+        let margin = LanguageServer.spaces(own)
+        var subject: SyntaxNode? = none
+        var arms: String[] = []
+        var ending: String? = none
+        var next: IfStatementSyntax? = statement
+        while let each = next {
+            let conditions = each.conditions.map { $0.node }
+            guard conditions.count == 1, let found = LanguageServer.patterns(place, plan, conditions[0]) else {
+                if subject == none {
+                    return none
+                }
+
+                place.title = "Convert to 'match'"
+                throw place.no("the condition at \(LanguageServer.placeText(document, each.node.span.start)) compares '\(subject!.text.trimmed())' with no constant")
+            }
+
+            place.title = "Convert to 'match'"
+            if let known = subject, known.text.trimmed() != found.subject.text.trimmed() {
+                throw place.no("it compares '\(known.text.trimmed())', and then '\(found.subject.text.trimmed())'")
+            }
+
+            subject = subject ?? found.subject
+            arms.append("case \(found.patterns.joined(separator: ", ")) => \(plan.copy(document, each.body.node.span, from: own, to: own + 4))")
+            next = none
+            if let clause = each.elseClause {
+                if let chained = IfStatementSyntax.cast(clause.body.node) {
+                    next = chained
+                } else {
+                    ending = plan.copy(document, clause.body.node.span, from: own, to: own + 4)
+                }
+            }
+        }
+
+        guard let compared = subject, LanguageServer.isSteady(place.model, compared) else {
+            throw place.no("'\(subject?.text.trimmed() ?? "")' may be another at each comparison")
+        }
+
+        // Whether the arms are every case there is.
+        var isWhole = false
+        if let type = place.model.getDeclaredTypeOf(compared) ?? place.model.getTypeOf(compared), type.typeKind == .Enum, let named = type as? NamedTypeSymbol, let declaration = named.declarations.first,
+            let parts = GeneratorRequests.typeParts(declaration) {
+            let written = plan.text(made: arms.joined(separator: "\n")).text
+            isWhole = parts.members.compactMap({ EnumCaseDeclarationSyntax.cast($0) }).allSatisfy({ Analysis.containsWord(written, $0.identifier.text) && written.contains("." + $0.identifier.text) })
+        }
+
+        if let last = ending {
+            arms.append("default => \(last)")
+        } else if !isWhole {
+            arms.append("default => { }")
+        }
+
+        plan.change(document, statement.node.span, "match \(plan.copy(document, compared.span)) {\n" + arms.map { "\(margin)    \($0)\n" }.joined(separator: "") + "\(margin)}")
+        return plan
+    }
+
+    fn matchToIf(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let whole = LanguageServer.headed(place, { MatchExpressionSyntax.cast($0) }, { $0.openBraceToken.span.start }), let statement = whole.node.parent, ExpressionStatementSyntax.cast(statement) != none else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Convert to 'if'"
+        if !LanguageServer.isSteady(place.model, whole.expression.node) {
+            throw place.no("'\(whole.expression.node.text.trimmed())' may be another at each comparison")
+        }
+
+        if LanguageServer.siblings(statement) == none {
+            throw place.no("the 'match' is a value")
+        }
+
+        let plan = EditPlan()
+        let own = LanguageServer.indentAt(document, statement.span.start)
+        let margin = LanguageServer.spaces(own)
+        let subject = { plan.copy(document, whole.expression.node.span) }
+        let arms = whole.arms.map { $0 }
+        var written = ""
+        for (i, arm) in arms.enumerated() {
+            let isLast = i == arms.count - 1
+            var patterns: PatternSyntax[] = []
+            var condition: SyntaxNode? = none
+            var body = ""
+            var isDefault = false
+            if let each = MatchArmSyntax.cast(arm) {
+                patterns = each.patterns.map { $0 }
+                condition = each.whereClause?.condition.node
+                isDefault = each.caseOrDefaultKeyword.kind == SableKind.DefaultKeyword.raw
+                let text = plan.copy(document, each.body.span, from: LanguageServer.indentAt(document, arm.span.start), to: own)
+                if BlockSyntax.cast(each.body) != none {
+                    body = text
+                } else {
+                    body = "{\n\(margin)    \(text)\n\(margin)}"
+                }
+            } else if let each = MatchCaseBlockSyntax.cast(arm) {
+                patterns = each.patterns.map { $0 }
+                condition = each.whereClause?.condition.node
+                isDefault = each.caseOrDefaultKeyword.kind == SableKind.DefaultKeyword.raw
+                guard let inner = LanguageServer.inside(document, each.colonToken.span.end, arm.span.end) else {
+                    throw place.no("the arm at \(LanguageServer.placeText(document, arm.span.start)) is empty")
+                }
+
+                body = "{\n\(margin)    \(plan.copy(document, inner, from: LanguageServer.indentAt(document, inner.start), to: own + 4))\n\(margin)}"
+            } else {
+                throw place.no("the arm at \(LanguageServer.placeText(document, arm.span.start)) is not one an 'if' can be")
+            }
+
+            let isAny = isDefault || (patterns.count == 1 && WildcardPatternSyntax.cast(patterns[0].node) != none)
+            let binds = patterns.contains(where: { $0.node.descendantNodesAndSelf().contains(where: { BindingPatternSyntax.cast($0) != none }) })
+            if (isAny || (isLast && !binds)) && condition == none {
+                if !isLast {
+                    throw place.no("the arms after the one at \(LanguageServer.placeText(document, arm.span.start)) never run")
+                }
+
+                if i == 0 {
+                    throw place.no("it has one arm, which always runs")
+                }
+
+                // Nothing left to do is no 'else'.
+                if !["{}", "{ }"].contains(plan.text(made: body).text) {
+                    written += " else \(body)"
+                }
+
+                continue
+            }
+
+            var tests: String[] = []
+            for pattern in patterns {
+                let node = pattern.node
+                let isConstant = LiteralPatternSyntax.cast(node) != none && node.text.trimmed() != "none"
+                let isCase = UnionCasePatternSyntax.cast(node).map({ $0.argumentList == none }) ?? false
+                let type = place.model.getDeclaredTypeOf(whole.expression.node) ?? place.model.getTypeOf(whole.expression.node)
+                if isConstant || (isCase && type?.typeKind == .Enum) {
+                    tests.append("\(subject()) == \(plan.copy(document, node.span))")
+                } else if patterns.count == 1 {
+                    tests.append("case \(plan.copy(document, node.span)) = \(subject())")
+                } else {
+                    throw place.no("the arm at \(LanguageServer.placeText(document, arm.span.start)) has patterns that no one 'if' tests")
+                }
+            }
+
+            var test = tests.joined(separator: " || ")
+            if let also = condition {
+                test += ", \(plan.copy(document, also.span))"
+            }
+
+            written += "\(i == 0 ? "" : " else ")if \(test) \(body)"
+        }
+
+        plan.change(document, statement.span, written)
+        return plan
+    }
+
+    // A call's closure
+    // -----------------------------------------------------------------------
+
+    fn trailingToArgument(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let token = place.token, let call = place.around({ InvocationExpressionSyntax.cast($0) }), let closure = call.trailingClosure, token.span.start <= closure.openBraceToken.span.start,
+            let bound = LanguageServer.boundCall(place.source, call) else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Move the closure into the parentheses"
+        guard let given = LanguageServer.arguments(CodeCall(source: place.source, syntax: call, bound: bound)), let index = given.firstIndex(where: { $0 == closure.node }) else {
+            throw place.no("which parameter the closure is for cannot be told")
+        }
+
+        let plan = EditPlan()
+        var written = call.argumentList.map { list in
+            list.arguments.map { plan.copy(document, $0.node.span) }
+        } ?? []
+
+        let label = bound.function.parameters[index].passedLabel
+        written.append((label == "_" ? "" : "\(label): ") + plan.copy(document, closure.node.span))
+        for each in call.labeledClosures {
+            written.append(plan.copy(document, each.node.span))
+        }
+
+        plan.change(document, TextSpan(from: call.expression.node.span.end, to: call.node.span.end), "(\(written.joined(separator: ", ")))")
+        return plan
+    }
+
+    fn argumentToTrailing(_ place: RefactoringPlace) throws(LspError) -> EditPlan? {
+        guard let token = place.token, let call = place.around({ InvocationExpressionSyntax.cast($0) }), call.trailingClosure == none, let list = call.argumentList else {
+            return none
+        }
+
+        let arguments = list.arguments.map { $0 }
+        guard let last = arguments.last, let closure = BraceClosureExpressionSyntax.cast(last.expression.node), last.modifierToken == none, token.span.start <= closure.openBraceToken.span.start,
+            let bound = LanguageServer.boundCall(place.source, call) else {
+            return none
+        }
+
+        let document = place.document
+        place.title = "Move the closure after the parentheses"
+        if bound.function.parameters.last?.isVariadic ?? false {
+            throw place.no("the closure is one of several for a variadic parameter")
+        }
+
+        let plan = EditPlan()
+        let before = arguments.count == 1 ? "" : "(\(plan.copy(document, TextSpan(from: arguments[0].node.span.start, to: arguments[arguments.count - 2].node.span.end))))"
+        plan.change(document, list.node.span, "\(before) \(plan.copy(document, closure.node.span))")
+        return plan
+    }
+}

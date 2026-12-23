@@ -16,7 +16,8 @@ public struct Ray: Hashable, Sendable {
     /// Which way it goes: of length 1.
     public var direction: Vector3
 
-    /// The ray from the point, that way (and made unit).
+    /// The ray from the point, that way (and made unit, however short or
+    /// long, as `Vector3.normalized()` has it: zero where it is zero).
     public init(_ origin: Vector3, _ direction: Vector3) {
         self.origin = origin
         self.direction = direction.normalized()
@@ -61,16 +62,21 @@ public struct Ray: Hashable, Sendable {
             return none
         }
 
-        let perpendicularSquared = distanceSquared - projection * projection
+        // The way from the ray to the centre, squared once it is known: as
+        // the difference of two squares it would be lost in their rounding,
+        // a unit at a distance of 3000 (Haines and others, "Precision
+        // Improvements for Ray/Sphere Intersection").
+        let perpendicularSquared = (toCenter - direction * projection).lengthSquared
         if perpendicularSquared > radiusSquared {
             return none
         }
 
-        return projection - (radiusSquared - perpendicularSquared).squareRoot()
+        return (projection - (radiusSquared - perpendicularSquared).squareRoot()).maximum(0)
     }
 
     /// How far along the ray enters the box: 0 where it begins inside; none
-    /// where it misses. A face is part of the box, so a ray along one meets it.
+    /// where it misses. A face is part of the box, so a ray along one meets
+    /// it; an empty box has none, and is met by no ray.
     ///
     /// ```sable
     /// let box = BoundingBox(Vector3(-1, -1, -1), .one)
@@ -88,8 +94,13 @@ public struct Ray: Hashable, Sendable {
     }
 
     // The part of the ray between two planes across an axis; false where
-    // that is none for being parallel to them.
+    // that is none for being parallel to them, or for the planes being the
+    // other way about, as an empty box's are.
     fn clip(_ start: F32, _ step: F32, _ low: F32, _ high: F32, _ entry: inout F32, _ exit: inout F32) -> Bool {
+        if low > high {
+            return false
+        }
+
         if step == 0 {
             // Dividing would make 0 × ∞ of a start on the face.
             return start >= low && start <= high
@@ -115,7 +126,18 @@ public struct Ray: Hashable, Sendable {
         let edge2 = c - a
         let perpendicular = direction.cross(edge2)
         let determinant = edge1.dot(perpendicular)
-        if isNearZero(determinant) {
+        // The determinant is the edges' lengths multiplied, times the sine
+        // between them and the cosine of the ray to the normal: against
+        // those lengths, so that a small mesh is as a large one, it is
+        // rounding's below a few 2^-24, and the triangle has no area or is
+        // seen edge on. In F64, where no F32's square leaves the range.
+        let squared = F64(determinant) * F64(determinant)
+        let edges = F64(edge1.lengthSquared) * F64(edge2.lengthSquared)
+        if unlikely(!(edges >= leastEdges && edges < mostEdges)) {
+            return wideIntersection(withTriangle: a, b, c)
+        }
+
+        if !(squared > flatness * edges) {
             return none
         }
 
@@ -133,6 +155,36 @@ public struct Ray: Hashable, Sendable {
         }
 
         let hit = edge2.dot(across) * inverse
+        return hit >= 0 ? hit : none
+    }
+
+    // The same in F64, for a triangle so small or so large that the products
+    // of its edges are not in F32's range.
+    @inline(never)
+    fn wideIntersection(withTriangle a: Vector3, _ b: Vector3, _ c: Vector3) -> F32? {
+        let from = Vector3D(a)
+        let way = Vector3D(direction)
+        let edge1 = Vector3D(b) - from
+        let edge2 = Vector3D(c) - from
+        let perpendicular = way.cross(edge2)
+        let determinant = edge1.dot(perpendicular)
+        if !(determinant * determinant > flatness * edge1.lengthSquared * edge2.lengthSquared) {
+            return none
+        }
+
+        let toVertex = Vector3D(origin) - from
+        let u = toVertex.dot(perpendicular) / determinant
+        if u < 0 || u > 1 {
+            return none
+        }
+
+        let across = toVertex.cross(edge1)
+        let v = way.dot(across) / determinant
+        if v < 0 || u + v > 1 {
+            return none
+        }
+
+        let hit = F32(edge2.dot(across) / determinant)
         return hit >= 0 ? hit : none
     }
 

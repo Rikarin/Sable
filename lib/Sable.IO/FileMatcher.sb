@@ -97,6 +97,11 @@ public struct FileMatcher {
     /// their paths from it, parts separated by '/': each directory's names
     /// in the order the file system lists them, a directory's files where
     /// its name comes.
+    ///
+    /// A link to a file is that file. One to a directory is not gone into, as
+    /// `Directory.walk` does not unless told to, nor taken as a file, so that
+    /// one that leads back to where it is ends; nor is one taken whose target
+    /// is gone. What is removed as the files are looked for is passed over.
     public fn files(in system: any FileSystem, _ directory: some PathLike) throws(IoError) -> String[] {
         var found: String[] = []
         try walk(system, directory.filePath, [], &found)
@@ -110,17 +115,53 @@ public struct FileMatcher {
             directory = directory.appending(name)
         }
 
-        for name in try system.list(directory) {
+        var listed: String[] = []
+        do {
+            listed = try system.list(directory)
+        } catch {
+            if !names.isEmpty && FileMatcher.isGone(error) {
+                return
+            }
+
+            throw error
+        }
+
+        for name in listed {
             var path = names
             path.append(name)
-            let metadata = try system.metadata(directory.appending(name))
+            guard let metadata = try FileMatcher.metadata(system, directory.appending(name)) else {
+                continue
+            }
+
             if metadata.isDirectory {
                 if entered(path) {
                     try walk(system, root, path, &found)
                 }
-            } else if taken(path) {
+            } else if taken(path) && (!metadata.isSymlink || system.exists(directory.appending(name))) {
                 found.append(path.joined(separator: "/"))
             }
+        }
+    }
+
+    // What an entry is, a link not followed; none for one that went since it
+    // was listed.
+    static fn metadata(_ system: any FileSystem, _ path: FilePath) throws(IoError) -> FileMetadata? {
+        do {
+            return try system.metadata(path, followLinks: false)
+        } catch {
+            if FileMatcher.isGone(error) {
+                return none
+            }
+
+            throw error
+        }
+    }
+
+    // Whether the error says that nothing is there any more, or no directory.
+    static fn isGone(_ error: IoError) -> Bool {
+        return match error {
+            case .NotFound(_), .NotADirectory(_) => true
+            case _                               => false
         }
     }
 

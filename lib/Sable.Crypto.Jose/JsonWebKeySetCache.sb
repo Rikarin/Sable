@@ -18,8 +18,13 @@ import Sable.Time
 /// keys that are not there cannot make it hammer the issuer: until the
 /// interval is over, the set it has is the answer. A fetch that fails
 /// leaves the last set that came in use; only when none ever came is the
-/// failure thrown. Fetches are one at a time: those asking meanwhile wait
-/// for the one under way and take what it gave.
+/// failure thrown. It is tried again sooner than a set that came is asked
+/// for again: after `retryInterval`.
+///
+/// Fetches are one at a time: those asking meanwhile wait for the one under
+/// way and take what it gave. It is no one caller's: one that is cancelled
+/// stops waiting for it, and it goes on for the others and for who asks
+/// next, for as long as the client's timeout lets it.
 ///
 /// Its time is its clock's: a `TestClock(at: UtcDateTime…)` in a test.
 /// .NET's `ConfigurationManager` with its `JsonWebKeySet`.
@@ -54,31 +59,33 @@ public final class JsonWebKeySetCache {
     /// How long after one fetch the next may be.
     public let refetchInterval: Duration
 
+    /// How long after a fetch that failed the next may be.
+    public let retryInterval: Duration
+
     let clock: JwksClock
     let state: Mutex<JwksState>
-    let fetching: AsyncMutex
 
     /// The set at the URI, fetched by the client, by the system's time.
     public convenience init(
         uri: String, client: HttpClient = HttpClient(), defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
-        refetchInterval: Duration = .minutes(5)
+        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10)
     ) {
-        self.init(uri: uri, client: client, clock: SystemClock(), defaultMaxAge: defaultMaxAge, maximumMaxAge: maximumMaxAge, refetchInterval: refetchInterval)
+        self.init(uri: uri, client: client, clock: SystemClock(), defaultMaxAge: defaultMaxAge, maximumMaxAge: maximumMaxAge, refetchInterval: refetchInterval, retryInterval: retryInterval)
     }
 
     /// The set at the URI, fetched by the client, by the clock's time.
     public init<C: Clock>(
         uri: String, client: HttpClient = HttpClient(), clock: C, defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
-        refetchInterval: Duration = .minutes(5)
+        refetchInterval: Duration = .minutes(5), retryInterval: Duration = .seconds(10)
     ) where C.Instant == UtcDateTime {
         self.uri = uri
         self.client = client
         self.defaultMaxAge = defaultMaxAge
         self.maximumMaxAge = maximumMaxAge
         self.refetchInterval = refetchInterval
+        self.retryInterval = retryInterval
         self.clock = JwksClock { clock.now() }
         state = Mutex(JwksState())
-        fetching = AsyncMutex()
     }
 
     /// The set of the issuer's 'jwks_uri', its time the clock's.
@@ -100,8 +107,9 @@ public final class JsonWebKeySetCache {
 
     /// The keys to verify with: the set kept, fetched first if it is
     /// stale, if none has come, or if the key id is given and the set has
-    /// no key of it — each as the refetch interval allows. Throws
-    /// `Unavailable` only when no set has ever come.
+    /// no key of it — each as the intervals allow. Throws
+    /// `Unavailable` only when no set has ever come: the fetch failed, or
+    /// the task was cancelled while it waited, which ends its wait alone.
     ///
     /// ```sable
     /// let fake = FakeHttpHandler()
@@ -114,68 +122,80 @@ public final class JsonWebKeySetCache {
     /// }
     /// ```
     public fn keys(forKeyId id: String? = none) async throws(JoseError) -> JsonWebKeySet {
-        if let kept = state.withLock({ $0.answer(id, at: self.clock.now()) }) {
-            return kept
+        let now = clock.now()
+        let reply = Oneshot<Outcome<JsonWebKeySet, JoseError>>()
+        let (known, starts) = state.withLock { (state: inout JwksState) -> (Outcome<JsonWebKeySet, JoseError>?, Bool) in
+            if let known = state.known(id, at: now) {
+                return (known, false)
+            }
+
+            // Who is cancelled already starts nothing.
+            if Task.isCancelled {
+                return (none, false)
+            }
+
+            let starts = !state.isFetching
+            state.isFetching = true
+            state.waiting.append(reply)
+            return (none, starts)
         }
 
-        await fetching.lock()
-        do {
-            let keys = try await fetch(id)
-            fetching.unlock()
-            return keys
-        } catch {
-            fetching.unlock()
-            throw error
+        if let known {
+            return try known.get()
         }
+
+        // A task of its own, that no caller's cancelling reaches.
+        if starts {
+            _ = Task.detached {
+                await self.fetch(at: now)
+            }
+        }
+
+        if let outcome = await reply.receive() {
+            return try outcome.get()
+        }
+
+        if let keys = current {
+            return keys
+        }
+
+        throw .Unavailable(reason: "the JWK Set at '\(uri)' could not be fetched: the request was cancelled")
     }
 
-    /// What `keys` gives once no other fetch is under way: the set as it
-    /// may be now, or a new one.
-    fn fetch(_ id: String?) async throws(JoseError) -> JsonWebKeySet {
-        let now = clock.now()
-        let kept = state.withLock { $0 }
-        if let keys = kept.answer(id, at: now) {
-            return keys
-        }
-
-        if let last = kept.attempted {
-            if now < last.adding(refetchInterval) {
-                if let keys = kept.keys {
-                    return keys
-                }
-
-                throw kept.failure ?? .Unavailable(reason: "the JWK Set at '\(uri)' could not be fetched")
-            }
-        }
-
-        state.withLock { $0.attempted = now }
+    /// Fetches the set, keeps it or why it did not come, and tells those
+    /// who wait.
+    fn fetch(at start: UtcDateTime) async {
+        var fetched: (JsonWebKeySet, Duration)? = none
+        var failure: JoseError? = none
         do {
             let (text, headers) = try await OpenIdConfiguration.fetchText(uri, client, "the JWK Set at '\(uri)'")
-            let keys = try JsonWebKeySet.parse(text)
-            let expiration = clock.now().adding(maxAge(headers))
-            state.withLock { (state: inout JwksState) in
-                state.keys = keys
-                state.expiration = expiration
-                state.failure = none
-            }
-
-            return keys
+            fetched = (try .parse(text), maxAge(headers))
         } catch {
-            let failure = match error {
+            failure = match error {
                 case .Unavailable(_) => error
                 default              => .Unavailable(reason: "the JWK Set at '\(uri)' is not one: \(error.description())")
             }
+        }
 
-            let last = state.withLock { (state: inout JwksState) in
-                state.failure = failure
-                return state.keys
+        let now = clock.now()
+        let (outcome, waiting) = state.withLock { (state: inout JwksState) in
+            if let (keys, age) = fetched {
+                state.keys = keys
+                state.expiration = now.saturatingAdding(age)
+                state.next = start.saturatingAdding(refetchInterval)
+            } else {
+                state.next = now.saturatingAdding(retryInterval)
             }
 
-            if let keys = last {
-                return keys
-            }
+            state.failure = failure
+            let waiting = state.waiting
+            state.waiting = []
+            state.isFetching = false
+            return (state.last!, waiting)
+        }
 
-            throw failure
+        for one in waiting {
+            one.send(outcome)
         }
     }
 
@@ -197,20 +217,48 @@ public final class JsonWebKeySetCache {
 /// The time it is, by the cache's clock.
 @immutable
 final class JwksClock {
-    let now: () -> UtcDateTime
+    let now: @Sendable () -> UtcDateTime
 
     init(_ now: @escaping @Sendable () -> UtcDateTime) {
         self.now = now
     }
 }
 
-/// What a cache has: the set, until when, when it was last fetched, and
-/// why that failed if it did.
+/// What a cache has: the set, until when, why the last fetch failed if it
+/// did, when the next may be, and who waits for the one under way.
 struct JwksState {
     var keys: JsonWebKeySet? = none
     var expiration: UtcDateTime = .unixEpoch
-    var attempted: UtcDateTime? = none
     var failure: JoseError? = none
+    var next: UtcDateTime? = none
+    var isFetching: Bool = false
+    var waiting: Oneshot<Outcome<JsonWebKeySet, JoseError>>[] = []
+
+    /// What the last fetch left: the last set that came, or why none has;
+    /// none before the first.
+    var last: Outcome<JsonWebKeySet, JoseError>? {
+        get {
+            if let keys {
+                return .Ok(keys)
+            }
+
+            return failure.map({ .Err($0) })
+        }
+    }
+
+    /// What is answered without a fetch: the set, or, while the next fetch
+    /// may not be, what the last left. None while one is under way.
+    fn known(_ id: String?, at now: UtcDateTime) -> Outcome<JsonWebKeySet, JoseError>? {
+        if let set = answer(id, at: now) {
+            return .Ok(set)
+        }
+
+        if let next, !isFetching, now < next {
+            return last
+        }
+
+        return none
+    }
 
     /// The set, if it is fresh and has the key id that is asked for.
     fn answer(_ id: String?, at now: UtcDateTime) -> JsonWebKeySet? {

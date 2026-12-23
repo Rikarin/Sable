@@ -85,7 +85,7 @@ fn send(_ pair: inout QuicPair, _ bytes: U8[], on id: Int, fromClient: Bool) -> 
         return finished && (fromClient ? pair.server.isFinished(id) : pair.client.isFinished(id))
     }
 
-    require(done, "the transfer did not end: \(all.count) of \(bytes.count) bytes came")
+    require(done, "the transfer did not end: \(all.count) of \(bytes.count) bytes came, \(pair.client.error:?), \(pair.client.packetsLost) lost")
     return all
 }
 
@@ -295,11 +295,7 @@ fn aPeersStreamLimitHoldsNewStreamsBackUntilOthersEnd() throws {
     }
 
     expect(pair.run { pair in
-        if let id = try? pair.client.openStream(bidirectional: true) {
-            return id != none
-        }
-
-        return false
+        (try? pair.client.openStream(bidirectional: true)) != none
     })
 }
 
@@ -431,6 +427,58 @@ fn aClosedConnectionTellsThePeerItsCodeAndReason() {
     expect(pair.client.nextTimeout == none)
 }
 
+@test(arguments: [10, 1000, 1150, 1160, 1170, 1500, 3000, 70_000], ["x", "é", "語", "😀"])
+fn aCloseOfALongReasonTellsThePeerItsCodeAndTheReasonsStart(length: Int, character: String) {
+    // RFC 9000 §19.19, over paths that carry 1,500 bytes, and no more than
+    // the 1,200 every path does (§14).
+    let identity = QuicTestIdentity()
+    for path in [1500, 1200] {
+        var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+        pair.pathMtu = path
+        pair.advance(.seconds(1))
+        let reason = "." + character.repeated(length / character.utf8Count)
+        pair.client.close(errorCode: 7, reason: reason, now: pair.now)
+        let datagram = require(pair.client.poll(now: pair.now))
+        expect(datagram.count <= pair.client.maxDatagramSize && datagram.count <= path, "\(datagram.count) bytes")
+        pair.server.receive(datagram, from: clientAddress, now: pair.now)
+        guard case .Application(let code, let told, let byPeer) = require(pair.server.error) else {
+            expect(false, "the server has \(pair.server.error:?)")
+            continue
+        }
+
+        expect(code == 7 && byPeer && reason.hasPrefix(told))
+        // Whole if it fits, and else as much as does, but for part of a
+        // character.
+        expect(told == reason || datagram.count > pair.client.maxDatagramSize - 4, "\(told.utf8Count) of \(reason.utf8Count) in \(datagram.count)")
+        expect(told == reason || reason.utf8Count > 1100)
+        // This end has it whole.
+        expect(same(pair.client.error, .Application(7, reason: reason, byPeer: false)))
+    }
+}
+
+@test
+fn aCloseOfALongReasonInTheHandshakeFitsADatagram() {
+    // RFC 9000 §10.2.3: the application's code and reason are not told
+    // before 1-RTT; the packets of each level there are keys for are one
+    // datagram's.
+    let identity = QuicTestIdentity()
+    for datagrams in 0..<4 {
+        var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+        for _ in 0..<datagrams {
+            if let datagram = pair.client.poll(now: pair.now) {
+                pair.server.receive(datagram, from: clientAddress, now: pair.now)
+            }
+        }
+
+        let reason = "x".repeated(5000)
+        pair.server.close(errorCode: 7, reason: reason, now: pair.now)
+        let datagram = require(pair.server.poll(now: pair.now))
+        expect(datagram.count <= 1200, "\(datagram.count) bytes")
+        pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        expect(pair.client.isClosing)
+    }
+}
+
 @test
 fn aCloseSentLateStillTellsThePeer() {
     // The connection's task came to the engine only after the closing
@@ -489,6 +537,87 @@ fn aConnectionWithNothingSentForItsIdleTimeoutEnds() {
     pair.advance(.seconds(30))
     expect(pair.client.isClosed && same(pair.client.error, .IdleTimeout))
     expect(pair.server.isClosed && same(pair.server.error, .IdleTimeout))
+}
+
+@test(arguments: [(true, false), (false, true), (true, true)])
+fn aConnectionInUseAtEitherEndOutlivesItsIdleTimeout(client: Bool, server: Bool) {
+    var pair = QuicPair(QuicTestIdentity())
+    // What the handshake leaves to say is said before.
+    pair.advance(.seconds(1))
+    pair.client.useCount = client ? 1 : 0
+    pair.server.useCount = server ? 2 : 0
+    let before = pair.clientSent + pair.serverSent
+    pair.advance(.minutes(10))
+    require(!pair.client.isClosing && !pair.server.isClosing)
+
+    // A PING and its ACK each half of the 30 s; two of each where both ends
+    // send one at once.
+    let sent = pair.clientSent + pair.serverSent - before
+    expect(sent >= 78 && sent <= (client && server ? 164 : 82), "\(sent)")
+
+    // One use over is not all of them.
+    pair.client.useCount = 0
+    pair.server.useCount = server ? 1 : 0
+    pair.advance(.minutes(1))
+    expect(pair.client.isClosed != server)
+    pair.server.useCount = 0
+    pair.advance(.seconds(31))
+    expect(pair.client.isClosed && same(pair.client.error, .IdleTimeout))
+    expect(pair.server.isClosed && same(pair.server.error, .IdleTimeout))
+}
+
+@test
+fn aConnectionInUseSendsItsPingByTheShorterIdleTimeoutAndAgainWhereItIsLost() {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.idleTimeout = .seconds(8)
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.exchange()
+    pair.advance(.seconds(1))
+    pair.client.useCount = 1
+    var lost = 0
+    pair.lose = { fromClient, _ in
+        if fromClient && lost < 2 {
+            lost += 1
+            return true
+        }
+
+        return false
+    }
+
+    pair.advance(.seconds(60))
+    expect(lost == 2)
+    expect(!pair.client.isClosing && !pair.server.isClosing)
+}
+
+@test
+fn aPeerThatHasGoneIsFoundByTheIdleTimeoutOfAConnectionInUse() {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(1))
+    pair.client.useCount = 1
+    pair.server.useCount = 1
+    pair.lose = { _, _ in true }
+    // The timeout begins again with the first PING, and with no other.
+    pair.advance(.seconds(40))
+    expect(!pair.client.isClosing && !pair.server.isClosing)
+    pair.advance(.seconds(6))
+    expect(pair.client.isClosed && same(pair.client.error, .IdleTimeout))
+    expect(pair.server.isClosed && same(pair.server.error, .IdleTimeout))
+}
+
+@test
+fn aConnectionInUseWithNoIdleTimeoutSendsNoPing() {
+    let identity = QuicTestIdentity()
+    var clientOptions = identity.clientOptions()
+    clientOptions.connection.idleTimeout = .zero
+    var serverOptions = identity.serverOptions()
+    serverOptions.connection.idleTimeout = .zero
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    pair.exchange()
+    pair.advance(.minutes(1))
+    pair.client.useCount = 1
+    pair.exchange()
+    expect(pair.client.nextTimeout == none)
 }
 
 @test
@@ -594,7 +723,8 @@ fn aNewPathThatDoesNotAnswerIsGivenUp() throws {
     pair.server.receive(datagram, from: moved, now: pair.now)
     expect(pair.server.remoteAddress == moved)
     pair.lose = { _, _ in true }
-    pair.advance(.seconds(2))
+    // Three probe timeouts of a path not known (RFC 9000 §8.2.4).
+    pair.advance(.seconds(4))
     expect(pair.server.remoteAddress == clientAddress)
     pair.lose = { _, _ in false }
     pair.advance(.seconds(2))
@@ -607,7 +737,9 @@ fn aLongOutageIsPersistentCongestionAndTheTransferRecovers(control: QuicCongesti
     let identity = QuicTestIdentity()
     var clientOptions = identity.clientOptions()
     clientOptions.connection.congestionControl = control
-    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), lose: { fromClient, index in fromClient && index >= 60 && index < 140 })
+    // A window full of datagrams, and then two for each probe timeout: they
+    // are over before the idle timeout.
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: identity.serverOptions(), lose: { fromClient, index in fromClient && index >= 60 && index < 110 })
     pair.exchange()
     pair.advance(.milliseconds(100))
     let id = try require(pair.client.openStream(bidirectional: false))

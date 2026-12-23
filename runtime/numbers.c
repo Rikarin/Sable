@@ -58,6 +58,11 @@ static inline int32_t floor_log10_power_of_two(int32_t e) {
     return (int32_t)(((int64_t)e * 1262611) >> 22);
 }
 
+// Of 3/4 * 2^e.
+static inline int32_t floor_log10_three_quarters(int32_t e) {
+    return (int32_t)(((int64_t)e * 1262611 - 524031) >> 22);
+}
+
 // The high 64 bits of a 128 by 64-bit product, its last bit set if what is
 // below is more than the rounding of the power can account for.
 static inline uint64_t round_to_odd(const uint64_t power[2], uint64_t factor) {
@@ -67,25 +72,24 @@ static inline uint64_t round_to_odd(const uint64_t power[2], uint64_t factor) {
 }
 
 // The shortest decimal between the midpoints to a float's neighbours, the
-// nearest to the float where there are more, for a float significand * 2^exponent
-// that is no power of two, so that its neighbours are equally far: R. Giulietti's
-// Schubfach ("The Schubfach way to render doubles", 2020). With k the floor of
-// log10 of the float's spacing, one at most of the multiples of 10^(k + 1) is
-// between the midpoints, and one at least of 10^k's. The midpoints are too when
-// the significand is even, as text at one reads back as the even neighbour.
+// nearest to the float where there are more, for a float significand * 2^exponent:
+// R. Giulietti's Schubfach ("The Schubfach way to render doubles", 2020). With k
+// the floor of log10 of what is between the midpoints, one at most of the
+// multiples of 10^(k + 1) is between them, and one at least of 10^k's. The
+// midpoints are too when the significand is even, as text at one reads back as
+// the even neighbour.
 //
-// For a power of two the nearest decimal of the fewest digits can be outside
-// the midpoints on the nearer side, where Sable writes one digit more
-// rather than a decimal that is not the nearest: see format_f64.
-static Decimal shortest_decimal(uint64_t significand, int32_t exponent) {
+// A power of two is 'close_below': its neighbour below is half as far as the one
+// above, so the midpoint there is a quarter of the spacing away, not half.
+static Decimal shortest_decimal(uint64_t significand, int32_t exponent, bool close_below) {
     uint64_t odd = significand & 1;
-    int32_t k = floor_log10_power_of_two(exponent);
+    int32_t k = close_below ? floor_log10_three_quarters(exponent) : floor_log10_power_of_two(exponent);
     int32_t shift = exponent + floor_log2_power_of_ten(-k) + 1;
     const uint64_t *power = powers_of_ten[-k - POWER_LEAST];
 
     // Four times the value and its midpoints, over 10^k.
     uint64_t four = significand << 2;
-    uint64_t lower = round_to_odd(power, (four - 2) << shift);
+    uint64_t lower = round_to_odd(power, (four - 2 + close_below) << shift);
     uint64_t value = round_to_odd(power, four << shift);
     uint64_t upper = round_to_odd(power, (four + 2) << shift);
     lower += odd;
@@ -187,24 +191,6 @@ static int layout_float(bool negative, Decimal decimal, char *text) {
     return (int)(out + 1 + count - text);
 }
 
-// The decimal of printf's %.Ne text, its sign aside.
-static Decimal decimal_of_scientific(const char *text) {
-    Decimal decimal = { 0, 0 };
-    bool fraction = false;
-    for (; *text != 'e' && *text != '\0'; text++) {
-        if (*text >= '0' && *text <= '9') {
-            decimal.digits = decimal.digits * 10 + (uint64_t)(*text - '0');
-            decimal.exponent -= fraction;
-        } else if (*text != '-') {
-            // The point.
-            fraction = true;
-        }
-    }
-
-    decimal.exponent += *text == 'e' ? atoi(text + 1) : 0;
-    return decimal;
-}
-
 // NaN, an infinity or a zero, which have no digits to find; 0 for another.
 static int format_special(double value, char *text) {
     const char *special;
@@ -227,7 +213,7 @@ static int format_special(double value, char *text) {
 enum { FLOAT_TEXT = 32 };
 
 // A float is written as its shortest digits that read back as it, the nearest
-// to it of as many digits: 0.1, not 0.10000000000000001. How many bytes.
+// to it of those of as many digits: 0.1, not 0.10000000000000001. How many bytes.
 static int format_f64(double value, char *text) {
     int special = format_special(value, text);
     if (special != 0) {
@@ -244,26 +230,14 @@ static int format_f64(double value, char *text) {
         return layout_float(value < 0, decimal, text);
     }
 
-    // A power of two is nearer to the neighbour below it than to the one above.
-    if (fraction == 0 && exponent > 1) {
-        char scientific[FLOAT_TEXT];
-        for (int precision = 1; precision <= 17; precision++) {
-            snprintf(scientific, sizeof scientific, "%.*e", precision - 1, magnitude);
-            if (precision == 17 || strtod(scientific, NULL) == magnitude) {
-                break;
-            }
-        }
-
-        return layout_float(value < 0, decimal_of_scientific(scientific), text);
-    }
-
+    bool close_below = fraction == 0 && exponent > 1;
     if (exponent != 0) {
         fraction |= 0x10000000000000u;
     } else {
         exponent = 1;
     }
 
-    return layout_float(value < 0, shortest_decimal(fraction, exponent - 1075), text);
+    return layout_float(value < 0, shortest_decimal(fraction, exponent - 1075, close_below), text);
 }
 
 // F32 the same way, against a float: 1.1, not 1.10000002.
@@ -283,25 +257,43 @@ static int format_f32(float value, char *text) {
         return layout_float(value < 0, decimal, text);
     }
 
-    if (fraction == 0 && exponent > 1) {
-        char scientific[FLOAT_TEXT];
-        for (int precision = 1; precision <= 9; precision++) {
-            snprintf(scientific, sizeof scientific, "%.*e", precision - 1, (double)magnitude);
-            if (precision == 9 || strtof(scientific, NULL) == magnitude) {
-                break;
-            }
-        }
-
-        return layout_float(value < 0, decimal_of_scientific(scientific), text);
-    }
-
+    bool close_below = fraction == 0 && exponent > 1;
     if (exponent != 0) {
         fraction |= 0x800000u;
     } else {
         exponent = 1;
     }
 
-    return layout_float(value < 0, shortest_decimal(fraction, exponent - 150), text);
+    return layout_float(value < 0, shortest_decimal(fraction, exponent - 150, close_below), text);
+}
+
+// A float of fewer bits, F16 or BF16, against its own neighbours: 0.1 for the
+// half 0.0999755859375. It comes as the F32 it widens to exactly; 'precision' is
+// the bits of its significand, the leading one among them, and 'least' the
+// exponent of two of its least normal number.
+static int format_narrow(float value, int32_t precision, int32_t least, char *text) {
+    int special = format_special(value, text);
+    if (special != 0) {
+        return special;
+    }
+
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    uint32_t fraction = bits & 0x7fffffu;
+    int32_t exponent = (int32_t)(bits >> 23 & 0xff);
+    if (exponent != 0) {
+        fraction |= 0x800000u;
+    } else {
+        exponent = 1;
+    }
+
+    // The spacing of its neighbours, 2^spacing: below the least normal number
+    // it stays what it is there.
+    exponent -= 150;
+    int32_t spacing = exponent + 24 - precision, finest = least + 1 - precision;
+    bool close_below = fraction == 0x800000u && spacing > finest;
+    spacing = spacing > finest ? spacing : finest;
+    return layout_float(value < 0, shortest_decimal(fraction >> (spacing - exponent), spacing, close_below), text);
 }
 
 // ---- Reading floats ---------------------------------------------------------

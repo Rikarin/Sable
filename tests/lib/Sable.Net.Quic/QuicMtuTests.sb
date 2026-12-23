@@ -94,3 +94,75 @@ fn aPathThatComesToCarryLessIsSearchedAgain() throws {
     pair.advance(.seconds(10))
     expect(pair.client.maxDatagramSize <= 1300 && pair.client.maxDatagramSize > 1284, "\(pair.client.maxDatagramSize)")
 }
+
+@test
+fn aConnectionThatMovesSearchesTheNewPath() throws {
+    // RFC 9000 §14.3 and RFC 8899 §5.2: what the old path carried says
+    // nothing of the new one.
+    var pair = searched(.max)
+    expect(pair.client.maxDatagramSize > 1400 && pair.server.maxDatagramSize > 1400)
+    pair.pathMtu = 1300
+    pair.clientFrom = SocketAddress(IpAddress(127, 0, 0, 2), port: 50001)
+    expect(pair.client.migrate(now: pair.now))
+    expect(pair.client.maxDatagramSize == 1200)
+    expect(pair.run { pair in pair.client.isPathValidated == true && pair.server.isPathValidated == true })
+    let id = try require(pair.client.openStream(bidirectional: false))
+    let lost = pair.client.packetsLost
+    try pair.client.write(id, pattern(20_000))
+    pair.advance(.seconds(10))
+    expect(try pair.server.read(id, upTo: .max) == pattern(20_000))
+    expect(pair.client.packetsLost - lost < 20)
+    for engine in [pair.client, pair.server] {
+        expect(engine.maxDatagramSize <= 1300 && engine.maxDatagramSize > 1284, "\(engine.maxDatagramSize)")
+    }
+}
+
+@test
+fn aProbeOfTheOldPathSaysNothingOfTheNew() throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: identity.serverOptions())
+    // The client's first probe on its way as it moves.
+    var probe: U8[]? = none
+    for _ in 0..<20 {
+        if let datagram = pair.client.poll(now: pair.now) {
+            if datagram.count > 1200 {
+                probe = datagram
+                break
+            }
+
+            pair.server.receive(datagram, from: clientAddress, now: pair.now)
+        }
+
+        while let datagram = pair.server.poll(now: pair.now) {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+
+        pair.now = pair.now + Duration.milliseconds(1)
+        pair.fire()
+    }
+
+    let sent = require(probe)
+    expect(pair.client.migrate(now: pair.now))
+    pair.pathMtu = 1200
+    pair.server.receive(sent, from: clientAddress, now: pair.now)
+    pair.advance(.seconds(10))
+    expect(pair.client.maxDatagramSize == 1200, "\(pair.client.maxDatagramSize)")
+}
+
+@test
+fn aDatagramTooLargeForTheNewPathDoesNotHoldUpTheNext() throws {
+    // RFC 9221 §5: a DATAGRAM may be lost, and those after it still go.
+    let large = QuicTestIdentity()
+    var clientOptions = large.clientOptions()
+    var serverOptions = large.serverOptions()
+    clientOptions.connection.maxDatagramFrameSize = 65535
+    serverOptions.connection.maxDatagramFrameSize = 65535
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    pair.advance(.seconds(10))
+    pair.pathMtu = 1200
+    try pair.client.sendDatagram(pattern(1350))
+    try pair.client.sendDatagram([1, 2, 3])
+    expect(pair.client.migrate(now: pair.now))
+    pair.advance(.seconds(1))
+    expect(pair.server.receiveDatagram() == [1, 2, 3])
+}

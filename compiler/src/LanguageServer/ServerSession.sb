@@ -1,0 +1,227 @@
+module Main
+
+// The language server asked from a command (#1236): 'sable query' and
+// 'sable refactor' load the package or workspace of the current directory
+// as an editor's folder, ask the requests an editor would, of the same
+// handlers, and end. Nothing is written on the protocol's stream, and
+// what the server logs is kept, to be shown where an answer fails.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+
+/// A place as a command line gives it, found in the workspace.
+struct AskedPlace {
+    let document: LspDocument
+    let span: TextSpan
+}
+
+/// What a command line asks that there is no answer to.
+struct AskError: Error {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+}
+
+final class ServerSession {
+    let server: LanguageServer
+    let root: String
+
+    /// Loads the workspace, or else the package, that a directory is in;
+    /// the directory's own files where it is in none.
+    init(_ directory: String) throws(PackageError) {
+        var home = directory
+        if let nearest = Workspace.findManifestDirectory(directory) {
+            home = try Workspace.enclosing(nearest) ?? nearest
+        }
+
+        root = LspWorkspace.fullPath(home)
+        server = LanguageServer()
+        server.writer.isMuted = true
+        LanguageServer.quiet.store(GlobalOptions.current.verbosity != .Verbose, .Relaxed)
+        server.initialized = true
+        server.clientReady = true
+        server.resolveActions = true
+        server.resourceOperations = true
+        server.disabledActions = true
+        server.prompts = true
+        server.folders = [root]
+        server.load([root], report: false)
+    }
+
+    var snapshot: LspSnapshot => server.workspace.current
+
+    /// A request's answer, waited for where it needs an analysis: the
+    /// loop's part, with no other request to see to.
+    fn ask<T>(_ request: (LspSnapshot) throws(LspError) -> T) throws(AskError) -> T {
+        while true {
+            do {
+                return try request(snapshot)
+            } catch {
+                if error.code != LspError.pending {
+                    throw AskError(error.message)
+                }
+            }
+
+            for frame in server.take(within: none) {
+                match frame {
+                    case .Built => {
+                        _ = server.analyses.ended({ self.server.log($0) })
+                    }
+                    case .Lowered => server.loweringEnded()
+                    case .Indexed => server.libraryIndexed()
+                    default       => { }
+                }
+            }
+        }
+    }
+
+    fn ask(_ method: String, _ parameters: JsonValue) throws(AskError) -> JsonValue {
+        return try ask { snapshot in try server.dispatch(method, snapshot, parameters) }
+    }
+
+    /// A path as answers write it, with '/': from the current directory
+    /// where it is the workspace's, else whole.
+    fn shown(_ path: String) -> String {
+        let whole = LspWorkspace.fullPath(path)
+        let isOwn = whole == root || whole.hasPrefix(root + "/") || whole.hasPrefix(root + "\\")
+        let near = isOwn ? Path.relative(whole, to: LspWorkspace.fullPath(".")) ?? whole : whole
+        return near.replacing("\\", with: "/")
+    }
+
+    /// A path from the workspace's directory, as a diff names it.
+    fn named(_ path: String) -> String => (Path.relative(LspWorkspace.fullPath(path), to: root) ?? path).replacing("\\", with: "/")
+
+    // Places
+    // -----------------------------------------------------------------------
+
+    /// The declarations of a document, each with its qualified name: its
+    /// module, the types it is in, its own.
+    static fn declarations(_ document: LspDocument) -> (path: String, node: SyntaxNode, selection: TextSpan)[] {
+        var found: (path: String, node: SyntaxNode, selection: TextSpan)[] = []
+        ServerSession.collect(LanguageServer.membersOfFile(document.file.root), LanguageServer.moduleOf(document) ?? "", &found)
+        return found
+    }
+
+    static fn collect(_ members: SyntaxNode[], _ around: String, _ found: inout (path: String, node: SyntaxNode, selection: TextSpan)[]) {
+        for member in members {
+            let (outlined, children) = LanguageServer.outlineOf(member)
+            if outlined.isEmpty {
+                continue
+            }
+
+            // 'extension Shapes.Box<Int>' holds members of 'Box'.
+            var name = outlined
+            let isExtension = ExtensionDeclarationSyntax.cast(member) != none
+            if isExtension {
+                name = String(name.dropFirst("extension ".count))
+                name = String(name.split("<")[0])
+                name = String(name.split(".").last ?? "")
+            }
+
+            let path = around.isEmpty ? name : "\(around).\(name)"
+            if !isExtension {
+                found.append((path: path, node: member, selection: LanguageServer.selectionOf(member)))
+            }
+
+            ServerSession.collect(children, path, &found)
+        }
+    }
+
+    /// Where a command line says: 'file:line:column', from 1, columns in
+    /// UTF-16 units as diagnostics have them, a range of them
+    /// 'file:line:column-line:column'; or a declaration's name, qualified
+    /// as far as it needs to be, which overloads share.
+    fn places(_ written: String) throws(AskError) -> AskedPlace[] {
+        if let (path, from, to) = ServerSession.position(written) {
+            guard let document = snapshot.documents[LspWorkspace.keyOf(LspWorkspace.uriOf(path))] else {
+                throw AskError(File.exists(path) ? "'\(path)' is no source file of \(shown(root))" : "there is no file '\(path)'")
+            }
+
+            let start = document.lines.offsetOf(from)
+            let back = document.lines.positionOf(start)
+            if back.line != from.line || back.character != from.character {
+                throw AskError("'\(path)' has no line \(from.line + 1), column \(from.character + 1)")
+            }
+
+            return [AskedPlace(document: document, span: TextSpan(from: start, to: document.lines.offsetOf(to).max(other: start)))]
+        }
+
+        var found: AskedPlace[] = []
+        for document in documents() where document.text.contains(String(written.split(".").last ?? "")) || written.hasSuffix("init") {
+            for (path, _, selection) in ServerSession.declarations(document) where path == written || path.hasSuffix("." + written) {
+                found.append(AskedPlace(document: document, span: TextSpan(start: selection.start, length: 0)))
+            }
+        }
+
+        if found.isEmpty {
+            throw AskError("nothing is declared as '\(written)' in \(shown(root)); a place is 'file:line:column', or a name such as 'Module.Type.member'")
+        }
+
+        return found
+    }
+
+    /// The one place there is of what a command line says.
+    fn place(_ written: String) throws(AskError) -> AskedPlace {
+        let found = try places(written)
+        if found.count > 1 {
+            let each = found.map { placeText($0.document, $0.span.start) }
+            throw AskError("'\(written)' is declared \(found.count) times; say which by its place: \(each.joined(separator: ", "))")
+        }
+
+        return found[0]
+    }
+
+    fn placeText(_ document: LspDocument, _ offset: Int) -> String {
+        let position = document.lines.positionOf(offset)
+        return "\(shown(document.file.path)):\(position.line + 1):\(position.character + 1)"
+    }
+
+    /// The workspace's documents, by path.
+    fn documents() -> LspDocument[] {
+        var all: LspDocument[] = []
+        for (_, document) in snapshot.documents {
+            all.append(document)
+        }
+
+        all.sort(by: { compareText($0.uri, $1.uri) < 0 })
+        return all
+    }
+
+    /// 'a/b.sb:12:9' or 'a/b.sb:12:9-14:2'; none for a name.
+    static fn position(_ written: String) -> (path: String, from: LspPosition, to: LspPosition)? {
+        guard let marker = written.lastIndex(of: ".sb:") else {
+            return none
+        }
+
+        let path = String(written[written.startIndex..<marker]) + ".sb"
+        let numbers = String(written.dropFirst(path.count + 1))
+        let ends = numbers.split("-").map { String($0) }
+        var places: LspPosition[] = []
+        for end in ends {
+            let parts = end.split(":").map { String($0).toInt() ?? 0 }
+            if parts.count != 2 || parts[0] < 1 || parts[1] < 1 {
+                return none
+            }
+
+            places.append(LspPosition(parts[0] - 1, parts[1] - 1))
+        }
+
+        return places.isEmpty || places.count > 2 ? none : (path: path, from: places[0], to: places[places.count - 1])
+    }
+
+    /// A place as a request's parameters.
+    static fn parameters(_ place: AskedPlace, _ others: Member[] = []) -> JsonValue {
+        var members = [
+            member("textDocument", object([member("uri", text(place.document.uri))])),
+            member("position", Lsp.position(place.document.lines.positionOf(place.span.start))),
+        ]
+        members.append(contentsOf: others)
+        return object(members)
+    }
+}

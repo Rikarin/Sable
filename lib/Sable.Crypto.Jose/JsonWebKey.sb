@@ -39,13 +39,11 @@ public struct JsonWebKey: Sendable {
     /// 'use': "sig" or "enc", if it says.
     public var use: String?
 
-    /// 'key_ops': the operations it may do, if it says: "sign", "verify",
-    /// "encrypt", "decrypt", "wrapKey", "unwrapKey", "deriveKey",
-    /// "deriveBits".
-    public var operations: String[]?
+    /// 'key_ops': the operations it may do, if it says.
+    public var operations: KeyOperation[]?
 
     /// A JWK of the key and what is said of it.
-    public init(_ material: JwkMaterial, keyId: String? = none, algorithm: String? = none, use: String? = none, operations: String[]? = none) {
+    public init(_ material: JwkMaterial, keyId: String? = none, algorithm: String? = none, use: String? = none, operations: KeyOperation[]? = none) {
         self.material = material
         self.keyId = keyId
         self.algorithm = algorithm
@@ -104,26 +102,40 @@ public struct JsonWebKey: Sendable {
         algorithm = try Base64Url.textMember(value, "alg", what)
         use = try Base64Url.textMember(value, "use", what)
         if let list = field(value, "key_ops") {
-            var names: String[] = []
+            guard case .Array(_) = list else {
+                throw .Malformed(reason: "'key_ops' of a JWK is not a list of names")
+            }
+
+            var named: KeyOperation[] = []
             for item in itemsOf(list) {
                 guard let name = asText(item) else {
                     throw .Malformed(reason: "'key_ops' of a JWK is not a list of names")
                 }
 
-                names.append(name)
+                named.append(.named(name))
             }
 
-            operations = names
+            operations = named
         } else {
             operations = none
         }
     }
 
     /// The key's public JWK, with what is said of it; none of a secret key.
+    /// Its operations are the others of the private key's pairs: "verify"
+    /// for "sign", "encrypt" for "decrypt", "wrapKey" for "unwrapKey". Of
+    /// "deriveKey" and "deriveBits" there is no other, a public key deriving
+    /// nothing: the list is left empty, which a sender by ECDH-ES takes.
+    ///
+    /// ```sable
+    /// var key = JsonWebKey(Ed25519PrivateKey.generate().anyKey)
+    /// key.operations = [.Sign]
+    /// assert(key.publicJwk!.operations! == [.Verify])
+    /// ```
     public var publicJwk: JsonWebKey? {
         get {
             return match material {
-                case .Private(let key) => JsonWebKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, use: use, operations: operations)
+                case .Private(let key) => JsonWebKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, use: use, operations: KeyOperation.ofPublicKey(operations))
                 case .Public(_)        => self
                 case .Symmetric(_)     => none
             }
@@ -169,7 +181,7 @@ public struct JsonWebKey: Sendable {
             }
 
             if let operations {
-                members.append(member("key_ops", array(operations.map({ text($0) }))))
+                members.append(member("key_ops", array(operations.map({ text($0.name) }))))
             }
 
             return render(object(members))
@@ -214,7 +226,7 @@ public struct JsonWebKey: Sendable {
 
     /// Throws unless what the key says of itself lets it do the operation
     /// with the algorithm.
-    fn check(algorithm name: String, use wanted: String, operations allowed: String[:]) throws(JoseError) {
+    fn check(algorithm name: String, use wanted: String, operations allowed: KeyOperation[:]) throws(JoseError) {
         if let algorithm {
             if algorithm != name {
                 throw .UnsuitableKey(reason: "a key for '\(algorithm)', not '\(name)'")
@@ -228,13 +240,11 @@ public struct JsonWebKey: Sendable {
         }
 
         if let operations {
-            for operation in operations {
-                if allowed.contains(operation) {
-                    return
-                }
+            // By their names, which a code's and a signature's share.
+            let names = allowed.map({ $0.name })
+            if !operations.contains(where: { names.contains($0.name) }) {
+                throw .UnsuitableKey(reason: "a key whose operations are none of \(names.joined(separator: ", "))")
             }
-
-            throw .UnsuitableKey(reason: "a key whose operations are none of \(allowed.joined(separator: ", "))")
         }
     }
 }

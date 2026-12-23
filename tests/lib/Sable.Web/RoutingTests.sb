@@ -116,7 +116,7 @@ fn urlsAreMadeFromTheirNamesAndValues() {
 
 @test
 fn aGroupsTemplateIsItsPrefixAndItsOwn() {
-    let joined = template("/{id:int}").prefixed(by: template("/api/orders/"))
+    let joined = try! template("/{id:int}").prefixed(by: template("/api/orders/"))
     expect(joined.text == "/api/orders/{id:int}" && joined.parameterNames == ["id"])
 }
 
@@ -129,4 +129,65 @@ fn theMethodsOfAPathAreItsAllowedOnes() {
     expect(router.allowed("/y").isEmpty)
     expect(router.match(.head, "/x")?.0.template.text == "/x")
     expect(router.endpoints.count == 2)
+}
+
+// RFC 3986 §2.2: an encoded separator is data, and separates nothing.
+@test(arguments: [
+    ("/items/a%2Fb", "a%2Fb"),
+    ("/items/a%2fb%20c", "a%2fb c"),
+    ("/items/..%2F..%2Fx", "..%2F..%2Fx"),
+    ("/items/..%5C..%5cx", "..%5C..%5cx"),
+    ("/items/%%2F", "%%2F"),
+    ("/items/%41%C3%A9", "Aé"),
+    ("/items/100%", "100%"),
+    ("/items/%E9", "%E9"),
+    ("/items/a%20%FF", "a%20%FF"),
+    ("/files/a%2Fb", "a%2Fb"),
+    ("/files/a/b%20c", "a/b c"),
+    ("/files/a/%E9/%20", "a/%E9/ "),
+])
+fn aValueHasNoSeparatorItsPathDidNotShow(_ path: String, _ value: String) async throws {
+    let app = WebApplication()
+    app.get("/items/{name}") { (context: RequestContext) in HttpResponse(.ok, body: HttpBody(text: context.route("name")!)) }
+    app.get("/files/{*path}") { (context: RequestContext) in HttpResponse(.ok, body: HttpBody(text: context.route("path")!)) }
+    let response = await app.handle(HttpServerRequest(.get, path))
+    expect(try await response.body.text() == value)
+}
+
+// RFC 3986 §5.2.4: dot segments are gone before a request is routed.
+@test(arguments: [
+    ("/files/../x", "root x"),
+    ("/files/%2E%2E/x", "root x"),
+    ("/files/a/../../x", "root x"),
+    ("/files/a/../x", "file x"),
+    ("/files/a/%2e/x", "file a/x"),
+])
+fn aCatchAllsValueHasNoDotSegments(_ path: String, _ answer: String) async throws {
+    let app = WebApplication()
+    app.get("/files/{*path}") { (context: RequestContext) in HttpResponse(.ok, body: HttpBody(text: "file " + context.route("path")!)) }
+    app.get("/{*path}") { (context: RequestContext) in HttpResponse(.ok, body: HttpBody(text: "root " + context.route("path")!)) }
+    let response = await app.handle(HttpServerRequest(.get, path))
+    expect(try await response.body.text() == answer)
+}
+
+@test(arguments: [
+    ("/files/{*path}", "/more", "a catch-all parameter is not the last segment"), ("/users/{id}", "/{ID}", "'ID' is a parameter twice"),
+    ("/a/{b?}", "/c", "an optional parameter is not the last segment"),
+])
+fn aGroupsTemplateKeepsToTheRulesOfOne(_ prefix: String, _ own: String, _ why: String) {
+    let error = RouteError.InvalidTemplate(prefix + own, why)
+    expectThrows(error) { _ = try template(own).prefixed(by: template(prefix)) }
+    let app = WebApplication()
+    app.group(prefix).get(own) { () in "x" }
+    expectThrows(error) { _ = try app.routes() }
+}
+
+@test
+fn aUrlIsAPathOfThisSite() {
+    expect(template("/{*path}").url(["path": "/evil.example"]) == "/evil.example")
+    expect(template("/{*path}").url(["path": "\\evil.example"]) == "/%5Cevil.example")
+    expect(template("/{*path}").url([:]) == "/")
+    expect(template("/{a}/{b}").url(["a": "", "b": "evil.example"]) == none)
+    expect(template("/a/{b?}").url(["b": ""]) == "/a")
+    expect(template("/č b/{a}").url(["a": "ž"]) == "/%C4%8D%20b/%C5%BE")
 }

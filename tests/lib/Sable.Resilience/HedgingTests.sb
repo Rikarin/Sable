@@ -96,3 +96,80 @@ fn whenEveryAttemptFailsTheLastIsThrown() async {
     assertEqual((await result.value).error as? Bad, Bad(2))
     assertEqual(calls.load(), 3)
 }
+
+// What a pipeline let go.
+fn discarding(_ options: HedgingOptions<Int>, _ clock: TestClock<Instant>, _ discarded: Mutex<Int[]>) -> ResiliencePipeline<Int> {
+    return ResiliencePipelineBuilder<Int>(clock: clock)
+        .addHedging(options)
+        .onDiscard { value in
+        discarded.withLock { $0.append(value) }
+    }
+        .build()
+}
+
+@test
+fn anAttemptThatLosesAndGivesAValueAllTheSameIsDiscarded() async {
+    let clock = TestClock()
+    let discarded = Mutex<Int[]>([])
+    let pipeline = discarding(HedgingOptions(maxHedgedAttempts: 1, delay: .milliseconds(30)), clock, discarded)
+    let calls = Atomic(0)
+    let answer = Task.spawn {
+        try! await pipeline.execute {
+            if calls.add(1) > 0 {
+                return 200
+            }
+
+            // Cancelled, and gives its value nonetheless.
+            try? await clock.sleep(for: .minutes(1))
+            return 100
+        }
+    }
+
+    await clock.advance(by: .milliseconds(30))
+    assertEqual(await answer.value, 200)
+    assertEqual(discarded.withLock { $0 }, [100])
+}
+
+@test
+fn everyOutcomeButTheWinnersIsDiscardedOnce() async {
+    let clock = TestClock()
+    let discarded = Mutex<Int[]>([])
+    let options = HedgingOptions<Int>(maxHedgedAttempts: 3, delay: .seconds(1), shouldHandle: { ($0.ok ?? 0) < 10 })
+    let pipeline = discarding(options, clock, discarded)
+    let calls = Atomic(0)
+    let answer = Task.spawn {
+        try! await pipeline.execute {
+            match calls.add(1) {
+                case 0 => {
+                    // Outlives them all.
+                    try? await clock.sleep(for: .minutes(1))
+                    return 100
+                }
+                case 1 => {
+                    return 1
+                }
+                case 2 => {
+                    return 2
+                }
+                default => {
+                    return 200
+                }
+            }
+        }
+    }
+
+    await clock.advance(by: .seconds(1))
+    assertEqual(await answer.value, 200)
+    assertEqual(discarded.withLock { $0 }, [1, 2, 100])
+}
+
+@test
+fn whereEveryValueFailsTheLastIsKept() async {
+    let clock = TestClock()
+    let discarded = Mutex<Int[]>([])
+    let options = HedgingOptions<Int>(maxHedgedAttempts: 2, delay: none, shouldHandle: { _outcome in true })
+    let pipeline = discarding(options, clock, discarded)
+    let calls = Atomic(0)
+    assertEqual(try! await pipeline.execute { calls.add(1) }, 2)
+    assertEqual(discarded.withLock { $0 }, [0, 1])
+}

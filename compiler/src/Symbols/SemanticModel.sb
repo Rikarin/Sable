@@ -43,9 +43,9 @@ public final class SemanticModel {
     /// this model.
     public private(set) var bodiesBound: Bool = false
 
-    /// The spans of the bodies not bound, as kept (Compilation.keepsBody).
-    var keptBodies: TextSpan[] = []
-    var keptDeclarations = Set<SyntaxNode>()
+    /// The declarations whose bodies are not bound, as kept
+    /// (Compilation.keepsBody): the file's root for its top-level code.
+    var keptBodies = Set<SyntaxNode>()
 
     /// Each accessor's function, made once (keyed by the accessor's node):
     /// shared by a file's model and its member models, so that each asks
@@ -147,10 +147,11 @@ public final class SemanticModel {
         capturedScope = scope
     }
 
-    /// Diagnostics from binding this file's bodies.
+    /// Diagnostics from binding this file's bodies: none of a file whose
+    /// parse was cut short, whose bodies are not all there.
     public fn getDiagnostics() -> SableDiagnostic[] {
         ensureBound()
-        return diagnostics
+        return tree.isCutShort ? [] : diagnostics
     }
 
     /// The bound node for a piece of syntax, if there is one.
@@ -585,21 +586,7 @@ public final class SemanticModel {
             return
         }
 
-        // Types declared inside bodies exist once those bodies are bound,
-        // and their own members can declare more. Document order visits an
-        // outer one before anything inside it, so one pass reaches them all.
-        for node in root.descendantNodes() {
-            guard let statement = DeclarationStatementSyntax.cast(node) else {
-                continue
-            }
-
-            let declaration = statement.declaration.node
-            if FunctionDeclarationSyntax.cast(declaration) != none || compilation.getDeclaredSymbol(declaration) == none || inKeptBody(declaration) {
-                continue
-            }
-
-            bindMember(declaration, scope)
-        }
+        bindLocalTypes(root, scope)
 
         // Binding those may have bound signatures of their own.
         compilation.typeBinder.forceAll()
@@ -616,6 +603,76 @@ public final class SemanticModel {
         for (array, type, owner) in arguments {
             bindInitializer(array, owner, type, scope)
         }
+    }
+
+    /// Binds the types declared inside the bodies under 'root'. They exist
+    /// once those bodies are bound, and their own members can declare more.
+    /// Document order visits an outer one before anything inside it, so one
+    /// pass reaches them all.
+    fn bindLocalTypes(_ root: SyntaxNode, _ scope: FileScope) {
+        for node in root.descendantNodes(descendInto: { $0 == root || !self.keptBodies.contains($0) }) {
+            guard let statement = DeclarationStatementSyntax.cast(node) else {
+                continue
+            }
+
+            let declaration = statement.declaration.node
+            if FunctionDeclarationSyntax.cast(declaration) != none || compilation.getDeclaredSymbol(declaration) == none || inKeptBody(declaration) {
+                continue
+            }
+
+            bindMember(declaration, scope)
+        }
+    }
+
+    /// Binds the bodies this model kept that are kept no more
+    /// (Compilation.keepsBody), as it would have bound them with the rest:
+    /// what a unit lowered whole after all, or a body reached after all, is
+    /// lowered from (KeptParts). A model that has bound nothing yet is
+    /// bound: lowering names the functions of the types local to its bodies
+    /// before it asks for any body, and they are declared as those are bound.
+    public fn bindReleased() {
+        ensureBound()
+        var released: SyntaxNode[] = []
+        for declaration in keptBodies {
+            if compilation.keepsBody?(declaration) != true {
+                released.append(declaration)
+            }
+        }
+
+        if released.isEmpty {
+            return
+        }
+
+        released.sort(by: { $0.span.start < $1.span.start })
+        for declaration in released {
+            keptBodies.remove(declaration)
+        }
+
+        let scope = compilation.getFileScope(tree)
+        for declaration in released {
+            if let unit = CompilationUnitSyntax.cast(declaration) {
+                bindTopLevelCode(unit, scope)
+                for written in unit.members {
+                    if TopLevelStatementSyntax.cast(written.node) != none {
+                        bindLocalTypes(written.node, scope)
+                    }
+                }
+
+                continue
+            }
+
+            if let accessor = AccessorSyntax.cast(declaration) {
+                if let function = accessors.functions[declaration] {
+                    bindAccessorBody(accessor, function, scope)
+                }
+            } else if let function = declaredSymbol(declaration) as? FunctionSymbol {
+                bindFunctionBody(declaration, function, scope)
+            }
+
+            bindLocalTypes(declaration, scope)
+        }
+
+        compilation.typeBinder.forceAll()
     }
 
     fn bindMember(_ member: SyntaxNode, _ scope: FileScope) {
@@ -668,9 +725,13 @@ public final class SemanticModel {
         }
 
         if member == none && compilation.keepsBody?(unit.node) == true {
-            keptBodies.append(unit.node.span)
-            keptDeclarations.insert(unit.node)
+            keptBodies.insert(unit.node)
             return
+        }
+
+        beginsBody(main)
+        defer {
+            endsBody()
         }
 
         let binder = newBinder(scope, main)
@@ -682,16 +743,29 @@ public final class SemanticModel {
         recordComptime(body, main)
     }
 
+    /// A body of the file's begun and ended, to what shows the check as it
+    /// goes (Compilation.meter): not one a member's model binds again.
+    fn beginsBody(_ function: FunctionSymbol) {
+        if member == none, let meter = compilation.meter {
+            meter.begins(function.containingSymbol is NamedTypeSymbol ? "\(function.containingSymbol!.name).\(function.name)" : function.name)
+        }
+    }
+
+    fn endsBody() {
+        if member == none {
+            compilation.meter?.ends()
+        }
+    }
+
     /// Whether a body is kept (Compilation.keepsBody), and so not bound:
     /// what is declared inside it is not bound either.
-    fn keeps(_ declaration: SyntaxNode, _ body: SyntaxNode) -> Bool {
+    fn keeps(_ declaration: SyntaxNode) -> Bool {
         // A member's model binds what lowering asks of a body kept.
         guard member == none, compilation.keepsBody?(declaration) == true else {
             return false
         }
 
-        keptBodies.append(body.span)
-        keptDeclarations.insert(declaration)
+        keptBodies.insert(declaration)
         return true
     }
 
@@ -699,26 +773,29 @@ public final class SemanticModel {
     /// member binds when lowering asks for it (an instance of a generic
     /// function kept).
     public fn keptHolds(_ syntax: SyntaxNode) -> Bool {
-        if keptDeclarations.isEmpty {
+        ensureBound()
+        return inKeptBody(syntax)
+    }
+
+    /// Whether a declaration is kept, or inside a body kept.
+    fn inKeptBody(_ syntax: SyntaxNode) -> Bool {
+        if keptBodies.isEmpty {
             return false
         }
 
+        var topLevel = false
         var at: SyntaxNode? = syntax
         while let node = at {
-            if keptDeclarations.contains(node) {
+            // The root's own body is its top-level statements.
+            if keptBodies.contains(node) && (node == syntax || topLevel || CompilationUnitSyntax.cast(node) == none) {
                 return true
             }
 
+            topLevel = TopLevelStatementSyntax.cast(node) != none
             at = node.parent
         }
 
         return false
-    }
-
-    /// Whether a declaration is inside a body kept.
-    fn inKeptBody(_ declaration: SyntaxNode) -> Bool {
-        let start = declaration.span.start
-        return keptBodies.contains(where: { $0.start <= start && start < $0.start + $0.length })
     }
 
     fn bindAll<Member: SyntaxView>(_ members: SyntaxList<Member>, _ scope: FileScope) {
@@ -727,11 +804,16 @@ public final class SemanticModel {
         }
     }
 
-    /// 'unsafe' modifies a function or an initialiser alone (S3471): what
-    /// a caller must vouch for is a call. Not the 'unsafe' of
-    /// 'unowned(unsafe)', which follows a parenthesis.
+    /// 'unsafe' modifies a function or an initialiser, whose caller vouches
+    /// for a promise, and a stored global or static, whose user does; nothing
+    /// else (S3471). Not the 'unsafe' of 'unowned(unsafe)', which follows a
+    /// parenthesis.
     fn checkUnsafeModifier(_ member: SyntaxNode) {
         if FunctionDeclarationSyntax.cast(member) != none || InitDeclarationSyntax.cast(member) != none {
+            return
+        }
+
+        if let field = compilation.getDeclaredSymbol(member) as? FieldSymbol, field.isUnsafe, !field.isComputed, field.isStatic || field.containingSymbol is ModuleSymbol {
             return
         }
 
@@ -743,7 +825,7 @@ public final class SemanticModel {
                 }
             } else if case .Token(let token) = child {
                 if token.kind == SableKind.UnsafeKeyword.raw && previous != SableKind.OpenParenToken.raw {
-                    diagnostics.append(.error(.ERR_UnsafeNotAFunction, token.span, "only a function can be 'unsafe': what its caller vouches for is a call"))
+                    diagnostics.append(.error(.ERR_UnsafeNotAFunction, token.span, "only a function, or a stored global or static, can be 'unsafe': what its user vouches for is a call, or that no two tasks change it at once"))
                     return
                 }
 
@@ -804,7 +886,7 @@ public final class SemanticModel {
             }
 
             let binder = newBinder(scope, function).forDeclaredDefault(parameter)
-            let value = binder.bindDefaultValue(clause.value, parameter, parameter.type)
+            let value = binder.asTaskBody(clause.value.node, parameter.isSendable, { binder.bindDefaultValue(clause.value, parameter, parameter.type) })
             collect(binder, value)
         }
     }
@@ -835,10 +917,21 @@ public final class SemanticModel {
         }
 
         // A const fn's body runs as other bodies are compiled: never kept.
-        if !function.isConst && keeps(declaration, body ?? expressionBody!) {
+        if !function.isConst && keeps(declaration) {
             return
         }
 
+        bindFunctionBody(declaration, function, scope)
+    }
+
+    /// Binds a function's body, its signature bound already.
+    fn bindFunctionBody(_ declaration: SyntaxNode, _ function: FunctionSymbol, _ scope: FileScope) {
+        beginsBody(function)
+        defer {
+            endsBody()
+        }
+
+        let (body, expressionBody) = SemanticModel.bodiesOf(declaration)
         let binder = newBinder(scope, function)
         if let block = body.flatMap({ BlockSyntax.cast($0) }) {
             bound[declaration] = binder.bindFunctionBody(function, block)
@@ -855,6 +948,27 @@ public final class SemanticModel {
             diagnostics.append(contentsOf: CompileTimeRules.checkBody(made, function))
             recordComptime(made, function)
         }
+    }
+
+    /// The body a member declaration carries, a block or an expression.
+    static fn bodiesOf(_ declaration: SyntaxNode) -> (block: SyntaxNode?, expression: SyntaxNode?) {
+        if let function = FunctionDeclarationSyntax.cast(declaration) {
+            return (block: function.body?.node, expression: function.expressionBody?.node)
+        }
+
+        if let initializer = InitDeclarationSyntax.cast(declaration) {
+            return (block: initializer.body?.node, expression: none)
+        }
+
+        if let deinitializer = DeinitDeclarationSyntax.cast(declaration) {
+            return (block: deinitializer.body?.node, expression: none)
+        }
+
+        if let operation = OperatorDeclarationSyntax.cast(declaration) {
+            return (block: operation.body?.node, expression: operation.expressionBody?.node)
+        }
+
+        return (block: none, expression: SubscriptDeclarationSyntax.cast(declaration)?.expressionBody?.node)
     }
 
     /// Each 'comptime' block in a body, as a function of its own: it runs as
@@ -1085,17 +1199,18 @@ public final class SemanticModel {
 
     /// 'weak' holds an object that may go, so it is a 'var' of an optional
     /// class type, which becomes none when it does; 'unowned' holds an
-    /// object it assumes outlives it, of a class type.
+    /// object it assumes outlives it, of a class type. An 'any P' of a P
+    /// limited to classes is one.
     fn checkReferenceKind(_ declaration: FieldDeclarationSyntax, _ field: FieldSymbol) {
         let span = declaration.declarator.node.span
         let classInside = (field.type as? OptionalTypeSymbol).map { $0.underlyingType.typeKind == .Class } ?? false
-        let weaklyHeld = (field.type as? OptionalTypeSymbol).map { ClassBound.isClass($0.underlyingType) } ?? false
+        let weaklyHeld = (field.type as? OptionalTypeSymbol).map { ClassBound.canBeHeld($0.underlyingType) } ?? false
         if field.referenceKind == .Weak && (!field.isMutable || !weaklyHeld) {
             let what = field.isMutable ? "'\(field.type.toDisplayString())'" : "a 'let'"
-            diagnostics.append(.error(.ERR_WeakNeedsOptionalClass, span, "'weak' needs a 'var' of an optional class type, since it becomes none when its object goes; '\(field.name)' is \(what)"))
-        } else if field.referenceKind == .Unowned && !ClassBound.isClass(field.type) {
+            diagnostics.append(.error(.ERR_WeakNeedsOptionalClass, span, "'weak' needs a 'var' of an optional class type, since it becomes none when its object goes; '\(field.name)' is \(what)\(field.isMutable ? ClassBound.howToHold((field.type as? OptionalTypeSymbol)?.underlyingType ?? field.type) : "")"))
+        } else if field.referenceKind == .Unowned && !ClassBound.canBeHeld(field.type) {
             let optional = classInside ? " (an optional one is 'unowned(unsafe)' or 'weak')" : ""
-            diagnostics.append(.error(.ERR_UnownedNeedsClass, span, "'unowned' needs a class type; '\(field.name)' is '\(field.type.toDisplayString())'\(optional)"))
+            diagnostics.append(.error(.ERR_UnownedNeedsClass, span, "'unowned' needs a class type; '\(field.name)' is '\(field.type.toDisplayString())'\(optional)\(ClassBound.howToHold(field.type))"))
         } else if field.referenceKind == .UnownedUnsafe && field.type.typeKind != .Class && !classInside {
             // 'unowned(unsafe)' is an address: of a class, or none.
             diagnostics.append(.error(.ERR_UnownedNeedsClass, span, "'unowned(unsafe)' needs a class type or an optional one; '\(field.name)' is '\(field.type.toDisplayString())'"))
@@ -1170,20 +1285,32 @@ public final class SemanticModel {
             }
 
             let function = accessorFunction(accessor, owner, valueType)
-            if keeps(accessor.node, (accessor.body?.node ?? accessor.expressionBody?.node)!) {
+            if !function.isConst && keeps(accessor.node) {
                 continue
             }
 
-            let binder = newBinder(scope, function)
-            if let body = accessor.body {
-                bound[accessor.node] = binder.bindFunctionBody(function, body)
-                boundWrites += 1
-            } else if let expression = accessor.expressionBody {
-                bound[accessor.node] = binder.bindExpressionBody(function, expression)
-                boundWrites += 1
-            }
+            bindAccessorBody(accessor, function, scope)
+        }
+    }
 
-            collect(binder, bound[accessor.node])
+    fn bindAccessorBody(_ accessor: AccessorSyntax, _ function: FunctionSymbol, _ scope: FileScope) {
+        beginsBody(function)
+        defer {
+            endsBody()
+        }
+
+        let binder = newBinder(scope, function)
+        if let body = accessor.body {
+            bound[accessor.node] = binder.bindFunctionBody(function, body)
+            boundWrites += 1
+        } else if let expression = accessor.expressionBody {
+            bound[accessor.node] = binder.bindExpressionBody(function, expression)
+            boundWrites += 1
+        }
+
+        collect(binder, bound[accessor.node])
+        if function.isConst, let made = bound[accessor.node] {
+            diagnostics.append(contentsOf: CompileTimeRules.checkBody(made, function))
         }
     }
 
@@ -1244,7 +1371,7 @@ public final class SemanticModel {
         var parameterName: String? = none
         if !isGetter && !SyntaxFacts.isModifyAccessor(accessor.keyword) {
             if let name = accessor.parameterName {
-                parameterName = name.text
+                parameterName = name.name
             } else {
                 parameterName = accessor.keyword.kind == SableKind.DidSetKeyword.raw ? "oldValue" : "newValue"
             }
@@ -1253,6 +1380,7 @@ public final class SemanticModel {
         let name = SemanticModel.accessorName(accessor.keyword)
         let isAsync = isGetter && Symbol.hasModifier(accessor.modifiers, .AsyncKeyword)
         let function = SemanticModel.accessor(compilation, name, owner, accessor.node, isAsync, parameterName, valueType, yields: Compilation.yieldsInPlace(accessor))
+        function.isConst = isGetter && (owner as? FieldSymbol)?.isConst == true
 
         // A plain 'get' or 'set' has the body the compiler writes for it,
         // emitted with its module as any other: another module's unit calls
@@ -1303,7 +1431,7 @@ public final class SemanticModel {
         let isModify = name == SyntaxFacts.modifyAccessorName && ownerFunction != none && ownerFunction.functionKind == .Subscript
         function.isMutating = valueName != none || isModify
         function.isAsync = isAsync
-        function.isStatic = (owner as? FieldSymbol)?.isStatic ?? false
+        function.isStatic = (owner as? FieldSymbol)?.isStatic ?? ownerFunction?.isStatic ?? false
 
         // A subscript's accessors see its indices.
         var parameters: ParameterSymbol[] = []
@@ -1358,7 +1486,8 @@ public final class SemanticModel {
             _ = binder.forDeclaredDefault(declared)
         }
 
-        let value = binder.bindInitializer(written, expected)
+        let isSendable = (owner as? FieldSymbol)?.isSendable ?? (defaultOf as? ParameterSymbol)?.isSendable ?? false
+        let value = binder.asTaskBody(written.node, isSendable, { binder.bindInitializer(written, expected) })
         if let field = owner as? FieldSymbol {
             // 'let run: @Sendable () -> Int = { … }': checked as it is stored.
             if field.isSendable {
@@ -1372,6 +1501,7 @@ public final class SemanticModel {
             initializers[field] = value
         }
 
+        binder.checkTaskUses()
         collect(binder, value)
     }
 

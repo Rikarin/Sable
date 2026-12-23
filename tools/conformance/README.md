@@ -77,7 +77,9 @@ https://sparse.tamu.edu (each archive checked against its SHA-256, only its
 `.mtx` taken out) and `sparse/run.py` solves each with the solvers listed for
 it — direct, Krylov, least squares, LOBPCG — and with dense Gaussian
 elimination, and compares (its head says how closely). The `sparse.yml`
-workflow runs both every night.
+workflow runs both every night, and keeps the matrices between runs. A
+download that is refused or not reached exits with 75 and is an error of its
+own in the run ("The matrices could not be downloaded"), not a failed check.
 
 ## geometry: System.Numerics
 
@@ -142,13 +144,14 @@ array and in place, and what does not open must leave nothing but zeros. With
 
 ## publickey: Wycheproof
 
-The same `data/wycheproof/`: ECDSA and ECDH on P-256, P-384 and P-521, Ed25519,
-X25519, RSA signatures (PSS and PKCS #1 v1.5), RSA's encryption (OAEP and
-PKCS #1 v1.5: each ciphertext decrypted, and each valid message encrypted and
-decrypted back) and the keys of each in PEM, DER and JWK. What is valid must be
-taken and what is invalid refused; what is "acceptable" may be either. What the
-library has nothing for is counted as skipped, with what it is: of OAEP, those
-of SHA-224 and SHA-512/t.
+The same `data/wycheproof/`: ECDSA and ECDH on P-256, P-384, P-521, secp256k1
+and brainpool P-256, P-384 and P-512 (r1), Ed25519, X25519, RSA signatures (PSS
+and PKCS #1 v1.5), RSA's encryption (OAEP and PKCS #1 v1.5: each ciphertext
+decrypted, and each valid message encrypted and decrypted back) and the keys of
+each in PEM, DER and JWK. What is valid must be taken and what is invalid
+refused; what is "acceptable" may be either. What the library has nothing for
+is counted as skipped, with what it is: of OAEP, those of SHA-224 and
+SHA-512/t.
 
 ## pqc: NIST's ACVP and Wycheproof, post-quantum
 
@@ -213,15 +216,16 @@ agree on a key or have recipients of their own, a critical header label).
 `--check` writes nothing and fails if
 either file is not what it would write.
 
-## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8, CMS and timestamp files
+## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8, CMS, timestamp and OCSP files
 
 Not a suite but the maker of the small files of `tests/lib/Sable.Crypto/pkcs8/`,
-`tests/lib/Sable.Crypto.X509/pkcs12/`, `tests/lib/Sable.Crypto.X509/cms/` and
-`tests/lib/Sable.Crypto.X509/timestamp/`: OpenSSL 3.4 or later (for PBMAC1,
+`tests/lib/Sable.Crypto.X509/pkcs12/`, `tests/lib/Sable.Crypto.X509/cms/`,
+`tests/lib/Sable.Crypto.X509/timestamp/` and
+`tests/lib/Sable.Crypto.X509/ocsp/`: OpenSSL 3.4 or later (for PBMAC1,
 and `-legacy`'s provider for RC2) makes new keys, certificates and files of
 each kind into the directory, which are copied over those. The tests know only
-the password the script uses; `pkcs12/ec-bundle.pem` and `timestamp/` carry
-their own certificates, so either may be copied alone.
+the password the script uses; `pkcs12/ec-bundle.pem`, `timestamp/` and `ocsp/`
+carry their own certificates, so each may be copied alone.
 
 ## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, 7-Zip and snzip
 

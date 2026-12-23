@@ -124,6 +124,11 @@ public final class TypeBinder {
         return type
     }
 
+    /// Keeps what a type's name in an expression names.
+    fn named(_ name: SyntaxNode, _ symbol: Symbol) {
+        names[name] = symbol
+    }
+
     var forced: Int = 0
     var forcedLate: Int = 0
 
@@ -319,7 +324,7 @@ public final class TypeBinder {
     /// A function's result type, where a 'some P' is the function's own:
     /// the type its body returns, hidden.
     public fn bindReturnType(_ syntax: TypeSyntax, _ function: FunctionSymbol, _ scope: FileScope?) -> TypeSymbol {
-        let type = bindValueType(syntax, function, scope)
+        let type = givenType(bindValueType(syntax, function, scope), syntax.node.span, hides: true)
         guard var opaque = type as? OpaqueTypeSymbol, opaque.origin == none else {
             return type
         }
@@ -361,6 +366,22 @@ public final class TypeBinder {
         return list.arguments.count
     }
 
+    /// The protocol of 'fn G<Int>.put()'. Named without its arguments, a
+    /// generic one says how they are written: a type may conform to it twice.
+    fn bindExplicitProtocol(_ syntax: TypeSyntax, _ function: FunctionSymbol, _ scope: FileScope?) -> TypeSymbol {
+        if let simple = SimpleNameTypeSyntax.cast(syntax.node), simple.typeArgumentList == none,
+            let proto = lookup(simple.identifier.name, function, scope, syntax.node.span, report: false) as? NamedTypeSymbol, proto.typeKind == .Protocol, !proto.typeParameters.isEmpty {
+            let names = proto.typeParameters.map({ $0.name }).joined(separator: ", ")
+            return error(
+                .ERR_MissingTypeArguments,
+                syntax.node.span,
+                "'\(proto.name)' takes \(proto.typeParameters.count) type argument(s): write 'fn \(proto.name)<…>.\(function.name)', with what '\(names)' is in the conformance it is for"
+            )
+        }
+
+        return bindType(syntax, function, scope)
+    }
+
     public fn bindFunctionSignature(_ function: FunctionSymbol, _ declaration: FunctionDeclarationSyntax) {
         let scope = compilation.currentScope
 
@@ -373,7 +394,7 @@ public final class TypeBinder {
         }
 
         if let explicitProtocol = declaration.explicitProtocol {
-            function.explicitProtocolResolver = { self.bindType(explicitProtocol, function, scope) }
+            function.explicitProtocolResolver = { self.bindExplicitProtocol(explicitProtocol, function, scope) }
         }
 
         bindThrows(function, declaration.throwsSpec, scope)
@@ -437,7 +458,7 @@ public final class TypeBinder {
             }
 
             if let errorType = written.errorType {
-                return self.bindValueType(errorType, function, scope)
+                return self.givenType(self.bindValueType(errorType, function, scope), errorType.node.span)
             }
 
             return self.compilation.core.anyError // bare 'throws' is 'throws(any Error)'
@@ -687,6 +708,31 @@ public final class TypeBinder {
         return type
     }
 
+    /// The type a declaration gives a result, a field, a union's case or
+    /// what it throws. A 'some P' is the type a function's body returns or a
+    /// computed property's getter does, as the whole of it ('hides'):
+    /// anywhere else no value says which it is, and it is S3115 (#1698).
+    public fn givenType(_ type: TypeSymbol, _ span: TextSpan, hides: Bool = false) -> TypeSymbol {
+        var found = TypeBinder.someParameterIn(type)
+        if hides, let whole = type as? OpaqueTypeSymbol {
+            found = none
+            for argument in whole.arguments {
+                found = found ?? TypeBinder.someParameterIn(argument)
+            }
+        }
+
+        guard let loose = found else {
+            return type
+        }
+
+        let place = type is OpaqueTypeSymbol && !hides ? "" : " in '\(type.toDisplayString())'"
+        return error(
+            .ERR_SomeNotAParameter,
+            span,
+            "'\(loose.toDisplayString())'\(place) stands for no type here: only the whole result of a function or of a computed property may be 'some P'; write 'any \(loose.constraint.toDisplayString())', or the concrete type"
+        )
+    }
+
     /// The first 'some P' in a type that is no result's or local's own, or
     /// none.
     public static fn someParameterIn(_ type: TypeSymbol) -> OpaqueTypeSymbol? {
@@ -704,7 +750,7 @@ public final class TypeBinder {
 
     public fn bindUnionCaseFieldType(_ parameter: ParameterSymbol, _ syntax: UnionCaseFieldSyntax) {
         let scope = compilation.currentScope
-        parameter.typeResolver = { self.bindValueType(syntax.type, parameter.containingSymbol ?? parameter, scope) }
+        parameter.typeResolver = { self.givenType(self.bindValueType(syntax.type, parameter.containingSymbol ?? parameter, scope), syntax.type.node.span) }
 
         self.`defer`(about: parameter, { _ = parameter.type })
     }
@@ -722,7 +768,7 @@ public final class TypeBinder {
             }
 
             if let annotation = declaration.declarator.typeAnnotation {
-                let annotated = self.bindValueType(annotation.type, field, scope)
+                let annotated = self.givenType(self.bindValueType(annotation.type, field, scope), annotation.type.node.span, hides: field.isComputed)
                 if let opaque = annotated as? OpaqueTypeSymbol, opaque.origin == none && field.isComputed {
                     return opaque.withOrigin(field)
                 }
@@ -800,10 +846,10 @@ public final class TypeBinder {
 
         // '#embed("file")' is a string literal; '#embed(directory: "dir")' an array of them, by path;
         // with 'bytes: true', 'U8[]' in place of each file's text.
-        if let builtin = BuiltinExpressionSyntax.cast(node), builtin.nameToken.text == "embed", let list = builtin.argumentList, !list.arguments.isEmpty {
+        if let builtin = BuiltinExpressionSyntax.cast(node), builtin.nameToken.name == "embed", let list = builtin.argumentList, !list.arguments.isEmpty {
             let last = list.arguments[list.arguments.count - 1]
             var isBytes = false
-            if last.nameToken?.text == "bytes", let literal = LiteralExpressionSyntax.cast(last.expression.node) {
+            if last.nameToken?.name == "bytes", let literal = LiteralExpressionSyntax.cast(last.expression.node) {
                 isBytes = literal.token.kind == SableKind.TrueKeyword.raw
             }
 
@@ -836,14 +882,14 @@ public final class TypeBinder {
         if let invocation = InvocationExpressionSyntax.cast(node) {
             // 'Counter()': a call to a type's initialiser.
             if let callee = IdentifierNameSyntax.cast(invocation.expression.node) {
-                if let type = lookup(callee.identifier.text, context, scope, callee.node.span) as? NamedTypeSymbol, !type.isGenericDefinition {
+                if let type = lookup(callee.identifier.name, context, scope, callee.node.span) as? NamedTypeSymbol, !type.isGenericDefinition {
                     return type
                 }
             }
 
             // 'Set<Int>()': of a generic one, its arguments written.
             if let callee = GenericNameSyntax.cast(invocation.expression.node) {
-                if let type = lookup(callee.identifier.text, context, scope, callee.node.span) as? NamedTypeSymbol, type.isGenericDefinition {
+                if let type = lookup(callee.identifier.name, context, scope, callee.node.span) as? NamedTypeSymbol, type.isGenericDefinition {
                     return bindGenericName(callee, context, scope)
                 }
             }
@@ -960,15 +1006,15 @@ public final class TypeBinder {
             return inferConstant(conditional.whenTrue, context, scope) ?? inferConstant(conditional.whenFalse, context, scope)
         }
 
-        if let name = IdentifierNameSyntax.cast(node), let other = lookupValue(name.identifier.text, context, scope) as? FieldSymbol {
+        if let name = IdentifierNameSyntax.cast(node), let other = lookupValue(name.identifier.name, context, scope) as? FieldSymbol {
             let type = other.type
             return type.isError ? none : type
         }
 
         // 'Platform.pointerWidth': a type's static member.
         if let access = MemberAccessExpressionSyntax.cast(node), let owner = IdentifierNameSyntax.cast(access.expression.node), let memberName = IdentifierNameSyntax.cast(access.name.node) {
-            if let ownerType = lookup(owner.identifier.text, context, scope, owner.node.span) as? NamedTypeSymbol {
-                for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.text), scope) {
+            if let ownerType = lookup(owner.identifier.name, context, scope, owner.node.span) as? NamedTypeSymbol {
+                for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.name), scope) {
                     if let member = candidate as? FieldSymbol, member.isStatic {
                         let memberType = member.type
                         return memberType.isError ? none : memberType
@@ -980,7 +1026,7 @@ public final class TypeBinder {
         // 'factorial(5)': what the function it calls returns, where those of
         // the name all return the same: which one is called is not known yet.
         if let invocation = InvocationExpressionSyntax.cast(node), let callee = IdentifierNameSyntax.cast(invocation.expression.node) {
-            let overloads = valuesNamed(callee.identifier.text, context, scope)
+            let overloads = valuesNamed(callee.identifier.name, context, scope)
             if let function = overloads.first as? FunctionSymbol, function.typeParameters.isEmpty {
                 let returned = function.returnType
                 let same = overloads.allSatisfy({ ($0 as? FunctionSymbol)?.returnType.equals(returned) ?? true })
@@ -1204,7 +1250,8 @@ public final class TypeBinder {
         self.`defer`(about: proto, { self.bindWhereClause(clause, proto, scope) })
     }
 
-    /// An array extension's conformances, or Optional's, checked once every
+    /// The conformances of an array extension, or of a type extended whose
+    /// own declaration does not have them checked, checked once every
     /// signature is bound.
     public fn deferConformanceCheck(_ carrier: NamedTypeSymbol) {
         deferLate(about: carrier, { ConformanceChecker.check(carrier, self.diagnosticBag, self.compilation) })
@@ -1494,7 +1541,7 @@ public final class TypeBinder {
     /// instead lets the parameter stand for a move-only type (docs/03 §3.3).
     static fn constraints(_ constraint: TypeSyntax, _ parameter: TypeParameterSymbol) -> TypeSyntax[] {
         if let suppressed = SuppressedTypeSyntax.cast(constraint.node), let simple = SimpleNameTypeSyntax.cast(suppressed.constraintType.node) {
-            if simple.identifier.text == "Copyable" && simple.typeArgumentList == none {
+            if simple.identifier.name == "Copyable" && simple.typeArgumentList == none {
                 parameter.allowsNoncopyable = true
                 return []
             }
@@ -1527,7 +1574,7 @@ public final class TypeBinder {
     /// Whether a constraint says '~Copyable' among its parts.
     static fn liftsCopyable(_ type: TypeSyntax) -> Bool {
         if let suppressed = SuppressedTypeSyntax.cast(type.node), let simple = SimpleNameTypeSyntax.cast(suppressed.constraintType.node) {
-            return simple.identifier.text == "Copyable" && simple.typeArgumentList == none
+            return simple.identifier.name == "Copyable" && simple.typeArgumentList == none
         }
 
         guard let composition = CompositionTypeSyntax.cast(type.node) else {
@@ -1762,7 +1809,7 @@ public final class TypeBinder {
             }
 
             for constraint in parameter.constraints {
-                if Conversions.satisfies(arguments[i], substitution.apply(constraint), equivalence) {
+                if Conversions.conforms(arguments[i], substitution.apply(constraint), equivalence) {
                     continue
                 }
 
@@ -1847,7 +1894,7 @@ public final class TypeBinder {
 
         for requirement in definition.conformanceRequirements {
             let subjectType = substitution.apply(requirement.subject)
-            if Conversions.satisfies(subjectType, substitution.apply(requirement.constraint), equivalence) {
+            if Conversions.conforms(subjectType, substitution.apply(requirement.constraint), equivalence) {
                 continue
             }
 
@@ -2116,14 +2163,14 @@ public final class TypeBinder {
 
         if let existential = ExistentialTypeSyntax.cast(node) {
             // 'any Any', a value of any type: no protocol asked of it. 'any Any.Type' is a 'Type'.
-            if let anything = SimpleNameTypeSyntax.cast(existential.constraintType.node), anything.typeArgumentList == none && anything.identifier.text == "Any" {
+            if let anything = SimpleNameTypeSyntax.cast(existential.constraintType.node), anything.typeArgumentList == none && anything.identifier.name == "Any" {
                 if lookup("Any", context, scope, anything.node.span, report: false) == none {
                     return ExistentialTypeSymbol(CompositionTypeSymbol([]))
                 }
             }
 
             if let qualified = QualifiedNameSyntax.cast(existential.constraintType.node), let anything = SimpleNameTypeSyntax.cast(qualified.left.node) {
-                if anything.typeArgumentList == none && anything.identifier.text == "Any" && qualified.right.identifier.text == "Type" && qualified.right.typeArgumentList == none {
+                if anything.typeArgumentList == none && anything.identifier.name == "Any" && qualified.right.identifier.name == "Type" && qualified.right.typeArgumentList == none {
                     if lookup("Any", context, scope, anything.node.span, report: false) == none {
                         return compilation.core.type
                     }
@@ -2206,10 +2253,89 @@ public final class TypeBinder {
                 return conforming
             }
 
+            if let own = TypeBinder.dynamicSelf(selfType, enclosing, context) {
+                return own
+            }
+
             return enclosing.extendedSelf
         }
 
         return ErrorTypeSymbol.instance
+    }
+
+    /// The member of a type that code is in, or a member itself.
+    static fn memberAround(_ context: Symbol) -> Symbol? {
+        var at: Symbol? = context
+        var member: Symbol? = none
+        while let symbol = at, !(symbol is NamedTypeSymbol), !(symbol is ExtensionSymbol) {
+            member = symbol
+            at = symbol.containingSymbol
+        }
+
+        return member
+    }
+
+    /// The 'dynamicSelf' of the class code is in, where 'Self' is that there:
+    /// in a member whose result says it.
+    static fn dynamicSelf(_ context: Symbol) -> TypeParameterSymbol? {
+        let member = TypeBinder.memberAround(context)
+        if let property = member as? FieldSymbol {
+            let owner = (property.containingSymbol as? ExtensionSymbol)?.extendedType ?? property.containingSymbol as? NamedTypeSymbol
+            guard property.isComputed, let own = owner?.dynamicSelf, TypeSubstitution.mentions(property.type, own) else {
+                return none
+            }
+
+            return own
+        }
+
+        return (member as? FunctionSymbol)?.dynamicSelf
+    }
+
+    /// 'Self' written in a class that is not 'final': its 'dynamicSelf' in
+    /// the result of a method, or of a property or subscript only read, and
+    /// in the body of a member with such a result. None anywhere else, as in
+    /// a parameter, where any object of the class may come: the class.
+    static fn dynamicSelf(_ written: SelfTypeSyntax, _ enclosing: NamedTypeSymbol, _ context: Symbol) -> TypeParameterSymbol? {
+        guard let own = enclosing.dynamicSelf, let member = TypeBinder.memberAround(context), let declaration = member.declarations.first else {
+            return none
+        }
+
+        // Itself, optional, or what an array or a tuple holds: what may be a
+        // subclass's where the class's is wanted.
+        var at = Compilation.syntaxParent(written.node)
+        while let around = at,
+            OptionalTypeSyntax.cast(around) != none || FixedSizeArrayTypeSyntax.cast(around) != none || SliceTypeSyntax.cast(around) != none
+            || ParenthesizedTypeSyntax.cast(around) != none || TupleTypeSyntax.cast(around) != none || TupleTypeElementSyntax.cast(around) != none {
+            at = Compilation.syntaxParent(around)
+        }
+
+        if let around = at, let holder = Compilation.syntaxParent(around) {
+            if ReturnClauseSyntax.cast(around) != none && holder == declaration {
+                guard let function = member as? FunctionSymbol else {
+                    return none
+                }
+
+                return function.functionKind == .Ordinary || function.functionKind == .Subscript && !function.hasSetter ? own : none
+            }
+
+            // A property's, 'var next: Self? { get }'.
+            if TypeAnnotationSyntax.cast(around) != none, let property = member as? FieldSymbol, let field = FieldDeclarationSyntax.cast(declaration),
+                field.declarator.typeAnnotation?.node == around {
+                return property.isComputed && !property.hasSetter && !property.isLazy && property.backingField == none ? own : none
+            }
+        }
+
+        // In the signature elsewhere, the class.
+        at = Compilation.syntaxParent(written.node)
+        while let around = at, around != declaration {
+            if BlockSyntax.cast(around) != none || AccessorSyntax.cast(around) != none || ExpressionSyntax.cast(around) != none {
+                return TypeBinder.dynamicSelf(member)
+            }
+
+            at = Compilation.syntaxParent(around)
+        }
+
+        return none
     }
 
     static fn enclosingType(_ context: Symbol) -> NamedTypeSymbol? {
@@ -2226,7 +2352,7 @@ public final class TypeBinder {
     }
 
     fn bindSimpleName(_ syntax: SimpleNameTypeSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
-        let name = syntax.identifier.text
+        let name = syntax.identifier.name
         if name.isEmpty {
             return ErrorTypeSymbol.instance
         }
@@ -2269,31 +2395,47 @@ public final class TypeBinder {
         return names[syntax.right.node] ?? type
     }
 
+    /// The type an extended one is declared in, the 'Outer' of 'extension
+    /// Outer.Inner': the generic type itself where it is one, whose
+    /// parameters are the nested type's too.
+    fn bindOwner(_ syntax: TypeSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
+        if let qualified = QualifiedNameSyntax.cast(syntax.node) {
+            return bindQualifiedName(qualified, context, scope, extended: true)
+        }
+
+        if let simple = SimpleNameTypeSyntax.cast(syntax.node), let found = lookup(simple.identifier.name, context, scope, simple.identifier.span, report: false), TypeBinder.isBare(found, simple), let type = found as? NamedTypeSymbol {
+            compilation.reportUse(diagnosticBag, found, simple.identifier.span, context, scope, simple.node)
+            return resolved(simple.node, found, type)
+        }
+
+        return bindType(syntax, context, scope)
+    }
+
     fn bindQualifiedName(_ syntax: QualifiedNameSyntax, _ context: Symbol, _ scope: FileScope?, bare: Bool = false, extended: Bool = false) -> TypeSymbol {
         // A dotted name may be a module path, so try the longest module first.
         // An alias the file imported stands for the module it names:
         // 'M.Vector' after 'import Sable.Math as M'.
         var full = Compilation.nameOf(syntax.left)
         let right = syntax.right
-        let rightIsType = right.identifier.text == "Type" && right.typeArgumentList == none
+        let rightIsType = right.identifier.name == "Type" && right.typeArgumentList == none
 
         // A generic parameter in scope is nearer than any module: inside
         // 'struct Chain<First: Sequence>', 'First.Element' is the parameter's,
         // even where a module is called First.
         var nearer = false
         if let simple = SimpleNameTypeSyntax.cast(syntax.left.node), simple.typeArgumentList == none {
-            nearer = lookup(simple.identifier.text, context, scope, simple.node.span, report: false) is TypeParameterSymbol
+            nearer = lookup(simple.identifier.name, context, scope, simple.node.span, report: false) is TypeParameterSymbol
         }
 
         // 'T.Type' where a module is also called T, and declares no 'Type':
         // the metatype of the type, below.
         if !nearer, let unit = compilation.resolveModule(full, scope), !(rightIsType && unit.members(named: "Type").isEmpty) {
             full = unit.name
-            guard let member = unit.members(named: right.identifier.text).first else {
+            guard let member = unit.members(named: right.identifier.name).first else {
                 return error(
                     .ERR_TypeNotFound,
                     right.node.span,
-                    "'\(full)' has no type named '\(right.identifier.text)'"
+                    "'\(full)' has no type named '\(right.identifier.name)'"
                 )
             }
 
@@ -2316,9 +2458,19 @@ public final class TypeBinder {
         }
 
         // Otherwise the left side names a type, and the right a nested one.
-        let left = bindType(syntax.left, context, scope)
+        let left = extended ? bindOwner(syntax.left, context, scope) : bindType(syntax.left, context, scope)
         if left.isError {
             return left
+        }
+
+        // An alias of one of a generic type's instances, 'alias Ints =
+        // Outer<Int>': an extension of 'Ints.Inner' would be of every Outer's.
+        if extended, let owner = left as? NamedTypeSymbol, owner.isConstructed {
+            return error(
+                .ERR_CannotExtend,
+                syntax.left.node.span,
+                "a type declared in a generic one is extended for every one of those, not for '\(owner.toDisplayString())' alone: write '\(owner.name).\(right.identifier.name)'"
+            )
         }
 
         // 'T.Type': the type of 'T.self' — unless the type has a nested type
@@ -2338,7 +2490,7 @@ public final class TypeBinder {
         // protocol declares it, read through C — so that A.Item and B.Item
         // stay different types. 'C.Slice.Element' reads through C.Slice.
         if AssociatedTypes.isAbstract(left) {
-            let wanted = right.identifier.text
+            let wanted = right.identifier.name
 
             var constraints: TypeSymbol[] = []
             if AssociatedTypes.isProtocolSelf(left) {
@@ -2354,7 +2506,7 @@ public final class TypeBinder {
             }
 
             if let associated = AssociatedTypes.find(constraints, wanted) {
-                return AssociatedTypes.member(left, associated)
+                return resolved(right.node, associated, AssociatedTypes.member(left, associated))
             }
 
             return error(
@@ -2372,22 +2524,22 @@ public final class TypeBinder {
             )
         }
 
-        let written = named.members(named: right.identifier.text)
+        let written = named.members(named: right.identifier.name)
         let nested = meant(Visibility.reached(written, scope), scope, right.node.span)
 
         // 'Three.Element' where Three says what Element is by its witnesses,
         // or by a requirement, rather than by an alias.
-        if nested == none && named.typeKind != .Protocol, let inferred = AssociatedTypes.find(named.baseTypes, right.identifier.text) {
+        if nested == none && named.typeKind != .Protocol, let inferred = AssociatedTypes.find(named.baseTypes, right.identifier.name) {
             let resolvedMember = AssociatedTypes.member(named, inferred)
             if !(resolvedMember is DependentMemberTypeSymbol) {
-                return resolvedMember
+                return resolved(right.node, inferred, resolvedMember)
             }
         }
 
         guard let member = nested else {
             // One of an extension whose module the file does not import.
             if let hidden = written.first, let ext = hidden.containingSymbol as? ExtensionSymbol, let home = ext.declaringModule {
-                if hidden.declaredAccessibility == .Public || hidden.declaredAccessibility == .Package {
+                if Visibility.importShows(hidden, scope) {
                     diagnosticBag.add(Visibility.notImported(hidden.name, named, home, scope, right.node.span))
                     return ErrorTypeSymbol.instance
                 }
@@ -2399,7 +2551,7 @@ public final class TypeBinder {
                 .ERR_TypeNotFound,
                 right.node.span,
                 "'\(named.toDisplayString())' has no type named "
-                + "'\(right.identifier.text)'"
+                + "'\(right.identifier.name)'"
             )
         }
 
@@ -2438,7 +2590,12 @@ public final class TypeBinder {
     /// A generic name written in an expression, 'Outcome<Int, E>', read as
     /// the type it names.
     public fn bindGenericName(_ syntax: GenericNameSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
-        guard let symbol = lookup(syntax.identifier.text, context, scope, syntax.identifier.span) else {
+        let previous = diagnosticBag.anchoredAt(syntax.node)
+        defer {
+            diagnosticBag.restore(previous)
+        }
+
+        guard let symbol = lookup(syntax.identifier.name, context, scope, syntax.identifier.span) else {
             return ErrorTypeSymbol.instance
         }
 
@@ -2449,12 +2606,22 @@ public final class TypeBinder {
     /// 'Sable.Collections.Deque<Int>()', read as the type it names.
     /// 'outer' is what the types it is nested in were given, if any.
     public fn bindGenericName(_ found: Symbol, _ syntax: GenericNameSyntax, _ context: Symbol, _ scope: FileScope?, outer: TypeSymbol[]? = none) -> TypeSymbol {
+        let previous = diagnosticBag.anchoredAt(syntax.node)
+        defer {
+            diagnosticBag.restore(previous)
+        }
+
         return resolved(syntax.node, found, applyTypeArguments(found, syntax.typeArgumentList, context, scope, syntax.node.span, outer: outer))
     }
 
     /// What a generic alias names for type arguments, one for each
     /// parameter, checked against its constraints.
-    public fn applyAlias(_ aliasSymbol: AliasSymbol, _ arguments: TypeSymbol[], _ context: Symbol, _ span: TextSpan) -> TypeSymbol {
+    public fn applyAlias(_ aliasSymbol: AliasSymbol, _ arguments: TypeSymbol[], _ context: Symbol, _ span: TextSpan, _ at: SyntaxNode? = none) -> TypeSymbol {
+        let previous = diagnosticBag.anchoredAt(at)
+        defer {
+            diagnosticBag.restore(previous)
+        }
+
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
         for i in 0..<arguments.count {
             map[aliasSymbol.typeParameters[i]] = arguments[i]
@@ -2469,7 +2636,7 @@ public final class TypeBinder {
             let equivalence = TypeEquivalence.forSymbol(context)
             for i in 0..<arguments.count {
                 for constraint in aliasSymbol.typeParameters[i].constraints {
-                    if !Conversions.satisfies(arguments[i], substitution.apply(constraint), equivalence) {
+                    if !Conversions.conforms(arguments[i], substitution.apply(constraint), equivalence) {
                         diagnosticBag.error(
                             .ERR_DoesNotConform,
                             span,
@@ -2646,21 +2813,22 @@ public final class TypeBinder {
     public fn lookup(_ name: String, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, report: Bool = true) -> Symbol? {
         // Enclosing declarations: their type parameters, then their members.
         var at: Symbol? = context
+        var inBody: NamedTypeSymbol? = none
         while let symbol = at {
             if let type = symbol as? NamedTypeSymbol {
                 if let typeParameter = TypeBinder.match(type.typeParameters, name) {
-                    return typeParameter
+                    return outOfReach(typeParameter, inBody, span, report)
                 }
 
                 if let associated = TypeBinder.match(type.associatedTypes, name) {
-                    return associated
+                    return outOfReach(associated, inBody, span, report)
                 }
 
                 // A protocol's members speak of what the protocols it
                 // refines declare as well: Collection's subscript gives
                 // Sequence's Element.
                 if type.typeKind == .Protocol, let inherited = AssociatedTypes.find([type], name) {
-                    return inherited
+                    return outOfReach(inherited, inBody, span, report)
                 }
 
                 if let selfParameter = type.selfTypeParameter, selfParameter.name == name {
@@ -2672,7 +2840,7 @@ public final class TypeBinder {
                 }
             } else if let function = symbol as? FunctionSymbol {
                 if let functionParameter = TypeBinder.match(function.typeParameters, name) {
-                    return functionParameter
+                    return outOfReach(functionParameter, inBody, span, report)
                 }
 
                 var locals: Symbol[] = []
@@ -2695,6 +2863,10 @@ public final class TypeBinder {
                         return written
                     }
                 }
+            }
+
+            if let type = symbol as? NamedTypeSymbol, type.containingSymbol is FunctionSymbol {
+                inBody = type
             }
 
             at = symbol.containingSymbol
@@ -2736,6 +2908,27 @@ public final class TypeBinder {
         }
 
         return hidden
+    }
+
+    /// A type parameter or an associated type found from inside a type a body
+    /// declares, reported where that cannot be given it (#1597): a protocol
+    /// is one protocol, whatever the arguments of the function around it,
+    /// and what conforms to the protocol a default method is for is not
+    /// among a type's arguments.
+    fn outOfReach(_ parameter: TypeParameterSymbol, _ inBody: NamedTypeSymbol?, _ span: TextSpan, _ report: Bool) -> Symbol {
+        guard let type = inBody, report else {
+            return parameter
+        }
+
+        let owner = parameter.containingSymbol
+        let ofProtocol = (owner as? NamedTypeSymbol)?.typeKind == .Protocol
+        if type.typeKind == .Protocol && !type.typeParameters.contains(where: { $0 === parameter }) {
+            _ = error(.ERR_NotAllowedInBody, span, "'\(parameter.name)' belongs to '\(owner?.name ?? "")', which '\(type.name)' is declared in, and a protocol cannot use it: declare the protocol outside, with a type parameter or an associated type of its own")
+        } else if ofProtocol {
+            _ = error(.ERR_NotAllowedInBody, span, "'\(parameter.name)' is an associated type of the protocol '\(owner?.name ?? "")', which the \(Compilation.lowercased(type.typeKind)) '\(type.name)', declared in a method of it, cannot use: give '\(type.name)' a type parameter of its own")
+        }
+
+        return parameter
     }
 
     /// The types and aliases among 'members' a file can see, noting the
@@ -2866,7 +3059,7 @@ public final class TypeBinder {
         var cases: TypeSymbol[] = []
         var hasNone = false
         for member in members {
-            if let noneName = SimpleNameTypeSyntax.cast(member.node), noneName.identifier.text == "None" && noneName.typeArgumentList == none {
+            if let noneName = SimpleNameTypeSyntax.cast(member.node), noneName.identifier.name == "None" && noneName.typeArgumentList == none {
                 if lookup("None", context, scope, noneName.node.span) == none {
                     hasNone = true
                     continue
@@ -2972,12 +3165,12 @@ public final class TypeBinder {
                 return none
             }
 
-            let found = lookup(name.identifier.text, context, scope, name.node.span, report: false)
+            let found = lookup(name.identifier.name, context, scope, name.node.span, report: false)
             if found is TypeSymbol || found is AliasSymbol {
                 return none
             }
 
-            guard let field = lookupValue(name.identifier.text, context, scope, reportAt: name.node.span) as? FieldSymbol, field.isConstant else {
+            guard let field = lookupValue(name.identifier.name, context, scope, reportAt: name.node.span) as? FieldSymbol, field.isConstant else {
                 return none
             }
 
@@ -2989,11 +3182,11 @@ public final class TypeBinder {
                 return none
             }
 
-            guard let ownerType = lookup(owner.identifier.text, context, scope, owner.node.span, report: false) as? NamedTypeSymbol else {
+            guard let ownerType = lookup(owner.identifier.name, context, scope, owner.node.span, report: false) as? NamedTypeSymbol else {
                 return none
             }
 
-            for candidate in Visibility.reached(ownerType.members(named: qualified.right.identifier.text), scope) {
+            for candidate in Visibility.reached(ownerType.members(named: qualified.right.identifier.name), scope) {
                 if let field = candidate as? FieldSymbol, field.isConstant && Visibility.isVisible(field, scope, compilation) {
                     return field
                 }
@@ -3126,7 +3319,7 @@ public final class TypeBinder {
         if let name = IdentifierNameSyntax.cast(node) {
             // In the size itself; a constant's own value is bound where it is written, and said there.
             let written = visiting.isEmpty ? name.node.span as TextSpan? : none
-            guard let other = lookupValue(name.identifier.text, context, scope, reportAt: written) as? FieldSymbol, TypeBinder.isConstant(other) else {
+            guard let other = lookupValue(name.identifier.name, context, scope, reportAt: written) as? FieldSymbol, TypeBinder.isConstant(other) else {
                 return none
             }
 
@@ -3135,11 +3328,11 @@ public final class TypeBinder {
 
         // 'Platform.vectorBytes / 4': a type's constant.
         if let access = MemberAccessExpressionSyntax.cast(node), let owner = IdentifierNameSyntax.cast(access.expression.node), let memberName = IdentifierNameSyntax.cast(access.name.node) {
-            guard let ownerType = lookup(owner.identifier.text, context, scope, owner.node.span, report: false) as? NamedTypeSymbol else {
+            guard let ownerType = lookup(owner.identifier.name, context, scope, owner.node.span, report: false) as? NamedTypeSymbol else {
                 return none
             }
 
-            for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.text), scope) {
+            for candidate in Visibility.reached(ownerType.members(named: memberName.identifier.name), scope) {
                 if let member = candidate as? FieldSymbol, TypeBinder.isConstant(member) {
                     return evaluateConstant(member, &visiting)
                 }
@@ -3185,7 +3378,7 @@ public final class TypeBinder {
         }
 
         if let name = IdentifierNameSyntax.cast(node) {
-            return parameters.contains(name.identifier.text) ? none : expression
+            return parameters.contains(name.identifier.name) ? none : expression
         }
 
         if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
@@ -3232,7 +3425,7 @@ public final class TypeBinder {
             return none
         }
 
-        return lookup(name.identifier.text, context, scope, name.node.span, report: false) as? TypeParameterSymbol
+        return lookup(name.identifier.name, context, scope, name.node.span, report: false) as? TypeParameterSymbol
     }
 
     /// The 'k' of 'T[k]' and 'T[..k]': a number known while types are read —

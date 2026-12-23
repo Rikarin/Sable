@@ -139,14 +139,34 @@ public struct Vector4: Hashable, AdditiveArithmetic, Sendable {
         destination[offset] = x
     }
 
-    /// The length, √(x² + y² + z² + w²).
+    /// The length, √(x² + y² + z² + w²): of the shortest vectors and the
+    /// longest too, whose squares are not in F32's range.
     ///
     /// ```sable
     /// assert(Vector4(1, 2, 4, 10).length == 11)
     /// ```
-    public var length: F32 => (x * x + y * y + z * z + w * w).squareRoot()
+    public var length: F32 {
+        get {
+            let squared = lengthSquared
+            if unlikely(!(squared >= leastSquare && squared < F32.infinity)) {
+                return rescaledLength()
+            }
+
+            return squared.squareRoot()
+        }
+    }
+
+    // The same where its square is out of F32's range or has lost its
+    // precision there: of the vector scaled to where it is in it, and back.
+    @inline(never)
+    fn rescaledLength() -> F32 {
+        let scale = lengthSquared < leastSquare ? upscale : downscale
+        return (self * scale).lengthSquared.squareRoot() / scale
+    }
 
     /// The square of the length, with no square root: what to compare by.
+    /// Of lengths from about 1e-19 to 1e19; it is 0 of a shorter one, and infinite
+    /// of a longer.
     public var lengthSquared: F32 => x * x + y * y + z * z + w * w
 
     /// Whether every component is zero, of either sign.
@@ -167,8 +187,10 @@ public struct Vector4: Hashable, AdditiveArithmetic, Sendable {
     /// The greatest component; NaN if any is.
     public var maxComponent: F32 => x.maximum(y).maximum(z).maximum(w)
 
-    /// The vector of length 1 the same way; a vector shorter than a
-    /// millionth has none, and gives `zero` rather than NaNs (.NET gives NaNs).
+    /// The vector of length 1 the same way, of any vector there is, however
+    /// short or long. The zero vector has no way, and gives `zero` rather
+    /// than NaNs (.NET gives NaNs); one with a component that is infinite or
+    /// NaN gives NaNs.
     ///
     /// ```sable
     /// assert((Vector4.unitY * 8).normalized() == .unitY)
@@ -176,11 +198,25 @@ public struct Vector4: Hashable, AdditiveArithmetic, Sendable {
     /// ```
     public fn normalized() -> Vector4 {
         let squared = lengthSquared
-        if squared < 1e-12 {
-            return .zero
+        if unlikely(!(squared >= leastSquare && squared < F32.infinity)) {
+            return rescaledUnit()
         }
 
         return self * (1 / squared.squareRoot())
+    }
+
+    // The same where the square of the length is out of F32's range or has
+    // lost its precision there: of the vector scaled to where it is in it.
+    @inline(never)
+    fn rescaledUnit() -> Vector4 {
+        if isZero {
+            return .zero
+        }
+
+        let scaled = self * (lengthSquared < leastSquare ? upscale : downscale)
+        let squared = scaled.lengthSquared
+        // Infinite or NaN still where a component is.
+        return squared < F32.infinity ? scaled * (1 / squared.squareRoot()) : Vector4(repeating: .nan)
     }
 
     /// The dot product: the product of the lengths and the cosine between.
@@ -239,15 +275,16 @@ public struct Vector4: Hashable, AdditiveArithmetic, Sendable {
     /// ```
     public fn reflected(normal: Vector4) -> Vector4 => self - normal * (2 * self.dot(normal))
 
-    /// The part of the vector along another; `zero` along one too short to
-    /// have a direction.
+    /// The part of the vector along another, however long that is; `zero`
+    /// along the zero vector.
     public fn projected(onto other: Vector4) -> Vector4 {
         let squared = other.lengthSquared
-        if squared < 1e-12 {
-            return .zero
+        if squared >= leastSquare && squared < F32.infinity {
+            return other * (self.dot(other) / squared)
         }
 
-        return other * (self.dot(other) / squared)
+        let unit = other.rescaledUnit()
+        return unit * self.dot(unit)
     }
 
     /// Whether each component is near the other's: see the function

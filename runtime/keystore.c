@@ -536,6 +536,78 @@ static int64_t keystore_secret_delete(const char *service, long service_length, 
     return syscall(SYS_keyctl, KEYSTORE_UNLINK, key, KEYSTORE_RING) == 0 ? 0 : KEYSTORE_FAILED;
 }
 
+// The user's message bus (D-Bus), through which Sable.Crypto asks the
+// desktop's Secret Service (SessionBus.sb, which has the protocol): a Unix
+// socket that is waited on with a limit, as SecretStore's calls are not
+// async. Linux's alone.
+#include <limits.h>
+#include <poll.h>
+#include <sys/auxv.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+// Who the bus is told this is; -1 for a program run with another's rights
+// (set-user-ID), whose environment is not to say what it connects to.
+int64_t sable_bus_user(void) {
+    return getauxval(AT_SECURE) != 0 ? -1 : (int64_t)geteuid();
+}
+
+// A descriptor connected to the socket of the path, or of the abstract name;
+// -1 for none there.
+int64_t sable_bus_connect(int64_t name, int64_t length, bool abstract) {
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    size_t start = abstract ? 1 : 0;
+    if (length <= 0 || (size_t)length + 1 > sizeof address.sun_path) {
+        return -1;
+    }
+
+    memcpy(address.sun_path + start, (const char *)(intptr_t)name, (size_t)length);
+    int bus = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)length + 1);
+    if (bus >= 0 && connect(bus, (const struct sockaddr *)&address, size) != 0) {
+        close(bus);
+        return -1;
+    }
+
+    return bus;
+}
+
+// How many bytes were sent, or received (at least one; 0 for the end), within
+// so many milliseconds; -1 where it failed, -2 where the time was up.
+int64_t sable_bus_transfer(int64_t bus, int64_t bytes, int64_t count, bool sends, int64_t milliseconds) {
+    struct pollfd ready = { .fd = (int)bus, .events = sends ? POLLOUT : POLLIN };
+    void *at = (void *)(intptr_t)bytes;
+    for (;;) {
+        ssize_t moved = sends ? send((int)bus, at, (size_t)count, MSG_NOSIGNAL) : recv((int)bus, at, (size_t)count, 0);
+        if (moved >= 0) {
+            return moved;
+        }
+
+        if (errno == EINTR) {
+            continue;
+        }
+
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -1;
+        }
+
+        int64_t limit = milliseconds < 0 ? 0 : milliseconds;
+        int found = poll(&ready, 1, limit > INT_MAX ? INT_MAX : (int)limit);
+        if (found == 0) {
+            return -2;
+        }
+
+        // Interrupted: the caller asks again, with the time that is left.
+        if (found < 0) {
+            return errno == EINTR ? -3 : -1;
+        }
+    }
+}
+
+void sable_bus_close(int64_t bus) {
+    close((int)bus);
+}
+
 #else
 
 static bool keystore_certificates(void *block, int which) {

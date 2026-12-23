@@ -1,0 +1,254 @@
+module Sable.Core
+
+/// A closure as a library reads it while the program is compiled: what its
+/// body says, and the closure itself. A type made from one conforms to
+/// `FromExpression`.
+///
+/// `F` is the closure's type, `(Order) -> Bool`. A parameter may be an
+/// `Expression` itself, which then holds the body as a value to read as the
+/// program runs, as .NET's `Expression<Func<T, bool>>` does.
+///
+/// ```sable
+/// struct Order { var total: Int }
+///
+/// let large: Expression<(Order) -> Bool> = { $0.total > 100 }
+/// assert(large.function(Order(total: 120)))
+///
+/// if case .Binary(let operation, let left, _) = large.body.kind, case .Member(_, let name, _) = left.kind {
+///     assert(operation == .Greater)
+///     assert(name == "total")
+/// }
+/// ```
+public struct Expression<F> {
+    /// What the closure's body says.
+    public let body: ExpressionNode
+
+    /// The closure, to call as any other.
+    public let function: F
+
+    /// An expression of that body, which the closure computes: what a
+    /// closure written in the program is made into, and one made by hand.
+    public const init(body: ExpressionNode, function: F) {
+        self.body = body
+        self.function = function
+    }
+}
+
+/// A type made from a closure where one is written for it, while the program
+/// is compiled.
+///
+/// The caller writes an ordinary closure, of the type `Function` says. The
+/// compiler reads its body, runs the initialiser, and writes what it made
+/// into the program. What the closure captures reaches the initialiser as
+/// `ExpressionKind.Captured`: it may keep such a value and pass it on, and
+/// cannot read it, since the value is known only when the program runs. Each
+/// is evaluated once for each time it is written, from left to right, also
+/// to the right of a `&&`.
+///
+/// ```sable
+/// struct Order { var total: Int }
+///
+/// struct Column<T, V>: FromExpression {
+///     alias Function = (T) -> V
+///     let name: String
+///
+///     const init(_ expression: Expression<(T) -> V>) throws(ExpressionError) {
+///         guard case .Member(_, let name, _) = expression.body.kind else {
+///             throw ExpressionError("a field is wanted here", at: expression.body)
+///         }
+///
+///         self.name = name
+///     }
+/// }
+///
+/// fn nameOf<V>(_ column: Column<Order, V>) -> String => column.name
+///
+/// assert(nameOf { $0.total } == "total")
+/// ```
+public protocol FromExpression {
+    /// The type of the closure it is made from: `(T) -> Bool`.
+    associatedtype Function
+
+    /// Makes the value of what the closure says. An error thrown is one of
+    /// the program's compilation, at the node it names.
+    const init(_ expression: Expression<Function>) throws(ExpressionError)
+}
+
+extension Expression<F>: FromExpression {
+    public alias Function = F
+
+    /// The expression itself.
+    public const init(_ expression: Expression<F>) throws(ExpressionError) {
+        self = expression
+    }
+}
+
+/// A part of a closure's body: what it is, and its type.
+///
+/// ```sable
+/// let large: Expression<(Int) -> Bool> = { $0 > 100 }
+/// assert(large.body.type == Bool.self)
+/// ```
+public struct ExpressionNode {
+    /// What the part is, with the parts it is made of.
+    public let kind: ExpressionKind
+
+    /// The type of its value: `Int`, `String?`.
+    public let type: Type
+
+    /// Which part of its closure it is, by which the compiler finds where it
+    /// is written: for an error.
+    public let place: Int
+
+    /// A node made by hand, as in a test of what a library makes of one.
+    ///
+    /// ```sable
+    /// let node = ExpressionNode(.Literal(100), Int.self)
+    /// assert(node.type == Int.self)
+    /// ```
+    public const init(_ kind: ExpressionKind, _ type: Type, place: Int = 0) {
+        self.kind = kind
+        self.type = type
+        self.place = place
+    }
+}
+
+/// What a part of a closure's body is.
+public union ExpressionKind {
+    /// A parameter, by its number: 0 for `$0`. Those of a closure written in
+    /// the body go on counting.
+    Parameter(Int)
+
+    /// A field or property of a value, and the type that declares it. Where
+    /// the value is optional, it is read through `?.`.
+    Member(ExpressionNode, name: String, owner: Type)
+
+    /// A value known while compiling: `100`, `"a"`, `.Paid`, a constant.
+    Literal(any Any)
+
+    /// `none`.
+    None
+
+    /// A value known only when the program runs: the largest part of the
+    /// body that names no parameter. It can be kept and passed on, not read.
+    Captured(any Any)
+
+    /// An operator with one operand.
+    Unary(UnaryOperation, ExpressionNode)
+
+    /// An operator with two.
+    Binary(BinaryOperation, ExpressionNode, ExpressionNode)
+
+    /// A call: what it is called on, unless that is a type or nothing; the
+    /// function's name with its labels, `"contains(_:)"`; the module that
+    /// declares it; and the arguments. An operator that a program declares
+    /// is one too, `"==(_:_:)"`.
+    Call(on: ExpressionNode?, name: String, module: String, ExpressionNode[])
+
+    /// `a ? b : c`.
+    Conditional(ExpressionNode, ExpressionNode, ExpressionNode)
+
+    /// A value made of others: an initialiser's call, `Summary(id: $0.id)`,
+    /// with its labels (`"_"` for none), or a tuple.
+    Made(Type, labels: String[], ExpressionNode[])
+
+    /// An array literal.
+    List(ExpressionNode[])
+
+    /// A string with holes: its pieces in order, the text between the holes
+    /// as literals.
+    Text(ExpressionNode[])
+
+    /// An element: `$0.lines[0]`.
+    Element(ExpressionNode, ExpressionNode)
+
+    /// A number as another type of number: `F64($0.count)`.
+    Converted(ExpressionNode)
+
+    /// A closure written in the body, as `$0.lines.contains { … }`'s, with
+    /// its parameters' numbers.
+    Closure(parameters: Int[], ExpressionNode)
+}
+
+/// An operator with one operand.
+public enum UnaryOperation {
+    /// `!a`
+    Not
+
+    /// `-a`
+    Minus
+
+    /// `a!`, the value an optional holds.
+    Unwrap
+}
+
+/// An operator with two operands.
+public enum BinaryOperation {
+    /// `a == b`
+    Equal
+
+    /// `a != b`
+    NotEqual
+
+    /// `a < b`
+    Less
+
+    /// `a <= b`
+    LessOrEqual
+
+    /// `a > b`
+    Greater
+
+    /// `a >= b`
+    GreaterOrEqual
+
+    /// `a && b`
+    And
+
+    /// `a || b`
+    Or
+
+    /// `a + b`
+    Add
+
+    /// `a - b`
+    Subtract
+
+    /// `a * b`
+    Multiply
+
+    /// `a / b`
+    Divide
+
+    /// `a % b`
+    Remainder
+
+    /// `a ?? b`
+    Coalesce
+}
+
+/// Why a closure cannot be made into the type wanted, and at which part of
+/// it: thrown by a `FromExpression`'s initialiser, and reported there while
+/// the program is compiled.
+///
+/// ```sable
+/// let node = ExpressionNode(.Literal(1), Int.self)
+/// let error = ExpressionError("a field is wanted here", at: node)
+/// assert(error.description() == "a field is wanted here")
+/// ```
+public struct ExpressionError: Error {
+    /// What is wrong with the part.
+    public let message: String
+
+    /// The part's number (`ExpressionNode.place`).
+    public let place: Int
+
+    /// An error at that part of the closure.
+    public const init(_ message: String, at node: ExpressionNode) {
+        self.message = message
+        self.place = node.place
+    }
+
+    /// The message.
+    public fn description() -> String => message
+}

@@ -1,0 +1,110 @@
+module RawArgumentTests
+
+// Text put on Windows' command line as it is (Command.rawArgument), from
+// Sable.Process, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Process
+// The program given it is cmd.exe, whose reading of its line it is for.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+
+#if os(windows)
+
+/// A directory of the test's own, removed after it with what is in it.
+final class Folder: Fixture {
+    let path: String
+
+    init() throws {
+        path = "\(Environment.temporaryDirectory)\\sable-raw-\(Process.id())"
+        try Directory.create(path)
+    }
+
+    async fn tearDown() throws {
+        try? Directory.remove(path, recursive: true)
+    }
+}
+
+// The line as a prompt would run it.
+fn cmd(_ line: String) -> Command {
+    return Command("cmd.exe").arguments(["/D", "/S", "/C"]).rawArgument("\"\(line)\"")
+}
+
+fn noPython() -> Bool {
+    return !((try? Process.run("python", ["--version"], input: ""))?.succeeded ?? false)
+}
+
+@test
+fn cmdEchoesTheQuotesOfItsLine() async throws {
+    expect((try await Command("cmd.exe").argument("/C").rawArgument("echo \"a b\"").output()).output == "\"a b\"\r\n")
+    expect((try await cmd("echo \"a b\"").output()).output == "\"a b\"\r\n")
+    // As an argument, the quotes come as the C runtime reads them.
+    expect((try await Command("cmd.exe").arguments(["/C", "echo \"a b\""]).output()).output == "\\\"a b\\\"\r\n")
+}
+
+@test(skip(if: noPython(), "no python on PATH"))
+fn cmdGivesAProgramItsQuotedArgument() async throws {
+    let line = "python -c \"print(1+1)\""
+    expect((try await Command("cmd.exe").argument("/C").rawArgument(line).output()).output == "2\r\n")
+    expect((try await cmd(line).output()).output == "2\r\n")
+}
+
+@test
+fn cmdMakesTheDirectoryOfAQuotedName(folder: Folder) async throws {
+    let one = Command("cmd.exe").argument("/C").rawArgument("mkdir \"new folder\"").workingDirectory(folder.path)
+    expect((try await one.status()).success)
+    expect(Directory.exists("\(folder.path)\\new folder"))
+    expect((try await cmd("mkdir \"other folder\" && cd \"other folder\" && mkdir \"in it\"").workingDirectory(folder.path).status()).success)
+    expect(Directory.exists("\(folder.path)\\other folder\\in it"))
+}
+
+@test
+fn aLineMayBeginAndEndWithAQuote() async throws {
+    let system = "\(Environment.variable("SystemRoot") ?? "C:\\Windows")\\System32"
+    let done = try await cmd("\"\(system)\\cmd.exe\" /D /C echo \"a & b\"").output()
+    expect(done.output == "\"a & b\"\r\n", "\(done)")
+}
+
+@test
+fn itStandsAmongArgumentsThatAreQuoted() async throws {
+    let command = Command(Runtime.executablePath()).arguments(["--run-test", "RawArgumentTests.itStandsAmongArgumentsThatAreQuoted"])
+        .argument("say \"it\"").rawArgument("\"two words\" bare").argument("last one").rawArgument("").environment("SABLE_TEST_RAW", "1")
+    if Environment.variable("SABLE_TEST_RAW") != none {
+        for argument in Environment.arguments() {
+            print("<\(argument)>")
+        }
+
+        Runtime.exit(0)
+    }
+
+    expect(command.argumentList.suffix(4).toArray() == ["say \"it\"", "\"two words\" bare", "last one", ""])
+    let done = try await command.output()
+    expect(done.output.contains("<say \"it\">\n<two words>\n<bare>\n<last one>\n"), done.output)
+    expect(!done.output.contains("<>"), done.output)
+}
+
+@test
+fn aDetachedProgramIsGivenItToo(folder: Folder) async throws {
+    let child = try cmd("mkdir \"new folder\"").workingDirectory(folder.path).detached().spawn()
+    expect((try await child.wait()).success)
+    expect(Directory.exists("\(folder.path)\\new folder"))
+}
+
+@test
+fn aNulInItIsRefused() {
+    expectThrows(ProcessError.self) { _ = try Command("cmd.exe").rawArgument("echo a\u{0}b").spawn() }
+}
+
+#else
+
+@test
+fn thereIsNoCommandLineToPutItOn() async {
+    let command = Command("echo").argument("a").rawArgument("\"b c\"")
+    expect(command.argumentList == ["a", "\"b c\""])
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try command.spawn() }
+    await expectThrows(saying: ProcessError.Unsupported.description()) { _ = try await command.output() }
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try command.detached().spawn() }
+}
+
+#endif

@@ -101,6 +101,29 @@ async fn theDebugViewSaysWhereEachValueCameFromAndHidesSecrets() {
         """)
 }
 
+// A connection string's password is hidden by its section's name, and by
+// what the value is where no name tells (#1641).
+@test(arguments: [
+    ("ConnectionStrings:Default", "Host=db;Username=app;Password=hunter2"),
+    ("ConnectionStrings:Default", "Host=db"),
+    ("Db:Main", "Host=db;Username=app;Password=hunter2"),
+    ("Db:Main", "Host=db;Passwd='hunter2"),
+    ("Db:Main", "host=db password=hunter2"),
+    ("Db:Url", "postgres://app:hunter2@db/parts"),
+    ("Cache", "redis://:hunter2@cache:6379"),
+    ("Blob", "https://store.example/x?sig=hunter2"),
+])
+async fn theDebugViewHidesAValueThatHoldsAPassword(_ key: String, _ value: String) {
+    let configuration = await built([[key: value]])
+    assertEqual(configuration.debugView(), "\(key) = [redacted] (memory)\n")
+}
+
+@test(arguments: ["Host=db;Port=5432;Username=app", "https://example.com:8080/parts", "me@example.com", "Information", ""])
+async fn theDebugViewShowsAValueThatHoldsNone(_ value: String) {
+    let configuration = await built([["Some:Key": value]])
+    assertEqual(configuration.debugView(), "Some:Key = \(value) (memory)\n")
+}
+
 @test
 async fn theProvidersAreThoseItWasBuiltWith() {
     let configuration = await built([["a": "1"], ["b": "2"]])
@@ -127,6 +150,95 @@ async fn itIsReloadedAfterItsFileChanges() {
     await clock.advance(by: .seconds(1))
     assertEqual(await changes.next(), 1)
     expect(configuration.value("Level") == "Debug")
+    watching.cancel()
+    await watching.value
+}
+
+// The next version, once the delay after a change that was made is over.
+fn reloaded(_ clock: TestClock<Instant>, _ changes: inout ConfigurationChanges) async -> Int? {
+    try! await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    return await changes.next()
+}
+
+@test
+async fn aFileAKeyIsReloadedAfterItsDirectoryChanges() {
+    let directory = try! Temp.directory()
+    let secret = directory.path.appending("Db__Name")
+    try! File.write(secret, "one")
+    var builder = ConfigurationBuilder()
+    builder.addKeyPerFile(directory.path, reloadOnChange: true)
+    let configuration = try! await builder.build()
+    let clock = TestClock()
+    var changes = configuration.changes()
+    let watching = try! configuration.watch(delay: .seconds(1), clock: clock)
+    try! File.write(secret, "two")
+    assertEqual(await reloaded(clock, &changes), 1)
+    assertEqual(configuration.value("Db:Name"), "two")
+    try! File.write(directory.path.appending("Db__Password"), "hunter2")
+    assertEqual(await reloaded(clock, &changes), 2)
+    assertEqual(configuration.value("Db:Password"), "hunter2")
+    try! File.remove(secret)
+    assertEqual(await reloaded(clock, &changes), 3)
+    assertEqual(configuration.value("Db:Name"), none)
+    watching.cancel()
+    await watching.value
+}
+
+@test
+async fn aDirectoryIsWatchedForAllOfItThoughAFileInItIsToo() {
+    let directory = try! Temp.directory()
+    let file = directory.path.appending("settings.toml")
+    try! File.write(file, "level = \"Info\"\n")
+    var builder = ConfigurationBuilder()
+    builder.addFile(file, reloadOnChange: true)
+    builder.addKeyPerFile(directory.path, reloadOnChange: true)
+    builder.addFile(file, reloadOnChange: true)
+    let configuration = try! await builder.build()
+    let clock = TestClock()
+    var changes = configuration.changes()
+    let watching = try! configuration.watch(delay: .seconds(1), clock: clock)
+    try! File.write(directory.path.appending("Token"), "a")
+    assertEqual(await reloaded(clock, &changes), 1)
+    assertEqual(configuration.value("Token"), "a")
+    watching.cancel()
+    await watching.value
+}
+
+// As Kubernetes mounts a secret: each name a link into '..data', which is a
+// link to the directory of the values as they are, and is replaced by one to
+// another directory once that is written.
+@test
+async fn aFileAKeyIsReloadedAfterALinkInItsDirectoryIsReplaced() throws {
+    let directory = try! Temp.directory()
+    let path = directory.path
+    for (version, value) in [("..1", "one"), ("..2", "two")] {
+        try! Directory.create(path.appending(version))
+        try! File.write(path.appending(version).appending("Db__Name"), value)
+    }
+
+    let data = path.appending("..data")
+    let next = path.appending("..data_tmp")
+    let linked = (try? File.createSymlink(at: data, to: "..1")) != none
+    try skip(if: !linked, "symbolic links may not be made here")
+    try! File.createSymlink(at: path.appending("Db__Name"), to: FilePath("..data").appending("Db__Name"))
+    var builder = ConfigurationBuilder()
+    builder.addKeyPerFile(path, reloadOnChange: true)
+    let configuration = try! await builder.build()
+    assertEqual(configuration.value("Db:Name"), "one")
+    assertEqual(configuration.children.count, 1)
+    let clock = TestClock()
+    var changes = configuration.changes()
+    let watching = try! configuration.watch(delay: .seconds(1), clock: clock)
+    try! File.createSymlink(at: next, to: "..2")
+    if (try? File.rename(from: next, to: data)) == none {
+        // Windows replaces no link to a directory by a rename.
+        try! File.rename(from: data, to: path.appending("..data_old"))
+        try! File.rename(from: next, to: data)
+    }
+
+    assertEqual(await reloaded(clock, &changes), 1)
+    assertEqual(configuration.value("Db:Name"), "two")
     watching.cancel()
     await watching.value
 }

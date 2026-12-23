@@ -36,6 +36,79 @@ public struct EmitPart {
     public fn writes(_ function: String) -> Bool => functions.contains(function) || copies.contains(function)
 }
 
+/// What the emitter works out from a unit's whole module, the same for
+/// each part written of it: made once by what writes the parts, once the
+/// module is prepared (LlvmEmitter.prepareParts), as a unit of many parts
+/// would otherwise pay for a look through the whole of it with each
+/// (#1419). The module does not change while it lasts.
+public final class ModuleFacts {
+    let silModule: SilModule
+
+    /// How many of these were worked out, each by going through all of the
+    /// module's functions, for a test to count (#1421).
+    public internal(set) var found: Int = 0
+
+    public init(_ silModule: SilModule) {
+        self.silModule = silModule
+    }
+
+    fn counted<T>(_ made: T) -> T {
+        found += 1
+        return made
+    }
+
+    /// The objects '@immortal' globals hold that are laid out as globals.
+    lazy var staticObjects: StaticObjects = self.counted(.of(self.silModule))
+
+    /// Which parameters' headers each function may read (StackHeaders):
+    /// asked for once a function makes an object in its frame.
+    lazy var headerReaders: Dictionary<String, Bool[]> = self.counted(StackHeaders.summarise(self.silModule))
+
+    /// Which parameters' flags word each function may look at, of those
+    /// whose header it does not read: an object lent to one has the word.
+    lazy var flagLookers: Dictionary<String, Bool[]> = self.counted(StackHeaders.flagLookers(self.silModule, self.headerReaders))
+
+    /// Each function's place in the module.
+    lazy var places: Dictionary<String, Int> = ModuleFacts.places(of: self.silModule)
+
+    static fn places(of silModule: SilModule) -> Dictionary<String, Int> {
+        var places: Dictionary<String, Int> = [:]
+        for i in 0..<silModule.functions.count {
+            places[silModule.functions[i].name] = i
+        }
+
+        return places
+    }
+
+    /// The functions of the names, in the module's order.
+    public fn inOrder<Names: Sequence>(_ names: Names) -> SilFunction[] where Names.Element == String, Names.Failure == Never {
+        var at: Int[] = []
+        for name in names {
+            if let place = places[name] {
+                at.append(place)
+            }
+        }
+
+        at.sort()
+        return at.map({ silModule.functions[$0] })
+    }
+
+    /// The functions a part writes, in the module's order.
+    fn functions(_ part: EmitPart) -> SilFunction[] => inOrder(part.functions.union(part.copies))
+
+    /// What a function that makes an object or an array in its frame with
+    /// no header takes of one it lends it to: which parameters' headers
+    /// that one reads, and which flags words it looks at. Part of what keys
+    /// the caller's part.
+    public fn reads(_ function: String) -> String {
+        let bits = { (each: Bool[]?) in
+            (each ?? []).map({ $0 ? "1" : "0" }).joined()
+        }
+
+        return "reads \(bits(headerReaders[function])) looks \(bits(flagLookers[function]))"
+    }
+}
+
 extension LlvmEmitter {
     /// What writing any part of the module changes in it, done once before
     /// the parts are planned, so that each part is keyed by the SIL it is
@@ -82,7 +155,7 @@ extension LlvmEmitter {
         foreignFunctions(silModule)
         cEntryWrappers(silModule)
         if let unit = silModule.unit {
-            LlvmEmitter.externalDeclarations(llvm, unit, native, parted: silModule)
+            namedElsewhere = LlvmEmitter.externalDeclarations(llvm, unit, native, parted: silModule)
         }
 
         for name in comdatNames {

@@ -278,8 +278,14 @@ extension SemanticModel {
 
         visited.append(current)
         if let named = current as? NamedTypeSymbol {
+            var explicits: Symbol[] = []
             for member in named.originalDefinition.members {
                 if member is ExtensionSymbol || member.name.isEmpty || !Visibility.reaches(member, scope) {
+                    continue
+                }
+
+                if Binder.isExplicit(member) {
+                    explicits.append(member)
                     continue
                 }
 
@@ -288,6 +294,12 @@ extension SemanticModel {
                     seen.insert(key)
                     members.append(member)
                 }
+            }
+
+            // An explicit implementation is its protocol's, whose
+            // requirement is then not reached through this type either.
+            for member in explicits {
+                seen.insert(member.name + SemanticModel.arity(member))
             }
 
             for baseType in named.originalDefinition.baseTypes {
@@ -495,7 +507,7 @@ extension SemanticModel {
                     }
 
                     for field in built.fields {
-                        if field.field.name == token.text {
+                        if field.field.name == token.name {
                             return field.field
                         }
                     }
@@ -654,8 +666,8 @@ extension SemanticModel {
     }
 
     /// True when two symbols are the same declaration: the same object,
-    /// or — for a constructed generic type, or a local bound twice — the
-    /// same declaring syntax.
+    /// or — for a constructed generic type, a local bound twice, or one of
+    /// another compilation of the same trees — the same declaring syntax.
     public static fn sameSymbol(_ a: Symbol?, _ b: Symbol?) -> Bool {
         guard let x = a, let y = b else {
             return false
@@ -665,13 +677,17 @@ extension SemanticModel {
             return true
         }
 
-        if let first = x as? NamedTypeSymbol, let second = y as? NamedTypeSymbol {
-            return first.originalDefinition === second.originalDefinition
+        if let first = x as? NamedTypeSymbol, let second = y as? NamedTypeSymbol, first.originalDefinition === second.originalDefinition {
+            return true
+        }
+
+        if x.kind != y.kind || x.name != y.name {
+            return false
         }
 
         let first = x.declarations
         let second = y.declarations
-        return x.kind == y.kind && !first.isEmpty && !second.isEmpty && first[0] == second[0] && x.name == y.name
+        return !first.isEmpty && !second.isEmpty && first[0] == second[0]
     }
 
     /// Every place in this file that names the symbol: its declaration, if
@@ -708,7 +724,7 @@ extension SemanticModel {
         var found: TextSpan[] = []
         for token in root.descendantTokens(descendInto: descend) {
             // A keyword may stand as the name too: 'Pass.region(x)'.
-            if token.text != name {
+            if token.name != name {
                 continue
             }
 
@@ -721,7 +737,7 @@ extension SemanticModel {
     }
 
     /// Where a text has a name, in order: each byte offset it starts at.
-    static fn placesOf(_ name: String, in text: String) -> Int[] {
+    public static fn placesOf(_ name: String, in text: String) -> Int[] {
         let bytes = text.utf8Bytes()
         let wanted = name.utf8Bytes()
         var places: Int[] = []
@@ -751,7 +767,7 @@ extension SemanticModel {
     }
 
     /// Whether any of the places, in order, is in a span.
-    static fn anyWithin(_ places: Int[], _ span: TextSpan) -> Bool {
+    public static fn anyWithin(_ places: Int[], _ span: TextSpan) -> Bool {
         var low = 0
         var high = places.count
         while low < high {
@@ -772,7 +788,8 @@ extension Compilation {
     /// is in where that is known (Compilation.cs FileOf): those found while
     /// a file was declared, and those a signature bound lazily reported
     /// with a node of its file. What the editor places by looking
-    /// otherwise.
+    /// otherwise. Those of a file whose parse was cut short (S1009) are
+    /// left out: they are of what the tree lacks.
     public fn getDeclarationDiagnosticsByFile() -> (diagnostic: SableDiagnostic, tree: SourceFile?)[] {
         typeBinder.forceAll()
         typeBinder.checkGenericCalls()
@@ -785,6 +802,6 @@ extension Compilation {
             all.append((diagnostic: diagnostic, tree: fileOf(diagnostic)))
         }
 
-        return all
+        return all.filter({ !($0.tree?.isCutShort ?? false) })
     }
 }

@@ -3,6 +3,7 @@ module Sable.Web
 import Sable.Concurrency
 import Sable.Configuration
 import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.Hosting
 import Sable.Net
 import Sable.Net.Http
@@ -123,7 +124,8 @@ final class AppCore: HttpServerHandler {
 
     /// What a request whose handling threw is answered: a binding's
     /// problem, the rules' of what was bound and broke them, 413 for a body
-    /// past its limit, else 500 and nothing of why.
+    /// past its limit, 400 for one that is malformed, else 500 and nothing
+    /// of why.
     static fn failure(_ error: any Error, _ context: RequestContext) -> HttpResponse {
         var problem = ProblemDetails.of(.internalServerError)
         if context.request.isBodyTooLarge {
@@ -132,6 +134,8 @@ final class AppCore: HttpServerHandler {
             problem = .of(binding.status, detail: binding.description())
         } else if let invalid = error as? ValidationError {
             problem = invalid.result.problemDetails(instance: context.request.path)
+        } else if context.request.isBodyMalformed {
+            problem = .of(.badRequest)
         }
 
         return (try? problem.response(in: context)) ?? HttpResponse(.internalServerError)
@@ -154,7 +158,8 @@ public final class WebApplicationBuilder {
     /// The server's options: where it listens, its limits. With no
     /// endpoint, it listens where configuration's `Urls` says
     /// ("http://127.0.0.1:8080;http://[::1]:8080"), else on port 5000 of
-    /// loopback.
+    /// loopback. `Urls` that cannot be served as they are written, an
+    /// `https` one among them, are an error of `build`.
     public var server: HttpServerOptions = HttpServerOptions()
 
     public init(arguments: String[] = []) {
@@ -180,12 +185,12 @@ public final class WebApplicationBuilder {
             core.state.withLock { $0.services = context.container }
             var given = options
             if given.endpoints.isEmpty {
-                given.endpoints = WebApplicationBuilder.endpoints(context.configuration.value("urls"))
+                given.endpoints = try WebApplicationBuilder.endpoints(context.configuration.value("urls"))
             }
 
             let server = HttpServer(options: given, app: core, clock: context.clock)
             made.withLock { $0 = server }
-            return server
+            return ServerService(server, context.logging.factory)
         })
 
         let built = try await host.build()
@@ -193,28 +198,36 @@ public final class WebApplicationBuilder {
     }
 
     /// The endpoints of `Urls`' text: "http://host:port" each, ';' between
-    /// them; port 5000 of loopback if there is none.
+    /// them; port 5000 of loopback if the text is none or blank. What the
+    /// host listens on, as in ASP.NET Core but for "localhost":
+    ///
+    /// - an IP address: that address alone, of IPv4 or of IPv6;
+    /// - "localhost": IPv4's loopback, 127.0.0.1;
+    /// - "0.0.0.0": every interface's IPv4 addresses, and no IPv6 one;
+    /// - "[::]", "*" and "+": every interface's addresses, of IPv6 and IPv4,
+    ///   or of IPv4 alone where the machine has no IPv6.
+    ///
+    /// The application logs each address it listens on as it starts.
+    ///
+    /// `ConfigurationError.Malformed`, naming the address, for one that is
+    /// not such a URL, and for an `https` one: there is no certificate here
+    /// to serve it by, which an endpoint of `server` has
+    /// (`ServerEndpoint.tls`).
     ///
     /// ```sable
-    /// let endpoints = WebApplicationBuilder.endpoints("http://127.0.0.1:8080; http://[::1]:9090")
+    /// let endpoints = try! WebApplicationBuilder.endpoints("http://127.0.0.1:8080; http://[::1]:9090")
     /// assert(endpoints.count == 2 && "\(endpoints[1].address)" == "[::1]:9090")
-    /// assert("\(WebApplicationBuilder.endpoints(none)[0].address)" == "127.0.0.1:5000")
+    /// assert("\(try! WebApplicationBuilder.endpoints(none)[0].address)" == "127.0.0.1:5000")
+    /// assert(!(try! WebApplicationBuilder.endpoints("http://0.0.0.0:80")[0].dualStack))
+    /// assert(try! WebApplicationBuilder.endpoints("http://*:80")[0].dualStack)
+    /// assert((try? WebApplicationBuilder.endpoints("https://localhost:5001")) == none)
     /// ```
-    public static fn endpoints(_ urls: String?) -> ServerEndpoint[] {
+    public static fn endpoints(_ urls: String?) throws(ConfigurationError) -> ServerEndpoint[] {
         var found: ServerEndpoint[] = []
         for part in (urls ?? "").split(';') {
             let text = part.trimmed().toString()
-            guard let url = try? Url.parse(text) else {
-                continue
-            }
-
-            let port = url.port ?? (url.scheme == "https" ? 443 : 80)
-            if url.hostname == "localhost" {
-                found.append(.loopback(port: port))
-            } else if url.hostname == "*" || url.hostname == "0.0.0.0" {
-                found.append(.any(port: port))
-            } else if let address = try? IpAddress.parse(url.hostname.replacing("[", with: "").replacing("]", with: "")) {
-                found.append(ServerEndpoint(SocketAddress(address, port: port)))
+            if !text.isEmpty {
+                found.append(try WebApplicationBuilder.endpoint(text))
             }
         }
 
@@ -223,6 +236,69 @@ public final class WebApplicationBuilder {
         }
 
         return found
+    }
+
+    static fn endpoint(_ text: String) throws(ConfigurationError) -> ServerEndpoint {
+        guard let url = try? Url.parse(text) else {
+            throw .Malformed(source: "Urls", reason: "'\(text)' is not a URL")
+        }
+
+        if url.scheme == "https" {
+            throw .Malformed(source: "Urls", reason: "'\(text)' has no certificate to be served by: give the server an endpoint with one, ServerEndpoint.tls")
+        }
+
+        if url.scheme != "http" {
+            throw .Malformed(source: "Urls", reason: "'\(text)' does not begin with 'http://'")
+        }
+
+        if url.path != "/" || url.query != none || url.fragment != none || !url.username.isEmpty || !url.password.isEmpty {
+            throw .Malformed(source: "Urls", reason: "'\(text)' has more than a host and a port")
+        }
+
+        let port = url.port ?? 80
+        let host = url.hostname
+        if host == "localhost" {
+            return .loopback(port: port)
+        }
+
+        if host == "*" || host == "+" || host == "[::]" {
+            return .any(port: port)
+        }
+
+        guard let address = try? IpAddress.parse(host.replacing("[", with: "").replacing("]", with: "")) else {
+            throw .Malformed(source: "Urls", reason: "'\(text)' is at '\(host)', which is not an IP address, 'localhost' or '*'")
+        }
+
+        return ServerEndpoint(SocketAddress(address, port: port))
+    }
+}
+
+/// The server as the host runs it, which logs where it listens: with the
+/// port the system chose, and IPv4's address where the machine has no IPv6.
+@immutable
+final class ServerService: HostedService {
+    let server: HttpServer
+    let log: LoggerFactory
+
+    init(_ server: HttpServer, _ log: LoggerFactory) {
+        self.server = server
+        self.log = log
+    }
+
+    async fn start(cancellation: CancellationToken) throws {
+        try await server.start(cancellation: cancellation)
+        let logger = log.logger("Sable.Web")
+        for address in server.addresses {
+            logger.info("listening", [field("address", "\(address)")])
+        }
+    }
+
+    async fn run(cancellation: CancellationToken) throws {
+        try await server.run(cancellation: cancellation)
+    }
+
+    async fn stop(cancellation: CancellationToken) throws {
+        try await server.stop(cancellation: cancellation)
     }
 }
 

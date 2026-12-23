@@ -59,7 +59,7 @@ DECISIONS = {
     "i_string_utf16BE_no_BOM": "refuse",
     "i_string_utf16LE_no_BOM": "refuse",
     "i_structure_500_nested_arrays": "accept",
-    "i_structure_UTF-8_BOM_empty_object": "refuse",
+    "i_structure_UTF-8_BOM_empty_object": "accept",
 }
 
 

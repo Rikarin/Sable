@@ -45,6 +45,27 @@ fn tarIsOpenedHoweverItIsCompressed(_ name: String, temp: TemporaryFiles) throws
     }
 }
 
+/// A tar archive begins with its first file's name, which may be any
+/// format's mark: it is a tar archive by its header's sum, whatever its own
+/// name says.
+@test(arguments: ["PKG-INFO", "BZh9.txt", "LZIP"])
+fn tarIsOpenedWhateverItsFirstFileIsNamed(_ name: String, temp: TemporaryFiles) throws {
+    let writer = TarWriter(MemoryStream())
+    try writer.add(TarEntry(name, size: 5), "hello".utf8Bytes())
+    try writer.finish()
+    for file in ["a.tar", "a.zip", "a"] {
+        let path = temp.path.appending(file)
+        try File.writeBytes(path, writer.inner.bytes)
+        let archive = try Archive.open(path)
+        expect(archive.format == .Tar && archive.compression == none, file)
+        expect(archive.entries.count == 1 && archive.entries[0].name == name, file)
+        expect((try archive.read(archive.entries[0])) == "hello".utf8Bytes(), file)
+        let into = temp.path.appending("out-\(file)")
+        try Tar.extract(path, to: into)
+        expect((try Directory.list(into)).count == 1, file)
+    }
+}
+
 @test
 fn linksOfTarAreRead(temp: TemporaryFiles) throws {
     let writer = TarWriter(MemoryStream())
@@ -156,3 +177,80 @@ fn aJunctionIsArchivedAsALink(temp: TemporaryFiles) async throws {
     }
 }
 #endif
+
+/// An archive of the kind with the entries in order: a directory's name ends
+/// with "/", a link's has its target after "->", any other is a file.
+fn archived(_ kind: String, _ entries: String[]) throws -> U8[] {
+    if kind == "tar" {
+        let writer = TarWriter(MemoryStream())
+        for entry in entries {
+            if let (name, target) = entry.splitOnce("->") {
+                var link = TarEntry(name, kind: .Symlink)
+                link.linkTarget = target
+                try writer.add(link)
+            } else if entry.hasSuffix("/") {
+                try writer.add(TarEntry(entry.dropLast(1), kind: .Directory))
+            } else {
+                try writer.add(TarEntry(entry), [1])
+            }
+        }
+
+        try writer.finish()
+        return writer.inner.bytes
+    }
+
+    let writer = ZipWriter(MemoryStream())
+    for entry in entries {
+        if let (name, target) = entry.splitOnce("->") {
+            try writer.addSymlink(name, to: target)
+        } else if entry.hasSuffix("/") {
+            try writer.addDirectory(entry.dropLast(1))
+        } else {
+            try writer.add(entry, [1])
+        }
+    }
+
+    try writer.finish()
+    return writer.inner.bytes
+}
+
+/// What extracting the entries fails with; "nothing" if it does not.
+fn extracted(_ kind: String, _ entries: String[], to directory: FilePath) throws -> String {
+    let made = try archived(kind, entries)
+    return problem {
+        if kind == "tar" {
+            try Tar.extract(reading: MemoryStream(made), to: directory)
+        } else {
+            try ZipArchive(made).extract(to: directory)
+        }
+    }
+}
+
+// The system follows a link in a target before it goes up from it: a target
+// that goes up from a link, from what is not there yet (and may be made a
+// link) or from a file is refused, though its text stays inside. Refused
+// before a link is made, so this needs no leave to make one.
+@test(arguments: ["tar", "zip"])
+fn aLinkWhoseTargetGoesUpFromNoDirectoryIsRefused(_ kind: String) throws {
+    let temp = try Temp.directory()
+    for (i, entries) in [["d1/", "esc->d1/up/.."], ["d1/", "d1/up", "esc->d1/up/.."], ["d1/", "d1/esc->x/../a"], ["esc->a/b/../c"]].enumerated() {
+        let link = entries[entries.count - 1].splitOnce("->")!
+        expect(try extracted(kind, entries, to: temp.path.appending("\(i)")) == "a link, '\(link.0)', leads to '\(link.1)'")
+    }
+}
+
+@test(arguments: ["tar", "zip"])
+fn aLinkThroughAnotherDoesNotLeadOut(_ kind: String) throws {
+    let temp = try Temp.directory()
+    try skip(if: !linksMayBeMade(temp.path), "symbolic links may not be made here")
+    let here = temp.path.appending("out")
+    let said = try extracted(kind, ["d1/", "d1/up->..", "esc->d1/up/.."], to: here)
+    expect(said == "a link, 'esc', leads to 'd1/up/..'")
+    expect((try? File.metadata(here.appending("d1/up"), followLinks: false)) != none && (try? File.metadata(here.appending("esc"), followLinks: false)) == none)
+    // Links to links, to what comes later, and up from a directory, are made.
+    let good = ["a/", "a/b/", "a/file", "one->two", "two->a/file", "a/b/up->../../a/file", "over->a/b/../file", "way->a", "far->way/file"]
+    expect(try extracted(kind, good, to: temp.path.appending("good")) == "nothing")
+    for name in ["one", "a/b/up", "over", "far"] {
+        expect(try File.readBytes(temp.path.appending("good").appending(name)) == [1], name)
+    }
+}

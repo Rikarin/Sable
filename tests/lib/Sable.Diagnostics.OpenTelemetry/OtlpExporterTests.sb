@@ -9,6 +9,7 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Diagnostics.OpenTelemetry
 import Sable.IO.Compression
+import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize.Protobuf
 import Sable.Testing
@@ -31,7 +32,9 @@ fn counter(_ value: F64, kind: InstrumentKind = .Counter) -> MetricData {
 }
 
 // A policy that sends again at once, up to three times, after a 503.
-fn quickly(_ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+fn posted() -> HttpRequest => HttpRequest(.post, try! Url.parse("http://localhost:4318/v1/traces"))
+
+fn quickly(_ _request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
     if case .Ok(let status) = outcome {
         if status.code == 503 && attempt < 3 {
             return .RetryAfter(.zero)
@@ -115,6 +118,22 @@ fn aPartialSuccessCountsWhatWasRejected() async {
     expect(exporter.exported == 1 && exporter.failed == 2)
 }
 
+// A count of more than was sent, or less than nothing, is one of what was
+// sent (#1491).
+@test(arguments: [(Int.max, 0, 2), (.min, 2, 0), (-1, 2, 0), (3, 0, 2)])
+fn aCountOfRejectedItemsIsAtMostAllOfThem(_ count: Int, _ exported: Int, _ failed: Int) async {
+    var reply = ProtoWriter()
+    reply.beginLengthDelimited(1)
+    reply.writeInt64(1, count)
+    reply.endLengthDelimited()
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, bytes: reply.bytes)
+    let exporter = OtlpExporter(resource: resource, pipeline: fake)
+    exporter.export([span("a"), span("b")])
+    await exporter.shutdown()
+    expect(exporter.exported == exported && exporter.failed == failed, "\(exporter.exported) \(exporter.failed)")
+}
+
 @test(arguments: [
     ([0x0A, 0x02, 0x12, 0x00] as U8[], 0), ([0x12, 0x00, 0x0A, 0x02, 0x08, 0x05] as U8[], 5), ([0x0A, 0x05] as U8[], 0),
 ])
@@ -178,16 +197,16 @@ fn viewsAreAppliedBeforeExport() async throws {
 
 @test(arguments: [(408, false), (429, true), (500, false), (502, true), (503, true), (504, true)])
 fn theRetryableStatusesAreOtlps(_ code: Int, _ retried: Bool) {
-    let decision = OtlpExporter.retryPolicy(1, .Ok(HttpStatus(code: code)))
+    let decision = OtlpExporter.retryPolicy(posted(), 1, .Ok(HttpStatus(code: code)))
     expect((decision != .Stop) == retried)
 }
 
 @test
 fn aFailedConnectionIsRetriedFiveTimesAtMost() {
-    expect(OtlpExporter.retryPolicy(1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
-    expect(OtlpExporter.retryPolicy(4, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(8)))
-    expect(OtlpExporter.retryPolicy(5, .Err(.Io(.TimedOut))) == .Stop)
-    expect(OtlpExporter.retryPolicy(1, .Err(.InvalidUrl("x"))) == .Stop)
+    expect(OtlpExporter.retryPolicy(posted(), 1, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(1)))
+    expect(OtlpExporter.retryPolicy(posted(), 4, .Err(.Io(.TimedOut))) == .RetryAfter(Duration.seconds(8)))
+    expect(OtlpExporter.retryPolicy(posted(), 5, .Err(.Io(.TimedOut))) == .Stop)
+    expect(OtlpExporter.retryPolicy(posted(), 1, .Err(.InvalidUrl("x"))) == .Stop)
 }
 
 @test

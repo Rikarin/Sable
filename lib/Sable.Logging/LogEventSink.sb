@@ -15,13 +15,41 @@ public protocol LogEventSink: Sendable {
     fn emit(_ batch: LogEvent[]) async throws(LogSinkError)
 }
 
-/// Why a sink could not take a batch.
+/// Why a sink could not take a batch: the whole of it, which is given to it
+/// again, or a part, where its server took the others.
+///
+/// ```sable
+/// // Of five events three were taken, the one at 1 is to be tried again,
+/// // and one is refused for good.
+/// let error = LogSinkError("the server is busy", again: [1], refused: 1)
+/// assert(error.again == [1] && error.refused == 1)
+/// assert(LogSinkError("no server").again == none)
+/// ```
 @derive(Equatable, Debug)
 public struct LogSinkError: Error {
     public let reason: String
 
+    /// The places in the batch of the events to give the sink again; none
+    /// for every one of them.
+    public let again: Int[]?
+
+    /// How many of the others will never be taken: counted as failed, and
+    /// not tried again. What is left was taken.
+    public let refused: Int
+
+    /// None of the batch was taken.
     public init(_ reason: String) {
         self.reason = reason
+        again = none
+        refused = 0
+    }
+
+    /// The events at the places are to be tried again, so many others are
+    /// refused, and the rest was taken.
+    public init(_ reason: String, again: Int[], refused: Int) {
+        self.reason = reason
+        self.again = again
+        self.refused = refused
     }
 
     public fn description() -> String {
@@ -113,7 +141,8 @@ final class LogDeliveryCounts: Sendable {
 
 /// A sink and the task that gives it its batches: what each `writeTo`
 /// makes. Its counts are of the events emitted, dropped (the queue full)
-/// and failed (every try of their batch failed, and no buffer kept them).
+/// and failed (every try of their batch failed, and no buffer kept them, or
+/// the sink's server refused them).
 @immutable
 public final class LogDelivery: Sendable {
     public let sink: any LogEventSink
@@ -300,10 +329,8 @@ public final class LogDelivery: Sendable {
         _ sleep: any LogSleeper
     ) async {
         guard let buffer = durable else {
-            if await LogDelivery.send(batch, sink, batching, sleep) {
-                counts.emitted.add(batch.count)
-            } else {
-                counts.failed.add(batch.count)
+            if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
+                counts.failed.add(left.count)
             }
 
             return
@@ -312,10 +339,8 @@ public final class LogDelivery: Sendable {
         if !buffer.store(batch) {
             // Where the buffer cannot keep it, it is sent as it would be
             // with none.
-            if await LogDelivery.send(batch, sink, batching, sleep) {
-                counts.emitted.add(batch.count)
-            } else {
-                counts.failed.add(batch.count)
+            if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
+                counts.failed.add(left.count)
             }
 
             return
@@ -325,49 +350,97 @@ public final class LogDelivery: Sendable {
     }
 
     // The buffer's batches sent, oldest first, until one fails: whether
-    // all were.
+    // none did. A file that cannot be read is passed over, and stays; one
+    // that was read and holds no event is removed.
     static fn resend(
         _ buffer: DurableLogBuffer, _ sink: any LogEventSink, _ batching: LogBatching, _ counts: LogDeliveryCounts,
         _ sleep: any LogSleeper
     ) async -> Bool {
         for file in buffer.pending() {
-            guard let batch = buffer.read(file) else {
+            var batch: LogEvent[] = []
+            do {
+                batch = try buffer.read(file)
+            } catch {
+                // Held by another program, or too many files open: it is
+                // tried again the next time, those after it not waiting.
+                SelfLog.write("the buffer's \(file) cannot be read, and is kept: \(error.description())")
+                continue
+            }
+
+            if batch.isEmpty {
                 buffer.remove(file)
                 continue
             }
 
-            if !(await LogDelivery.send(batch, sink, batching, sleep)) {
+            if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
+                // What was taken, or refused, is not sent again.
+                if left.count < batch.count {
+                    buffer.replace(file, left)
+                }
+
                 return false
             }
 
             buffer.remove(file)
-            counts.emitted.add(batch.count)
         }
 
         return true
     }
 
-    // The batch given to the sink, tried again as told: whether it took it.
-    static fn send(_ batch: LogEvent[], _ sink: any LogEventSink, _ batching: LogBatching, _ sleep: any LogSleeper) async -> Bool {
+    // The batch given to the sink, tried again as told, and what it took or
+    // refused counted: the events left, none where it has them all.
+    static fn send(
+        _ batch: LogEvent[], _ sink: any LogEventSink, _ batching: LogBatching, _ counts: LogDeliveryCounts, _ sleep: any LogSleeper
+    ) async -> LogEvent[]? {
+        // The events left, once a sink took a part; until then the batch,
+        // which is not copied for one that takes it at once.
+        var rest: LogEvent[]? = none
         var attempt = 0
         var delay = batching.backoff
         while true {
             do {
-                try await sink.emit(batch)
-                return true
+                if let left = rest {
+                    try await sink.emit(left)
+                    counts.emitted.add(left.count)
+                } else {
+                    try await sink.emit(batch)
+                    counts.emitted.add(batch.count)
+                }
+
+                return none
             } catch {
-                SelfLog.write("a sink failed to take \(batch.count) events (try \(attempt + 1) of \(batching.retries + 1)): \(error.description())")
+                let given = rest ?? batch
+                let tried = "(try \(attempt + 1) of \(batching.retries + 1)): \(error.description())"
+                if let places = error.again {
+                    var left: LogEvent[] = []
+                    for i in places {
+                        if i >= 0 && i < given.count {
+                            left.append(given[i])
+                        }
+                    }
+
+                    SelfLog.write("a sink refused \(error.refused) of \(given.count) events, and did not take \(left.count) more \(tried)")
+                    counts.failed.add(error.refused)
+                    counts.emitted.add(given.count - error.refused - left.count)
+                    if left.isEmpty {
+                        return none
+                    }
+
+                    rest = left
+                } else {
+                    SelfLog.write("a sink failed to take \(given.count) events \(tried)")
+                }
             }
 
             if attempt >= batching.retries {
-                return false
+                return rest ?? batch
             }
 
             attempt += 1
             do {
                 try await sleep.sleep(delay)
             } catch {
-                return false
+                return rest ?? batch
             }
 
             delay = .nanoseconds(delay.totalNanoseconds * 2)
@@ -378,14 +451,16 @@ public final class LogDelivery: Sendable {
 /// A directory where a sink's batches are kept until it has them, so that
 /// none is lost while it is down, nor when the program ends before it is
 /// up again: a file a batch, of CLEF lines, numbered in order. The next
-/// pipeline given the directory sends what is left first.
+/// pipeline given the directory sends what is left first. A file that
+/// cannot be read for now stays, and is tried again with the next batch or
+/// at the next period.
 ///
 /// ```sable
 /// let files = InMemoryFileSystem()
 /// let buffer = DurableLogBuffer("buf", files: files)
 /// _ = buffer.store([LogEvent(level: .Info, template: "One {N}", properties: [LogProperty("N", .Int(1))])])
 /// let later = DurableLogBuffer("buf", files: files)
-/// let kept = later.read(later.pending()[0])!
+/// let kept = try! later.read(later.pending()[0])
 /// assert(kept[0].message == "One 1")
 /// ```
 @immutable
@@ -447,18 +522,12 @@ public final class DurableLogBuffer: Sendable {
     /// Keeps the batch: whether it could.
     @discardable
     public fn store(_ batch: LogEvent[]) -> Bool {
-        let text = TextBuilder()
-        for event in batch {
-            text.append(ClefFormatter().format(event))
-            text.append("\n")
-        }
-
         do {
             if !files.directoryExists(directory) {
                 try files.createDirectory(directory, recursive: true)
             }
 
-            try files.writeBytes(path(next.add(1)), text.build().utf8.toArray())
+            try files.writeBytes(path(next.add(1)), DurableLogBuffer.lines(batch))
             return true
         } catch {
             SelfLog.write("the buffer at \(directory) cannot keep a batch: \(error.description())")
@@ -466,13 +535,34 @@ public final class DurableLogBuffer: Sendable {
         }
     }
 
-    /// The batch kept in the file: its lines that are CLEF (a line torn
-    /// when the program ended is left out); none if it cannot be read or
-    /// none is.
-    public fn read(_ file: String) -> LogEvent[]? {
-        guard let bytes = try? files.readBytes(file) else {
-            return none
+    // The batch as a file has it.
+    static fn lines(_ batch: LogEvent[]) -> U8[] {
+        let text = TextBuilder()
+        for event in batch {
+            text.append(ClefFormatter().format(event))
+            text.append("\n")
         }
+
+        return text.build().utf8.toArray()
+    }
+
+    // The file's batch cut to these events, the sink having the others: put
+    // in its place whole, so that a program ending here leaves one or the
+    // other. Where it cannot be, the whole batch is sent again.
+    fn replace(_ file: String, _ batch: LogEvent[]) {
+        do {
+            try files.writeBytes(file + ".new", DurableLogBuffer.lines(batch))
+            try files.rename(from: file + ".new", to: file)
+        } catch {
+            SelfLog.write("the buffer's \(file) cannot be cut to the events left: \(error.description())")
+        }
+    }
+
+    /// The batch kept in the file: its lines that are CLEF (a line torn
+    /// when the program ended is left out), empty where none is. Throws
+    /// where the file cannot be read, which says nothing of what it holds.
+    public fn read(_ file: String) throws(IoError) -> LogEvent[] {
+        let bytes = try files.readBytes(file)
 
         var batch: LogEvent[] = []
         for line in String.fromUtf8Lossy(bytes).split(separator: '\n') {
@@ -488,7 +578,7 @@ public final class DurableLogBuffer: Sendable {
             batch.append(event)
         }
 
-        return batch.isEmpty ? none : batch
+        return batch
     }
 
     /// Takes the batch out, the sink having it.

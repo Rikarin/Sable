@@ -64,7 +64,7 @@ public open abstract class BoundExpression: BoundNode {
     /// 'mutating' member returns, and a local that holds one.
     public static fn isWritableReference(_ expression: BoundExpression) -> Bool {
         if let unary = expression as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
-            return unary.operand.isAssignable
+            return !unary.onlyReads && unary.operand.isAssignable
         }
 
         if let conversion = expression as? BoundConversion {
@@ -304,7 +304,7 @@ public final class BoundFieldAccess: BoundExpression {
 
     /// Whether what is written goes into an object, which need not be in a
     /// place that can change.
-    public var writesObject: Bool => isOfObject || (receiver?.type.isReferenceType ?? false)
+    public var writesObject: Bool => isOfObject || (receiver.map { ClassBound.isObject($0.type) } ?? false)
 
     public init(_ syntax: SyntaxNode, _ receiver: BoundExpression?, _ field: FieldSymbol, type: TypeSymbol? = none) {
         self.receiver = receiver
@@ -602,6 +602,10 @@ public final class BoundUnaryOperator: BoundExpression {
     public let operatorKind: UnaryOperatorKind
     public let operand: BoundExpression
     public let method: FunctionSymbol?
+
+    /// '&s.count' where the setter of 'count' is not seen: a reference that
+    /// reads, though the place itself may change.
+    public var onlyReads: Bool = false
 
     public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ operatorKind: UnaryOperatorKind, _ operand: BoundExpression, method: FunctionSymbol? = none) {
         self.operatorKind = operatorKind
@@ -946,7 +950,7 @@ public final class BoundIndexAccess: BoundExpression {
 
     /// Whether what is written goes into an object, which need not be in a
     /// place that can change.
-    public var writesObject: Bool => isOfObject || receiver.type.isReferenceType
+    public var writesObject: Bool => isOfObject || ClassBound.isObject(receiver.type)
 
     public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ receiver: BoundExpression, _ indices: BoundExpression[]) {
         self.receiver = receiver
@@ -956,8 +960,9 @@ public final class BoundIndexAccess: BoundExpression {
 
     public override var isAssignable: Bool {
         get {
-            if let function = subscriptFunction, !function.hasSetter {
-                return false
+            // A static one's place is the type's, not in a value.
+            if let function = subscriptFunction, function.isStatic || !function.hasSetter {
+                return function.hasSetter
             }
 
             return writesObject || receiver.isAssignable
@@ -1221,6 +1226,11 @@ public final class BoundTry: BoundExpression {
     /// The value an inline 'catch' supplies instead.
     public let fallback: BoundExpression?
 
+    /// Whether it wraps the operand's value in an optional: a 'try?' does,
+    /// unless the operand is of an optional itself (#1385). An operand of a
+    /// type parameter's type is wrapped, whatever that type is in a call.
+    public var wraps: Bool => tryKind == .Optional && !(expression.type is OptionalTypeSymbol)
+
     /// The statements of a 'catch { ... }' block that come before its value.
     public var fallbackBody: BoundBlock? = none
 
@@ -1361,6 +1371,14 @@ public final class BoundDo: BoundStatement {
         get {
             var all: BoundNode[] = [body]
             for each in catches {
+                if let pattern = each.pattern {
+                    all.append(pattern)
+                }
+
+                if let guardExpression = each.guardExpression {
+                    all.append(guardExpression)
+                }
+
                 all.append(each.body)
             }
 
@@ -1419,7 +1437,9 @@ public final class BoundConditionBinding: BoundExpression {
     }
 }
 
-/// A function named but not called: the value is the function itself.
+/// A function named but not called: the value is the function itself. Its
+/// type is the function's, or, of a method reached through '?.', that made
+/// optional (#1661).
 public final class BoundFunctionReference: BoundExpression {
     public let receiver: BoundExpression?
     public let function: FunctionSymbol
@@ -1427,7 +1447,7 @@ public final class BoundFunctionReference: BoundExpression {
     /// What the function's type parameters stand for.
     public var substitution: TypeSubstitution = .empty
 
-    public init(_ syntax: SyntaxNode, _ type: FunctionTypeSymbol, _ receiver: BoundExpression?, _ function: FunctionSymbol) {
+    public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ receiver: BoundExpression?, _ function: FunctionSymbol) {
         self.receiver = receiver
         self.function = function
         super.init(syntax, type)
@@ -1582,6 +1602,11 @@ public final class BoundFunctionGroup: BoundExpression {
     /// and not through a receiver: one of them taken as a value is taken
     /// through 'self'.
     var memberOf: NamedTypeSymbol? = none
+
+    /// The type's instance methods of the name, in a static member, which
+    /// has no 'self' to take them through: what to say where one of them is
+    /// the one that would fit.
+    var needSelf: FunctionSymbol[] = []
 
     public init(_ syntax: SyntaxNode, _ receiver: BoundExpression?, _ candidates: FunctionSymbol[]) {
         self.receiver = receiver
@@ -1829,6 +1854,21 @@ public final class BoundTypeTestPattern: BoundPattern {
     }
 
     public override var children: BoundNode[] => []
+}
+
+/// 'case 5' on an 'Int | String': the value is the union's member of a
+/// type, and the pattern matches it there (#1517).
+public final class BoundUnionMemberPattern: BoundPattern {
+    public let memberType: TypeSymbol
+    public let pattern: BoundPattern
+
+    public init(_ syntax: SyntaxNode, _ inputType: TypeSymbol, _ memberType: TypeSymbol, _ pattern: BoundPattern) {
+        self.memberType = memberType
+        self.pattern = pattern
+        super.init(syntax, inputType)
+    }
+
+    public override var children: BoundNode[] => [pattern]
 }
 
 public final class BoundOrPattern: BoundPattern {

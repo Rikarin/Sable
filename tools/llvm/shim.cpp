@@ -10,6 +10,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/Caching.h"
+#include "llvm/Support/CrashRecoveryContext.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Threading.h"
@@ -147,7 +148,10 @@ API int SableLlvmThinLink(const char *const *inputs, int inputCount, const char 
 }
 
 // lld: 'args[0]' names the flavour (lld-link, ld.lld, ld64.lld, wasm-ld). What
-// it says is in 'output'. 'again' is whether it can be called another time.
+// it says is in 'output'. 'again' is whether it can be called another time:
+// not after a fatal error, which lld leaves by CrashRecoveryContext. That is
+// enabled for the link alone, as its handlers would take the program's own
+// signals; without it lld ends the process, what it said unread (#1646).
 // One link at a time: lld keeps its state in globals, and two at once crash.
 API int SableLlvmLink(const char *const *args, int count, int *again, char **output) {
   std::string text; raw_string_ostream os(text);
@@ -155,7 +159,9 @@ API int SableLlvmLink(const char *const *args, int count, int *again, char **out
                                     {lld::Darwin, &lld::macho::link}, {lld::Wasm, &lld::wasm::link}};
   static std::mutex one;
   std::lock_guard<std::mutex> held(one);
+  CrashRecoveryContext::Enable();
   lld::Result r = lld::lldMain(ArrayRef<const char *>(args, count), os, os, drivers);
+  CrashRecoveryContext::Disable();
   *again = r.canRunAgain; *output = said(os.str());
   return r.retCode;
 }

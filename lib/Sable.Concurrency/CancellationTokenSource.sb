@@ -31,6 +31,18 @@ public final class CancellationTokenSource {
         handlers = Mutex(CancellationHandlers())
     }
 
+    // A linked one lets go of its parents. Where a handler is left on it,
+    // which nothing can undo anymore, it goes on waiting for them without
+    // the source, as one registered on a token of theirs would.
+    deinit {
+        let (links, isDone) = handlers.withLock { (list: inout CancellationHandlers) in list.unlink() }
+        if let undo = links {
+            if isDone {
+                undo()
+            }
+        }
+    }
+
     /// The token it cancels: as many copies as there are listeners.
     public var token: CancellationToken => CancellationToken(source: self)
 
@@ -40,6 +52,11 @@ public final class CancellationTokenSource {
     /// Cancels its tokens: their handlers run, now, here. Cancelling again
     /// does nothing.
     public fn cancel() {
+        CancellationTokenSource.cancel(cancelled, handlers)
+    }
+
+    // Cancels the source these are of, which may be gone.
+    static fn cancel(_ cancelled: Atomic<Bool>, _ handlers: Mutex<CancellationHandlers>) {
         if cancelled.exchange(true) {
             return
         }
@@ -52,7 +69,9 @@ public final class CancellationTokenSource {
         }
 
         for entry in toRun {
-            entry.run()
+            if let run = entry.run {
+                run()
+            }
         }
     }
 
@@ -76,11 +95,44 @@ public final class CancellationTokenSource {
     }
 
     /// A source cancelled when any of the tokens is, or when it is
-    /// cancelled itself: .NET's `CreateLinkedTokenSource`.
+    /// cancelled itself: .NET's `CreateLinkedTokenSource`. It waits for them
+    /// no more, and leaves nothing with them, once it is cancelled or nobody
+    /// has it or a token of it: there is nothing to dispose of. A handler
+    /// registered on it and never undone still runs when one of the tokens
+    /// is cancelled, though the source itself be let go of.
+    ///
+    /// ```sable
+    /// let shutdown = CancellationTokenSource()
+    /// let request = CancellationTokenSource()
+    /// let either = CancellationTokenSource.linked([shutdown.token, request.token])
+    /// request.cancel()
+    /// assert(either.isCancellationRequested && !shutdown.isCancellationRequested)
+    /// ```
     public static fn linked(_ tokens: CancellationToken[]) -> CancellationTokenSource {
         let source = CancellationTokenSource()
+        // The parents have what is cancelled, not the source, which goes
+        // when its user lets go of it.
+        let cancelled = source.cancelled
+        let handlers = source.handlers
+        var links: CancellationRegistration[] = []
         for token in tokens {
-            _ = token.register { source.cancel() }
+            let link = token.register { CancellationTokenSource.cancel(cancelled, handlers) }
+            if link.source != none {
+                links.append(link)
+            }
+        }
+
+        if links.isEmpty {
+            return source
+        }
+
+        let all = links
+        let isLinked = handlers.withLock { (list: inout CancellationHandlers) in list.link(all) }
+        if !isLinked {
+            // One of them was cancelled meanwhile.
+            for link in all {
+                link.unregister()
+            }
         }
 
         return source
@@ -105,41 +157,118 @@ public final class CancellationTokenSource {
     }
 
     fn unregister(_ id: Int) -> Bool {
-        return handlers.withLock { (list: inout CancellationHandlers) in
-            var i = 0
-            while i < list.entries.count {
-                if list.entries[i].id == id {
-                    var kept: CancellationHandler[] = []
-                    var j = 0
-                    while j < list.entries.count {
-                        if j != i {
-                            kept.append(list.entries[j])
-                        }
-
-                        j += 1
-                    }
-
-                    list.entries = kept
-                    return true
-                }
-
-                i += 1
-            }
-
-            return false
-        }
+        // The handler, and what it holds, let go of outside the lock.
+        let taken = handlers.withLock { (list: inout CancellationHandlers) in list.take(id) }
+        return taken != none
     }
 }
 
 // The handlers waiting for a cancellation, under the source's lock; closed
-// once it has cancelled, when a handler registered runs at once.
+// once it has cancelled, when a handler registered runs at once. They are
+// in the order of their ids. One undone leaves its place empty, until half
+// of the places are, so that undoing one of many (a cache's entries, each
+// with a handler) costs a search and no copy of the rest.
+//
+// A linked source's own come first, of id 0: one that takes it off its
+// parents, which it keeps alive meanwhile, and, where it has several, one
+// for each that does so without keeping it alive. The first goes with the
+// source; the others stay, for the parents that did not cancel it, where a
+// handler outlives the source.
 struct CancellationHandlers {
     var entries: CancellationHandler[] = []
+    var empty: Int = 0
     var next: Int = 0
     var closed: Bool = false
+
+    // What takes a linked source off its parents, kept first; whether it was
+    // not cancelled yet.
+    mutating fn link(_ links: CancellationRegistration[]) -> Bool {
+        if closed {
+            return false
+        }
+
+        entries.append(CancellationHandler {
+            id: 0,
+            run: {
+                for link in links {
+                    link.unregister()
+                }
+            }
+        })
+
+        if links.count > 1 {
+            for link in links {
+                let id = link.id
+                let parent = link.source
+                entries.append(CancellationHandler { id: 0, run: [weak parent] () => { _ = parent?.unregister(id) } })
+            }
+        }
+
+        return true
+    }
+
+    // The source goes: what takes it off its parents, if it is linked and
+    // was not cancelled, and whether that is to be done, there being no
+    // handler left that waits for them.
+    mutating fn unlink() -> ((() -> Void)?, Bool) {
+        if entries.isEmpty || entries[0].id != 0 {
+            return (none, false)
+        }
+
+        let run = entries[0].run
+        var own = 1
+        while own < entries.count && entries[own].id == 0 {
+            own += 1
+        }
+
+        if entries.count - empty == own {
+            entries = []
+            empty = 0
+            return (run, true)
+        }
+
+        entries[0].run = none
+        empty += 1
+        return (run, false)
+    }
+
+    // The handler of the id taken out, if it is there.
+    mutating fn take(_ id: Int) -> (() -> Void)? {
+        var low = 0
+        var high = entries.count
+        while low < high {
+            let middle = (low + high) / 2
+            if entries[middle].id < id {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low == entries.count || entries[low].id != id {
+            return none
+        }
+
+        guard let run = entries[low].run else {
+            return none
+        }
+
+        if low == entries.count - 1 {
+            entries.removeLast()
+        } else {
+            entries[low].run = none
+            empty += 1
+            if empty * 2 > entries.count {
+                entries = entries.filter { $0.run != none }.toArray()
+                empty = 0
+            }
+        }
+
+        return run
+    }
 }
 
 struct CancellationHandler {
     let id: Int
-    let run: () -> Void
+    var run: (() -> Void)?
 }

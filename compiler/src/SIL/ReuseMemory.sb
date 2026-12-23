@@ -77,7 +77,7 @@ public final class ReuseMemory: SilFunctionPass {
                             pending = none
                         }
                     }
-                } else if let sizeClass = ReuseMemory.releasedClass(instruction, predecessors) {
+                } else if let sizeClass = ReuseMemory.releasedClass(instruction, predecessors, at: i) {
                     pending = (instruction, sizeClass)
                 } else if instruction is ApplyInst || instruction is PartialApplyInst {
                     // Not held across a call, which may recurse; but for
@@ -460,15 +460,18 @@ public final class ReuseMemory: SilFunctionPass {
     /// The size class of what the instruction releases, where it is a
     /// release that can be paired: a counted 'destroy_value' of a class
     /// reference, or a 'destroy_addr' of a slot holding one or a 'store
-    /// [assign]' over it.
-    static fn releasedClass(_ instruction: SilInstruction, _ before: OnlyPredecessors) -> Int? {
+    /// [assign]' over it. 'at' is its place in its block, where known.
+    static fn releasedClass(_ instruction: SilInstruction, _ before: OnlyPredecessors, at: Int? = none) -> Int? {
         var type: SilType? = none
+        var from: AllocStackInst? = none
         if let destroy = instruction as? DestroyValueInst, !destroy.uncounted {
             type = destroy.value.type
-        } else if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted, let slot = ReuseMemory.ownedSlot(destroy.address), !ReuseMemory.isEmpty(slot, instruction, before) {
+        } else if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted, let slot = ReuseMemory.ownedSlot(destroy.address) {
             type = slot.elementType
-        } else if let store = instruction as? StoreInst, store.kind == .Assign, let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, instruction, before) {
+            from = slot
+        } else if let store = instruction as? StoreInst, store.kind == .Assign, let slot = ReuseMemory.ownedSlot(store.address) {
             type = slot.elementType
+            from = slot
         }
 
         guard let released = type, let classType = ReuseMemory.releasedType(released) else {
@@ -476,6 +479,10 @@ public final class ReuseMemory: SilFunctionPass {
         }
 
         let sizeClass = ReuseMemory.sizeClass(classType)
+        if let slot = from, sizeClass != 0, ReuseMemory.isEmpty(slot, instruction, before, at: at) {
+            return none
+        }
+
         return sizeClass == 0 ? none : sizeClass
     }
 
@@ -504,7 +511,7 @@ public final class ReuseMemory: SilFunctionPass {
             var released: SilValue? = none
             var type: SilType? = none
             if let destroy = instruction as? DestroyValueInst {
-                if destroy.uncounted || ReuseMemory.madeAfter(destroy.value, block, at) {
+                if destroy.uncounted || ReuseMemory.madeAfter(destroy.value, block, at, before: k) {
                     return none
                 }
 
@@ -516,7 +523,7 @@ public final class ReuseMemory: SilFunctionPass {
                 }
 
                 // Of a slot that holds nothing: no release at all.
-                if ReuseMemory.isEmpty(slot, destroy, before) {
+                if ReuseMemory.isEmpty(slot, destroy, before, at: k) {
                     k += 1
                     continue
                 }
@@ -524,7 +531,7 @@ public final class ReuseMemory: SilFunctionPass {
                 released = slot
                 type = slot.elementType
             } else if let store = instruction as? StoreInst, store.kind == .Assign {
-                guard let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, store, before) else {
+                guard let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, store, before, at: k) else {
                     return none
                 }
 
@@ -568,17 +575,26 @@ public final class ReuseMemory: SilFunctionPass {
     /// instruction runs: what last used it before is its making, or a store
     /// of none — in the block, or, from its start, in the block that alone
     /// leads to it, and so on a few blocks back ('held = none' before an
-    /// 'if', the slot's end in each branch).
-    static fn isEmpty(_ slot: AllocStackInst, _ instruction: SilInstruction, _ predecessors: OnlyPredecessors) -> Bool {
-        guard let first = instruction.block, let at = first.instructions.firstIndex(of: instruction) else {
+    /// 'if', the slot's end in each branch). Looked for in the last
+    /// thousand instructions only: a function that ends a thousand slots
+    /// would be gone over for each (#1408). 'at' is the instruction's
+    /// place in its block, where known.
+    static fn isEmpty(_ slot: AllocStackInst, _ instruction: SilInstruction, _ predecessors: OnlyPredecessors, at: Int? = none) -> Bool {
+        guard let first = instruction.block, let place = at ?? first.instructions.firstIndex(of: instruction) else {
             return false
         }
 
         var block = first
-        var j = at - 1
+        var j = place - 1
         var steps = 0
+        var looked = 0
         while true {
             while j >= 0 {
+                looked += 1
+                if looked > 1000 {
+                    return false
+                }
+
                 let before = block.instructions[j]
                 if before == slot {
                     return true
@@ -605,14 +621,10 @@ public final class ReuseMemory: SilFunctionPass {
         }
     }
 
-    /// Whether the value is defined in the block at or after 'at'.
-    static fn madeAfter(_ value: SilValue, _ block: SilBlock, _ at: Int) -> Bool {
-        guard let instruction = value as? SilInstruction, let owner = instruction.block, owner === block else {
-            return false
-        }
-
-        let index = block.instructions.firstIndex(of: instruction) ?? -1
-        return index >= at
+    /// Whether the value is defined in the block at or after 'at', and
+    /// before 'end', where it is used.
+    static fn madeAfter(_ value: SilValue, _ block: SilBlock, _ at: Int, before end: Int) -> Bool {
+        return (at..<end).contains(where: { block.instructions[$0] === value })
     }
 
     /// Whether the instruction only makes the new object, or a value, with

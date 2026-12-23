@@ -414,7 +414,7 @@ extension SilGen {
             var all = true
             for argument in generic.typeArguments {
                 if let loweredArgument = lower(argument) {
-                    arguments.append(loweredArgument)
+                    arguments.append(metadataType(argument, loweredArgument))
                 } else {
                     all = false
                 }
@@ -807,7 +807,7 @@ extension SilGen {
                     return none
                 }
 
-                structType.fields.append((name: field.name, type: SilGen.stored(field.referenceKind, fieldType)))
+                structType.fields.append((name: field.name, type: held(field.referenceKind, fieldType)))
             }
 
             // A struct that holds a move-only value is move-only itself:
@@ -910,7 +910,7 @@ extension SilGen {
                 classType.letFields.insert(classType.fields.count)
             }
 
-            classType.fields.append((name: field.name, type: SilGen.stored(field.referenceKind, fieldType)))
+            classType.fields.append((name: field.name, type: held(field.referenceKind, fieldType)))
         }
 
         // An actor's serial executor, the runtime's: after every field,
@@ -1257,7 +1257,8 @@ extension SilGen {
         return silModule.addType(ClassType("any$box"))
     }
 
-    /// An existential's box, or none: what 'opaque_box_unwrapped' gives.
+    /// An existential's box, or none: what 'opaque_box_unwrapped' and
+    /// 'box_unwrapped' give.
     public fn optionalBoxRoot() -> EnumType {
         let root = existentialBoxRoot()
         let name = "Optional$\(SilGen.sanitise(root.description))"
@@ -1274,20 +1275,29 @@ extension SilGen {
 
     /// The box an existential keeps a value of one type in: a subclass of
     /// 'existentialBoxRoot', so that which type it holds is the box's class
-    /// — what 'is' and 'as?' ask at run time.
-    public fn existentialBox(_ value: SilType) -> ClassType {
-        let name = "any$box$of$\(SilGen.sanitise(value.description))"
+    /// — what 'is' and 'as?' ask at run time. 'described' is the type of
+    /// the value's metadata ('metadataType'): a '@flags' enum's value is an
+    /// integer, but the box of one is no box of an 'Int' (#1652).
+    public fn existentialBox(_ described: SilType) -> ClassType {
+        let value = FlagsType.stored(described)
+        let name = "any$box$of$\(SilGen.sanitise(described.description))"
         if let existing = silModule.findType(name) as? ClassType {
             return existing
         }
 
         let made = ClassType(name)
         made.superclass = existentialBoxRoot()
-        made.typeArguments = [value]
+        made.typeArguments = [described]
         let box = silModule.addType(made)
         box.fields.append((name: "value", type: value))
         if let known = silModule.findType("any$Error"), known == value {
             errorsHeld()
+        }
+
+        // A cast asks for what an optional holds in a box of its own (#1386).
+        if let optional = FunctionLowering.optionalOf(value) {
+            optionalsHeld()
+            boxer((described as? FlagsType)?.parts.first ?? optional.payload)
         }
 
         return box
@@ -1346,7 +1356,7 @@ extension SilGen {
             for protocolType in protocols {
                 for argument in protocolType.typeArguments {
                     if let loweredArgument = lower(argument), !SilType.mentionsOpaque(loweredArgument) {
-                        arguments.append(loweredArgument)
+                        arguments.append(metadataType(argument, loweredArgument))
                     } else {
                         all = false
                     }
@@ -1364,7 +1374,7 @@ extension SilGen {
 
                     var protocolArguments: String[] = []
                     for argument in protocolType.typeArguments {
-                        protocolArguments.append(TypeMetadata.displayName(lower(argument)!))
+                        protocolArguments.append(TypeMetadata.displayName(metadataType(argument, lower(argument)!)))
                     }
 
                     written.append("\(SilGen.qualifiedName(protocolType))<\(protocolArguments.joined(separator: ", "))>")
@@ -1409,7 +1419,7 @@ extension SilGen {
             }
 
             // 'class D<U>: C<U[]>': a D<Int>'s is a C<Int[]>.
-            at = SilGen.superclassOf(type).map({ TypeSubstitution.forType(type).apply($0) as! NamedTypeSymbol })
+            at = SilGen.superclassHeld(type)
         }
 
         return none
@@ -1585,6 +1595,12 @@ extension SilGen {
     /// empty tuple, so that 'Never.self' is not '().self' and is named
     /// Never (#759); any other type's, the type it lowers to.
     public fn metadataType(_ type: TypeSymbol, _ loweredType: SilType) -> SilType {
+        let described = describedType(type, loweredType)
+        evaluation?.described[described] = type
+        return described
+    }
+
+    fn describedType(_ type: TypeSymbol, _ loweredType: SilType) -> SilType {
         if let flags = type as? NamedTypeSymbol, flags.typeKind == .Enum, flags.isFlags {
             return FlagsType(typeName(flags), loweredType)
         }
@@ -1595,12 +1611,58 @@ extension SilGen {
 
         // An array of them, whose tables are of its elements' too.
         if let arrayType = type as? ArrayTypeSymbol {
-            if let array = loweredType as? ArrayType, let of = metadataType(arrayType.elementType, array.element) as? FlagsType {
-                return ArrayType(of)
+            if let array = loweredType as? ArrayType {
+                let of = metadataType(arrayType.elementType, array.element)
+                return of == array.element ? loweredType : ArrayType(of)
             }
 
-            if let slice = loweredType as? SliceType, let of = metadataType(arrayType.elementType, slice.element) as? FlagsType {
-                return SliceType(of)
+            if let slice = loweredType as? SliceType {
+                let of = metadataType(arrayType.elementType, slice.element)
+                return of == slice.element ? loweredType : SliceType(of)
+            }
+        }
+
+        // A tuple of one, each element said as its own metadata has it.
+        if let tupleType = type as? TupleTypeSymbol, let tuple = loweredType as? TupleType, tupleType.elementTypes.count == tuple.elements.count {
+            let parts = (0..<tuple.elements.count).map({ self.metadataType(tupleType.elementTypes[$0], tuple.elements[$0]) })
+            if (0..<parts.count).contains(where: { parts[$0] != tuple.elements[$0] }) {
+                return FlagsType("(\(parts.map({ TypeMetadata.displayName($0) }).joined(separator: ", ")))", loweredType, parts)
+            }
+        }
+
+        // An optional of one, and a union that may hold one (#1652).
+        if let optionalType = type as? OptionalTypeSymbol, let optional = FunctionLowering.optionalOf(loweredType) {
+            let of = metadataType(optionalType.underlyingType, optional.payload)
+            return of == optional.payload ? loweredType : FlagsType(TypeMetadata.displayName(of) + "?", loweredType, [of])
+        }
+
+        if let unionType = StructuralUnionTypeSymbol.of(type), let enumType = loweredType as? EnumType, TypeMetadata.isStructuralUnion(enumType) {
+            // One that holds itself, 'Json = Int | Json[]', is described as it
+            // is lowered: what it holds has no end to write out.
+            if describedUnions.contains(enumType) {
+                unionsInThemselves.insert(enumType)
+                return loweredType
+            }
+
+            describedUnions.insert(enumType)
+            defer {
+                describedUnions.remove(enumType)
+            }
+
+            var parts: SilType[] = []
+            var holdsOne = false
+            for each in enumType.cases {
+                guard let payload = each.payload, let member = unionType.cases.first(where: { self.lower($0).map({ $0 == payload }) ?? false }) else {
+                    return loweredType
+                }
+
+                let of = metadataType(member, payload)
+                holdsOne = holdsOne || of != payload
+                parts.append(of)
+            }
+
+            if holdsOne && !unionsInThemselves.contains(enumType) {
+                return FlagsType(parts.map({ TypeMetadata.displayName($0) }).joined(separator: " | "), loweredType, parts)
             }
         }
 
@@ -1628,7 +1690,7 @@ extension SilGen {
             isFlags = true
         }
 
-        return SilGen.sanitise(!isFlags && SilGen.mentionsFlags(argument) ? "\(text)$flags$\(argument.toPlainString())" : text)
+        return SilGen.sanitise(!isFlags && SilGen.mentionsFlags(argument) ? "\(text)$flags$\(argument.toWholeString())" : text)
     }
 
     /// Whether a '@flags' enum is the type, or among its arguments, its
@@ -1665,7 +1727,7 @@ extension SilGen {
             if let loweredArgument = lower(argument) {
                 arguments.append(instanceArgument(argument, loweredArgument))
             } else {
-                arguments.append(SilGen.sanitise(argument.toPlainString()))
+                arguments.append(SilGen.sanitise(argument.toWholeString()))
             }
         }
 

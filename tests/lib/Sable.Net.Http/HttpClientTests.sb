@@ -401,6 +401,72 @@ fn compressedBodiesAreDecompressed(_ coding: String) async throws {
     _ = await server.value
 }
 
+// #1522: a response with no body says how a GET's would be coded, and is
+// left as it is.
+@test(arguments: [
+    ("HEAD", "200 OK", "gzip"), ("HEAD", "200 OK", "br"), ("GET", "304 Not Modified", "gzip"), ("GET", "304 Not Modified", "zstd"),
+    ("GET", "204 No Content", "deflate"),
+])
+fn aResponseOfNoBodyKeepsItsCoding(_ method: String, _ status: String, _ coding: String) async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in .raw("HTTP/1.1 " + status + "\r\nContent-Encoding: " + coding + "\r\nContent-Length: 30\r\n\r\n") }
+    }
+
+    let connections = directHandler()
+    let response = try await HttpClient(connections).send(HttpRequest(HttpMethod(method), try Url.parse(base(listener) + "/")))
+    expect(response.headers["Content-Encoding"] == coding && response.contentLength == 30)
+    expect(try await response.body.text() == "")
+    expect(connections.idleConnectionCount == 1)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
+@test(arguments: ["gzip", "deflate", "br", "zstd"])
+fn anEmptyBodyDecodesToAnEmptyOne(_ coding: String) async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply(.ok, headers: HttpHeaders([HttpField("Content-Encoding", coding)]))
+            reply.chunked = request.head.target == "/chunked"
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    for path in ["/length", "/chunked"] {
+        expect(try await client.getText(base(listener) + path) == "")
+        let into = try await client.get(base(listener) + path)
+        var room = U8[](repeating: 0, count: 8)
+        expect(try await into.body.read(into: &room[0...]) == 0)
+        expect(connections.idleConnectionCount == 1)
+    }
+
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 4)
+}
+
+// One cut short is not an empty one.
+@test
+fn aCodedBodyCutShortThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply.raw("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 30\r\n\r\n")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    await expectThrows(saying: "the stream ended before what was needed") { _ = try await HttpClient(connections).getText(base(listener) + "/") }
+    listener.close()
+    _ = await server.value
+}
+
 @test
 fn cookiesAreKeptAndSentBack() async throws {
     let listener = listen()
@@ -503,6 +569,38 @@ fn aBodyPastTheLimitThrows() async throws {
     _ = await server.value
 }
 
+// #1520: a claim of 4 TB, and a byte.
+@test
+fn aLargeContentLengthAndAShortBodyThrows() async throws {
+    let listener = listen()
+    let server = Task.spawn {
+        await serve(listener) { request in
+            var reply = Reply.raw("HTTP/1.1 200 OK\r\nContent-Length: 4000000000000\r\n\r\nx")
+            reply.close = true
+            return reply
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let response = try await client.get(base(listener) + "/")
+    expect(response.contentLength == 4_000_000_000_000)
+    await expectThrows(saying: "the stream ended before what was needed") { _ = try await response.body.text() }
+    expect(connections.idleConnectionCount == 0)
+    listener.close()
+    _ = await server.value
+}
+
+@test
+fn aClientReadsTwoGigabytesAtMostUnlessTold() async {
+    let fake = FakeHttpHandler()
+    fake.respond { request in HttpResponse(.ok, body: HttpBody(stream: Pipe().reader, length: 2_147_483_648)) }
+    let client = HttpClient(fake)
+    expect(client.maxResponseContentBufferSize == 2_147_483_647)
+    expect(HttpClientOptions().maxResponseContentBufferSize == 2_147_483_647)
+    await expectThrows(saying: "the body is longer than 2147483647 bytes") { _ = try await client.getText("https://example.com/") }
+}
+
 @test
 fn aRequestWithNoResponseInTimeThrowsTimeout() async throws {
     let listener = listen()
@@ -598,7 +696,7 @@ fn anHttpsRequestGoesThroughTheProxysTunnel() async throws {
             return 0
         }
 
-        log.add(Received(head: connect!, body: [], connection: 0))
+        log.add(Received(head: connect, body: [], connection: 0))
         try? await tcp.write("HTTP/1.1 200 Connection Established\r\n\r\n".utf8Bytes())
         guard let secured = try? await TlsStream.accept(tcp, options: options) else {
             return 0
@@ -748,6 +846,68 @@ fn aRequestPastTheServersConnectionsWaitsForOne() async throws {
     expect(log.requests.map { $0.connection } == [0, 0, 0, 1])
 }
 
+// #1523: the wait for a connection is the request's time too.
+@test(timeout: .seconds(60))
+fn aRequestThatWaitsForAConnectionKeepsToItsTimeout() async throws {
+    let listener = listen()
+    let log = Log()
+    let arrived = Oneshot<Bool>()
+    let server = Task.spawn {
+        await serve(listener, connections: 2, log: log) { request in
+            var reply = Reply(.ok, text: request.head.target)
+            if request.head.target == "/slow" {
+                arrived.send(true)
+                reply.hang = true
+            }
+
+            return reply
+        }
+    }
+
+    let connections = directHandler { $0.maxConnectionsPerServer = 1 }
+    let url = base(listener)
+    let slow = Task.spawn { await thrown { _ = try await HttpClient(connections, timeout: none).get(url + "/slow") } }
+    _ = await arrived.receive()
+    let clock = TestClock()
+    let hasty = HttpClient(connections, timeout: .seconds(1), clock: clock)
+    let waiting = Task.spawn { await thrown { _ = try await hasty.get(url + "/waits") } }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    expect(await waiting.value == "no response within 1s")
+    // Cancelled from outside, it ends too.
+    let patient = Task.spawn { await thrown { _ = try await HttpClient(connections, timeout: none).get(url + "/patient") } }
+    patient.cancel()
+    expect(await patient.value == "the request was cancelled")
+    // The connection that comes free is there for the next.
+    slow.cancel()
+    expect(await slow.value == "the request was cancelled")
+    expect(try await hasty.getText(url + "/next") == "/next")
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.map { $0.head.target } == ["/slow", "/next"])
+}
+
+// The same where another request is making the connection both would share:
+// here one whose TLS handshake the server never answers.
+@test(timeout: .seconds(60))
+fn aRequestThatWaitsForAnothersConnectionKeepsToItsTimeout() async throws {
+    let listener = listen()
+    let connections = directHandler()
+    let url = "https://127.0.0.1:\(listener.port)/"
+    let first = Task.spawn { await thrown { _ = try await HttpClient(connections, timeout: none).get(url) } }
+    let held = try await listener.accept()
+    let clock = TestClock()
+    let hasty = HttpClient(connections, timeout: .seconds(1), clock: clock)
+    let second = Task.spawn { await thrown { _ = try await hasty.get(url) } }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .seconds(1))
+    expect(await second.value == "no response within 1s")
+    held.close()
+    expect(await first.value != "")
+    listener.close()
+}
+
 @test
 fn aConnectionThatCouldNotBeMadeGivesItsRoomBack() async throws {
     let listener = listen()
@@ -757,5 +917,29 @@ fn aConnectionThatCouldNotBeMadeGivesItsRoomBack() async throws {
     let client = HttpClient(connections)
     for _ in 0..<2 {
         expect((try? await client.get("http://127.0.0.1:\(port)/")) == none)
+    }
+}
+
+/// The versions a client sends a request in.
+let sentVersions: HttpVersion[] = [.Http11, .Http2, .Http3]
+
+// Refused before a connection is made, so none has to be listened for
+// (RFC 9110 §5.5, RFC 9113 §8.2.1, RFC 9114 §4.2).
+@test
+fn aRequestWithAFieldThatIsNotOneIsRefusedInEveryVersion() async {
+    let client = HttpClient(directHandler())
+    for version in sentVersions {
+        for (name, value) in [("X-User", "alice\r\nAuthorization: Bearer stolen"), ("Bad Name\r\nX-Evil", "1"), (":path", "/other")] {
+            var request = HttpRequest(.get, try! Url.parse("https://127.0.0.1:1/"))
+            request.version = version
+            request.versionPolicy = .Exact
+            request.headers.add(name, value)
+            expect(isInvalidField(await expectThrows(HttpError.self) { _ = try await client.send(request) }))
+        }
+
+        var typed = HttpRequest(.post, try! Url.parse("https://127.0.0.1:1/"), body: HttpBody(text: "a", contentType: "text/plain\r\nX-Evil: 1"))
+        typed.version = version
+        typed.versionPolicy = .Exact
+        expect(isInvalidField(await expectThrows(HttpError.self) { _ = try await client.send(typed) }))
     }
 }

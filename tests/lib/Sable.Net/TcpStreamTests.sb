@@ -498,3 +498,37 @@ fn aDirectoryCannotBeSent() async throws {
     client.close()
     server.close()
 }
+
+// What a driver of a protocol does: the task cancelled, the other side is
+// told, and what it answers is read to its end all the same (#1666).
+@test
+fn aCancelledTaskReadsAnExchangeToItsEndInAShield() async throws {
+    let listener = try TcpListener.bind(SocketAddress(.v4Loopback, port: 0))
+    let stream = try await TcpStream.connect(host: "127.0.0.1", port: listener.port)
+    let server = try await listener.accept()
+    let entered = Promise<Bool, Never>()
+    let reading = Task.spawn {
+        do {
+            let bytes = try await withTaskCancellationShield {
+                _ = entered.succeed(true)
+                var bytes = try await stream.read(upTo: 4)
+                try await stream.write([9])
+                bytes.append(contentsOf: try await stream.read(upTo: 4))
+                return bytes
+            }
+
+            expect(Task.isCancelled)
+            expect((try? await stream.read(upTo: 4)) == none)
+            return bytes
+        } catch {
+            return []
+        }
+    }
+
+    _ = await entered.value()
+    reading.cancel()
+    try await server.write([1, 2])
+    assertEqual(try await server.read(upTo: 4), [9])
+    try await server.write([3])
+    assertEqual(await reading.value, [1, 2, 3])
+}

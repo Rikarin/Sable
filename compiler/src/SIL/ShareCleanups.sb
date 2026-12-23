@@ -1,0 +1,274 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// The ends of a large function's ways out, shared (#1408). Each call that
+/// may throw, and each 'return' or 'continue', ends every local live there
+/// on a path of its own: 'let a = try f()' two hundred times has an error
+/// path of one release, one of two, and so on to two hundred, so that what
+/// LLVM is given grows with the square of the function, and its time with
+/// more than that — a hundred such lines took it 20 seconds, two hundred
+/// minutes.
+///
+/// Blocks that go on to the same place with the same instructions before
+/// it, of those that end a value, a borrow or a slot, are given one copy of
+/// them: the longest path's, which each other joins where its own begins.
+/// Nothing else changes: each path ends the same things in the same order.
+/// What is sent on, an error or a result, is passed along as an argument.
+///
+/// Only a function of 'smallest' instructions or more: a smaller one costs
+/// little as it is, and LLVM joins its tails itself.
+public final class ShareCleanups: SilFunctionPass {
+    /// The instructions of a function whose cleanups are worth sharing.
+    static let smallest: Int = 1000
+
+    /// The fewest instructions worth a branch.
+    static let fewest: Int = 2
+
+    public init() { }
+
+    public var name: String => "share-cleanups"
+
+    public fn run(_ function: SilFunction) {
+        var instructions = 0
+        for block in function.blocks {
+            instructions += block.instructions.count
+        }
+
+        if instructions < ShareCleanups.smallest {
+            return
+        }
+
+        for destination in ShareCleanups.byDestination(function) {
+            ShareCleanups.share(function, destination)
+        }
+    }
+
+    /// The function's blocks that leave it, or go on to one block, by how
+    /// and to which, in the order the first of each comes.
+    static fn byDestination(_ function: SilFunction) -> SilBlock[][] {
+        var groups: SilBlock[][] = []
+        var branching: Dictionary<SilBlock, Int> = [:]
+        var returning: Int? = none
+        var throwing: Int? = none
+        for block in function.blocks {
+            var at: Int? = none
+            if let branch = block.terminator as? BranchInst {
+                at = branching[branch.target]
+                if at == none {
+                    branching[branch.target] = groups.count
+                }
+            } else if block.terminator is ReturnInst {
+                at = returning
+                returning = returning ?? groups.count
+            } else if block.terminator is ThrowInst {
+                at = throwing
+                throwing = throwing ?? groups.count
+            } else {
+                continue
+            }
+
+            if let known = at {
+                groups[known].append(block)
+            } else {
+                groups.append([block])
+            }
+        }
+
+        return groups.filter { $0.count > 1 }
+    }
+
+    /// Gives the blocks, which go on to the same place, one copy of what
+    /// they end alike before it.
+    static fn share(_ function: SilFunction, _ blocks: SilBlock[]) {
+        // What the blocks end, from the last back: each step after those
+        // the blocks that have it have too.
+        var steps = [CleanupStep(none, below: 0, depth: 0)]
+        var paths: Int[] = []
+        for block in blocks {
+            var at = 0
+            var i = block.instructions.count - 2
+            while i >= 0, let ended = EndedValue.of(block.instructions[i]) {
+                if let known = steps[at].above[ended] {
+                    at = known
+                } else {
+                    steps.append(CleanupStep(block.instructions[i], below: at, depth: steps[at].depth + 1))
+                    steps[at].above[ended] = steps.count - 1
+                    at = steps.count - 1
+                }
+
+                i -= 1
+            }
+
+            paths.append(at)
+        }
+
+        // How many blocks have each: a step comes after the one below it.
+        for at in paths {
+            steps[at].blocks += 1
+        }
+
+        var last = steps.count - 1
+        while last > 0 {
+            steps[steps[last].below].blocks += steps[last].blocks
+            last -= 1
+        }
+
+        // Where each block joins the rest: the last of its steps another
+        // has too. A block starts there, and where two ways part.
+        var joins: Int[] = []
+        for path in paths {
+            var at = path
+            while steps[at].blocks < 2 {
+                at = steps[at].below
+            }
+
+            joins.append(at)
+            if steps[at].depth >= ShareCleanups.fewest {
+                steps[at].starts = true
+            }
+        }
+
+        for i in 1..<steps.count {
+            let below = steps[i].below
+            if steps[i].blocks < 2 || below == 0 {
+                continue
+            }
+
+            if steps[below].continued {
+                steps[below].starts = steps[below].starts || steps[below].depth >= ShareCleanups.fewest
+            }
+
+            steps[below].continued = true
+        }
+
+        let model = blocks[0].terminator!
+        for i in 0..<blocks.count {
+            if steps[joins[i]].depth < ShareCleanups.fewest {
+                continue
+            }
+
+            let block = blocks[i]
+            let terminator = block.terminator!
+            let start = ShareCleanups.block(function, &steps, joins[i], model)
+            block.instructions.removeLast(steps[joins[i]].depth + 1)
+            block.instructions.append(SilEdit.placed(BranchInst(start, terminator.operandList), block, terminator.location))
+        }
+    }
+
+    /// The block that starts with the step, made with those it goes on to
+    /// where they are not: it takes what is sent on, ends the step's value
+    /// and those below it to the next block's, and goes on there, or as
+    /// 'model' does.
+    static fn block(_ function: SilFunction, _ steps: inout CleanupStep[], _ start: Int, _ model: SilInstruction) -> SilBlock {
+        // The blocks it goes on to first, one after another: a path may be
+        // thousands long.
+        var needed: Int[] = []
+        var at = start
+        while at > 0 && steps[at].made == none {
+            if steps[at].starts {
+                needed.append(at)
+            }
+
+            at = steps[at].below
+        }
+
+        var next = steps[at].made
+        while let step = needed.popLast() {
+            let block = function.addBlock()
+            var passed: SilValue[] = []
+            let target = (model as? BranchInst)?.target
+            for (i, value) in model.operandList.enumerated() {
+                passed.append(block.addArgument(value.type, guaranteed: target?.arguments[i].isGuaranteed ?? false))
+            }
+
+            var from = step
+            while from > 0 && (from == step || steps[from].made == none) {
+                let ending = steps[from].ending!
+                block.instructions.append(SilEdit.placed(ending.copied(), block, ending.location))
+                from = steps[from].below
+            }
+
+            var leaving: SilInstruction = BranchInst(next ?? block, passed)
+            if next == none {
+                if let through = target {
+                    leaving = BranchInst(through, passed)
+                } else if model is ThrowInst {
+                    leaving = ThrowInst(passed[0])
+                } else {
+                    leaving = ReturnInst(passed.first)
+                }
+            }
+
+            block.instructions.append(SilEdit.placed(leaving, block, model.location))
+            steps[step].made = block
+            next = block
+        }
+
+        return next!
+    }
+}
+
+/// What an instruction that only ends something ends, and how: two that
+/// are equal do the same.
+struct EndedValue: Hashable {
+    let value: SilValue
+    let kind: Int
+
+    operator == (lhs: EndedValue, rhs: EndedValue) -> Bool => lhs.value === rhs.value && lhs.kind == rhs.kind
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(value)
+        hasher.combine(kind)
+    }
+
+    /// None for an instruction that does anything else, or that a pass has
+    /// tied to others of its block.
+    static fn of(_ instruction: SilInstruction) -> EndedValue? {
+        if let destroy = instruction as? DestroyAddrInst {
+            return destroy.reuse ? none : EndedValue { value: destroy.address, kind: destroy.uncounted ? 1 : 0 }
+        }
+
+        if let destroy = instruction as? DestroyValueInst {
+            return destroy.reuse ? none : EndedValue { value: destroy.value, kind: destroy.uncounted ? 3 : 2 }
+        }
+
+        if let dealloc = instruction as? DeallocStackInst {
+            return EndedValue { value: dealloc.address, kind: 4 }
+        }
+
+        if let end = instruction as? EndBorrowInst {
+            return EndedValue { value: end.borrowed, kind: 5 }
+        }
+
+        return none
+    }
+}
+
+/// An instruction that blocks end with, before the one 'below' it.
+struct CleanupStep {
+    /// The first of them; none for where the blocks go on.
+    let ending: SilInstruction?
+    let below: Int
+
+    /// How many there are from it on.
+    let depth: Int
+
+    /// The steps that come before it, by what each ends.
+    var above: Dictionary<EndedValue, Int> = [:]
+
+    /// How many blocks have it.
+    var blocks: Int = 0
+
+    /// Whether a block of its own starts with it, whether a step that
+    /// blocks share comes before it, and the block, once made.
+    var starts: Bool = false
+    var continued: Bool = false
+    var made: SilBlock? = none
+
+    init(_ ending: SilInstruction?, below: Int, depth: Int) {
+        self.ending = ending
+        self.below = below
+        self.depth = depth
+    }
+}

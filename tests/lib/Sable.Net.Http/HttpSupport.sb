@@ -158,7 +158,7 @@ public fn serveConnection(_ input: any AsyncReader, _ output: any AsyncWriter, _
                     headers.set("Connection", "close")
                 }
 
-                var bytes = Http1.responseHead(Http1ResponseHead(reply.status, headers: headers))
+                var bytes = try! Http1.responseHead(Http1ResponseHead(reply.status, headers: headers))
                 if head.method != .head {
                     if reply.chunked {
                         var at = 0
@@ -475,4 +475,97 @@ public fn block(_ pairs: String[:]) -> U8[] {
 
     var encoder = HpackEncoder()
     return encoder.encode(fields)
+}
+
+/// Whether what was thrown is that a header field cannot be sent.
+public fn isInvalidField(_ error: HttpError?) -> Bool {
+    if let given = error {
+        if case .InvalidField(_) = given {
+            return true
+        }
+    }
+
+    return false
+}
+
+/// Fields no message over HTTP/2 or HTTP/3 may have, neither before its
+/// body nor after it (RFC 9113 §8.2, RFC 9114 §4.2).
+public let malformedFields: (String, String)[] = [
+    ("x-a", "1\r\nX-Admin: yes"),
+    ("x-a", "nul\0nul"),
+    ("x-a", "\u{1}"),
+    ("x a", "1"),
+    ("x-b\r\nx-admin", "1"),
+    ("X-Upper", "1"),
+    ("", "1"),
+    (":path", "/"),
+    (":status", "200"),
+    ("transfer-encoding", "chunked"),
+]
+
+/// A body without end, which tells that it is read.
+public final class EndlessBody: AsyncReader {
+    let began: Promise<Bool, Never>
+
+    public init(_ began: Promise<Bool, Never>) {
+        self.began = began
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        began.succeed(true)
+        return U8[](repeating: 1, count: count)
+    }
+
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        began.succeed(true)
+        return bytes.count
+    }
+}
+
+/// A body of a kilobyte, which tells that it is read, and then, once the
+/// gate is open, of any more.
+public final class GatedBody: AsyncReader {
+    public let began: Promise<Bool, Never> = Promise()
+    let gate: Promise<Bool, Never>
+    var begun: Bool = false
+
+    public init(_ gate: Promise<Bool, Never>) {
+        self.gate = gate
+    }
+
+    public fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if begun {
+            _ = await gate.value()
+        }
+
+        begun = true
+        began.succeed(true)
+        return U8[](repeating: 1, count: count < 1024 ? count : 1024)
+    }
+}
+
+/// What a body reads that is closed as it is read a second time, by the
+/// one that reads it: three bytes, and then none.
+final class ClosingBody: AsyncReader {
+    var body: HttpBody? = none
+    var begun: Bool = false
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        if !begun {
+            begun = true
+            return [1, 2, 3]
+        }
+
+        body?.close()
+        body = none
+        return []
+    }
+}
+
+/// A body of no length that is closed before its end, as it is sent.
+public fn closingItself() -> HttpBody {
+    let reader = ClosingBody()
+    let body = HttpBody(stream: reader)
+    reader.body = body
+    return body
 }

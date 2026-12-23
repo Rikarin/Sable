@@ -15,6 +15,7 @@ import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Text
 import Sable.Time
+import Sable.Web.Server
 
 fn event(_ template: String, at seconds: Int, _ properties: LogProperty[] = [], level: Level = .Info) -> LogEvent {
     return LogEvent(level: level, template: template, properties: properties, timestamp: .fromUnix(seconds))
@@ -97,6 +98,84 @@ fn theNewestFilesAreKept() {
     }
 
     expect(try! files.list("logs").sorted() == ["app-20231116.log", "app-20231117.log"])
+}
+
+// Only the sink's own files are removed, not others that share its stem
+// and extension, of which one sorts after its own (#1293).
+@test
+fn onlyTheSinksOwnFilesAreRemoved() {
+    let files = InMemoryFileSystem()
+    try! files.createDirectory("logs", recursive: true)
+    for other in ["app-audit.log", "apple.log", "app_01.log", "app_001x.log", "app.txt"] {
+        try! files.writeBytes("logs/\(other)", [0x41])
+    }
+
+    let sink = FileEventSink("logs/app.log", sizeLimit: 2, retain: 1, formatter: plain, files: files)
+    written(sink, [event("one", at: day1)])
+    written(sink, [event("two", at: day1)])
+    written(sink, [event("three", at: day1)])
+    expect(try! files.list("logs").sorted() == ["app-audit.log", "app.txt", "app_002.log", "app_001x.log", "app_01.log", "apple.log"].sorted())
+    expect(text(files, "logs/app_002.log") == "three\n")
+
+    let rolled = InMemoryFileSystem()
+    try! rolled.createDirectory("logs", recursive: true)
+    for other in ["app-audit.log", "app-2023.log", "app-20231114x.log"] {
+        try! rolled.writeBytes("logs/\(other)", [0x41])
+    }
+
+    let daily = FileEventSink("logs/app-.log", rolling: .Day, retain: 1, formatter: plain, files: rolled)
+    for day in 0..<3 {
+        written(daily, [event("day \(day)", at: day1 + day * 86_400)])
+    }
+
+    expect(try! rolled.list("logs").sorted() == ["app-2023.log", "app-20231114x.log", "app-20231116.log", "app-audit.log"])
+}
+
+// The first numbered files pruned, the numbers go on from the highest
+// there is, and every event is in the file it was written to (#1480).
+@test
+fn theNumbersGoOnOnceTheFirstFilesArePruned() {
+    let files = InMemoryFileSystem()
+    let sink = FileEventSink("out/app.log", sizeLimit: 2, retain: 3, formatter: plain, files: files)
+    for n in 0..<20 {
+        written(sink, [event("event \(n)", at: day1)])
+        let name = n == 0 ? "out/app.log" : (n < 10 ? "out/app_00\(n).log" : "out/app_0\(n).log")
+        expect(text(files, name) == "event \(n)\n", name)
+    }
+
+    expect(try! files.list("out").sorted() == ["app_017.log", "app_018.log", "app_019.log"])
+    // A sink made anew, which has written nothing, finds the same number.
+    written(FileEventSink("out/app.log", sizeLimit: 2, retain: 3, formatter: plain, files: files), [event("later", at: day1)])
+    expect(text(files, "out/app_020.log") == "later\n")
+    expect(try! files.list("out").sorted() == ["app_018.log", "app_019.log", "app_020.log"])
+}
+
+// Numbers are compared as numbers: "_1000" is newer than "_999", though its
+// name sorts before (#1480).
+@test
+fn aNumberOfFourDigitsIsAfterOneOfThree() {
+    let files = InMemoryFileSystem(["app_998.log": "a", "app_999.log": "b"])
+    let sink = FileEventSink("app.log", sizeLimit: 1, retain: 2, formatter: plain, files: files)
+    for n in 1000...1002 {
+        written(sink, [event("\(n)", at: day1)])
+        expect(text(files, "app_\(n).log") == "\(n)\n")
+    }
+
+    expect(try! files.list(".").sorted() == ["app_1001.log", "app_1002.log"])
+}
+
+// The file being written is not pruned: not where an event of an earlier
+// period makes the oldest file, nor where none is to be kept.
+@test
+fn theFileBeingWrittenIsNeverPruned() {
+    let files = InMemoryFileSystem()
+    let sink = FileEventSink("app-.log", rolling: .Day, retain: 1, formatter: plain, files: files)
+    written(sink, [event("new", at: day2)])
+    written(sink, [event("late", at: day1)])
+    expect(text(files, "app-20231114.log") == "late\n" && text(files, "app-20231115.log") == "new\n")
+    let single = InMemoryFileSystem()
+    written(FileEventSink("app.log", retain: 0, formatter: plain, files: single), [event("only", at: day1)])
+    expect(text(single, "app.log") == "only\n")
 }
 
 @test
@@ -268,6 +347,147 @@ fn elasticsearchIsABulkOfEcsDocuments() async throws {
         + "{\"@timestamp\":\"2023-11-14T22:13:20Z\",\"log.level\":\"information\",\"message_template.text\":\"A {N}\",\"message\":\"A 1\",\"labels\":{\"N\":1}}\n")
 }
 
+// Elasticsearch's bulk API on loopback: the documents of each request, and
+// the replies a test gives, in order, then ones that take every document.
+@immutable
+final class BulkServer {
+    let server: HttpServer
+    let source: CancellationTokenSource
+    let task: Task<()>
+    let bodies: Mutex<String[]>
+
+    init(_ server: HttpServer, _ source: CancellationTokenSource, _ task: Task<()>, _ bodies: Mutex<String[]>) {
+        self.server = server
+        self.source = source
+        self.task = task
+        self.bodies = bodies
+    }
+
+    static fn start(_ replies: String[]) async -> BulkServer {
+        let bodies = Mutex<String[]>([])
+        let left = Mutex(replies)
+        var options = HttpServerOptions()
+        options.endpoints = [.loopback(port: 0)]
+        let server = HttpServer(options: options, app: ClosureHandler({ request in
+            let body = (try? await request.body.text(limit: 1 << 20)) ?? ""
+            bodies.withLock { $0.append(body) }
+            let reply = left.withLock { all in all.isEmpty ? "{\"took\":1,\"errors\":false,\"items\":[]}" : all.remove(at: 0) }
+            return HttpResponse(.ok, body: HttpBody(bytes: reply.utf8Bytes(), contentType: "application/json"))
+        }), clock: MonotonicClock())
+
+        try! await server.start(cancellation: .never)
+        let source = CancellationTokenSource()
+        let token = source.token
+        let task = Task.spawn { try! await server.run(cancellation: token) }
+        return BulkServer(server, source, task, bodies)
+    }
+
+    var url: String => "http://127.0.0.1:\(server.ports[0])"
+
+    // The messages of the documents of each request.
+    var messages: String[][] {
+        get {
+            var all: String[][] = []
+            for body in bodies.withLock({ $0 }) {
+                var each: String[] = []
+                for line in body.split("\n", omittingEmpty: true) {
+                    if let text = Sable.Serialize.Json.field(try! Sable.Serialize.Json.parse(line), "message") {
+                        each.append(asText(text)!)
+                    }
+                }
+
+                all.append(each)
+            }
+
+            return all
+        }
+    }
+
+    fn stop() async {
+        source.cancel()
+        await task.value
+    }
+}
+
+fn bulkReply(_ statuses: Int[]) -> String {
+    var items: String[] = []
+    for status in statuses {
+        let error = status < 300 ? "" : ",\"error\":{\"type\":\"refused_\(status)\",\"reason\":\"no\"}"
+        items.append("{\"create\":{\"_index\":\"logs\",\"status\":\(status)\(error)}}")
+    }
+
+    return "{\"took\":1,\"errors\":true,\"items\":[" + items.joined(separator: ",") + "]}"
+}
+
+// A 200 whose items were refused (#1486): by Elasticsearch's guidance those
+// with 429 or a 5xx are sent again, alone; the others are said and failed.
+@test
+fn elasticsearchSendsAgainTheDocumentsItMay() async {
+    let served = await BulkServer.start([bulkReply([201, 400, 429, 201, 503]), bulkReply([429, 201])])
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let clock = TestClock()
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(ElasticsearchSink(served.url), batching: .size(5, every: .hours(1))).create()
+    // The ticker's sleep, and then the retry's beside it.
+    try! await clock.waitForSleepers()
+    for name in ["a", "b", "c", "d", "e"] {
+        log.write(event(name, at: day1))
+    }
+
+    let flushed = Task.spawn { await log.flush() }
+    for wait in [100, 200] {
+        try! await clock.waitForSleepers(2)
+        await clock.advance(by: .milliseconds(wait))
+    }
+
+    expect(await flushed.value)
+    SelfLog.disable()
+    expect(served.messages == [["a", "b", "c", "d", "e"], ["c", "e"], ["c"]], "\(served.messages)")
+    expect(log.deliveries[0].emitted == 4 && log.deliveries[0].failed == 1)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 2 && lines[0].contains("400 refused_400: no") && lines[0].contains("503 refused_503: no"), "\(lines)")
+    await log.close()
+    await served.stop()
+}
+
+// Where the tries end, a buffer keeps the documents left and no other; a
+// refused one does not hold up those after it.
+@test
+fn theBufferKeepsOnlyWhatElasticsearchMayTake() async {
+    let served = await BulkServer.start([bulkReply([400, 429, 201])])
+    let files = InMemoryFileSystem()
+    var batching = LogBatching.size(3, every: .hours(1))
+    batching.retries = 0
+    let log = LoggerConfiguration().sleeping(on: TestClock()).writeTo(ElasticsearchSink(served.url), batching: batching, durable: DurableLogBuffer("b", files: files)).create()
+    for name in ["a", "b", "c"] {
+        log.write(event(name, at: day1))
+    }
+
+    await log.flush()
+    let buffer = DurableLogBuffer("b", files: files)
+    expect(try! files.list("b").count == 1)
+    expect(try! buffer.read(buffer.pending()[0]).map { $0.message } == ["b"])
+    expect(log.deliveries[0].emitted == 1 && log.deliveries[0].failed == 1)
+    log.write(event("d", at: day1))
+    await log.flush()
+    await log.close()
+    expect(served.messages == [["a", "b", "c"], ["b"], ["d"]], "\(served.messages)")
+    expect(buffer.pending().isEmpty && log.deliveries[0].emitted == 3)
+    await served.stop()
+}
+
+@test
+fn aBulkReplyThatIsNotOneSaysNothingWasRefused() {
+    expect(ElasticsearchSink.refusals("", of: 1) == none && ElasticsearchSink.refusals("[]", of: 1) == none)
+    expect(ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{}, 1, {\"create\":{}}]}", of: 3) == none)
+    // More items than documents, and an error given as a text.
+    let error = ElasticsearchSink.refusals("{\"errors\":true,\"items\":[{\"create\":{\"error\":\"old\"}},{\"create\":{\"status\":500}}]}", of: 1)!
+    expect(error.refused == 1 && error.again == [] && error.reason == "400 old", "\(error)")
+}
+
 @test
 fn lokiSendsATimeOutsideAnI64OfNanosecondsAsTheNearest() {
     let late = LogEvent(level: .Info, template: "late", timestamp: UtcDateTime.of(year: 2300, month: 1, day: 1, hour: 0, minute: 0, second: 0)!)
@@ -347,6 +567,25 @@ fn syslogOverUdp() async throws {
     expect(message.hasPrefix("<11>1 1970-01-01T00:00:00Z "), message)
     expect(message.hasSuffix(" shop \(Runtime.processId()) \(ClefFormatter.eventId("Disk {Name} low")) [meta@32473 Name=\"sd\\\"a\\]\"] Disk sd\"a] low"), message)
     server.close()
+}
+
+// RFC 5424's TIME-SECFRAC has one to six digits (#1481).
+@test(arguments: [
+    (123_456_700, "20.123456Z"), (999_999_999, "20.999999Z"), (123_450_099, "20.12345Z"), (999, "20Z"), (0, "20Z"), (500_000_000, "20.5Z"), (1000, "20.000001Z"),
+])
+fn aSyslogTimeHasSixDigitsAtMost(_ nanosecond: Int, _ seconds: String) {
+    let time = UtcDateTime.of(year: 2023, month: 11, day: 14, hour: 22, minute: 13, second: 20, nanosecond: nanosecond)!
+    let message = SyslogSink.message(LogEvent(level: .Info, template: "hi", timestamp: time), facility: 16, host: "h", application: "a", process: 1)
+    expect(message.hasPrefix("<134>1 2023-11-14T22:13:" + seconds + " h a 1 "), message)
+}
+
+// A syslog message is one line, whatever its event holds (#1622).
+@test
+fn aSyslogMessageIsOneLine() {
+    var made = event("Lost\n{Name}", at: 0, [LogProperty("Name", .Text("a\n\u{1b}[2J"))])
+    made.error = LogError(message: "it\nbroke")
+    let message = SyslogSink.message(made, facility: 16, host: "h", application: "a", process: 1)
+    expect(message.hasSuffix(" [meta@32473 Name=\"a\\n\\u{1b}[2J\"] Lost\\na\\n\\u{1b}[2J\\nit\\nbroke"), message)
 }
 
 @test

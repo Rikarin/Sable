@@ -38,6 +38,11 @@ struct Http3State {
     /// Why the connection ended, once it has.
     var failure: HttpError? = none
 
+    /// Whether no request is sent on it any more, and it closes once those
+    /// it has, so many, are over: their responses read, or let go of.
+    var retired: Bool = false
+    var live: Int = 0
+
     /// Tasks that wait for the server's settings.
     var settingsWaiters: Oneshot<Bool>[] = []
 
@@ -46,9 +51,9 @@ struct Http3State {
     var pushes: Http3Push[] = []
     var maxPushId: Int = -1
 
-    /// How many pushes were taken or cancelled: each lets the server have
-    /// another.
-    var pushesLetGo: Int = 0
+    /// The push IDs allowed and neither taken nor cancelled, as many as the
+    /// options say: of the others nothing is kept, however many there were.
+    var openPushes: Int[] = []
 
     /// The push of the ID, made if it is not yet known.
     mutating fn push(_ id: Int) -> Int {
@@ -58,6 +63,23 @@ struct Http3State {
 
         pushes.append(Http3Push(id: id))
         return pushes.count - 1
+    }
+
+    /// The push of the ID over, taken or cancelled: nothing of it is kept,
+    /// and what waits for it goes on. Its stream, if that had come.
+    mutating fn endPush(_ id: Int) -> QuicStream? {
+        openPushes.removeAll(where: { $0 == id })
+        guard let index = pushes.firstIndex(where: { $0.id == id }) else {
+            return none
+        }
+
+        for waiter in pushes[index].waiters {
+            waiter.send(true)
+        }
+
+        let stream = pushes[index].stream
+        pushes.remove(at: index)
+        return stream
     }
 
     /// Wakes the tasks that wait for pushes.
@@ -89,7 +111,6 @@ struct Http3Push {
     var target: String? = none
     var stream: QuicStream? = none
     var reader: Http3FrameReader? = none
-    var cancelled: Bool = false
 
     /// Requests that wait for its stream.
     var waiters: Oneshot<Bool>[] = []
@@ -118,90 +139,66 @@ struct Http3Qpack {
     }
 }
 
-/// A stream of this end's that instructions are written to as they come,
-/// in order, by whichever task has some while none is writing.
-@immutable
-final class Http3InstructionStream {
-    let stream: QuicStream
-    let pending: Mutex<(U8[], Bool)> = Mutex((U8[](), false))
-
-    init(_ stream: QuicStream) {
-        self.stream = stream
-    }
-
-    /// The bytes written after those before them; a failed write is the
-    /// connection's end, which the reads find.
-    fn send(_ bytes: U8[]) async {
-        if bytes.isEmpty {
-            return
-        }
-
-        var writing = pending.withLock { all in
-            all.0.append(contentsOf: bytes)
-            if all.1 {
-                return false
-            }
-
-            all.1 = true
-            return true
-        }
-
-        while writing {
-            let next = pending.withLock { all in
-                let taken = all.0
-                all.0 = []
-                if taken.isEmpty {
-                    all.1 = false
-                }
-
-                return taken
-            }
-
-            if next.isEmpty {
-                writing = false
-            } else {
-                try? await stream.write(next)
-            }
-        }
-    }
-}
+/// How many bytes of its control stream, and of each of QPACK's, a server may
+/// leave unread.
+let http3MostUnread: Int = 65536
 
 /// An HTTP/3 connection of a client, shared by the requests to its origin.
 @immutable
 final class Http3ClientConnection {
     let quic: QuicConnection
-    let control: Http3InstructionStream
-    let encoderStream: Http3InstructionStream
-    let decoderStream: Http3InstructionStream
+
+    /// Whether a request may go before the handshake is over.
+    let sendsEarly: Bool
+    let control: QuicStream
+    let encoderStream: QuicStream
+    let decoderStream: QuicStream
     let qpack: Mutex<Http3Qpack>
     let maxFieldSectionSize: Int
     let maxPushes: Int
     let state: Mutex<Http3State>
 
-    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int) {
+    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool) {
         self.quic = quic
-        self.control = Http3InstructionStream(control)
-        encoderStream = Http3InstructionStream(encoder)
-        decoderStream = Http3InstructionStream(decoder)
+        self.sendsEarly = sendsEarly
+        self.control = control
+        encoderStream = encoder
+        decoderStream = decoder
         qpack = Mutex(Http3Qpack(decoder: QpackDecoder(maxFieldSectionSize: maxFieldSectionSize, maxTableCapacity: http3TableCapacity)))
         self.maxFieldSectionSize = maxFieldSectionSize
         self.maxPushes = maxPushes > 0 ? maxPushes : 0
         var initial = Http3State()
         initial.maxPushId = self.maxPushes - 1
-        state = Mutex(initial)
+        for id in 0..<self.maxPushes {
+            initial.openPushes.append(id)
+        }
+
+        state = Mutex(move initial)
     }
 
     /// A connection to the host at the port over QUIC, "h3" agreed, its
     /// control stream opened with its settings, and the task that takes
     /// the server's streams started.
-    static fn connect(host: String, port: Int, options: HttpConnectionOptions) async throws(HttpError) -> Http3ClientConnection {
+    static fn connect(host: String, port: Int, options: HttpConnectionOptions, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection {
         var quicOptions = QuicClientOptions(tls: options.tls)
         quicOptions.tls.applicationProtocols = ["h3"]
+        if let given = options.quic {
+            quicOptions.connection = given
+        }
+
         quicOptions.connection.maxInboundBidirectionalStreams = 0
         quicOptions.connection.defaultStreamErrorCode = Http3ErrorCode.requestCancelled.code
         var quic: QuicConnection? = none
         do {
-            quic = try await .connect(host: host, port: port, options: quicOptions)
+            if let timing = timing {
+                quic = try await .connect(
+                    host: host, port: port, options: quicOptions,
+                    resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) }
+                )
+                timing.connectedSecurely()
+            } else {
+                quic = try await .connect(host: host, port: port, options: quicOptions)
+            }
         } catch {
             throw .of(error)
         }
@@ -234,7 +231,7 @@ final class Http3ClientConnection {
             throw .Io(.Disconnected)
         }
 
-        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes)
+        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes, sendsEarly: options.tls.earlyData)
         unsafe {
             _ = Task.detached { await client.acceptStreams() }
         }
@@ -243,7 +240,47 @@ final class Http3ClientConnection {
     }
 
     /// Whether a new request may be sent on it.
-    var isUsable: Bool => !quic.isClosed && state.withLock { $0.failure == none && $0.goaway == none }
+    var isUsable: Bool => !quic.isClosed && state.withLock { $0.failure == none && $0.goaway == none && !$0.retired }
+
+    /// No request sent on it from now on, and the connection closed once
+    /// those it has are over.
+    fn retire() {
+        if state.withLock({ all in
+            all.retired = true
+            return all.live == 0
+        }) {
+            Http3ClientConnection.closeLater(self)
+        }
+    }
+
+    /// One more request on it. One that came as it was let go of may go on
+    /// another, as nothing of it was sent.
+    fn enter() throws(HttpError) {
+        try state.withLock { (all: inout Http3State) throws(HttpError) in
+            if let failure = all.failure {
+                throw failure
+            }
+
+            if all.retired {
+                throw .Http3(.requestRejected, "the connection is let go of")
+            }
+
+            all.live += 1
+        }
+
+        quic.beginUse()
+    }
+
+    /// A request over.
+    fn leave() {
+        quic.endUse()
+        if state.withLock({ all in
+            all.live -= 1
+            return all.retired && all.live == 0
+        }) {
+            Http3ClientConnection.closeLater(self)
+        }
+    }
 
     /// The connection ended, the server told.
     fn close() async {
@@ -271,6 +308,24 @@ final class Http3ClientConnection {
 
         qpack.withLock { $0.wake(all: true) }
         await quic.close(errorCode: code.code, reason: why)
+    }
+
+    /// The instructions sent on one of this end's streams, after those before
+    /// them. It is called with QPACK's lock held, under which they were
+    /// taken: written after, an entry could come before another task's, or
+    /// before the table's capacity. No request waits for the server to read
+    /// them, and one that does not has the connection ended
+    /// (H3_EXCESSIVE_LOAD, RFC 9114 §8.1). A write that fails is the
+    /// connection's end, which the reads find.
+    fn instruct(_ stream: QuicStream, _ bytes: U8[]) {
+        if bytes.isEmpty || ((try? stream.write(bytes, unlessPast: http3MostUnread)) ?? true) {
+            return
+        }
+
+        let connection = self
+        unsafe {
+            _ = Task.detached { await connection.fail(.excessiveLoad, "the server does not read this end's instructions") }
+        }
     }
 
     // ---- The server's streams ---------------------------------------------------
@@ -345,14 +400,21 @@ final class Http3ClientConnection {
     /// this end never allowed, or one whose stream came already, ends the
     /// connection (H3_ID_ERROR).
     fn pushArrived(_ reader: Http3FrameReader, _ stream: QuicStream) async {
-        guard let read = try? await reader.varint(atStart: false), let id = read else {
+        let read = try await reader.varint(atStart: false) catch { none }
+        guard let id = read else {
             stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
             return
         }
 
+        var over = false
         let why = state.withLock { (all: inout Http3State) -> String? in
             if id > all.maxPushId {
                 return "a push stream of push \(id), which was never allowed"
+            }
+
+            if !all.openPushes.contains(id) {
+                over = true
+                return none
             }
 
             let index = all.push(id)
@@ -362,14 +424,11 @@ final class Http3ClientConnection {
 
             all.pushes[index].stream = stream
             all.pushes[index].reader = reader
-            if !all.pushes[index].cancelled {
-                for waiter in all.pushes[index].waiters {
-                    waiter.send(true)
-                }
-
-                all.pushes[index].waiters = []
+            for waiter in all.pushes[index].waiters {
+                waiter.send(true)
             }
 
+            all.pushes[index].waiters = []
             return none
         }
 
@@ -378,9 +437,8 @@ final class Http3ClientConnection {
             return
         }
 
-        if state.withLock({ all in
-            all.pushes.contains(where: { $0.id == id && $0.cancelled })
-        }) {
+        // Of a push cancelled.
+        if over {
             stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
         }
     }
@@ -403,15 +461,26 @@ final class Http3ClientConnection {
         }
 
         let fields = try await decode(payload[at..<payload.count].toArray(), stream)
-        let usable = fields[":method"] == "GET" && fields[":scheme"] == "https" && fields[":path"] != none && fields[":authority"] != none
+        // Of a malformed one nothing is taken (RFC 9114 §4.6).
+        var wellFormed = true
+        for field in fields {
+            if field.name.hasPrefix(":") ? !HttpHeaders.isFieldValue(field.value) : !HttpHeaders.isWellFormed(field) {
+                wellFormed = false
+            }
+        }
+
+        let usable = wellFormed && fields[":method"] == "GET" && fields[":scheme"] == "https" && fields[":path"] != none && fields[":authority"] != none
         let cancel = state.withLock { (all: inout Http3State) in
+            if !all.openPushes.contains(id) {
+                return false
+            }
+
             let index = all.push(id)
-            if all.pushes[index].target != none || all.pushes[index].cancelled {
+            if all.pushes[index].target != none {
                 return false
             }
 
             if !usable {
-                all.pushes[index].cancelled = true
                 return true
             }
 
@@ -433,38 +502,28 @@ final class Http3ClientConnection {
     /// The push cancelled by this end: the server told (CANCEL_PUSH), its
     /// stream let go if it has come, and another push allowed.
     fn cancelPush(_ id: Int) async {
-        let stream = state.withLock { all in
-            all.pushes.first(where: { $0.id == id })?.stream
-        }
-
+        let stream = state.withLock { $0.endPush(id) }
         stream?.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
-        await control.send(Http3Frame.pushIdFrame(Http3Frame.cancelPush, id).encoded())
+        instruct(control, Http3Frame.pushIdFrame(Http3Frame.cancelPush, id).encoded())
         await letGo()
     }
 
     /// A push taken or cancelled: the server allowed another, as many as
     /// the options say ahead of those let go.
     fn letGo() async {
-        let raised = state.withLock { (all: inout Http3State) -> Int? in
-            all.pushesLetGo += 1
-            let most = all.pushesLetGo + maxPushes - 1
-            if most > all.maxPushId {
-                all.maxPushId = most
-                return most
-            }
-
-            return none
+        let most = state.withLock { (all: inout Http3State) in
+            all.maxPushId += 1
+            all.openPushes.append(all.maxPushId)
+            return all.maxPushId
         }
 
-        if let most = raised {
-            await control.send(Http3Frame.pushIdFrame(Http3Frame.maxPushId, most).encoded())
-        }
+        instruct(control, Http3Frame.pushIdFrame(Http3Frame.maxPushId, most).encoded())
     }
 
     /// The stream of a push that promised a GET of the target at the
     /// authority, once it has come, taken; none if none was promised, or it
     /// was cancelled while this waited.
-    fn takePush(_ requested: String, _ target: String) async -> (QuicStream, Http3FrameReader)? {
+    fn takePush(_ requested: String, _ target: String) async throws(HttpError) -> (QuicStream, Http3FrameReader)? {
         let authority = Http3ClientConnection.origin(requested)
         while true {
             let waiter = Oneshot<Bool>()
@@ -473,12 +532,12 @@ final class Http3ClientConnection {
                     return (none, false)
                 }
 
-                guard let index = all.pushes.firstIndex(where: { !$0.cancelled && $0.target == target && $0.authority == authority }) else {
+                guard let index = all.pushes.firstIndex(where: { $0.target == target && $0.authority == authority }) else {
                     return (none, false)
                 }
 
                 if let stream = all.pushes[index].stream, let reader = all.pushes[index].reader {
-                    all.pushes.remove(at: index)
+                    _ = all.endPush(all.pushes[index].id)
                     return ((stream, reader), false)
                 }
 
@@ -495,7 +554,18 @@ final class Http3ClientConnection {
                 return none
             }
 
+            // Cancelled, a oneshot gives none at once: to go round again
+            // would be never to wait.
             _ = await waiter.receive()
+            if Task.isCancelled {
+                state.withLock { all in
+                    for index in 0..<all.pushes.count {
+                        all.pushes[index].waiters.removeAll(where: { $0 === waiter })
+                    }
+                }
+
+                throw .Cancelled
+            }
         }
     }
 
@@ -519,20 +589,18 @@ final class Http3ClientConnection {
             }
 
             var failure: HttpError? = none
-            let reply = qpack.withLock { all in
+            qpack.withLock { all in
                 do {
                     if encoder {
                         try all.decoder.receive(instructions: bytes)
                         all.wake(all: false)
-                        return all.decoder.takeInstructions()
+                        instruct(decoderStream, all.decoder.takeInstructions())
+                    } else {
+                        try all.encoder.receive(instructions: bytes)
                     }
-
-                    try all.encoder.receive(instructions: bytes)
                 } catch {
                     failure = error
                 }
-
-                return U8[]()
             }
 
             if let error = failure {
@@ -542,8 +610,6 @@ final class Http3ClientConnection {
 
                 return
             }
-
-            await decoderStream.send(reply)
         }
     }
 
@@ -551,6 +617,8 @@ final class Http3ClientConnection {
     /// frames of extensions, until the connection ends. Its end is the
     /// connection's (H3_CLOSED_CRITICAL_STREAM).
     fn readControl(_ reader: Http3FrameReader) async {
+        // Its frames are numbers, and are held whole before they are read.
+        reader.maxFrameSize = 16384
         var first = true
         while true {
             var frame: Http3Frame? = none
@@ -583,12 +651,10 @@ final class Http3ClientConnection {
                         all.wakeSettingsWaiters()
                     }
 
-                    let instructions = qpack.withLock { all in
+                    qpack.withLock { all in
                         all.encoder.useDynamicTable(capacity: http3TableCapacity, maximum: settings.qpackMaxTableCapacity)
-                        return all.encoder.takeInstructions()
+                        instruct(encoderStream, all.encoder.takeInstructions())
                     }
-
-                    await encoderStream.send(instructions)
                 } catch {
                     if case .Http3(let code, let why) = error {
                         await fail(code, why)
@@ -614,24 +680,21 @@ final class Http3ClientConnection {
 
                 // The server will not send it: a request that waits for it
                 // asks for itself.
+                var pushed: QuicStream? = none
                 let (allowed, first) = state.withLock { (all: inout Http3State) in
                     if id > all.maxPushId {
                         return (false, false)
                     }
 
-                    let index = all.push(id)
-                    if all.pushes[index].cancelled {
+                    if !all.openPushes.contains(id) {
                         return (true, false)
                     }
 
-                    all.pushes[index].cancelled = true
-                    for waiter in all.pushes[index].waiters {
-                        waiter.send(true)
-                    }
-
-                    all.pushes[index].waiters = []
+                    pushed = all.endPush(id)
                     return (true, true)
                 }
+
+                pushed?.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
 
                 if !allowed {
                     await fail(.idError, "CANCEL_PUSH of push \(id), which was never allowed")
@@ -661,20 +724,30 @@ final class Http3ClientConnection {
 
     // ---- Requests ---------------------------------------------------------------
 
-    /// The response to the request, once its head has come.
-    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        if let failure = state.withLock({ $0.failure }) {
-            throw failure
+    /// The response to the request, once its head has come, and whether the
+    /// server had the request in early data: before the handshake was over,
+    /// which one of a safe method may go, unless `early` is false.
+    fn send(_ request: HttpRequest, early: Bool = true) async throws(HttpError) -> (HttpResponse, Bool) {
+        try enter()
+        do {
+            return try await exchange(request, early: early && sendsEarly && request.method.isSafe)
+        } catch {
+            leave()
+            throw error
         }
+    }
 
+    /// The request sent and its response's head read: its body, when it
+    /// ends, is the end of the request.
+    fn exchange(_ request: HttpRequest, early: Bool) async throws(HttpError) -> (HttpResponse, Bool) {
         if maxPushes > 0 && request.method == .get && request.body == none {
-            if let (pushStream, pushReader) = await takePush(request.authority, request.target) {
+            if let (pushStream, pushReader) = try await takePush(request.authority, request.target) {
                 pushReader.maxFrameSize = maxFieldSectionSize
-                return try await response(request, pushStream, pushReader, pushed: true)
+                return (try await response(request, pushStream, pushReader, pushed: true), false)
             }
         }
 
-        let requestStream = try await openRequestStream()
+        let requestStream = try await openRequestStream(early: early)
         if let last = state.withLock({ $0.goaway }), requestStream.id >= last {
             requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
             throw .Http3(.requestRejected, "the server is ending the connection")
@@ -683,42 +756,96 @@ final class Http3ClientConnection {
         let fields = Http2ClientConnection.requestFields(request)
         var head: U8[] = []
         let id = requestStream.id
-        let (section, instructions) = qpack.withLock { all in
+        let section = qpack.withLock { all in
             let section = all.encoder.encode(fields, stream: id)
-            return (section, all.encoder.takeInstructions())
+            instruct(encoderStream, all.encoder.takeInstructions())
+            return section
         }
 
-        await encoderStream.send(instructions)
         Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
         head.append(contentsOf: section)
+        var sending: HttpBodySending? = none
+        var unsent: HttpError? = none
+        let wentEarly = early && !quic.isHandshakeOver
         do {
             try await requestStream.write(head)
             if let body = request.body {
-                try await sendBody(requestStream, body)
+                // One of no length is sent as it comes, while the response
+                // is read: the two ends talk at once. Of any other the
+                // server may answer before it has it, and want its answer
+                // read before it takes more.
+                var rest: U8[]? = []
+                if body.length != none {
+                    rest = try await sendBody(requestStream, body, unlessAnswered: true)
+                }
+
+                if let left = rest {
+                    sending = sendAside(requestStream, body, left, request.timing)
+                }
             }
 
-            requestStream.finishWriting()
+            if sending == none {
+                requestStream.finishWriting()
+                request.timing?.sent()
+            }
         } catch let error as HttpError {
             requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
             throw error
         } catch let error as IoError {
-            throw streamError(requestStream, error)
+            if case .Cancelled = error {
+                giveUp(requestStream)
+                throw .Cancelled
+            }
+
+            // A server that answers without the rest of the body stops it,
+            // with H3_NO_ERROR if not always, or closes the connection
+            // after its answer; that is a whole response all the same (RFC
+            // 9114 §4.1), and why there is none is said where none came. A
+            // request that was not processed has none.
+            let why = streamError(requestStream, error)
+            if case .Http3(let code, _) = why, code == .requestRejected || code == .versionFallback {
+                throw why
+            }
+
+            request.body?.letGo()
+            unsent = why
         } catch {
             throw .Io(.Failed(path: "\(error)"))
         }
 
         let reader = Http3FrameReader(requestStream)
         reader.maxFrameSize = maxFieldSectionSize
-        return try await response(request, requestStream, reader, pushed: false)
+        do {
+            let answer = try await response(request, requestStream, reader, pushed: false, sending: sending)
+            // Early data the server did not take was sent it again after.
+            return (answer, wentEarly && quic.isEarlyDataAccepted)
+        } catch {
+            stop(requestStream, sending)
+            if let why = unsent {
+                if case .Cancelled = error {
+                    throw error
+                }
+
+                throw why
+            }
+
+            throw error
+        }
     }
 
     /// The response to the request read off its stream, a request's or a
     /// push's, once its head has come: informational ones are passed over,
     /// and promises of pushes on a request's kept.
-    fn response(_ request: HttpRequest, _ requestStream: QuicStream, _ reader: Http3FrameReader, pushed: Bool) async throws(HttpError) -> HttpResponse {
+    fn response(_ request: HttpRequest, _ requestStream: QuicStream, _ reader: Http3FrameReader, pushed: Bool, sending: HttpBodySending? = none) async throws(HttpError) -> HttpResponse {
         while true {
             var frame: Http3Frame? = none
             do {
+                // Frames only passed over may come without a wait between
+                // them, which alone notices that the request was given up.
+                if Task.isCancelled {
+                    throw .Cancelled
+                }
+
                 frame = try await reader.next()
             } catch {
                 throw failed(requestStream, error)
@@ -747,42 +874,34 @@ final class Http3ClientConnection {
                 continue
             }
 
+            request.timing?.answered()
             let headers = try await decode(got.payload, requestStream)
 
-            let code = try? Int.parse(headers[":status"] ?? "")
-            guard let status = code else {
+            guard let (status, kept) = headers.responseParts() else {
                 requestStream.abortRead(errorCode: Http3ErrorCode.messageError.code)
-                throw .InvalidResponse("a response has no :status")
+                throw .InvalidResponse("a response's header fields are malformed")
             }
 
-            if status >= 100 && status < 200 {
+            if status < 200 {
                 continue
             }
 
-            var kept = HttpHeaders()
-            for field in headers {
-                if !field.name.hasPrefix(":") {
-                    kept.add(field.name, field.value)
-                }
-            }
-
-            var length: Int? = none
-            if let text = kept["content-length"] {
-                length = try? Int.parse(text)
-            }
-
-            if request.method == .head || status == 204 || status == 304 {
+            // Checked as the fields were.
+            var length = try kept.declaredLength()
+            let bodiless = request.method == .head || status == 204 || status == 304
+            let declared = bodiless ? none : length
+            if bodiless {
                 length = 0
             }
 
             let body = Http3BodyStream(self, requestStream, reader)
+            body.declared = declared
             body.pushed = pushed
+            body.sending = sending
             let responseBody = HttpBody(source: .Stream(body), length: length, contentType: kept["content-type"], trailerBox: body.trailers)
-            responseBody.onEnd = {
-                if !body.ended {
-                    body.ended = true
-                    self.abandon(requestStream)
-                }
+            responseBody.onEnd = { body.abandon() }
+            if bodiless && sending == none {
+                body.leaveEarly()
             }
 
             var response = HttpResponse(HttpStatus(code: status), headers: kept, body: responseBody)
@@ -798,8 +917,17 @@ final class Http3ClientConnection {
     /// the requests already sent. A request that found the connection
     /// sound, then came here as `fail` closed it, would otherwise go again
     /// on a new connection.
-    fn openRequestStream() async throws(HttpError) -> QuicStream {
+    ///
+    /// On a connection whose handshake is not over, one that sends early data
+    /// (`TlsClientOptions.earlyData`), a request that is not 'early' waits
+    /// till it is: an attacker can have the server do early data twice, which
+    /// only a safe method may be (RFC 8470 §4).
+    fn openRequestStream(early: Bool) async throws(HttpError) -> QuicStream {
         do {
+            if !early && sendsEarly {
+                try await quic.waitForHandshake()
+            }
+
             return try await quic.openStream(bidirectional: true)
         } catch {
             if case .Application(let code, _, let byPeer) = error, !byPeer && code != Http3ErrorCode.noError.code {
@@ -818,7 +946,7 @@ final class Http3ClientConnection {
         while true {
             let waiter = Oneshot<Bool>()
             var failure: HttpError? = none
-            let (decoded, instructions) = qpack.withLock { (all: inout Http3Qpack) -> (HttpHeaders?, U8[]) in
+            let decoded = qpack.withLock { (all: inout Http3Qpack) -> HttpHeaders? in
                 do {
                     let needed = try all.decoder.requiredInsertCount(section)
                     if needed > all.decoder.insertCount {
@@ -827,14 +955,15 @@ final class Http3ClientConnection {
                         }
 
                         all.blocked.append((needed, waiter))
-                        return (none, [])
+                        return none
                     }
 
                     let fields = try all.decoder.decode(section, stream: id)
-                    return (fields, all.decoder.takeInstructions())
+                    instruct(decoderStream, all.decoder.takeInstructions())
+                    return fields
                 } catch {
                     failure = error
-                    return (none, [])
+                    return none
                 }
             }
 
@@ -847,7 +976,6 @@ final class Http3ClientConnection {
             }
 
             if let fields = decoded {
-                await decoderStream.send(instructions)
                 return fields
             }
 
@@ -862,22 +990,25 @@ final class Http3ClientConnection {
             }
 
             _ = await waiter.receive()
+            if Task.isCancelled {
+                qpack.withLock { all in
+                    all.blocked.removeAll(where: { $0.1 === waiter })
+                }
+
+                abandon(stream)
+                throw .Cancelled
+            }
         }
     }
 
     /// A response no longer read: the server asked to stop sending it, and
     /// QPACK's encoder told that its sections are given up.
-    fn abandon(_ stream: QuicStream) {
-        stream.abortRead(errorCode: Http3ErrorCode.requestCancelled.code)
+    fn abandon(_ stream: QuicStream, _ code: Http3ErrorCode = .requestCancelled) {
+        stream.abortRead(errorCode: code.code)
         let id = stream.id
-        let instructions = qpack.withLock { all in
+        qpack.withLock { all in
             all.decoder.cancel(stream: id)
-            return all.decoder.takeInstructions()
-        }
-
-        let sender = decoderStream
-        unsafe {
-            _ = Task.detached { await sender.send(instructions) }
+            instruct(decoderStream, all.decoder.takeInstructions())
         }
     }
 
@@ -887,6 +1018,22 @@ final class Http3ClientConnection {
     /// server's answer to it. Where that is 2xx, the stream's DATA frames
     /// carry the tunnel's bytes each way; else the stream is let go.
     fn connectTunnel(_ url: Url, protocol name: String, headers: HttpHeaders) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http3Tunnel?) {
+        try headers.validate()
+        try enter()
+        do {
+            let answer = try await openTunnel(url, name, headers)
+            if answer.2 == none {
+                leave()
+            }
+
+            return answer
+        } catch {
+            leave()
+            throw error
+        }
+    }
+
+    fn openTunnel(_ url: Url, _ name: String, _ headers: HttpHeaders) async throws(HttpError) -> (HttpStatus, HttpHeaders, Http3Tunnel?) {
         while true {
             let waiter = Oneshot<Bool>()
             let (peer, failure) = state.withLock { all in
@@ -910,9 +1057,13 @@ final class Http3ClientConnection {
             }
 
             _ = await waiter.receive()
+            if Task.isCancelled {
+                state.withLock { $0.settingsWaiters.removeAll(where: { $0 === waiter }) }
+                throw .Cancelled
+            }
         }
 
-        let tunnelStream = try await openRequestStream()
+        let tunnelStream = try await openRequestStream(early: false)
         var fields = HttpHeaders()
         fields.add(":method", "CONNECT")
         fields.add(":protocol", name)
@@ -925,12 +1076,12 @@ final class Http3ClientConnection {
         }
 
         let id = tunnelStream.id
-        let (section, instructions) = qpack.withLock { all in
+        let section = qpack.withLock { all in
             let section = all.encoder.encode(fields, stream: id)
-            return (section, all.encoder.takeInstructions())
+            instruct(encoderStream, all.encoder.takeInstructions())
+            return section
         }
 
-        await encoderStream.send(instructions)
         var head: U8[] = []
         Http3Frame.appendHead(&head, Http3Frame.headers, section.count)
         head.append(contentsOf: section)
@@ -964,23 +1115,17 @@ final class Http3ClientConnection {
             }
 
             let answer = try await decode(got.payload, tunnelStream)
-            guard let status = try? Int.parse(answer[":status"] ?? "") else {
-                abandon(tunnelStream)
-                throw .InvalidResponse("an answer has no :status")
+            guard let (status, kept) = answer.responseParts() else {
+                tunnelStream.abortWrite(errorCode: Http3ErrorCode.messageError.code)
+                abandon(tunnelStream, .messageError)
+                throw .InvalidResponse("an answer's header fields are malformed")
             }
 
-            if status >= 100 && status < 200 {
+            if status < 200 {
                 continue
             }
 
-            var kept = HttpHeaders()
-            for field in answer {
-                if !field.name.hasPrefix(":") {
-                    kept.add(field.name, field.value)
-                }
-            }
-
-            if status < 200 || status >= 300 {
+            if status >= 300 {
                 abandon(tunnelStream)
                 tunnelStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
                 return (HttpStatus(code: status), kept, none)
@@ -990,24 +1135,69 @@ final class Http3ClientConnection {
         }
     }
 
-    /// The body sent as DATA frames, a frame a chunk.
-    fn sendBody(_ stream: QuicStream, _ body: HttpBody) async throws {
-        while true {
-            var chunk: U8[] = []
-            do {
-                chunk = try await body.read(upTo: 65536)
-            } catch {
-                throw HttpError.of(error)
+    /// The rest of the body, after the bytes of a frame of it not sent yet,
+    /// sent by a task of its own while the response is read. What fails of
+    /// it but the stream's writing ends the request.
+    fn sendAside(_ stream: QuicStream, _ body: HttpBody, _ rest: U8[], _ timing: HttpTimingRun?) -> HttpBodySending {
+        let connection = self
+        unsafe {
+            let aside = body.sendAside(reset: { connection.giveUp(stream) })
+            _ = Task.detached {
+                do {
+                    try await stream.write(rest)
+                    _ = try await connection.sendBody(stream, body)
+                    stream.finishWriting()
+                    timing?.sent()
+                } catch {
+                    body.letGo()
+                    if error is HttpError {
+                        connection.giveUp(stream)
+                    }
+                }
+
+                aside.end()
             }
 
+            return aside
+        }
+    }
+
+    /// The request given up both ways: its body not sent, its response not
+    /// read.
+    fn giveUp(_ stream: QuicStream) {
+        abandon(stream)
+        stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+    }
+
+    /// The rest of a request's body, where a task sends it still, not sent:
+    /// the request is over.
+    fn stop(_ stream: QuicStream, _ sending: HttpBodySending?) {
+        if let aside = sending, !aside.isOver {
+            stream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
+        }
+    }
+
+    /// The body sent as DATA frames, a frame a chunk. Where asked, what is
+    /// left of a frame that waits for the server to take what is before it
+    /// is given back once something of the response has come.
+    fn sendBody(_ stream: QuicStream, _ body: HttpBody, unlessAnswered: Bool = false) async throws -> U8[]? {
+        while true {
+            let chunk = try await body.readToSend()
             if chunk.isEmpty {
-                return
+                return none
             }
 
             var frame: U8[] = []
             Http3Frame.appendHead(&frame, Http3Frame.data, chunk.count)
             frame.append(contentsOf: chunk)
-            try await stream.write(frame)
+            if unlessAnswered {
+                let written = try await stream.writeUnlessReadable(frame)
+                if written < frame.count {
+                    return frame[written..<frame.count].toArray()
+                }
+            } else {
+                try await stream.write(frame)
+            }
         }
     }
 
@@ -1029,8 +1219,13 @@ final class Http3ClientConnection {
         return .of(error)
     }
 
-    /// What a failed read of a response's frames says.
+    /// What a failed read of a response's frames says; one given up as its
+    /// task was cancelled lets the stream go.
     fn failed(_ stream: QuicStream, _ error: HttpError) -> HttpError {
+        if case .Cancelled = error {
+            abandon(stream)
+        }
+
         if case .Io(let failure) = error {
             return streamError(stream, failure)
         }
@@ -1040,7 +1235,8 @@ final class Http3ClientConnection {
 }
 
 /// A response's body as its stream's DATA frames bring it; HEADERS after
-/// them are its trailers, frames of extensions are passed over.
+/// them are its trailers, frames of extensions are passed over. The
+/// request it answers is over when it ends, or is let go of.
 final class Http3BodyStream: AsyncReader {
     let connection: Http3ClientConnection
     let stream: QuicStream
@@ -1054,10 +1250,56 @@ final class Http3BodyStream: AsyncReader {
     /// Whether it is a push's stream, on which no push may be promised.
     var pushed: Bool = false
 
+    /// The request's body, where it is still being sent.
+    var sending: HttpBodySending? = none
+
+    /// Why a read failed: one after it fails too, rather than find the end
+    /// of a body that was cut off.
+    var broken: IoError? = none
+
+    /// The length the response declared, and how much the DATA frames begun
+    /// say has come of it.
+    var declared: Int? = none
+    var received: Int = 0
+
+    /// Whether the request counts as over before the stream's end was read.
+    var left: Bool = false
+
     init(_ connection: Http3ClientConnection, _ stream: QuicStream, _ reader: Http3FrameReader) {
         self.connection = connection
         self.stream = stream
         self.reader = reader
+    }
+
+    deinit {
+        abandon()
+    }
+
+    /// Nothing more to be read, and the request over.
+    fn end() {
+        if !ended {
+            ended = true
+            connection.stop(stream, sending)
+            if !left {
+                connection.leave()
+            }
+        }
+    }
+
+    /// The request over as its head has come, as none of a body will: nobody
+    /// need read one to find its end, so a connection let go of does not
+    /// wait for that.
+    fn leaveEarly() {
+        left = true
+        connection.leave()
+    }
+
+    /// The rest, if there is any, not read: the server asked to stop.
+    fn abandon() {
+        if !ended {
+            connection.abandon(stream)
+            end()
+        }
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
@@ -1073,8 +1315,9 @@ final class Http3BodyStream: AsyncReader {
 
             return part
         } catch {
-            ended = true
-            throw connection.failed(stream, error).asIoError
+            end()
+            broken = connection.failed(stream, error).asIoError
+            throw broken!
         }
     }
 
@@ -1093,8 +1336,9 @@ final class Http3BodyStream: AsyncReader {
 
             return got
         } catch {
-            ended = true
-            throw connection.failed(stream, error).asIoError
+            end()
+            broken = connection.failed(stream, error).asIoError
+            throw broken!
         }
     }
 
@@ -1102,6 +1346,10 @@ final class Http3BodyStream: AsyncReader {
     /// next one read if not: false at the body's end.
     fn more() async throws(IoError) -> Bool {
         if ended {
+            if let error = broken {
+                throw error
+            }
+
             return false
         }
 
@@ -1116,11 +1364,14 @@ final class Http3BodyStream: AsyncReader {
                 }
 
                 guard let (type, length) = try await reader.nextHead() else {
-                    ended = true
+                    try checkLength(true)
+                    end()
                     return false
                 }
 
                 if type == Http3Frame.data {
+                    received += length
+                    try checkLength(false)
                     inData = true
                     continue
                 }
@@ -1145,18 +1396,50 @@ final class Http3BodyStream: AsyncReader {
                         continue
                     }
 
-                    trailers.headers = try await connection.decode(section, stream)
-                    ended = true
+                    let fields = try await connection.decode(section, stream)
+                    if !fields.areTrailers() {
+                        connection.abandon(stream, .messageError)
+                        throw HttpError.Http3(.messageError, "a response's trailers are malformed")
+                    }
+
+                    try checkLength(true)
+                    trailers.headers = fields
+                    end()
                     return false
                 }
 
                 if !Http3Frame.isAllowedOnRequest(type) || type == Http3Frame.pushPromise {
                     throw HttpError.Http3(.frameUnexpected, "frame \(type) on a request's stream")
                 }
+
+                // One passed over: many may come without a wait between
+                // them, which alone notices that the read was given up.
+                if Task.isCancelled {
+                    throw HttpError.Cancelled
+                }
             }
         } catch {
-            ended = true
-            throw connection.failed(stream, error).asIoError
+            end()
+            if left && connection.quic.isClosed && !Task.isCancelled && connection.state.withLock({ $0.retired }) {
+                // Closed by this end, which had all there was.
+                return false
+            }
+
+            broken = connection.failed(stream, error).asIoError
+            throw broken!
+        }
+    }
+
+    /// Throws where the body, at its end or not, is not as long as the
+    /// response declared: the response is malformed (RFC 9114 §4.1.2).
+    fn checkLength(_ end: Bool) throws(HttpError) {
+        guard let length = declared else {
+            return
+        }
+
+        if received > length || end && received != length {
+            connection.abandon(stream, .messageError)
+            throw .Http3(.messageError, "a response's body is not as long as its Content-Length")
         }
     }
 }
@@ -1193,9 +1476,6 @@ final class Http3Tunnel: AsyncReader, AsyncWriter {
     /// Nothing more written, and nothing more read.
     fn close() {
         body.stream.finishWriting()
-        if !body.ended {
-            body.ended = true
-            body.connection.abandon(body.stream)
-        }
+        body.abandon()
     }
 }

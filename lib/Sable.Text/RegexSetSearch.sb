@@ -1,0 +1,123 @@
+module Sable.Text
+
+/// One pass of a regex set's program over a text: the instructions reached
+/// before each character, and the patterns seen to match. What it holds is
+/// written as it goes, so one thread at a time runs it.
+final class RegexSetSearch {
+    let program: RegexProgram
+    let size: Int
+    var dense: Int[]
+    var sparse: Int[]
+    var sizes: Int[] = [0, 0]
+    var stack: Int[] = []
+    var matched: Bool[]
+    var matchedCount: Int = 0
+
+    init(_ program: RegexProgram, _ patterns: Int) {
+        self.program = program
+        size = program.count
+        dense = filled(0, 2 * size)
+        sparse = filled(0, 2 * size)
+        matched = Bool[](repeating: false, count: patterns)
+    }
+
+    /// The indexes of the patterns the pass saw match, in order.
+    fn found() -> Int[] {
+        var indexes: Int[] = []
+        for i in 0..<matched.count {
+            if matched[i] {
+                indexes.append(i)
+            }
+        }
+
+        return indexes
+    }
+
+    fn contains(_ list: Int, _ pc: Int) -> Bool {
+        let i = sparse[list * size + pc]
+        return i < sizes[list] && dense[list * size + i] == pc
+    }
+
+    /// Adds what the empty transitions from the instruction reach, between
+    /// the two characters, to the list; notes the patterns that match.
+    fn follow(_ list: Int, _ from: Int, _ before: Int, _ after: Int) {
+        stack.append(from)
+        while !stack.isEmpty {
+            var pc = stack.removeLast()
+            while !contains(list, pc) {
+                let n = sizes[list]
+                dense[list * size + n] = pc
+                sparse[list * size + pc] = n
+                sizes[list] = n + 1
+                let op = program.ops[pc]
+                if op == opSplit {
+                    stack.append(program.ys[pc])
+                    pc = program.xs[pc]
+                } else if op == opJump {
+                    pc = program.xs[pc]
+                } else if op == opLook {
+                    if !lookHolds(program.xs[pc], before, after) {
+                        break
+                    }
+
+                    pc = program.ys[pc]
+                } else if op == opSave || op == opMark || op == opCheck {
+                    pc = program.ys[pc]
+                } else {
+                    if op == opMatch && !matched[program.xs[pc]] {
+                        matched[program.xs[pc]] = true
+                        matchedCount += 1
+                    }
+
+                    break
+                }
+            }
+        }
+    }
+
+    /// Runs every pattern over the text at once, noting those that match.
+    fn run(_ text: Substring, stopAtFirst: Bool) {
+        let base = text.base
+        let start = text.startIndex.utf8Offset
+        let end = text.endIndex.utf8Offset
+        var k = 0
+        while k < matched.count {
+            matched[k] = false
+            k += 1
+        }
+
+        matchedCount = 0
+        var current = 0
+        sizes[0] = 0
+        var at = start
+        var before = -1
+        var here = at < end ? scalarAt(base, at) : -1
+        while true {
+            let code = here < 0 ? -1 : here & 0x1FFFFF
+            follow(current, regexAnchoredStart, before, code)
+            if matchedCount == matched.count || (stopAtFirst && matchedCount > 0) || at >= end {
+                break
+            }
+
+            let length = here >> 21
+            let ahead = at + length < end ? scalarAt(base, at + length) : -1
+            let afterCode = ahead < 0 ? -1 : ahead & 0x1FFFFF
+            let next = 1 - current
+            sizes[next] = 0
+            var i = 0
+            while i < sizes[current] {
+                let pc = dense[current * size + i]
+                if program.ops[pc] <= opAnyButNewline && program.takes(pc, code) {
+                    follow(next, program.ys[pc], code, afterCode)
+                }
+
+                i += 1
+            }
+
+            current = next
+            before = code
+            at += length
+            here = ahead
+        }
+    }
+}

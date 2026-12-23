@@ -138,7 +138,8 @@ what it declares is local, and a local declaration is given to no generator
 itself in an example is the exception: it is lifted out of the example's
 test to the top level of the example's module, on the lines it was written
 on, and given to the declaration generators as a test file's would be. A
-package generator, run over the package's own files, is not given it.
+package generator, run over the package's own files, is not given it, and
+is not run again for the examples.
 
 If two generators visible to one package share a name, that is an error
 (S3230). It is also an error for a generator to take the name of a built-in
@@ -166,7 +167,7 @@ not the compiler's symbols:
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
 | `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes. With no initialiser declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`), whether it is `mutating`, what it throws (`thrown`), its own generic parameters, and its parameters' `modifier`, `isVariadic`, `isAutoclosure` and `isEscaping`; an initialiser, operator or subscript it requires is among them, by its `keyword` |
-| `properties` | A protocol's required properties (`"var"`, with their type as `returned` and `isSettable`) and associated types (`"associatedtype"`), those of the protocols it refines among them |
+| `properties` | Every property a type declares, not its extensions': stored and computed, static and not, each a `Member` with its `keyword` (`"var"`, `"let"` or `"const"`), `isStatic`, `isComputed`, `isSettable` (where it can be read: `private(set)` is not), its type as `returned`, and its attributes. A protocol's required properties (`"var"`, with their type as `returned` and `isSettable`) and associated types (`"associatedtype"`), those of the protocols it refines among them |
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
 | `fields` | A type's stored fields: name, type, `var` or `let`, whether it has a default, its attributes |
@@ -227,10 +228,10 @@ let manifest = Package {
 }
 ```
 
-Each input is given as its path relative to the package and its text, whole:
-every byte of it, line endings and control characters as they are in the file
-(a file that is not UTF-8 is read as the runtime reads one, each ill-formed
-sequence as U+FFFD). This
+Each input is given whole, as its path relative to the package, its `text`,
+line endings and control characters as they are in the file, and its `bytes`.
+A file that is not UTF-8 (an image, a font) is read by its `bytes`: in its
+`text` each ill-formed sequence is U+FFFD. This
 gives a generator data from outside the program without breaking §8.5,
 because the files' contents are part of its input and its cache key. A listed
 file that does not exist is a manifest error.
@@ -522,6 +523,18 @@ What macros can do and generators cannot is change existing code: rewrite a
 function body, or add syntax. That is the point. `comptime` and `const fn`
 (SYNTAX.md §21) cover computing values at compile time, `@derive` covers the
 built-in conformances, and generators cover the rest.
+
+One thing a generator cannot do is see a closure in a body, which a library
+that translates closures, a query into SQL, needs. That is no macro either: a
+type that conforms to `FromExpression` is made from an ordinary closure by its
+own `const init`, which the compiler runs with what the closure says
+(SYNTAX.md §21.2). The closure is bound first, by the rules every closure is,
+and keeps its meaning and its type; the initialiser gets that as a value, and
+gives back a value of its type. It adds no syntax, changes no code, and names
+nothing at the call site. Its errors are at the part of the closure they are
+about. A generator writes declarations from declarations; a `FromExpression`
+type makes one value from one closure, and the two work together: a generator
+writes `Order`'s table and columns, which the initialiser then asks for.
 
 ## 8.11 Next
 

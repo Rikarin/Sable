@@ -3,6 +3,7 @@ module Http1Tests
 // HTTP/1.1's messages (Sable.Net.Http), tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Net.Http
 
+import HttpSupport
 import Sable.Concurrency
 import Sable.IO
 import Sable.Net.Http
@@ -46,7 +47,7 @@ fn aRequestHeadIsParsedAndWritten() throws {
     var headers = HttpHeaders()
     headers.add("Host", "example.com")
     headers.add("Content-Length", "3")
-    let written = Http1.requestHead(Http1RequestHead(.put, "/a?b", headers: headers))
+    let written = try! Http1.requestHead(Http1RequestHead(.put, "/a?b", headers: headers))
     let head = try Http1.parseRequestHead(written)
     expect(head == Http1RequestHead(.put, "/a?b", headers: headers))
     expect(try Http1.requestFraming(head) == .Length(3))
@@ -123,7 +124,7 @@ fn aBrokenRequestHeadThrows(_ text: String) {
 fn aResponseHeadIsWritten() {
     var headers = HttpHeaders()
     headers.add("Content-Length", "0")
-    let text = String.fromUtf8Lossy(Http1.responseHead(Http1ResponseHead(.notFound, headers: headers)))
+    let text = String.fromUtf8Lossy(try! Http1.responseHead(Http1ResponseHead(.notFound, headers: headers)))
     expect(text == "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
 }
 
@@ -211,6 +212,52 @@ fn aBrokenChunkedBodyThrows(_ chunks: String) async {
     expect((try? await body.bytes()) == none)
 }
 
+/// Chunked bodies whose lines are not ended by CRLF, or have a CR among
+/// them: another reader takes other requests from what follows.
+let bareLines: String[] = [
+    "3\nabc\r\n0\r\n\r\n",
+    "3\r\r\nabc\r\n0\r\n\r\n",
+    "3;a\rb\r\nabc\r\n0\r\n\r\n",
+    "3;a\nb\r\nabc\r\n0\r\n\r\n",
+    "3\r\nabc\n0\r\n\r\n",
+    "3\r\nabc\r\r\n0\r\n\r\n",
+    "3\r\nabc\r0\r\n\r\n",
+    "3\r\nabc\r\n0\n\r\n",
+    "3\r\nabc\r\n0\r\n\n",
+    "3\r\nabc\r\n0\r\nx: y\n\r\n",
+    "3\r\nabc\r\n0\r\nx: y\r\r\n\r\n",
+    "3\r\nabc\r\n0\r\nx: y\rz: a\r\n\r\n",
+]
+
+// RFC 9112 §2.2, §7.1, of a response's body as the client reads it.
+@test(arguments: bareLines)
+fn aLineOfAChunkedBodyEndsInCrlfAlone(_ chunks: String) async {
+    // 0 is all of it at once, else a byte at a time.
+    for size in [0, 1] {
+        let pipe = Pipe()
+        if size == 0 {
+            try! await pipe.writer.write(chunks.utf8Bytes())
+        } else {
+            for b in chunks.utf8 {
+                try! await pipe.writer.write([b])
+            }
+        }
+
+        await pipe.writer.complete()
+        let body = Http1Reader(pipe.reader).body(.Chunked)
+        do {
+            _ = try await body.bytes()
+            expect(false, "taken")
+        } catch {
+            if case .Io(.InvalidData(_)) = error {
+                continue
+            }
+
+            expect(false, error.description())
+        }
+    }
+}
+
 @test
 fn aBodyShorterThanItsLengthThrows() async {
     let reader = await readerOf("abc")
@@ -280,7 +327,7 @@ fn bodiesAreReadIntoBuffers() async throws {
 
 @test
 fn aChunkedBodyIsReadIntoASmallBufferAcrossItsChunks() async throws {
-    let reader = await readerOf("3\r\nabc\r\n 4 ;x=y\r\ndefg\r\nA\t\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\nrest")
+    let reader = await readerOf("3\r\nabc\r\n4 ;x=y\r\ndefg\r\n000A\t;q=\"a b\"\r\n0123456789\r\n0\r\nX-T: 1\r\n\r\nrest")
     let body = reader.body(.Chunked)
     var buffer = U8[](repeating: 0, count: 4)
     var all: U8[] = []
@@ -298,7 +345,7 @@ fn aChunkedBodyIsReadIntoASmallBufferAcrossItsChunks() async throws {
     expect(try await reader.body(.UntilClose).text() == "rest")
 }
 
-@test(arguments: ["g", "", "1 2", "+1", "-1", "10000000000000000"])
+@test(arguments: ["g", "", "1 2", "+1", "-1", "10000000000000000", " 1", "1 ", "\t1", "1\t", "0x1", "1h", "1;a\0b", "1 \u{B};a"])
 fn aChunkSizeThatIsNotOneThrows(_ size: String) async {
     let reader = await readerOf(size + "\r\nab\r\n0\r\n\r\n")
     var buffer = U8[](repeating: 0, count: 8)
@@ -376,4 +423,113 @@ fn aBadChunkSizeAcrossSegmentsIsAnErrorWithItsText() async throws {
     let head = try await reader.readResponseHead()
     let body = reader.body(try Http1.responseFraming(head, method: .get))
     await expectThrows(saying: "'zz' is not a chunk's size") { _ = try await body.text() }
+}
+
+// A field with a CR, LF or NUL would be more than one, and a name that is
+// no token no field (RFC 9110 §5.1, §5.5).
+@test(arguments: [
+    ("X-User", "alice\r\nAuthorization: Bearer stolen"),
+    ("X-User", "alice\nX-Evil: 1"),
+    ("X-User", "alice\rX-Evil: 1"),
+    ("X-User", "a\0b"),
+    ("Bad Name\r\nX-Evil", "1"),
+    ("X-Evil:", "1"),
+    ("", "1"),
+])
+fn aHeadWithAFieldThatIsNotOneIsNotWritten(_ name: String, _ value: String) {
+    var headers = HttpHeaders()
+    headers.add("Host", "example.com")
+    headers.add(name, value)
+    expect(isInvalidField(expectThrows(HttpError.self) { _ = try Http1.requestHead(Http1RequestHead(.get, "/", headers: headers)) }))
+    var bytes: U8[] = []
+    expect(isInvalidField(expectThrows(HttpError.self) { try Http1.appendResponseHead(Http1ResponseHead(.found, headers: headers), to: &bytes) }))
+    expect(bytes.isEmpty)
+}
+
+@test
+fn aStartLineThatWouldBeMoreIsNotWritten() {
+    expect((try? Http1.requestHead(Http1RequestHead(HttpMethod("GET / HTTP/1.1\r\nX: 1\r\n\r\nGET"), "/"))) == none)
+    expect((try? Http1.requestHead(Http1RequestHead(.get, "/ HTTP/1.1\r\nX: 1"))) == none)
+    expect((try? Http1.responseHead(Http1ResponseHead(.ok, reason: "OK\r\nX: 1"))) == none)
+    expect((try? Http1.responseHead(Http1ResponseHead(.ok, headers: HttpHeaders([HttpField("X-Name", "été")])))) != none)
+}
+
+// RFC 9112 §4: a status code is three digits. More, read as a number, were
+// past the greatest Int.
+@test
+fn aStatusCodeOfManyDigitsIsRefused() {
+    for code in ["99999999999999999999999999", "2000", "20", "099", "20x"] {
+        expect((try? Http1.parseResponseHead("HTTP/1.1 \(code) OK\r\n\r\n".utf8Bytes())) == none, code)
+    }
+}
+
+@test
+fn asManyBytesAsThereAreAreReadOfAnyMany() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write([1, 2, 3])
+    await pipe.writer.complete()
+    let reader = Http1Reader(pipe.reader)
+    expect(try await reader.read(upTo: 1) == [1])
+    expect(try await reader.read(upTo: Int.max) == [2, 3])
+    let body = HttpBody(bytes: [1, 2, 3])
+    expect(try await body.read(upTo: 1) == [1])
+    expect(try await body.read(upTo: Int.max) == [2, 3])
+}
+
+// RFC 9110 §5.5: a value has no control character but a tab; §5.6.3: the
+// white space around it is spaces and tabs.
+@test
+fn aValueWithAControlCharacterIsRefused() {
+    for code in 0..<0x20 where code != 0x09 && code != 0x0A {
+        for (before, after) in [("a", "b"), ("", "b"), ("a", "")] {
+            // A CR before the line's end is part of it.
+            if code == 0x0D && after == "" {
+                continue
+            }
+
+            let field = "X: \(before)\(String.fromUtf8Lossy([U8(code)]))\(after)\r\n\r\n"
+            expect((try? Http1.parseRequestHead("GET / HTTP/1.1\r\nHost: a\r\n\(field)".utf8Bytes())) == none, "\(code) in a request")
+            expect((try? Http1.parseResponseHead("HTTP/1.1 200 OK\r\n\(field)".utf8Bytes())) == none, "\(code) in a response")
+        }
+    }
+
+    expect((try? Http1.parseRequestHead("GET / HTTP/1.1\r\nX: a\u{7F}\r\n\r\n".utf8Bytes())) == none)
+    expect((try? Http1.parseRequestHead("GET / HTTP/1.1\r\nX: a\r\r\n\r\n".utf8Bytes())) == none)
+    let head = try! Http1.parseRequestHead("GET / HTTP/1.1\r\nX: \t a\tb é\t \r\n\r\n".utf8Bytes())
+    expect(head.headers["X"] == "a\tb é")
+}
+
+// What is white space to Unicode is none to HTTP: a coding of another name.
+@test(arguments: ["\u{A0}chunked", "chunked\u{85}", "gzip,\u{2003}chunked"])
+fn aCodingHasNoOtherWhiteSpaceAroundIt(_ coding: String) {
+    let head = Http1RequestHead(.post, "/", headers: HttpHeaders([HttpField("Transfer-Encoding", coding)]))
+    expect((try? Http1.requestFraming(head)) == none)
+    expect(!head.headers.hasToken("chunked", in: "Transfer-Encoding"))
+}
+
+@test(arguments: ["-0", "+1", "1\u{A0}", "", "1,", "0x1"])
+fn aContentLengthIsDigitsAlone(_ length: String) {
+    let head = Http1RequestHead(.post, "/", headers: HttpHeaders([HttpField("Content-Length", length)]))
+    expect((try? Http1.requestFraming(head)) == none)
+}
+
+@test
+fn aTrailerWithAControlCharacterBreaksItsBodyOff() async throws {
+    let pipe = Pipe()
+    try await pipe.writer.write("1\r\na\r\n0\r\nX: a\rb\r\n\r\n".utf8Bytes())
+    await pipe.writer.complete()
+    let body = Http1Reader(pipe.reader).body(.Chunked)
+    await expectThrows { _ = try await body.bytes() }
+}
+
+// RFC 9112 §6.1: chunked is applied to a message once.
+@test(arguments: [["chunked, chunked"], ["chunked", "Chunked"], ["chunked,gzip,chunked"], ["chunked, chunked, gzip"]])
+fn aMessageChunkedTwiceIsRefused(_ codings: String[]) {
+    var headers = HttpHeaders()
+    for coding in codings {
+        headers.add("Transfer-Encoding", coding)
+    }
+
+    expect((try? Http1.requestFraming(Http1RequestHead(.post, "/", headers: headers))) == none)
+    expect((try? Http1.responseFraming(Http1ResponseHead(.ok, headers: headers), method: .get)) == none)
 }

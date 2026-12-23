@@ -56,33 +56,106 @@ static void terminal_write(const char *text) {
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, (DWORD)strlen(text), &written, NULL);
 }
 
+// No signal comes between a thing's being taken to be undone and its undoing:
+// the system tells of a console's event on a thread of its own.
+typedef int TerminalHeld;
+
+static TerminalHeld terminal_hold(void) {
+    return 0;
+}
+
+static void terminal_release(TerminalHeld before) {
+    (void)before;
+}
+
+static void terminal_mode_undo(void) {
+    SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), terminal_before);
+}
+
+// The console of a note: where its bytes are written, a handle of its own, as
+// the program's may be closed and its number another's; and the modes its
+// input and output had, where they are to be put back.
+typedef struct TerminalPlace {
+    HANDLE output, input;
+    DWORD output_before, input_before;
+} TerminalPlace;
+
+static bool terminal_place_open(TerminalPlace *place, int64_t input, int64_t output) {
+    HANDLE own = GetCurrentProcess();
+    place->input = NULL;
+    if (!GetConsoleMode((HANDLE)(intptr_t)output, &place->output_before)
+        || (input >= 0 && !GetConsoleMode((HANDLE)(intptr_t)input, &place->input_before))
+        || !DuplicateHandle(own, (HANDLE)(intptr_t)output, own, &place->output, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return false;
+    }
+
+    if (input >= 0 && !DuplicateHandle(own, (HANDLE)(intptr_t)input, own, &place->input, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(place->output);
+        return false;
+    }
+
+    return true;
+}
+
+static void terminal_place_undo(TerminalPlace *place, const char *text, size_t length) {
+    // The bytes are read as escape sequences whatever the mode is now.
+    DWORD mode, written;
+    if (length > 0 && GetConsoleMode(place->output, &mode)) {
+        DWORD wanted = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        bool changed = mode != wanted && SetConsoleMode(place->output, wanted) != FALSE;
+        WriteFile(place->output, text, (DWORD)length, &written, NULL);
+        if (changed) {
+            SetConsoleMode(place->output, mode);
+        }
+    }
+
+    if (place->input != NULL) {
+        SetConsoleMode(place->output, place->output_before);
+        SetConsoleMode(place->input, place->input_before);
+    }
+}
+
+static void terminal_place_close(TerminalPlace *place) {
+    CloseHandle(place->output);
+    if (place->input != NULL) {
+        CloseHandle(place->input);
+    }
+}
+
+// Windows forks no process.
+static void terminal_own(void) {
+}
+
+#include "terminal_notes.c"
+
 static void terminal_restore(void) {
-    LONG shown = InterlockedExchange(&terminal_shown, 0);
-    if (shown & TERMINAL_ALTERNATE) {
-        terminal_write("\x1b[?1049l");
-    }
-
-    if (shown & TERMINAL_NO_CURSOR) {
-        terminal_write("\x1b[?25h");
-    }
-
+    terminal_undo_all();
     // The lines of status on standard error's console erased.
-    int lines = (int)(shown >> TERMINAL_STATUS_SHIFT);
+    int lines = (int)(InterlockedExchange(&terminal_shown, 0) >> TERMINAL_STATUS_SHIFT);
     if (lines > 0) {
         char text[32];
         DWORD written;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, (DWORD)terminal_status_erasing(lines, text), &written, NULL);
     }
+}
 
-    if (InterlockedExchange(&terminal_mode_now, 0) != 0) {
-        SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), terminal_before);
-    }
+// An exception nothing handles, which ends the program as this returns: with
+// what else was to hear of it told after.
+static LPTOP_LEVEL_EXCEPTION_FILTER terminal_next_filter;
+static volatile LONG terminal_filtering;
+
+static LONG WINAPI terminal_unhandled(EXCEPTION_POINTERS *exception) {
+    terminal_restore();
+    return terminal_next_filter != NULL ? terminal_next_filter(exception) : EXCEPTION_CONTINUE_SEARCH;
 }
 
 // The console's events are platform_process_win32.c's handler's, which puts
 // the terminal back before one that ends the program.
 static void terminal_watch(void) {
     console_events();
+    if (InterlockedExchange(&terminal_filtering, 1) == 0) {
+        terminal_next_filter = SetUnhandledExceptionFilter(terminal_unhandled);
+    }
 }
 
 static int terminal_mode(int mode) {
@@ -105,6 +178,7 @@ static int terminal_mode(int mode) {
 
     if (before == 0) {
         terminal_before = now;
+        __atomic_store_n(&terminal_mode_order, terminal_next_order(), __ATOMIC_SEQ_CST);
     }
 
     DWORD raw = (terminal_before & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
@@ -124,6 +198,7 @@ static int terminal_mode(int mode) {
 
 static void terminal_show(int shown) {
     terminal_watch();
+    terminal_order_shown(shown);
     InterlockedExchange(&terminal_shown, shown);
 }
 
@@ -203,12 +278,65 @@ static int terminal_read(int64_t milliseconds) {
 
 // ---- Pseudoterminals -------------------------------------------------------
 
-// Windows's (ConPTY) has no file that another program's streams can be made.
+// A pseudoconsole (ConPTY), which Windows 10 has since 1809: found as the
+// program runs, as an older one has none. It is no file that another program's
+// streams can be made, so has no name: a program is started in it.
 struct Pty {
-    int unused;
+    HANDLE typed, written; // this program's ends of its pipes
+    void *console;         // an HPCON
 };
 
+typedef struct PtyCalls {
+    HRESULT(WINAPI *create)(COORD, HANDLE, HANDLE, DWORD, void **);
+    HRESULT(WINAPI *resize)(void *, COORD);
+    void(WINAPI *close)(void *);
+} PtyCalls;
+
+static bool pty_calls(PtyCalls *calls) {
+    HMODULE library = GetModuleHandleW(L"kernel32.dll");
+    *(FARPROC *)&calls->create = GetProcAddress(library, "CreatePseudoConsole");
+    *(FARPROC *)&calls->resize = GetProcAddress(library, "ResizePseudoConsole");
+    *(FARPROC *)&calls->close = GetProcAddress(library, "ClosePseudoConsole");
+    return calls->create != NULL && calls->resize != NULL && calls->close != NULL;
+}
+
 static Pty *pty_open(void) {
+    PtyCalls calls;
+    if (!pty_calls(&calls)) {
+        return NULL;
+    }
+
+    Pty *pty = calloc(1, sizeof *pty);
+    if (pty == NULL) {
+        sable_trap("out of memory");
+    }
+
+    HANDLE reads = NULL, writes = NULL;
+    COORD size = { 80, 24 };
+    bool made = CreatePipe(&reads, &pty->typed, NULL, 0) && CreatePipe(&pty->written, &writes, NULL, 0)
+                && SUCCEEDED(calls.create(size, reads, writes, 0, &pty->console));
+    // The pseudoconsole has its own of these.
+    if (reads != NULL) {
+        CloseHandle(reads);
+    }
+
+    if (writes != NULL) {
+        CloseHandle(writes);
+    }
+
+    if (made) {
+        return pty;
+    }
+
+    if (pty->typed != NULL) {
+        CloseHandle(pty->typed);
+    }
+
+    if (pty->written != NULL) {
+        CloseHandle(pty->written);
+    }
+
+    free(pty);
     return NULL;
 }
 
@@ -217,32 +345,60 @@ static const char *pty_name(const Pty *pty) {
     return "";
 }
 
+// The pipes first: closing the pseudoconsole waits for what it has written
+// to be read, or not to be any more.
 static void pty_close(Pty *pty) {
-    (void)pty;
+    PtyCalls calls;
+    CloseHandle(pty->typed);
+    CloseHandle(pty->written);
+    if (pty_calls(&calls)) {
+        calls.close(pty->console);
+    }
+
+    free(pty);
 }
 
 static int pty_read(Pty *pty, int64_t milliseconds) {
-    (void)pty;
-    (void)milliseconds;
-    return TERMINAL_ENDED;
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        DWORD ready = 0, got = 0;
+        unsigned char byte;
+        if (!PeekNamedPipe(pty->written, NULL, 0, NULL, &ready, NULL)) {
+            return TERMINAL_ENDED;
+        }
+
+        if (ready > 0) {
+            return ReadFile(pty->written, &byte, 1, &got, NULL) && got == 1 ? byte : TERMINAL_ENDED;
+        }
+
+        if (milliseconds >= 0 && GetTickCount64() - start >= (ULONGLONG)milliseconds) {
+            return TERMINAL_NOTHING;
+        }
+
+        Sleep(1);
+    }
 }
 
 static bool pty_write(Pty *pty, int byte) {
-    (void)pty;
-    (void)byte;
-    return false;
+    unsigned char one = (unsigned char)byte;
+    DWORD put = 0;
+    return WriteFile(pty->typed, &one, 1, &put, NULL) && put == 1;
 }
 
 static bool pty_resize(Pty *pty, int columns, int rows) {
-    (void)pty;
-    (void)columns;
-    (void)rows;
-    return false;
+    PtyCalls calls;
+    COORD size = { (SHORT)columns, (SHORT)rows };
+    return pty_calls(&calls) && SUCCEEDED(calls.resize(pty->console, size));
 }
 
+// A console's mode is known to the programs in it alone.
 static int pty_mode(const Pty *pty) {
     (void)pty;
     return -1;
+}
+
+static intptr_t pty_terminal(const Pty *pty) {
+    return (intptr_t)pty->console;
 }
 
 static bool pty_attach(const char *name, bool controlling) {

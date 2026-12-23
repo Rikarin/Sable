@@ -736,7 +736,7 @@ extension FunctionEmitter {
         }
 
         if instruction is UnreachableInst {
-            builder.unreachable()
+            neverBack()
             return
         }
 
@@ -823,6 +823,7 @@ extension FunctionEmitter {
             return
         }
 
+        debug!.declares(function.header, suffix, variable, line)
         if inEntry {
             builder.atEntry { self.builder.declareVariable(node, slot, steps, at: place) }
         } else {
@@ -1005,7 +1006,7 @@ extension FunctionEmitter {
     /// still holds as ReuseMemory made it; otherwise none.
     fn takenCopies(_ destroy: SilInstruction) -> CopyValueInst[] {
         guard let release = destroy as? DestroyValueInst, release.reuse, !release.taking.isEmpty, LlvmEmitter.isPointer(release.value.type), let block = release.block,
-            ReuseMemory.isTakenApart(release, block, OnlyPredecessors(block.function)), reusingAlloc(release) != none, let at = block.instructions.firstIndex(of: release) else {
+            ReuseMemory.isTakenApart(release, block, onlyPredecessors), reusingAlloc(release) != none, let at = place(of: release, in: block) else {
             return []
         }
 
@@ -1027,17 +1028,66 @@ extension FunctionEmitter {
     /// ('takenCopies'): its retain is then made there, where the box is
     /// not unique.
     fn isTakenCopy(_ copy: CopyValueInst) -> Bool {
-        guard let block = copy.block, let at = block.instructions.firstIndex(of: copy) else {
+        guard let block = copy.block, let at = place(of: copy, in: block) else {
             return false
         }
 
-        for k in (at + 1)..<block.instructions.count {
-            if let release = block.instructions[k] as? DestroyValueInst, release.reuse, release.taking.contains(where: { $0 == copy }) {
+        for (place, release) in takingReleases(block) {
+            if place > at && release.taking.contains(where: { $0 == copy }) {
                 return takenCopies(release).contains(where: { $0 === copy })
             }
         }
 
         return false
+    }
+
+    /// The one block that branches to each of the function's, found once.
+    var onlyPredecessors: OnlyPredecessors {
+        get {
+            if let made = onlyPredecessorsMade {
+                return made
+            }
+
+            let made = OnlyPredecessors(function)
+            onlyPredecessorsMade = made
+            return made
+        }
+    }
+
+    /// The paired releases of a block that take what was read or copied
+    /// before them, each with its place in it: found once, not again for
+    /// each copy of a long block.
+    fn takingReleases(_ block: SilBlock) -> (place: Int, release: DestroyValueInst)[] {
+        if let made = takingMade, made.block === block {
+            return made.releases
+        }
+
+        var releases: (place: Int, release: DestroyValueInst)[] = []
+        for (k, instruction) in block.instructions.enumerated() {
+            if let release = instruction as? DestroyValueInst, release.reuse, !release.taking.isEmpty {
+                releases.append((place: k, release: release))
+            }
+        }
+
+        takingMade = (block: block, releases: releases)
+        return releases
+    }
+
+    /// Where an instruction is in its block: known for the one being
+    /// written, and looked for in the whole of a long block only for one
+    /// that is not just after it.
+    fn place(of instruction: SilInstruction, in block: SilBlock) -> Int? {
+        let count = block.instructions.count
+        var k = at
+        while k < count && k < at + 8 {
+            if block.instructions[k] === instruction {
+                return k
+            }
+
+            k += 1
+        }
+
+        return block.instructions.firstIndex(of: instruction)
     }
 
     /// The loads a paired release takes, where all of its 'taking' list
@@ -1046,7 +1096,7 @@ extension FunctionEmitter {
     /// reads that ends at the release; otherwise none.
     fn takenLoads(_ destroy: SilInstruction) -> LoadInst[] {
         guard let (root, taking) = FunctionEmitter.taking(destroy), !taking.isEmpty, reusingAlloc(destroy) != none,
-            let block = destroy.block, let at = block.instructions.firstIndex(of: destroy) else {
+            let block = destroy.block, let at = place(of: destroy, in: block) else {
             return []
         }
 
@@ -1098,7 +1148,7 @@ extension FunctionEmitter {
     /// Whether a release after the load takes it ('takenLoads'): one just
     /// after the run of reads the load is in.
     fn isTaken(_ load: LoadInst) -> Bool {
-        guard let block = load.block, let at = block.instructions.firstIndex(of: load) else {
+        guard let block = load.block, let at = place(of: load, in: block) else {
             return false
         }
 
@@ -1119,7 +1169,7 @@ extension FunctionEmitter {
     /// made on the heap with its size known here. None leaves the destroy
     /// a release as any is.
     fn reusingAlloc(_ destroy: SilInstruction) -> AllocRefInst? {
-        guard let block = destroy.block, let at = block.instructions.firstIndex(of: destroy) else {
+        guard let block = destroy.block, let at = place(of: destroy, in: block) else {
             return none
         }
 
@@ -1359,6 +1409,101 @@ extension FunctionEmitter {
         }
 
         return none
+    }
+
+    /// Whether the constant is an enum's value, or holds one: LLVM's type of
+    /// an enum has an area for the payloads, which no constant of it can say
+    /// one in.
+    static fn holdsEnum(_ value: SilValue) -> Bool {
+        if value is EnumInst {
+            return true
+        }
+
+        return (value is StructInst || value is TupleInst) && (value as! SilInstruction).operands.contains(where: { FunctionEmitter.holdsEnum($0) })
+    }
+
+    /// A constant as the bytes it takes in memory: a structure of its parts
+    /// where they are, zeros between them, and as long as the type.
+    fn constantInMemory(_ value: SilValue) -> LlvmValue? {
+        if let array = value as? BuiltinInst {
+            return array.operands.isEmpty ? builder.null() : constantArray(array)
+        }
+
+        guard FunctionEmitter.holdsEnum(value) || value is StructInst || value is TupleInst else {
+            return constant(value)
+        }
+
+        let size = LlvmEmitter.size(value.type)
+        if let made = value as? EnumInst {
+            let enumType = made.enumType
+            if LlvmEmitter.held(enumType) {
+                return none
+            }
+
+            if LlvmEmitter.isNullable(enumType) {
+                return made.payload.map { self.constantInMemory($0) } ?? builder.null()
+            }
+
+            if let niche = LlvmEmitter.niche(enumType) ?? LlvmEmitter.tagNiche(enumType) {
+                if let payload = made.payload {
+                    guard let held = constantInMemory(payload) else {
+                        return none
+                    }
+
+                    return laidOut([(value: held, offset: 0, size: LlvmEmitter.size(payload.type))], size)
+                }
+
+                return laidOut([(value: builder.integer(LlvmEmitter.llvmNicheType(niche), niche.valueOf(enumType, made.caseIndex)), offset: 0, size: niche.bytes)], size)
+            }
+
+            var parts = [(value: builder.integer(LlvmEmitter.llvmTagType(enumType), made.caseIndex), offset: 0, size: LlvmEmitter.tagBytes(enumType))]
+            if let payload = made.payload, LlvmEmitter.area(enumType).count > 0 && payload.type != .unit {
+                guard let held = constantInMemory(payload) else {
+                    return none
+                }
+
+                parts.append((value: held, offset: LlvmEmitter.areaOffset(enumType), size: LlvmEmitter.size(payload.type)))
+            }
+
+            return laidOut(parts, size)
+        }
+
+        let layout = value.type is StructType ? TypeLayout.of(value.type as! StructType) : TypeLayout.of(value.type as! TupleType)
+        let operands = (value as! SilInstruction).operands
+        if layout.offsets.count != operands.count {
+            return none
+        }
+
+        var parts: (value: LlvmValue, offset: Int, size: Int)[] = []
+        for i in 0..<operands.count {
+            guard let part = constantInMemory(operands[i]) else {
+                return none
+            }
+
+            parts.append((value: part, offset: layout.offsets[i], size: LlvmEmitter.size(operands[i].type)))
+        }
+
+        return laidOut(parts, size)
+    }
+
+    /// A structure of the parts, each at its offset, 'size' bytes long.
+    fn laidOut(_ parts: (value: LlvmValue, offset: Int, size: Int)[], _ size: Int) -> LlvmValue {
+        var fields: LlvmValue[] = []
+        var end = 0
+        for part in parts {
+            if part.offset > end {
+                fields.append(builder.zero(.array(part.offset - end, .i8)))
+            }
+
+            fields.append(part.value)
+            end = part.offset + part.size
+        }
+
+        if size > end {
+            fields.append(builder.zero(.array(size - end, .i8)))
+        }
+
+        return builder.structure(fields)
     }
 
     /// A value as a part of an aggregate: a unit one is nothing.

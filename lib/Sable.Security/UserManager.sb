@@ -79,7 +79,10 @@ public final class UserManager: Sendable {
     // ---- Users ---------------------------------------------------------------------
 
     /// A new user, saved: the name and address checked, and the password,
-    /// if one is given, checked by the policy and hashed.
+    /// if one is given, checked by the policy and hashed. `DuplicateUserName`
+    /// and `DuplicateEmail` say who has an account, once the password is
+    /// hashed as for any other: a site that must not say so tells the
+    /// address's owner by a message to it, and the page what it tells anyone.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -185,6 +188,8 @@ public final class UserManager: Sendable {
     }
 
     /// A token the user resets their password with: sent to their address.
+    /// A page that asks for an address and sends one says the same whether
+    /// or not there is such a user, or it says who has an account.
     public fn passwordResetToken(for user: User) -> String {
         return token(for: user, purpose: "ResetPassword")
     }
@@ -454,11 +459,18 @@ public final class UserManager: Sendable {
     /// The user of the name, or else of the address, signed in by the
     /// password: `Success`, or `RequiresTwoFactor` for a user with a second
     /// factor; `LockedOut` without the password checked; `NotAllowed` for
-    /// an address not confirmed where the options require one; `Failed`
-    /// for no such user or a wrong password, which counts to a lockout.
+    /// the right password and an address not confirmed where the options
+    /// require one; `Failed` for no such user, one of no password or a wrong
+    /// password, which counts to a user's lockout.
     /// Of a client, where the options have a `signInThrottle`: `Throttled`,
     /// with nothing checked, for one that failed too often, and a failure
     /// counted to it.
+    ///
+    /// Whether there is such a user, with a password or without, locked out
+    /// or not, a password is hashed, so the time taken does not say who has
+    /// an account (but for a stored hash of other parameters than the
+    /// hasher's, until it is made again). `LockedOut` does say so: a page
+    /// that must not shows for it what it shows for `Failed`.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(lockout: .after(2, for: .minutes(5))))
@@ -478,9 +490,7 @@ public final class UserManager: Sendable {
         }
 
         guard let user = found else {
-            // As long as a user's password would take, so as not to say
-            // who has an account.
-            _ = hasher.hash(password: password)
+            hashForNothing(password)
             countFailure(client)
             return .Failed
         }
@@ -495,13 +505,20 @@ public final class UserManager: Sendable {
             return refused
         }
 
-        if let refused = refusal(user) {
-            return refused
+        if isLockedOut(user) {
+            hashForNothing(password)
+            return .LockedOut(until: user.lockoutEnd!)
         }
 
         guard let checked = try await verifyPassword(user, password) else {
             countFailure(client)
             return try await failed(user)
+        }
+
+        // Only whoever knows the password is told the address is not
+        // confirmed: it says there is an account.
+        if let refused = refusal(checked) {
+            return refused
         }
 
         return try await passwordSucceeded(checked)
@@ -525,7 +542,7 @@ public final class UserManager: Sendable {
         }
     }
 
-    // What a user is refused before anything is checked: a lockout, or an
+    // What a user is refused for whatever they sign in by: a lockout, or an
     // address not confirmed.
     fn refusal(_ user: User) -> SignInResult? {
         if isLockedOut(user) {
@@ -569,10 +586,19 @@ public final class UserManager: Sendable {
 
     // ---- What the rest share -------------------------------------------------------
 
+    // The work of checking a password, where there is none to check it
+    // against: as long as a user's would take, so as not to say who has an
+    // account, or how they sign in.
+    fn hashForNothing(_ password: String) {
+        _ = hasher.hash(password: password)
+    }
+
     // The user, if the password is theirs, with the hash made again and
-    // saved where it is of other parameters.
+    // saved where it is of other parameters. As much work for a user of no
+    // password.
     fn verifyPassword(_ user: User, _ password: String) async throws(IdentityError) -> User? {
         guard let stored = user.passwordHash else {
+            hashForNothing(password)
             return none
         }
 
@@ -637,7 +663,7 @@ public final class UserManager: Sendable {
 // A clock's reading, kept as an object's so that a manager is Sendable.
 @immutable
 final class IdentityClock: Sendable {
-    let now: () -> UtcDateTime
+    let now: @Sendable () -> UtcDateTime
 
     init(_ now: @escaping @Sendable () -> UtcDateTime) {
         self.now = now

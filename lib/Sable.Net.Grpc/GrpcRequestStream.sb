@@ -1,0 +1,60 @@
+module Sable.Net.Grpc
+
+import Sable.Concurrency
+import Sable.IO
+
+/// Whether a call has failed or been cancelled: said by the call, before it
+/// ends its requests, and asked by what sends them. It keeps neither.
+@immutable
+final class GrpcRequestsCut {
+    let state: Mutex<Bool> = Mutex(false)
+
+    init() { }
+
+    var isCut: Bool => state.withLock { $0 }
+
+    fn cut() {
+        state.withLock { $0 = true }
+    }
+}
+
+/// The body of a call's requests: what is written to its pipe. The body of
+/// a call that failed or was cancelled ends with an error, never as a whole
+/// one, so that what sends it resets the stream and the server does not
+/// take part of the requests for all of them.
+final class GrpcRequestStream: AsyncReader {
+    let pipe: PipeReader
+    let cut: GrpcRequestsCut
+
+    init(_ pipe: PipeReader, _ cut: GrpcRequestsCut) {
+        self.pipe = pipe
+        self.cut = cut
+    }
+
+    // Let go of, as a body closed does, nothing reads the pipe: what writes
+    // to it does not wait.
+    deinit {
+        let pipe = self.pipe
+        unsafe {
+            _ = Task.detached { await pipe.complete() }
+        }
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let got = try await pipe.read(upTo: count)
+        if cut.isCut {
+            throw .Cancelled
+        }
+
+        return got
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await pipe.read(into: &bytes)
+        if cut.isCut {
+            throw .Cancelled
+        }
+
+        return got
+    }
+}

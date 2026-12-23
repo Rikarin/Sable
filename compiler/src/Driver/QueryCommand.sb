@@ -1,0 +1,349 @@
+module Main
+
+// 'sable query' (#1236): what the language server knows, asked from a
+// command line: where a name is declared, every use of it, a file's or the
+// workspace's declarations, what is at a place, who calls a function, and
+// what conforms, derives and overrides. The answers are the server's own
+// (ServerSession), a line each: the place, as a diagnostic gives one, and
+// the source line there; or a JSON object each, with '--json'.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.CommandLine
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A place an answer names.
+struct AnswerPlace {
+    let path: String
+    let range: LspRange
+
+    /// The line of source it is on, without its indentation.
+    let line: String
+}
+
+struct QueryCommand {
+    static fn isJson(_ parsed: ParsedArguments) -> Bool => parsed.flag("json") || GlobalOptions.current.messageFormat == "json"
+
+    /// Runs a command that asks a server: what it could not answer is said
+    /// as an error, and 1.
+    static fn asking(_ body: () throws -> Int) -> Int {
+        do {
+            return try body()
+        } catch {
+            let message = (error as? AskError)?.message ?? (error as? PackageError)?.message ?? "\(error)"
+            Lines.error("error: \(message)")
+            return 1
+        }
+    }
+
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let what = parsed.subcommand ?? ""
+        let json = QueryCommand.isJson(parsed)
+        if what.isEmpty {
+            return ToolCommands.badUsage("query")
+        }
+
+        return QueryCommand.asking {
+            let session = try ServerSession(".")
+            if what == "symbols" {
+                return try QueryCommand.symbols(session, parsed.value("pattern") ?? "", parsed.value("file"), json)
+            }
+
+            let places = try session.places(parsed.value("place") ?? "")
+            if what == "type" {
+                return try QueryCommand.describe(session, places, json)
+            }
+
+            var found: (place: AnswerPlace, caller: String)[] = []
+            for place in places {
+                for location in try QueryCommand.answer(session, what, place) {
+                    guard let known = QueryCommand.locate(session, location), !found.contains(where: { $0.place.path == known.path && $0.place.range == known.range }) else {
+                        continue
+                    }
+
+                    if what != "callers" {
+                        found.append((place: known, caller: ""))
+                    } else if let caller = QueryCommand.caller(session, location) {
+                        found.append((place: known, caller: caller))
+                    }
+                }
+            }
+
+            if found.isEmpty {
+                let said = match what {
+                    case "definition"      => "nothing there is declared in source"
+                    case "usages"          => "nothing uses it"
+                    case "callers"         => "nothing calls it"
+                    case "implementations" => "nothing conforms to it or derives from it"
+                    case _                 => "nothing overrides it or meets it"
+                }
+
+                if !json {
+                    Lines.error("note: \(said)")
+                }
+
+                return 0
+            }
+
+            found.sort(by: { QueryCommand.isBefore($0.place, $1.place) })
+            for (place, caller) in found {
+                QueryCommand.show(place, json, caller.isEmpty ? [] : [("caller", caller)])
+            }
+
+            return 0
+        }
+    }
+
+    static fn isBefore(_ a: AnswerPlace, _ b: AnswerPlace) -> Bool {
+        if a.path != b.path {
+            return compareText(a.path, b.path) < 0
+        }
+
+        let first = a.range.start
+        let second = b.range.start
+        return first.line != second.line ? first.line < second.line : first.character < second.character
+    }
+
+    /// The locations the server answers a question of a place with.
+    static fn answer(_ session: ServerSession, _ what: String, _ place: AskedPlace) throws(AskError) -> JsonValue[] {
+        let asked = ServerSession.parameters(place)
+        if what == "definition" {
+            return Lsp.items(QueryCommand.listed(try session.ask("textDocument/definition", asked)))
+        }
+
+        // With the uses of what it is bound to by name: a requirement, what
+        // meets it, an override.
+        if what == "usages" || what == "callers" {
+            let context = member("context", object([member("includeDeclaration", boolean(false)), member("implementations", boolean(true))]))
+            return Lsp.items(QueryCommand.listed(try session.ask("textDocument/references", ServerSession.parameters(place, [context]))))
+        }
+
+        return Lsp.items(QueryCommand.listed(try session.ask("textDocument/implementation", asked)))
+    }
+
+    /// A location alone as a list of it.
+    static fn listed(_ answer: JsonValue) -> JsonValue => Lsp.get(answer, "uri") != none ? array([answer]) : answer
+
+    static fn locate(_ session: ServerSession, _ location: JsonValue) -> AnswerPlace? {
+        guard let uri = Lsp.string(location, "uri") ?? Lsp.string(location, "targetUri"), let path = LspWorkspace.pathOf(uri) else {
+            return none
+        }
+
+        let range = Lsp.readRange(Lsp.get(location, "range") ?? Lsp.get(location, "targetSelectionRange"))
+        var text = ""
+        if let document = session.snapshot.find(uri) {
+            text = document.text
+        } else if let read = try? File.read(path) {
+            text = read
+        }
+
+        let lines = text.split("\n")
+        let line = range.start.line < lines.count ? String(lines[range.start.line]).trimmed() : ""
+        return AnswerPlace(path: session.shown(path), range: range, line: line)
+    }
+
+    /// The declaration a use is a call in, by its qualified name; none for
+    /// a use that is no call.
+    static fn caller(_ session: ServerSession, _ location: JsonValue) -> String? {
+        guard let uri = Lsp.string(location, "uri"), let document = session.snapshot.find(uri) else {
+            return none
+        }
+
+        let offset = document.lines.offsetOf(Lsp.readRange(Lsp.get(location, "range")).start)
+        if let token = document.file.root.token(at: offset), token.kind == SableKind.IdentifierToken.raw, let parent = token.parent, SimpleNameSyntax.cast(parent) != none,
+            LanguageServer.callAround(token) == none {
+            return none
+        }
+
+        var name = LanguageServer.moduleOf(document) ?? ""
+        for (path, node, _) in ServerSession.declarations(document) where node.span.contains(offset) {
+            name = path
+        }
+
+        return name
+    }
+
+    static fn show(_ place: AnswerPlace, _ json: Bool, _ more: (key: String, value: String)[], type: String = "location") {
+        if !json {
+            let said = more.map { $0.value + ": " }.joined(separator: "")
+            Lines.out("\(place.path):\(place.range.start.line + 1):\(place.range.start.character + 1): \(said)\(place.line)")
+            return
+        }
+
+        let line = JsonLine()
+        line.string("type", type)
+        for (key, value) in more {
+            line.string(key, value)
+        }
+
+        line.string("file", place.path)
+        line.number("line", place.range.start.line + 1)
+        line.number("column", place.range.start.character + 1)
+        line.number("endLine", place.range.end.line + 1)
+        line.number("endColumn", place.range.end.character + 1)
+        line.string("text", place.line)
+        Lines.out(line.build())
+    }
+
+    /// 'symbols': the declarations of the workspace whose names have the
+    /// pattern's letters in order, or, with a file, that file's.
+    static fn symbols(_ session: ServerSession, _ pattern: String, _ file: String?, _ json: Bool) throws(AskError) -> Int {
+        var documents = session.documents()
+        if let given = file {
+            let key = LspWorkspace.keyOf(LspWorkspace.uriOf(given))
+            guard let one = session.snapshot.documents[key] else {
+                throw AskError("'\(given)' is no source file of \(session.shown(session.root))")
+            }
+
+            documents = [one]
+        }
+
+        // A dotted pattern is of the qualified name.
+        for document in documents {
+            for (path, node, selection) in ServerSession.declarations(document) {
+                let name = pattern.contains(".") ? path : String(path.split(".").last ?? "")
+                if !(pattern.contains(".") ? path.lowercased().contains(pattern.lowercased()) : LanguageServer.matches(pattern, name)) {
+                    continue
+                }
+
+                let place = AnswerPlace(path: session.shown(document.file.path), range: document.lines.rangeOf(selection), line: QueryCommand.signature(document, node))
+                QueryCommand.show(place, json, json ? [("kind", QueryCommand.kindOf(node)), ("name", path)] : [], type: "symbol")
+            }
+        }
+
+        return 0
+    }
+
+    /// A declaration's head on one line: without its attributes, its body
+    /// and its members.
+    static fn signature(_ document: LspDocument, _ node: SyntaxNode) -> String {
+        var start = node.span.start
+        var end = node.span.end
+        for token in node.descendantTokens() {
+            guard let parent = token.parent else {
+                continue
+            }
+
+            if LanguageServer.isIn(parent, { AttributeSyntax.cast($0) != none && $0.span.start >= node.span.start && $0 != node }) {
+                continue
+            }
+
+            start = token.span.start
+            break
+        }
+
+        if let body = node.descendantNodes().first(where: { BlockSyntax.cast($0) != none || AccessorListSyntax.cast($0) != none }) {
+            end = body.span.start
+        } else if let function = FunctionDeclarationSyntax.cast(node), let arrow = function.arrowToken {
+            end = arrow.span.start
+        } else if let field = FieldDeclarationSyntax.cast(node), let value = field.declarator.initializer {
+            end = field.declarator.typeAnnotation == none ? end : value.node.span.start
+        }
+
+        if GeneratorRequests.typeParts(node) != none, let open = node.descendantTokens().first(where: { $0.kind == SableKind.OpenBraceToken.raw && $0.span.start > start }) {
+            end = open.span.start
+        }
+
+        return TextSpan(from: start, to: end.max(other: start)).of(document.text).split("\n").map { String($0).trimmed() }.joined(separator: " ").trimmed().trimmingSuffix(",")
+    }
+
+    static fn kindOf(_ node: SyntaxNode) -> String {
+        if let type = GeneratorRequests.typeParts(node) {
+            return type.keyword
+        }
+
+        if FieldDeclarationSyntax.cast(node) != none {
+            return "property"
+        }
+
+        if FunctionDeclarationSyntax.cast(node) != none {
+            return "function"
+        }
+
+        if InitDeclarationSyntax.cast(node) != none {
+            return "initializer"
+        }
+
+        if UnionCaseDeclarationSyntax.cast(node) != none || EnumCaseDeclarationSyntax.cast(node) != none {
+            return "case"
+        }
+
+        if ConstDeclarationSyntax.cast(node) != none {
+            return "constant"
+        }
+
+        if AliasDeclarationSyntax.cast(node) != none {
+            return "alias"
+        }
+
+        return SubscriptDeclarationSyntax.cast(node) != none ? "subscript" : OperatorDeclarationSyntax.cast(node) != none ? "operator" : "declaration"
+    }
+
+    /// 'type': what a hover says of a place: the declaration there or the
+    /// expression's type, then its documentation.
+    static fn describe(_ session: ServerSession, _ places: AskedPlace[], _ json: Bool) throws(AskError) -> Int {
+        var shown = false
+        for place in places {
+            let hover = try session.ask("textDocument/hover", ServerSession.parameters(place))
+            guard let written = Lsp.string(Lsp.get(hover, "contents"), "value") else {
+                continue
+            }
+
+            // '```sable' and the signature, then what the comment says.
+            var signature: String[] = []
+            var rest: String[] = []
+            var inCode = false
+            var over = false
+            for line in written.split("\n").map({ String($0) }) {
+                if !over && line.hasPrefix("```") {
+                    over = inCode
+                    inCode = !inCode
+                } else if inCode && !over {
+                    signature.append(line)
+                } else {
+                    rest.append(line)
+                }
+            }
+
+            // "in `Module.Type`", then, after a rule, the comment.
+            let notes = rest.joined(separator: "\n").trimmed()
+            var holder = ""
+            var documentation = notes
+            if notes.hasPrefix("in `") {
+                let first = String(notes.split("\n")[0])
+                holder = String(first.dropFirst(4).dropLast(1))
+                documentation = String(notes.dropFirst(first.count)).trimmed()
+            }
+
+            if documentation.hasPrefix("---\n") {
+                documentation = String(documentation.dropFirst(4)).trimmed()
+            }
+
+            if json {
+                let line = JsonLine()
+                line.string("type", "description")
+                let position = place.document.lines.positionOf(place.span.start)
+                line.string("file", session.shown(place.document.file.path))
+                line.number("line", position.line + 1)
+                line.number("column", position.character + 1)
+                line.string("signature", signature.joined(separator: "\n"))
+                line.string("in", holder)
+                line.string("documentation", documentation)
+                Lines.out(line.build())
+            } else {
+                Lines.out((shown ? "\n" : "") + signature.joined(separator: "\n") + (holder.isEmpty ? "" : "\nin \(holder)") + (documentation.isEmpty ? "" : "\n\n" + documentation))
+            }
+
+            shown = true
+        }
+
+        if !shown {
+            throw AskError("there is nothing with a type there")
+        }
+
+        return 0
+    }
+}

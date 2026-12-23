@@ -3,7 +3,8 @@ module Sable.Data
 /// A statement prepared on a connection, run again with other values:
 /// ADO.NET's prepared `DbCommand`, JDBC's `PreparedStatement`. The database
 /// parses and plans it once. It is the connection's, and is gone as the
-/// connection closes; `close()` frees it sooner.
+/// connection closes; `close()` frees it sooner, and one let go of without
+/// it is freed before the connection's next statement.
 ///
 /// ```sable
 /// let driver = TestDriver()
@@ -32,6 +33,12 @@ public final class PreparedStatement {
         self.handle = handle
     }
 
+    deinit {
+        if !closed {
+            connection.closedStatements.append(handle)
+        }
+    }
+
     /// Whether it can be run: neither it nor its connection is closed.
     public var isOpen: Bool => !closed && connection.isOpen
 
@@ -42,9 +49,7 @@ public final class PreparedStatement {
         let handle = self.handle
         let parameters = bound(values, named)
         return try await connection.call(cancellable: true) {
-            let result = try await handle.execute(parameters)
-            try await result.close()
-            return result.rowsAffected
+            return try await connection.finish(try await handle.execute(parameters))
         }
     }
 
@@ -60,15 +65,18 @@ public final class PreparedStatement {
         return RowStream(connection, result, connection.serials)
     }
 
-    /// Frees it on the database. Closing it again does nothing.
+    /// Frees it on the database: now, or, while rows are being read from
+    /// the connection, before its next statement. Closing it again does
+    /// nothing.
     public fn close() async {
         if closed {
             return
         }
 
         closed = true
+        connection.closedStatements.append(handle)
         if connection.isOpen && connection.streamSerial == 0 {
-            await handle.close()
+            await connection.settle()
         }
     }
 

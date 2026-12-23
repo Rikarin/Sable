@@ -239,6 +239,16 @@ __attribute__((noinline)) _Noreturn void sable_trap_at(const char *message, cons
     trap_report(message, (int)strlen(message), site, 3, 0, site != NULL);
 }
 
+// An error about to be thrown, which does nothing: where a debugger stops at
+// every 'throw' (docs/04 "Debugging, as implemented"), its caller's frame the
+// line that throws. Called by code built with debug information alone, with
+// where the error is (NULL where it has no bytes) and its type's metadata
+// (NULL where that is not at hand), which a debugger reads as the first two
+// arguments. The empty instruction keeps the call, and what it is given.
+__attribute__((noinline)) void sable_will_throw(const void *error, const SableTypeMetadata *type) {
+    __asm__ volatile("" : : "r"(error), "r"(type));
+}
+
 // A trap that has no place in the source: one the whole program reaches —
 // memory run out, an object kept alive by its own deinit, every task waiting.
 _Noreturn void sable_trap(const char *message) {

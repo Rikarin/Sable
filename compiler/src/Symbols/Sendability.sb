@@ -73,7 +73,11 @@ public struct Sendability {
         }
 
         if let parameter = type as? TypeParameterSymbol {
-            for constraint in parameter.constraints {
+            if walked.assumed.contains(where: { $0 === parameter }) {
+                return none
+            }
+
+            for constraint in AssociatedTypes.constraintsOf(parameter, walked.context) {
                 if Sendability.isSendableProtocol(constraint) {
                     return none
                 }
@@ -84,6 +88,16 @@ public struct Sendability {
             }
 
             return "'\(parameter.name)' is not constrained to be Sendable"
+        }
+
+        if type is DependentMemberTypeSymbol {
+            for constraint in AssociatedTypes.constraintsOf(type, walked.context) {
+                if Sendability.isSendableProtocol(constraint) || !(constraint is TypeParameterSymbol) && Sendability.why(constraint, &walked) == none {
+                    return none
+                }
+            }
+
+            return "'\(type.toDisplayString())' is not constrained to be Sendable"
         }
 
         if let existential = type as? ExistentialTypeSymbol {
@@ -116,7 +130,7 @@ public struct Sendability {
     /// 'T: Sendable'.
     public static fn whyNotAsDeclared(_ type: NamedTypeSymbol) -> String? {
         if type.typeKind != .Struct && type.typeKind != .Union && type.typeKind != .Enum {
-            var fresh = HeldTypes()
+            var fresh = HeldTypes(in: .forSymbol(type))
             guard let reason = Sendability.why(type, &fresh) else {
                 return none
             }
@@ -126,7 +140,7 @@ public struct Sendability {
 
         // A type that holds itself, through an indirect case, is as Sendable
         // as the rest of it.
-        var walked = HeldTypes()
+        var walked = HeldTypes(in: .forSymbol(type))
         _ = walked.enter(type, { (argument, inner) in Sendability.why(argument, &inner) == none })
         for member in type.members {
             // A '@Sendable' closure was checked where it was stored.
@@ -163,13 +177,35 @@ public struct Sendability {
         }
 
         if type.typeKind == .Class {
-            if Sendability.has(type.originalDefinition, "immutable") || Sendability.has(type.originalDefinition, "MainActor") {
-                return none
+            // What it inherits is reached from anywhere, where the class it
+            // derives from is not the main actor's.
+            if type.originalDefinition.saysMainActor {
+                var base = CycleChecker.superclassOf(type)
+                while let inherited = base, inherited.originalDefinition.saysMainActor {
+                    base = CycleChecker.superclassOf(inherited)
+                }
+
+                guard let outside = base, let reason = Sendability.why(outside, &walked) else {
+                    return none
+                }
+
+                return "it derives from '\(outside.toDisplayString())', and \(reason)"
+            }
+
+            // Each of its properties was checked where it is declared
+            // (S3097), but for what is of its type parameters.
+            if Sendability.has(type.originalDefinition, "immutable") {
+                return type.isConstructed ? Sendability.held(type, &walked) : none
             }
 
             return "'\(type.toDisplayString())' is a class, whose state is shared; make it '@immutable', '@MainActor', or an actor"
         }
 
+        return Sendability.held(type, &walked)
+    }
+
+    /// Why what a type holds, itself or by its superclass, is not Sendable.
+    static fn held(_ type: NamedTypeSymbol, _ walked: inout HeldTypes) -> String? {
         // A value: Sendable when what it holds is. A type that holds itself,
         // through an indirect case, is as Sendable as the rest of it.
         if !walked.enter(type, { (argument, inner) in Sendability.why(argument, &inner) == none }) {
@@ -189,9 +225,20 @@ public struct Sendability {
 
             for part in held {
                 if let reason = Sendability.why(substitution.apply(part), &walked) {
+                    // An '@immutable' class's own mistake is said once, where
+                    // it declares the property (S3097), not at each use.
+                    var own = HeldTypes(assuming: type.originalDefinition.typeParameters)
+                    if type.typeKind == .Class && Sendability.why(part, &own) != none {
+                        continue
+                    }
+
                     return "'\(type.toDisplayString())' holds '\(member.name)', and \(reason)"
                 }
             }
+        }
+
+        if type.typeKind == .Class, let base = CycleChecker.superclassOf(type) {
+            return Sendability.why(base, &walked)
         }
 
         // The core's generic values hold their arguments.

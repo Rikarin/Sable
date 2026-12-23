@@ -130,6 +130,25 @@ fn theAxisAndTheAngleComeBackOutOfARotation() {
     assertEqual(Quaternion(0, 0, 0, 0).inverted(), .identity)
 }
 
+@test
+fn aQuaternionOfAnyLengthHasARotationAndOneBack() {
+    let q = Quaternion(axis: Vector3(1, -2, 3), angle: 2)
+    for scale in [1e-37, 1e-30, 1e-20, 1e-15, 1e-9, 1e-7, 1, 1e9, 1e18, 1e19, 1e30, 1e37] as F32[] {
+        let scaled = q * scale
+        expect(scaled.normalized().nearEqual(q, tolerance: tolerance), "\(scale): \(scaled.normalized())")
+        expect(scaled.axis.nearEqual(q.axis, tolerance: tolerance), "\(scale): \(scaled.axis)")
+        expect((scaled.inverted() * scale).nearEqual(q.conjugate, tolerance: tolerance), "\(scale): \(scaled.inverted())")
+        expect(Quaternion(axis: Vector3(1, -2, 3) * scale, angle: 2).nearEqual(q, tolerance: tolerance), "\(scale)")
+    }
+
+    let least = Quaternion(1.4e-45, 0, 0, 0)
+    assertEqual(least.normalized(), Quaternion(1, 0, 0, 0))
+    // Turned so little that w is 1.
+    assertEqual(Quaternion(0, 0, 1e-12, 1).axis, .unitZ)
+    expect(Quaternion(F32.infinity, 0, 0, 1).normalized().components.isNaN)
+    expect(Quaternion(from: Vector3.unitX * 1e-20, to: Vector3.unitY * 1e30).transform(.unitX).nearEqual(.unitY, tolerance: tolerance))
+}
+
 @test(arguments: [Quaternion(0.9, 0.1, 0.2, 0.1), Quaternion(0.1, 0.9, 0.2, 0.1), Quaternion(0.1, 0.2, 0.9, 0.1), Quaternion(0.1, 0.2, 0.1, 0.9)])
 fn eachGreatestComponentIsFoundInAMatrix(_ q: Quaternion) {
     let unit = q.normalized()
@@ -364,4 +383,113 @@ fn matricesAreWrittenAsTheirElements() {
     expect(Matrix3x3.identity.debugDescription().starts(with: "Matrix3x3(Vector3("))
     assertEqual(Matrix3x2.identity.debugDescription(), "Matrix3x2(Vector2(1.0, 0.0), Vector2(0.0, 1.0), Vector2(0.0, 0.0))")
     assertEqual(Quaternion.identity.debugDescription(), "Quaternion(0.0, 0.0, 0.0, 1.0)")
+}
+
+// Scales far below a millionth and far above a million are scales (#1642).
+@test(arguments: [1e-37, 1e-20, 1e-12, 1e-7, 1e-6, 1, 1e7, 1e12, 1e20, 1e37])
+fn aTransformOfAnyScaleIsUndoneAndTakenApart(scale: F32) {
+    let turn = Quaternion(axis: Vector3(1, 2, 3).normalized(), angle: 1)
+    let t = Transform(translation: Vector3(1, 2, 3), rotation: turn, scale: Vector3(repeating: scale))
+    let back = t.inverted()
+    expect((back.scale * scale).nearEqual(.one, tolerance: 2e-7), "\(back.scale)")
+    let v = Vector3(3, -4, 5)
+    // Where what it was moved by does not drown it.
+    let still = Transform(rotation: turn, scale: Vector3(repeating: scale))
+    expect(still.inverted().transformPosition(still.transformPosition(v)).nearEqual(v, tolerance: 1e-6))
+    assertEqual(t.difference(from: t).scale, .one)
+
+    for mirror in [1 as F32, -1] {
+        let matrix = Matrix4x4(scale: Vector3(mirror * scale, scale, scale)) * Matrix4x4(rotation: turn)
+        guard let parts = matrix.decomposed() else {
+            fail("no parts at \(scale)")
+            return
+        }
+
+        expect((parts.scale / scale).nearEqual(Vector3(mirror, 1, 1), tolerance: 1e-6), "\(parts.scale)")
+        expect(parts.rotation.sameRotation(as: turn, tolerance: 1e-5), "\(parts.rotation)")
+    }
+
+    expect(nearEqual((turn * scale).length / scale, 1))
+}
+
+@test
+fn aScaleWhoseInverseIsNoNumberHasZeroForIt() {
+    let t = Transform(scale: Vector3(1e-40, 0, -1e-45))
+    assertEqual(t.inverted().scale, .zero)
+    assertEqual(t.difference(from: t).scale, .zero)
+}
+
+// So are a matrix's (#1656), whose determinant is their product.
+@test(arguments: [1e-37, 1e-30, 1e-20, 1e-16, 1e-13, 1e-12, 1, 1e12, 1e13, 1e16, 1e20, 1e30, 1e37])
+fn aMatrixOfAnyScaleIsInverted(scale: F32) {
+    let whole = Vector3(repeating: scale)
+    guard let back = Matrix4x4(scale: whole).inverted(), let small = Matrix3x3(scale: whole).inverted(), let flat = Matrix3x2(scale: Vector2(scale, scale)).inverted() else {
+        fail("no inverse at \(scale)")
+        return
+    }
+
+    let (diagonal, inverse) = (Vector4(scale, scale, scale, 1), Vector4(back.m11, back.m22, back.m33, back.m44))
+    expect((inverse * diagonal).nearEqual(.one, tolerance: 2e-7), "\(back)")
+    expect(back.m12 == 0 && back.m31 == 0 && back.translation == .zero)
+    expect((Vector3(small.m11, small.m22, small.m33) * whole).nearEqual(.one, tolerance: 2e-7), "\(small)")
+    expect((Vector2(flat.m11, flat.m22) * scale).nearEqual(.one, tolerance: 2e-7), "\(flat)")
+
+    // Turned, and mirrored; and the point moved is moved back.
+    let turn = Quaternion(axis: Vector3(1, 2, 3).normalized(), angle: 1)
+    let turned = Matrix4x4(scale: Vector3(-scale, scale, scale)) * Matrix4x4(rotation: turn)
+    let v = Vector3(3, -4, 5)
+    expect(turned.inverted()!.transformPosition(turned.transformPosition(v)).nearEqual(v, tolerance: 1e-5))
+    let square = Matrix3x3(scale: whole) * Matrix3x3(rotation: turn)
+    expect(square.inverted()!.transform(square.transform(v)).nearEqual(v, tolerance: 1e-5))
+    let plane = Matrix3x2(scale: Vector2(scale, scale)) * Matrix3x2(rotation: 1)
+    expect(plane.inverted()!.transformPosition(plane.transformPosition(Vector2(3, -4))).nearEqual(Vector2(3, -4), tolerance: 1e-5))
+}
+
+@test
+fn aMatrixMovedFarAndOfAnySmallScaleIsInverted() {
+    let m = Matrix4x4(scale: Vector3(repeating: 1e-16)) * Matrix4x4(translation: Vector3(1e10, -2e10, 0))
+    let back = m.inverted()!
+    expect((back.translation / 1e26).nearEqual(Vector3(-1, 2, 0), tolerance: 1e-6), "\(back.translation)")
+    let flat = (Matrix3x2(scale: Vector2(1e-20, 1e-20)) * Matrix3x2(translation: Vector2(3, 4))).inverted()!
+    expect((flat.translation / 1e20).nearEqual(Vector2(-3, -4), tolerance: 1e-6), "\(flat.translation)")
+}
+
+// Nor do great and small elements that make up for one another in the
+// determinant lose any in the products of a few of them: too great for an
+// F32, or below what one tells from nothing.
+@test(arguments: [
+    Vector4(1e-30, 1e30, 1e10, 1), Vector4(1e30, 1e-30, 1e-10, 1), Vector4(1e12, 1e12, 1e-22, 1e-22), Vector4(1e6, 1e6, 1e-21, 1e-21),
+    Vector4(1e20, 1e-30, 1e25, 1), Vector4(1, 1e-15, 1e-30, 1e30), Vector4(1e13, 1e13, 1e13, 1e-13), Vector4(1e-37, 1e37, 1e-37, 1e37),
+])
+fn aMatrixOfScalesFarApartIsInverted(scale: Vector4) {
+    let all = [scale.x, scale.y, scale.z, scale.w]
+    for turn in 0..<4 {
+        let d = Vector4(all[turn], all[(turn + 1) % 4], all[(turn + 2) % 4], all[(turn + 3) % 4])
+        guard let back = Matrix4x4(Vector4(d.x, 0, 0, 0), Vector4(0, d.y, 0, 0), Vector4(0, 0, d.z, 0), Vector4(0, 0, 0, d.w)).inverted() else {
+            fail("no inverse of \(d)")
+            continue
+        }
+
+        expect((Vector4(back.m11, back.m22, back.m33, back.m44) * d).nearEqual(.one, tolerance: 2e-7), "\(d): \(back)")
+        expect(back.m12 == 0 && back.m23 == 0 && back.m31 == 0 && back.m41 == 0)
+        let three = Vector3(d.x, d.y, d.z)
+        let small = Matrix3x3(scale: three).inverted()!
+        expect((Vector3(small.m11, small.m22, small.m33) * three).nearEqual(.one, tolerance: 2e-7), "\(three): \(small)")
+    }
+
+    let far = Matrix3x2(scale: Vector2(1e5, 1e5)) * Matrix3x2(translation: Vector2(1e34, -2e34))
+    expect((far.inverted()!.translation / 1e29).nearEqual(Vector2(-1, 2), tolerance: 1e-6), "\(far.inverted():?)")
+}
+
+// One that flattens has none, of whatever scale, its rows exactly in one
+// plane or but for their rounding; nor one whose inverse is no matrix of F32s.
+@test(arguments: [1e-30, 1e-16, 1e-7, 1, 1e7, 1e16, 1e30])
+fn aMatrixThatFlattensHasNoInverseAtAnyScale(scale: F32) {
+    expect(Matrix4x4(scale: Vector3(scale, 0, scale)).inverted() == none)
+    expect(Matrix4x4(Vector4(1, 2, 3, 4) * scale, Vector4(2, 4, 6, 8) * scale, Vector4(1, 0, 0, 5) * scale, .unitW).inverted() == none)
+    expect(Matrix3x3(scale: Vector3(scale, scale, 0)).inverted() == none)
+    expect(Matrix3x2(scale: Vector2(0, scale)).inverted() == none)
+    let row = Vector2(1, 2) * scale
+    expect(Matrix3x2(row, row * 2, .zero).inverted() == none)
+    expect(Matrix4x4(scale: .zero).inverted() == none && Matrix4x4(scale: Vector3(repeating: 1e-40)).inverted() == none)
 }

@@ -786,6 +786,7 @@ public final class Lexer {
             return Scanned(.IntegerLiteralToken, .Integer(0))
         }
 
+        checkNoTrailingDigits(start, 16)
         if isFloat {
             return Scanned(.FloatLiteralToken, .Float(parseHexFloat(literal, span)))
         }
@@ -918,7 +919,8 @@ public final class Lexer {
             mantissa = mantissa * 16.0 + F64(Lexer.hexValue(c))
         }
 
-        return mantissa * Lexer.powerOfTwo(exponent - 4 * fractionDigits)
+        // Zero times an infinity is no number.
+        return mantissa == 0.0 ? 0.0 : mantissa * Lexer.powerOfTwo(exponent - 4 * fractionDigits)
     }
 
     /// Two to the power, exactly, as Math.Pow(2, n) gives it.
@@ -944,6 +946,7 @@ public final class Lexer {
         let start = position
         position += 1
         let builder = TextBuilder()
+        let reported = diagnostics.count
         while !atEnd && current != 0x27 && current != 0x0A && current != 0x0D {
             if current == 0x5C {
                 scanEscape(builder)
@@ -960,6 +963,12 @@ public final class Lexer {
         position += 1
         let span = TextSpan(from: start, to: position)
         let content = builder.build()
+        // A refused escape was reported, and what it left is no measure of
+        // the literal's length (#1401).
+        if diagnostics.count > reported {
+            return Scanned(.CharLiteralToken, .Character(content.first ?? '\u{FFFD}'))
+        }
+
         if content.isEmpty {
             report(.ERR_EmptyCharLiteral, span, "character literal cannot be empty")
             return Scanned(.CharLiteralToken)
@@ -1163,11 +1172,16 @@ public final class Lexer {
                 continue
             }
 
-            let newline = current == 0x0A
-            appendScalar(builder)
-            if newline {
+            // A line break is a line feed in the value, however the file
+            // writes it (spec/lexical.md §1); the part's span is of the file.
+            if current == 0x0A || current == 0x0D {
+                position += current == 0x0D && next == 0x0A ? 2 : 1
+                builder.append('\n')
                 lineStarts.append((parts.count, builder.utf8Count))
+                continue
             }
+
+            appendScalar(builder)
         }
 
         if !terminated {
@@ -1242,9 +1256,6 @@ public final class Lexer {
 
             if cut > 0 && t[cut - 1] == 0x0A {
                 cut -= 1
-                if cut > 0 && t[cut - 1] == 0x0D {
-                    cut -= 1
-                }
             }
 
             parts[parts.count - 1] = last.with(text: Lexer.slice(last.text, 0, cut))
@@ -1303,12 +1314,22 @@ public final class Lexer {
 
         if !matches(closing) {
             report(.ERR_UnterminatedRawString, TextSpan(from: start, to: position), "unterminated raw string literal; expected '\(closing)'")
-            return Scanned(.RawStringLiteralToken, .Text(textBetween(contentStart, position)))
+            return Scanned(.RawStringLiteralToken, .Text(Lexer.withLineFeeds(textBetween(contentStart, position))))
         }
 
-        let content = textBetween(contentStart, position)
+        let content = Lexer.withLineFeeds(textBetween(contentStart, position))
         position += closing.utf8Count
         return Scanned(.RawStringLiteralToken, .Text(content))
+    }
+
+    /// The text with each CRLF and lone CR a line feed: a raw string's value,
+    /// whose line breaks are the file's (spec/lexical.md §1).
+    static fn withLineFeeds(_ text: String) -> String {
+        if !text.utf8.contains(0x0D) {
+            return text
+        }
+
+        return text.replacing("\r\n", with: "\n").replacing("\r", with: "\n")
     }
 
     /// A '\(…)' hole: its source as it is, which the parser parses again;
@@ -1687,6 +1708,12 @@ public final class Lexer {
             return false
         }
 
+        return Lexer.endsAtLineBreak(kind, next.syntaxKind)
+    }
+
+    /// Whether a line break between two tokens outside any '(' and '[' ends
+    /// the statement the first is in (spec/lexical.md §4).
+    static fn endsAtLineBreak(_ kind: SableKind, _ next: SableKind) -> Bool {
         // A jump ends its statement at a newline, whatever follows.
         if SyntaxFacts.alwaysTerminates(kind) {
             return true
@@ -1700,7 +1727,7 @@ public final class Lexer {
         // Rule 2: the next line must not open with a continuation; 'while'
         // starts a statement of its own, so it continues only the
         // 'repeat { }' its '}' closes.
-        return !(SyntaxFacts.continuesStatement(next.syntaxKind) && (next.syntaxKind != .WhileKeyword || kind == .CloseBraceToken))
+        return !(SyntaxFacts.continuesStatement(next) && (next != .WhileKeyword || kind == .CloseBraceToken))
     }
 
     static fn hasNewLine(_ trivia: GreenNode[:]) -> Bool {
@@ -1823,7 +1850,7 @@ public final class Lexer {
             }
 
             let state = conditionals[conditionals.count - 1]
-            conditionals[conditionals.count - 1] = state == .Skipping && isEnclosingActive ? .Taking : .Done
+            conditionals[conditionals.count - 1] = state == .Skipping && isEnclosingActive && (options.takenBranches?.contains(span.start) ?? true) ? .Taking : .Done
         } else if name == "endif" {
             if !requireOpenConditional("#endif", span) {
                 return
@@ -1853,6 +1880,10 @@ public final class Lexer {
     }
 
     fn evaluateCondition(_ condition: String, _ span: TextSpan) -> Bool {
+        if let taken = options.takenBranches {
+            return taken.contains(span.start)
+        }
+
         let (value, problem) = DirectiveCondition.evaluate(condition, options)
         if let problem = problem {
             report(.ERR_BadDirectiveCondition, span, problem)

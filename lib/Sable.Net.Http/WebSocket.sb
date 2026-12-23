@@ -177,10 +177,18 @@ public struct WebSocketOptions: Sendable {
 /// ```
 @immutable
 public final class WebSocket {
+    // The two ends, which are not Sendable: kept under a lock, and lent out
+    // of it, as one task at a time uses each. The writer's is the one that
+    // holds 'writeLock'; the reader's the one that reads the messages.
+    let ends: Mutex<WebSocketEnds>
+
     /// What reads the other end's frames: one task at a time.
-    let reader: any AsyncReader
-    let writer: any AsyncWriter
-    let ending: () -> ()
+    var reader: any AsyncReader => ends.withLock { $0.reader }
+
+    /// What writes this end's: whoever holds 'writeLock'.
+    var writer: any AsyncWriter => ends.withLock { $0.writer }
+
+    let ending: @Sendable () -> ()
     let writeLock: AsyncMutex = AsyncMutex()
 
     /// Whether this end masks its frames: a client's does.
@@ -195,6 +203,11 @@ public final class WebSocket {
     /// Whether the decompressor starts afresh with each message: the other
     /// end's no_context_takeover.
     let resetInflater: Bool
+
+    /// The longest message compressed: the window the other end keeps, as no
+    /// distance in a message goes back further than it is long. A longer one
+    /// is sent as it is, as RFC 7692 §6 lets any message be.
+    let deflateWindow: Int
 
     /// What changes as it is read and written.
     let state: Mutex<WebSocketState> = Mutex(WebSocketState())
@@ -248,14 +261,16 @@ public final class WebSocket {
         }
     }
 
-    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, maxMessageSize: Int) {
-        self.reader = reader
-        self.writer = writer
+    init(_ reader: any AsyncReader, _ writer: any AsyncWriter, _ ending: @escaping @Sendable () -> (), masks: Bool, subprotocol: String?, compressed: Bool, resetInflater: Bool, deflateWindow: Int = Int.max, maxMessageSize: Int) {
+        // The connection upgraded gives both up to the WebSocket, which has
+        // one reader and one writer at a time.
+        ends = Mutex(unsafe { WebSocketEnds { reader: reader, writer: writer } })
         self.ending = ending
         self.masks = masks
         self.subprotocol = subprotocol
         isCompressed = compressed
         self.resetInflater = resetInflater
+        self.deflateWindow = deflateWindow
         self.maxMessageSize = maxMessageSize
     }
 
@@ -270,36 +285,6 @@ public final class WebSocket {
     /// ```
     public static fn acceptKey(_ key: String) -> String {
         return Base64.encode(Insecure.Sha1.hash((key + WebSocket.guid).utf8Bytes()).bytes)
-    }
-
-    /// Whether the extension list offers or agrees to permessage-deflate,
-    /// and whether it has the parameter.
-    static fn deflate(_ headers: HttpHeaders) -> (Bool, Bool, Bool) {
-        for value in headers.values(for: "Sec-WebSocket-Extensions") {
-            for offer in value.split(',') {
-                let parts = offer.split(';')
-                if parts.isEmpty || parts[0].trimmed().toString().asciiLowercased() != "permessage-deflate" {
-                    continue
-                }
-
-                var client = false
-                var server = false
-                for part in parts {
-                    let name = part.trimmed().toString().asciiLowercased()
-                    if name == "client_no_context_takeover" {
-                        client = true
-                    }
-
-                    if name == "server_no_context_takeover" {
-                        server = true
-                    }
-                }
-
-                return (true, client, server)
-            }
-        }
-
-        return (false, false, false)
     }
 
     /// A WebSocket to the ws or wss URL, its handshake done: `Status` if the
@@ -338,7 +323,12 @@ public final class WebSocket {
 
         let transport = try await connections.connect(url, connections.proxyFor(url), ["http/1.1"], tunnel: true)
         do {
-            return try await .connect(url, reader: Http1Reader(transport), writer: transport, options: options, ending: { transport.close() })
+            return try await .connect(url, reader: Http1Reader(transport), writer: transport, options: options, ending: {
+                // The WebSocket's alone by then, which is done with it.
+                unsafe {
+                    transport.close()
+                }
+            })
         } catch {
             transport.close()
             throw error
@@ -350,7 +340,7 @@ public final class WebSocket {
     /// handshake for the URL written to the writer and its answer read off
     /// the reader. 'ending' is called once the WebSocket is done with them.
     public static fn connect(
-        _ url: Url, reader: Http1Reader, writer: any AsyncWriter, options: WebSocketOptions = WebSocketOptions(), ending: @escaping () -> () = { }
+        _ url: Url, reader: Http1Reader, writer: any AsyncWriter, options: WebSocketOptions = WebSocketOptions(), ending: @escaping @Sendable () -> () = { }
     ) async throws(HttpError) -> WebSocket {
         let request = HttpRequest(.get, url)
         let key = Base64.encode(SecureRandom.bytes(16))
@@ -369,8 +359,9 @@ public final class WebSocket {
         }
 
         headers.append(contentsOf: options.headers)
+        let bytes = try Http1.requestHead(Http1RequestHead(.get, request.target, headers: headers))
         do {
-            try await writer.write(Http1.requestHead(Http1RequestHead(.get, request.target, headers: headers)))
+            try await writer.write(bytes)
         } catch {
             throw .of(error)
         }
@@ -394,7 +385,10 @@ public final class WebSocket {
 
     /// What a server agrees to of the offer in a request's fields: the first
     /// of the subprotocols the client offers, in its order of preference,
-    /// that the server has; permessage-deflate if it is offered and allowed.
+    /// that the server has; permessage-deflate if it is allowed, by the
+    /// first offer of it whose parameters are all ones RFC 7692 has, each
+    /// once and with a value it may have. A window it asks the server to
+    /// keep to (`server_max_window_bits`) is answered, and kept to.
     ///
     /// ```sable
     /// var headers = HttpHeaders()
@@ -419,23 +413,43 @@ public final class WebSocket {
             }
         }
 
-        let (deflateOffered, clientReset, _) = WebSocket.deflate(headers)
-        let deflate = deflateOffered && compression
+        var offer: DeflateParameters? = none
+        if compression {
+            for value in headers.values(for: "Sec-WebSocket-Extensions") {
+                for element in HttpHeaders.listElements(value) where offer == none && DeflateParameters.isDeflate(element) {
+                    offer = .parse(element, answering: false)
+                }
+            }
+        }
+
         var answer = HttpHeaders()
         if let name = chosen {
             answer.add("Sec-WebSocket-Protocol", name)
         }
 
-        if deflate {
-            answer.add("Sec-WebSocket-Extensions", clientReset ? "permessage-deflate; server_no_context_takeover; client_no_context_takeover" : "permessage-deflate; server_no_context_takeover")
+        if let agreed = offer {
+            var text = "permessage-deflate; server_no_context_takeover"
+            if agreed.clientResets {
+                text += "; client_no_context_takeover"
+            }
+
+            if let bits = agreed.serverWindowBits {
+                text += "; server_max_window_bits=\(bits)"
+            }
+
+            answer.add("Sec-WebSocket-Extensions", text)
         }
 
-        return WebSocketAgreement(subprotocol: chosen, compressed: deflate, clientResets: clientReset, headers: answer)
+        return WebSocketAgreement(
+            subprotocol: chosen, compressed: offer != none, clientResets: offer?.clientResets ?? false, deflateWindow: offer?.serverWindow ?? Int.max,
+            headers: answer)
     }
 
     /// What the server's answer agreed to: the subprotocol it chose, which
     /// must be one offered, and permessage-deflate, which must have been,
-    /// with whether its decompressor starts afresh with each message.
+    /// with whether its decompressor starts afresh with each message. Any
+    /// other extension, or a parameter that is not an answer to the offer,
+    /// fails the connection (RFC 6455 §4.1, RFC 7692 §7.1).
     static fn agreed(_ headers: HttpHeaders, _ options: WebSocketOptions) throws(HttpError) -> (String?, Bool, Bool) {
         let chosen = headers["Sec-WebSocket-Protocol"]
         if let name = chosen {
@@ -444,12 +458,22 @@ public final class WebSocket {
             }
         }
 
-        let (deflate, _, serverReset) = WebSocket.deflate(headers)
-        if deflate && !options.compression {
-            throw .WebSocket(.protocolError, "the server agreed to an extension that was not offered")
+        var answer: DeflateParameters? = none
+        for value in headers.values(for: "Sec-WebSocket-Extensions") {
+            for element in HttpHeaders.listElements(value) {
+                if !options.compression || answer != none || !DeflateParameters.isDeflate(element) {
+                    throw .WebSocket(.protocolError, "the server agreed to an extension that was not offered")
+                }
+
+                guard let agreed = DeflateParameters.parse(element, answering: true) else {
+                    throw .WebSocket(.protocolError, "the server's permessage-deflate is not an answer to the client's: '\(element)'")
+                }
+
+                answer = agreed
+            }
         }
 
-        return (chosen, deflate, serverReset)
+        return (chosen, answer != none, answer?.serverResets ?? false)
     }
 
     /// A WebSocket over HTTP/2 (RFC 8441): an extended CONNECT of
@@ -476,7 +500,7 @@ public final class WebSocket {
             throw .VersionUnavailable(.Http2)
         }
 
-        let connection = try await Http2ClientConnection.start(transport)
+        let connection = try await Http2ClientConnection.start(transport, maxHeaderSize: options.connection.maxResponseHeadersLength)
         var headers = HttpHeaders()
         headers.add("Sec-WebSocket-Version", "13")
         if !options.subprotocols.isEmpty {
@@ -505,8 +529,11 @@ public final class WebSocket {
         do {
             let (chosen, deflate, serverReset) = try WebSocket.agreed(answer, options)
             return WebSocket(Http1Reader(tunnel), tunnel, {
-                tunnel.close()
-                connection.close()
+                // The WebSocket's alone by then, which is done with it.
+                unsafe {
+                    tunnel.close()
+                    connection.close()
+                }
             }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
         } catch {
             tunnel.close()
@@ -554,8 +581,11 @@ public final class WebSocket {
         do {
             let (chosen, deflate, serverReset) = try WebSocket.agreed(answer, options)
             return WebSocket(Http1Reader(tunnel), tunnel, {
-                tunnel.close()
-                connections.closeConnections()
+                // The WebSocket's alone by then, which is done with it.
+                unsafe {
+                    tunnel.close()
+                    connections.closeConnections()
+                }
             }, masks: true, subprotocol: chosen, compressed: deflate, resetInflater: serverReset, maxMessageSize: options.maxMessageSize)
         } catch {
             tunnel.close()
@@ -572,7 +602,7 @@ public final class WebSocket {
     /// 'ending' is called once the WebSocket is done with the connection.
     public static fn accept(
         _ head: Http1RequestHead, reader: Http1Reader, writer: any AsyncWriter, subprotocols: String[:] = [], compression: Bool = false,
-        maxMessageSize: Int = 16 << 20, headers extra: HttpHeaders = HttpHeaders(), ending: @escaping () -> () = { }
+        maxMessageSize: Int = 16 << 20, headers extra: HttpHeaders = HttpHeaders(), ending: @escaping @Sendable () -> () = { }
     ) async throws(HttpError) -> WebSocket {
         guard let key = head.headers["Sec-WebSocket-Key"] else {
             throw .InvalidRequest("the request has no Sec-WebSocket-Key")
@@ -593,15 +623,16 @@ public final class WebSocket {
         headers.add("Sec-WebSocket-Accept", WebSocket.acceptKey(key))
         headers.append(contentsOf: agreed.headers)
         headers.append(contentsOf: extra)
+        let bytes = try Http1.responseHead(Http1ResponseHead(.switchingProtocols, headers: headers))
         do {
-            try await writer.write(Http1.responseHead(Http1ResponseHead(.switchingProtocols, headers: headers)))
+            try await writer.write(bytes)
         } catch {
             throw .of(error)
         }
 
         return WebSocket(
             reader, writer, ending, masks: false, subprotocol: agreed.subprotocol, compressed: agreed.compressed, resetInflater: agreed.clientResets,
-            maxMessageSize: maxMessageSize)
+            deflateWindow: agreed.deflateWindow, maxMessageSize: maxMessageSize)
     }
 
     /// The server's end of a WebSocket over a stream of HTTP/2 or HTTP/3
@@ -617,10 +648,10 @@ public final class WebSocket {
     /// let socket = WebSocket.over(HttpBody.empty, writer: pipe.writer, agreed)
     /// assert(socket.subprotocol == none && !socket.isCompressed)
     /// ```
-    public static fn over(_ reader: any AsyncReader, writer: any AsyncWriter, _ agreed: WebSocketAgreement, maxMessageSize: Int = 16 << 20, ending: @escaping () -> () = { }) -> WebSocket {
+    public static fn over(_ reader: any AsyncReader, writer: any AsyncWriter, _ agreed: WebSocketAgreement, maxMessageSize: Int = 16 << 20, ending: @escaping @Sendable () -> () = { }) -> WebSocket {
         return WebSocket(
             Http1Reader(reader), writer, ending, masks: false, subprotocol: agreed.subprotocol, compressed: agreed.compressed,
-            resetInflater: agreed.clientResets, maxMessageSize: maxMessageSize)
+            resetInflater: agreed.clientResets, deflateWindow: agreed.deflateWindow, maxMessageSize: maxMessageSize)
     }
 
     /// The messages as they come, until the other end closes: what
@@ -664,14 +695,14 @@ public final class WebSocket {
         try await send(opcode: type == .text ? 1 : 2, bytes)
     }
 
-    /// A message of the opcode sent, compressed if that was agreed, in
-    /// fragments if they were asked for.
+    /// A message of the opcode sent, compressed if that was agreed and the
+    /// other end's window holds it, in fragments if they were asked for.
     fn send(opcode: Int, _ payload: U8[:]) async throws(HttpError) {
         if closeSent {
             throw .WebSocket(.normalClosure, "the WebSocket is closed")
         }
 
-        if isCompressed && !payload.isEmpty {
+        if isCompressed && !payload.isEmpty && payload.count <= deflateWindow {
             try await sendFrames(opcode, WebSocket.deflated(payload), compressed: true)
         } else {
             try await sendFrames(opcode, payload, compressed: false)
@@ -734,7 +765,9 @@ public final class WebSocket {
 
     /// The WebSocket closed: the close sent with the status and reason, the
     /// other end's waited for — messages that come meanwhile are dropped —
-    /// and the connection ended.
+    /// and the connection ended. A reason is sent up to 123 bytes of UTF-8,
+    /// which is what a close frame has room for: a longer one is cut after
+    /// the last character that fits.
     public fn close(_ status: WebSocketCloseStatus = .normalClosure, reason: String = "") async throws(HttpError) {
         if !closeSent {
             try await sendClose(status, reason)
@@ -758,10 +791,18 @@ public final class WebSocket {
         if status != .noStatus && status != .abnormalClosure {
             payload.append(U8(status.code >> 8))
             payload.append(U8(status.code & 0xFF))
-            payload.append(contentsOf: reason.utf8Bytes())
-            if payload.count > 125 {
-                payload = payload[0..<125].toArray()
+            // A control frame has 125 bytes at most, and what of the reason
+            // is sent is UTF-8 still (RFC 6455 §5.5.1).
+            let text = reason.utf8Bytes()
+            var count = text.count
+            if count > 123 {
+                count = 123
+                while count > 0 && (text[count] & 0xC0) == 0x80 {
+                    count -= 1
+                }
             }
+
+            payload.append(contentsOf: text[0..<count])
         }
 
         closeSent = true
@@ -960,7 +1001,9 @@ public final class WebSocket {
                 throw await failing(.protocolError, "a control frame is fragmented, compressed or longer than 125 bytes")
             }
 
-            if !control && message.count + length > maxMessageSize {
+            // Taken from the limit, not added to what has come: the length
+            // may be any to 2^63-1.
+            if !control && length > maxMessageSize - message.count {
                 throw await failing(.messageTooBig, "a message is longer than \(maxMessageSize) bytes")
             }
 
@@ -998,13 +1041,23 @@ public final class WebSocket {
 
                 // The payload read straight into the message, after what
                 // its frames before it carried.
+                // The length is the other end's claim: room is made for
+                // 64 KiB of it at first, and then for three times what has
+                // come, not for all of it at once.
                 let at = message.count
-                message.append(repeating: 0, count: length)
-                try await readExactly(into: &message[at..<at + length])
-                if masked {
-                    for i in 0..<length {
-                        message[at + i] = message[at + i] ^ head[10 + (i & 3)]
+                var come = 0
+                while come < length {
+                    let most = come * 3 > 65536 ? come * 3 : 65536
+                    let step = length - come < most ? length - come : most
+                    message.append(repeating: 0, count: step)
+                    try await readExactly(into: &message[at + come..<at + come + step])
+                    if masked {
+                        for i in come..<come + step {
+                            message[at + i] = message[at + i] ^ head[10 + (i & 3)]
+                        }
                     }
+
+                    come += step
                 }
 
                 if !fin {
@@ -1065,10 +1118,11 @@ public final class WebSocket {
         input.append(contentsOf: [0, 0, 0xFF, 0xFF])
         var output = ByteBuffer()
         var at = 0
+        let most = maxMessageSize == .max ? maxMessageSize : maxMessageSize + 1
         while at < input.count {
             var step: CompressionProgress? = none
             do {
-                step = try inflater.decompress(input[at...], into: &output, limit: maxMessageSize + 1 - output.count)
+                step = try inflater.decompress(input[at...], into: &output, limit: most - output.count)
             } catch {
                 throw await failing(.invalidPayload, "a compressed message does not decompress: \(error.description())")
             }
@@ -1091,6 +1145,9 @@ public final class WebSocket {
     /// proxies, and finds one that is gone. Once nothing has come from the
     /// other end for the timeout — no pong, no message — the WebSocket is
     /// closed with 1001 and its connection ended, and what reads it ends.
+    /// A ping that waits, behind a message the other end does not take,
+    /// holds none of this up: no other is sent meanwhile, and the
+    /// connection is ended without the close, which would wait as well.
     /// Returns once it is closed; run it beside what reads.
     ///
     /// ```sable ignore
@@ -1100,6 +1157,9 @@ public final class WebSocket {
     public fn keepAlive<C: Clock>(every interval: Duration, timeout: Duration? = none, clock: C) async {
         var seen = framesReceived.load()
         var heardAt = clock.now()
+        // The ping being written, if one is; whether one could not be.
+        let pinging = Atomic(false)
+        let broken = Atomic(false)
         while !isClosed {
             do {
                 try await clock.sleep(for: interval)
@@ -1107,7 +1167,7 @@ public final class WebSocket {
                 return
             }
 
-            if isClosed {
+            if isClosed || broken.load() {
                 return
             }
 
@@ -1118,15 +1178,33 @@ public final class WebSocket {
                 heardAt = now
             } else if let most = timeout {
                 if now.durationSince(heardAt) >= most {
+                    if writeLock.isLocked {
+                        closeSent = true
+                        closed(.goingAway)
+                        ending()
+                        return
+                    }
+
                     _ = await failing(.goingAway, "nothing came within the keep-alive's timeout")
                     return
                 }
             }
 
-            do {
-                try await ping()
-            } catch {
-                return
+            if pinging.exchange(true) {
+                continue
+            }
+
+            let socket = self
+            unsafe {
+                _ = Task.detached {
+                    do {
+                        try await socket.ping()
+                    } catch {
+                        broken.store(true)
+                    }
+
+                    pinging.store(false)
+                }
             }
         }
     }
@@ -1191,4 +1269,119 @@ struct WebSocketState {
 
     /// The bytes a frame's head is read into, by the task that reads.
     var head: U8[] = []
+}
+
+/// The parameters of a permessage-deflate offered or agreed to (RFC 7692
+/// §7.1).
+struct DeflateParameters {
+    /// `client_no_context_takeover`, `server_no_context_takeover`.
+    var clientResets: Bool = false
+    var serverResets: Bool = false
+
+    /// `server_max_window_bits`.
+    var serverWindowBits: Int? = none
+
+    /// The bytes of the window the server is to keep to; none where it is
+    /// deflate's own 32 KiB.
+    var serverWindow: Int? {
+        get {
+            guard let bits = serverWindowBits, bits < 15 else {
+                return none
+            }
+
+            return 1 << bits
+        }
+    }
+
+    /// Whether the element of `Sec-WebSocket-Extensions` is
+    /// permessage-deflate's.
+    static fn isDeflate(_ element: String) -> Bool {
+        return HttpHeaders.sameName(element.split(';')[0].trimmed(where: HttpHeaders.isBlank).toString(), "permessage-deflate")
+    }
+
+    /// The parameters of the element, a client's offer or a server's answer
+    /// to one that offers `client_no_context_takeover` alone; none if one
+    /// of them is unknown, given twice, or has a value it may not have, for
+    /// which an offer is declined and an answer fails (RFC 7692 §7.1).
+    static fn parse(_ element: String, answering: Bool) -> DeflateParameters? {
+        var given = DeflateParameters()
+        var clientBits = false
+        var first = true
+        for part in element.split(';') {
+            // The extension's own name.
+            if first {
+                first = false
+                continue
+            }
+
+            var name = part.trimmed(where: HttpHeaders.isBlank).toString()
+            var value: String? = none
+            if let at = name.firstIndex(of: '=') {
+                value = DeflateParameters.unquoted(name[name.index(after: at)...].trimmed(where: HttpHeaders.isBlank).toString())
+                name = name[..<at].trimmed(where: HttpHeaders.isBlank).toString()
+            }
+
+            match name.asciiLowercased() {
+                case "client_no_context_takeover" => {
+                    if given.clientResets || value != none {
+                        return none
+                    }
+
+                    given.clientResets = true
+                }
+                case "server_no_context_takeover" => {
+                    if given.serverResets || value != none {
+                        return none
+                    }
+
+                    given.serverResets = true
+                }
+                case "server_max_window_bits" => {
+                    guard given.serverWindowBits == none, let bits = DeflateParameters.windowBits(value) else {
+                        return none
+                    }
+
+                    given.serverWindowBits = bits
+                }
+                case "client_max_window_bits" => {
+                    // With no value, a hint that the client can keep to one
+                    // (§7.1.2.2): none is asked for, as what it sends is read
+                    // with the whole window. An answer has it only where it
+                    // was offered, which it never is.
+                    if answering || clientBits || value != none && DeflateParameters.windowBits(value) == none {
+                        return none
+                    }
+
+                    clientBits = true
+                }
+                default => {
+                    return none
+                }
+            }
+        }
+
+        return given
+    }
+
+    /// A window's bits: 8 to 15, in decimal with no zero before it.
+    static fn windowBits(_ value: String?) -> Int? {
+        for bits in 8...15 {
+            if value == "\(bits)" {
+                return bits
+            }
+        }
+
+        return none
+    }
+
+    /// The value without the quotes it may be in (RFC 6455 §9.1).
+    static fn unquoted(_ value: String) -> String {
+        return value.utf8Count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"") ? value.dropFirst(1).dropLast(1).toString() : value
+    }
+}
+
+// What a WebSocket reads from and writes to.
+struct WebSocketEnds {
+    let reader: any AsyncReader
+    let writer: any AsyncWriter
 }

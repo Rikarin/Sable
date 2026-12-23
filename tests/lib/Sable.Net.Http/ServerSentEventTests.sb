@@ -112,6 +112,15 @@ fn aRetryOfDigitsIsTakenAndAnyOtherPassedOver() async throws {
 
     expect(retries == [Duration.milliseconds(2500), none])
     expect(reader.retry == Duration.milliseconds(2500))
+    // More than a Duration holds is a long wait (#1488).
+    for text in ["2147483648001", "999999999999999", "9999999999999999999999"] {
+        let long = ServerSentEventReader(HttpBody(text: "retry: " + text + "\ndata: a\n\n"))
+        for try await event in long {
+            expect(event.data == "a")
+        }
+
+        expect(long.retry == Duration.seconds(2147483648), text)
+    }
 }
 
 @test
@@ -177,4 +186,25 @@ fn anEventIsAppendedToBytesAsItIsEncoded() {
     event.appendEncoded(to: &bytes)
     expect(String.fromUtf8Lossy(bytes) == "Aevent: xy\nid: 12\nretry: 2000\ndata: a\ndata: b\ndata: c\n\n")
     expect(String.fromUtf8Lossy(bytes[1...]) == event.encoded())
+}
+
+// HTML §9.2.6: the last event ID is set from its buffer at the empty line,
+// so a client cut off in an event asks for it again.
+@test(arguments: [
+    ("id: 1\ndata: a\n\nid: 2\ndata: b\n", "1"),
+    ("id: 1\ndata: a\n\nid: 2", "1"),
+    ("id: 1\ndata: a\n\nid: 2\n\n", "2"),
+    ("id: 1\ndata: a\n\nid\ndata: b\n", "1"),
+    ("id: 1\ndata: a\n\nid\n\n", none),
+    ("id: 1\ndata: a\n\nid: 2\n\nid: 3\n", "2"),
+    ("data: a\n\nid: 1\n", "0"),
+])
+fn theLastEventsIdIsOneThatCameWhole(_ text: String, _ last: String?) async throws {
+    let reader = ServerSentEventReader(Trickle(text, step: 5), lastEventId: "0")
+    var events = 0
+    for try await _ in reader {
+        events += 1
+    }
+
+    expect(events == 1 && reader.lastEventId == last)
 }

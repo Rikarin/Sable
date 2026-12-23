@@ -889,7 +889,8 @@ static void file_map_advise(void *base, int64_t length, int advice);
 // What each of a child's standard streams is: this program's own, nothing,
 // a pipe to this program, or a file.
 // a handle of this program's (ipc.c's child end of a pipe), given as it is.
-enum { STDIO_INHERIT = 0, STDIO_NULL = 1, STDIO_PIPED = 2, STDIO_FILE = 3, STDIO_HANDLE = 4 };
+// Or the terminal it is started in (ProcessSpec's).
+enum { STDIO_INHERIT = 0, STDIO_NULL = 1, STDIO_PIPED = 2, STDIO_FILE = 3, STDIO_HANDLE = 4, STDIO_TERMINAL = 5 };
 
 // Why a program could not be started, by number: Sable.Process's
 // ProcessError.
@@ -904,6 +905,7 @@ enum {
     PROCESS_ERROR_OTHER = 7,
     PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
     PROCESS_ERROR_LOGON = 9,          // the user could not be logged on by the password given (Windows)
+    PROCESS_ERROR_TERMINAL = 10,      // the terminal it was to be started in is none, or not one it can have
 };
 
 typedef struct ProcessError {
@@ -914,6 +916,7 @@ typedef struct ProcessError {
 // What to start, and how.
 typedef struct ProcessSpec {
     char **argv;           // the program, found on this program's PATH, and its arguments
+    const char *raw;       // Windows: for each argument after the program '1' where it goes on the command line as it is, '0' where it is quoted; NULL: all quoted
     char **environment;    // "NAME=value" each, all the child has; NULL: this program's
     const char *directory; // where it starts; NULL: where this program is
     int stdio[3];
@@ -932,6 +935,10 @@ typedef struct ProcessSpec {
     // after them, which the caller zeroes after; NULL: this program's.
     const char *logon_user;
     const char *logon_password;
+    // The pseudoterminal it is started in, its controlling terminal on POSIX
+    // (the program's end's descriptor), its console on Windows (an HPCON).
+    bool has_terminal;
+    intptr_t terminal;
 } ProcessSpec;
 
 #define PROCESS_GROUP_OWN (-1)
@@ -964,6 +971,17 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
 static bool process_signal(const PlatformProcess *process, int signal);
 // A process not yet reaped killed, with every process it started and they did.
 static bool process_kill_tree(const PlatformProcess *process);
+
+// The process that started this one, or did so by another, watched from now
+// on, and with 'tree' what this one starts gathered to be ended with it
+// (parent.c): false where it cannot be.
+static bool parent_watch(int64_t id, bool tree);
+// Waits, on a thread that does nothing else, until that process has ended,
+// however it did.
+static void parent_wait(int64_t id);
+// This process ended as one that is killed: nothing of it runs any more. With
+// 'tree', every process it started and they did is first.
+_Noreturn static void process_end_killed(bool tree);
 // The process group it was started in sent a signal (on Windows 9 and 15
 // alone, which end its job): 0 sent, 1 none of it is left, 2 it may not be,
 // 3 the signal is not this system's.
@@ -1241,6 +1259,21 @@ static size_t terminal_status_erasing(int lines, char *text);
 // handler.
 static void terminal_restore(void);
 
+// What else is to be undone at a terminal as the program ends, noted: bytes
+// to write to the output's, and the modes of both put back as they are now,
+// where an input is given (else -1). Of a note, an order: the later is undone
+// before the earlier, and what Console did at its place among them.
+// TERMINAL_NOTE_NONE where one is no terminal, TERMINAL_NOTE_FULL where there
+// is no place for another. One caller at a time, for all of these.
+enum { TERMINAL_NOTE_NONE = 0, TERMINAL_NOTE_FULL = -1 };
+static int64_t terminal_note_open(int64_t input, int64_t output);
+// The bytes to write as the program ends, and as it goes on after it was
+// stopped, in place of those before; false for more than there is room for.
+static bool terminal_note_write(int64_t note, const char *ending, size_t ending_length, const char *resuming, size_t resuming_length);
+// Whether it is yet to be undone; and undone now, if it is.
+static bool terminal_note_is(int64_t note);
+static void terminal_note_close(int64_t note);
+
 // The signals that would end the program watched, when there is anything to
 // undo: called where one is no longer caught.
 static void terminal_watch(void);
@@ -1262,6 +1295,8 @@ static bool pty_write(Pty *pty, int byte);
 static bool pty_resize(Pty *pty, int columns, int rows);
 // PTY_LINES, PTY_ECHO and PTY_SIGNALS as they are; -1 where it does not say.
 static int pty_mode(const Pty *pty);
+// What a ProcessSpec's terminal is, for a program to be started in it.
+static intptr_t pty_terminal(const Pty *pty);
 static bool pty_attach(const char *name, bool controlling);
 
 static char *current_directory(void);

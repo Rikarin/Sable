@@ -60,6 +60,21 @@ final class PackageError {
     static fn manifest(_ errors: ManifestError[]) -> PackageError =>
         PackageError(errors.map { "error: \($0.description)" }.joined(separator: Platform.newline), errors: errors)
 
+    /// The errors as one, each said once.
+    static fn all(_ errors: PackageError[]) -> PackageError {
+        var messages: String[] = []
+        var places: ManifestError[] = []
+        for error in errors {
+            let message = error.reported.trimmedEnd()
+            if !messages.contains(message) {
+                messages.append(message)
+                places.append(contentsOf: error.errors)
+            }
+        }
+
+        return PackageError(messages.joined(separator: Platform.newline), errors: places)
+    }
+
     static fn resolution(_ explanation: String) -> PackageError => PackageError(explanation, isResolution: true)
 
     var isManifest: Bool => !errors.isEmpty
@@ -173,10 +188,15 @@ struct DependencyCondition {
     }
 }
 
-/// A binary target: its name, and its entry file.
+/// A binary target: its name, its entry file, and the other files of its
+/// program, which LocalPackage finds in its folder (BinaryFolders).
 struct BinTarget {
     let name: String
     var path: String
+    var others: String[] = []
+
+    /// Every file of its program, the entry first.
+    var sources: String[] => [[path], others].flatMap { $0 }
 }
 
 /// A build profile ('[profile.dev]', '[profile.release]', or one of the
@@ -521,20 +541,42 @@ final class Manifest {
     /// The edition a new package is written in.
     static var defaultEdition: String => "2027"
 
-    /// '^([a-z][a-z0-9_-]*/)?[a-z][a-z0-9_-]*$'.
-    static fn isValidPackageName(_ name: String) -> Bool {
+    /// Whether a package may be called 'name' (packageNameProblem).
+    static fn isValidPackageName(_ name: String) -> Bool => Manifest.packageNameProblem(name) == none
+
+    /// Why a package cannot be called 'name'; none when it can. A name is
+    /// '^([a-z][a-z0-9_-]*/)?[a-z][a-z0-9_-]*$', no part of it one Windows
+    /// keeps for a device, as each is a directory's name somewhere, and the
+    /// module 'sable new' names for it is no keyword.
+    static fn packageNameProblem(_ name: String) -> String? {
         let parts = name.split(separator: '/')
-        if parts.count > 2 {
-            return false
+        if parts.count > 2 || parts.contains(where: { !Manifest.isLowerName($0, maximum: .max) }) {
+            return "'\(name)' is not a package name: lower-case letters, digits, '-' and '_', starting with a letter, optionally 'org/name'"
         }
 
         for part in parts {
-            if !Manifest.isLowerName(part, maximum: .max) {
-                return false
+            if Manifest.isWindowsDevice(part) {
+                return "'\(name)' cannot be a package's name: '\(part)' is a name Windows keeps for a device, so no directory can be called so there"
             }
         }
 
-        return true
+        let moduleName = Scaffold.moduleName(name)
+        if SyntaxFacts.isReservedKeyword(SyntaxFacts.keywordKind(moduleName)) {
+            return "'\(name)' cannot be a package's name: its module would be '\(moduleName)', which is a keyword"
+        }
+
+        return none
+    }
+
+    /// Whether Windows keeps the name, in any case, for a device.
+    static fn isWindowsDevice(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if lower == "con" || lower == "prn" || lower == "aux" || lower == "nul" {
+            return true
+        }
+
+        let digit = lower.last ?? ' '
+        return lower.count == 4 && (lower.hasPrefix("com") || lower.hasPrefix("lpt")) && digit >= '1' && digit <= '9'
     }
 
     /// '[a-z][a-z0-9_-]*', at most 'maximum' long.
@@ -551,6 +593,21 @@ final class Manifest {
         }
 
         return true
+    }
+
+    /// What a feature's value that turns on a dependency's feature names:
+    /// 'name/feature', or the weak 'name?/feature', which turns it on only
+    /// where something else turns the dependency on. None for another value.
+    /// It is split at its last '/', as a dependency may be 'org/name' and no
+    /// feature's name has one.
+    static fn dependencyFeature(_ value: String) -> (dependency: String, feature: String, isWeak: Bool)? {
+        guard !value.hasPrefix("dep:"), let (before, feature) = value.splitLastOnce("/") else {
+            return none
+        }
+
+        let isWeak = before.hasSuffix("?")
+        let dependency = isWeak ? String(before.dropLast(1)) : before
+        return dependency.isEmpty ? none : (dependency: dependency, feature: feature, isWeak: isWeak)
     }
 
     /// '^[A-Za-z0-9_][A-Za-z0-9_+.-]*$'.
@@ -1011,8 +1068,8 @@ final class ManifestReader {
         let name = string(table, "name", "package.name")
         if name == none && table.get("name") == none {
             error(table, "package", "package.name", "a package needs a name")
-        } else if let written = name, !Manifest.isValidPackageName(written) {
-            error(table, "name", "package.name", "'\(written)' is not a package name: lower-case letters, digits, '-' and '_', starting with a letter, optionally 'org/name'")
+        } else if let written = name, let problem = Manifest.packageNameProblem(written) {
+            error(table, "name", "package.name", problem)
         }
 
         let versionText = string(table, "version", "package.version")
@@ -1169,8 +1226,8 @@ final class ManifestReader {
             let value = dependencyTable.get(name)!
             let path = "\(fullName).\(name)"
             let at = dependencyTable.keyPosition(name)
-            if !Manifest.isValidPackageName(name) {
-                error(dependencyTable, name, path, "'\(name)' is not a package name")
+            if let problem = Manifest.packageNameProblem(name) {
+                error(dependencyTable, name, path, problem)
                 continue
             }
 
@@ -1367,14 +1424,9 @@ final class ManifestReader {
                     if !optional.contains(named) {
                         error(featureTable, name, path, all.contains(named) ? "'\(value)' names a dependency that is not optional: mark it 'optional = true'" : "'\(value)' names no dependency")
                     }
-                } else if let (before, _) = value.splitOnce("/"), !before.isEmpty {
-                    var dependency = before
-                    while dependency.hasSuffix("?") {
-                        dependency = String(dependency.prefix(dependency.count - 1))
-                    }
-
-                    if !all.contains(dependency) {
-                        error(featureTable, name, path, "'\(value)' names no dependency '\(dependency)'")
+                } else if let asked = Manifest.dependencyFeature(value) {
+                    if !all.contains(asked.dependency) {
+                        error(featureTable, name, path, "'\(value)' names no dependency '\(asked.dependency)'")
                     }
                 } else if features[value] == none && !optional.contains(value) {
                     error(featureTable, name, path, "'\(value)' is neither a feature nor an optional dependency")
@@ -1632,7 +1684,7 @@ final class ManifestReader {
 /// --affected' need of it: whether text is a git repository's URL, and git
 /// run without a prompt. The fetching is GitSource.sb's.
 struct GitSource {
-    static var urlPattern: Regex => try! Regex(#"^((https?|ssh|git|file)://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\S+)$"#)
+    static let urlPattern: Regex = try! Regex(#"^((https?|ssh|git|file)://\S+|[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\S+)$"#)
 
     static fn isUrl(_ text: String) -> Bool => GitSource.urlPattern.isMatch(text)
 

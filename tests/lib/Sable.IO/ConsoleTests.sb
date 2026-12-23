@@ -12,6 +12,7 @@ import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 import TerminalSupport
 
@@ -147,6 +148,93 @@ fn linesAreReadAndWrittenThroughPipes() async throws {
     expect(output.contains("<one><two>\n"), "\(output:?)")
     expect(output.contains("after the end\n"), "\(output:?)")
     expect(errors.contains("rest 2: three,four\n"), "\(errors:?)")
+}
+
+// A read of standard input gives what has come, as a read of any other
+// stream does, and does not wait for as much as it has room for: the test
+// is run again with its input a pipe, and writes the next part only once
+// the last one is said to be read. A read that waited for more would leave
+// both waiting.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"), timeout: .minutes(1))
+fn aReadOfStandardInputGivesWhatHasCome() async throws {
+    if Runtime.environment("SABLE_TEST_READS") == "1" {
+        let input = Console.standardInput
+        var buffer = U8[](repeating: 0, count: 64)
+        // What a line read ahead comes first, by itself.
+        Console.writeErrorLine("line \(Console.readLine() ?? "none")")
+        var got = try input.read(into: &buffer[0...])
+        Console.writeErrorLine("ahead \(String.fromUtf8Lossy(buffer[..<got]))")
+        got = try input.read(into: &buffer[0...])
+        Console.writeErrorLine("into \(String.fromUtf8Lossy(buffer[..<got]))")
+        Console.writeErrorLine("array \(String.fromUtf8Lossy(try input.read(upTo: 64)))")
+        // No more than is asked for, and the rest after it.
+        got = try input.read(into: &buffer[..<2])
+        Console.writeErrorLine("two \(String.fromUtf8Lossy(buffer[..<got]))")
+        Console.writeErrorLine("rest \(String.fromUtf8Lossy(try input.read(upTo: 64)))")
+        got = try input.read(into: &buffer[0...])
+        Console.writeErrorLine("end \(got) \((try input.read(upTo: 64)).count) \(Console.readLine() ?? "none")")
+        return
+    }
+
+    let child = try Command(Runtime.executablePath())
+        .arguments(["--run-test", "ConsoleTests.aReadOfStandardInputGivesWhatHasCome"])
+        .environment("SABLE_TEST_READS", "1")
+        .stdin(.Piped)
+        .stdout(.Null)
+        .stderr(.Piped)
+        .spawn()
+    let input = child.stdin!
+    var said = child.stderr!.lines().makeAsyncIterator()
+    try await input.write("one\ntwo")
+    expect(try await said.next() == "line one")
+    expect(try await said.next() == "ahead two")
+    try await input.write("hello")
+    expect(try await said.next() == "into hello")
+    try await input.write("world")
+    expect(try await said.next() == "array world")
+    try await input.write("again")
+    expect(try await said.next() == "two ag")
+    expect(try await said.next() == "rest ain")
+    input.close()
+    expect(try await said.next() == "end 0 0 none")
+    expect((try await child.wait()).success)
+}
+
+// A file's bytes, whichever way they are read: more than the runtime reads
+// ahead, a line first.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn aFileIsReadWholeAsStandardInput(temp: TemporaryFiles) async throws {
+    if Runtime.environment("SABLE_TEST_READS") == "file" {
+        var count = (Console.readLine() ?? "").utf8Count
+        var reads = 0
+        while true {
+            let more = try Console.standardInput.read(upTo: 20_000)
+            if more.isEmpty {
+                break
+            }
+
+            count += more.count
+            reads += 1
+        }
+
+        Console.writeErrorLine("read \(count) in \(reads)")
+        return
+    }
+
+    let path = temp.path.appending("input")
+    try File.write(path, "first\n")
+    try File.appendBytes(path, U8[](repeating: 0x78, count: 50_000))
+    let child = try Command(Runtime.executablePath())
+        .arguments(["--run-test", "ConsoleTests.aFileIsReadWholeAsStandardInput"])
+        .environment("SABLE_TEST_READS", "file")
+        .stdin(.File(path: "\(path)"))
+        .stdout(.Null)
+        .stderr(.Piped)
+        .spawn()
+    let errors = try await child.stderr!.readText()
+    expect((try await child.wait()).success)
+    // What was read ahead, then as much as is asked for.
+    expect(errors.contains("read 50005 in 4\n"), "\(errors:?)")
 }
 
 // ---- Lines of status ------------------------------------------------------------------
@@ -355,6 +443,9 @@ fn aKeyIsWaitedForNoLongerThanAsked() async throws {
         Console.writeLine("none \(nothing == none) \(Console.isKeyAvailable)")
         let key = try Console.readKey(timeout: .seconds(10))
         Console.writeLine("then \(key!.description())")
+        // A time that never comes (#1638).
+        let last = try Console.readKey(timeout: .max)
+        Console.writeLine("last \(last!.description())")
         return
     }
 
@@ -362,6 +453,8 @@ fn aKeyIsWaitedForNoLongerThanAsked() async throws {
     expect(run.waitFor("none true false"), run.output)
     run.type("z")
     expect(run.waitFor("then z"), run.output)
+    run.type("y")
+    expect(run.waitFor("last y"), run.output)
     expect((await run.finish()).success)
     expect(run.isCooked)
 }
@@ -384,6 +477,35 @@ fn theCursorsPlaceIsAsTheTerminalAnswers() async throws {
     run.type("k")
     run.type([0x1B, 0x5B, 0x35, 0x3B, 0x31, 0x30, 0x52])
     expect(run.waitFor("at 9 4 k"), run.output)
+    expect((await run.finish()).success)
+}
+
+// A paste of an escape sequence with a long number, or that is long itself
+// (#1556), before a key and before the terminal's answer: each is one key that
+// is none, and no answer.
+@test(skip(if: noTerminal(), "no pseudoterminal: none on Windows, whose ConPTY has no file a program's streams can be, nor on WASI or in the interpreter"))
+fn aPastedSequenceWithALongNumberIsReadPast() async throws {
+    if isUnderTerminal() {
+        try Console.withRawMode { () throws(IoError) in
+            Console.writeLine("ready")
+            let pasted = try Console.readKey()
+            Console.writeLine("read \(pasted.description().count) \(pasted.character == none) \(try Console.readKey().description())")
+            let (column, row) = try Console.cursorPosition()
+            let kept = try Console.readKey().description()
+            Console.writeLine("at \(column) \(row) \(kept)")
+        }
+
+        return
+    }
+
+    let run = try runUnderTerminal("ConsoleTests.aPastedSequenceWithALongNumberIsReadPast")
+    expect(run.waitFor("ready"), run.output)
+    run.type("\u{1B}[" + "9".repeated(2000) + "~k")
+    // Its first 256 bytes, and its last.
+    expect(run.waitFor("read 259 true k"), run.output)
+    expect(run.waitFor("\u{1B}[6n"), run.output)
+    run.type("\u{1B}[1;99999999999999999999R\u{1B}[5;10R")
+    expect(run.waitFor("at 9 4 ESC[1;99999999999999999999R"), run.output)
     expect((await run.finish()).success)
 }
 

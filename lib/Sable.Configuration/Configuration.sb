@@ -1,6 +1,7 @@
 module Sable.Configuration
 
 import Sable.Concurrency
+import Sable.Data
 import Sable.IO
 import Sable.Serialize
 import Sable.Time
@@ -131,15 +132,11 @@ public final class Configuration: Sendable {
             }
         }
 
+        // Those gone alone: others may have been added meanwhile.
         if gone > 0 {
-            var kept: ConfigurationListener[] = []
-            for listener in all {
-                if listener.isHeld {
-                    kept.append(listener)
-                }
+            listeners.withLock { (all: inout ConfigurationListener[]) in
+                all.removeAll(where: { !$0.isHeld })
             }
-
-            listeners.withLock { (all: inout ConfigurationListener[]) in all = kept }
         }
     }
 
@@ -151,7 +148,8 @@ public final class Configuration: Sendable {
     }
 
     /// Reloads it after its providers' files change: the directory each is
-    /// in is watched (`FileWatcher`) from now on, and the delay after a
+    /// in, or the directory itself where a provider gives one, for whatever
+    /// changes in it, is watched (`FileWatcher`) from now on, and the delay after a
     /// change — on the clock — waited out, so that the changes of one save
     /// are one reload. The task this gives does it until it is cancelled;
     /// one that has nothing to watch ends at once. A file is watched only if
@@ -171,19 +169,20 @@ public final class Configuration: Sendable {
     @discardable
     public fn watch<C: Clock>(delay: Duration, clock: C) throws(IoError) -> Task<Void> {
         var directories: FilePath[] = []
-        var names: String[][] = []
+        // The names in each that matter; none for all of them.
+        var names: String[]?[] = []
         for provider in providers {
             for file in provider.files {
-                if !File.exists(file) {
+                let whole = Directory.exists(file)
+                if !whole && !File.exists(file) {
                     continue
                 }
 
-                var directory = file.parent ?? FilePath(".")
+                var directory = whole ? file : file.parent ?? FilePath(".")
                 if directory.isEmpty {
                     directory = FilePath(".")
                 }
 
-                let name = (file.fileName ?? "").lowercased()
                 var at = -1
                 for (i, each) in directories.enumerated() {
                     if each == directory {
@@ -197,7 +196,12 @@ public final class Configuration: Sendable {
                     at = directories.count - 1
                 }
 
-                names[at].append(name)
+                if whole {
+                    names[at] = none
+                } else if var these = names[at] {
+                    these.append((file.fileName ?? "").lowercased())
+                    names[at] = these
+                }
             }
         }
 
@@ -225,9 +229,11 @@ public final class Configuration: Sendable {
                             // A rename is of both its names: one saved by a
                             // rename over it, or one renamed away.
                             let old = event.oldPath?.fileName ?? ""
-                            if event.kind == .Rescan || these.contains((event.path.fileName ?? "").lowercased()) || these.contains(old.lowercased()) {
-                                dirty.update { $0 += 1 }
+                            if event.kind != .Rescan, let these = these, !these.contains((event.path.fileName ?? "").lowercased()), !these.contains(old.lowercased()) {
+                                continue
                             }
+
+                            dirty.update { $0 += 1 }
                         }
                     }
                 }
@@ -258,9 +264,11 @@ public final class Configuration: Sendable {
 
     /// Every key, in order, with its value and the provider it came from,
     /// a line each: `Database:Url = postgres://db (appsettings.toml)`. The
-    /// value of a key that looks secret (`ConfigurationPath.isSecret`), or
-    /// of a provider whose values are all secrets (`isSecret`), is
-    /// "[redacted]".
+    /// value of a key that looks secret, or is in a section that does
+    /// (`ConfigurationPath.isSecret`), one that may hold a secret whatever
+    /// its key, as a connection string with a password does
+    /// (`ConnectionString.mayHoldSecret`), and one of a provider whose
+    /// values are all secrets (`isSecret`), is "[redacted]".
     ///
     /// ```sable
     /// var builder = ConfigurationBuilder()
@@ -270,21 +278,22 @@ public final class Configuration: Sendable {
     /// ```
     public fn debugView() -> String {
         let snapshot = current.value
-        var text = ""
-        Configuration.describe(snapshot.root, snapshot, providers, &text)
-        return text
+        var lines: String[] = []
+        Configuration.describe(snapshot.root, snapshot, providers, &lines)
+        return lines.joined()
     }
 
-    static fn describe(_ node: ConfigurationNode, _ snapshot: ConfigurationSnapshot, _ providers: (any ConfigurationProvider)[], _ text: inout String) {
+    static fn describe(_ node: ConfigurationNode, _ snapshot: ConfigurationSnapshot, _ providers: (any ConfigurationProvider)[], _ lines: inout String[]) {
         if let value = node.value {
             let source = snapshot.sources[node.path.lowercased()] ?? 0
             let provider = providers[source]
-            let shown = provider.isSecret || ConfigurationPath.isSecret(node.path) ? "[redacted]" : value
-            text = text + "\(node.path) = \(shown) (\(provider.name))\n"
+            let hidden = provider.isSecret || ConfigurationPath.isSecret(node.path) || ConnectionString.mayHoldSecret(value)
+            let shown = hidden ? "[redacted]" : value
+            lines.append("\(node.path) = \(shown) (\(provider.name))\n")
         }
 
         for child in node.children {
-            Configuration.describe(child, snapshot, providers, &text)
+            Configuration.describe(child, snapshot, providers, &lines)
         }
     }
 }
@@ -333,8 +342,8 @@ struct ConfigurationSnapshot: Sendable {
 @immutable
 final class ConfigurationListener {
     // Whether it was still there to be told.
-    let tell: async () -> Bool
-    let held: () -> Bool
+    let tell: @Sendable async () -> Bool
+    let held: @Sendable () -> Bool
 
     init(tell: @escaping @Sendable async () -> Bool, held: @escaping @Sendable () -> Bool) {
         self.tell = tell

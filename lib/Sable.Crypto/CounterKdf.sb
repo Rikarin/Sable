@@ -1,0 +1,65 @@
+module Sable.Crypto
+
+/// The key derivation of NIST's SP 800-108 in counter mode, with HMAC: keys
+/// for several uses from one that is strong already, as TPMs, Windows and
+/// many a protocol derive them. .NET's `SP800108HmacCounterKdf`, and the
+/// same bytes as it: a counter of 32 bits, the label, a zero, the context,
+/// and the length in bits in 32. For what does not ask for it, `Hkdf` does
+/// the same; SP 800-108's derivation by KMAC is `Kmac128` and `Kmac256`
+/// themselves, of the context, customised by the label.
+///
+/// ```sable
+/// import Sable.Text
+///
+/// let master = SymmetricKey.random(byteCount: 32)
+/// let a = try! CounterKdf<Sha256>.deriveKey(from: master, label: "signing".utf8Bytes(), context: [1], byteCount: 32)
+/// let b = try! CounterKdf<Sha256>.deriveKey(from: master, label: "sealing".utf8Bytes(), context: [1], byteCount: 32)
+/// assert(a.byteCount == 32 && a != b)
+/// ```
+public struct CounterKdf<H: HashFunction> {
+    private init() { }
+
+    /// A key of so many bytes, 1 to 536,870,911, for the use the label says,
+    /// among those or in the session the context says. A zero ends the label,
+    /// so that of labels with zeros in them (Windows' are UTF-16) one and its
+    /// context may be the bytes of another and its own: a master key's labels
+    /// are to be chosen so that they are not.
+    public static fn deriveKey(
+        from secret: SymmetricKey,
+        label: U8[:],
+        context: U8[:] = [],
+        byteCount: Int
+    ) throws(CryptoError) -> SymmetricKey {
+        if byteCount < 1 || byteCount > 0x1FFFFFFF {
+            throw .InvalidParameter(reason: "SP 800-108 derives no key of \(byteCount) bytes")
+        }
+
+        let keyed = Hmac<H>(key: secret)
+        let derived = SecretMemory(count: byteCount)
+        var number = U8[](repeating: 0, count: 4)
+        var length = U8[](repeating: 0, count: 4)
+        length.writeU32(U32(8 * byteCount), at: 0, endian: .Big)
+        var at = 0
+        var index: U32 = 1
+        while at < byteCount {
+            var code = keyed
+            number.writeU32(index, at: 0, endian: .Big)
+            code.update(number)
+            code.update(label)
+            code.update([0])
+            code.update(context)
+            code.update(length)
+            var block = code.finalize().bytes
+            let taken = block.count.min(other: byteCount - at)
+            unsafe {
+                store(block[..<taken], at: derived.address + at)
+            }
+
+            block.zeroSecurely()
+            at += taken
+            index = index &+ 1
+        }
+
+        return SymmetricKey(memory: derived)
+    }
+}

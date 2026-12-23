@@ -75,7 +75,7 @@ fn cacheControlReadsEveryDirective() throws {
     expect("\(CacheControl())" == "")
 }
 
-@test(arguments: ["max-age", "max-age=-1", "max-age=1x", "=1", "public x", "a=\"open", "a= ,"])
+@test(arguments: ["max-age", "max-age=-1", "max-age=1x", "max-age=\"\"", "=1", "public x", "a=\"open", "a= ,"])
 fn whatIsNoCacheControlIsRefused(_ text: String) {
     expect((try? CacheControl.parse(text)) == none, text)
 }
@@ -187,6 +187,48 @@ fn retryAfterIsSecondsOrADate() throws {
     for text in ["", "-1", "1.5", "soon"] {
         expect((try? RetryAfter.parse(text)) == none, text)
     }
+}
+
+// #1504: one bad directive does not lose the others.
+@test
+fn aBadDirectiveLeavesTheOthers() {
+    fn read(_ text: String) -> CacheControl {
+        return HttpHeaders([HttpField("Cache-Control", text)]).cacheControl!
+    }
+
+    for text in ["no-store, max-age=0", "no-store, max-age=-1", "max-age, no-store", "no-store, max-age=\"1", "x y, no-store, max-age=1 2"] {
+        let control = read(text)
+        expect(control.noStore && control.maxAge == Duration.zero, text)
+    }
+
+    let own = read("private, no-cache, max-age=1.5")
+    expect(own.isPrivate && own.noCache && own.maxAge == Duration.zero)
+    let shared = read("s-maxage=soon, max-age=60, max-stale=x, min-fresh=y, public")
+    expect(shared.sharedMaxAge == Duration.zero && shared.maxAge == Duration.seconds(60) && shared.isPublic)
+    expect(!shared.maxStale && shared.minFresh == none && shared.extensions.isEmpty)
+    // A quote never closed takes nothing after its directive with it.
+    for text in ["max-age=\"1, no-store", "x=\"a\\\", b, no-store, y", "no-cache=\"a, private=\"b, max-age=1x, no-store"] {
+        expect(read(text).noStore, text)
+    }
+
+    expect(read("max-age=\"1, no-store").maxAge == Duration.zero && read("private=\"x, no-store\"").noStore == false)
+    // Of every field of the name.
+    expect(HttpHeaders([HttpField("Cache-Control", "max-age=-1"), HttpField("Cache-Control", "no-store")]).cacheControl!.noStore)
+}
+
+// #1488: what a Duration cannot hold is a long wait, not the program's end.
+@test(arguments: ["2147483649", "99999999999", "9223372036854775807", "9223372036854775808", "99999999999999999999999999"])
+fn aRetryAfterOfTooManySecondsIsALongWait(_ text: String) throws {
+    expect(try RetryAfter.parse(text) == .Delay(Duration.seconds(2147483648)))
+    expect(try CacheControl.parse("max-age=" + text).maxAge == Duration.seconds(2147483648))
+}
+
+@test
+fn aRetryAfterOfAFarDateIsALongWait() throws {
+    let after = try RetryAfter.parse("Fri, 31 Dec 9999 23:59:59 GMT")
+    expect(after.delay(from: UtcDateTime.fromUnix(1_800_000_000)) == Duration.seconds(2147483648))
+    expect(RetryAfter.Date(.fromUnix(.max)).delay(from: .fromUnix(-1)) == Duration.seconds(2147483648))
+    expect(RetryAfter.Date(.fromUnix(.min)).delay(from: .fromUnix(1)) == Duration.zero)
 }
 
 @test

@@ -37,6 +37,17 @@ extension Binder {
         return type.extendedSelf
     }
 
+    /// What 'Self' and 'self' are in the code being bound: in a member of a
+    /// class that is not 'final' whose result is Self, the class it is called
+    /// on, which may be a subclass.
+    fn ownSelf(_ type: NamedTypeSymbol) -> TypeSymbol {
+        if type.originalDefinition.dynamicSelf != none, let own = TypeBinder.dynamicSelf(containingSymbol), own === type.originalDefinition.dynamicSelf {
+            return own
+        }
+
+        return Binder.selfTypeOf(type)
+    }
+
     fn enclosingType() -> NamedTypeSymbol? {
         var symbol: Symbol? = containingSymbol
         while let here = symbol {
@@ -76,7 +87,41 @@ extension Binder {
 
             let outermost = Binder.outermostFunction(function)
             let kind = outermost.functionKind
-            return outermost.isStatic && (kind == .Ordinary || kind == .Operator || kind == .Accessor)
+            return outermost.isStatic && (kind == .Ordinary || kind == .Operator || kind == .Accessor || kind == .Subscript)
+        }
+    }
+
+    /// Whether 'self' is there, implicitly or not: in an instance member of
+    /// a type, and in the closures and local functions inside one.
+    var inInstanceMember: Bool {
+        get {
+            guard let function = containingSymbol as? FunctionSymbol else {
+                return false
+            }
+
+            let outermost = Binder.outermostFunction(function)
+            return !outermost.isStatic && outermost.functionKind != .Operator && !(outermost.containingSymbol is ModuleSymbol)
+        }
+    }
+
+    /// Of the functions a bare name finds in the type it is written in,
+    /// those it can mean (#1585): in a static member the static ones, there
+    /// being no 'self'; in an instance member 'f()' is 'self.f()', and a
+    /// static one an instance one is declared like needs its type's name.
+    fn withoutHiddenByKind(_ functions: FunctionSymbol[]) -> FunctionSymbol[] {
+        let statics = functions.filter { $0.isStatic }
+        if statics.isEmpty || statics.count == functions.count {
+            return functions
+        }
+
+        if !inInstanceMember {
+            return statics
+        }
+
+        return functions.filter { each in
+            !each.isStatic || !functions.contains(where: { other in
+                !other.isStatic && other.typeParameters.count == each.typeParameters.count && ConformanceChecker.sameLabels(other, each) && ConformanceChecker.alikeParameters(other, each)
+            })
         }
     }
 
@@ -84,7 +129,7 @@ extension Binder {
     /// parameter that is one by its own constraints or by what the 'where'
     /// clauses around add to them (#1063).
     fn isObject(_ type: TypeSymbol) -> Bool {
-        return type.isReferenceType || AssociatedTypes.isAbstract(type) && conversions.equivalence.extraConstraints(type).contains(where: { $0.isReferenceType })
+        return ClassBound.isObject(type) || AssociatedTypes.isAbstract(type) && conversions.equivalence.extraConstraints(type).contains(where: { $0.isReferenceType })
     }
 
     /// Whether 'self' can be written through here: always in a class or an
@@ -180,7 +225,7 @@ extension Binder {
         // 'Self' is the type, as it is in a signature.
         if syntax.selfKeyword.kind == SableKind.CapitalSelfKeyword.raw {
             if let enclosing = enclosingType() {
-                return BoundTypeExpression(node, Binder.selfTypeOf(enclosing))
+                return BoundTypeExpression(node, ownSelf(enclosing))
             }
 
             error(.ERR_SelfOutsideType, node.span, "'Self' is only available inside a type")
@@ -199,7 +244,7 @@ extension Binder {
                 return BoundError(node)
             }
 
-            return BoundSelfAccess(node, Binder.selfTypeOf(type), isMutable: selfIsMutable(type))
+            return BoundSelfAccess(node, ownSelf(type), isMutable: selfIsMutable(type))
         }
 
         error(.ERR_SelfOutsideType, node.span, "'self' is only available inside a type")
@@ -232,11 +277,11 @@ extension Binder {
     /// arguments applied.
     fn bindGenericName(_ syntax: GenericNameSyntax) -> BoundExpression {
         let node = syntax.node
-        let name = syntax.identifier.text
+        let name = syntax.identifier.name
         if lookupLocal(name) == none {
             let found = compilation.typeBinder.lookup(name, containingSymbol, scope, node.span, report: false)
             if found is NamedTypeSymbol || found is AliasSymbol {
-                let type = sub(compilation.typeBinder.bindGenericName(syntax, containingSymbol, scope))
+                let type = writtenType(sub(compilation.typeBinder.bindGenericName(syntax, containingSymbol, scope)), node.span)
                 if type.isError {
                     return BoundError(node)
                 }
@@ -308,7 +353,7 @@ extension Binder {
         // Members of the enclosing type, reached implicitly through self,
         // including the ones it inherits.
         unmetRequirement = none
-        if let enclosing = enclosingType(), let inherited = lookupMember(Binder.selfTypeOf(enclosing), name) {
+        if let enclosing = enclosingType(), let inherited = lookupMember(ownSelf(enclosing), name) {
             if !inherited.members.isEmpty && !inherited.members.contains(where: { isAccessible($0) }) {
                 reportInaccessible(inherited.members[0], syntax)
                 return BoundError(syntax)
@@ -327,6 +372,12 @@ extension Binder {
         var unmetOnSelf: String? = none
         if let outer = enclosingType(), let unmet = unmetRequirement {
             unmetOnSelf = "'\(Binder.selfTypeOf(outer).toDisplayString())' has '\(name)' only where \(unmet)"
+        }
+
+        // A type nested in one of those around the enclosing type, itself
+        // among them: 'Way.On' in the body of 'S.Way' (#1665).
+        if let type = nestedAround(name, syntax) {
+            return bindMemberGroup(syntax, none, [type], none)
         }
 
         // Then the bodies the enclosing type itself was declared in.
@@ -363,8 +414,14 @@ extension Binder {
         }
 
         // A type parameter can be named, to reach a static member through
-        // what it is constrained to: 'T.decode(from: reader)'.
-        if let named = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false) as? TypeParameterSymbol {
+        // what it is constrained to: 'T.decode(from: reader)'. By the name
+        // an extension gives it, too, 'extension Box<T>'.
+        var found = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false)
+        if let renamed = found as? AliasSymbol, renamed.containingSymbol is ExtensionSymbol {
+            found = renamed.aliasedType
+        }
+
+        if let named = found as? TypeParameterSymbol {
             // In a default put into a call, the parameter is what the call
             // gave it.
             let given = sub(named)
@@ -417,10 +474,23 @@ extension Binder {
         // A reserved keyword written as a name is said to be one already.
         let token = IdentifierNameSyntax.cast(syntax)?.identifier
         if !(token.map { SyntaxFacts.isReservedKeyword($0.kind as SableKind) } ?? false) {
-            error(.ERR_NameNotFound, syntax.span, "no symbol named '\(name)' is in scope")
+            let hint = enclosingType().map { explicitHint(Binder.selfTypeOf($0), name, value: "self") } ?? ""
+            error(.ERR_NameNotFound, syntax.span, "no symbol named '\(name)' is in scope\(hint)")
         }
 
         return BoundError(syntax)
+    }
+
+    /// The type or alias of the name that a type around the enclosing one
+    /// declares, as a type written there names it.
+    fn nestedAround(_ name: String, _ syntax: SyntaxNode) -> Symbol? {
+        guard let enclosing = enclosingType(), enclosing.originalDefinition.containingSymbol is NamedTypeSymbol,
+            let found = compilation.typeBinder.lookup(name, containingSymbol, scope, syntax.span, report: false), found.containingSymbol is NamedTypeSymbol,
+            found is NamedTypeSymbol || found is AliasSymbol else {
+            return none
+        }
+
+        return found
     }
 
     /// The property whose accessor is being bound, if any.
@@ -465,7 +535,7 @@ extension Binder {
             return none
         }
 
-        return lookupMemberOfKind(owner, member.identifier.text, instance: true) == none ? type : none
+        return lookupMemberOfKind(owner, member.identifier.name, instance: true) == none ? type : none
     }
 
     /// Whether a name means something here other than a module, which it
@@ -497,15 +567,15 @@ extension Binder {
         var path: String[] = []
         var here = syntax.node
         while let member = MemberAccessExpressionSyntax.cast(here), member.operatorToken.kind == SableKind.DotToken.raw, let name = IdentifierNameSyntax.cast(member.name.node) {
-            path.insert(name.identifier.text, at: 0)
+            path.insert(name.identifier.name, at: 0)
             here = member.expression.node
         }
 
-        guard let first = IdentifierNameSyntax.cast(here), !namesAValue(first.identifier.text) else {
+        guard let first = IdentifierNameSyntax.cast(here), !namesAValue(first.identifier.name) else {
             return none
         }
 
-        path.insert(first.identifier.text, at: 0)
+        path.insert(first.identifier.name, at: 0)
         return compilation.resolveModule(path.joined(separator: "."), scope)
     }
 
@@ -527,7 +597,7 @@ extension Binder {
 
         // 'Sable.Collections.Deque<Int>' names the type with its arguments.
         if let generic = GenericNameSyntax.cast(syntax.name.node), members[0] is NamedTypeSymbol || members[0] is AliasSymbol {
-            let type = sub(compilation.typeBinder.bindGenericName(members[0], generic, containingSymbol, scope))
+            let type = writtenType(sub(compilation.typeBinder.bindGenericName(members[0], generic, containingSymbol, scope)), generic.node.span)
             if type.isError {
                 return BoundError(node)
             }
@@ -613,6 +683,11 @@ extension Binder {
             }
         }
 
+        let everyKind = functions
+        if receiver == none && containingType != none && functions.count > 1 {
+            functions = withoutHiddenByKind(functions)
+        }
+
         if !functions.isEmpty {
             // 'helper()' in a closure that captured 'self' weakly or unowned
             // is through the closure's own 'self'.
@@ -636,6 +711,10 @@ extension Binder {
             let group = BoundFunctionGroup(syntax, receiver, functions)
             group.substitution = substitution
             group.memberOf = receiver == none ? containingType : none
+            if functions.count < everyKind.count && !inInstanceMember {
+                group.needSelf = everyKind.filter { !$0.isStatic }
+            }
+
             return group
         }
 
@@ -659,6 +738,10 @@ extension Binder {
                 receiver = implicitSelf(syntax, type)
             }
 
+            if isOfSeveralInstances(field, substitution, syntax) {
+                return BoundError(syntax)
+            }
+
             // A lazy property of a value is computed by its first read, which
             // writes it: the value must be one that can change.
             if field.isLazy, let held = receiver, !isObject(held.type) && !isChangeable(held) {
@@ -680,10 +763,12 @@ extension Binder {
                 markAsync(syntax.span, "reading '\(field.name)'")
             }
 
-            checkIsolatedField(syntax, field)
+            let type = substitution.apply(field.type)
+            checkIsolatedField(syntax, field, receiver, type)
+            checkUnsafeUse(field, syntax)
 
-            let access = BoundFieldAccess(syntax, receiver, field, type: substitution.apply(field.type))
-            access.substitution = receiver == none && field.isStatic ? substitution : .empty
+            let access = BoundFieldAccess(syntax, receiver, field, type: type)
+            access.substitution = receiver == none && field.isStatic ? substitution : Binder.selfOnly(substitution, field)
             access.isOfObject = receiver != none && isObject(receiver!.type)
             if field.isComputed && field.containingSymbol is ExtensionSymbol {
                 checkUnions(field, substitution, syntax)
@@ -708,12 +793,12 @@ extension Binder {
 
             // 'Outer.Inner<Int>': a nested generic type, with its arguments.
             if let access = MemberAccessExpressionSyntax.cast(syntax), let generic = GenericNameSyntax.cast(access.name.node) {
-                let named = sub(compilation.typeBinder.bindGenericName(type, generic, containingSymbol, scope, outer: outer))
-                if named.isError {
+                let inner = writtenType(sub(compilation.typeBinder.bindGenericName(type, generic, containingSymbol, scope, outer: outer)), generic.node.span)
+                if inner.isError {
                     return BoundError(syntax)
                 }
 
-                return BoundTypeExpression(syntax, named)
+                return BoundTypeExpression(syntax, inner)
             }
 
             if let enclosing = outer, TypeBinder.takesOnlyOuter(type) {
@@ -726,6 +811,8 @@ extension Binder {
         if let aliasSymbol = member as? AliasSymbol {
             let expression = BoundTypeExpression(syntax, aliasSymbol.aliasedType)
             expression.openAlias = aliasSymbol.typeParameters.isEmpty ? none : aliasSymbol
+            // The type says nothing of the alias, which is what the name names.
+            compilation.typeBinder.named(syntax, aliasSymbol)
             return expression
         }
 
@@ -740,11 +827,28 @@ extension Binder {
         }
 
         if let enumCase = member as? EnumCaseSymbol {
-            return BoundLiteral(syntax, enumCase.containingSymbol as! NamedTypeSymbol, .Token(.Text(enumCase.name)))
+            // Of an enum in a generic type, the instance's: 'Outer<String>.Way.On'.
+            let owningEnum = enumCase.containingSymbol as! NamedTypeSymbol
+            var enumType = owningEnum
+            if let type = containingType as? NamedTypeSymbol, type.originalDefinition.equals(owningEnum) {
+                enumType = type
+            }
+
+            return BoundLiteral(syntax, enumType, .Token(.Text(enumCase.name)))
         }
 
         error(.ERR_NotAValue, syntax.span, "'\(member.name)' cannot be used as a value")
         return BoundError(syntax)
+    }
+
+    /// What a property that gives its class's Self is read with: that, of
+    /// what is known through its receiver.
+    static fn selfOnly(_ substitution: TypeSubstitution, _ field: FieldSymbol) -> TypeSubstitution {
+        guard let own = TypeBinder.dynamicSelf(field), let given = substitution.lookup(own) else {
+            return .empty
+        }
+
+        return TypeSubstitution([own: given])
     }
 
     /// The function whose body is being bound, if any.
@@ -785,7 +889,9 @@ extension Binder {
         // one's array. A protocol's, reached from one refining it: the
         // refining one's Self.
         var selfType = Binder.selfTypeOf(containingType)
-        if containingType.extendedArray != none || containingType.typeKind == .Protocol, let enclosing = enclosingType() {
+        if let enclosing = enclosingType(), enclosing.dynamicSelf != none {
+            selfType = ownSelf(enclosing)
+        } else if containingType.extendedArray != none || containingType.typeKind == .Protocol, let enclosing = enclosingType() {
             selfType = Binder.selfTypeOf(enclosing)
         }
 
@@ -903,12 +1009,55 @@ extension Binder {
     }
 
     /// Whether a member counts in this file: any but one of an extension
-    /// the file does not see.
-    fn reaches(_ member: Symbol) -> Bool => seesAll || Visibility.reaches(member, scope)
+    /// the file does not see, and an explicit implementation, which is the
+    /// protocol's member and not one of the type's own name (SYNTAX.md §7).
+    fn reaches(_ member: Symbol) -> Bool => !Binder.isExplicit(member) && (seesAll || Visibility.reaches(member, scope))
 
     /// Of the members a type has of a name, those that count in this file.
     fn reached(_ members: Symbol[]) -> Symbol[] {
-        return seesAll ? members : Visibility.reached(members, scope)
+        let seen = seesAll ? members : Visibility.reached(members, scope)
+        return seen.contains(where: { Binder.isExplicit($0) }) ? seen.filter { !Binder.isExplicit($0) } : seen
+    }
+
+    static fn isExplicit(_ member: Symbol) -> Bool => (member as? FunctionSymbol)?.explicitProtocol != none
+
+    /// Whether what a lookup goes through implements a protocol's member
+    /// explicitly, so that it is not reached by its name alone.
+    fn explicitlyMet(_ member: Symbol) -> Bool {
+        guard !throughProtocols, !lookupThrough.isEmpty, let function = member as? FunctionSymbol else {
+            return false
+        }
+
+        return lookupThrough.contains(where: { ConformanceChecker.explicitImplementation($0, function) != none })
+    }
+
+    /// Said of a name not found in a type that has it as a protocol's only:
+    /// how it is reached from 'value', or, with none, that 'super' does not.
+    fn explicitHint(_ given: TypeSymbol, _ name: String, value: String? = "value") -> String {
+        var at = conversions.equivalence.canonical(given) as? NamedTypeSymbol
+        while let here = at {
+            for member in here.originalDefinition.members(named: name) {
+                guard let function = member as? FunctionSymbol, let proto = function.explicitProtocol else {
+                    continue
+                }
+
+                guard let from = value else {
+                    return "; '\(Binder.signature(function))' implements '\(proto.toDisplayString())' explicitly, and 'super' reaches only what has a name of its own: put what both do in a method they call"
+                }
+
+                let how = function.isStatic ? "a type parameter 'T: \(proto.toDisplayString())'" : "'(\(from) as any \(proto.toDisplayString())).\(name)(\(function.parameters.isEmpty ? "" : "…"))'"
+                return "; '\(Binder.signature(function))' implements '\(proto.toDisplayString())' explicitly, and is reached only through it: \(how)"
+            }
+
+            at = none
+            for base in here.baseTypes {
+                if let baseClass = base as? NamedTypeSymbol, baseClass.typeKind == .Class {
+                    at = baseClass
+                }
+            }
+        }
+
+        return ""
     }
 
     /// The base types a type has in this file: all but the protocols only
@@ -943,7 +1092,8 @@ extension Binder {
     fn reportUnseen(_ type: TypeSymbol, _ name: String, _ at: SyntaxNode) -> Bool {
         return reportUnseen(type, name, at, {
             return self.lookupMember(type, name).flatMap { found in
-                found.members.first(where: { !Visibility.reaches($0, self.scope) }) ?? found.members.first
+                let unseen = found.members.filter { !Visibility.reaches($0, self.scope) }
+                return unseen.first(where: { Visibility.importShows($0, self.scope) }) ?? unseen.first ?? found.members.first
             }
         })
     }
@@ -962,7 +1112,7 @@ extension Binder {
         }
 
         let hidden = !Visibility.reaches(member, scope)
-        if hidden && (member.declaredAccessibility == .Internal || member.declaredAccessibility == .Private) {
+        if hidden && !Visibility.importShows(member, scope) {
             reportInaccessible(member, at)
             return true
         }
@@ -1024,6 +1174,15 @@ extension Binder {
         }
 
         if let named = type as? NamedTypeSymbol {
+            let throughBefore = lookupThrough
+            defer {
+                lookupThrough = throughBefore
+            }
+
+            if named.typeKind != .Protocol && lookupThrough.isEmpty {
+                lookupThrough = [named]
+            }
+
             var substitution = Binder.combine(outer, .forType(named))
 
             // A protocol's members speak of 'Self'; through a conformer, a
@@ -1064,15 +1223,16 @@ extension Binder {
                     continue
                 }
 
-                if reaches(member) {
+                if reaches(member) && !(named.typeKind == .Protocol && explicitlyMet(member)) {
                     members.append(member)
                 }
             }
 
+            // A constrained extension's member is there only where its
+            // requirements hold: where none is, what a base has of the name,
+            // a protocol's default, is not hidden by it.
+            var unmet: String? = none
             if !members.isEmpty {
-                // A constrained extension's member is there only where its
-                // requirements hold.
-                var unmet: String? = none
                 var available: Symbol[] = []
                 for member in members {
                     if let declaredIn = member.containingSymbol as? ExtensionSymbol, declaredIn.isConstrained {
@@ -1096,6 +1256,11 @@ extension Binder {
                 }
 
                 if !available.isEmpty {
+                    // What gives its class's Self gives the type looked in.
+                    if let own = named.dynamicSelf, available.contains(where: { TypeBinder.dynamicSelf($0) != none }) {
+                        substitution = Binder.combine(TypeSubstitution([own: selfType]), substitution)
+                    }
+
                     var bases: TypeSymbol[] = []
                     for base in Binder.mostRefinedFirst(basesHere(named)) where withheld(named, base, selfType) == none {
                         bases.append(substitution.apply(base))
@@ -1103,9 +1268,6 @@ extension Binder {
 
                     return withProtocolOverloads(MemberLookup(available, named, substitution), bases, name, substitution, &visited, selfType, wanted)
                 }
-
-                unmetRequirement = unmet
-                return none
             }
 
             // A base is read with this type's arguments first.
@@ -1142,7 +1304,7 @@ extension Binder {
             }
 
             // It is there where the type meets what an extension asks of it.
-            if let missing = heldBack {
+            if let missing = unmet ?? heldBack {
                 unmetRequirement = missing
             }
 
@@ -1153,6 +1315,11 @@ extension Binder {
         if let array = type as? ArrayTypeSymbol {
             let found = compilation.lookupArrayMember(array, name, conversions.equivalence, seen: { self.reaches($0) })
 
+            let throughBefore = lookupThrough
+            defer {
+                lookupThrough = throughBefore
+            }
+
             // What the protocols it conforms to give it as well.
             var protocols: TypeSymbol[] = []
             for carrier in compilation.arrayExtensions {
@@ -1160,6 +1327,7 @@ extension Binder {
                     continue
                 }
 
+                lookupThrough.append(carrier)
                 for proto in carrier.baseTypes {
                     if let conformed = proto as? NamedTypeSymbol, Compilation.arrayConformance(array, conformed, conversions.equivalence) != none {
                         protocols.append(proto)
@@ -1196,18 +1364,17 @@ extension Binder {
         }
 
         if type is TypeParameterSymbol || type is DependentMemberTypeSymbol {
+            var parts: TypeSymbol[] = []
             for constraint in AssociatedTypes.constraintsOf(type, conversions.equivalence) {
-                if let found = lookupMemberCore(constraint, name, outer, &visited, selfType, wanted) {
-                    return found
-                }
+                parts.append(contentsOf: CompositionTypeSymbol.partsOf(constraint))
             }
 
-            return none
+            return lookupInParts(parts, name, outer, &visited, selfType, wanted)
         }
 
         // An optional's members are Optional's, its Wrapped what it holds.
         if let optional = type as? OptionalTypeSymbol {
-            return lookupMemberCore(core.optional.construct([optional.underlyingType]), name, outer, &visited, selfType, none)
+            return lookupMemberCore(core.optional.construct([optional.underlyingType]), name, outer, &visited, selfType, wanted)
         }
 
         if let opaque = type as? OpaqueTypeSymbol {
@@ -1219,10 +1386,18 @@ extension Binder {
         }
 
         if let composition = type as? CompositionTypeSymbol {
-            for part in composition.parts {
-                if let found = lookupMemberCore(part, name, outer, &visited, selfType, wanted) {
-                    return found
-                }
+            return lookupInParts(composition.parts, name, outer, &visited, selfType, wanted)
+        }
+
+        return none
+    }
+
+    /// The members the first of the types held to has of the name, and the
+    /// overloads those after it add.
+    fn lookupInParts(_ parts: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup? {
+        for i in 0..<parts.count {
+            if let found = lookupMemberCore(parts[i], name, outer, &visited, selfType, wanted) {
+                return i + 1 == parts.count ? found : withProtocolOverloads(found, parts.dropFirst(i + 1).toArray(), name, outer, &visited, selfType, wanted)
             }
         }
 
@@ -1266,6 +1441,7 @@ extension Binder {
     fn withProtocolOverloads(_ found: MemberLookup, _ bases: TypeSymbol[], _ name: String, _ outer: TypeSubstitution, _ visited: inout TypeSymbol[], _ selfType: TypeSymbol, _ wanted: ((Symbol) -> Bool)?) -> MemberLookup {
         var members = found.members
         var substitution = found.substitution
+        var instances = substitution.instances
         for baseType in bases {
             guard let base = baseType as? NamedTypeSymbol, base.typeKind == .Protocol || base.typeKind == .Class || base.typeKind == .Actor else {
                 continue
@@ -1301,10 +1477,20 @@ extension Binder {
             if added {
                 substitution = Binder.combine(substitution, inherited.substitution)
             }
+
+            // The same member again, of another instance of its protocol.
+            for member in inherited.members where members.contains(where: { $0 === member }) {
+                Binder.addInstances(member, inherited.substitution, substitution, &instances)
+            }
         }
 
-        if members.count == found.members.count {
+        if members.count == found.members.count && instances.count == found.substitution.instances.count {
             return found
+        }
+
+        if !instances.isEmpty {
+            substitution = TypeSubstitution(substitution.map)
+            substitution.instances = instances
         }
 
         return MemberLookup(members, found.owner, substitution)
@@ -1448,7 +1634,13 @@ extension Binder {
             map[parameter] = outer.apply(parameter)
         }
 
-        return TypeSubstitution(map)
+        let combined = TypeSubstitution(map)
+        if !outer.instances.isEmpty || !inner.instances.isEmpty {
+            combined.instances = outer.instances.map { Binder.combine($0, TypeSubstitution(inner.map)) }
+            combined.instances.append(contentsOf: inner.instances.map { Binder.combine(TypeSubstitution(outer.map), $0) })
+        }
+
+        return combined
     }
 
     /// The concrete type behind an opaque or existential wrapper.

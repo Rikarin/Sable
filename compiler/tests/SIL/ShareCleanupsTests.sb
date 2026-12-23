@@ -1,0 +1,130 @@
+module Compiler.SIL
+
+// The ways out of a large function share what they end alike (#1408): the
+// instructions counted, not the time LLVM takes with them.
+
+import Sable.Testing
+import Sable.Text
+
+/// A function, 'f', that calls a throwing function 'n' times, each result
+/// kept in a slot to the end: the error path of each call ends the slots
+/// of all before it, and 'padding' more instructions, to be of a size.
+fn throwing(_ n: Int, padding: Int = 0) -> SilModule {
+    let text = TextBuilder()
+    text.append("sil_class Node { next: $Int }\n\nsil @make : $() throws(Node) -> Node {\nbb0:\n  %0 = alloc_ref $Node\n  throw %0\n}\n\n")
+    text.append("sil @f : $() throws(Node) -> () {\nbb0:\n  %0 = function_ref @make : $() throws(Node) -> Node\n")
+    for i in 0..<n {
+        text.append("  %\(i + 1) = alloc_stack $Node\n")
+    }
+
+    var value = n + 1
+    for i in 0..<padding {
+        text.append("  %\(value) = integer_literal $Int, \(i)\n")
+        value += 1
+    }
+
+    fn end(_ made: Int) {
+        for i in 0..<made {
+            text.append("  destroy_addr %\(made - i)\n")
+        }
+
+        for i in 0..<n {
+            text.append("  dealloc_stack %\(n - i)\n")
+        }
+    }
+
+    for i in 0..<n {
+        text.append("  try_apply %0() : $Node, normal bb\(2 * i + 2), error bb\(2 * i + 1)\nbb\(2 * i + 1)(%\(value) : $Node):\n")
+        end(i)
+        text.append("  throw %\(value)\nbb\(2 * i + 2)(%\(value + 1) : $Node):\n  store %\(value + 1) to [init] %\(i + 1)\n")
+        value += 2
+    }
+
+    end(n)
+    text.append("  return\n}\n")
+    return passInput(text.build())
+}
+
+/// What each way out of the function ends, in order: its values followed
+/// from the entry, along the calls that return until one throws.
+fn endings(_ function: SilFunction) -> String[] {
+    var all: String[] = []
+    var block: SilBlock? = function.entry
+    while let at = block {
+        block = (at.terminator as? TryApplyInst)?.normal
+        var way: SilBlock? = (at.terminator as? TryApplyInst)?.error ?? at
+        var ended: String[] = []
+        while let on = way {
+            for instruction in on.instructions {
+                if instruction is DestroyAddrInst || instruction is DeallocStackInst {
+                    let slot = function.entry.instructions.firstIndex(where: { $0 === instruction.operands[0] })!
+                    ended.append("\(instruction.opcode) \(slot)")
+                }
+            }
+
+            way = (on.terminator as? BranchInst)?.target
+            if way == none {
+                ended.append(on.terminator!.opcode)
+            }
+        }
+
+        all.append(ended.joined(separator: ", "))
+    }
+
+    return all
+}
+
+@test
+fn theWaysOutOfALargeFunctionShareWhatTheyEnd() {
+    var sizes: Int[] = []
+    for n in [40, 160] {
+        let silModule = throwing(n)
+        let function = require(silModule.find("f"))
+        let before = endings(function)
+        run(silModule, [ShareCleanups()])
+        expect(endings(function) == before)
+        expect(before.count == n + 1)
+        sizes.append(instructions(function).count)
+    }
+
+    // Written out, the larger's error paths are sixteen times the smaller's.
+    expect(sizes[1] < 5 * sizes[0], "\(sizes)")
+}
+
+@test
+fn aSmallFunctionIsLeftAsItIs() {
+    let silModule = throwing(3)
+    let before = SilPrinter.print(silModule)
+    run(silModule, [ShareCleanups()])
+    expect(SilPrinter.print(silModule) == before)
+}
+
+/// One slot between the paths is not worth a branch, and two are.
+@test
+fn aBranchIsMadeForTwoInstructionsAtLeast() {
+    let one = throwing(1, padding: 1000)
+    let before = SilPrinter.print(one)
+    run(one, [ShareCleanups()])
+    expect(SilPrinter.print(one) == before)
+
+    let two = throwing(2, padding: 1000)
+    let blocks = require(two.find("f")).blocks.count
+    run(two, [ShareCleanups()])
+    expect(require(two.find("f")).blocks.count == blocks + 1, SilPrinter.print(two))
+}
+
+/// An instruction a pass has tied to another of its block stays there.
+@test
+fn aPairedReleaseIsNotShared() {
+    let silModule = throwing(2, padding: 1000)
+    let function = require(silModule.find("f"))
+    for instruction in instructions(function) {
+        if let destroy = instruction as? DestroyAddrInst {
+            destroy.reuse = true
+        }
+    }
+
+    let destroys = count(function, { $0 is DestroyAddrInst })
+    ShareCleanups().run(function)
+    expect(count(function, { $0 is DestroyAddrInst }) == destroys)
+}

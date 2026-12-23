@@ -77,29 +77,90 @@ public struct CacheControl: Formattable, Parsable, Sendable {
 
     /// The directives of the field's value: ParseError where it is not a
     /// list of them, or a directive of seconds has none.
+    /// `HttpHeaders.cacheControl` reads what can be read of such a value.
     public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> CacheControl {
         var control = CacheControl()
         for element in HttpHeaders.listElements(text.toString()) {
-            var lexer = HeaderLexer(element)
-            guard let name = lexer.token() else {
-                throw lexer.failure("a directive of no name")
-            }
-
-            lexer.space()
-            var value: String? = none
-            if lexer.take(0x3D) {
-                lexer.space()
-                value = lexer.tokenOrQuoted()
-                if value == none {
-                    throw lexer.failure("a directive's value that is neither a token nor a quoted string")
-                }
-            }
-
-            try lexer.end("a directive")
-            try control.set(name.asciiLowercased(), value, lexer)
+            try control.read(element)
         }
 
         return control
+    }
+
+    /// What a field another end sent says, whatever is wrong with a part of
+    /// it: a directive that is not one is passed over, but for a `max-age`
+    /// or `s-maxage`, which is then zero (RFC 9111 §4.2.1 has a response of
+    /// a freshness that cannot be read taken as stale). A quote never closed
+    /// ends with its directive, so that a `no-store` after it is still one.
+    static fn received(_ text: String) -> CacheControl {
+        var control = CacheControl()
+        var left: String? = text
+        while let part = left {
+            left = none
+            for element in HttpHeaders.listElements(part) {
+                var next = control
+                do {
+                    try next.read(element)
+                    control = next
+                } catch {
+                    var lexer = HeaderLexer(element)
+                    match (lexer.token() ?? "").asciiLowercased() {
+                        case "max-age"  => control.maxAge = .zero
+                        case "s-maxage" => control.sharedMaxAge = .zero
+                        default         => { }
+                    }
+
+                    // The last element's alone: it goes to the text's end.
+                    left = CacheControl.afterOpenQuote(element)
+                }
+            }
+        }
+
+        return control
+    }
+
+    /// What follows the first comma after a quote of the element that is
+    /// never closed; none if every one is, or no comma follows it.
+    static fn afterOpenQuote(_ element: String) -> String? {
+        let bytes = element.utf8Bytes()
+        var opened: Int? = none
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x22 {
+                opened = opened == none ? i : none
+            } else if opened != none && bytes[i] == 0x5C {
+                i += 1
+            }
+
+            i += 1
+        }
+
+        guard let start = opened, let comma = bytes[start...].firstIndex(of: 0x2C) else {
+            return none
+        }
+
+        return .fromUtf8Lossy(bytes[(comma + 1)...])
+    }
+
+    /// The directive read, and set.
+    mutating fn read(_ element: String) throws(ParseError) {
+        var lexer = HeaderLexer(element)
+        guard let name = lexer.token() else {
+            throw lexer.failure("a directive of no name")
+        }
+
+        lexer.space()
+        var value: String? = none
+        if lexer.take(0x3D) {
+            lexer.space()
+            value = lexer.tokenOrQuoted()
+            if value == none {
+                throw lexer.failure("a directive's value that is neither a token nor a quoted string")
+            }
+        }
+
+        try lexer.end("a directive")
+        try set(name.asciiLowercased(), value, lexer)
     }
 
     mutating fn set(_ name: String, _ value: String?, _ lexer: HeaderLexer) throws(ParseError) {
@@ -133,20 +194,17 @@ public struct CacheControl: Formattable, Parsable, Sendable {
         }
     }
 
-    /// A delta-seconds (§1.2.2): one too great for an Int is the greatest.
+    /// A delta-seconds (§1.2.2).
     static fn seconds(_ name: String, _ value: String?, _ lexer: HeaderLexer) throws(ParseError) -> Duration {
         guard let text = value else {
             throw lexer.failure("\(name) of no seconds")
         }
 
-        for byte in text.utf8Bytes() {
-            if byte < 0x30 || byte > 0x39 {
-                throw lexer.failure("\(name) of seconds that are not digits")
-            }
+        guard let seconds = DeltaSeconds.parse(text) else {
+            throw lexer.failure("\(name) of seconds that are not digits")
         }
 
-        let count = (try? Int.parse(text)) ?? 2147483648
-        return .seconds(count < 2147483648 ? count : 2147483648)
+        return seconds
     }
 
     static fn fields(_ value: String?) -> String[] {

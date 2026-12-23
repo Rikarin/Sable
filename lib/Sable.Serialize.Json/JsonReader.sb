@@ -1,5 +1,6 @@
 module Sable.Serialize.Json
 
+import Sable.IO
 import Sable.Serialize
 import Sable.Text
 
@@ -40,7 +41,10 @@ const jsonWantsNothing = 7
 ///
 /// Strings and keys must be well-formed UTF-8, and a surrogate's escape one
 /// of a pair, as RFC 8259 §8 has text be interoperable: what is not is an
-/// error at its token, so every string token has a value.
+/// error at its token, so every string token has a value. A byte order mark
+/// the document begins with, as files many Windows programs write do, is
+/// passed over (RFC 8259 §8.1), and no `position` counts it; one anywhere
+/// else is an error.
 public struct JsonReader {
     // The bytes there are, read or not; and, of a streaming reader, the
     // array they are in, which they are a view of.
@@ -84,6 +88,11 @@ public struct JsonReader {
     // first one kept.
     var dropped: Int = 0
     var droppedTo: Position = Position(offset: 0, line: 1, column: 1)
+
+    // Whether the bytes are a document's, which a byte order mark may begin,
+    // and not a part of one; and where the mark ends, in the bytes there are.
+    var isWhole: Bool = true
+    var markEnd: Int = 0
 
     // A reader of bytes, perhaps known to be UTF-8, or of none yet.
     init(_ bytes: U8[:], _ options: ParseOptions, isFinal: Bool, isText: Bool) {
@@ -160,7 +169,7 @@ public struct JsonReader {
         var offset = droppedTo.offset
         var line = droppedTo.line
         var column = droppedTo.column
-        for i in 0..<end {
+        for i in (end < markEnd ? end : markEnd)..<end {
             let byte = bytes[i]
             if (byte & 0xC0) == 0x80 {
                 continue
@@ -193,6 +202,7 @@ public struct JsonReader {
         precondition(!isFinal, "a JsonReader that has all its bytes is given more")
         if at > 0 {
             droppedTo = position(at)
+            markEnd = 0
             dropped += at
             scanned = scanned > at ? scanned - at : 0
         }
@@ -313,6 +323,14 @@ public struct JsonReader {
 
             if isCut(i) {
                 return none
+            }
+
+            if byte == 0xEF && i == 0 && dropped == 0 && isWhole {
+                if let found = TextEncoding.detect(byteOrderMark: bytes) {
+                    markEnd = found.length
+                    at = markEnd
+                    continue
+                }
             }
 
             throw unexpected()

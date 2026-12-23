@@ -129,7 +129,7 @@ extension FunctionLowering {
 
         if let marker = value as? AccessMarker {
             if marker.begun {
-                _ = emit(BuiltinInst("access_end", .unit, [marker.address]))
+                _ = emit(BuiltinInst(marker.closing, .unit, [marker.address]))
             }
 
             return
@@ -472,8 +472,22 @@ extension FunctionLowering {
 
             // A weak or unowned field is read as the object, held as any owned value borrowed is.
             let extracted = emit(StructExtractInst(value, index))
-            let read = SilGen.outOfField(extracted, { self.emit($0) as SilValue })
+            let read = outOfField(extracted, access)
             return read === extracted ? read : hold(read)
+        }
+
+        // A 'let' of an object's held in memory — a table of a library's
+        // functions — is lent where it is, for as long as the object is held:
+        // nothing writes it once it is made, and a copy would be every
+        // field, each reference kept and dropped (#1417).
+        if let access = expression as? BoundFieldAccess, !access.field.isMutable, objectOf(expression) != none, readsInObject(expression), let type = lowerType(expression.type), !(type is AddressType), SilType.isInMemory(type) {
+            guard let (address, reference) = fieldInObject(expression) else {
+                return none
+            }
+
+            let lentField = emit(LoadBorrowInst(address))
+            borrowedOutOf[lentField] = reference
+            return hold(lentField)
         }
 
         if let ownedValue = self.expression(expression) {
@@ -526,7 +540,7 @@ extension FunctionLowering {
 
             let kind = sub(receiver.type).typeKind
             if kind == .Class || kind == .Actor {
-                return !isolatedRead(part.field)
+                return !isolatedRead(part)
             }
 
             at = receiver
@@ -816,21 +830,7 @@ extension FunctionLowering {
             let cleanups = saved[i]
             var k = cleanups.count - 1
             while k >= 0 {
-                let cleanup = cleanups[k]
-                if case .Deferred(let deferred) = cleanup {
-                    self.statement(deferred)
-                } else if case .Slot(let slot) = cleanup {
-                    if !slot.elementType.isTrivial || referred.contains(slot) {
-                        _ = emit(DestroyAddrInst(slot))
-                    }
-                } else if case .AsyncLetEnd(let slot) = cleanup {
-                    endAsyncLet(slot)
-                } else if case .RegionPop(let slot) = cleanup {
-                    let frameRegion = emit(LoadBorrowInst(slot))
-                    _ = emit(BuiltinInst("region_pop", .unit, [frameRegion]))
-                    _ = emit(EndBorrowInst(frameRegion))
-                }
-
+                runCleanup(cleanups[k])
                 k -= 1
             }
 
@@ -838,6 +838,23 @@ extension FunctionLowering {
         }
 
         scopes = saved
+    }
+
+    /// Runs one cleanup, its scope and those inside it closed already.
+    fn runCleanup(_ cleanup: ScopeCleanup) {
+        if case .Deferred(let deferred) = cleanup {
+            self.statement(deferred)
+        } else if case .Slot(let slot) = cleanup {
+            if !slot.elementType.isTrivial || referred.contains(slot) {
+                _ = emit(DestroyAddrInst(slot))
+            }
+        } else if case .AsyncLetEnd(let slot) = cleanup {
+            endAsyncLet(slot)
+        } else if case .RegionPop(let slot) = cleanup {
+            let frameRegion = emit(LoadBorrowInst(slot))
+            _ = emit(BuiltinInst("region_pop", .unit, [frameRegion]))
+            _ = emit(EndBorrowInst(frameRegion))
+        }
     }
 
     /// A use of a region lent to a block's frame: an error, since what it
@@ -912,6 +929,11 @@ extension FunctionLowering {
 
         // A return from inside an expression leaves its temporaries behind.
         destroyTemporaries(0)
+        if slotsEnded >= FunctionLowering.endsWrittenOut && generatorState == none && bridged == none && (function.type.result == .unit ? value == none : value.map({ !($0 is UnitValue) && ($0.type.isTrivial || isOwned($0)) }) ?? false) {
+            leave(0, returnTarget(), value)
+            return
+        }
+
         runDefers(0)
 
         // A generator's ends: no more elements.
@@ -919,15 +941,7 @@ extension FunctionLowering {
             value = noMoreElements()
         }
 
-        if returnBlock == none {
-            let made = function.addBlock()
-            returnBlock = made
-            if function.type.result != .unit {
-                _ = made.addArgument(function.type.result)
-            }
-        }
-
-        let target = returnBlock!
+        let target = returnTarget()
         if function.type.result == .unit {
             // 'set => field = newValue': what a function giving nothing is
             // handed to return is dropped.
@@ -947,6 +961,21 @@ extension FunctionLowering {
         }
     }
 
+    /// The block every 'return' goes to, made by the first.
+    fn returnTarget() -> SilBlock {
+        if let made = returnBlock {
+            return made
+        }
+
+        let made = function.addBlock()
+        returnBlock = made
+        if function.type.result != .unit {
+            _ = made.addArgument(function.type.result)
+        }
+
+        return made
+    }
+
     /// Sends an error to the innermost handler, running the defers on the
     /// way.
     fn routeError(_ error: SilValue, _ at: SyntaxNode) {
@@ -957,8 +986,7 @@ extension FunctionLowering {
         var routed = error
         if writeErrorOut(&routed), let written = functionHandler(routed.type, at) {
             destroyTemporaries(written.temporaries)
-            runDefers(written.scopes)
-            branch(written.block, routed)
+            leave(written.scopes, written.block, routed)
             return
         }
 
@@ -978,8 +1006,7 @@ extension FunctionLowering {
         }
 
         destroyTemporaries(target.temporaries)
-        runDefers(target.scopes)
-        branch(target.block, converted)
+        leave(target.scopes, target.block, converted)
     }
 
     /// An owned error as the type a handler takes: into a union, into or

@@ -1,0 +1,235 @@
+module RevocationListTests
+
+// Revocation lists made here (Sable.Crypto.X509): read back, asked about
+// certificates, verified by OpenSSL; and lists of a part of an issuer's
+// certificates. Run with tools/stdlib-coverage.sh Sable.Crypto.X509.
+
+import X509Support
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Math
+import Sable.Process
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let made: UtcDateTime = UtcDateTime.of(year: 2026, month: 6, day: 1, hour: 0, minute: 0, second: 0)!
+
+struct Issuer {
+    let certificate: Certificate
+    let key: PrivateKey
+
+    init(_ key: PrivateKey = EcdsaPrivateKey<P256>.generate().anyKey, usage: KeyUsage = [.KeyCertSign, .CrlSign]) {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true)
+        builder.notBefore = made.adding(.days(-30))
+        builder.notAfter = made.adding(.days(300))
+        builder.keyUsage = usage
+        self.key = key
+        certificate = try! builder.selfSigned(with: key)
+    }
+
+    fn issued(_ serial: U8[], points: CrlDistributionPoint[] = [], isAuthority: Bool = false) -> Certificate {
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: Hex.encode(serial)), isAuthority: isAuthority)
+        builder.notBefore = made.adding(.days(-1))
+        builder.notAfter = made.adding(.days(90))
+        builder.serialNumber = serial
+        builder.crlDistributionPoints = points
+        return try! builder.issued(to: Ed25519PrivateKey.generate().publicKey.anyKey, by: certificate, signingKey: key)
+    }
+
+    fn list(_ change: (inout CertificateRevocationListBuilder) -> ()) throws(CertificateError) -> CertificateRevocationList {
+        var builder = CertificateRevocationListBuilder(number: 7)
+        builder.thisUpdate = made
+        builder.nextUpdate = made.adding(.days(7))
+        change(&builder)
+        return try builder.issued(by: certificate, signingKey: key)
+    }
+}
+
+fn verified(_ certificate: Certificate, _ issuer: Issuer, _ lists: CertificateRevocationList[], at time: UtcDateTime = made.adding(.hours(1)), profile: CertificateProfile = .Rfc5280) throws(CertificateError) {
+    var verifier = CertificateVerifier(roots: TrustStore([issuer.certificate]))
+    verifier.profile = profile
+    verifier.revocationLists = lists
+    _ = try verifier.verify(certificate, purpose: none, at: time)
+}
+
+@test
+fn aListSaysWhatWasPutInIt() throws {
+    let issuer = Issuer()
+    // A number whose first bit is 1 is an INTEGER of a zero more.
+    let (one, two, three) = (issuer.issued([0x91, 2]), issuer.issued([3]), issuer.issued([4]))
+    let list = try issuer.list { (b: inout CertificateRevocationListBuilder) in
+        b.revoke(one, reason: .KeyCompromise, at: made)
+        b.revoke(two, reason: .Unspecified, at: made)
+        b.revoked.append(RevokedCertificate(serialNumber: [9], date: made, reason: .CertificateHold, invalidityDate: made.adding(.days(-3))))
+    }
+
+    expect(try list.number == BigInt(7) && list.issuer == issuer.certificate.subject && list.isSigned(by: issuer.certificate.publicKey()))
+    expect(list.thisUpdate == made && list.nextUpdate == made.adding(.days(7)))
+    expect(list.entry(for: one) == RevokedCertificate(serialNumber: one.serialNumber, date: made, reason: .KeyCompromise))
+    expect(list.entry(for: two)!.reason == none && list.entry(for: three) == none)
+    expect(list.revoked[2].invalidityDate == made.adding(.days(-3)) && list.revoked[2].reason == .CertificateHold)
+    expect(try CertificateRevocationList.parse(pem: list.pem).der == list.der)
+    expect(list.covers(one) && !list.covers(try Certificate.parse(pem: leafPem)))
+    expectThrows(CertificateError.Revoked(subject: "CN=9102")) { try verified(one, issuer, [list]) }
+    try verified(three, issuer, [list])
+    // In its time alone.
+    expectThrows { try verified(three, issuer, [list], at: made.adding(.seconds(-1))) }
+    try verified(three, issuer, [list], at: made.adding(.days(7)))
+    expectThrows { try verified(three, issuer, [list], at: made.adding(.days(7)).adding(.seconds(1))) }
+}
+
+@test(arguments: [RevocationReason.KeyCompromise, .AuthorityCompromise, .AffiliationChanged, .Superseded, .CessationOfOperation, .CertificateHold, .PrivilegeWithdrawn, .AttributeAuthorityCompromise])
+fn everyReasonIsWrittenAndRead(_ reason: RevocationReason) throws {
+    let issuer = Issuer(Ed25519PrivateKey.generate().anyKey)
+    let certificate = issuer.issued([5])
+    let list = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoke(certificate, reason: reason) }
+    expect(list.entry(for: certificate)!.reason == reason)
+}
+
+@test
+fn theNextListFollows() throws {
+    let issuer = Issuer()
+    let (one, two) = (issuer.issued([1]), issuer.issued([2]))
+    let first = try issuer.list { (b: inout CertificateRevocationListBuilder) in
+        b.number = BigInt(1) << 100
+        b.issuingDistributionPoint = IssuingDistributionPoint(names: [], scope: .UserCertificates)
+        b.revoke(one, reason: .CertificateHold)
+        b.revoke(two)
+        b.revoke(two, reason: .Superseded)
+    }
+
+    expect(first.revoked.count == 2 && first.entry(for: two)!.reason == .Superseded)
+    var builder = CertificateRevocationListBuilder(after: first)
+    builder.restore(one)
+    let second = try builder.issued(by: issuer.certificate, signingKey: issuer.key)
+    expect(second.number == first.number! + BigInt(1) && second.revoked == [first.revoked[1]])
+    expect(second.issuingDistributionPoint == first.issuingDistributionPoint && second.issuingDistributionPoint != none)
+}
+
+@test
+fn whatIsNoListIsNotMade() throws {
+    let issuer = Issuer()
+    let certificate = issuer.issued([1])
+    expectThrows(CertificateError.Invalid(reason: "the key to sign with is not that of CN=Root")) {
+        _ = try CertificateRevocationListBuilder(number: 1).issued(by: issuer.certificate, signingKey: Ed25519PrivateKey.generate().anyKey)
+    }
+
+    expectThrows(CertificateError.NotForPurpose(reason: "the key of CN=Root is not for signing revocation lists")) { _ = try Issuer(usage: .KeyCertSign).list { (_) in } }
+    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.number = BigInt(-1) } }
+    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.number = BigInt(1) << 160 } }
+    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.nextUpdate = b.thisUpdate } }
+    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoke(certificate, reason: .RemoveFromList) } }
+    // An entry of no number, and one twice.
+    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoked = [RevokedCertificate(serialNumber: [], date: made)] } }
+    let entry = RevokedCertificate(serialNumber: [1], date: made)
+    expectThrows { _ = try issuer.list { (b: inout CertificateRevocationListBuilder) in b.revoked = [entry, entry] } }
+}
+
+// A list of a part of the certificates is asked about those alone.
+@test
+fn aListOfAPointIsOfItsOwnCertificates() throws {
+    let issuer = Issuer()
+    let uri = "http://crl.example/1.crl"
+    let here = issuer.issued([1], points: [CrlDistributionPoint(uri: "http://crl.example/2.crl"), CrlDistributionPoint(uri: uri)])
+    let there = issuer.issued([2], points: [CrlDistributionPoint(uri: "http://crl.example/2.crl")])
+    let nowhere = issuer.issued([3])
+    let authority = issuer.issued([4], isAuthority: true)
+    let others = issuer.issued([5], points: [CrlDistributionPoint(names: [.Uri(uri)], issuer: [.Directory(DistinguishedName(commonName: "Other"))])])
+    fn list(_ point: IssuingDistributionPoint) throws -> CertificateRevocationList {
+        return try issuer.list { (b: inout CertificateRevocationListBuilder) in
+            b.issuingDistributionPoint = point
+            for each in [here, there, nowhere, authority, others] {
+                b.revoke(each)
+            }
+        }
+    }
+
+    fn covered(_ point: IssuingDistributionPoint) throws -> Bool[] {
+        let made = try list(point)
+        expect(made.issuingDistributionPoint == point)
+        return [here, there, nowhere, authority, others].map { made.covers($0) }
+    }
+
+    expect(try covered(IssuingDistributionPoint(uri: uri)) == [true, false, false, false, false])
+    expect(try covered(IssuingDistributionPoint(names: [], scope: .UserCertificates)) == [true, true, true, false, true])
+    expect(try covered(IssuingDistributionPoint(names: [], scope: .AuthorityCertificates)) == [false, false, false, true, false])
+    expect(try covered(IssuingDistributionPoint(names: [], scope: .AttributeCertificates)) == [false, false, false, false, false])
+    expect(try covered(IssuingDistributionPoint(names: [.Directory(issuer.certificate.subject)], reasons: .KeyCompromise)) == [false, false, true, true, false])
+    let own = try list(IssuingDistributionPoint(uri: uri))
+    expectThrows(CertificateError.Revoked(subject: "CN=01")) { try verified(here, issuer, [own]) }
+    try verified(there, issuer, [own])
+}
+
+// Points OpenSSL would write as a list's, read: a relative name, and an
+// indirect list, of what it does not say whose they are.
+@test
+fn othersPointsAreRead() throws {
+    let issuer = Issuer()
+    fn list(_ value: String) throws(CertificateError) -> CertificateRevocationList {
+        return try issuer.list { (b: inout CertificateRevocationListBuilder) in
+            b.extensions = [CertificateExtension(ObjectIdentifier([2, 5, 29, 28]), isCritical: true, value: try! Hex.decode(value))]
+        }
+    }
+
+    let relative = try list("3013A011A10F300D06035504030C065065726861" + "70")
+    expect(relative.issuingDistributionPoint!.relativeName == [NameAttribute(.commonName, "Perhap")])
+    let full = DistinguishedName([NameAttribute(.commonName, "Root"), NameAttribute(.commonName, "Perhap")])
+    expect(relative.covers(issuer.issued([1], points: [CrlDistributionPoint(names: [.Directory(full)])])) && !relative.covers(issuer.issued([1])))
+    let indirect = try list("3003840" + "1FF")
+    expect(indirect.issuingDistributionPoint!.isIndirect && !indirect.covers(issuer.issued([1])))
+    expect(try list("30048302" + "0640").issuingDistributionPoint!.reasons == .KeyCompromise)
+    for value in ["3006" + "8101FF8201FF", "3006" + "8101FF8501FF", "3003" + "810100", "0500", "30048302" + "0740"] {
+        expectThrows { _ = try list(value) }
+    }
+}
+
+@test
+fn opensslVerifiesAList() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let directory = try Temp.directory()
+    let issuer = Issuer(RsaPrivateKey.generate(bits: 2048).anyKey)
+    let certificate = issuer.issued([0x91, 2])
+    let list = try issuer.list { (b: inout CertificateRevocationListBuilder) in
+        b.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://crl.example/1.crl", scope: .UserCertificates, reasons: [.KeyCompromise, .Superseded])
+        b.revoked = [RevokedCertificate(serialNumber: certificate.serialNumber, date: made, reason: .KeyCompromise, invalidityDate: made.adding(.days(-3)))]
+    }
+
+    let (roots, file) = ("\(directory.path)/root.pem", "\(directory.path)/list.pem")
+    try File.write(roots, issuer.certificate.pem)
+    try File.write(file, list.pem)
+    let shown = try Process.run("openssl", ["crl", "-in", file, "-CAfile", roots, "-noout", "-text", "-verify"])
+    let text = shown.output + shown.errors
+    expect(shown.succeeded && text.contains("verify OK"), "\(text)")
+    for part in ["Serial Number: 9102", "Key Compromise", "Invalidity Date", "May 29 00:00:00 2026 GMT", "URI:http://crl.example/1.crl", "Only User Certificates", "Superseded", "X509v3 CRL Number"] {
+        expect(text.contains(part), "\(part) in \(text)")
+    }
+}
+
+// A list cut short or with bytes of it changed is read or refused, and never
+// traps.
+@test
+fn damagedListsAreReadOrRefused() throws {
+    let issuer = Issuer()
+    let whole = try issuer.list { (b: inout CertificateRevocationListBuilder) in
+        b.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://a", reasons: .KeyCompromise)
+        b.revoked = [RevokedCertificate(serialNumber: [1], date: made, reason: .KeyCompromise, invalidityDate: made)]
+    }.der
+
+    for count in 0..<whole.count {
+        expectThrows { _ = try CertificateRevocationList.parse(der: whole[..<count]) }
+    }
+
+    let certificate = issuer.issued([1])
+    forAll(Gen.number(in: 0...whole.count - 1), Gen.number(in: 1...255), cases: 1500) { at, change in
+        var bytes = whole
+        bytes[at] ^= U8(change)
+        if let list = try? CertificateRevocationList.parse(der: bytes) {
+            expect(!list.isSigned(by: issuer.key.publicKey))
+            _ = list.covers(certificate)
+        }
+    }
+}

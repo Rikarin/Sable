@@ -1,0 +1,113 @@
+module Compiler.SIL
+
+import Compiler.Symbols
+import Sable.Collections
+
+// A way out of a function's scopes: a 'return', a 'break', an error on its
+// way to its handler. Each ends every local live where it is, so that a
+// function of n calls that may throw, each result kept, would be written
+// n²/2 releases (#1682).
+
+/// Where a way out joins the ways written before it: at the end of a slot,
+/// on the way to a block.
+struct SharedExit: Hashable {
+    let target: SilBlock
+    let slot: AllocStackInst
+
+    operator == (lhs: SharedExit, rhs: SharedExit) -> Bool => lhs.target === rhs.target && lhs.slot === rhs.slot
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(target)
+        hasher.combine(slot)
+    }
+}
+
+extension FunctionLowering {
+    /// Leaves every scope deeper than 'depth' for 'target', which is given
+    /// 'value' where it takes one: the scopes' cleanups run (runDefers), and
+    /// the block branched to. In a function that has written many, a way out
+    /// writes only the cleanups none before it wrote for the same target,
+    /// and joins the rest.
+    fn leave(_ depth: Int, _ target: SilBlock, _ value: SilValue? = none) {
+        let sent = value.map { [$0] } ?? []
+        if slotsEnded < FunctionLowering.endsWrittenOut {
+            for scope in scopes.dropFirst(depth) {
+                for cleanup in scope {
+                    if case .Slot(let slot) = cleanup, !slot.elementType.isTrivial {
+                        slotsEnded += 1
+                    }
+                }
+            }
+
+            runDefers(depth)
+            branch(target, sent)
+            return
+        }
+
+        // A reference taken since has a slot ended that was not: a trivial
+        // one's end is written, for root checking, only then.
+        if referred.count != sharedReferred {
+            sharedExits.removeAll()
+            sharedReferred = referred.count
+        }
+
+        // From the innermost, those no way to the target has yet. What is
+        // outside a slot's own is the same for as long as it is there, so
+        // the block that ends it goes on to all of them.
+        let saved = scopes
+        var missing: (scope: Int, cleanup: ScopeCleanup)[] = []
+        var next = target
+        var i = saved.count - 1
+        while i >= depth && next === target {
+            var k = saved[i].count - 1
+            while k >= 0 {
+                if case .Slot(let slot) = saved[i][k] {
+                    if let written = sharedExits[SharedExit(target: target, slot: slot)] {
+                        next = written
+                        break
+                    }
+
+                    if slot.elementType.isTrivial && !referred.contains(slot) {
+                        k -= 1
+                        continue
+                    }
+                }
+
+                missing.append((scope: i, cleanup: saved[i][k]))
+                k -= 1
+            }
+
+            i -= 1
+        }
+
+        // The outermost first, each a block that goes on to the last made.
+        if current == none {
+            current = function.addBlock()
+        }
+
+        let from = current
+        while let (scope, cleanup) = missing.popLast() {
+            let block = function.addBlock()
+            let passed = target.arguments.map { argument in
+                block.addArgument(argument.type, guaranteed: argument.isGuaranteed) as SilValue
+            }
+
+            current = block
+            scopes.removeLast(scopes.count - scope)
+            runCleanup(cleanup)
+            scopes = saved
+            if current != none {
+                branch(next, passed)
+            }
+
+            if case .Slot(let slot) = cleanup {
+                sharedExits[SharedExit(target: target, slot: slot)] = block
+            }
+
+            next = block
+        }
+
+        current = from
+        branch(next, sent)
+    }
+}

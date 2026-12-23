@@ -6,6 +6,7 @@ module UnitOfWorkTests
 
 import Sable.Concurrency
 import Sable.Testing
+import Sable.Time
 import Sable.Transactions
 
 import TransactionSupport
@@ -80,4 +81,101 @@ fn discardedChangesAreNeverMade() async throws {
     assertEqual(unit.pendingCount, 0)
     try await unit.commit()
     assertEqual(journal.text, "")
+}
+
+// Three changes, the second of which does what it is given as it is made.
+fn threeChanges(_ journal: Journal, meanwhile: @escaping @Sendable async () -> Void) -> UnitOfWork {
+    let unit = UnitOfWork()
+    unit.register({ journal.add("+1") }, undo: { journal.add("-1") })
+    unit.register({
+        await meanwhile()
+        journal.add("+2")
+    }, undo: { journal.add("-2") })
+
+    unit.register({ journal.add("+3") }, undo: { journal.add("-3") })
+    return unit
+}
+
+// Rolled back while its changes are being made, a unit undoes the one that
+// was being made as it comes back, and makes no more (#1471).
+@test
+fn aTimeoutWhileAChangeIsMadeUndoesItAndMakesNoMore() async {
+    let journal = Journal()
+    let clock = TestClock()
+    let unit = threeChanges(journal, meanwhile: { await clock.advance(by: .seconds(11)) })
+    let thrown = await expectThrows(TransactionError.self) {
+        try await Transaction.scope(timeout: .seconds(10), clock: clock) { try await unit.commit() }
+    }
+
+    assertEqual(thrown?.description(), "the transaction was rolled back: timed out after 10s")
+    assertEqual(journal.text, "+1 -1 +2 -2")
+}
+
+@test
+fn aRollbackFromAnotherTaskWhileAChangeIsMadeUndoesItAndMakesNoMore() async {
+    let journal = Journal()
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let unit = threeChanges(journal, meanwhile: {
+        reached.succeed(true)
+        _ = await gate.value()
+    })
+
+    let transaction = Transaction()
+    let making = Task.spawn {
+        await expectThrows(TransactionError.self) { try await transaction.run { try await unit.commit() } }
+    }
+
+    _ = await reached.value()
+    await transaction.rollback(cause: Failure("enough"))
+    gate.succeed(true)
+    assertEqual((await making.value)?.description(), "the transaction was rolled back: enough")
+    assertEqual(journal.text, "+1 -1 +2 -2")
+}
+
+// Told so before the unit is: the change made is the last, and undone with
+// the rest.
+@test
+fn aRollbackStillGoingOnStopsTheChanges() async {
+    let journal = Journal()
+    let reached = Promise<Bool, Never>()
+    let gate = Promise<Bool, Never>()
+    let transaction = Transaction()
+    try! transaction.enlist(Held(reached, gate))
+    let rolling = Atomic(false)
+    let unit = threeChanges(journal, meanwhile: {
+        Task.detached { await transaction.rollback() }
+        _ = await reached.value()
+        rolling.store(true)
+    })
+
+    let thrown = await expectThrows(TransactionError.self) { try await transaction.run { try await unit.commit() } }
+    expect(thrown != none && rolling.load())
+    assertEqual(journal.text, "+1 +2")
+    gate.succeed(true)
+    await Task.settle()
+    assertEqual(journal.text, "+1 +2 -2 -1")
+}
+
+// A resource whose rollback waits at a gate.
+@immutable
+final class Held: TransactionResource {
+    let reached: Promise<Bool, Never>
+    let gate: Promise<Bool, Never>
+
+    init(_ reached: Promise<Bool, Never>, _ gate: Promise<Bool, Never>) {
+        self.reached = reached
+        self.gate = gate
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        return .Prepared
+    }
+
+    fn commit() async { }
+
+    fn rollback() async {
+        reached.succeed(true)
+        _ = await gate.value()
+    }
 }

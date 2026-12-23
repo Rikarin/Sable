@@ -60,14 +60,27 @@ public final class DataTransaction {
     /// Its savepoints, the first marked first.
     public var savepoints: String[] => marks
 
-    /// Commits what was done in it. It ends whether the commit succeeds or
-    /// throws: a commit that throws has rolled it back.
+    /// Commits what was done in it. It ends whether the database commits or
+    /// throws: after a commit that throws it is rolled back, as a database
+    /// may leave it open (SQLite's, where another connection is at the
+    /// file), and where that throws too the connection is broken. A commit
+    /// lost with its connection, or cancelled, may have been made all the
+    /// same. While rows are being read, or in a task cancelled before, it
+    /// throws without asking the database, and the transaction is still
+    /// open.
     public fn commit() async throws {
         try open()
         try await connection.ready(enlisting: false)
-        finish()
         let link = connection.link
-        try await connection.call(cancellable: true) { try await link.commit() }
+        do {
+            try await connection.call(cancellable: true) { try await link.commit() }
+        } catch {
+            await connection.clearTransaction()
+            finish()
+            throw error
+        }
+
+        finish()
     }
 
     /// Rolls back what was done in it. It runs, and ends it, even in a
@@ -83,7 +96,7 @@ public final class DataTransaction {
         finish()
         let link = connection.link
         do {
-            try await link.rollback()
+            try await withTaskCancellationShield { try await link.rollback() }
         } catch {
             connection.broken = true
             throw error
@@ -169,9 +182,12 @@ public final class DataTransaction {
 
         do {
             await connection.settle()
-            try await link.rollback(toSavepoint: name)
-            try await link.release(savepoint: name)
-            if let i = marks.firstIndex(of: name) {
+            try await withTaskCancellationShield {
+                try await link.rollback(toSavepoint: name)
+                try await link.release(savepoint: name)
+            }
+
+            if let i = marks.lastIndex(of: name) {
                 marks.removeLast(marks.count - i)
             }
         } catch {
@@ -192,15 +208,16 @@ public final class DataTransaction {
     }
 
     // Phase two, or a single phase's commit, for an ambient transaction:
-    // it cannot throw, so a failure leaves the connection broken.
+    // it cannot throw, so a failure leaves the connection broken. It is
+    // decided, so a cancellation does not stop it.
     fn commitEnlisted() async {
         let link = connection.link
         do {
             if let id = preparedId {
                 preparedId = none
-                try await link.commitPrepared(id)
+                try await withTaskCancellationShield { try await link.commitPrepared(id) }
             } else if !ended {
-                try await commit()
+                try await withTaskCancellationShield { try await commit() }
             }
         } catch {
             connection.broken = true
@@ -213,7 +230,7 @@ public final class DataTransaction {
         if let id = preparedId {
             preparedId = none
             do {
-                try await link.rollbackPrepared(id)
+                try await withTaskCancellationShield { try await link.rollbackPrepared(id) }
             } catch {
                 connection.broken = true
             }
@@ -244,8 +261,10 @@ public final class DataTransaction {
         connection.ended(serial)
     }
 
+    // The most recent savepoint of the name, as SQL resolves a name used
+    // again (SQLite's, PostgreSQL's and the standard's SAVEPOINT).
     fn place(of name: String) throws -> Int {
-        if let i = marks.firstIndex(of: name) {
+        if let i = marks.lastIndex(of: name) {
             return i
         }
 

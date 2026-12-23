@@ -4,6 +4,7 @@ import Sable.IO
 import Sable.Serialize
 import Sable.Serialize.Csv
 import Sable.Testing
+import Sable.Text
 
 @derive(Serializable, Equatable, Debug)
 enum Size {
@@ -450,6 +451,77 @@ fn errorsInPiecesAreWhereTheyAreInTheWhole() {
     expect(reasons == ["line 3, column 1: a quoted field is not closed", "line 3, column 1: a quoted field is not closed", "line 3, column 1: a quoted field is not closed"])
 }
 
+// Text after a byte order mark, and the first field of each record.
+let marked: (String, String[])[] = [
+    ("id,n\n1,2\n", ["id", "1"]),
+    ("\"i,d\",n\n1,2\n", ["i,d", "1"]),
+    ("\n# a comment\n\"i\"\"d\",n\n", ["i\"d"]),
+    // One of them alone is a mark.
+    ("\u{FEFF}id,n\n\u{FEFF}1,2\n", ["\u{FEFF}id", "\u{FEFF}1"]),
+    ("", []),
+]
+
+@test
+fn aNumberPastAnF64IsNotOneOfTheReaders() throws {
+    let long = "1" + "0".repeated(309)
+    for text in ["1e400", "-1e400", long, "-\(long).5", "\"1e400\""] {
+        var reader = CsvReader("7," + text, dialect: noHeader)
+        require(try reader.next())
+        let error = expectThrows(CsvError.self) { _ = try reader.float(1) }
+        expect(error?.description().hasSuffix("the number is out of range") == true, "\(text)")
+    }
+
+    var reader = CsvReader("inf,-inf,1e-400,\(F64.greatestFiniteMagnitude)", dialect: noHeader)
+    require(try reader.next())
+    expect(try reader.float(0) == F64.infinity && try reader.float(1) == -F64.infinity)
+    expect(try reader.float(2) == 0.0 && try reader.float(3) == F64.greatestFiniteMagnitude)
+}
+
+// The mark a file begins with is in no field, whole or in pieces (#1452).
+@test(arguments: marked)
+fn aByteOrderMarkIsPassedOver(_ text: String, _ firsts: String[]) throws {
+    let dialect = CsvDialect(hasHeader: false, comment: 0x23)
+    let whole = "\u{FEFF}" + text
+    expect(try Csv.parse(whole, dialect: dialect).map((record) => record[0]) == firsts)
+    var reader = CsvReader(bytes: whole.utf8Bytes(), dialect: dialect)
+    var read: String[] = []
+    while try reader.next() {
+        read.append(reader.field(0))
+    }
+
+    expect(read == firsts && reader.isAtEnd)
+    for size in 1...5 {
+        expect(try readInPieces(whole, size, dialect).map((record) => record[0]) == firsts, "\(size) at a time")
+        var source = MemoryStream(whole.utf8Bytes())
+        var streaming = CsvReader.streaming(dialect: dialect)
+        read = []
+        while try streaming.next(from: &source, upTo: size) {
+            read.append(streaming.field(0))
+        }
+
+        expect(read == firsts, "\(size) at a time from a stream")
+    }
+}
+
+@test
+fn aColumnAfterAByteOrderMarkIsFoundByName() throws {
+    var reader = CsvReader("\u{FEFF}id,n\n1,2\nx,3\n")
+    require(try reader.next())
+    expect(reader.field(named: "id") == "1")
+    expect(reader.position.offset == 5 && reader.position.line == 2 && reader.position.column == 1)
+}
+
+// What begins as a mark does and is none is as any other bytes.
+@test
+fn aPartOfAByteOrderMarkIsNoMark() throws {
+    expect(try readInPieces("\u{FEFE}a,b\n", 1) == [["\u{FEFE}a", "b"]])
+    var reader = CsvReader.streaming(dialect: noHeader)
+    reader.append([0xEF, 0xBB])
+    expect(try !reader.next())
+    reader.finish()
+    expectThrows { _ = try reader.next() }
+}
+
 @test
 fn aReaderReadsFromAStream() throws {
     var bytes: U8[] = []
@@ -545,8 +617,33 @@ fn aWriterFlushesToAStream() throws {
     expect(sink.bytes == [0x61, 0x2C, 0x62, 0x0A, 0x63, 0x0A])
 }
 
+// A record goes on in what is written after a flush, wherever in it that
+// falls (#1453).
+@test(arguments: [["abc"], [""], ["", ""], ["", "b"], ["a", ""], ["a", "b", "c"]])
+fn aRecordIsTheSameFlushedAfterAnyField(_ record: String[]) throws {
+    var whole = CsvWriter()
+    whole.writeRecord(record)
+    whole.writeRecord([""])
+    for flushes in 1..<(1 << record.count) {
+        var writer = CsvWriter()
+        var sink = MemoryStream()
+        for i in 0..<record.count {
+            writer.writeField(record[i])
+            if ((flushes >> i) & 1) == 1 {
+                try writer.flush(to: &sink)
+                try writer.flush(to: &sink)
+            }
+        }
+
+        writer.endRecord()
+        writer.writeRecord([""])
+        try writer.flush(to: &sink)
+        expect(sink.bytes == whole.bytes, "\(flushes)")
+    }
+}
+
 // Records of fields made of what CSV must quote, and what it need not.
-let anyRecords: Gen<String[][]> = Gen((choices) => {
+fn anyRecords() -> Gen<String[][]> => Gen((choices) => {
     let pieces = ["a", "b", ",", "\"", "\n", "\r", "\r\n", " ", "é", "#", "\\", "\t"]
     var records: String[][] = []
     let width = 1 + choices.below(4)
@@ -570,7 +667,7 @@ let anyRecords: Gen<String[][]> = Gen((choices) => {
 @test
 fn whatIsWrittenReadsBackAsItWas() {
     let dialects = [CsvDialect(hasHeader: false), CsvDialect(escape: 0x5C, hasHeader: false), CsvDialect(hasHeader: false, trim: true, comment: 0x23)]
-    forAll(anyRecords) { records in
+    forAll(anyRecords()) { records in
         for dialect in dialects {
             let written = Csv.write(records, dialect: dialect)
             expect(try Csv.parse(written, dialect: dialect) == records)

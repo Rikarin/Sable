@@ -172,7 +172,7 @@ struct DocExamples {
         var block: BlockSyntax? = none
         if generators.contains(where: { text.contains("@\($0)") }) {
             for node in unit.node.descendantNodes() {
-                if let function = FunctionDeclarationSyntax.cast(node), function.identifier.text == name, let body = function.body {
+                if let function = FunctionDeclarationSyntax.cast(node), function.identifier.name == name, let body = function.body {
                     block = body
                     break
                 }
@@ -364,10 +364,10 @@ struct DocExamples {
         return text.toArray()[index]
     }
 
-    static var declaredName: Regex => try! Regex(#"\b(fn|struct|class|union|enum|protocol|actor|extension|var|let|const|init|operator)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)"#)
+    static let declaredName: Regex = try! Regex(#"\b(fn|struct|class|union|enum|protocol|actor|extension|var|let|const|init|operator)\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)"#)
 
     /// An example that awaits runs as an async test.
-    static var awaits: Regex => try! Regex(#"\bawait\b"#)
+    static let awaits: Regex = try! Regex(#"\bawait\b"#)
 }
 
 extension DocExamples {
@@ -375,9 +375,10 @@ extension DocExamples {
     /// generators write for the declarations its doc examples lift out
     /// (#1210), as a test file's are generated for: those of the member and
     /// of its dependencies and dev-dependencies, and the library's its
-    /// examples import. A package generator is the package's, run over its
-    /// files: what one writes here is left out. None, said, when a
-    /// generator reported an error.
+    /// examples import. Each runs once for each such declaration, and is
+    /// kept as a build's runs are. A package generator is the package's,
+    /// has run over its files, and is not run again (#1408). None, said,
+    /// when a generator reported an error.
     static fn withGenerated(_ graph: PackageGraph, _ memberName: String, _ program: SourceFile[], _ documented: Set<String>) -> SourceFile[]? {
         var lifted: SourceFile[] = []
         for example in DocExamples.extract(program.filter { documented.contains($0.path) }) {
@@ -413,7 +414,18 @@ extension DocExamples {
         visible.append(contentsOf: LibraryGenerators.visibleTo(lifted))
         var input = GenerationInput(memberName, visible, lifted)
         input.references = program
+        input.declarationsOnly = true
+        input.stepLimit = member.pkg.manifest.generatorStepLimit ?? SourceGenerators.stepLimit
+        input.keep = true
+        let ranBefore = SourceGenerators.ran.load()
+        let reusedBefore = SourceGenerators.reused.load()
         let result = SourceGenerators.run(input)
+        let ran = SourceGenerators.ran.load() - ranBefore
+        let reused = SourceGenerators.reused.load() - reusedBefore
+        if GlobalOptions.current.verbosity == .Verbose && ran + reused > 0 {
+            Lines.error("  Generators for the doc examples: \(ran) run(s) made, \(reused) kept")
+        }
+
         PackageBuilder.report(LibraryGenerators.formatted(result.diagnostics, .Warning))
         let errors = LibraryGenerators.formatted(result.diagnostics, .Error)
         if !errors.isEmpty {
@@ -423,10 +435,7 @@ extension DocExamples {
 
         var expanded = program
         for file in result.files {
-            let byPackage = visible.contains(where: { $0.generators.contains(where: { $0.name == file.generator && $0.kind == .Package }) })
-            if !byPackage {
-                expanded.append(SourceFile(LibraryGenerators.nameOf(file), .parse(file.text, file.origin.options)))
-            }
+            expanded.append(SourceFile(LibraryGenerators.nameOf(file), .parse(file.text, file.origin.options)))
         }
 
         return expanded

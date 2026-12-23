@@ -65,48 +65,110 @@ struct TargetCommand {
         return parsed.sysrootHome
     }
 
-    /// A sysroot as an object (#1176): '{"type":"target","triple":...,
-    /// "release":...,"state":...,"directory":...}', the release null for
-    /// one that is no pinned one's, the directory null where there is none.
-    static fn say(_ triple: String, _ release: String?, _ state: String, _ directory: String?) {
+    /// A target as an object (#1176, #1337): '{"type":"target","triple":...,
+    /// "release":...,"state":...,"directory":...,"host":...,"buildable":...,
+    /// "missing":[{"name":...,"message":...}]}'. The release is null for one
+    /// whose sysroot Sable does not make, the directory null where there is
+    /// none. docs/05 §5.1, "JSON messages".
+    static fn message(_ listed: ListedTarget) -> String {
         let json = JsonLine()
         json.string("type", "target")
-        json.string("triple", triple)
-        PackageOperations.optional(json, "release", release)
-        json.string("state", state)
-        PackageOperations.optional(json, "directory", directory)
-        Lines.out(json.build())
+        json.string("triple", listed.triple)
+        PackageOperations.optional(json, "release", listed.release)
+        json.string("state", listed.state)
+        PackageOperations.optional(json, "directory", listed.directory)
+        json.boolean("host", listed.isHost)
+        json.boolean("buildable", listed.missing.isEmpty)
+        let missing = listed.missing.map { need in
+            let object = JsonLine()
+            object.string("name", need.name)
+            object.string("message", need.message)
+            return object.build()
+        }
+
+        json.raw("missing", "[\(missing.joined(separator: ","))]")
+        return json.build()
     }
 
-    static fn list() -> Int {
-        let root = Path.join(NativeBuild.sableHome, "sysroots")
-        for pin in Sysroots.pinned {
-            let directory = (try? TargetCommand.home(pin.triple)) ?? ""
-            var state = "not installed"
-            if Directory.exists(directory) {
-                state = Sysroots.stampOf(directory) == pin.stamp ? "installed" : "another sysroot"
-            }
+    /// 'x86_64-unknown-linux-gnu   ready    Ubuntu 22.04 …  installed  <dir>',
+    /// or what is missing, a line each.
+    static fn line(_ listed: ListedTarget, _ width: Int) -> String {
+        var said = [listed.triple.paddedEnd(toWidth: width), listed.missing.isEmpty ? "ready" : "not ready"]
+        if listed.isHost {
+            said.append("this machine")
+        }
 
-            if GlobalOptions.current.messageFormat == "json" {
-                TargetCommand.say(pin.triple, pin.release, state, Directory.exists(directory) ? directory : none)
-            } else {
-                Lines.out("\(pin.triple)  \(pin.release)  \(state)\(Directory.exists(directory) ? "  \(directory)" : "")")
+        if let release = listed.release {
+            said.append(release)
+        }
+
+        if listed.release != none || listed.directory != none {
+            said.append(listed.state)
+        }
+
+        if let directory = listed.directory {
+            said.append(directory)
+        }
+
+        var line = said.joined(separator: "  ")
+        for need in listed.missing {
+            line += "\(Platform.newline)    needs \(need.message)"
+        }
+
+        return line
+    }
+
+    /// Every target '--target' takes, then those of the sysroots under
+    /// '$SABLE_HOME/sysroots' that another triple names.
+    static fn listed() -> ListedTarget[] {
+        let tools = TargetTools.here
+        var triples = NativeTarget.known
+        for directory in Toolchains.subdirectories(Path.join(NativeBuild.sableHome, "sysroots")) {
+            let triple = Path.fileName(directory)
+            if !triples.contains(triple) && !triple.contains(".tmp-") {
+                triples.append(triple)
             }
         }
 
-        if Directory.exists(root) {
-            for directory in Toolchains.subdirectories(root) {
-                let triple = Path.fileName(directory)
-                if Sysroots.find(triple) == none && !triple.contains(".tmp-") {
-                    if GlobalOptions.current.messageFormat == "json" {
-                        TargetCommand.say(triple, none, "provided", directory)
-                    } else {
-                        Lines.out("\(triple)  \(directory)")
-                    }
-                }
-            }
+        return triples.map { TargetCommand.describe($0, tools) }
+    }
+
+    static fn describe(_ triple: String, _ tools: TargetTools) -> ListedTarget {
+        let (parsed, error) = NativeTarget.parse(triple)
+        guard let target = parsed else {
+            return ListedTarget(triple: triple, release: none, state: "provided", directory: Path.join(Path.join(NativeBuild.sableHome, "sysroots"), triple), isHost: false, missing: [TargetNeed("target", error ?? "")])
+        }
+
+        let pin = Sysroots.find(triple)
+        let own = Directory.exists(target.sysrootHome)
+        let found = own ? target.sysrootHome : target.isThisMachine ? none : target.findSysroot()
+        var state = found == none ? "not installed" : own ? "provided" : "found"
+        if let made = pin, own {
+            state = Sysroots.stampOf(target.sysrootHome) == made.stamp ? "installed" : "another sysroot"
+        }
+
+        return ListedTarget(triple: triple, release: pin?.release, state: state, directory: found, isHost: target.isThisMachine, missing: target.missingHere(tools))
+    }
+
+    static fn list() -> Int {
+        let targets = TargetCommand.listed()
+        let width = targets.map { $0.triple.count }.max() ?? 0
+        for listed in targets {
+            Lines.out(GlobalOptions.current.messageFormat == "json" ? TargetCommand.message(listed) : TargetCommand.line(listed, width))
         }
 
         return 0
     }
+}
+
+/// A target as 'sable target list' says it: 'state' is its sysroot's, one
+/// Sable made ("installed", "another sysroot"), one put in its place
+/// ("provided"), one found elsewhere ("found"), or none ("not installed").
+struct ListedTarget {
+    let triple: String
+    let release: String?
+    let state: String
+    let directory: String?
+    let isHost: Bool
+    let missing: TargetNeed[]
 }

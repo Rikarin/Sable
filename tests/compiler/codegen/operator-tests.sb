@@ -517,3 +517,257 @@ fn main() {
         print("\((each - 2).value) \(less.value)")
     }
 }
+//=== an-assignment-evaluates-its-place-before-the-right-side
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1396: what the place is made of, then the value, in the order written, as
+// a compound assignment does; an index names what it did before the value
+// changed it.
+module Test
+unsafe var log: String[] = []
+fn step<T>(_ name: String, _ value: T) -> T {
+    unsafe { log.append(name) }
+    return value
+}
+fn tell(_ what: String) {
+    unsafe {
+        print("\(what): \(log.joined(separator: " "))")
+        log = []
+    }
+}
+class Box {
+    var items = [1, 2, 3]
+    var n = 0
+    var counts: [String: Int] = [:]
+    var computed: Int {
+        get => n
+        set {
+            unsafe { log.append("set") }
+            n = newValue
+        }
+    }
+    subscript(i: Int) -> Int {
+        get => items[i]
+        set {
+            unsafe { log.append("set") }
+            items[i] = newValue
+        }
+    }
+    deinit { print("gone") }
+}
+struct Grid {
+    var cells = [[1, 2], [3, 4]]
+}
+fn advance(_ i: inout Int) -> Int {
+    i += 1
+    return 10 * i
+}
+@main
+fn main() {
+    var a = [10, 20, 30]
+    a[step("index", 1)] = step("value", 5)
+    tell("a[i] = v")
+    a[step("index", 1)] += step("value", 5)
+    tell("a[i] += v")
+    let box = Box()
+    step("object", box).items[step("index", 1)] = step("value", 5)
+    tell("o.items[i] = v")
+    step("object", box).items[step("index", 1)] += step("value", 5)
+    tell("o.items[i] += v")
+    step("object", box).n = step("value", 5)
+    tell("o.n = v")
+    step("object", box).computed = step("value", 6)
+    tell("o.computed = v")
+    step("object", box)[step("index", 0)] = step("value", 7)
+    tell("o[i] = v")
+    let maybe: Box? = box
+    maybe?.items[step("index", 2)] = step("value", 9)
+    tell("o?.items[i] = v")
+    let missing: Box? = none
+    missing?.items[step("index", 2)] = step("value", 9)
+    tell("none?.items[i] = v")
+    box.counts[step("key", "a")] = step("value", 5)
+    tell("d[k] = v")
+    box.counts[step("key", "a"), default: step("default", 1)] = step("value", 6)
+    tell("d[k, default: d] = v")
+    box.counts[step("key", "b"), default: step("default", 1)] += step("value", 6)
+    tell("d[k, default: d] += v")
+    var grid = Grid()
+    grid.cells[step("row", 1)][step("column", 0)] = step("value", 8)
+    tell("g[r][c] = v")
+
+    var i = 0
+    a[i] = advance(&i)
+    a[i] += advance(&i)
+    var spare = Box()
+    let first = spare
+    spare.n = { () -> Int in
+        spare = Box()
+        return 4
+    }()
+    print("\(a) \(i) \(first.n) \(spare.n) \(grid.cells)")
+    print("\(box.items) \(box.n) \(box.counts["a"] ?? 0) \(box.counts["b"] ?? 0)")
+}
+
+//=== a-prefix-operator-is-inherited
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// From a superclass, of the arguments it is given, and from a protocol's
+// extension, as an infix one is (#1665).
+module Test
+
+class A {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    prefix operator - (a: A) -> Int => -a.n
+    prefix operator ~ (a: A) -> Int => 100 + a.n
+}
+
+class B: A {
+    prefix operator ~ (b: B) -> Int => 200 + b.n
+}
+
+final class C: B { }
+
+class Held<T> {
+    let value: T
+    init(_ value: T) { self.value = value }
+    prefix operator ! (h: Held<T>) -> T => h.value
+}
+
+final class Word: Held<String> { }
+
+protocol Signed { var n: Int { get } }
+extension Signed {
+    prefix operator - (a: Self) -> Int => -a.n
+}
+
+struct P: Signed { let n: Int }
+struct R: Signed {
+    let n: Int
+    prefix operator - (r: R) -> Int => 1000
+}
+
+fn negated<T: Signed>(_ x: T) -> Int => -x
+
+extension<Item> Item[:] where Item: Equatable {
+    prefix operator ~ (xs: Item[:]) -> Int => xs.count
+}
+
+@main
+fn main() {
+    print("\(-A(1)) \(-B(2)) \(-C(3))")
+    print("\(~A(1)) \(~B(2)) \(~C(3))")
+    print(!Word("w"))
+    print("\(-P(n: 4)) \(-R(n: 4)) \(negated(P(n: 5)))")
+    print(~[1, 2, 3])
+}
+
+//=== an-operator-s-and-a-subscript-s-result-hides-its-type
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// S7000, where a function's or a computed property's built (#1698).
+module Test
+
+protocol Shape {
+    fn sides() -> Int
+}
+
+struct Square: Shape {
+    let n: Int
+    fn sides() -> Int => n
+}
+
+struct Row<T: Shape> {
+    let held: T
+    subscript(_ i: Int) -> some Shape => Square(n: held.sides() + i)
+    subscript(back i: Int) -> some Shape {
+        get {
+            return held
+        }
+    }
+    operator + (a: Row<T>, b: Row<T>) -> some Shape => Square(n: a.held.sides() + b.held.sides())
+    prefix operator - (a: Row<T>) -> some Shape => a.held
+}
+
+@main
+fn main() {
+    let row = Row(held: Square(n: 4))
+    print("\(row[3].sides()) \(row[back: 1].sides()) \((row + row).sides()) \((-row).sides())")
+}
+
+//=== a-protocol-s-operator-takes-the-protocol-s-type-parameter
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Or its associated type: S3009, though a method with the same types was
+// found (#1699).
+module Test
+
+protocol M<T> {
+    operator * (a: Self, b: T) -> Int
+    operator + (a: Self, b: Self) -> Self
+    prefix operator - (a: Self) -> T
+}
+protocol Area {
+    associatedtype Unit
+    operator / (a: Self, b: Unit) -> Unit
+}
+struct N: M<Int> { let n: Int
+    operator * (a: N, b: Int) -> Int => a.n * b
+    operator + (a: N, b: N) -> N => N(n: a.n + b.n)
+    prefix operator - (a: N) -> Int => -a.n }
+struct Q: M<String> { let n: Int
+    operator * (a: Q, b: String) -> Int => a.n * b.count
+    operator + (a: Q, b: Q) -> Q => Q(n: a.n + b.n)
+    prefix operator - (a: Q) -> String => "-\(a.n)" }
+struct R: Area { let r: F64
+    operator / (a: R, b: F64) -> F64 => a.r / b }
+fn c<P: M<Int>>(_ p: P) -> Int => p * 3 + (p + p) * 2
+fn d<U, P: M<U>>(_ p: P, _ u: U) -> Int => p * u
+fn e<P: M<String>>(_ p: P) -> String => -p
+fn a<A: Area>(_ x: A, _ u: A.Unit) -> A.Unit => x / u
+fn hidden(_ p: some M<Int>) -> Int => -p
+print("\(c(N(n: 2))) \(d(N(n: 5), 6)) \(d(Q(n: 2), "abc")) \(e(Q(n: 7)))")
+print("\(a(R(r: 9.0), 2.0)) \(hidden(N(n: 8)))")
+
+//=== equality-reaches-optionals-in-tuples-and-arrays
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// S3009, though the parts compare alone (#1699).
+module Test
+
+@derive(Equatable)
+struct P { let n: Int }
+let a: (String?, Int) = ("a", 1)
+let b: (String, Int) = ("a", 1)
+let c: (String, Int) = ("b", 1)
+let z: (String?, Int) = (none, 1)
+print("\(a == b) \(b == a) \(a == c) \(z == b) \(a != c) \(b != a)")
+let x: Int[]?[] = [[1], none]
+let y: Int[][] = [[1], [2]]
+let y1: Int[][] = [[1]]
+let x1: Int[]?[] = [[1]]
+print("\(x == y) \(y == x) \(x1 == y1) \(y1 == x1) \(y1 != x1)")
+let i: Int?[] = [1, 2, 3]
+let j: Int[] = [1, 2, 3]
+print("\(i == j) \(j == i) \(i[0..<3] == j[0..<3]) \(j[0..<2] == i) \(i[1...] == j[1...])")
+let s: (Int, (P?, String[])) = (1, (P(n: 3), ["x"]))
+let t: (Int, (P, String?[])) = (1, (P(n: 3), ["x"]))
+print("\(s == t) \(t == s)")
+let o: (Int?, Int)? = (1, 2)
+let q: (Int, Int) = (1, 2)
+let r: (Int, Int)? = none
+print("\(o == q) \(q == o) \(o == r) \(r == o)")
+let n: (Int??, Bool) = (1, true)
+let m: (Int, Bool) = (1, true)
+print("\(n == m) \(m == n)")
+let e: Int?[] = []
+let f: Int[] = []
+print("\(e == f) \(e == j)")
+let l: Int?[]? = [1, 2, 3]
+print("\(l == j) \(j == l) \(l == f)")
+let mixed: (Int?, Int) = (1, 2)
+let other: (Int, Int?) = (1, 2)
+print("\(mixed == other) \(other == mixed)")
+fn eq<T: Equatable>(_ a: T?[], _ b: T[]) -> Bool => a == b
+print("\(eq(["a"], ["a"])) \(eq([none], ["a"]))")

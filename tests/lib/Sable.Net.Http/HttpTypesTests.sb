@@ -147,6 +147,12 @@ fn aRequestKnowsItsTargetAndAuthority() throws {
     expect(plain.target == "/a/b?c=d" && plain.authority == "[::1]" && !plain.isSecure)
 }
 
+@test(arguments: [("12", 12), ("9223372036854775807", Int.max), ("9223372036854775808", -1), ("-5", -1), ("+5", -1), ("x", -1), ("", -1)])
+fn aContentLengthIsDigitsAlone(_ text: String, _ length: Int) {
+    let response = HttpResponse(.ok, headers: HttpHeaders([HttpField("Content-Length", text)]))
+    expect((response.contentLength ?? -1) == length)
+}
+
 @test
 fn aResponseThatIsNotASuccessThrowsWhereOneIsRequired() throws {
     var response = HttpResponse(.ok)
@@ -170,6 +176,15 @@ fn aProxyIsBypassedForTheHostsItsListNames() throws {
     expect(proxy.bypasses(try Url.parse("http://127.8.0.1/")))
     expect(proxy.bypasses(try Url.parse("http://[fd00::1]/")))
     expect(!proxy.bypasses(try Url.parse("http://[fd00::2]/")))
+    // #1494: an IPv6 address however it is written.
+    for entry in ["fe80::1", "[fe80::1]", "FE80:0:0:0:0:0:0:1", "[fe80:0000::0001]", "[fe80::1]:8080"] {
+        let one = HttpProxy(try Url.parse("http://p"), bypass: [entry])
+        expect(one.bypasses(try Url.parse("http://[fe80::1]/")), entry)
+        expect(one.bypasses(try Url.parse("https://[FE80:0::1]:8443/")), entry)
+        expect(!one.bypasses(try Url.parse("http://[fe80::2]/")), entry)
+        expect(!one.bypasses(try Url.parse("http://fe80/")), entry)
+    }
+
     expect(!proxy.bypasses(try Url.parse("http://example.com/")))
     expect(!proxy.bypasses(try Url.parse("http://10.0.0.1/")))
     expect(HttpProxy(try Url.parse("http://p"), bypass: ["*"]).bypasses(try Url.parse("http://anything/")))
@@ -253,4 +268,134 @@ fn cookiesExpireAndKeepToTheirDomainAndPath() throws {
     jar.add(Cookie(name: "a", value: "1", domain: "example.com"))
     jar.add(Cookie(name: "a", value: "2", domain: "example.com"))
     expect(jar.header(for: try Url.parse("http://example.com/")) == "a=2")
+}
+
+// #1487: however long a server says, a cookie is kept for 400 days.
+@test(arguments: [
+    ("60", 60), ("34559999", 34559999), ("34560001", 34560000), ("99999999999", 34560000), ("9223372036854775807", 34560000),
+    ("99999999999999999999999999", 34560000), ("0", 0), ("00", 0), ("-1", 0), ("-99999999999", 0), ("-99999999999999999999999999", 0),
+])
+fn aCookiesMaxAgeOfAnyLengthIsTaken(_ text: String, _ seconds: Int) throws {
+    let now = UtcDateTime.fromUnix(1_800_000_000)
+    let jar = CookieJar(time: { now })
+    let site = try Url.parse("https://example.com/")
+    jar.store("a=1", from: site)
+    jar.store("a=2; Max-Age=" + text, from: site)
+    if seconds == 0 {
+        expect(jar.cookies.isEmpty)
+    } else {
+        expect(jar.cookies.map { $0.value } == ["2"])
+        expect(jar.cookies[0].expires == now.adding(.seconds(seconds)))
+    }
+}
+
+// #1505: RFC 6265 §5.1.1.
+@test(arguments: [
+    "Thu, 01 Jan 1970 00:00:01 GMT", "Thu, 01-Jan-70 00:00:01 GMT", "Thursday, 01-Jan-70 00:00:01 GMT", "Thu Jan  1 00:00:01 1970",
+    "Fri, 01 Jan 1970 00:00:01 GMT",
+])
+fn aCookieIsDeletedByAnExpiresOfEveryForm(_ date: String) throws {
+    let jar = CookieJar(time: { UtcDateTime.fromUnix(1_800_000_000) })
+    let site = try Url.parse("https://example.com/")
+    jar.store("a=1", from: site)
+    jar.store("a=; Expires=" + date, from: site)
+    expect(jar.cookies.isEmpty)
+}
+
+// 1784108096 is Wed, 15 Jul 2026 09:34:56 GMT; -1 is a date not taken.
+@test(arguments: [
+    ("Wed, 15 Jul 2026 09:34:56 GMT", 1784108096), ("9:34:56 15 july 26", 1784108096), ("2026 Jul 15 09:34:56 PST", 1784108096),
+    ("15th/JULY/2026;x", -1), ("15th/JULY/2026/09:34:56Z", 1784108096), ("Wed, 15 Jul 2026 09:34:56.123 +0200", 1784108096),
+    ("Wed, 15 Jul 2026", -1), ("15 Jul 09:34:56", -1), ("Jul 2026 09:34:56", -1), ("15 2026 09:34:56", -1), ("", -1),
+    ("Tue, 31 Jun 2026 09:34:56 GMT", -1), ("Wed, 00 Jul 2026 09:34:56 GMT", -1), ("Wed, 32 Jul 2026 09:34:56 GMT", -1),
+    ("Wed, 15 Jul 2026 24:34:56 GMT", -1), ("Wed, 15 Jul 2026 09:60:56 GMT", -1), ("Wed, 15 Jul 2026 09:34:60 GMT", -1),
+    ("Wed, 15 Jul 2026 09:34 GMT", -1), ("Wed, 15 Jul 2026 009:34:56 GMT", -1), ("Wed, 15 Jul 1600 09:34:56 GMT", -1), ("Wed, 15 Jul 20266 09:34:56 GMT", -1),
+])
+fn anExpiresIsReadAsTheRfcSays(_ date: String, _ seconds: Int) throws {
+    let jar = CookieJar(time: { UtcDateTime.fromUnix(1_784_000_000) })
+    jar.store("a=1; Expires=" + date, from: try Url.parse("https://example.com/"))
+    expect(jar.cookies.count == 1)
+    expect(jar.cookies[0].expires == (seconds < 0 ? none : UtcDateTime.fromUnix(seconds)))
+}
+
+// A year of two digits is of 1970 to 2069.
+@test
+fn anExpiresYearOfTwoDigitsIsOf1970To2069() throws {
+    let jar = CookieJar(time: { UtcDateTime.fromUnix(-1_000_000_000) })
+    let site = try Url.parse("https://example.com/")
+    jar.store("a=1; Expires=Thu, 01-Jan-70 00:00:00 GMT", from: site)
+    // Limited to 400 days, both.
+    jar.store("b=1; Expires=Tue, 01-Jan-69 00:00:00 GMT", from: site)
+    expect(jar.cookies.map { $0.expires } == [UtcDateTime.fromUnix(-965_440_000), UtcDateTime.fromUnix(-965_440_000)])
+    let later = CookieJar(time: { UtcDateTime.fromUnix(3_100_000_000) })
+    later.store("a=1; Expires=Tue, 01-Jan-69 00:00:00 GMT", from: site)
+    later.store("b=1; Expires=Thu, 01-Jan-70 00:00:00 GMT", from: site)
+    expect(later.cookies.map { $0.name } == ["a"])
+}
+
+@test
+fn anExpiresIsLimitedAsAMaxAgeIsWhichGoesBeforeIt() throws {
+    let now = UtcDateTime.fromUnix(1_800_000_000)
+    let jar = CookieJar(time: { now })
+    let site = try Url.parse("https://example.com/")
+    jar.store("far=1; Expires=Fri, 31 Dec 9999 23:59:59 GMT", from: site)
+    jar.store("first=1; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:01 GMT", from: site)
+    jar.store("last=1; Expires=Thu, 01 Jan 1970 00:00:01 GMT; Max-Age=60", from: site)
+    expect(jar.cookies.map { $0.name } == ["far", "first", "last"])
+    expect(jar.cookies.map { $0.expires } == [now.adding(.days(400)), now.adding(.seconds(60)), now.adding(.seconds(60))])
+}
+
+@test(arguments: ["", "-", "+5", "1.5", "soon", "--1", "5x"])
+fn aMaxAgeThatIsNotANumberIsIgnored(_ text: String) throws {
+    let jar = CookieJar(time: { UtcDateTime.fromUnix(1_800_000_000) })
+    jar.store("a=1; Max-Age=" + text, from: try Url.parse("https://example.com/"))
+    expect(jar.cookies.count == 1 && jar.cookies[0].expires == none)
+}
+
+/// What the jar sends the URL of a cookie set by the other; "" for none.
+fn sent(_ setCookie: String, from site: String, to url: String, _ suffixes: PublicSuffixes = .builtIn) -> String {
+    let jar = CookieJar(publicSuffixes: suffixes)
+    jar.store(setCookie, from: try! Url.parse(site))
+    return jar.header(for: try! Url.parse(url)) ?? ""
+}
+
+// RFC 6265 §5.3 step 5: no cookie for a public suffix, but the suffix's own
+// host, which has it alone; §5.1.3: an IP address matches itself only.
+@test(arguments: [
+    ("a=1; Domain=com; Path=/", "https://evil.com/", "https://bank.com/", ""),
+    ("a=1; Domain=com", "https://evil.com/", "https://evil.com/", ""),
+    ("a=1; Domain=.com", "https://evil.com/", "https://bank.com/", ""),
+    ("a=1; Domain=CO.UK", "https://evil.co.uk/", "https://shop.co.uk/", ""),
+    ("a=1; Domain=or.jp", "https://evil.or.jp/", "https://shop.or.jp/", ""),
+    ("a=1; Domain=evil.co.uk", "https://www.evil.co.uk/", "https://shop.evil.co.uk/", "a=1"),
+    ("a=1; Domain=co.example", "https://www.co.example/", "https://co.example/", "a=1"),
+    ("a=1; Domain=localhost", "http://localhost/", "http://localhost/", "a=1"),
+    ("a=1; Domain=localhost", "http://localhost/", "http://app.localhost/", ""),
+    ("a=1; Domain=co.uk", "https://co.uk/", "https://co.uk/", "a=1"),
+    ("a=1; Domain=co.uk", "https://co.uk/", "https://shop.co.uk/", ""),
+    ("a=1; Domain=0.0.1", "http://10.0.0.1/", "http://192.0.0.1/", ""),
+    ("a=1; Domain=0.0.1", "http://10.0.0.1/", "http://10.0.0.1/", ""),
+    ("a=1; Domain=10.0.0.1", "http://10.0.0.1/", "http://10.0.0.1/", "a=1"),
+    ("a=1; Domain=[::1]", "http://[::1]/", "http://[::1]/", "a=1"),
+])
+fn aCookieIsNotKeptForAPublicSuffixOrPartOfAnAddress(_ setCookie: String, _ site: String, _ url: String, _ want: String) {
+    expect(sent(setCookie, from: site, to: url) == want)
+}
+
+@test
+fn aListOfPublicSuffixesGivenIsTheOneUsed() {
+    let list = PublicSuffixes(list: "// ===BEGIN===\r\n\r\ncom\r\ngithub.io  trailing\r\n*.ck\r\n!www.ck\r\n公司.cn\r\n")
+    expect(sent("a=1; Domain=github.io", from: "https://evil.github.io/", to: "https://b.github.io/", list) == "")
+    expect(sent("a=1; Domain=any.ck", from: "https://evil.any.ck/", to: "https://b.any.ck/", list) == "")
+    expect(sent("a=1; Domain=www.ck", from: "https://a.www.ck/", to: "https://b.www.ck/", list) == "a=1")
+    expect(sent("a=1; Domain=xn--55qx5d.cn", from: "https://a.公司.cn/", to: "https://b.公司.cn/", list) == "")
+    expect(sent("a=1; Domain=zz", from: "https://a.zz/", to: "https://b.zz/", list) == "")
+    expect(sent("a=1; Domain=example.com", from: "https://a.example.com/", to: "https://b.example.com/", list) == "a=1")
+}
+
+@test
+fn aCookieAddedForPartOfAnAddressIsNotSentToTheAddress() {
+    let jar = CookieJar()
+    jar.add(Cookie(name: "a", value: "1", domain: "0.0.1", hostOnly: false))
+    expect(jar.header(for: try! Url.parse("http://10.0.0.1/")) == none)
 }

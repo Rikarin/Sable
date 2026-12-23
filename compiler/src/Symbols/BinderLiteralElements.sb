@@ -1,0 +1,279 @@
+module Compiler.Symbols
+
+// The type an array literal's elements, or a dictionary literal's keys or
+// values, have where the context gives none: the one that fits them all,
+// whatever their order. A number written among them has no type of its own,
+// alone or in a nested literal, a tuple or a conditional of its own, and
+// takes the one the others agree on: '[[1], [2.5]]' is an 'F64[][]', and
+// '["a": 1, "b": 2.5]' a '[String: F64]' (#1378).
+
+import Compiler.Syntax
+import Sable.Syntax
+
+extension Binder {
+    /// An element of a literal, bound. What a literal holds is bound once
+    /// each and searched for nothing, however many elements there are, so
+    /// the statement's budget (S3038) is not spent on it: on none that is
+    /// itself written as data, and on one of a type already known only while
+    /// it is bound, unless this is a question asked of each overload (#1390).
+    fn bindElement(_ element: ExpressionSyntax, _ expected: TypeSymbol?) -> BoundExpression {
+        let before = steps
+        let bound = bindExpression(element, expectedType: expected)
+        if !budgetSpent && (Binder.isWrittenData(element.node) || expected != none && !diagnosticBag.isSuppressed) {
+            steps = before
+        }
+
+        return bound
+    }
+
+    /// A literal, a name or a member's, or a literal of those.
+    static fn isWrittenData(_ node: SyntaxNode) -> Bool {
+        if LiteralExpressionSyntax.cast(node) != none || Binder.isDottedName(node) || ImplicitMemberAccessExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        if let signed = PrefixUnaryExpressionSyntax.cast(node) {
+            return LiteralExpressionSyntax.cast(signed.operand.node) != none
+        }
+
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return array.elements.allSatisfy({ Binder.isWrittenData($0.node) })
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            return dictionary.entries.allSatisfy({ Binder.isWrittenData($0.key.node) && Binder.isWrittenData($0.value.node) })
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.allSatisfy({ Binder.isWrittenData($0.expression.node) })
+        }
+
+        return false
+    }
+
+    /// A dictionary literal's keys or its values, bound to the type its
+    /// context gives them, or else to one that fits them all.
+    fn bindColumn(_ written: ExpressionSyntax[], _ expected: TypeSymbol?) -> (parts: BoundExpression[], type: TypeSymbol)? {
+        if let known = expected {
+            return (parts: written.map { convert(bindElement($0, known), known, $0.node) }, type: known)
+        }
+
+        if written.isEmpty {
+            return none
+        }
+
+        // The first that has a type of its own says what the others are of,
+        // as '.High' after a 'Level.Low'.
+        let first = written.firstIndex(where: { !Binder.takesOthersType($0) && !Binder.isNoneSyntax($0) }) ?? 0
+        let leading = bindElement(written[first], none)
+        let others = leading.type.isError || Binder.isUntypedNone(leading) ? none : leading.type
+        var parts: BoundExpression[] = []
+        for i in 0..<written.count {
+            parts.append(i == first ? leading : bindElement(written[i], others))
+        }
+
+        agreeOnNumbers(&parts)
+        var type = (parts.first(where: { !Binder.isUntypedNone($0) }) ?? leading).type
+        if !type.isError && !(type is OptionalTypeSymbol) && parts.contains(where: { Binder.isUntypedNone($0) }) {
+            type = OptionalTypeSymbol(type)
+        }
+
+        for i in 0..<parts.count {
+            let part = Binder.isUntypedNone(parts[i]) && !Binder.isUntypedOptional(type) ? bindExpression(written[i], expectedType: type) : parts[i]
+            parts[i] = convert(part, type, written[i].node)
+        }
+
+        return (parts: parts, type: type)
+    }
+
+    /// Gives the numbers written among a literal's elements the type the
+    /// elements agree on, where they have one: that of an element with a
+    /// type of its own, or else F64 where any is a float.
+    fn agreeOnNumbers(_ elements: inout BoundExpression[]) {
+        guard let first = elements.first(where: { !Binder.isUntypedNone($0) }) else {
+            return
+        }
+
+        var differ = false
+        for element in elements {
+            if element.hasError {
+                return
+            }
+
+            differ = differ || !element.type.equals(first.type) && !Binder.isUntypedNone(element)
+        }
+
+        if !differ {
+            return
+        }
+
+        var agreed: TypeSymbol? = none
+        let bends = elements.map { !Binder.isUntypedNone($0) && Binder.isOfNumbers(ExpressionSyntax.cast($0.syntax)) }
+        for i in 0..<elements.count {
+            if !bends[i] && !Binder.isUntypedNone(elements[i]) {
+                agreed = elements[i].type
+                break
+            }
+        }
+
+        if agreed == none {
+            agreed = first.type
+            for i in 0..<elements.count where bends[i] {
+                agreed = agreed.flatMap { widerNumbers($0, elements[i].type) }
+            }
+        }
+
+        guard let type = agreed, !type.isError else {
+            return
+        }
+
+        for i in 0..<elements.count {
+            if bends[i] && !becomes(elements[i], type) {
+                return
+            }
+        }
+
+        for i in 0..<elements.count {
+            if bends[i] {
+                elements[i] = made(elements[i], type)
+            }
+        }
+    }
+
+    /// Whether what an element holds is numbers written out, at the places
+    /// that say its type: '1', '-2 * 3', '[1, 2]', '("a", 1)', 'c ? 1 : 2'.
+    static fn isOfNumbers(_ written: ExpressionSyntax?) -> Bool {
+        guard let expression = written else {
+            return false
+        }
+
+        let node = Binder.unparenthesised(expression).node
+        if let array = ArrayExpressionSyntax.cast(node) {
+            return !array.elements.isEmpty && array.elements.allSatisfy({ Binder.isOfNumbers($0) })
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            return !dictionary.entries.isEmpty && (dictionary.entries.allSatisfy({ Binder.isOfNumbers($0.key) }) || dictionary.entries.allSatisfy({ Binder.isOfNumbers($0.value) }))
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            return tuple.elements.contains(where: { Binder.isOfNumbers($0.expression) })
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return Binder.isOfNumbers(conditional.whenTrue) && Binder.isOfNumbers(conditional.whenFalse)
+        }
+
+        return Binder.isLiteralOnly(node)
+    }
+
+    /// The type of two with F64 where either has it and the other an Int;
+    /// none where they differ otherwise.
+    fn widerNumbers(_ a: TypeSymbol, _ b: TypeSymbol) -> TypeSymbol? {
+        if a.equals(b) {
+            return a
+        }
+
+        if a.equals(core.int) && b.equals(core.f64) || a.equals(core.f64) && b.equals(core.int) {
+            return core.f64
+        }
+
+        if let left = a as? ArrayTypeSymbol, let right = b as? ArrayTypeSymbol, left.arrayKind == .Grow, right.arrayKind == .Grow {
+            return widerNumbers(left.elementType, right.elementType).map { ArrayTypeSymbol($0, .Grow) }
+        }
+
+        if let left = a as? TupleTypeSymbol, let right = b as? TupleTypeSymbol, left.elementTypes.count == right.elementTypes.count, Binder.sameLabels(left, right) {
+            var parts: TypeSymbol[] = []
+            for i in 0..<left.elementTypes.count {
+                guard let part = widerNumbers(left.elementTypes[i], right.elementTypes[i]) else {
+                    return none
+                }
+
+                parts.append(part)
+            }
+
+            return TupleTypeSymbol(parts, left.elementNames)
+        }
+
+        if let left = a as? NamedTypeSymbol, let right = b as? NamedTypeSymbol, core.isDictionary(left), core.isDictionary(right),
+            let key = widerNumbers(left.typeArguments[0], right.typeArguments[0]), let value = widerNumbers(left.typeArguments[1], right.typeArguments[1]) {
+            return left.originalDefinition.construct([key, value])
+        }
+
+        return none
+    }
+
+    /// Whether an element, bound with nothing to say what its numbers are,
+    /// is of the type once they take it.
+    fn becomes(_ element: BoundExpression, _ type: TypeSymbol) -> Bool {
+        if element.type.equals(type) {
+            return true
+        }
+
+        if let array = element as? BoundArray, let wanted = type as? ArrayTypeSymbol, (array.type as? ArrayTypeSymbol)?.arrayKind == wanted.arrayKind, ArrayExpressionSyntax.cast(array.syntax) != none {
+            return array.elements.allSatisfy({ becomes($0, wanted.elementType) })
+        }
+
+        if let tuple = element as? BoundTuple, let wanted = type as? TupleTypeSymbol, wanted.elementTypes.count == tuple.elements.count {
+            for i in 0..<tuple.elements.count {
+                if !becomes(tuple.elements[i], wanted.elementTypes[i]) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let dictionary = element as? BoundDictionary, let wanted = type as? NamedTypeSymbol, core.isDictionary(wanted) {
+            return dictionary.entries.allSatisfy({ becomes($0.key, wanted.typeArguments[0]) && becomes($0.value, wanted.typeArguments[1]) })
+        }
+
+        if let conditional = element as? BoundConditional {
+            return becomes(conditional.whenTrue, type) && becomes(conditional.whenFalse, type)
+        }
+
+        if element is BoundLiteral {
+            return conversions.classify(element.type, type, Binder.isLiteral(element)) == .LiteralTyping
+        }
+
+        guard core.isNumeric(type), Binder.isLiteralOnly(element.syntax), let written = ExpressionSyntax.cast(element.syntax) else {
+            return false
+        }
+
+        // '1 << 2' is no F64: asked, and bound for real once all fit.
+        let before = diagnosticBag.suppressedErrors
+        let tried = speculate(written, type)
+        bound[written.node] = element
+        return diagnosticBag.suppressedErrors == before && tried.type.equals(type)
+    }
+
+    /// The element with its numbers of the type it 'becomes'.
+    fn made(_ element: BoundExpression, _ type: TypeSymbol) -> BoundExpression {
+        if element.type.equals(type) {
+            return element
+        }
+
+        var result = element
+        if let array = element as? BoundArray, let wanted = type as? ArrayTypeSymbol {
+            result = BoundArray(array.syntax, wanted, array.elements.map { made($0, wanted.elementType) })
+        } else if let tuple = element as? BoundTuple, let wanted = type as? TupleTypeSymbol {
+            var parts: BoundExpression[] = []
+            for i in 0..<tuple.elements.count {
+                parts.append(made(tuple.elements[i], wanted.elementTypes[i]))
+            }
+
+            result = BoundTuple(tuple.syntax, wanted, parts)
+        } else if let dictionary = element as? BoundDictionary, let wanted = type as? NamedTypeSymbol {
+            result = BoundDictionary(dictionary.syntax, wanted, dictionary.entries.map { BoundDictionaryEntry(made($0.key, wanted.typeArguments[0]), made($0.value, wanted.typeArguments[1])) })
+        } else if let conditional = element as? BoundConditional {
+            result = BoundConditional(conditional.syntax, type, conditional.condition, made(conditional.whenTrue, type), made(conditional.whenFalse, type))
+        } else if element is BoundLiteral {
+            return convert(element, type, element.syntax)
+        } else {
+            return bindExpression(ExpressionSyntax.cast(element.syntax)!, expectedType: type)
+        }
+
+        bound[element.syntax] = result
+        return result
+    }
+}

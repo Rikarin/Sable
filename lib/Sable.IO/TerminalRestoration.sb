@@ -1,0 +1,162 @@
+module Sable.IO
+
+import Sable.Concurrency
+
+extension Console {
+    /// What a program that changes the terminal in ways of its own has undone
+    /// however it ends: mouse reporting, bracketed paste, focus reporting, a
+    /// keyboard protocol, a mode it sets itself. The text is written to the
+    /// output, once, as the program returns, throws from `main`, exits,
+    /// traps, overflows its stack, crashes or is ended by a signal (Ctrl+C,
+    /// SIGTERM; on Windows Ctrl+C, Ctrl+Break and the console's window
+    /// closed), as raw mode is undone; or as the restoration given back is
+    /// restored or let go. Said before the terminal is changed, so that no
+    /// end comes between.
+    ///
+    /// It is data and no closure, as a crash leaves no place to run one:
+    /// what undoes it runs in a signal's handler, on the thread that
+    /// crashed.
+    ///
+    /// What is asked for so, and raw mode, the alternate screen and the
+    /// hidden cursor, are undone in the reverse of the order they were done
+    /// in, each part of a program its own. While the program is stopped
+    /// (Ctrl+Z) all of it is undone too, and done again as it goes on, when
+    /// `resuming` is written.
+    ///
+    /// With `keepsMode` the terminal's mode as it is now is put back too: the
+    /// input's `termios` on POSIX, on Windows the modes of the input and the
+    /// output. The mode as it was when the program was stopped is set again
+    /// as it goes on.
+    ///
+    /// The input and output are the terminal's, standard input and output or
+    /// others (`/dev/tty`, `CONIN$` and `CONOUT$`), which may be closed
+    /// after. Throws Unsupported where the output, or with `keepsMode` the
+    /// input, is no terminal, or eight parts of the program have asked
+    /// already; and InvalidData for a text of more than 512 bytes of UTF-8.
+    ///
+    /// ```sable
+    /// fn trackMouse(_ body: () -> ()) throws(IoError) {
+    ///     let tracking = try Console.restoreAtEnd("\u{1B}[?1006l\u{1B}[?1000l", resuming: "\u{1B}[?1000h\u{1B}[?1006h")
+    ///     Console.write("\u{1B}[?1000h\u{1B}[?1006h")
+    ///     body()
+    ///     tracking.restore()
+    /// }
+    /// ```
+    public static fn restoreAtEnd(
+        _ text: String = "", resuming: String = "", keepsMode: Bool = false, input: FileHandle = Console.standardInput, output: FileHandle = Console.standardOutput
+    ) throws(IoError) -> TerminalRestoration {
+        try TerminalRestoration.check(text, resuming)
+        let from = keepsMode ? try input.live() : -1
+        let to = try output.live()
+        return try TerminalRestoration.changing.withLock { (_: inout Int) throws(IoError) in
+            var note = 0
+            unsafe {
+                note = noteOpen(from, to)
+            }
+
+            if note == 0 {
+                throw .Unsupported(what: "undoing what is done at a terminal: \(output.path)\(keepsMode ? " or " + input.path : "") is none")
+            }
+
+            if note < 0 {
+                throw .Unsupported(what: "undoing what more than \(TerminalRestoration.most) parts of a program do at a terminal")
+            }
+
+            let made = TerminalRestoration(note)
+            made.write(text, resuming)
+            return made
+        }
+    }
+}
+
+/// What is undone at a terminal however the program ends
+/// (`Console.restoreAtEnd`), until it is undone by `restore()`, or as it is
+/// let go.
+@immutable
+public final class TerminalRestoration {
+    // runtime/terminal_notes.c's TERMINAL_NOTES and TERMINAL_NOTE_BYTES.
+    static let most: Int = 8
+    static let longest: Int = 512
+
+    // Whoever changes what is to be undone at the end, one at a time.
+    static let changing: Mutex<Int> = Mutex(0)
+
+    let note: Int
+
+    init(_ note: Int) {
+        self.note = note
+    }
+
+    deinit {
+        restore()
+    }
+
+    /// Whether it is still to be undone.
+    public var isActive: Bool {
+        get {
+            unsafe {
+                return noteIs(note)
+            }
+        }
+    }
+
+    /// Another text written as the program ends, and another as it goes on
+    /// after it was stopped, in place of those before, which are what is
+    /// written until then: more is turned on, or less. Nothing once it has
+    /// been undone. Throws InvalidData for one of more than 512 bytes.
+    ///
+    /// ```sable
+    /// fn alsoPastes(_ tracking: TerminalRestoration) throws(IoError) {
+    ///     try tracking.update("\u{1B}[?2004l\u{1B}[?1000l", resuming: "\u{1B}[?1000h\u{1B}[?2004h")
+    ///     Console.write("\u{1B}[?2004h")
+    /// }
+    /// ```
+    public fn update(_ text: String, resuming: String = "") throws(IoError) {
+        try TerminalRestoration.check(text, resuming)
+        TerminalRestoration.changing.withLock { _ in write(text, resuming) }
+    }
+
+    static fn check(_ text: String, _ resuming: String) throws(IoError) {
+        if text.utf8Count > longest || resuming.utf8Count > longest {
+            throw .InvalidData(what: "a text of more than \(longest) bytes to undo what is done at a terminal")
+        }
+    }
+
+    // Under the lock.
+    fn write(_ text: String, _ resuming: String) {
+        let ending = text.utf8.toArray()
+        let going = resuming.utf8.toArray()
+        ending.withPointer { a in
+            going.withPointer { b in
+                unsafe {
+                    noteWrite(note, a.address, ending.count, b.address, going.count)
+                }
+            }
+        }
+    }
+
+    /// Undone now, the text written and the mode put back, what was written
+    /// to standard output before it shown first; nothing more once it has
+    /// been.
+    public fn restore() {
+        TerminalRestoration.changing.withLock { _ in
+            unsafe {
+                noteClose(note)
+            }
+        }
+    }
+}
+
+// The runtime's (runtime/terminal.c).
+@extern("c", "sable_terminal_note_open")
+unsafe fn noteOpen(_ input: Int, _ output: Int) -> Int
+
+@discardable
+@extern("c", "sable_terminal_note_write")
+unsafe fn noteWrite(_ note: Int, _ ending: Int, _ endingLength: Int, _ resuming: Int, _ resumingLength: Int) -> Bool
+
+@extern("c", "sable_terminal_note_is")
+unsafe fn noteIs(_ note: Int) -> Bool
+
+@extern("c", "sable_terminal_note_close")
+unsafe fn noteClose(_ note: Int)

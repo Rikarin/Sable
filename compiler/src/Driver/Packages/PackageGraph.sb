@@ -9,6 +9,7 @@ module Main
 
 import Compiler.CodeGen
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Text
 
@@ -22,7 +23,16 @@ struct PackageEnvironment {
     /// The registry 'sable install' builds a package's dependencies from:
     /// the one it came from (the C#'s environment 'with' its
     /// RegistryDirectory).
-    static var registryGiven: String? = none
+    static let registryGivenKept: Mutex<String?> = Mutex(none)
+
+    static var registryGiven: String? {
+        get {
+            return registryGivenKept.withLock { $0 }
+        }
+        set {
+            registryGivenKept.withLock { $0 = newValue }
+        }
+    }
 
     /// '$SABLE_REGISTRY', else '$SABLE_HOME/registry'.
     static var registryDirectory: String {
@@ -252,7 +262,7 @@ final class PackageGraph {
             throw error
         }
 
-        let lockFile = try source.lockFor(full)
+        let lockFile = PackageGraph.keeping(previous, of: workspace, in: try source.lockFor(full))
         let text = lockFile.write()
         if !options.dryRun && (previous == none || previous.write() != text) {
             if options.locked {
@@ -298,6 +308,26 @@ final class PackageGraph {
         }
 
         return graph
+    }
+
+    /// The lock file of a resolution, with what 'previous' holds for the
+    /// members left out of it, whose manifests, or those of what they depend
+    /// on, have errors (#1204): their own entries, and what no other member
+    /// needs. It is a resolution of every manifest that drops what is not
+    /// used.
+    static fn keeping(_ previous: LockFile?, of workspace: Workspace, in made: LockFile) -> LockFile {
+        let left = Set(workspace.broken.map { $0.name })
+        guard let held = previous, !left.isEmpty else {
+            return made
+        }
+
+        var packages = held.packages.filter { old in made.find(old.name) == none }.map { $0 }
+        for pkg in made.packages {
+            let old = held.find(pkg.name)
+            packages.append(left.contains(pkg.name) && old?.version == pkg.version ? old! : pkg)
+        }
+
+        return LockFile(packages)
     }
 
     /// The first packages found to need each other to be built, the last the
@@ -696,19 +726,19 @@ final class GraphSource: PackageSource {
             return []
         }
 
-        if let (dependencyName, subfeature) = value.splitOnce("/"), !dependencyName.isEmpty {
+        if let asked = Manifest.dependencyFeature(value) {
             // "dep?/feature" is weak: it does not turn the dependency on, and
             // turns the feature on only if something else does (weakFeatures).
-            if dependencyName.hasSuffix("?") {
+            if asked.isWeak {
                 return []
             }
 
-            guard let dependency = spec.normal.first(where: { $0.name == dependencyName }) else {
+            guard let dependency = spec.normal.first(where: { $0.name == asked.dependency }) else {
                 return []
             }
 
             var result = dependency.optional ? GraphSource.expand([dependency]) : []
-            result.append((pkg: GraphSource.featureId(dependency.name, subfeature), requirement: dependency.requirement))
+            result.append((pkg: GraphSource.featureId(dependency.name, asked.feature), requirement: dependency.requirement))
             return result
         }
 
@@ -736,16 +766,12 @@ final class GraphSource: PackageSource {
                 }
 
                 for value in values {
-                    guard let (before, after) = value.splitOnce("/"), before.count >= 2 else {
+                    guard let asked = Manifest.dependencyFeature(value), asked.isWeak else {
                         continue
                     }
 
-                    if !before.hasSuffix("?") {
-                        continue
-                    }
-
-                    let dependency = String(before.prefix(before.count - 1))
-                    let id = GraphSource.featureId(dependency, after)
+                    let dependency = asked.dependency
+                    let id = GraphSource.featureId(dependency, asked.feature)
                     if enabled == none {
                         enabled = try enabledDependencies(name, version, decisions, true)
                     }
@@ -931,8 +957,12 @@ final class GraphSource: PackageSource {
             for value in values {
                 if value.hasPrefix("dep:") {
                     turnedOn.insert(String(value.dropFirst(4)))
+                } else if let asked = Manifest.dependencyFeature(value) {
+                    if !asked.isWeak {
+                        turnedOn.insert(asked.dependency)
+                    }
                 } else {
-                    turnedOn.insert(value.split(separator: '/')[0])
+                    turnedOn.insert(value)
                 }
             }
         }

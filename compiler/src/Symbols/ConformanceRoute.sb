@@ -1,0 +1,394 @@
+module Compiler.Symbols
+
+// Which member of a type meets a protocol's requirement (docs/03 §3.2,
+// "Which member meets a requirement"): one whose signature is the
+// requirement's, and that every type the conformance covers has. A member of
+// 'extension W where T == Int' is no W<String>'s, so it meets nothing of a
+// conformance of every W<T>, whose requirement the protocol's default then
+// meets, or nothing does.
+//
+// The checker asks it of the conformances a type declares
+// (ConformanceChecker.checkFunction, checkProperty), and the code generator
+// wherever it looks for the member that meets a requirement on a known type
+// (SilGenWitnesses.sb), so that both find the same one.
+
+/// Where a conformance is declared, and so what is known of the types it
+/// covers.
+struct ConformanceRoute {
+    /// The definition that declares it: the type, a class it derives from,
+    /// or what an array extension declares its members on.
+    let giver: NamedTypeSymbol
+
+    /// What its extension's 'where' clause makes the giver's parameters.
+    let pinned: TypeSubstitution
+
+    /// What its requirements are read in: the extension, or the type.
+    let within: Symbol
+
+    /// The protocol as the giver writes that it conforms to it. The
+    /// conformance is taken to hold: what asks whether a default is there
+    /// for the types it covers asks nothing of a derived one's fields.
+    var conformance: NamedTypeSymbol? = none
+
+    /// The extensions of protocols, with conditions of their own, that lead
+    /// from the protocol the giver names to the one asked about: where
+    /// 'extension P: Q where Self: R' does, the type is an R too.
+    var through: ExtensionSymbol[] = []
+
+    /// The routes by which a definition itself says it conforms to a
+    /// protocol, with the protocol as each gives it.
+    static fn declared(_ giver: NamedTypeSymbol, _ proto: NamedTypeSymbol) -> (route: ConformanceRoute, instance: NamedTypeSymbol)[] {
+        var found: (route: ConformanceRoute, instance: NamedTypeSymbol)[] = []
+        for written in giver.baseTypes {
+            guard let named = written as? NamedTypeSymbol, named.typeKind == .Protocol else {
+                continue
+            }
+
+            var instances: NamedTypeSymbol[] = []
+            if named.originalDefinition === proto {
+                instances.append(named)
+            } else if proto.name != named.name || !named.originalDefinition.baseTypes.isEmpty {
+                for supertype in Conversions.supertypes(named) {
+                    if let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === proto {
+                        instances.append(instance)
+                    }
+                }
+            }
+
+            if instances.isEmpty {
+                continue
+            }
+
+            var route = ConformanceRoute.of(giver, written)
+            route.conformance = named
+            if named.originalDefinition !== proto {
+                route.through = ConformanceRoute.conditions(named, proto)
+            }
+
+            for instance in instances {
+                found.append((route: route, instance: instance))
+            }
+        }
+
+        // One that always holds is what the type conforms by, beside any
+        // that holds only of some.
+        let always = found.filter({ $0.route.isUnconditional })
+        return always.isEmpty ? found : always
+    }
+
+    /// Whether every type the giver is conforms by it.
+    var isUnconditional: Bool => !((within as? ExtensionSymbol)?.isConstrained ?? false) && through.isEmpty
+
+    /// The route of one of the definition's own base types.
+    static fn of(_ giver: NamedTypeSymbol, _ conformance: TypeSymbol) -> ConformanceRoute {
+        if giver.extendedArray != none {
+            return ConformanceRoute(giver: giver, pinned: ConformanceRoute.pinning(giver, giver.sameTypeRequirements), within: giver)
+        }
+
+        let declaring = giver.extensions.filter({ $0.conformances.contains(where: { $0 === conformance }) })
+        let given = declaring.first
+        if let ext = given, giver.baseTypes.count(where: { $0 === conformance }) <= declaring.count {
+            return ConformanceRoute(giver: giver, pinned: ConformanceRoute.pinning(giver, ext.sameTypeRequirements), within: ext)
+        }
+
+        return ConformanceRoute(giver: giver, pinned: .empty, within: giver)
+    }
+
+    /// What 'where Key == String' makes a type's own parameters.
+    static fn pinning(_ type: NamedTypeSymbol, _ requirements: SameTypeRequirement[]) -> TypeSubstitution {
+        if requirements.isEmpty {
+            return .empty
+        }
+
+        let own = { (candidate: TypeSymbol) -> TypeParameterSymbol? in
+            guard let parameter = candidate as? TypeParameterSymbol, type.typeParameters.contains(where: { $0 === parameter }) else {
+                return none
+            }
+
+            return parameter
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for requirement in requirements {
+            if let parameter = own(requirement.left) {
+                map[parameter] = requirement.right
+            } else if let parameter = own(requirement.right) {
+                map[parameter] = requirement.left
+            }
+        }
+
+        return map.isEmpty ? .empty : TypeSubstitution(map)
+    }
+
+    /// The extensions with conditions on the way from a protocol to one it
+    /// refines.
+    static fn conditions(_ from: NamedTypeSymbol, _ proto: NamedTypeSymbol) -> ExtensionSymbol[] {
+        var pending: (type: NamedTypeSymbol, through: ExtensionSymbol[])[] = [(type: from.originalDefinition, through: [])]
+        var visited: NamedTypeSymbol[] = []
+        var first: ExtensionSymbol[]? = none
+        var next = 0
+        while next < pending.count {
+            let at = pending[next]
+            next += 1
+            if at.type === proto {
+                if at.through.isEmpty {
+                    return []
+                }
+
+                first = first ?? at.through
+                continue
+            }
+
+            if visited.contains(where: { $0 === at.type }) {
+                continue
+            }
+
+            visited.append(at.type)
+            for written in at.type.baseTypes {
+                if let refined = (written as? NamedTypeSymbol)?.originalDefinition, refined.typeKind == .Protocol {
+                    var through = at.through
+                    if let condition = at.type.conditionOf(written) {
+                        through.append(condition)
+                    }
+
+                    pending.append((type: refined, through: through))
+                }
+            }
+        }
+
+        return first ?? []
+    }
+
+    /// Whether every type the conformance covers has the member: one of an
+    /// extension's only where what the conformance asks implies what the
+    /// extension does.
+    fn covers(_ member: Symbol) -> Bool {
+        return whyNot(member) == none
+    }
+
+    /// The first requirement of the member's extension that the conformance
+    /// does not imply, as the extension says it; none where every type the
+    /// conformance covers has the member.
+    fn whyNot(_ member: Symbol) -> String? {
+        let ext = member.containingSymbol as? ExtensionSymbol
+        guard let owner = ext?.extendedType ?? member.containingSymbol as? NamedTypeSymbol else {
+            return none
+        }
+
+        if owner.typeKind == .Protocol {
+            return whyNotDefault(owner.originalDefinition, ext)
+        }
+
+        // An array's members are looked up as those every array its
+        // extension is for has (Compilation.arrayMembersMeeting).
+        // The extension that conforms the type has its own members wherever
+        // the conformance holds.
+        guard let given = ext, given.isConstrained, given !== within, owner.extendedArray == none else {
+            return none
+        }
+
+        return given.unmet(inherited(owner), .forSymbol(within))
+    }
+
+    /// What a class the giver derives from has for parameters there.
+    fn inherited(_ owner: NamedTypeSymbol) -> TypeSubstitution {
+        let definition = owner.originalDefinition
+        if definition === giver || definition.typeParameters.isEmpty {
+            return .empty
+        }
+
+        for supertype in Conversions.supertypes(TypeBinder.ownConstruction(giver)) {
+            if let base = supertype as? NamedTypeSymbol, base.originalDefinition === definition {
+                return .forType(base)
+            }
+        }
+
+        return .empty
+    }
+
+    /// Whether the types the conformance covers conform to a protocol by the
+    /// conformance itself: it is of it, or of one that always refines it.
+    fn holds(_ instance: NamedTypeSymbol) -> Bool {
+        guard let named = conformance else {
+            return false
+        }
+
+        return named.equals(instance)
+            || Conversions.supertypes(named).contains(where: { $0.equals(instance) }) && ConformanceRoute.conditions(named, instance.originalDefinition).isEmpty
+    }
+
+    /// The same of a protocol's default, which a type has where it conforms
+    /// to that protocol and meets what the default's extension asks.
+    fn whyNotDefault(_ proto: NamedTypeSymbol, _ ext: ExtensionSymbol?) -> String? {
+        let asks = ext?.isConstrained ?? false
+        let own = giver.extendedSelf
+        let context = TypeEquivalence.forSymbol(within)
+        var first: String? = none
+        for supertype in Conversions.supertypes(TypeBinder.ownConstruction(giver)) {
+            guard let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === proto else {
+                continue
+            }
+
+            if !holds(instance) && !Conversions.satisfies(own, instance, context) {
+                first = first ?? "'\(own.toDisplayString()): \(instance.toDisplayString())'"
+                continue
+            }
+
+            guard asks, let given = ext, let missing = given.unmet(by: own, through: instance, context) else {
+                return none
+            }
+
+            first = first ?? missing
+        }
+
+        // What leads here says more of the type: in 'extension P: Q where
+        // Self: R', a default of R's, or of Q's where Self: R.
+        for condition in through {
+            let extended = condition.extendedType.originalDefinition
+            guard let asked = extended.selfTypeParameter else {
+                continue
+            }
+
+            let inside = TypeEquivalence.forSymbol(condition)
+            var instances: NamedTypeSymbol[] = []
+            for constraint in AssociatedTypes.constraintsOf(asked, inside) {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    if let named = part as? NamedTypeSymbol {
+                        instances.append(named)
+                        for supertype in Conversions.supertypes(named) {
+                            if let refined = supertype as? NamedTypeSymbol {
+                                instances.append(refined)
+                            }
+                        }
+                    }
+                }
+            }
+
+            for instance in instances where instance.originalDefinition === proto {
+                guard asks, let given = ext, given !== condition, given.unmet(by: asked, through: instance, inside) != none else {
+                    return none
+                }
+            }
+        }
+
+        return first
+    }
+}
+
+/// Which members may meet one requirement on one type, as its conformances
+/// to the requirement's protocol say. Where nothing says it — the member
+/// asked for is no requirement's, or the type is a protocol's existential —
+/// any may.
+public struct WitnessRule {
+    let conformer: NamedTypeSymbol
+    let requirement: Symbol?
+    let proto: NamedTypeSymbol?
+    let routes: (route: ConformanceRoute, instance: NamedTypeSymbol)[]
+
+    public init(_ type: NamedTypeSymbol, _ asked: Symbol) {
+        conformer = type.originalDefinition
+        requirement = WitnessRule.requirementOf(asked)
+        proto = requirement?.containingSymbol as? NamedTypeSymbol
+        var found: (route: ConformanceRoute, instance: NamedTypeSymbol)[] = []
+
+        // The conformance is the class's that declares it, for each that
+        // derives from it.
+        if let wanted = proto, conformer.typeKind != .Protocol {
+            var at: NamedTypeSymbol? = conformer
+            while let giver = at {
+                let declared = ConformanceRoute.declared(giver, wanted)
+                if !declared.isEmpty {
+                    found = declared
+                }
+
+                at = ConformanceSight.superclassOf(giver)?.originalDefinition
+            }
+        }
+
+        routes = found
+    }
+
+    /// The requirement a member of a protocol is, or, a default its
+    /// extension gives, is for: the first it has the signature of.
+    public static fn requirementOf(_ asked: Symbol) -> Symbol? {
+        if let owner = asked.containingSymbol as? NamedTypeSymbol {
+            return owner.typeKind == .Protocol && !((asked as? FunctionSymbol)?.functionKind == .Accessor) ? asked : none
+        }
+
+        guard let ext = asked.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol else {
+            return none
+        }
+
+        let definition = ext.extendedType.originalDefinition
+        var protocols = [definition]
+        for supertype in Conversions.supertypes(definition) {
+            if let refined = (supertype as? NamedTypeSymbol)?.originalDefinition, refined.typeKind == .Protocol {
+                protocols.append(refined)
+            }
+        }
+
+        for each in protocols {
+            for member in each.members(named: asked.name) where member.containingSymbol is NamedTypeSymbol {
+                if let wanted = member as? FunctionSymbol, let given = asked as? FunctionSymbol {
+                    if wanted.functionKind == given.functionKind && wanted.isStatic == given.isStatic
+                        && ConformanceChecker.sameLabels(wanted, given) && ConformanceChecker.alikeParameters(wanted, given) {
+                        return wanted
+                    }
+                } else if let wanted = member as? FieldSymbol, let given = asked as? FieldSymbol, wanted.isStatic == given.isStatic {
+                    return wanted
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Whether the member meets the requirement by one of the conformances.
+    public fn allows(_ member: Symbol) -> Bool {
+        guard let wanted = requirement, let definition = proto, !routes.isEmpty else {
+            return true
+        }
+
+        return routes.contains(where: { each in fits(member, wanted, definition, each.route, .forType(each.instance)) })
+    }
+
+    fn fits(_ member: Symbol, _ wanted: Symbol, _ definition: NamedTypeSymbol, _ route: ConformanceRoute, _ arguments: TypeSubstitution) -> Bool {
+        // A subclass's override stands for what it overrides, whatever its
+        // own result is.
+        var declared = member
+        if let function = member as? FunctionSymbol, let overridden = ConformanceChecker.rootOverridden(function) {
+            declared = overridden
+        }
+
+        if route.fits(declared, wanted, definition, arguments) {
+            return true
+        }
+
+        // One a subclass of the class that conforms declares anew is held
+        // to the requirement as the subclass's own.
+        if conformer === route.giver {
+            return false
+        }
+
+        let own = ConformanceRoute(giver: conformer, pinned: .empty, within: conformer)
+        return own.fits(member, wanted, definition, arguments)
+    }
+}
+
+extension ConformanceRoute {
+    fn fits(_ member: Symbol, _ wanted: Symbol, _ definition: NamedTypeSymbol, _ arguments: TypeSubstitution) -> Bool {
+        if !covers(member) {
+            return false
+        }
+
+        if let field = member as? FieldSymbol, let property = wanted as? FieldSymbol {
+            return ConformanceChecker.propertyMismatch(property, field, definition, arguments, self) == none
+        }
+
+        if let function = member as? FunctionSymbol, let method = wanted as? FunctionSymbol {
+            return ConformanceChecker.mismatch(method, function, definition, arguments, self) == none
+        }
+
+        return false
+    }
+}

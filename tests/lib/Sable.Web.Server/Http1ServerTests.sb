@@ -110,10 +110,16 @@ fn aBodyTheHandlerLeavesIsReadPastForTheNextRequest() async {
     ("GET nowhere HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", 400),
     ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 501),
+    ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", 400),
+    ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", 400),
     ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nExpect: something\r\n\r\nx", 417),
     ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: x\r\n\r\n", 400),
     ("GET / HTTP/1.1\r\nHost: a\r\nBad Name: b\r\n\r\n", 400),
     ("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", 400),
+    ("GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n", 400),
+    ("GET / HTTP/1.1\r\nHost: a\r\nX: a\0b\r\n\r\n", 400),
+    ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \u{B}chunked\r\n\r\n0\r\n\r\n", 400),
+    ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \u{A0}chunked\r\n\r\n0\r\n\r\n", 501),
 ])
 fn aMalformedRequestIsRefusedAndTheConnectionClosed(_ request: String, _ code: Int) async {
     let running = await start { request in text("answered") }
@@ -124,6 +130,46 @@ fn aMalformedRequestIsRefusedAndTheConnectionClosed(_ request: String, _ code: I
     expect(response?.0.headers?["Connection"] == "close")
     expect(await raw.isClosed())
     raw.close()
+    await running.stop()
+}
+
+// RFC 9112 §2.2, §7.1: what follows such a body is no request, whether the
+// handler read it or not, or went on when it could not.
+@test(arguments: [
+    "3\nabc\r\n0\r\n\r\n",
+    "3\r\r\nabc\r\n0\r\n\r\n",
+    "3;a\rb\r\nabc\r\n0\r\n\r\n",
+    "3;a\nb\r\nabc\r\n0\r\n\r\n",
+    "3\r\nabc\n0\r\n\r\n",
+    "3\r\nabc\r\n0\r\nx: y\n\r\n",
+    "+3\r\nabc\r\n0\r\n\r\n",
+    " 3\r\nabc\r\n0\r\n\r\n",
+    "3 \r\nabc\r\n0\r\n\r\n",
+    "0x3\r\nabc\r\n0\r\n\r\n",
+    "10000000000000003\r\nabc\r\n0\r\n\r\n",
+])
+fn aMalformedChunkedBodyIsA400AndTheConnectionClosed(_ chunks: String) async {
+    let running = await start { request in
+        if request.path == "/read" {
+            return text(try await request.body.text())
+        }
+
+        if request.path == "/tried" {
+            return text((try? await request.body.text()) ?? "broken")
+        }
+
+        return text("not read")
+    }
+
+    for (path, code) in [("/read", 400), ("/tried", 200), ("/left", 200)] {
+        let raw = await RawClient.connect(running.port)
+        await raw.send("POST \(path) HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\(chunks)GET /next HTTP/1.1\r\nHost: a\r\n\r\n")
+        let response = await raw.response()
+        expect(response?.0.status.code == code, path)
+        expect(await raw.isClosed(), path)
+        raw.close()
+    }
+
     await running.stop()
 }
 
@@ -263,7 +309,7 @@ fn anUpgradeHandsTheConnectionToAWebSocket() async throws {
             }
 
             while true {
-                guard let got = try? await socket.receive(), let message = got else {
+                guard let message = try? await socket.receive() else {
                     return
                 }
 
@@ -484,5 +530,352 @@ fn aStreamToAClientThatHasGoneEndsItsConnection() async {
 
     expect(served)
     other.close()
+    await running.stop()
+}
+
+/// A response with a field or a body's type that would split it, by the
+/// request's path.
+fn splitting(_ request: HttpServerRequest) -> HttpResponse {
+    var response = text("body")
+    match request.path {
+        case "/value" => { response.headers.add("Location", "/next\r\nSet-Cookie: session=attacker") }
+        case "/name"  => { response.headers.add("X\r\nSet-Cookie", "session=attacker") }
+        case "/type"  => { response = HttpResponse(.ok, body: HttpBody(text: "a", contentType: "text/plain\r\nSet-Cookie: session=attacker")) }
+        default       => { }
+    }
+
+    return response
+}
+
+// RFC 9110 §5.5: over every version, as `HttpServer.respond` checks them.
+@test
+fn aResponseAFieldWouldSplitIsA500() async throws {
+    let running = await start { request in splitting(request) }
+    let raw = await RawClient.connect(running.port)
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    for path in ["/value", "/name", "/type"] {
+        await raw.send("GET \(path) HTTP/1.1\r\nHost: a\r\n\r\n")
+        let (head, body) = (await raw.response())!
+        expect(head.status == .internalServerError && !head.headers.contains("Set-Cookie") && body == "", path)
+        let over2 = try await client.send(priorKnowledge(.get, running.base + path))
+        expect(over2.status == .internalServerError && !over2.headers.contains("Set-Cookie"), path)
+    }
+
+    await raw.send("GET /plain HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())!.1 == "body")
+    raw.close()
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
+fn trailersThatWouldSplitTheResponseCutItShort() async throws {
+    let running = await start { request in
+        let pipe = Pipe()
+        try await pipe.writer.write("data".utf8Bytes())
+        await pipe.writer.complete()
+        let response = HttpResponse(.ok, body: HttpBody(stream: pipe.reader))
+        response.body.trailers = HttpHeaders([HttpField("X-Sum", "1\r\n\r\nHTTP/1.1 200 OK")])
+        return response
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())!.1 == "<broken>")
+    expect(await raw.isClosed())
+    raw.close()
+    let raw2 = await RawHttp2.connect(running.port)
+    await raw2.send(raw2.get(1))
+    let (stream, code) = (await raw2.reset())!
+    expect(stream == 1 && code == .internalError)
+    raw2.close()
+    await running.stop()
+}
+
+// RFC 9110 §8.6: a Content-Length is what the client claims. One past the
+// limit is refused, and one within it, or with no limit, is made no room for
+// before its bytes come: any of these ended the process.
+@test(arguments: ["/bytes", "/text", "/json", "/read"])
+fn aClaimedLengthIsRefusedBeforeAnyRoomIsMadeForIt(_ path: String) async {
+    let running = await start { request in
+        match request.path {
+            case "/bytes" => { _ = try await request.body.bytes() }
+            case "/text"  => { _ = try await request.body.text() }
+            case "/json"  => { _ = try await request.body.json(Int[].self) }
+            case "/read"  => { _ = try await request.body.read(upTo: 10) }
+            default       => { }
+        }
+
+        return text("ok")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST \(path) HTTP/1.1\r\nHost: a\r\nContent-Length: 4000000000000\r\n\r\nx")
+    let refused = await raw.response()
+    expect(refused?.0.status.code == 413 && refused?.0.headers?["Connection"] == "close")
+    raw.close()
+    let raw2 = await RawHttp2.connect(running.port)
+    await raw2.send(raw2.headers(1, [":method", "POST", ":scheme", "http", ":path", path, ":authority", "a", "content-length", "4000000000000"], end: false))
+    await raw2.send(Http2Frame(.data, streamId: 1, payload: [120]))
+    expect((await raw2.response(1))?.0[":status"] == "413")
+    await raw2.send(raw2.get(3))
+    expect((await raw2.response(3))?.1 == "ok")
+    raw2.close()
+    await running.stop()
+}
+
+@test
+fn aClaimedLengthOfNoLimitIsMadeRoomForAsItComes() async {
+    var options = HttpServerOptions()
+    options.limits.maxRequestBodySize = none
+    let running = await start(options) { request in text("read \((try await request.body.bytes()).count)") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4000000000000\r\n\r\nx")
+    raw.stream.finishWriting()
+    // The body is broken off: whatever the answer, the server goes on.
+    _ = await raw.response()
+    raw.close()
+    let raw2 = await RawHttp2.connect(running.port)
+    await raw2.send(raw2.headers(1, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "4000000000000"], end: false))
+    await raw2.send(Http2Frame(.data, streamId: 1, payload: [120]))
+    await raw2.send(.rstStream(1, .cancel))
+    await raw2.send(raw2.headers(3, [":method", "POST", ":scheme", "http", ":path", "/", ":authority", "a", "content-length", "3"], end: false))
+    await raw2.send(Http2Frame(.data, flags: Http2Frame.endStream, streamId: 3, payload: [1, 2, 3]))
+    expect((await raw2.response(3))?.1 == "read 3")
+    raw2.close()
+    await running.stop()
+}
+
+// RFC 9112 §6.3, §8: what comes after a response's length is the next
+// response, so a body that ends short of it is ended by the connection's end.
+@test(arguments: [(100, 5, false), (100_000, 5, false), (100_000, 70_000, false), (100, 5, true), (100_000, 70_000, true)])
+fn aBodyShorterThanItsLengthEndsTheConnection(_ length: Int, _ count: Int, _ byField: Bool) async {
+    let running = await start { request in request.path == "/" ? await promising(length, having: count, byField: byField) : text("next") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n")
+    let head = try! await raw.reader.readResponseHead()
+    expect(head.headers["Content-Length"] == "\(length)")
+    var come: U8[] = []
+    while let step = try? await raw.reader.read(upTo: 65536), !step.isEmpty {
+        come.append(contentsOf: step)
+    }
+
+    expect(come == U8[](repeating: 120, count: count), "nothing but the body came: \(come.count)")
+    raw.close()
+    await running.stop()
+}
+
+@test(arguments: [(5, 100, false), (70_000, 100_000, false), (5, 100_000, false), (5, 100, true), (70_000, 100_000, true)])
+fn nothingPastABodysLengthIsWritten(_ length: Int, _ count: Int, _ byField: Bool) async {
+    let running = await start { request in request.path == "/" ? await promising(length, having: count, byField: byField) : text("next") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())?.1.utf8Count == length)
+    expect((await raw.response())?.1 == "next")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aContentLengthThatIsNoneIsNotSent() async {
+    let running = await start { request in
+        let pipe = Pipe()
+        try await pipe.writer.write([120, 121])
+        await pipe.writer.complete()
+        return HttpResponse(.ok, headers: HttpHeaders([HttpField("Content-Length", "two")]), body: HttpBody(stream: pipe.reader))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    let (head, body) = (await raw.response())!
+    expect(head.headers["Content-Length"] == none && head.headers["Transfer-Encoding"] == "chunked" && body == "xy")
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn bytesPartlyReadBeforeTheyAreSentEndTheConnection() async {
+    let running = await start { request in
+        let response = text("hello")
+        _ = try await response.body.read(upTo: 2)
+        return response
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())?.1 == "<broken>")
+    expect(await raw.isClosed())
+    raw.close()
+    await running.stop()
+}
+
+// RFC 9110 §5.5: a line end in it would add a field to every response.
+@test(arguments: ["a\r\nX: b", "a\nb", "a\0"])
+fn aServerHeaderThatIsNoValueStopsTheServerFromStarting(_ name: String) async {
+    var options = HttpServerOptions(endpoints: [.loopback(port: 0)])
+    options.serverHeader = name
+    let server = HttpServer(options: options) { _ in text("ok") }
+    await expectThrows { try await server.start(cancellation: .never) }
+    expect(server.addresses.isEmpty)
+}
+
+@test
+fn aServerHeaderIsSentWithEachResponse() async {
+    var options = HttpServerOptions()
+    options.serverHeader = "Sable/1 (test)"
+    let running = await start(options) { _ in text("ok") }
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect((await raw.response())?.0.headers?["Server"] == "Sable/1 (test)")
+    raw.close()
+    await running.stop()
+}
+
+// RFC 3986 §5.2.4, §6.2.2.2: dot segments are removed, "%2E" being ".".
+@test(arguments: [
+    ("/files/../x", "/x"),
+    ("/files/%2E%2E/x", "/x"),
+    ("/files/a/../../x", "/x"),
+    ("/files/.%2e/%2E./x", "/x"),
+    ("/a/b/c/./../../g", "/a/g"),
+    ("/../../x", "/x"),
+    ("/a/b/..", "/a/"),
+    ("/a/b/.", "/a/b/"),
+    ("/..", "/"),
+    ("/.", "/"),
+    ("/a//../b", "/a/b"),
+    ("/a/../?q=/../b", "/"),
+    ("http://h/a/../b?c", "/b"),
+    ("/.../..a/a../.a/%2E%2E%2E/%2Ea", "/.../..a/a../.a/%2E%2E%2E/%2Ea"),
+    ("/a%2F../b", "/a%2F../b"),
+    ("/%252E%252E/x", "/%252E%252E/x"),
+    ("/%2", "/%2"),
+    ("a/../../x", "x"),
+    ("*", "*"),
+])
+fn aPathHasNoDotSegments(_ target: String, _ path: String) {
+    let request = HttpServerRequest(.options, target)
+    expect(request.path == path, request.path)
+    expect(request.target == target)
+}
+
+// Only the time a read waits for the client counts against its rate, not
+// what the handler does with what came: a part of the body, or all of it.
+@test(arguments: ["abcde", "abc"])
+fn aHandlerThatWorksLongBetweenReadsIsAnswered(_ first: String) async {
+    let clock = TestClock()
+    let (gate, last) = (Gate(), Gate())
+    let running = await start(clock: clock) { request in
+        var all = try await request.body.read(upTo: 100)
+        while all.count < first.utf8Count {
+            all.append(contentsOf: try await request.body.read(upTo: 100))
+        }
+
+        await gate.pass()
+        all.append(contentsOf: try await request.body.bytes())
+        await last.pass()
+        return text(.fromUtf8Lossy(all))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n\(first)")
+    await gate.waitedAt()
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(600))
+    await raw.send("abcde".dropFirst(first.utf8Count).toString())
+    gate.open()
+    await last.waitedAt()
+    await clock.advance(by: .seconds(600))
+    last.open()
+    expect(await raw.response()?.1 == "abcde")
+    raw.close()
+    await running.stop()
+}
+
+// The slow read of CVE-2019-9511 and CVE-2019-9517, over HTTP/1.1, on by
+// default.
+@test
+fn aClientThatTakesNothingOfItsResponseHasItsConnectionClosed() async {
+    let clock = TestClock()
+    let gate = Gate()
+    let running = await start(clock: clock) { request in
+        gate.arrive()
+        return HttpResponse(.ok, body: HttpBody(stream: Endless()))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    await gate.waitedAt()
+    await advance(clock, until: { running.server.connectionCount == 0 })
+    raw.close()
+    await running.stop()
+}
+
+// Nothing waits for the client while there is nothing to send, and a
+// request may let its response be taken at any rate.
+@test
+fn aQuietEventStreamIsNotCutOff() async {
+    let clock = TestClock()
+    let pipe = Pipe()
+    let running = await start(clock: clock) { request in
+        return HttpResponse(.ok, body: HttpBody(stream: pipe.reader, contentType: "text/event-stream"))
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    try! await pipe.writer.write("data: 1\n\n".utf8Bytes())
+    let head = try! await raw.reader.readResponseHead()
+    let body = raw.reader.body(try! Http1.responseFraming(head, method: .get))
+    expect(try! await body.read(upTo: 100) == "data: 1\n\n".utf8Bytes())
+    try! await clock.waitForSleepers()
+    await clock.advance(by: .seconds(3600))
+    try! await pipe.writer.write("data: 2\n\n".utf8Bytes())
+    expect(try! await body.read(upTo: 100) == "data: 2\n\n".utf8Bytes())
+    await pipe.writer.complete()
+    raw.close()
+    await running.stop()
+}
+
+@test
+fn aRequestSetsTheRateItsResponseIsTakenAt() async throws {
+    let running = await start { request in
+        let before = request.minResponseDataRate
+        request.minResponseDataRate = none
+        return text("\(before ?? 0) \(request.minResponseDataRate ?? 0)")
+    }
+
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()?.1 == "240 0")
+    raw.close()
+    await running.stop()
+}
+
+// A limit of the handler's own is a limit: 413, of a length declared or
+// found, and of a body put in the place of the request's.
+@test
+fn aBodyPastTheHandlersOwnLimitIs413() async throws {
+    let running = await start { request in
+        if request.path == "/other" {
+            let changed = request.replacing(body: HttpBody(text: "longer than that"))
+            _ = try await changed.body.text(limit: 3)
+        }
+
+        return text(try await request.body.text(limit: 3))
+    }
+
+    for (request, status) in [
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nabcd", 413),
+        ("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n", 413),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc", 200),
+        ("POST /other HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\na", 413),
+    ] {
+        let raw = await RawClient.connect(running.port)
+        await raw.send(request)
+        expect(await raw.response()?.0.status.code == status, request)
+        raw.close()
+    }
+
     await running.stop()
 }

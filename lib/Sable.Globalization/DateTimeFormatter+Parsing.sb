@@ -14,7 +14,10 @@ extension DateTimeFormatter {
     /// year of two digits is of 1950 to 2049, as it is to
     /// `Date.parse(_:pattern:)`, unless the pattern has an era, and another
     /// calendar's is of the hundred years about its year of 2000; a year
-    /// with no era is of the calendar's latest era. A Chinese calendar's
+    /// with no era is of the calendar's latest era. The year of an era counts
+    /// on past the era's end, and from before its first day, as documents
+    /// have it (Heisei 31 for all of 2019), which `Calendar.date(era:)` does
+    /// not take. A Chinese calendar's
     /// year is its related Gregorian year (`r`), or where only its year of
     /// the sixty is written, that of 1984 to 2043; a leap month is read by
     /// its name. A weekday must be the date's.
@@ -300,7 +303,7 @@ struct DateFields {
 
     /// The date of another calendar's fields.
     fn otherDate(_ calendar: Calendar) throws(ParseError) -> Date? {
-        var named = era ?? latestEra(calendar)
+        let named = era ?? latestEra(calendar)
         var y = year
         if twoDigits {
             // Of the era of 2000, about its year then.
@@ -322,14 +325,15 @@ struct DateFields {
                 throw .Invalid(at: yearAt)
             }
 
-            let extended = related + chineseEpoch(calendar)
-            named = (extended - 1).divFloor(60) + 1
-            y = (related - 4).remEuclid(60) + 1
-        } else if extended {
-            // The year counted on through the eras: that of the era it is in.
-            let shown = calendar.date(Date.of(year: 2000, month: 1, day: 1)!)
-            named = shown.era
-            y = year - shown.extendedYear + shown.year
+            y = related + chineseEpoch(calendar)
+        } else if !extended {
+            // An era's year after it ended, as in "Heisei 31" of December
+            // 2019, is one that is written.
+            guard let counted = calendar.extendedYear(named, y) else {
+                return none
+            }
+
+            y = counted
         }
 
         var m = month
@@ -339,7 +343,7 @@ struct DateFields {
         }
 
         if dayOfYear > 0 {
-            guard let first = calendar.date(era: named, year: y, month: 1, day: 1) else {
+            guard let (first, _) = calendar.day(y, 1, false, 1) else {
                 return none
             }
 
@@ -347,7 +351,7 @@ struct DateFields {
             return calendar.date(date).dayOfYear == dayOfYear ? date : none
         }
 
-        return calendar.date(era: named, year: y, month: m, isLeapMonth: isLeapMonth, day: day)
+        return calendar.day(y, m, isLeapMonth, day)?.0
     }
 
     fn time() throws(ParseError) -> TimeOfDay {
@@ -358,7 +362,7 @@ struct DateFields {
             }
 
             h = h % 12
-        } else if hourLetter == 'K' && h > 11 || hourLetter == 'k' && h < 1 {
+        } else if hourLetter == 'K' && h > 11 || hourLetter == 'k' && (h < 1 || h > 24) {
             throw .Invalid(at: hourAt)
         } else if hourLetter == 'k' {
             h = h % 24
@@ -367,10 +371,13 @@ struct DateFields {
         if hourLetter == 'h' || hourLetter == 'K' {
             h += afternoon ?? false ? 12 : 0
             if !partOfDay.isEmpty && parts[h] != partOfDay {
-                h += 12
-                if parts[h] != partOfDay {
+                // The hour of the other half, where the text did not say
+                // which half it is.
+                if afternoon != none || parts[h + 12] != partOfDay {
                     throw .Invalid(at: hourAt)
                 }
+
+                h += 12
             }
         }
 
@@ -485,15 +492,28 @@ struct DateReader {
         return found
     }
 
-    /// A number in Hebrew letters, its marks passed over.
+    /// A number in Hebrew letters, as `hebrewNumeral` writes it: those before
+    /// a geresh with letters after it are thousands, and its other marks are
+    /// passed over.
     mutating fn hebrew() throws(ParseError) -> Int {
         skipSpaces()
+        if optional(hebrewTwoThousand) {
+            return 2000
+        }
+
+        if optional(hebrewThousand) {
+            return 1000
+        }
+
         let letters = "אבגדהוזחטיכלמנסעפצקרשת".toArray()
+        var thousands = 0
         var value = 0
         var count = 0
+        var afterGeresh = false
         while at < chars.count {
             let c = chars[at].char
             if c == '\u{5F3}' || c == '\u{5F4}' || c == '"' || c == '\'' {
+                afterGeresh = c == '\u{5F3}' || c == '\''
                 at += 1
                 continue
             }
@@ -512,6 +532,12 @@ struct DateReader {
                 break
             }
 
+            if afterGeresh {
+                thousands = (thousands + value) * 1000
+                value = 0
+                afterGeresh = false
+            }
+
             value += place < 9 ? place + 1 : (place < 18 ? (place - 8) * 10 : (place - 17) * 100)
             count += 1
             at += 1
@@ -521,7 +547,7 @@ struct DateReader {
             throw .InvalidDigit(at: position)
         }
 
-        return value
+        return optional(hebrewThousands) ? (thousands + value) * 1000 : thousands + value
     }
 
     /// A number of at most so many digits.

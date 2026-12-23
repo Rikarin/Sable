@@ -266,6 +266,14 @@ extension SilGen {
         }
 
         // No box holds a union, but what it holds (#983).
+        if let unionType = described as? FlagsType, TypeMetadata.isStructuralUnion(unionType.raw) {
+            for part in unionType.parts {
+                boxer(part)
+            }
+
+            return
+        }
+
         if TypeMetadata.isStructuralUnion(described), let enumType = described as? EnumType {
             for each in enumType.cases {
                 if let payload = each.payload {
@@ -278,7 +286,7 @@ extension SilGen {
 
         let value = FlagsType.stored(described)
         let root = existentialBoxRoot()
-        let box = existentialBox(value)
+        let box = existentialBox(described)
         let name = "$boxer$\(SilGen.sanitise(described.description))"
         let opaque = OpaqueType("E")
         let function = SilFunction(name, FunctionType([opaque, .metadata], root))
@@ -413,6 +421,7 @@ extension SilGen {
     /// in the box the program names the class of, where it does.
     fn erasesAny() {
         erasingAny = true
+        optionalsHeld()
     }
 
     /// The module's optional of an opaque type named for a helper's own
@@ -996,6 +1005,19 @@ extension FunctionLowering {
             }
 
             if generator.openedShape(compiled) == none {
+                // Its instance for the existential itself runs instead,
+                // where that is a type that conforms. A requirement whose
+                // witness is not known here has none: the table's entry is
+                // given the value's own type (#837).
+                for each in opens where SilGen.requirementProtocol(compiled) == none {
+                    let given = call.substitution.lookup(each.parameter)!
+                    let asked = each.parameter.opaqueParameter.map({ [$0.constraint] }) ?? each.parameter.constraints
+                    if asked.contains(where: { Conversions.whyNotItself(given, $0) != none }) {
+                        generator.cannotOpen(compiled, call.syntax)
+                        break
+                    }
+                }
+
                 return none
             }
         }
@@ -1059,6 +1081,7 @@ extension FunctionLowering {
             openingCall = none
             for given in givens {
                 parameters.remove(given)
+                openedStorage.remove(given)
             }
 
             for temporary in temporaryParameters {
@@ -1159,6 +1182,7 @@ extension FunctionLowering {
         for i in 0..<givens.count {
             let openedType = openedTypes[i]
             if let at = changed[i] {
+                openedStorage[givens[i]] = at
                 let projected = emit(StructElementAddrInst(at, 0))
                 parameters[givens[i]] = emit(BuiltinInst("box_project_unique", .address(lowerType(openedType)!), [projected, genericMetadata[openedType]!]))
             } else {
@@ -1197,9 +1221,15 @@ extension FunctionLowering {
     /// protocol, 'any Validator<Int>', is an extension's, no requirement:
     /// code compiled once has no tables of such a protocol, so it runs the
     /// member's instance whose Self is the existential, which its
-    /// requirements are called through.
+    /// requirements are called through. So it does for a member of a generic
+    /// protocol that the existential's refines, 'any One' for 'protocol One:
+    /// Validator<Int>' (#1697).
     fn isMemberOfInstance(_ existential: BoundExpression, _ member: Symbol, _ key: String) -> Bool {
-        guard let layout = lowerType(existential.type) as? StructType, generator.isExistentialLayout(layout), generator.tabledProtocols(layout) == none else {
+        if existential === calledAsItself {
+            return true
+        }
+
+        guard let layout = lowerType(existential.type) as? StructType, generator.isExistentialLayout(layout) else {
             return false
         }
 
@@ -1212,7 +1242,26 @@ extension FunctionLowering {
             }
         }
 
-        return ofExtension && !isRequirementOf(existential, key)
+        if !ofExtension || isRequirementOf(existential, key) {
+            return false
+        }
+
+        if generator.tabledProtocols(layout) == none {
+            return true
+        }
+
+        guard let given = sub(existential.type) as? ExistentialTypeSymbol else {
+            return false
+        }
+
+        var owner: NamedTypeSymbol? = none
+        if let function = member as? FunctionSymbol {
+            owner = SilGen.ownerOf(function)
+        } else if let field = member as? FieldSymbol {
+            owner = SilGen.ownerOfField(field)
+        }
+
+        return FunctionLowering.instanceIn(given.constraint, owner) != none
     }
 
     /// The instance of a generic protocol an existential's constraint says
@@ -1512,13 +1561,113 @@ extension FunctionLowering {
 }
 
 extension FunctionLowering {
+    /// The instance of a generic protocol that a type known by its metadata
+    /// conforms to by a protocol it is known to conform to, 'H<Int>' by
+    /// 'One' for 'protocol One: H<Int>', and that protocol's existential.
+    /// 'refining', for a protocol that refines a generic one, itself.
+    fn refinedInstance(_ opened: TypeParameterSymbol, _ owner: NamedTypeSymbol, refining: Bool = false) -> (protocolType: NamedTypeSymbol, existential: TypeSymbol)? {
+        let definition = owner.originalDefinition
+        if refining {
+            if !Conversions.supertypes(definition).contains(where: { ($0 as? NamedTypeSymbol)?.isConstructed ?? false }) {
+                return none
+            }
+        } else if definition.typeParameters.isEmpty {
+            return none
+        }
+
+        for (key, _) in genericTables {
+            if !(key.parameter === opened) {
+                continue
+            }
+
+            if refining && key.protocolType === definition {
+                return (protocolType: definition, existential: ExistentialTypeSymbol(definition))
+            }
+
+            if let instance = FunctionLowering.supertypeOf(key.protocolType, definition), instance.isConstructed || refining {
+                return (protocolType: instance, existential: ExistentialTypeSymbol(key.protocolType))
+            }
+        }
+
+        return none
+    }
+
+    /// The existential of a value lent out of another's box: that box again,
+    /// with the tables this one has. None for a value from elsewhere.
+    fn heldAgain(_ held: SilValue, _ opened: TypeParameterSymbol, _ existential: TypeSymbol) -> SilValue? {
+        guard let projected = held as? BuiltinInst, projected.name == "box_project", let layout = lowerType(existential) as? StructType, let protocols = generator.tabledProtocols(layout),
+            let metadata = genericMetadata[opened] else {
+            return none
+        }
+
+        let box = emit(CopyValueInst(projected.operands[0]))
+        var fields: SilValue[] = [box]
+        fields.append(contentsOf: boxedAs(box, opened, metadata, protocols, { self.erasedTables(opened, protocols, metadata) }))
+        return emit(StructInst(layout, fields))
+    }
+
+    /// A call of a protocol's extension's member on a value of a type known
+    /// by its metadata, 'held', as one on the existential made of it: the
+    /// member's instance whose Self is that, which its requirements are
+    /// called through. None where it is not lowered, or never returns.
+    fn throughRefined(
+        _ call: BoundCall,
+        _ callee: FunctionSymbol,
+        _ bound: TypeSubstitution,
+        _ opened: TypeParameterSymbol,
+        _ held: SilValue,
+        _ instance: (protocolType: NamedTypeSymbol, existential: TypeSymbol)
+    ) -> SilValue? {
+        guard let receiver = call.receiver, let selfParameter = SilGen.ownerOf(callee)?.originalDefinition.selfTypeParameter,
+            let existential = heldAgain(held, opened, instance.existential) ?? erased(owned(held), opened, BoundConversion(receiver.syntax, instance.existential, receiver, .Existential)) else {
+            return none
+        }
+
+        let selfAs = BoundParameterAccess(receiver.syntax, .synthetic("self", symbol, instance.existential))
+        evaluated[selfAs] = existential
+        defer {
+            evaluated.remove(selfAs)
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in bound.parameters {
+            if let known = bound.lookup(parameter) {
+                map[parameter] = known
+            }
+        }
+
+        map[selfParameter] = instance.existential
+        let parameters = instance.protocolType.originalDefinition.typeParameters
+        for i in 0..<instance.protocolType.typeArguments.count {
+            map[parameters[i]] = sub(instance.protocolType.typeArguments[i])
+        }
+
+        let made = BoundCall(call.syntax, selfAs, callee, call.arguments, type: call.type)
+        made.substitution = TypeSubstitution(map)
+        calledAsItself = selfAs
+        guard let value = expression(made) else {
+            return none
+        }
+
+        let result = value.type == .unit ? value : owned(value)
+        if current != none {
+            destroy(existential)
+        }
+
+        return result
+    }
+}
+
+extension FunctionLowering {
     /// A member of a protocol's extension called on a value of a type an
     /// opened existential or Type made known by its metadata alone, whose
     /// body cannot be compiled once ('Self.rules(&r)' of a 'Rules<Self>'):
     /// the instance for each type of the program that conforms, called
     /// with the value copied out as that type, the one its metadata is
-    /// chosen as the program runs; a trap for a type none is made for (an
-    /// instance of a generic type). Its arguments are evaluated once, before
+    /// chosen as the program runs. A member of a generic protocol that the
+    /// type is known by one refining, and one of a protocol refining a
+    /// generic one for an instance of a generic type, is the existential's
+    /// (throughRefined); for any other instance of a generic type, a trap. Its arguments are evaluated once, before
     /// it. For a call it cannot serve (one that changes the value, or whose
     /// arguments or result are of the type), nothing is emitted and
     /// 'refused' says why.
@@ -1555,6 +1704,20 @@ extension FunctionLowering {
             if parameter.modifier != .None && parameter.modifier != .In || parameter.isVariadic || parameter.isByReference {
                 return (value: none, refused: "its parameter '\(parameter.name)' is not taken by value")
             }
+        }
+
+        // Of a generic protocol, reached through one that refines it: its
+        // instance whose Self is that one's existential, made of the value.
+        if let instance = refinedInstance(opened, owner) {
+            guard let selfValue = borrow(receiver) else {
+                return (value: none, refused: none)
+            }
+
+            guard let result = throughRefined(call, callee, bound, opened, selfValue, instance) else {
+                return (value: none, refused: none)
+            }
+
+            return (value: result, refused: none)
         }
 
         // An instance for each, made for this call: not for a protocol
@@ -1644,8 +1807,20 @@ extension FunctionLowering {
             current = next
         }
 
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "no instance of '\(callee.name)' is made for the type the value is"))
-        jump(UnreachableInst())
+        // An instance of a generic type, whose own instance of the member is
+        // not made: the existential's, where the member's protocol refines a
+        // generic one, which its body may use a member of (#1697).
+        if let instance = refinedInstance(opened, owner, refining: true), !generator.conformingTypes(owner.originalDefinition, tryingEach: true, generic: true).isEmpty {
+            let made = BoundCall(call.syntax, receiver, callee, reads, type: call.type)
+            made.substitution = call.substitution
+            if let value = throughRefined(made, callee, bound, opened, selfValue, instance), current != none {
+                branch(after, returnsValue ? [value] : [])
+            }
+        } else {
+            _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "no instance of '\(callee.name)' is made for the type the value is"))
+            jump(UnreachableInst())
+        }
+
         current = after
         for value in values {
             destroy(value)

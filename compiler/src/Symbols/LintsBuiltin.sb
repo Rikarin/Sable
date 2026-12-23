@@ -152,14 +152,6 @@ final class BodyFacts {
             }
         } else if let local = node as? BoundLocalFunction {
             localFunctions.append(local.symbol)
-        } else if let attempt = node as? BoundDo {
-            // A catch's 'where' reads what it names, though it is no child
-            // of the 'do': 'catch E.Busy where tries < 100'.
-            for each in attempt.catches {
-                if let guarded = each.guardExpression {
-                    walk(guarded, patternOrigin)
-                }
-            }
         }
 
         for child in node.children {
@@ -381,7 +373,7 @@ final class UnusedParameterLint: Lint {
             var candidates = [function]
             candidates.append(contentsOf: facts.localFunctions)
             for candidate in candidates {
-                if UnusedParameterLint.signatureIsDictated(candidate) {
+                if UnusedParameterLint.signatureIsDictated(context, candidate) {
                     continue
                 }
 
@@ -406,14 +398,14 @@ final class UnusedParameterLint: Lint {
                     // Callers write the label, so it stays: a parameter whose
                     // name is its label keeps that name as the label.
                     let identifier = syntax.identifier
-                    let renamed = "_" + identifier.text
+                    let renamed = "_" + identifier.name
                     var keepsLabel = true
                     if let label = syntax.label, !label.isMissing {
                         keepsLabel = false
                     }
 
                     let fix = keepsLabel
-                        ? LintContext.fix("Name the parameter '\(renamed)', keeping its label", [TextChange(identifier.span, "\(identifier.text) \(renamed)")])
+                        ? LintContext.fix("Name the parameter '\(renamed)', keeping its label", [TextChange(identifier.span, "\(identifier.name) \(renamed)")])
                         : LintContext.fix("Name the parameter '\(renamed)'", [TextChange(identifier.span, renamed)])
                     context.report(syntax.node, "parameter '\(parameter.name)' is never read; name it '_\(parameter.name)' if the signature needs it", fix)
                 }
@@ -424,19 +416,22 @@ final class UnusedParameterLint: Lint {
     /// A signature the function does not choose: an accessor's, an
     /// override's, an entry point's, or one that may satisfy a protocol's
     /// requirement of that name.
-    static fn signatureIsDictated(_ function: FunctionSymbol) -> Bool {
+    static fn signatureIsDictated(_ context: LintContext, _ function: FunctionSymbol) -> Bool {
         if function.functionKind == .Accessor || function.functionKind == .Deinitializer || function.isOverride || function.isAbstract || function.name == "main" {
             return true
         }
 
-        return UnusedParameterLint.namedBySupertype(function)
+        return UnusedParameterLint.namedBySupertype(context, function)
     }
 
     /// Whether a member of a type or an extension may be what a protocol of
     /// its type requires, or what a base class's member of that name is: a
-    /// supertype names it.
-    static fn namedBySupertype(_ member: Symbol) -> Bool {
+    /// supertype names it, one an extension gives the type (on a condition
+    /// too), or a protocol of a subclass, which its base's member meets
+    /// (#1663). Of an alias or a nested type, an associated type.
+    static fn namedBySupertype(_ context: LintContext, _ member: Symbol) -> Bool {
         var owner: NamedTypeSymbol? = none
+        var pending: NamedTypeSymbol[] = []
         if let extended = member.containingSymbol as? ExtensionSymbol {
             owner = extended.extendedType
         } else if let type = member.containingSymbol as? NamedTypeSymbol {
@@ -452,15 +447,20 @@ final class UnusedParameterLint: Lint {
         }
 
         var seen = Set<Symbol>()
-        var pending: NamedTypeSymbol[] = []
         for base in type.baseTypes {
             if let named = base as? NamedTypeSymbol {
                 pending.append(named)
             }
         }
 
-        for conformance in type.derivedConformances {
-            pending.append(conformance)
+        pending.append(contentsOf: UnusedParameterLint.conformances(type))
+        // A subclass's protocols alone: a member of its own by the name is
+        // another, or an override of this one.
+        if type.typeKind == .Class {
+            for subclass in context.names.subclasses(context.compilation, of: type.originalDefinition) {
+                pending.append(contentsOf: UnusedParameterLint.conformances(subclass))
+                pending.append(contentsOf: subclass.baseTypes.compactMap { $0 as? NamedTypeSymbol }.filter { $0.typeKind == .Protocol })
+            }
         }
 
         while !pending.isEmpty {
@@ -473,7 +473,7 @@ final class UnusedParameterLint: Lint {
             seen.insert(definition)
             // A protocol's requirement, or a base class's method an override
             // would replace.
-            if !definition.members(named: member.name).isEmpty {
+            if !definition.members(named: member.name).isEmpty || definition.associatedTypes.contains(where: { $0.name == member.name }) {
                 return true
             }
 
@@ -485,6 +485,17 @@ final class UnusedParameterLint: Lint {
         }
 
         return false
+    }
+
+    /// The protocols '@derive' and extensions conform a type to.
+    static fn conformances(_ type: NamedTypeSymbol) -> NamedTypeSymbol[] {
+        let definition = type.originalDefinition
+        var found = definition.derivedConformances
+        for extended in definition.extensions {
+            found.append(contentsOf: extended.conformances.compactMap { $0 as? NamedTypeSymbol })
+        }
+
+        return found
     }
 }
 
@@ -1026,11 +1037,7 @@ final class CopyAndWriteBackLint: Lint {
 
     /// The same key: the same expression, word for word.
     static fn sameKey(_ a: BoundExpression, _ b: BoundExpression) -> Bool {
-        return CopyAndWriteBackLint.isPure(a) && CopyAndWriteBackLint.words(a.syntax.text) == CopyAndWriteBackLint.words(b.syntax.text)
-    }
-
-    static fn words(_ text: String) -> String {
-        return text.replacing(" ", with: "").replacing("\t", with: "").replacing("\r", with: "").replacing("\n", with: "")
+        return CopyAndWriteBackLint.isPure(a) && WastedWork.words(a.syntax) == WastedWork.words(b.syntax)
     }
 
     /// The locals and parameters a key is made of.
@@ -1333,7 +1340,7 @@ final class NeedlessDiscardLint: Lint {
             return false
         }
 
-        return brace.statements.count == 1
+        return Binder.saying(brace.statements).count == 1
     }
 }
 

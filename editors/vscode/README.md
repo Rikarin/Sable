@@ -19,6 +19,14 @@ through `sable` too.
   code after reads comes back). **Organize imports** sorts the imports and drops the unused ones;
   to run it on save, add `"source.organizeImports": "explicit"` to `editor.codeActionsOnSave`.
   Each edit is formatted when the file was.
+- **More of them** in the Refactor menu: a call or a function inlined, a parameter or a constant
+  extracted, **Change the signature** with every call, a declaration **moved** to another file or
+  module, a protocol, an extension or a superclass extracted, an initialiser, a conformance or
+  overrides generated, a property encapsulated, and `if`, `guard`, `match`, closures, functions and
+  computed properties written the other way. One that cannot be done is greyed, with the reason;
+  none is made that would leave the program wrong.
+- **A file moved** to another module's folder has its `module` line, its imports and what must be
+  `public` changed with it.
 - **Inlay hints** for inferred types (of locals, and of closures), for the parameter an argument
   without a label is for, and for the roots the compiler infers; each kind can be turned off.
 - **Status**: the `{}` by the language's name in the status bar shows the package the file is in,

@@ -1106,7 +1106,7 @@ fn main() {
     }
 
     fn viaClosure<T>(_ state: inout State<T>, _ value: T) -> Int {
-        let run = () => {
+        fn run() {
             state.log.append(value)
             state.inner.last = value
         }
@@ -2458,3 +2458,140 @@ fn main() {
     print(s is any Error)
     print(caught(s as! any Error))
 }
+
+//=== a-generic-requirement-takes-a-concrete-inout-argument
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A '&list' of a List where 'W: Sink' is taken, in a generic class compiled
+// once: its address was passed as it is, and SIL verification failed, as of
+// a 'Mutex<any AsyncWriter>' over a compressing writer (#1688).
+module Test
+
+protocol Sink {
+    mutating fn put(_ n: Int)
+    var total: Int { get }
+}
+
+struct List: Sink {
+    var items: Int[] = []
+
+    mutating fn put(_ n: Int) { items.append(n) }
+    var total: Int => items.count
+}
+
+struct Fn<T>: Sink {
+    var sum = 0
+    let by: (T) -> Int
+    let one: T
+
+    init(_ one: T, _ by: @escaping (T) -> Int) {
+        self.one = one
+        self.by = by
+    }
+
+    mutating fn put(_ n: Int) { sum += n * by(one) }
+    var total: Int => sum
+}
+
+protocol Coder {
+    init()
+    mutating fn code<W: Sink>(_ n: Int, into sink: inout W) throws -> Int
+    fn both<A: Sink, B: Sink>(_ a: inout A, _ b: inout B, with extra: W2<A>)
+    static fn swap2<T>(_ a: inout T, _ b: inout T)
+    fn fill(_ xs: inout Int[:])
+}
+
+struct W2<A> {
+    let a: A?
+}
+
+struct Failed: Error { }
+
+struct Twice: Coder {
+    init() { }
+
+    mutating fn code<W: Sink>(_ n: Int, into sink: inout W) throws -> Int {
+        sink.put(n)
+        if n < 0 {
+            throw Failed()
+        }
+        sink.put(n)
+        return sink.total
+    }
+
+    fn both<A: Sink, B: Sink>(_ a: inout A, _ b: inout B, with extra: W2<A>) {
+        a.put(1)
+        b.put(2)
+        if let more = extra.a {
+            a = more
+        }
+    }
+
+    static fn swap2<T>(_ a: inout T, _ b: inout T) {
+        let t = a
+        a = b
+        b = t
+    }
+
+    fn fill(_ xs: inout Int[:]) {
+        for i in 0..<xs.count {
+            xs[i] = 9
+        }
+    }
+}
+
+protocol Target {
+    fn write(_ n: Int) -> String
+}
+
+final class End: Target {
+    init() { }
+    fn write(_ n: Int) -> String => "\(n)"
+}
+
+struct Holder {
+    var list = List()
+    var lists = [List(), List()]
+}
+
+final class Coding<C: Coder, Inner: Target>: Target {
+    var coder: C
+    let inner: Inner
+    var holder = Holder()
+
+    init(_ inner: Inner, coder: C = C()) {
+        self.coder = coder
+        self.inner = inner
+    }
+
+    fn write(_ n: Int) -> String {
+        var list = List()
+        var said = ""
+        said += "\((try? coder.code(n, into: &list)) ?? -1) "
+        said += "\((try? coder.code(-1, into: &list)) ?? -1) "
+        said += "\((try? coder.code(n, into: &holder.list)) ?? -1) "
+        said += "\((try? coder.code(n, into: &holder.lists[1])) ?? -1) "
+        var other = Fn<Inner>(inner, { $0.write(3).count })
+        said += "\((try? coder.code(n, into: &other)) ?? -1) "
+        coder.both(&list, &other, with: W2(a: holder.list))
+        said += "\(list.total) \(other.total) "
+        var a = "a"
+        var b = "b"
+        C.swap2(&a, &b)
+        said += a + b
+        var xs = [1, 2, 3]
+        coder.fill(&xs)
+        coder.fill(&holder.list.items[0..<1])
+        said += "\(xs) \(holder.list.items) "
+        return said + inner.write(list.items.count)
+    }
+}
+
+fn show(_ t: any Target) -> String => t.write(5)
+
+fn both<T: Target>(_ t: T) -> String => t.write(5)
+
+let first = Coding<Twice, End>(End())
+print(show(first))
+let wrapped: any Target = first
+print(both(wrapped))

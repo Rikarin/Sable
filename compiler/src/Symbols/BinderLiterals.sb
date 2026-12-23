@@ -110,7 +110,7 @@ extension Binder {
         var bound: BoundExpression?[] = []
         for element in written {
             if !literalElements || !Binder.takesOthersType(element) {
-                bound.append(bindExpression(element, expectedType: expectedElement))
+                bound.append(bindElement(element, expectedElement))
             } else {
                 bound.append(none)
             }
@@ -138,7 +138,7 @@ extension Binder {
 
             for i in 0..<bound.count {
                 if bound[i] == none {
-                    bound[i] = bindExpression(written[i], expectedType: others.isError ? none : others)
+                    bound[i] = bindElement(written[i], others.isError ? none : others)
                 }
             }
         }
@@ -175,15 +175,13 @@ extension Binder {
         } else if elements.isEmpty {
             elementType = ErrorTypeSymbol.instance
         } else {
+            // '[1, 0.5]' and '[[1], [0.5]]': numbers of which one is a float
+            // are all floats, as the literals of '1 + 0.5' are.
+            agreeOnNumbers(&elements)
+
             // '[a, none]' holds a 'G?': the elements that are something say
             // what, and a 'none' among them makes it optional.
             elementType = (elements.first(where: { !Binder.isUntypedNone($0) }) ?? elements[0]).type
-            // '[1, 0.5]': numeric literals of which one is a float are all
-            // floats, as the literals of '1 + 0.5' are.
-            if elementType.equals(core.int) && elements.contains(where: { $0.type.equals(core.f64) })
-                && elements.allSatisfy({ Binder.isLiteral($0) && ($0.type.equals(core.int) || $0.type.equals(core.f64)) }) {
-                elementType = core.f64
-            }
 
             var optionalOfSomething = false
             if let optional = elementType as? OptionalTypeSymbol, !optional.underlyingType.isError {
@@ -312,25 +310,17 @@ extension Binder {
             expectedValue = wanted.typeArguments[1]
         }
 
-        var entries: BoundDictionaryEntry[] = []
-        var keyType = expectedKey
-        var valueType = expectedValue
-
-        for entry in syntax.entries {
-            let key = bindExpression(entry.key, expectedType: keyType)
-            let value = bindExpression(entry.value, expectedType: valueType)
-
-            let keyIs = keyType ?? key.type
-            let valueIs = valueType ?? value.type
-            keyType = keyIs
-            valueType = valueIs
-
-            entries.append(BoundDictionaryEntry(convert(key, keyIs, entry.key.node), convert(value, valueIs, entry.value.node)))
-        }
-
-        guard let key = keyType, let value = valueType else {
+        let written = syntax.entries.toArray()
+        let keys = bindColumn(written.map { $0.key }, expectedKey)
+        let values = bindColumn(written.map { $0.value }, expectedValue)
+        guard let (keyParts, key) = keys, let (valueParts, value) = values else {
             error(.ERR_CannotInferType, syntax.node.span, "an empty dictionary needs a type annotation")
             return BoundError(syntax.node)
+        }
+
+        var entries: BoundDictionaryEntry[] = []
+        for i in 0..<written.count {
+            entries.append(BoundDictionaryEntry(keyParts[i], valueParts[i]))
         }
 
         guard let dictionary = core.dictionary else {
@@ -357,7 +347,7 @@ extension Binder {
         if let inferred = inferredRecordType(syntax) {
             type = inferred
         } else {
-            type = sub(compilation.typeBinder.bindType(syntax.type, containingSymbol, scope))
+            type = writtenType(sub(compilation.typeBinder.bindType(syntax.type, containingSymbol, scope)), syntax.type.node.span)
         }
 
         guard let named = type as? NamedTypeSymbol else {
@@ -373,7 +363,7 @@ extension Binder {
         var initialized: String[] = []
 
         for initializer in syntax.fields {
-            let name = initializer.nameToken.text
+            let name = initializer.nameToken.name
             var field: FieldSymbol? = none
             for member in reached(named.members(named: name)) {
                 if let found = member as? FieldSymbol {
@@ -415,7 +405,7 @@ extension Binder {
 
             var value: BoundExpression
             if let expression = initializer.expression {
-                value = convert(bindExpression(expression, expectedType: fieldType), fieldType, expression.node)
+                value = convert(bindGiven(expression, fieldType, isSendable: target.isSendable), fieldType, expression.node)
                 // 'Work { run: { … } }': stored in a '@Sendable' property.
                 if target.isSendable {
                     checkSendableClosure(value, "'\(target.name)'")
@@ -460,7 +450,7 @@ extension Binder {
             return none
         }
 
-        let found = compilation.typeBinder.lookup(name.identifier.text, containingSymbol, scope, name.node.span)
+        let found = compilation.typeBinder.lookup(name.identifier.name, containingSymbol, scope, name.node.span)
         guard let definition = found as? NamedTypeSymbol, definition.typeArguments.isEmpty, !definition.typeParameters.isEmpty else {
             return none
         }
@@ -476,7 +466,7 @@ extension Binder {
             }
 
             var field: FieldSymbol? = none
-            for member in reached(definition.members(named: initializer.nameToken.text)) {
+            for member in reached(definition.members(named: initializer.nameToken.name)) {
                 if let found = member as? FieldSymbol {
                     field = found
                     break

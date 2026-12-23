@@ -350,6 +350,7 @@ _Noreturn static void stop_trapped(void) {
 // with the exception's code, as Windows would end it, but before Windows
 // Error Reporting is asked to report it or show its dialog.
 static LONG WINAPI end_unreported(EXCEPTION_POINTERS *exception) {
+    terminal_restore();
     TerminateProcess(GetCurrentProcess(), (UINT)exception->ExceptionRecord->ExceptionCode);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -1673,6 +1674,10 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
         } else {
             done = socket_set(handle, IPPROTO_IP, IP_RECVECN, 1);
         }
+    } else if (option == NET_OPTION_DONT_FRAGMENT && socket_is_six(handle)) {
+        // Of a dual-stack socket's IPv4 datagrams too.
+        done = socket_set(handle, IPPROTO_IPV6, IPV6_DONTFRAG, value != 0);
+        (void)socket_set(handle, IPPROTO_IP, IP_DONTFRAGMENT, value != 0);
     } else if (option == NET_OPTION_COALESCE) {
         // As large as a datagram can be: the system coalesces up to it.
         DWORD most = value != 0 ? 65535 - 8 - 20 : 0;

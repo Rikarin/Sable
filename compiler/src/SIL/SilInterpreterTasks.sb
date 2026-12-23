@@ -41,6 +41,15 @@ final class InterpretedTask {
     var done: Bool = false
     var finishing: Bool = false
     var cancelled: Bool = false
+
+    /// The cancellation shields it is in, which of them the outermost is,
+    /// its parent's it was made in, and whether it is cancelled once out:
+    /// runtime/tasks.c's.
+    var shields: Int = 0
+    var shield: Int = 0
+    var madeIn: Int = 0
+    var cancelHeld: Bool = false
+
     var sleeping: Bool = false
     var queued: Bool = false
     var timed: Bool = false
@@ -75,7 +84,7 @@ final class InterpretedTask {
 
     /// Its cancellation handlers, the latest last: each a function and the
     /// object it is given.
-    var handlers: (run: String, context: HeapObject)[] = []
+    var handlers: (run: String, context: HeapObject, isShielded: Bool)[] = []
 
     /// The wait list it is parked in so that its cancellation wakes it
     /// (WaitList.parkCancellably), if it is: the list names it.
@@ -463,20 +472,39 @@ extension SilInterpreter {
     /// Marked; its handlers run, the latest first; woken if it sleeps; and
     /// so on through its children.
     fn cancel(_ task: InterpretedTask, _ depth: Int) throws(SilTrap) {
-        if task.done || task.cancelled {
+        if task.done || task.cancelled || task.cancelHeld {
             return
         }
 
-        task.cancelled = true
+        let shielded = task.shields > 0
+        if shielded {
+            task.cancelHeld = true
+        } else {
+            task.cancelled = true
+        }
+
         var i = task.handlers.count - 1
         while i >= 0 {
-            let (run, context) = task.handlers[i]
+            let (run, context, isShielded) = task.handlers[i]
+            i -= 1
+            if isShielded {
+                continue
+            }
+
             guard let function = silModule.find(run) else {
                 throw SilTrap("call to undefined @\(run)")
             }
 
             _ = try call(function, [context], depth + 1)
-            i -= 1
+        }
+
+        let children = task.children
+        if shielded {
+            for child in children where child.madeIn != task.shield {
+                try cancel(child, depth)
+            }
+
+            return
         }
 
         if task.sleeping {
@@ -491,7 +519,6 @@ extension SilInterpreter {
         }
 
         ioCancel(task, resume: true)
-        let children = task.children
         for child in children {
             try cancel(child, depth)
         }
@@ -568,6 +595,7 @@ extension SilInterpreter {
                 let task = InterpretedTask(operands[0]! as! String, operands[1]! as! String, operands[2]! as! String, operands[3])
                 task.parent = parent
                 task.cancelled = (parent?.cancelled ?? false) || spawnCancelled
+                task.madeIn = parent.map({ $0.shields > 0 ? $0.shield : 0 }) ?? 0
                 task.priority = priority >= 0 ? priority : parent?.priority ?? SilInterpreter.mediumPriority
                 task.escalated = task.priority
                 task.locals = SilInterpreter.retained(parent?.locals)
@@ -790,6 +818,42 @@ extension SilInterpreter {
 
             case "task_is_cancelled" => return current.cancelled
 
+            case "task_handle_cancelled" => {
+                guard let task = tasks[SilInterpreter.integer(operands[0])] else {
+                    return false
+                }
+
+                return task.cancelled || task.cancelHeld
+            }
+
+            // One no longer known has finished, and been let go of.
+            case "task_handle_finished" => return tasks[SilInterpreter.integer(operands[0])]?.done ?? true
+
+            case "task_shield_enter" => {
+                if current.shields == 0 {
+                    current.shield += 1
+                    current.cancelHeld = current.cancelled
+                    current.cancelled = false
+                }
+
+                current.shields += 1
+                return none
+            }
+
+            // Cancelled again, and the children made in it with it.
+            case "task_shield_leave" => {
+                current.shields -= 1
+                if current.shields == 0 && current.cancelHeld {
+                    current.cancelled = true
+                    current.cancelHeld = false
+                    for child in current.children {
+                        try cancel(child, depth)
+                    }
+                }
+
+                return none
+            }
+
             case "task_priority" => return current.priority
 
             // A handler for the running task, run at once if it is already
@@ -797,7 +861,7 @@ extension SilInterpreter {
             case "task_handler_push" => {
                 let run = operands[0]! as! String
                 let context = operands[1]! as! HeapObject
-                current.handlers.append((run: run, context: context))
+                current.handlers.append((run: run, context: context, isShielded: current.shields > 0))
                 if current.cancelled {
                     guard let function = silModule.find(run) else {
                         throw SilTrap("call to undefined @\(run)")
@@ -810,7 +874,7 @@ extension SilInterpreter {
             }
 
             case "task_handler_pop" => {
-                let (_, context) = current.handlers.removeLast()
+                let (_, context, _) = current.handlers.removeLast()
                 try release(context.type, context, depth)
                 return none
             }

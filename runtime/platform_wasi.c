@@ -1443,6 +1443,20 @@ static bool process_kill_tree(const PlatformProcess *process) {
     return false;
 }
 
+static bool parent_watch(int64_t id, bool tree) {
+    (void)id, (void)tree;
+    return false;
+}
+
+static void parent_wait(int64_t id) {
+    (void)id;
+}
+
+_Noreturn static void process_end_killed(bool tree) {
+    (void)tree;
+    __builtin_trap();
+}
+
 // Nor sees another process.
 static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
     (void)id, (void)found, (void)context;
@@ -1562,6 +1576,27 @@ static void terminal_show(int shown) {
 static void terminal_restore(void) {
 }
 
+__attribute__((unused)) static int64_t terminal_note_open(int64_t input, int64_t output) {
+    (void)input;
+    (void)output;
+    return TERMINAL_NOTE_NONE;
+}
+
+__attribute__((unused)) static bool terminal_note_write(int64_t note, const char *ending, size_t ending_length, const char *resuming,
+    size_t resuming_length) {
+    (void)note, (void)ending, (void)ending_length, (void)resuming, (void)resuming_length;
+    return true;
+}
+
+__attribute__((unused)) static bool terminal_note_is(int64_t note) {
+    (void)note;
+    return false;
+}
+
+__attribute__((unused)) static void terminal_note_close(int64_t note) {
+    (void)note;
+}
+
 __attribute__((unused)) static void terminal_watch(void) {
 }
 
@@ -1608,6 +1643,11 @@ static bool pty_resize(Pty *pty, int columns, int rows) {
 }
 
 static int pty_mode(const Pty *pty) {
+    (void)pty;
+    return -1;
+}
+
+static intptr_t pty_terminal(const Pty *pty) {
     (void)pty;
     return -1;
 }

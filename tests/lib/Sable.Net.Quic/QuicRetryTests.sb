@@ -1,0 +1,349 @@
+module QuicRetryTests
+
+// Retry (RFC 9000 §8.1.2, §17.2.5) (Sable.Net.Quic): its integrity tag as
+// RFC 9001 §5.8 and RFC 9369 §3.3.3 have it, worked out here from their
+// keys and not by the library, so that two ends wrong in the same way do
+// not agree; a client that answers one, and those it takes no notice of;
+// and a listener's tokens, taken from the client they were made for alone,
+// and for a short time.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Rfc9001
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+/// The tag of a Retry of the version, without its tag, answering a client
+/// that sent to the Destination Connection ID.
+fn integrityTag(_ retry: U8[], original: U8[], _ version: QuicVersion) throws -> U8[] {
+    let key = version == .v2 ? hex("8fb4b01b56ac48e260fbcbcead7ccc92") : hex("be0c690b9f66575a1d766b54e368c84e")
+    let nonce = version == .v2 ? hex("d86969bc2d7c6d9990efb04a") : hex("461599d35d632bf2239825bb")
+    var tag = U8[](repeating: 0, count: 16)
+    var empty: U8[] = []
+    try AesGcm(key: SymmetricKey(key)).seal(inPlace: &empty, nonce: nonce, associatedData: joined([U8(original.count)], joined(original, retry)), tag: &tag)
+    return tag
+}
+
+/// The id of the Retries made here.
+let retryId: U8[] = [1, 2, 3, 4, 5, 6, 7, 8]
+
+/// A Retry packet of the version, without its tag.
+fn bareRetry(to destination: U8[], from source: U8[], token: U8[], _ version: QuicVersion) -> U8[] {
+    // The kind is 3 in version 1, and 0 in version 2.
+    var packet = version == .v2 ? hex("cf6b3343cf") : hex("ff00000001")
+    packet.append(U8(destination.count))
+    packet.append(contentsOf: destination)
+    packet.append(U8(source.count))
+    packet.append(contentsOf: source)
+    packet.append(contentsOf: token)
+    return packet
+}
+
+/// What the header of an Initial packet has, and its payload.
+struct Opened {
+    var destination: U8[] = []
+    var source: U8[] = []
+    var token: U8[] = []
+    var number: Int = 0
+    var payload: U8[] = []
+}
+
+/// An Initial packet opened with the keys of the id, the client's or the
+/// server's.
+fn opened(_ packet: U8[], client: Bool, keysOf id: U8[]? = none, _ version: QuicVersion = .v1) throws -> Opened {
+    var found = Opened()
+    var at = 6 + Int(packet[5])
+    found.destination = packet[6..<at].toArray()
+    let end = at + 1 + Int(packet[at])
+    found.source = packet[at + 1..<end].toArray()
+    at = end
+    let length = require(QuicVarint.read(packet, at: &at))
+    found.token = packet[at..<at + length].toArray()
+    at += length
+    let count = require(QuicVarint.read(packet, at: &at))
+    let keys = QuicPacketKeys.initial(connectionId: id ?? found.destination, client: client, version: version)
+    let (header, numberLength) = require(keys.unmaskHeader(packet, numberAt: at))
+    for byte in header[at..<at + numberLength] {
+        found.number = found.number << 8 | Int(byte)
+    }
+
+    found.payload = require(keys.open(header: header, packetNumber: found.number, payload: packet[at + numberLength..<at + count]))
+    return found
+}
+
+@test
+fn theTagsOfTheRfcsRetriesAreTheirs() throws {
+    let whole = Rfc9001.retry
+    expect(try integrityTag(whole[0..<20].toArray(), original: Rfc9001.connectionId, .v1) == whole[20..<36].toArray())
+    // RFC 9369, appendix A.4.
+    let second = hex("cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6")
+    expect(try integrityTag(second[0..<20].toArray(), original: Rfc9001.connectionId, .v2) == second[20..<36].toArray())
+}
+
+// ---- A client -------------------------------------------------------------------------
+
+/// A client of the version that has sent its ClientHello, which takes two
+/// datagrams with a post-quantum key, and the first of them.
+struct Asked {
+    let identity: QuicTestIdentity
+    var client: QuicEngine
+    let first: Opened
+    let count: Int
+    let version: QuicVersion
+
+    init(_ version: QuicVersion) throws {
+        identity = QuicTestIdentity()
+        var options = identity.clientOptions()
+        options.connection.versions = [version]
+        client = QuicEngine(host: "localhost", address: serverAddress, options: options, now: .origin)
+        let sent = drained(&client)
+        first = try opened(sent[0], client: true, version)
+        count = sent.count
+        self.version = version
+    }
+
+    /// A Retry that answers it, its tag as it should be.
+    fn retry(from source: U8[] = retryId, token: U8[] = [0x74, 0x6F, 0x6B]) throws -> U8[] {
+        let bare = bareRetry(to: first.source, from: source, token: token, version)
+        return joined(bare, try integrityTag(bare, original: first.destination, version))
+    }
+
+    /// The Retry given to the client, and what it sends for it, if anything.
+    mutating fn answer(_ retry: U8[]) -> U8[][] {
+        client.receive(retry, from: serverAddress, now: .origin)
+        return drained(&client)
+    }
+}
+
+/// What the client has to send.
+fn drained(_ client: inout QuicEngine) -> U8[][] {
+    var all: U8[][] = []
+    while let datagram = client.poll(now: .origin) {
+        all.append(datagram)
+    }
+
+    return all
+}
+
+@test(arguments: [QuicVersion.v1, .v2])
+fn aClientAnswersARetryWithItsToken(_ version: QuicVersion) throws {
+    var asked = try Asked(version)
+    let again = asked.answer(try asked.retry())
+    require(again.count == asked.count)
+    let second = try opened(again[0], client: true, version)
+    // To the Retry's id, under its keys; its own id kept, the packet numbers
+    // going on (RFC 9000 §17.2.5.2, §17.2.5.3), the ClientHello again.
+    expect(second.destination == retryId && second.token == [0x74, 0x6F, 0x6B])
+    expect(second.source == asked.first.source && second.number == asked.first.number + asked.count)
+    expect(asked.first.token.isEmpty)
+    for each in again {
+        let next = try opened(each, client: true, version)
+        expect(each.count >= 1200 && next.destination == second.destination && next.token == second.token)
+    }
+
+    // A server that says so in its transport parameters is connected to.
+    var serverOptions = asked.identity.serverOptions()
+    serverOptions.connection.versions = [version]
+    var server = require(QuicEngine.accepting(again[0], from: clientAddress, options: serverOptions, now: .origin, originalDestination: asked.first.destination, retrySource: retryId))
+    for each in again[1..<again.count] {
+        server.receive(each, from: clientAddress, now: .origin)
+    }
+
+    talk(&asked.client, &server)
+    expect(asked.client.isEstablished && server.isEstablished && asked.client.error == none)
+}
+
+/// Datagrams passed both ways till neither has more.
+fn talk(_ client: inout QuicEngine, _ server: inout QuicEngine) {
+    var moved = true
+    while moved {
+        moved = false
+        while let datagram = server.poll(now: .origin) {
+            client.receive(datagram, from: serverAddress, now: .origin)
+            moved = true
+        }
+
+        while let datagram = client.poll(now: .origin) {
+            server.receive(datagram, from: clientAddress, now: .origin)
+            moved = true
+        }
+    }
+}
+
+// A server that made no Retry, or another, is not the one that was asked
+// (RFC 9000 §7.3).
+@test
+fn aServerThatDoesNotSayItsRetryIsRefused() throws {
+    var asked = try Asked(.v1)
+    let again = asked.answer(try asked.retry())
+    var server = require(QuicEngine.accepting(again[0], from: clientAddress, options: asked.identity.serverOptions(), now: .origin, originalDestination: asked.first.destination, retrySource: pattern(8)))
+    for each in again[1..<again.count] {
+        server.receive(each, from: clientAddress, now: .origin)
+    }
+
+    talk(&asked.client, &server)
+    expect(!asked.client.isEstablished)
+    expect(asked.client.error?.code == QuicTransportError.transportParameterError.code)
+}
+
+@test
+fn aClientTakesNoNoticeOfARetryThatIsWrong() throws {
+    var asked = try Asked(.v1)
+    let good = try asked.retry()
+    var wrong: U8[][] = []
+    // A bit of its tag, of its token or of its source changed.
+    for at in [good.count - 1, good.count - 17, 7 + asked.first.source.count] {
+        var changed = good
+        changed[at] ^= 1
+        wrong.append(changed)
+    }
+
+    // No source id, and the client's own first destination.
+    wrong.append(try asked.retry(from: []))
+    wrong.append(try asked.retry(from: asked.first.destination))
+    // Of another connection.
+    let bare = bareRetry(to: asked.first.source, from: retryId, token: [1], .v1)
+    wrong.append(joined(bare, try integrityTag(bare, original: pattern(8), .v1)))
+    // Cut short.
+    wrong.append(good[0..<good.count - 4].toArray())
+    for each in wrong {
+        expect(asked.answer(each).isEmpty)
+    }
+
+    // The right one is still answered, and once: a second is not.
+    expect(asked.answer(good).count == asked.count)
+    expect(asked.answer(good).isEmpty)
+    expect(asked.answer(try asked.retry(from: [6, 6, 6, 6])).isEmpty)
+}
+
+@test
+fn aClientTakesNoRetryOnceTheServerHasAnswered() throws {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: identity.clientOptions(), now: .origin)
+    let sent = drained(&client)
+    let first = try opened(sent[0], client: true)
+    var server = require(QuicEngine.accepting(sent[0], from: clientAddress, options: identity.serverOptions(), now: .origin))
+    for each in sent[1..<sent.count] {
+        server.receive(each, from: clientAddress, now: .origin)
+    }
+
+    client.receive(require(server.poll(now: .origin)), from: serverAddress, now: .origin)
+    let bare = bareRetry(to: first.source, from: retryId, token: [1], .v1)
+    client.receive(joined(bare, try integrityTag(bare, original: first.destination, .v1)), from: serverAddress, now: .origin)
+    talk(&client, &server)
+    expect(client.isEstablished && server.isEstablished)
+}
+
+// ---- A listener -----------------------------------------------------------------------
+
+/// The answer to a datagram sent from the socket, sent again a few times if
+/// none comes within a second.
+fn answer(_ socket: UdpSocket, _ listener: QuicListener, _ bytes: U8[]) async throws -> U8[] {
+    for _ in 0..<5 {
+        try await socket.send(bytes, to: listener.localAddress)
+        let answer = await Task.limited(nanoseconds: Duration.seconds(1).totalNanoseconds) { try? await socket.receive(upTo: 2048) }
+        if let datagram = answer {
+            return datagram.bytes
+        }
+    }
+
+    return try require(none, "an answer")
+}
+
+let client: U8[] = [9, 9, 9, 9]
+
+/// The Retry the listener answers an Initial packet from the socket with:
+/// its id and its token, its tag checked.
+fn retried(_ socket: UdpSocket, _ listener: QuicListener, destination: U8[]) async throws -> (U8[], U8[]) {
+    let packet = try await answer(socket, listener, initialDatagram(destination: destination, source: client, frames: [0x01]))
+    require((packet[0] & 0xF0) == 0xF0)
+    let end = packet.count - 16
+    expect(try integrityTag(packet[0..<end].toArray(), original: destination, .v1) == packet[end..<packet.count].toArray())
+    expect(packet[5] == 4 && packet[6..<10].toArray() == client)
+    let sourceEnd = 11 + Int(packet[10])
+    return (packet[11..<sourceEnd].toArray(), packet[sourceEnd..<end].toArray())
+}
+
+/// Whether the listener refuses an Initial packet with the token as one
+/// that is not good, with CONNECTION_CLOSE; else a connection answered it.
+fn isRefused(_ socket: UdpSocket, _ listener: QuicListener, destination: U8[], token: U8[]) async throws -> Bool {
+    let packet = try await answer(socket, listener, initialDatagram(destination: destination, source: client, frames: [0x01], token: token))
+    require((packet[0] & 0xF0) == 0xC0)
+    let found = try opened(packet, client: false, keysOf: destination)
+    expect(found.destination == client)
+    // INVALID_TOKEN, of no frame, with no reason.
+    return found.payload == [0x1C, 0x0B, 0, 0]
+}
+
+fn validating(_ change: (inout QuicListenerOptions) -> () = { _ in }) throws -> QuicListener {
+    var options = QuicTestIdentity().serverOptions()
+    options.validatesAddress = true
+    change(&options)
+    return try .bind(SocketAddress(.v4Loopback, port: 0), options: options)
+}
+
+@test
+fn aRetrysTokenIsOfItsClientAndItsIdAlone() async throws {
+    let listener = try validating()
+    let other = try validating()
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    let elsewhere = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    defer {
+        socket.close()
+        elsewhere.close()
+        listener.close()
+        other.close()
+    }
+
+    let (id, token) = try await retried(socket, listener, destination: pattern(8))
+    expect(id.count >= 8 && id != pattern(8))
+    // From another port, with another id, of another listener.
+    expect(try await isRefused(elsewhere, listener, destination: id, token: token))
+    expect(try await isRefused(socket, listener, destination: [8, 7, 6, 5, 4, 3, 2, 1], token: token))
+    expect(try await isRefused(socket, other, destination: id, token: token))
+    // Changed: the id it carries, its time, its tag; cut short; and none.
+    for at in [1, 12, token.count - 1] {
+        var forged = token
+        forged[at] ^= 1
+        expect(try await isRefused(socket, listener, destination: id, token: forged), "\(at)")
+    }
+
+    expect(try await isRefused(socket, listener, destination: id, token: token[0..<token.count - 1].toArray()))
+    expect(try await isRefused(socket, listener, destination: id, token: [0]))
+    // From where it was sent, it is taken.
+    expect(!(try await isRefused(socket, listener, destination: id, token: token)))
+}
+
+@test
+fn aRetrysTokenIsGoodForAShortTime() async throws {
+    expect(QuicTestIdentity().serverOptions().retryTokenLifetime == .seconds(10))
+    let listener = try validating { $0.retryTokenLifetime = .nanoseconds(-1) }
+    let socket = try UdpSocket.bind(SocketAddress(.v4Loopback, port: 0))
+    defer {
+        socket.close()
+        listener.close()
+    }
+
+    let (id, token) = try await retried(socket, listener, destination: pattern(8))
+    expect(try await isRefused(socket, listener, destination: id, token: token))
+}
+
+// The client hears that its token was refused, and does not wait till its
+// handshake times out.
+@test
+fn aClientWhoseTokenIsRefusedIsTold() async throws {
+    let identity = QuicTestIdentity()
+    var options = identity.serverOptions()
+    options.validatesAddress = true
+    options.retryTokenLifetime = .nanoseconds(-1)
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    let failure = await expectThrows(QuicError.self) { _ = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions()) }
+    expect(failure?.code == QuicTransportError.invalidToken.code, "\(failure:?)")
+    listener.close()
+}

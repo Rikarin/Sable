@@ -97,9 +97,18 @@ extension PackageBuilder {
     static fn check(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> Int {
         let clock = Stopwatch(clock: MonotonicClock())
         let timings = request.timings ? BuildTimings() : none
-        let started = BuildTimings.start(timings)
+        // What is said is kept, and said again by a later command, whose
+        // messages may be JSON where this one's are not.
+        LibraryGenerators.keepsPlaces.store(true)
+        let steps = BuildSteps.current
+        steps.start("check")
+        defer {
+            steps.finish()
+        }
+
+        let resolving = steps.begin(.Resolve, of: PackageBuilder.nameOf(workspace))
         let graph = try PackageBuilder.resolve(workspace, request)
-        BuildTimings.end(timings, "resolve", started)
+        resolving.end(timings, "resolve")
         var failed = false
         var reported: String[] = []
 
@@ -113,14 +122,14 @@ extension PackageBuilder {
             }
         }
 
-        // Where messages are JSON, an object as each member is checked
-        // (#1176): how many of them are done.
+        // Each member is one step of the progress.
         let selected = try PackageBuilder.selected(workspace, request.packageNames)
-        let progress = ProgressMessages("check", total: selected.count, bytes: false)
-        progress.done(0)
-        for (index, member) in selected.enumerated() {
+        steps.expect(selected.count)
+        for member in selected {
+            steps.of(member.name)
+            let plan = steps.program()
             defer {
-                progress.done(index + 1)
+                plan.close()
             }
 
             GlobalOptions.status("    Checking \(PackageBuilder.describe(graph.packages[member.name]!, workspace))")
@@ -143,6 +152,7 @@ extension PackageBuilder {
             failed = failed || !errors.isEmpty
         }
 
+        steps.finish()
         DiagnosticDocs.writeHint(reported)
         if failed {
             Lines.writeError("error: could not check the package: it has errors\(Platform.newline)")
@@ -192,11 +202,20 @@ extension PackageBuilder {
             })
         }
 
-        let alone = plan.apart.map { $0.linted[0].path }.joined(separator: ",")
+        let alone = plan.apart.map { "\($0.files[0].path):\($0.linted.map { $0.path }.joined(separator: ","))" }.joined(separator: ";")
         let key = ResultCache.key(all, "check|\(target?.triple ?? "host")|\(lints.fingerprint)|\(plan.together.linted.map { $0.path }.joined(separator: ","))|\(alone)")
         let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName(member.name) + ".json")
         let hit = found.isEmpty ? ResultCache.read(cached, key) : none
         BuildTimings.end(timings, "result cache", started)
+        let fieldsPath = cached + ".key"
+        let fields = ResultCache.fields(all, "\(target?.triple ?? "host")", lints.fingerprint)
+        if BuildSteps.current.isShown {
+            let described = "\(member.name) check"
+            BuildSteps.current.looked(hit != none
+                ? CacheLookup(packageName: member.name, unit: "", described: described, hit: true, key: key)
+                : IncrementalBuild.missed(member.name, "", described, fieldsPath, key, fields))
+        }
+
         if let known = hit {
             return known
         }
@@ -211,7 +230,12 @@ extension PackageBuilder {
 
         // No later check goes by it.
         whole.checked = none
-        let apart = Set(plan.apart.map { $0.linted[0].path })
+        // What is linted of each binary compiled apart, by its entry file.
+        var apart: Dictionary<String, Set<String>> = [:]
+        for program in plan.apart {
+            apart[program.files[0].path] = Set(program.linted.map { $0.path })
+        }
+
         let hasLibrary = !graph.librarySources(graph.packages[member.name]!).isEmpty
         var warnings: String[] = []
         let say = { (errors: String[], warned: String[]) in
@@ -246,8 +270,10 @@ extension PackageBuilder {
             }
 
             // Linted with the whole, where that could be.
-            let lintsHere = whole.lints == none || program.linted.count == 1 && apart.contains(program.linted[0].path)
-            var asked = LintProgram(files: program.files, linted: lintsHere ? program.linted : [], elsewhere: program.elsewhere)
+            let mine = apart[program.files[0].path]
+            let lintsHere = whole.lints == none || mine != none
+            let linted = whole.lints == none ? program.linted : program.linted.filter { mine?.contains($0.path) ?? false }
+            var asked = LintProgram(files: program.files, linted: linted, elsewhere: program.elsewhere)
             if lintsHere && hasLibrary && i == order[0] && i > 0 {
                 asked = LintProgram(files: asked.files, linted: [asked.linted, targets[0].linted].flatMap { $0 }, elsewhere: asked.elsewhere)
             }
@@ -272,6 +298,7 @@ extension PackageBuilder {
         if tests != none || PackageBuilder.testFiles(member).isEmpty {
             started = BuildTimings.start(timings)
             ResultCache.write(cached, key, found, warnings)
+            IncrementalBuild.writeFields(fieldsPath, key, fields)
             BuildTimings.end(timings, "result cache", started)
         }
 

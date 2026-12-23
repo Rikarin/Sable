@@ -9,7 +9,8 @@ import Sable.Time
 /// `maxHedgedAttempts` more; one whose outcome `shouldHandle` says yes to
 /// starts the next at once. The first outcome it says no to is the
 /// pipeline's, and the others are cancelled; if every one fails, the last
-/// to finish is.
+/// to finish is. A value one of the others gives all the same, once it is
+/// cancelled, is let go (`onDiscard`).
 ///
 /// ```sable
 /// let options = HedgingOptions<Int>(maxHedgedAttempts: 2, delay: .milliseconds(100))
@@ -56,7 +57,7 @@ final class HedgingStrategy<T>: Sendable {
             empty.append(none)
         }
 
-        let outcomes = Mutex(empty)
+        let outcomes = Mutex(move empty)
         var winner = 0
         unsafe {
             winner = await withTaskGroup(of: Int.self) { group in
@@ -88,7 +89,9 @@ final class HedgingStrategy<T>: Sendable {
                         running -= 1
                         let outcome = outcomes.withLock { $0[done] }!
                         if last >= 0 {
-                            context.drop(outcomes.withLock { $0[last] }!)
+                            // One that failed, now not the last: let go here
+                            // rather than once the others have ended.
+                            context.drop(outcomes.withLock { $0[last].take() }!)
                         }
 
                         last = done
@@ -128,7 +131,15 @@ final class HedgingStrategy<T>: Sendable {
             }
         }
 
-        let outcome = outcomes.withLock { $0[winner] }
-        return try outcome!.get()
+        // Every attempt has ended, those cancelled too, which may have given
+        // a value all the same.
+        let ended = outcomes.withLock { $0 }
+        for (place, outcome) in ended.enumerated() {
+            if place != winner, let lost = outcome {
+                context.drop(lost)
+            }
+        }
+
+        return try ended[winner]!.get()
     }
 }

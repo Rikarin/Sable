@@ -52,13 +52,25 @@ public final class HttpClientHandler: HttpHandler {
     /// How many HTTP/1.1 connections are open and idle, kept for a request.
     public var idleConnectionCount: Int => pool.idleCount
 
-    /// Every connection kept closed; requests after make new ones.
+    /// Every connection kept closed; requests after make new ones. One a
+    /// response is still read from closes once that is, as it does where
+    /// the handler is let go of.
     public fn closeConnections() {
         pool.closeAll()
     }
 
+    /// The connections kept closed, and those of HTTP/2 and HTTP/3 with the
+    /// requests they have, which fail: what closing a gRPC channel does.
+    package fn endConnections() {
+        pool.closeAll(ending: true)
+    }
+
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         var current = request
+        if let timer = request.timer {
+            current.timing = timer.begin(pool.now)
+        }
+
         var redirects = 0
         while true {
             try HttpClientHandler.validate(current.url)
@@ -75,10 +87,11 @@ public final class HttpClientHandler: HttpHandler {
                 }
             }
 
+            try HttpClientHandler.validate(outgoing)
             var response = try await sendOnce(outgoing)
             if response.version != .Http3 && options.allowHttp3 && outgoing.isSecure {
                 if let field = response.headers["Alt-Svc"] {
-                    let key = HttpClientHandler.originKey(outgoing.url, proxyFor(outgoing.url))
+                    let key = HttpClientHandler.originKey(outgoing.url, proxyFor(outgoing.url), onlyGlobal: outgoing.onlyGlobalAddresses)
                     if field.trimmed().toString() == "clear" {
                         pool.noteHttp3(key, port: none)
                     } else if let port = HttpClientHandler.http3Alternative(field) {
@@ -115,8 +128,13 @@ public final class HttpClientHandler: HttpHandler {
             }
 
             response.url = current.url
+            if let timing = current.timing {
+                // Of several sent at once, the last answered is shown.
+                request.timer?.show(timing)
+            }
+
             if options.automaticDecompression {
-                response = HttpClientHandler.decompressed(response)
+                response = HttpClientHandler.decompressed(response, to: current.method)
             }
 
             return response
@@ -173,6 +191,20 @@ public final class HttpClientHandler: HttpHandler {
 
         if hostless {
             throw .InvalidUrl("'\(url.href)' has no host")
+        }
+    }
+
+    /// Why the request cannot be sent, in whatever version, thrown: its
+    /// method is not a token, or a field of it is one `HttpHeaders.validate`
+    /// refuses. Checked before a connection is taken for it.
+    static fn validate(_ request: HttpRequest) throws(HttpError) {
+        if !Http1.isToken(request.method.name) {
+            throw .InvalidRequest("the method is not a token")
+        }
+
+        try request.headers.validate()
+        if let type = request.body?.contentType, !HttpHeaders.isFieldValue(type) {
+            throw .InvalidField("the body's content type has a control character")
         }
     }
 
@@ -236,13 +268,20 @@ public final class HttpClientHandler: HttpHandler {
     }
 
     /// The response with its body decompressed as it is read, as its
-    /// `Content-Encoding` says, and that field and its length removed.
-    static fn decompressed(_ response: HttpResponse) -> HttpResponse {
+    /// `Content-Encoding` says, and that field and its length removed; as
+    /// it is where a response to the method, or of its status, has no body
+    /// (RFC 9110 §6.4.1): what it says is then of the body a GET would get.
+    static fn decompressed(_ response: HttpResponse, to method: HttpMethod) -> HttpResponse {
+        let code = response.status.code
+        if method == .head || code < 200 || code == 204 || code == 304 {
+            return response
+        }
+
         guard let coding = response.headers["Content-Encoding"] else {
             return response
         }
 
-        let original = response.body
+        let original = EncodedBody(response.body)
         var reader: (any AsyncReader)? = none
         match coding.trimmed().asciiLowercased() {
             case "gzip"    => { reader = AsyncGzipReader(original) }
@@ -260,17 +299,23 @@ public final class HttpClientHandler: HttpHandler {
         var result = response
         result.headers.remove("Content-Encoding")
         result.headers.remove("Content-Length")
-        let body = HttpBody(stream: DecodedStream(decoding, original), length: none, contentType: original.contentType)
-        body.onEnd = { original.close() }
+        let body = HttpBody(stream: DecodedStream(decoding, original), length: none, contentType: response.body.contentType)
+        body.onEnd = { original.body.close() }
         result.body = body
         return result
     }
 
-    /// The origin's key in the pool, with the proxy it goes through.
-    static fn originKey(_ url: Url, _ proxy: HttpProxy?) -> String {
+    /// The origin's key in the pool, with the proxy it goes through, and
+    /// apart where only a global address will do: a connection made without
+    /// that asked may be to another.
+    static fn originKey(_ url: Url, _ proxy: HttpProxy?, onlyGlobal: Bool = false) -> String {
         var key = "\(url.scheme)://\(url.hostname):\(url.effectivePort ?? 0)"
         if let through = proxy {
             key += " via " + through.url.href
+        }
+
+        if onlyGlobal {
+            key += " global"
         }
 
         return key
@@ -295,15 +340,25 @@ public final class HttpClientHandler: HttpHandler {
     /// The response to the request: over the origin's HTTP/2
     /// connection, an idle HTTP/1.1 one, or a new one; sent again, up to
     /// three attempts, where a connection refused it unanswered.
-    fn sendOnce(_ request: HttpRequest, attempt: Int = 1) async throws(HttpError) -> HttpResponse {
+    ///
+    /// Sent again unasked is only what may be (RFC 9110 §9.2.2): a request
+    /// none of which can have been processed, or one that may be sent
+    /// twice (`HttpRequest.isRepeatable`); and then whole, its body from
+    /// its start.
+    ///
+    /// One that went in early data and is answered 425 Too Early is sent
+    /// again once, after the handshake (RFC 8470 §5.2): `early` is false
+    /// then, and no attempt is counted.
+    fn sendOnce(_ request: HttpRequest, attempt: Int = 1, early: Bool = true) async throws(HttpError) -> HttpResponse {
+        request.timing?.begin()
         let proxy = proxyFor(request.url)
-        let key = HttpClientHandler.originKey(request.url, proxy)
+        let key = HttpClientHandler.originKey(request.url, proxy, onlyGlobal: request.onlyGlobalAddresses)
         // HTTP/3 where the request asks for it: over QUIC, which no proxy
         // carries, and under TLS, so for https alone.
         // HTTP/3 also where the origin's Alt-Svc offered it and the request
         // may go higher than it asks.
         let needsHttp3 = request.version >= .Http3 && request.versionPolicy != .OrLower
-        let mayBeHttp3 = options.allowHttp3 && request.isSecure && proxy == none
+        let mayBeHttp3 = options.allowHttp3 && request.isSecure && proxy == none && !request.onlyGlobalAddresses
         if needsHttp3 && !mayBeHttp3 {
             throw .VersionUnavailable(.Http3)
         }
@@ -317,13 +372,20 @@ public final class HttpClientHandler: HttpHandler {
             }
 
             if let at = port {
-                if let connection = try await http3(request.url, key, port: at, mustUse: needsHttp3) {
-                    if let response = try await sendHttp3(connection, request, last: attempt >= 3) {
-                        return response
+                if let connection = try await http3(request.url, key, port: at, mustUse: needsHttp3, timing: request.timing) {
+                    if let (response, wentEarly) = try await sendHttp3(connection, request, last: attempt >= 3, early: early) {
+                        if !wentEarly || response.status != .tooEarly || !HttpClientHandler.isReplayable(request) {
+                            return response
+                        }
+
+                        response.body.close()
+                        return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt, early: false)
                     }
 
-                    return try await sendOnce(request, attempt: attempt + 1)
+                    return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1, early: early)
                 }
+
+                request.timing?.reconnect()
             }
         }
 
@@ -338,7 +400,7 @@ public final class HttpClientHandler: HttpHandler {
                     return response
                 }
 
-                return try await sendOnce(request, attempt: attempt + 1)
+                return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
             }
         }
 
@@ -348,20 +410,19 @@ public final class HttpClientHandler: HttpHandler {
         if !(request.version >= .Http2 && request.versionPolicy != .OrLower) {
             while !reserved {
                 while let idle = pool.takeIdle(key) {
-                    if let response = try await sendHttp1(idle, request, key, proxy, reused: true) {
+                    // The server may close it just as the request goes,
+                    // which it may then have acted on, or not.
+                    let repeats = request.isRepeatable && HttpClientHandler.isReplayable(request)
+                    if let response = try await sendHttp1(idle, request, key, proxy, repeats: repeats) {
                         return response
                     }
 
                     idle.close()
-                    if let body = request.body {
-                        if !body.isReplayable {
-                            throw .Io(.UnexpectedEof)
-                        }
-                    }
+                    return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt)
                 }
 
                 if let waiter = pool.reserve(key) {
-                    _ = await waiter.receive()
+                    try await pool.wait(key, for: waiter)
                 } else {
                     reserved = true
                 }
@@ -370,13 +431,22 @@ public final class HttpClientHandler: HttpHandler {
 
         // A connection that may be HTTP/2 is made one at a time, and shared.
         let mayBeHttp2 = options.allowHttp2 && (request.isSecure && !pool.knowsNoHttp2(key) || request.version >= .Http2 && request.versionPolicy != .OrLower)
-        var lock: AsyncMutex? = none
+        var gate: OpeningGate? = none
         if mayBeHttp2 {
-            let opening = pool.openingLock(key)
-            await opening.lock()
-            lock = opening
+            let opening = pool.openingGate(key)
+            do {
+                try await opening.enter()
+            } catch {
+                if reserved {
+                    pool.release(key)
+                }
+
+                throw error
+            }
+
+            gate = opening
             if let shared = pool.http2(key) {
-                opening.unlock()
+                opening.leave()
                 if reserved {
                     pool.release(key)
                 }
@@ -385,7 +455,7 @@ public final class HttpClientHandler: HttpHandler {
                     return response
                 }
 
-                return try await sendOnce(request, attempt: attempt + 1)
+                return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
             }
         }
 
@@ -393,7 +463,7 @@ public final class HttpClientHandler: HttpHandler {
         do {
             opened = try await open(request, key, proxy)
         } catch {
-            lock?.unlock()
+            gate?.leave()
             if reserved {
                 pool.release(key)
             }
@@ -403,7 +473,7 @@ public final class HttpClientHandler: HttpHandler {
 
         if let http2 = opened.http2 {
             let shared = pool.adoptHttp2(key, http2)
-            lock?.unlock()
+            gate?.leave()
             if reserved {
                 pool.release(key)
             }
@@ -412,10 +482,10 @@ public final class HttpClientHandler: HttpHandler {
                 return response
             }
 
-            return try await sendOnce(request, attempt: attempt + 1)
+            return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
         }
 
-        lock?.unlock()
+        gate?.leave()
         if reserved {
             pool.count(key, opened.http1!)
         }
@@ -425,34 +495,50 @@ public final class HttpClientHandler: HttpHandler {
             throw .VersionUnavailable(.Http2)
         }
 
-        guard let response = try await sendHttp1(opened.http1!, request, key, proxy, reused: false) else {
+        guard let response = try await sendHttp1(opened.http1!, request, key, proxy, repeats: false) else {
             throw .InvalidResponse("the connection was closed before a response came")
         }
 
         return response
     }
 
+    /// Whether the request can be sent again: it has no body, or one that
+    /// can be read again from its start.
+    static fn isReplayable(_ request: HttpRequest) -> Bool {
+        return request.body == none || request.body!.isReplayable
+    }
+
+    /// The request to send again, its body read from its start.
+    static fn replayed(_ request: HttpRequest) -> HttpRequest {
+        var again = request
+        if let body = request.body {
+            again.body = body.replayed()
+        }
+
+        return again
+    }
+
     /// The origin's HTTP/3 connection, opened if there is none, one at a
     /// time; none where it cannot be made and the request may go over TCP.
-    fn http3(_ url: Url, _ key: String, port: Int, mustUse: Bool) async throws(HttpError) -> Http3ClientConnection? {
+    fn http3(_ url: Url, _ key: String, port: Int, mustUse: Bool, timing: HttpTimingRun? = none) async throws(HttpError) -> Http3ClientConnection? {
         if let shared = pool.http3(key) {
             return shared
         }
 
-        let opening = pool.openingLock(key + " h3")
-        await opening.lock()
+        let opening = pool.openingGate(key + " h3")
+        try await opening.enter()
         if let shared = pool.http3(key) {
-            opening.unlock()
+            opening.leave()
             return shared
         }
 
         do {
-            let connection = try await Http3ClientConnection.connect(host: HttpClientHandler.bare(url.hostname), port: port, options: options)
+            let connection = try await Http3ClientConnection.connect(host: HttpClientHandler.bare(url.hostname), port: port, options: options, timing: timing)
             pool.adoptHttp3(key, connection)
-            opening.unlock()
+            opening.leave()
             return connection
         } catch {
-            opening.unlock()
+            opening.leave()
             if mustUse {
                 throw error
             }
@@ -463,15 +549,15 @@ public final class HttpClientHandler: HttpHandler {
         }
     }
 
-    /// The response to the request over the shared HTTP/3 connection; none
+    /// The response to the request over the shared HTTP/3 connection, and
+    /// whether the request went in early data, if `early` lets it; none
     /// where the server refused it unanswered (H3_REQUEST_REJECTED), so that
     /// it is sent again on another — unless this was the last chance.
-    fn sendHttp3(_ connection: Http3ClientConnection, _ request: HttpRequest, last: Bool) async throws(HttpError) -> HttpResponse? {
+    fn sendHttp3(_ connection: Http3ClientConnection, _ request: HttpRequest, last: Bool, early: Bool) async throws(HttpError) -> (HttpResponse, Bool)? {
         do {
-            return try await connection.send(request)
+            return try await connection.send(request, early: early)
         } catch {
-            let replayable = request.body == none || request.body!.isReplayable
-            if !last && replayable {
+            if !last && HttpClientHandler.isReplayable(request) {
                 if case .Http3(let code, _) = error {
                     if code == .requestRejected {
                         return none
@@ -486,14 +572,13 @@ public final class HttpClientHandler: HttpHandler {
     /// The response to the request over the shared HTTP/2 connection; none
     /// if the connection refused the stream before the request was sent,
     /// the server will not answer it, or the connection failed before an
-    /// idempotent request's response came, so that it can be sent again on
+    /// repeatable request's response came, so that it can be sent again on
     /// another — unless this was the last chance.
     fn sendShared(_ shared: Http2ClientConnection, _ request: HttpRequest, last: Bool) async throws(HttpError) -> HttpResponse? {
         do {
             return try await shared.send(request)
         } catch {
-            let replayable = request.body == none || request.body!.isReplayable
-            if !last && replayable {
+            if !last && HttpClientHandler.isReplayable(request) {
                 if case .Protocol(let code, _) = error {
                     if code == .refusedStream {
                         return none
@@ -503,7 +588,7 @@ public final class HttpClientHandler: HttpHandler {
                 // The connection failed before a response came: a request
                 // that may be sent twice is sent again.
                 if case .Io(_) = error {
-                    if request.method.isIdempotent {
+                    if request.isRepeatable {
                         return none
                     }
                 }
@@ -522,10 +607,10 @@ public final class HttpClientHandler: HttpHandler {
             protocols = exact ? ["h2"] : ["h2", "http/1.1"]
         }
 
-        let transport = try await connect(request.url, proxy, protocols)
+        let transport = try await connect(request.url, proxy, protocols, onlyGlobal: request.onlyGlobalAddresses, timing: request.timing)
         let secure = request.isSecure
         if secure && transport.applicationProtocol == "h2" || !secure && exact && options.allowHttp2 && proxy == none {
-            let connection = try await Http2ClientConnection.start(transport)
+            let connection = try await Http2ClientConnection.start(transport, maxHeaderSize: options.maxResponseHeadersLength)
             return OpenedConnection(http1: none, http2: connection)
         }
 
@@ -539,27 +624,37 @@ public final class HttpClientHandler: HttpHandler {
     /// A transport to the URL's host, through the proxy if one is given — a
     /// tunnel for https and wss, or where asked for — and under TLS,
     /// offering the protocols, for https and wss.
-    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false) async throws(HttpError) -> Transport {
+    fn connect(_ url: Url, _ proxy: HttpProxy?, _ protocols: String[:], tunnel: Bool = false, onlyGlobal: Bool = false, timing: HttpTimingRun? = none) async throws(HttpError) -> Transport {
         let secure = url.scheme == "https" || url.scheme == "wss"
         let host = HttpClientHandler.bare(url.hostname)
 
         let port = url.effectivePort ?? (secure ? 443 : 80)
         var tcp: TcpStream? = none
+        if onlyGlobal && proxy != none {
+            throw .AddressRefused("\(url.hostname) is reached through a proxy, which asks for its address itself")
+        }
+
         do {
-            if let through = proxy {
+            if onlyGlobal {
+                tcp = try await connectGlobally(host, port, timing)
+            } else if let through = proxy {
                 let proxyHost = HttpClientHandler.bare(through.url.hostname)
 
-                tcp = try await .connect(host: proxyHost, port: through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timeout: options.connectTimeout)
+                tcp = try await dial(proxyHost, through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timing)
             } else if let address = options.connectTo {
                 tcp = try await .connect(address, timeout: options.connectTimeout)
             } else {
-                tcp = try await .connect(host: host, port: port, timeout: options.connectTimeout)
+                tcp = try await dial(host, port, timing)
             }
         } catch {
             throw .of(error)
         }
 
-        let stream = tcp!
+        guard let stream = tcp else {
+            throw .AddressRefused("\(url.hostname) has no address that is global")
+        }
+
+        timing?.connected()
         if let through = proxy {
             if through.isSocks {
                 try await Socks.connect(stream, through, host: host, port: port)
@@ -573,6 +668,7 @@ public final class HttpClientHandler: HttpHandler {
             tls.applicationProtocols = protocols.toArray()
             do {
                 let secured = try await TlsStream.connect(stream, host: host, options: tls)
+                timing?.secured()
                 return Transport(stream, secured)
             } catch {
                 stream.close()
@@ -581,6 +677,66 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         return Transport(stream, none)
+    }
+
+    /// A connection to the host at one of its addresses that are global; none
+    /// where it has only others. Each is looked at as it is connected to, so
+    /// that no second lookup can give another.
+    fn connectGlobally(_ host: String, _ port: Int, _ timing: HttpTimingRun?) async throws(IoError) -> TcpStream? {
+        if let address = options.connectTo {
+            return address.ip.isGlobal ? try await .connect(address, timeout: options.connectTimeout) : none
+        }
+
+        let isTried = Mutex(false)
+        do {
+            return try await HappyEyeballs().connect(
+                host: host,
+                port: port,
+                timeout: options.connectTimeout,
+                resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) },
+                connect: { (address) throws(IoError) in
+                    if !address.ip.isGlobal {
+                        throw .Unreachable(address: "\(address)")
+                    }
+
+                    isTried.withLock { $0 = true }
+                    return try await .connect(address)
+                }
+            )
+        } catch {
+            if case .Unreachable(_) = error, !isTried.withLock({ $0 }) {
+                return none
+            }
+
+            throw error
+        }
+    }
+
+    /// A connection to the host, and, where it is timed, when its name was
+    /// resolved noted.
+    fn dial(_ host: String, _ port: Int, _ timing: HttpTimingRun?) async throws(IoError) -> TcpStream {
+        guard let timing = timing else {
+            return try await .connect(host: host, port: port, timeout: options.connectTimeout)
+        }
+
+        return try await HappyEyeballs().connect(
+            host: host,
+            port: port,
+            timeout: options.connectTimeout,
+            resolve: { (name, family) throws(IoError) in try await HttpClientHandler.resolve(name, family, timing) },
+            connect: { (address) throws(IoError) in try await TcpStream.connect(address) }
+        )
+    }
+
+    /// The name's addresses of the family, and, where it is timed, when they
+    /// were found noted.
+    static fn resolve(_ name: String, _ family: IpFamily, _ timing: HttpTimingRun?) async throws(IoError) -> IpAddress[] {
+        let found = try await Dns.resolve(name, family: family)
+        if !found.isEmpty {
+            timing?.resolved()
+        }
+
+        return found
     }
 
     /// The host as a connection is made to it: an IPv6 address without its
@@ -603,8 +759,9 @@ public final class HttpClientHandler: HttpHandler {
             headers.add("Proxy-Authorization", credentials)
         }
 
+        let bytes = try Http1.requestHead(Http1RequestHead(.connect, authority, headers: headers))
         do {
-            try await tcp.write(Http1.requestHead(Http1RequestHead(.connect, authority, headers: headers)))
+            try await tcp.write(bytes)
         } catch {
             tcp.close()
             throw .of(error)
@@ -618,13 +775,13 @@ public final class HttpClientHandler: HttpHandler {
         }
     }
 
-    /// The response to the request over the HTTP/1.1 connection; none if
-    /// the connection, one used before, turned out to have been closed
-    /// before any of the response came, so that the request may be sent
-    /// again on another.
+    /// The response to the request over the HTTP/1.1 connection. Where the
+    /// connection turns out to have been closed before any of the response
+    /// came, none if the request may be sent again on another ('repeats'):
+    /// else the error, since the server may have acted on it.
     // 0.18.0, which builds compiler/, cannot infer this yet: undo after the next pin (#1161).
     // sable:allow redundant_types
-    fn sendHttp1(_ connection: Http1ClientConnection, _ request: HttpRequest, _ key: String, _ proxy: HttpProxy?, reused: Bool) async throws(HttpError) -> HttpResponse? {
+    fn sendHttp1(_ connection: Http1ClientConnection, _ request: HttpRequest, _ key: String, _ proxy: HttpProxy?, repeats: Bool) async throws(HttpError) -> HttpResponse? {
         var headers = request.headers
         if !headers.contains("Host") {
             var fields: HttpField[] = [HttpField("Host", request.authority)]
@@ -668,7 +825,14 @@ public final class HttpClientHandler: HttpHandler {
             }
         }
 
-        var bytes = Http1.requestHead(Http1RequestHead(request.method, target, headers: headers))
+        var bytes: U8[] = []
+        do {
+            bytes = try Http1.requestHead(Http1RequestHead(request.method, target, headers: headers))
+        } catch {
+            connection.close()
+            throw error
+        }
+
         // Expect: 100-continue: the head alone, the body once the server
         // says to go on, or the time is up (RFC 9110 §10.1.1).
         var continuing: ContinueGate? = none
@@ -685,6 +849,7 @@ public final class HttpClientHandler: HttpHandler {
                 let transport = connection.transport
                 let wait = options.expect100ContinueTimeout
                 let isChunked = chunked
+                let timing = request.timing
                 continuing = gate
                 // The body and the connection's writing are the timer's
                 // alone once it claims the gate: this task then only reads,
@@ -697,7 +862,7 @@ public final class HttpClientHandler: HttpHandler {
                             return none
                         }
 
-                        return gate.claim() ? await ContinueGate.send(body, isChunked, transport) : none
+                        return gate.claim() ? await ContinueGate.send(body, isChunked, transport, timing) : none
                     }
                 }
             } else if let body = toSend {
@@ -719,8 +884,12 @@ public final class HttpClientHandler: HttpHandler {
             } else {
                 try await connection.transport.send(bytes)
             }
+
+            if continuing == none {
+                request.timing?.sent()
+            }
         } catch {
-            if reused {
+            if repeats {
                 if case .Io(_) = error {
                     return none
                 }
@@ -734,10 +903,16 @@ public final class HttpClientHandler: HttpHandler {
         while head == none {
             var got: Http1ResponseHead? = none
             do {
+                if let timing = request.timing {
+                    if try await connection.reader.waitForByte() {
+                        timing.answered()
+                    }
+                }
+
                 got = try await connection.reader.readResponseHeadIfAny(limit: options.maxResponseHeadersLength)
             } catch {
                 connection.close()
-                if reused {
+                if repeats {
                     if case .Io(_) = error {
                         return none
                     }
@@ -748,7 +923,7 @@ public final class HttpClientHandler: HttpHandler {
 
             guard let received = got else {
                 connection.close()
-                if reused {
+                if repeats {
                     return none
                 }
 
@@ -761,7 +936,7 @@ public final class HttpClientHandler: HttpHandler {
                     if gate.claim() {
                         timer?.cancel()
                         if received.status.code == 100 {
-                            if let failed = await ContinueGate.send(toSend!, chunked, connection.transport) {
+                            if let failed = await ContinueGate.send(toSend!, chunked, connection.transport, request.timing) {
                                 connection.close()
                                 throw failed
                             }
@@ -792,7 +967,9 @@ public final class HttpClientHandler: HttpHandler {
         let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101 && !bodyUnsent
         let pool = self.pool
         let body = connection.reader.body(framing, contentType: response.headers["Content-Type"], onEnd: { finished in
-            if finished && keep {
+            // Bytes past the response's end answer no request of this end's,
+            // and would be given to the next as its response.
+            if finished && keep && connection.reader.bufferedCount == 0 {
                 pool.giveBack(key, connection)
             } else {
                 connection.close()
@@ -829,9 +1006,10 @@ final class ContinueGate {
     }
 
     /// The body written; the error that stopped it, if one did.
-    static fn send(_ body: HttpBody, _ chunked: Bool, _ transport: Transport) async -> HttpError? {
+    static fn send(_ body: HttpBody, _ chunked: Bool, _ transport: Transport, _ timing: HttpTimingRun?) async -> HttpError? {
         do {
             try await Http1.writeBody(body, chunked: chunked, to: transport)
+            timing?.sent()
             return none
         } catch {
             return error
@@ -845,19 +1023,62 @@ struct OpenedConnection {
     let http2: Http2ClientConnection?
 }
 
+/// A body as a decompressing reader reads it, which tells whether it had
+/// no bytes at all: nothing, of whatever coding, rather than a coding's
+/// stream cut short.
+final class EncodedBody: AsyncReader {
+    let body: HttpBody
+    var hasBytes: Bool = false
+
+    /// Whether it was read to its end and had no byte.
+    var isEmpty: Bool = false
+
+    init(_ body: HttpBody) {
+        self.body = body
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        let got = try await body.read(upTo: count)
+        note(got.count, of: count)
+        return got
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await body.read(into: &bytes)
+        note(got, of: bytes.count)
+        return got
+    }
+
+    fn note(_ got: Int, of asked: Int) {
+        if got > 0 {
+            hasBytes = true
+        } else if asked > 0 && !hasBytes {
+            isEmpty = true
+        }
+    }
+}
+
 /// What a decompressing reader reads, and the body under it read to its end
 /// once that has ended, so that its connection can be kept.
 final class DecodedStream: AsyncReader {
     let decoding: any AsyncReader
-    let original: HttpBody
+    let original: EncodedBody
 
-    init(_ decoding: any AsyncReader, _ original: HttpBody) {
+    init(_ decoding: any AsyncReader, _ original: EncodedBody) {
         self.decoding = decoding
         self.original = original
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
-        let got = try await decoding.read(upTo: count)
+        var got: U8[] = []
+        do {
+            got = try await decoding.read(upTo: count)
+        } catch {
+            if !original.isEmpty {
+                throw error
+            }
+        }
+
         if got.isEmpty && count > 0 {
             try await self.finish()
         }
@@ -867,7 +1088,15 @@ final class DecodedStream: AsyncReader {
 
     /// Decompressed into the slice where it lies.
     fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        let got = try await decoding.read(into: &bytes)
+        var got = 0
+        do {
+            got = try await decoding.read(into: &bytes)
+        } catch {
+            if !original.isEmpty {
+                throw error
+            }
+        }
+
         if got == 0 && !bytes.isEmpty {
             try await self.finish()
         }
@@ -878,7 +1107,7 @@ final class DecodedStream: AsyncReader {
     // The body under it read to its end.
     fn finish() async throws(IoError) {
         do {
-            try await original.discard()
+            try await original.body.discard()
         } catch {
             throw error.asIoError
         }

@@ -1499,7 +1499,7 @@ sable publish --allow-dirty --allow-untagged --no-verify | -
 cd .
 sable tree --json --locked | grep ^error
 sable add numbers@1 -p util | -
-sable tree --json --locked | grep ^(?!.*"(root|lock|directory|manifest|path)":)
+sable tree --json --locked | grep ^(?!.*"(root|lock|directory|manifest|path)":|.*\.sb",?$)
 sable tree --json --locked | grep -o (main|lib)\.sb"|tests"(?!,)|benches"(?!,)
 sable tree --json -p util | grep "(name|kind)":
 sable search integer --json
@@ -1872,4 +1872,201 @@ public fn require(_ condition: Bool, _ message: @autoclosure () -> String) {
     if !condition {
         fatalError(message())
     }
+}
+//=== a-name-no-package-can-have-is-refused
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// #1330: a name Windows keeps for a device, which no directory can have
+// there, and one whose module is a keyword; made nowhere, and not published
+// from a system that has such directories.
+sable new nul
+sable new org/aux --lib
+sable new self
+files . | grep src
+cd held
+sable publish --allow-dirty --allow-untagged --no-verify -q
+//--- held/package.sb
+import Sable.Build
+
+let manifest = Package { name: "lpt1", version: "1.0.0" }
+//--- held/lib.txt
+Nothing.
+//=== a-file-named-as-a-root-in-another-case-is-a-file-like-any-other
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// #1370: 'src/Lib.sb' is no library's root, 'src/Main.sb' no program's and
+// 'src/Bin/' holds no programs, on a file system that finds them by the
+// other name too, where each was a file of the module and a root besides.
+sable run -q
+cd bins
+sable run -q
+cd library
+sable run -q | grep -c there is no binary to run
+sable check -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "cased", version: "0.1.0" }
+//--- src/main.sb
+module Main
+
+print("\(greet(2)) \(limit)")
+//--- src/Lib.sb
+module Main
+
+fn greet(_ n: Int) -> Int => n + 1
+
+let limit = 40
+//--- bins/package.sb
+import Sable.Build
+
+let manifest = Package { name: "bins", version: "0.1.0" }
+//--- bins/src/main.sb
+module Main
+
+print(one())
+//--- bins/src/Bin/one.sb
+module Main
+
+fn one() -> Int => 1
+//--- library/package.sb
+import Sable.Build
+
+let manifest = Package { name: "library", version: "0.1.0" }
+//--- library/src/lib.sb
+module Library
+
+public fn one() -> Int => two() - 1
+//--- library/src/Main.sb
+module Library
+
+fn two() -> Int => 2
+//=== a-library-s-constant-dictionary-finds-its-keys-1
+//@ run: run -q
+//@ env: SABLE_HOME={case}/home SABLE_DETERMINISTIC_HASHING=
+// Its table depends on the seed the program draws: the interface says no
+// value for it, and each program computes it (#1609)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.path("words", "words")],
+}
+//--- src/main.sb
+module App
+
+import Words
+
+const Mine: Int = Total + Codes.count
+const Copy: [String: Int] = Codes
+
+fn main() {
+    print("\(Codes["a"]:?) \(Codes["b"]:?) \(Table.Names[2]:?) \(Total) \(Mine) \(Copy["b"]:?)")
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- words/src/lib.sb
+module Words
+
+public const Codes: [String: Int] = ["a": 1, "b": 2]
+public const Total: Int = Codes["a"]! + Codes["b"]!
+public struct Table { public static const Names: [Int: String] = [1: "one", 2: "two"] }
+//=== a-library-s-constant-dictionary-finds-its-keys-2
+//@ source: a-library-s-constant-dictionary-finds-its-keys-1
+//@ run: run -q --release
+//@ env: SABLE_HOME={case}/home SABLE_DETERMINISTIC_HASHING=
+//=== a-place-lent-to-another-package-is-held-in-a-release-build
+//@ run: run -q --release
+//@ env: SABLE_HOME={case}/home SABLE_CHECK_LEAKS=1
+// A release build has no exclusivity checks and is compiled in units: what is
+// lent to code of another, which replaces it in its place, is the callee's
+// until it returns all the same, whatever closures it is given or gives back
+// (#1651).
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "1.0.0",
+    dependencies: [.path("parts", "parts")],
+}
+//--- src/main.sb
+module App
+
+import Parts
+
+final class Replaces: Handler {
+    let owner: Owner
+
+    init(_ owner: Owner) {
+        self.owner = owner
+        super.init()
+    }
+
+    override fn handle(_ state: inout State) -> () -> Int {
+        let r = &state.items[0]
+        owner.state = State(items: [], name: "another", done: { 0 })
+        let n = r.n
+        return { n }
+    }
+}
+
+fn main() {
+    let o = Owner()
+    print("overridden \(Replaces(o).handle(&o.state)()) \(o.state.items.count) \(o.state.done())")
+    print("library \(replaced(&o.state, o)()) \(o.state.items.count) \(o.state.done())")
+    print("value \(o.replace(&o.state, o)()) \(o.state.items.count)")
+    print("reference \(named(&o.state, o)) \(o.state.name)")
+}
+//--- parts/package.sb
+import Sable.Build
+
+let manifest = Package { name: "parts", version: "0.1.0" }
+//--- parts/src/lib.sb
+module Parts
+
+/// Counts its number down as it goes, so that one freed reads -1.
+public final class Item {
+    public var n: Int
+    public init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+public struct State {
+    public var items: Item[]
+    public var name: String
+    public var done: () -> Int
+
+    public init(items: Item[], name: String, done: @escaping () -> Int) {
+        self.items = items
+        self.name = name
+        self.done = done
+    }
+}
+
+public final class Owner {
+    public var state: State = State(items: [Item(7)], name: "its own", done: { 1 })
+    public let replace: (inout State, Owner) -> (() -> Int) = { state, o in replaced(&state, o) }
+    public init() { }
+}
+
+public open class Handler {
+    public init() { }
+    public open fn handle(_ state: inout State) -> () -> Int => state.done
+}
+
+public fn replaced(_ state: inout State, _ o: Owner) -> () -> Int {
+    let r = &state.items[0]
+    o.state = State(items: [], name: "another", done: { 0 })
+    let n = r.n + 1
+    return { n }
+}
+
+public fn named(_ state: inout State, _ o: Owner) -> String& {
+    o.state = State(items: [], name: "another", done: { 0 })
+    return state.name
 }

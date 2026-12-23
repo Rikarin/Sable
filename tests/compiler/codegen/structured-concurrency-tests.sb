@@ -36,6 +36,43 @@ fn main() async {
     late.cancel()
     print(await late.value)
 }
+//=== a-shield-keeps-a-cancellation-from-its-work-and-not-from-what-is-around-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
+module Test
+fn spin(_ name: String) async {
+    while !Task.isCancelled {
+        await Task.yield()
+    }
+    print("\(name) stopped")
+}
+@main
+fn main() async {
+    let gate = WaitList()
+    let task = Task.spawn {
+        let outer = Task.spawn { await spin("child made before") }
+        await withTaskCancellationHandler(operation: {
+            let inner = await withTaskCancellationShield {
+                let inner = Task.spawn { await spin("child made within") }
+                await withTaskCancellationHandler(operation: {
+                    await gate.parkCancellably()
+                }, onCancel: { print("never") })
+                await outer.value
+                print("within: \(Task.isCancelled)")
+                try? await Task.sleep(nanoseconds: 1)
+                return inner
+            }
+            print("after: \(Task.isCancelled)")
+            await inner.value
+        }, onCancel: { print("handler around") })
+    }
+    for _ in 0..<4 { await Task.yield() }
+    task.cancel()
+    print("asked: \(task.isCancellationRequested)")
+    for _ in 0..<4 { await Task.yield() }
+    gate.wakeAll()
+    await task.value
+}
 //=== a-check-for-cancellation-throws-once-the-task-is-cancelled
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1 SABLE_WORKERS=0
@@ -652,6 +689,7 @@ fn main() async {
 // ends is dropped: the handler it installed is let go of with it, and not
 // run, and what the handler captured goes (#1247).
 module Test
+@immutable
 final class Noisy {
     deinit { print("captured gone") }
 }

@@ -1,0 +1,95 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+
+/// Which certificate a responder is asked about, or answers for (OCSP's
+/// CertID, RFC 6960 §4.1.1): its number, and digests of its issuer's name
+/// and key.
+///
+/// ```sable
+/// let key = Ed25519PrivateKey.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+/// let id = try! OcspCertificateId(root, issuer: root)
+/// assert(id.hashAlgorithm == .Sha1 && id.issuerNameHash.count == 20)
+/// assert(id.isOf(root, issuer: root))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct OcspCertificateId: Sendable {
+    /// What the digests are by.
+    public let hashAlgorithm: HashAlgorithm
+
+    /// The digest of the issuer's name, in DER.
+    public let issuerNameHash: U8[]
+
+    /// The digest of the issuer's key: its bits, without its algorithm.
+    public let issuerKeyHash: U8[]
+
+    /// The certificate's number, an INTEGER's two's complement bytes.
+    public let serialNumber: U8[]
+
+    /// The certificate, of its issuer. The digests are SHA-1's, or by a
+    /// SHA-2 of `hash`: they only name the issuer, whose signature the answer
+    /// has, and SHA-1's are those every responder knows (RFC 9919).
+    public init(_ certificate: Certificate, issuer: Certificate, hash: HashAlgorithm = .Sha1) throws(CertificateError) {
+        if hash != .Sha1 && hash != .Sha256 && hash != .Sha384 && hash != .Sha512 {
+            throw .Unsupported(reason: "an OCSP request with digests by \(hash)")
+        }
+
+        hashAlgorithm = hash
+        issuerNameHash = hash.digest(of: issuer.subject.der).bytes
+        issuerKeyHash = try OcspCertificateId.keyHash(issuer, hash)
+        serialNumber = certificate.serialNumber.toArray()
+    }
+
+    init(reading reader: inout AsnReader) throws(AsnError) {
+        var sequence = try reader.readSequence()
+        hashAlgorithm = try CmsIdentifiers.readHash(&sequence)
+        issuerNameHash = (try sequence.readOctetString()).toArray()
+        issuerKeyHash = (try sequence.readOctetString()).toArray()
+        serialNumber = (try sequence.readIntegerBytes()).toArray()
+        try sequence.finish()
+        if issuerNameHash.count != hashAlgorithm.digestByteCount || issuerKeyHash.count != hashAlgorithm.digestByteCount {
+            throw .Malformed(at: reader.position, reason: "digests of another length than \(hashAlgorithm)'s")
+        }
+    }
+
+    fn write(_ writer: AsnWriter) throws(AsnError) {
+        try writer.beginSequence()
+        try CmsIdentifiers.writeHash(writer, hashAlgorithm)
+        try writer.writeOctetString(issuerNameHash)
+        try writer.writeOctetString(issuerKeyHash)
+        try writer.writeIntegerBytes(serialNumber)
+        try writer.endSequence()
+    }
+
+    /// Whether it is the certificate, of the issuer.
+    public fn isOf(_ certificate: Certificate, issuer: Certificate) -> Bool {
+        if serialNumber != certificate.serialNumber.toArray() || issuer.subject != certificate.issuer {
+            return false
+        }
+
+        // An issuer writes its name as its own certificate has it, or as
+        // those it issued do, where the two are not the same bytes.
+        if issuerNameHash != hashAlgorithm.digest(of: issuer.subject.der).bytes && issuerNameHash != hashAlgorithm.digest(of: certificate.issuer.der).bytes {
+            return false
+        }
+
+        guard let own = try? OcspCertificateId.keyHash(issuer, hashAlgorithm) else {
+            return false
+        }
+
+        return issuerKeyHash == own
+    }
+
+    static fn keyHash(_ certificate: Certificate, _ hash: HashAlgorithm) throws(CertificateError) -> U8[] {
+        do {
+            var reader = AsnReader(certificate.spki, rules: .Der)
+            var info = try reader.readSequence()
+            _ = try info.readEncoded()
+            return hash.digest(of: try info.readBitString().bytes).bytes
+        } catch {
+            throw .Malformed(reason: "the key of \(certificate.subject): \(error.description())")
+        }
+    }
+}

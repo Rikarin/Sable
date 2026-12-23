@@ -9,6 +9,7 @@ import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Serialize.Asn1
 import Sable.Testing
+import Sable.Text
 import Sable.Time
 
 let crlEmpty: String = """
@@ -92,7 +93,7 @@ fn revokedCertificatesAreRefused() {
     verifier.revocationLists = [try! .parse(pem: crlEmpty)]
     expect(try! verifier.verify(leaf, intermediates: [inter], at: within).count == 3)
     let list = try! CertificateRevocationList.parse(pem: crlRevoked)
-    expect(list.revoked.count == 2 && list.entry(for: leaf)!.reason == 1 && list.entry(for: inter) == none)
+    expect(list.revoked.count == 2 && list.entry(for: leaf)!.reason == .KeyCompromise && list.entry(for: inter) == none)
     assertEqual(list.revoked[0].date.rfc3339(), "2026-03-01T00:00:00Z")
     expect(list.thisUpdate.year == 2026 && list.nextUpdate!.year == 2036 && list.issuer == inter.subject && list.extensions.count >= 1)
     expect(list.isSigned(by: try! inter.publicKey()) && !list.isSigned(by: try! leaf.publicKey()))
@@ -241,6 +242,9 @@ let permittedNames: (GeneralName[], GeneralName[], GeneralName[])[] = [
     ([.Dns("example.com")], [], [.Email("a@other.example")]),
     ([.Ip([10, 0, 0, 0, 255, 0, 0, 0])], [], [.Ip([10, 1, 2, 3])]),
     ([], [.Ip([10, 0, 0, 0, 255, 0, 0, 0])], [.Ip([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])]),
+    // Each address family on its own (#1270).
+    ([.Ip([10, 0, 0, 0, 255, 0, 0, 0])], [], [.Ip([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])]),
+    ([.Ip([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])], [], [.Ip([10, 1, 2, 3])]),
     ([.Email("a@example.com")], [], [.Email("a@EXAMPLE.com")]),
     ([.Email("example.com")], [], [.Email("b@example.com")]),
     ([.Email(".example.com")], [], [.Email("b@sub.example.com")]),
@@ -263,6 +267,8 @@ let refusedNames: (GeneralName[], GeneralName[], GeneralName[])[] = [
     ([.Dns("*.example.com")], [], [.Dns("a.example.com")]),
     ([.Ip([10, 0, 0, 0, 255, 0, 0, 0])], [], [.Ip([11, 1, 2, 3])]),
     ([.Ip([10, 0, 0, 0, 255, 0, 255, 0])], [], [.Ip([10, 1, 0, 3])]),
+    ([.Ip([10, 0, 0, 0, 255, 0, 0, 0])], [], [.Ip([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), .Ip([11, 1, 2, 3])]),
+    ([.Ip([10, 0, 0, 0, 255, 0, 0, 0]), .Ip([0x20, 0x01, 0x0D, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])], [], [.Ip([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])]),
     ([.Email("a@example.com")], [], [.Email("b@example.com")]),
     ([.Email("example.com")], [], [.Email("b@sub.example.com")]),
     ([.Email(".example.com")], [], [.Email("b@example.com")]),
@@ -297,6 +303,81 @@ fn aCriticalExtensionThatIsNotKnownIsRefused() {
     expect(problem(critical, [], root) == CertificateError.Invalid(reason: " has a critical extension that is not known: 1.3.6.1.4.1.99999.1"))
     let plain = server("a.example.com", by: root) { (b: inout CertificateBuilder) in b.extensions = [CertificateExtension(mark, isCritical: false, value: [5, 0])] }
     expect(problem(plain, [], root) == none)
+}
+
+/// The extension of one distribution point, as the builder writes it, but
+/// critical.
+fn criticalPoints(_ b: inout CertificateBuilder, _ by: Authority) {
+    let made = server("a.example.com", by: by) { (other: inout CertificateBuilder) in other.crlDistributionPoints = [CrlDistributionPoint(uri: "http://crl.example/1.crl")] }
+    let identifier = ObjectIdentifier([2, 5, 29, 31])
+    let plain = made.extensions.first(where: { $0.identifier == identifier })!
+    b.extensions.append(CertificateExtension(identifier, isCritical: true, value: plain.value))
+}
+
+// Critical distribution points ask that revocation be asked about: by a
+// list or a response given, or after.
+@test
+fn criticalDistributionPointsAskThatRevocationIsKnown() throws {
+    let root = authority("Root", by: none)
+    let leaf = server("a.example.com", by: root) { (b: inout CertificateBuilder) in criticalPoints(&b, root) }
+    let unknown = CertificateError.RevocationUnknown(reason: " has critical CRL distribution points, and no revocation list or OCSP response says whether it is revoked")
+    expect(problem(leaf, [], root) == unknown)
+
+    var verifier = CertificateVerifier(roots: TrustStore([root.certificate]))
+    fn found() -> CertificateError? {
+        do {
+            _ = try verifier.verify(leaf, host: "a.example.com")
+            return none
+        } catch {
+            return error
+        }
+    }
+
+    // A list of every reason says that it holds, or that it does not.
+    var builder = CertificateRevocationListBuilder(number: 1)
+    verifier.revocationLists = [try builder.issued(by: root.certificate, signingKey: root.key)]
+    expect(found() == none)
+    builder.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://crl.example/1.crl")
+    verifier.revocationLists = [try builder.issued(by: root.certificate, signingKey: root.key)]
+    expect(found() == none)
+    var revoking = CertificateRevocationListBuilder(number: 2)
+    revoking.revoke(leaf)
+    verifier.revocationLists = [try revoking.issued(by: root.certificate, signingKey: root.key)]
+    expect(found() == CertificateError.Revoked(subject: ""))
+
+    // One of some reasons, of another point, or of another issuer, says
+    // nothing of the rest.
+    let other = authority("Other", by: none)
+    var partial = CertificateRevocationListBuilder(number: 3)
+    partial.issuingDistributionPoint = IssuingDistributionPoint(names: [], reasons: [.KeyCompromise])
+    var elsewhere = CertificateRevocationListBuilder(number: 4)
+    elsewhere.issuingDistributionPoint = IssuingDistributionPoint(uri: "http://crl.example/2.crl")
+    verifier.revocationLists = [
+        try partial.issued(by: root.certificate, signingKey: root.key), try elsewhere.issued(by: root.certificate, signingKey: root.key),
+        try CertificateRevocationListBuilder(number: 5).issued(by: other.certificate, signingKey: other.key),
+    ]
+    expect(found() == unknown)
+
+    // A responder's answer.
+    let now = UtcDateTime.now()
+    verifier.revocationLists = []
+    let request = try OcspRequest(for: leaf, issuer: root.certificate)
+    let answers = request.certificates.map { OcspAnswer($0, .Good, thisUpdate: now, nextUpdate: now.adding(.hours(12))) }
+    verifier.ocspResponses = [try OcspResponse.issue(answers, by: root.certificate, signingKey: root.key, at: now, nonce: none)]
+    expect(found() == none)
+
+    // Who verifies asks after.
+    verifier.ocspResponses = []
+    verifier.revocationIsCheckedAfter = true
+    expect(found() == none)
+
+    // A trusted certificate's own points ask nothing.
+    let trusted = authority("Trusted", by: none) { (b: inout CertificateBuilder) in criticalPoints(&b, root) }
+    expect(problem(server("a.example.com", by: trusted), [], trusted) == none)
+    // An intermediate's do.
+    let between = authority("Between", by: root) { (b: inout CertificateBuilder) in criticalPoints(&b, root) }
+    let named = CertificateError.RevocationUnknown(reason: "CN=Between has critical CRL distribution points, and no revocation list or OCSP response says whether it is revoked")
+    expect(problem(server("a.example.com", by: between), [between.certificate], root) == named)
 }
 
 @test
@@ -340,4 +421,54 @@ fn weakAndUnknownKeysAreRefused() {
     modulus[127] = 0xFD
     let short = try! CertificateBuilder(subject: DistinguishedName([]), host: "a.example.com").issued(to: RsaPublicKey(modulus: modulus, exponent: 3).anyKey, by: root.certificate, signingKey: root.key)
     expect(problem(short, [], root) == CertificateError.Unsupported(reason: "the RSA key of  is of 1024 bits, not 2048 or more"))
+}
+
+// A version 1 certificate of an Ed25519 key, which has no extensions, so no
+// subject key identifier.
+fn versionOne(_ name: String, _ key: Ed25519PrivateKey) throws -> Certificate {
+    let algorithm = AsnWriter(rules: .Der)
+    try algorithm.beginSequence()
+    try algorithm.writeObjectIdentifier("1.3.101.112")
+    try algorithm.endSequence()
+    let identifier = try algorithm.bytes()
+    var time: U8[] = [0x17, 13]
+    time.append(contentsOf: "260101000000Z".utf8Bytes())
+    var later: U8[] = [0x17, 13]
+    later.append(contentsOf: "360101000000Z".utf8Bytes())
+    let body = AsnWriter(rules: .Der)
+    try body.beginSequence()
+    try body.writeUnsignedInteger([1])
+    try body.writeEncoded(identifier)
+    try body.writeEncoded(DistinguishedName(commonName: name).der)
+    try body.beginSequence()
+    try body.writeEncoded(time)
+    try body.writeEncoded(later)
+    try body.endSequence()
+    try body.writeEncoded(DistinguishedName(commonName: name).der)
+    try body.writeEncoded(key.anyKey.publicKey.spki)
+    try body.endSequence()
+    let signed = try body.bytes()
+    let whole = AsnWriter(rules: .Der)
+    try whole.beginSequence()
+    try whole.writeEncoded(signed)
+    try whole.writeEncoded(identifier)
+    try whole.writeBitString(AsnBitString(bytes: key.sign(signed)))
+    try whole.endSequence()
+    return try .parse(der: try whole.bytes())
+}
+
+// An issuer with no subject key identifier is named by its key, as the
+// library names one (RFC 7093), not by the new certificate's own (#1271).
+@test
+fn anIssuerWithoutAnIdentifierIsNamedByItsKey() throws {
+    let key = Ed25519PrivateKey.generate()
+    let issuer = try versionOne("Old", key)
+    require(issuer.subjectKeyIdentifier == none)
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: Ed25519PrivateKey.generate().anyKey.publicKey, by: issuer, signingKey: key.anyKey)
+    let expected = Sha256.hash(key.publicKey.bytes).bytes[..<20].toArray()
+    expect(leaf.authorityKeyIdentifier?.keyIdentifier == expected)
+    expect(leaf.authorityKeyIdentifier?.keyIdentifier != leaf.subjectKeyIdentifier)
+    expect(leaf.isSigned(by: key.anyKey.publicKey))
+    let own = try CertificateBuilder(subject: DistinguishedName(commonName: "Own")).selfSigned(with: key.anyKey)
+    expect(own.authorityKeyIdentifier?.keyIdentifier == own.subjectKeyIdentifier)
 }

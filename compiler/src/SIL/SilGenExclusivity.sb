@@ -34,11 +34,24 @@ final class AccessMarker: SilValue {
     let modify: Bool
     var begun: Bool = false
 
-    init(_ address: SilValue, _ modify: Bool) {
+    /// The array at the address is held for the call, which has its
+    /// elements (HeldStorage), rather than an access to it begun.
+    let holds: Bool
+
+    /// The same of the whole of what is at the address, which the call has.
+    let whole: Bool
+
+    init(_ address: SilValue, _ modify: Bool, holds: Bool = false, whole: Bool = false) {
         self.address = address
         self.modify = modify
+        self.holds = holds
+        self.whole = whole
         super.init()
     }
+
+    var opening: String => holds ? (whole ? HeldStorage.holdWhole : HeldStorage.hold) : modify ? "access_begin_modify" : "access_begin_read"
+
+    var closing: String => holds ? (whole ? HeldStorage.putBackWhole : HeldStorage.putBack) : "access_end"
 
     public override var type: SilType => .unit
 }
@@ -203,17 +216,23 @@ extension FunctionLowering {
     /// Notes a dynamic access to storage the compiler cannot prove
     /// unshared — a global, or a field of an object reached through a
     /// reference — to begin just before the call and end with the call's
-    /// borrows.
-    fn beginAccess(_ address: SilValue, modify: Bool, _ borrows: inout SilValue[]) {
-        // An element is an access to the whole array, which must not
-        // change — grow, be replaced — while the element is lent.
-        if let element = address as? BuiltinInst, element.name == "array_element_addr" {
-            beginAccess(element.operands[0], modify: true, &borrows)
-            return
+    /// borrows. 'lent': the call is given a range of the elements of the
+    /// array there, rather than the array.
+    fn beginAccess(_ address: SilValue, modify: Bool, _ borrows: inout SilValue[], lent: Bool = false) {
+        // An element, or a part of one, is an access to the whole array,
+        // which must not change — grow, be replaced — while it is lent.
+        let lender = HeldStorage.lender(address)
+        let place = lender ?? address
+        if SharedStorage.contains(place) {
+            borrows.append(AccessMarker(place, modify || address is BuiltinInst))
         }
 
-        if SharedStorage.contains(address) {
-            borrows.append(AccessMarker(address, modify))
+        // Where nothing checks that, the array is held for the call. One
+        // that only reads the element ('T&') may read the array too.
+        if modify, lent || lender != none, !HeldStorage.isOwn(place), let pointer = place.type as? AddressType, pointer.pointee is ArrayType || pointer.pointee is SliceType {
+            borrows.append(AccessMarker(place, true, holds: true))
+        } else if modify && !lent && lender == none && HeldStorage.holdsWhole(place) {
+            borrows.append(AccessMarker(place, true, holds: true, whole: true))
         }
     }
 
@@ -229,7 +248,7 @@ extension FunctionLowering {
             }
 
             if let marker = borrow as? AccessMarker, !marker.begun {
-                _ = emit(BuiltinInst(marker.modify ? "access_begin_modify" : "access_begin_read", .unit, [marker.address]))
+                _ = emit(BuiltinInst(marker.opening, .unit, [marker.address]))
                 marker.begun = true
             }
         }

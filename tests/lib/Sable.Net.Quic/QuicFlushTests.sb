@@ -1,0 +1,130 @@
+module QuicFlushTests
+
+// Data sent more than once (RFC 9000 §13.3), whose copies are acknowledged
+// in any order: a stream is flushed once each byte was, and stays so.
+
+import QuicSupport
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+@test
+fn aSecondCopyAcknowledgedLateDoesNotHoldTheStream() throws {
+    var pair = QuicPair(QuicTestIdentity())
+    pair.advance(.seconds(1))
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, pattern(1000))
+    let first = require(pair.client.poll(now: pair.now))
+    // No answer within the probe timeout: the bytes go again.
+    pair.now = require(pair.client.nextTimeout)
+    pair.client.handleTimeout(now: pair.now)
+    let copy = require(pair.client.poll(now: pair.now))
+    expect(copy.count > 1000)
+    while pair.client.poll(now: pair.now) != none { }
+    try pair.client.write(id, pattern(1000))
+    let second = require(pair.client.poll(now: pair.now))
+    for datagrams in [[first, second], [copy]] {
+        for datagram in datagrams {
+            pair.server.receive(datagram, from: clientAddress, now: pair.now)
+        }
+
+        pair.now = pair.now + Duration.milliseconds(30)
+        pair.server.handleTimeout(now: pair.now)
+        while let answer = pair.server.poll(now: pair.now) {
+            pair.client.receive(answer, from: serverAddress, now: pair.now)
+        }
+    }
+
+    expect(pair.client.isFlushed(id))
+    try pair.client.write(id, pattern(1000))
+    // Sent now, and then the delayed ACK waited for.
+    pair.exchange()
+    pair.advance(.seconds(5))
+    expect(try pair.server.read(id, upTo: 10_000).count == 3000)
+    expect(pair.client.isFlushed(id), "not flushed")
+}
+
+@test
+fn copiesAcknowledgedInAnyOrderAlwaysEndFlushed() throws {
+    let identity = QuicTestIdentity()
+    forAll(cases: 200) { (steps: U8[], end: Bool) in
+        var pair = QuicPair(identity)
+        pair.advance(.seconds(1))
+        let id = try! require(pair.client.openStream(bidirectional: false))
+        // What is on the way, either way, taken in any order and none lost.
+        var toServer: U8[][] = []
+        var toClient: U8[][] = []
+        var written = 0
+        // What the server has read, now and then: copies come of bytes it
+        // has let go too.
+        var got: U8[] = []
+        var timeouts = 0
+        for step in steps {
+            let which = Int(step >> 2)
+            match step & 3 {
+                case 0 => {
+                    let count = 1 + which * 40
+                    try! pair.client.write(id, pattern(written + count)[written..<written + count])
+                    written += count
+                }
+                case 1 => {
+                    // No answer yet: what is in flight goes again. Not so
+                    // often that the connection is idle for too long, whose
+                    // timer is the one left where nothing is in flight.
+                    if timeouts < 5, let at = pair.client.nextTimeout, at < pair.now + Duration.seconds(5) {
+                        timeouts += 1
+                        pair.now = pair.now < at ? at : pair.now
+                        pair.client.handleTimeout(now: pair.now)
+                    }
+                }
+                case 2 => {
+                    if !toServer.isEmpty {
+                        pair.server.receive(toServer.remove(at: which % toServer.count), from: clientAddress, now: pair.now)
+                        pair.now = pair.now + Duration.milliseconds(30)
+                        pair.server.handleTimeout(now: pair.now)
+                        if which % 2 == 1, let bytes = try? pair.server.read(id, upTo: which * 50) {
+                            got.append(contentsOf: bytes)
+                        }
+                    }
+                }
+                default => {
+                    if !toClient.isEmpty {
+                        pair.client.receive(toClient.remove(at: which % toClient.count), from: serverAddress, now: pair.now)
+                        timeouts = 0
+                    }
+                }
+            }
+
+            while let datagram = pair.client.poll(now: pair.now) {
+                toServer.append(datagram)
+            }
+
+            while let datagram = pair.server.poll(now: pair.now) {
+                toClient.append(datagram)
+            }
+        }
+
+        if end {
+            try! pair.client.finish(id)
+        }
+
+        // The rest, the last sent first.
+        while let datagram = toServer.popLast() {
+            pair.server.receive(datagram, from: clientAddress, now: pair.now)
+        }
+
+        while let datagram = toClient.popLast() {
+            pair.client.receive(datagram, from: serverAddress, now: pair.now)
+        }
+
+        // Sent now, and then the delayed ACK waited for.
+        pair.exchange()
+        pair.advance(.seconds(5))
+        expect(pair.client.error == none, "\(pair.client.error:?)")
+        expect(pair.client.isFlushed(id), "not flushed")
+        if written > 0 {
+            got.append(contentsOf: try! pair.server.read(id, upTo: .max))
+            expect(got == pattern(written))
+        }
+    }
+}

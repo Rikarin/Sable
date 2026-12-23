@@ -27,7 +27,7 @@ import Sable.Time
 /// encodes and queues, and the queue is sent on a task of the exporter's
 /// own. It never waits: what finds the queue full is dropped, and counted
 /// (`dropped`). `forceFlush` waits for what is queued to be sent, and
-/// `shutdown` for that and the task's end.
+/// `shutdown` for that and the task's end, each for so long at most.
 ///
 /// ```sable
 /// let collector = FakeHttpHandler()
@@ -82,6 +82,11 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     let queue: Channel<OtlpDelivery>
     let counts: OtlpCounts
     let worker: Task<Void>
+
+    // Whether the worker ended, and whether what is queued was sent, within
+    // so long on the clock.
+    let endedWithin: @Sendable async (Duration) -> Bool
+    let flushedWithin: @Sendable async (Duration) -> Bool
     let pendingLogs: Mutex<LogRecord[]> = Mutex([])
     let deltas: MetricDeltas
     let start: Int
@@ -91,15 +96,18 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     /// `FakeHttpHandler`), each request within the timeout, at most
     /// 'maxQueueSize' requests waiting to be sent; after a failure sent
     /// again as 'retry' (HTTP) or 'grpcRetry' says, by default up to 5
-    /// times, 1, 2, 4 and 8 seconds apart.
-    public init(
+    /// times, 1, 2, 4 and 8 seconds apart. The timeout holds for a request
+    /// and all its attempts: one whose next would come after it, the
+    /// collector asking for a longer wait, has failed. The timeouts and the
+    /// waits are measured on the clock.
+    public init<C: Clock>(
         endpoint: String? = none, headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
         exportProtocol: OtlpProtocol = .HttpProtobuf, resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[] = [],
         timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
         tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
         pipeline: any HttpHandler = HttpClientHandler(),
-        retry: @escaping @Sendable (Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
-        grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy
+        retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
+        grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy, clock: C
     ) {
         let base = OtlpExporter.trimmed(endpoint ?? exportProtocol.defaultEndpoint)
         let grpc = exportProtocol == .Grpc
@@ -117,19 +125,36 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
         self.logLimits = logLimits
         start = Runtime.wallClockNanoseconds()
         deltas = MetricDeltas(start: start)
-        let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize, fullMode: .DropWrite)
+        let queue = Channel<OtlpDelivery>(capacity: maxQueueSize < 1 ? 1 : maxQueueSize)
         let counts = OtlpCounts()
-        let client = HttpClient(RetryHandler(pipeline, policy: retry), timeout: timeout)
+        let client = HttpClient(RetryHandler(pipeline, clock: clock, policy: retry), timeout: timeout, clock: clock)
+        let began = clock.now()
         let calls = OtlpGrpcCalls(
             grpc ? [self.tracesEndpoint, self.metricsEndpoint, self.logsEndpoint] : [], pipeline,
-            GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), grpcRetry
+            GrpcCallOptions(timeout: timeout, metadata: headers, compressed: compression == .Gzip), timeout, grpcRetry,
+            elapsed: { clock.now().durationSince(began) }, sleep: { delay in try await clock.sleep(for: delay) }
         )
+        let ended = Oneshot<Bool>()
+        endedWithin = { limit in
+            (try? await withTimeout(limit, clock: clock) { (await ended.receive()) ?? false }) ?? false
+        }
+
+        flushedWithin = { limit in
+            (try? await withTimeout(limit, clock: clock) { await OtlpExporter.flushed(queue) }) ?? false
+        }
+
         self.pipeline = pipeline
         self.queue = queue
         self.counts = counts
         worker = Task.detached {
             await Instrumentation.suppressed {
                 for await delivery in queue {
+                    // A shutdown's time is over.
+                    if Task.isCancelled {
+                        delivery.giveUp(counts)
+                        continue
+                    }
+
                     match delivery {
                         case .Send(let url, let body, let items) => {
                             await OtlpExporter.deliver(client, url, body, items, headers, compression, exportProtocol, counts)
@@ -143,7 +168,28 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                     }
                 }
             }
+
+            ended.send(true)
         }
+    }
+
+    /// The same, its timeouts and the waits between its attempts measured
+    /// on the monotonic clock.
+    public convenience init(
+        endpoint: String? = none, headers: HttpHeaders = HttpHeaders(), compression: OtlpCompression = .None,
+        exportProtocol: OtlpProtocol = .HttpProtobuf, resource: Resource = Resource.detect(), temporality: MetricTemporality = .Cumulative, views: MetricView[] = [],
+        timeout: Duration = Duration.seconds(10), maxQueueSize: Int = 64, maxLogBatchSize: Int = 512,
+        tracesEndpoint: String? = none, metricsEndpoint: String? = none, logsEndpoint: String? = none, logLimits: LogRecordLimits = LogRecordLimits(),
+        pipeline: any HttpHandler = HttpClientHandler(),
+        retry: @escaping @Sendable (HttpRequest, Int, Outcome<HttpStatus, HttpError>) -> RetryDecision = OtlpExporter.retryPolicy,
+        grpcRetry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision = OtlpExporter.grpcRetryPolicy
+    ) {
+        self.init(
+            endpoint: endpoint, headers: headers, compression: compression, exportProtocol: exportProtocol, resource: resource, temporality: temporality,
+            views: views, timeout: timeout, maxQueueSize: maxQueueSize, maxLogBatchSize: maxLogBatchSize, tracesEndpoint: tracesEndpoint,
+            metricsEndpoint: metricsEndpoint, logsEndpoint: logsEndpoint, logLimits: logLimits, pipeline: pipeline, retry: retry, grpcRetry: grpcRetry,
+            clock: MonotonicClock(),
+        )
     }
 
     /// How many spans, points and records the collector took.
@@ -157,8 +203,10 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
 
     /// After the attempt (1 for the first) and what it came to, whether to
     /// send the request again: OTLP's retryable statuses, and a failed
-    /// connection, up to 5 attempts, waiting twice as long each time.
-    public static fn retryPolicy(_ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
+    /// connection, up to 5 attempts, waiting twice as long each time. The
+    /// request is a POST, which OTLP has sent again where it may have come:
+    /// the protocol prefers a span told twice to one lost.
+    public static fn retryPolicy(_ _request: HttpRequest, _ attempt: Int, _ outcome: Outcome<HttpStatus, HttpError>) -> RetryDecision {
         if attempt >= 5 {
             return .Stop
         }
@@ -217,7 +265,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     }
 
     /// The delay a status's google.rpc.RetryInfo detail asks for: its
-    /// retry_delay, a google.protobuf.Duration; none where it has none.
+    /// retry_delay, a google.protobuf.Duration; none where it has none. One
+    /// longer than a Duration holds is the longest there is, and one
+    /// backwards is none at all, `Duration.zero`.
     ///
     /// ```sable
     /// var delay = ProtoWriter()
@@ -266,7 +316,9 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                 return none
             }
 
-            return .nanoseconds(seconds * 1_000_000_000 + nanos)
+            // The collector's numbers: any there are.
+            let delay = Duration.seconds(1).saturatingMul(seconds).saturatingAdd(.nanoseconds(nanos))
+            return delay < .zero ? .zero : delay
         }
 
         return none
@@ -324,10 +376,22 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     }
 
     /// Everything given so far sent, or given up on: whether it was, rather
-    /// than the exporter being shut down first.
+    /// than the exporter being shut down first or the timeout passing, after
+    /// which it is still being sent. No timeout waits for as long as it
+    /// takes: each request's own.
     @discardable
-    public fn forceFlush() async -> Bool {
+    public fn forceFlush(timeout: Duration? = Duration.seconds(30)) async -> Bool {
         flush()
+        guard let limit = timeout else {
+            return await OtlpExporter.flushed(queue)
+        }
+
+        return await flushedWithin(limit)
+    }
+
+    // Whether all that is queued now was sent, or given up on. A full queue
+    // is waited for, so that what is queued is never taken for sent.
+    static fn flushed(_ queue: Channel<OtlpDelivery>) async -> Bool {
         let done = Oneshot<Bool>()
         if await queue.send(.Flush(done)) != .Sent {
             return false
@@ -337,11 +401,31 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
     }
 
     /// Everything given so far sent, the exporter's task ended, and its
-    /// connections closed: what is given after is dropped.
-    public fn shutdown() async {
-        await forceFlush()
+    /// connections closed: what is given after is dropped. Once the timeout
+    /// passes, what is left is given up on, and counted as `failed`; with
+    /// none, all of it is tried.
+    ///
+    /// ```sable
+    /// let clock = TestClock()
+    /// let exporter = OtlpExporter(pipeline: FakeHttpHandler(), clock: clock)
+    /// await exporter.shutdown(timeout: .seconds(5))
+    /// assert(!(await exporter.forceFlush()))
+    /// ```
+    public fn shutdown(timeout: Duration? = Duration.seconds(30)) async {
+        flush()
         queue.close()
+        if let limit = timeout {
+            // On a task of its own: in one cancelled, the time is as long.
+            if !(await Task.detached { await self.endedWithin(limit) }.value) {
+                worker.cancel()
+            }
+        }
+
         await worker.value
+        while let left = queue.tryReceive() {
+            left.giveUp(counts)
+        }
+
         if let connections = pipeline as? HttpClientHandler {
             connections.closeConnections()
         }
@@ -392,17 +476,16 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                 return
             }
 
-            let rejected = OtlpExporter.rejected(reply, as: exportProtocol)
-            counts.failed.add(rejected)
-            counts.exported.add(items - rejected)
+            counts.answered(items, rejected: OtlpExporter.rejected(reply, as: exportProtocol))
         } catch {
             counts.failed.add(items)
         }
     }
 
     /// How many of a request's items an Export*ServiceResponse says were
-    /// refused: its partial_success's count; 0 where it has none. In JSON,
-    /// the count of its "partialSuccess".
+    /// refused: its partial_success's count; 0 where it has none, or it is
+    /// less than nought. In JSON, the count of its "partialSuccess", 0 where
+    /// that is no whole number an Int holds.
     ///
     /// ```sable
     /// var w = ProtoWriter()
@@ -426,7 +509,8 @@ public final class OtlpExporter: SpanExporter, MetricExporter, LogSink {
                     var partial = try reader.readMessage()
                     while let inner = try partial.next() {
                         if inner.field == 1 {
-                            return try partial.readInt64()
+                            let count = try partial.readInt64()
+                            return count < 0 ? 0 : count
                         }
 
                         try partial.skip()
@@ -457,11 +541,13 @@ extension OtlpExporter {
 
         for member in membersOf(partial) {
             if member.key.hasPrefix("rejected") {
+                // Protobuf's JSON writes an int64 as a text, and takes either.
+                var count = asInteger(member.value, as: Int.self) ?? 0
                 if let text = asText(member.value) {
-                    return (try? Int.parse(text)) ?? 0
+                    count = (try? Int.parse(text)) ?? 0
                 }
 
-                return Int(asNumber(member.value) ?? 0.0)
+                return count < 0 ? 0 : count
             }
         }
 
@@ -476,6 +562,15 @@ union OtlpDelivery: Sendable {
     Send(url: String, body: U8[], items: Int)
     Call(signal: Int, body: U8[], items: Int)
     Flush(Oneshot<Bool>)
+
+    // Not sent: its items failed, a flush told so.
+    fn giveUp(_ counts: OtlpCounts) {
+        match self {
+            case .Send(_, _, let items) => counts.failed.add(items)
+            case .Call(_, _, let items) => counts.failed.add(items)
+            case .Flush(let done)       => done.close()
+        }
+    }
 }
 
 // The gRPC calls of an exporter: a channel for each signal's endpoint over
@@ -485,9 +580,18 @@ union OtlpDelivery: Sendable {
 final class OtlpGrpcCalls: Sendable {
     let channels: GrpcChannel[]
     let options: GrpcCallOptions
-    let retry: (Int, GrpcStatus) -> RetryDecision
+    let timeout: Duration
+    let retry: @Sendable (Int, GrpcStatus) -> RetryDecision
 
-    init(_ endpoints: String[], _ pipeline: any HttpHandler, _ options: GrpcCallOptions, _ retry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision) {
+    // The time on the exporter's clock, since any moment, and a wait on it.
+    let elapsed: @Sendable () -> Duration
+    let sleep: @Sendable async (Duration) throws -> ()
+
+    init(
+        _ endpoints: String[], _ pipeline: any HttpHandler, _ options: GrpcCallOptions, _ timeout: Duration,
+        _ retry: @escaping @Sendable (Int, GrpcStatus) -> RetryDecision, elapsed: @escaping @Sendable () -> Duration,
+        sleep: @escaping @Sendable async (Duration) throws -> ()
+    ) {
         var channels: GrpcChannel[] = []
         for endpoint in endpoints {
             if let channel = try? GrpcChannel(endpoint, over: pipeline) {
@@ -497,11 +601,15 @@ final class OtlpGrpcCalls: Sendable {
 
         self.channels = channels
         self.options = options
+        self.timeout = timeout
         self.retry = retry
+        self.elapsed = elapsed
+        self.sleep = sleep
     }
 
     // The signal's service called with the request, again while the policy
-    // says to, and what came of it counted. The request's bytes are Otlp's,
+    // says to and the timeout, which is all the calls', leaves time for it,
+    // and what came of it counted. The request's bytes are Otlp's,
     // carried as the generated message's fields (unknownFields, which are
     // written as they are), not read and written again.
     fn deliver(_ signal: Int, _ body: U8[], _ items: Int, _ counts: OtlpCounts) async {
@@ -510,19 +618,32 @@ final class OtlpGrpcCalls: Sendable {
             return
         }
 
+        let start = elapsed()
+        var left = timeout
         var attempt = 1
         while true {
             do {
-                let rejected = try await call(signal, body)
-                counts.failed.add(rejected)
-                counts.exported.add(items - rejected)
+                counts.answered(items, rejected: try await call(signal, body, within: left))
                 return
             } catch {
                 match retry(attempt, error) {
                     case .RetryAfter(let delay) => {
+                        // One past the end is not waited for: it has failed.
+                        left = timeout - (elapsed() - start)
+                        if delay >= left {
+                            counts.failed.add(items)
+                            return
+                        }
+
                         do {
-                            try await Task.sleep(nanoseconds: delay.totalNanoseconds)
+                            try await sleep(delay)
                         } catch {
+                            counts.failed.add(items)
+                            return
+                        }
+
+                        left = timeout - (elapsed() - start)
+                        if left <= .zero {
                             counts.failed.add(items)
                             return
                         }
@@ -539,7 +660,9 @@ final class OtlpGrpcCalls: Sendable {
     }
 
     // One call; how many of its items the collector refused.
-    fn call(_ signal: Int, _ body: U8[]) async throws(GrpcStatus) -> Int {
+    fn call(_ signal: Int, _ body: U8[], within limit: Duration) async throws(GrpcStatus) -> Int {
+        var options = self.options
+        options.timeout = limit
         if signal == 0 {
             var request = OtlpProto.ExportTraceServiceRequest()
             request.unknownFields = body
@@ -566,4 +689,12 @@ final class OtlpCounts: Sendable {
     let exported: Atomic<Int> = Atomic(0)
     let dropped: Atomic<Int> = Atomic(0)
     let failed: Atomic<Int> = Atomic(0)
+
+    // A request of so many items answered: the collector's count of those
+    // rejected is at most all of them.
+    fn answered(_ items: Int, rejected: Int) {
+        let refused = rejected < 0 ? 0 : (rejected > items ? items : rejected)
+        failed.add(refused)
+        exported.add(items - refused)
+    }
 }

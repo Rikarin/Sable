@@ -136,17 +136,13 @@ extension QuicEngine {
             }
         }
 
-        if stream.peerResetCode == none {
-            try buffer.insert(offset: offset, data, fin: fin)
-            if stream.stopSendingCode != none {
-                // Read by no one: credited at once.
-                let all = buffer.read(upTo: .max)
-                stream.receive = buffer
-                credit(&stream, all.count)
-            }
+        try buffer.insert(offset: offset, data, fin: fin)
+        let discarding = buffer.isDiscarding
+        stream.receive = buffer
+        if discarding {
+            credit(&stream)
         }
 
-        stream.receive = buffer
         putBack(id, stream)
     }
 
@@ -181,10 +177,11 @@ extension QuicEngine {
 
         if stream.peerResetCode == none {
             stream.peerResetCode = code
-            // What was not read is credited back to the connection.
-            consumedTotal += finalSize - buffer.readOffset
+            abortedStreams?.append(id)
+            // What was not read is let go: `read` throws from now on.
             buffer.highest = finalSize
             buffer.finalSize = finalSize
+            buffer.discard()
             stream.receiveLimitPending = false
             stream.stopSendingPending = false
             if stream.stopSendingCode != none {
@@ -193,6 +190,7 @@ extension QuicEngine {
         }
 
         stream.receive = buffer
+        credit(&stream)
         putBack(id, stream)
     }
 
@@ -203,6 +201,10 @@ extension QuicEngine {
 
         guard var stream = try streamOf(frame: id) else {
             return
+        }
+
+        if stream.stoppedCode == none {
+            abortedStreams?.append(id)
         }
 
         stream.stoppedCode = code
@@ -230,18 +232,25 @@ extension QuicEngine {
         putBack(id, stream)
     }
 
-    /// So many bytes of the stream read: the stream's window and the
-    /// connection's opened again once half is used.
-    mutating fn credit(_ stream: inout QuicStreamRecord, _ count: Int) {
-        consumedTotal += count
+    /// The bytes of the stream that are done with credited to the
+    /// connection, each once (RFC 9000 §4.1): those up to the offset read,
+    /// which for a stream no one will read, stopped by this end or reset by
+    /// the peer, is all that has come or, once it is known, its final size
+    /// (§4.5). `credited` says how far that went, so whatever ends a
+    /// stream, in whatever order, what is credited of it comes to its final
+    /// size, as what is received does. The stream's window and the
+    /// connection's are opened again once half is used.
+    mutating fn credit(_ stream: inout QuicStreamRecord) {
+        let done = stream.receive!.readOffset
+        consumedTotal += done - stream.credited
+        stream.credited = done
         if receiveLimit - consumedTotal < options.connectionReceiveWindow / 2 {
             receiveLimit = consumedTotal + options.connectionReceiveWindow
             receiveLimitPending = true
         }
 
-        let buffer = stream.receive!
-        if buffer.finalSize == none && stream.receiveLimit - buffer.readOffset < stream.receiveWindow / 2 {
-            stream.receiveLimit = buffer.readOffset + stream.receiveWindow
+        if stream.receiveLimit - done < stream.receiveWindow / 2 && stream.receive!.finalSize == none && !stream.receive!.isDiscarding {
+            stream.receiveLimit = done + stream.receiveWindow
             stream.receiveLimitPending = true
         }
     }
@@ -342,6 +351,9 @@ extension QuicEngine {
         return left > 0 ? left : 0
     }
 
+    /// How many bytes written to the stream the peer has not acknowledged.
+    fn unacknowledgedByteCount(_ id: Int) -> Int => streams[id]?.send?.unacknowledged ?? 0
+
     /// Whether everything written to the stream so far, and its end if it
     /// was written, has been acknowledged, or the stream is gone or reset.
     public fn isFlushed(_ id: Int) -> Bool {
@@ -406,7 +418,7 @@ extension QuicEngine {
         let finished = buffer.isFinished
         stream.receive = buffer
         if taken > 0 {
-            credit(&stream, taken)
+            credit(&stream)
         }
 
         if finished && taken == 0 {
@@ -417,11 +429,20 @@ extension QuicEngine {
         return taken
     }
 
-    /// Whether the stream's end has been read, or it is gone: a read gives
-    /// no more.
+    /// Whether the stream's end has been read, or it is gone, or this end
+    /// stopped reading it: a read gives no more.
     public fn isFinished(_ id: Int) -> Bool {
         guard let stream = streams[id] else {
             return wasOpened(id)
+        }
+
+        if stream.stopSendingCode != none {
+            return true
+        }
+
+        if stream.peerResetCode != none {
+            // A read throws.
+            return false
         }
 
         if let buffer = stream.receive {
@@ -432,7 +453,7 @@ extension QuicEngine {
     }
 
     /// Whether a read of the stream would give something now: data, its
-    /// end, or the peer's reset.
+    /// end, the peer's reset, or that this end stopped reading it.
     public fn isReadable(_ id: Int) -> Bool {
         guard let stream = streams[id] else {
             return wasOpened(id)
@@ -442,7 +463,16 @@ extension QuicEngine {
             return true
         }
 
-        return buffer.readable > 0 || buffer.isFinished || stream.peerResetCode != none
+        return buffer.readable > 0 || buffer.isFinished || stream.peerResetCode != none || stream.stopSendingCode != none
+    }
+
+    /// Whether the peer reset the stream, or asked this end to stop.
+    fn isAborted(_ id: Int) -> Bool {
+        guard let stream = streams[id] else {
+            return false
+        }
+
+        return stream.peerResetCode != none || stream.stoppedCode != none
     }
 
     /// What is written to the stream is abandoned: RESET_STREAM tells the
@@ -472,9 +502,10 @@ extension QuicEngine {
             // Taken out, so that it is not copied to change it.
             var buffer = stream.receive!
             stream.receive = none
-            let all = buffer.read(upTo: .max)
+            buffer.discard()
             stream.receive = buffer
-            credit(&stream, all.count)
+            stream.receiveLimitPending = false
+            credit(&stream)
             if buffer.finalSize == none && stream.peerResetCode == none {
                 stream.stopSendingPending = true
             }

@@ -345,8 +345,12 @@ public struct Matrix4x4: Hashable, Sendable {
         let k = m32 * m44 - m34 * m42
         let l = m33 * m44 - m34 * m43
         let whole = a * l - b * k + c * j + d * i - e * h + f * g
-        if whole == 0 {
-            return none
+        var great = greatness(m11) | greatness(m12) | greatness(m13) | greatness(m14)
+        great |= greatness(m21) | greatness(m22) | greatness(m23) | greatness(m24)
+        great |= greatness(m31) | greatness(m32) | greatness(m33) | greatness(m34)
+        great |= greatness(m41) | greatness(m42) | greatness(m43) | greatness(m44)
+        if unlikely(isOut(whole, leastDeterminant, mostDeterminant) || great >> 31 != 0) {
+            return invertedWide()
         }
 
         let s = 1 / whole
@@ -358,6 +362,48 @@ public struct Matrix4x4: Hashable, Sendable {
         )
     }
 
+    // The same in F64, for a matrix F32s are too narrow for: none where it
+    // is zero but for F32's rounding, or an element is no F32.
+    @inline(never)
+    fn invertedWide() -> Matrix4x4? {
+        let (m11, m12, m13, m14) = (F64(self.m11), F64(self.m12), F64(self.m13), F64(self.m14))
+        let (m21, m22, m23, m24) = (F64(self.m21), F64(self.m22), F64(self.m23), F64(self.m24))
+        let (m31, m32, m33, m34) = (F64(self.m31), F64(self.m32), F64(self.m33), F64(self.m34))
+        let (m41, m42, m43, m44) = (F64(self.m41), F64(self.m42), F64(self.m43), F64(self.m44))
+        let a = m11 * m22 - m12 * m21
+        let b = m11 * m23 - m13 * m21
+        let c = m11 * m24 - m14 * m21
+        let d = m12 * m23 - m13 * m22
+        let e = m12 * m24 - m14 * m22
+        let f = m13 * m24 - m14 * m23
+        let g = m31 * m42 - m32 * m41
+        let h = m31 * m43 - m33 * m41
+        let i = m31 * m44 - m34 * m41
+        let j = m32 * m43 - m33 * m42
+        let k = m32 * m44 - m34 * m42
+        let l = m33 * m44 - m34 * m43
+        let whole = a * l - b * k + c * j + d * i - e * h + f * g
+        var least: F64 = 0
+        least += ((m11 * m22).abs() + (m12 * m21).abs()) * ((m33 * m44).abs() + (m34 * m43).abs())
+        least += ((m11 * m23).abs() + (m13 * m21).abs()) * ((m32 * m44).abs() + (m34 * m42).abs())
+        least += ((m11 * m24).abs() + (m14 * m21).abs()) * ((m32 * m43).abs() + (m33 * m42).abs())
+        least += ((m12 * m23).abs() + (m13 * m22).abs()) * ((m31 * m44).abs() + (m34 * m41).abs())
+        least += ((m12 * m24).abs() + (m14 * m22).abs()) * ((m31 * m43).abs() + (m33 * m41).abs())
+        least += ((m13 * m24).abs() + (m14 * m23).abs()) * ((m31 * m42).abs() + (m32 * m41).abs())
+        if whole.abs() <= flatDeterminant * least {
+            return none
+        }
+
+        let inverse = Matrix4x4(
+            F32((m22 * l - m23 * k + m24 * j) / whole), F32((m13 * k - m12 * l - m14 * j) / whole), F32((m42 * f - m43 * e + m44 * d) / whole), F32((m33 * e - m32 * f - m34 * d) / whole),
+            F32((m23 * i - m21 * l - m24 * h) / whole), F32((m11 * l - m13 * i + m14 * h) / whole), F32((m43 * c - m41 * f - m44 * b) / whole), F32((m31 * f - m33 * c + m34 * b) / whole),
+            F32((m21 * k - m22 * i + m24 * g) / whole), F32((m12 * i - m11 * k - m14 * g) / whole), F32((m41 * e - m42 * c + m44 * a) / whole), F32((m32 * c - m31 * e - m34 * a) / whole),
+            F32((m22 * h - m21 * j - m23 * g) / whole), F32((m11 * j - m12 * h + m13 * g) / whole), F32((m42 * b - m41 * d - m43 * a) / whole), F32((m31 * d - m32 * b + m33 * a) / whole)
+        )
+        let most = inverse.row1.abs().max(inverse.row2.abs()).max(inverse.row3.abs()).max(inverse.row4.abs())
+        return most.maxComponent == .infinity ? none : inverse
+    }
+
     /// The scale, rotation and translation this affine transform is; none
     /// where an axis is scaled to nothing, so that no rotation can be told. Of a
     /// mirrored one the scale's x is negative. A shear is lost.
@@ -367,13 +413,34 @@ public struct Matrix4x4: Hashable, Sendable {
     /// assert(t.scale == Vector3(1, 2, 3) && t.translation == .one && t.rotation.isIdentity)
     /// ```
     public fn decomposed() -> Transform? {
+        let x = right.lengthSquared
+        let y = up.lengthSquared
+        let z = forward.lengthSquared
+        // Scales of 1e-10 to 3e12: their product is an F32 of full precision.
+        if unlikely(!(x >= 1e-20 && y >= 1e-20 && z >= 1e-20 && x < 1e25 && y < 1e25 && z < 1e25)) {
+            return decomposedWide()
+        }
+
+        return parts(Vector3(x.squareRoot(), y.squareRoot(), z.squareRoot()), isMirrored: determinant < 0)
+    }
+
+    // The same of any other scale. Which way round the axes are is told by
+    // the axes made unit.
+    @inline(never)
+    fn decomposedWide() -> Transform? {
         let lengths = Vector3(right.length, up.length, forward.length)
-        if isNearZero(lengths.x) || isNearZero(lengths.y) || isNearZero(lengths.z) {
+        if lengths.x == 0 || lengths.y == 0 || lengths.z == 0 {
             return none
         }
 
-        // Only the sign of the three scales' product can be told: it is x's.
-        let scale = determinant < 0 ? Vector3(-lengths.x, lengths.y, lengths.z) : lengths
+        let axes = Matrix4x4(row1 / lengths.x, row2 / lengths.y, row3 / lengths.z, .unitW)
+        return parts(lengths, isMirrored: axes.determinant < 0)
+    }
+
+    // The parts, the axes' lengths known. Only the sign of the three scales'
+    // product can be told: it is x's.
+    fn parts(_ lengths: Vector3, isMirrored: Bool) -> Transform {
+        let scale = isMirrored ? Vector3(-lengths.x, lengths.y, lengths.z) : lengths
         let turn = Matrix4x4(row1 / scale.x, row2 / scale.y, row3 / scale.z, .unitW)
         return Transform(translation: translation, rotation: Quaternion(rotation: turn), scale: scale)
     }

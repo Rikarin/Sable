@@ -191,3 +191,99 @@ fn theDelayGeneratorSaysWhereItCan() async {
     expect(await result.value.isFailure)
     assertEqual(events.text, "Retry.OnRetry#1 30s, Retry.OnRetry#2 1s")
 }
+
+// How long a pipeline with the options waited before each of so many
+// retries, its random numbers those given, over and over.
+async fn waits(_ options: RetryOptions<Int>, _ retries: Int, _ numbers: F64[]) -> Duration[] {
+    let clock = TestClock()
+    let events = EventLog()
+    let drawn = Atomic(0)
+    let pipeline = ResiliencePipelineBuilder<Int>(clock: clock)
+        .addRetry(options)
+        .withRandom { numbers[drawn.add(1) % numbers.count] }
+        .onEvent(events.add)
+        .build()
+    let result = Task.spawn {
+        await pipeline.executeOutcome {
+            throw Broken.Down
+        }
+    }
+
+    for _ in 0..<retries {
+        try! await clock.waitForSleepers(1)
+        await clock.advance(to: clock.nextDeadline!)
+    }
+
+    result.cancel()
+    _ = await result.value
+    var all: Duration[] = []
+    for event in events.all.prefix(retries) {
+        all.append(event.duration!)
+    }
+
+    return all
+}
+
+@test
+fn aRetryForEverStaysAtTheMostDelay() async {
+    let most = Duration.milliseconds(20)
+    let options = RetryOptions<Int>(maxRetryAttempts: .max, delay: .milliseconds(1), backoff: .Exponential, useJitter: true, maxDelay: most)
+    let all = await waits(options, 1100, [0.5])
+    assertEqual(all.count, 1100)
+    for (i, wait) in all.enumerated() {
+        if i >= 8 {
+            assertEqual(wait, most)
+        }
+    }
+}
+
+@test(arguments: [BackoffType.Constant, BackoffType.Linear, BackoffType.Exponential])
+fn noNumberOfAttemptsOverflowsADelay(_ backoff: BackoffType) {
+    let failed: Outcome<Int, any Error> = .Err(Broken.Down)
+    let numbers = [0.0, 0.5, 0.9999999999999999]
+    for useJitter in [false, true] {
+        for number in numbers {
+            let open = RetryOptions<Int>(delay: .days(1), backoff: backoff, useJitter: useJitter)
+            let capped = RetryOptions<Int>(delay: .days(1), backoff: backoff, useJitter: useJitter, maxDelay: .hours(1))
+            let nothing = RetryOptions<Int>(delay: .zero, backoff: backoff, useJitter: useJitter)
+            for attempt in [61, 62, 63, 64, 1023, 1024, 1025, 100000, Int.max - 1, .max] {
+                expect(open.retryDelay(attempt: attempt, after: failed, random: { number }) >= .hours(18), "\(attempt)")
+                assertEqual(capped.retryDelay(attempt: attempt, after: failed, random: { number }), .hours(1))
+                assertEqual(nothing.retryDelay(attempt: attempt, after: failed, random: { number }), .zero)
+            }
+        }
+    }
+}
+
+@test
+fn retryDelayIsWhatThePipelineWaits() async {
+    let failed: Outcome<Int, any Error> = .Err(Broken.Down)
+    let numbers = [0.1, 0.9, 0.35, 0.5, 0.05, 0.7, 0.999]
+    let options = RetryOptions<Int>(maxRetryAttempts: 70, delay: .seconds(1), backoff: .Exponential, useJitter: true)
+    let all = await waits(options, 20, numbers)
+    assertEqual(all.count, 20)
+    for (attempt, wait) in all.enumerated() {
+        // The numbers the pipeline drew for the attempt before and this one.
+        var at = attempt == 0 ? 0 : attempt - 1
+        let told = options.retryDelay(attempt: attempt, after: failed, random: {
+            at += 1
+            return numbers[(at - 1) % numbers.count]
+        })
+
+        assertEqual(told, wait, "attempt \(attempt)")
+    }
+}
+
+@test
+fn aDelayTheGeneratorSaidIsNoStepOfTheJitters() async {
+    let failed: Outcome<Int, any Error> = .Err(Broken.Down)
+    let options = RetryOptions<Int>(maxRetryAttempts: 5, delay: .seconds(1), backoff: .Exponential, useJitter: true, delayGenerator: { attempt, _outcome in
+        attempt < 2 ? .seconds(9) : none
+    })
+
+    let all = await waits(options, 4, [0.5])
+    assertEqual(all[1], .seconds(9))
+    // The step from the attempt before's place, not all the way up to it.
+    assertEqual(all[2], options.retryDelay(attempt: 2, after: failed, random: { 0.5 }))
+    expect(all[2] > .seconds(2) && all[2] < .milliseconds(2100), "\(all[2])")
+}

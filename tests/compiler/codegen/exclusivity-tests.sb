@@ -335,10 +335,10 @@ fn main() {
 //@ agree: interpret
 module Test
 
-var counter = 0
+unsafe var counter = 0
 
 fn bump(_ x: inout Int) {
-    counter += 1
+    unsafe { counter += 1 }
     x += 1
 }
 
@@ -364,8 +364,8 @@ fn grow(_ x: inout Int, _ box: Box) {
 fn main() {
     var other = 0
     bump(&other)
-    print(counter)
-    bump(&counter)
+    unsafe { print(counter) }
+    unsafe { bump(&counter) }
     print("unreachable")
 }
 //=== a-read-of-a-field-during-a-change-to-it-traps
@@ -373,10 +373,10 @@ fn main() {
 //@ agree: interpret
 module Test
 
-var counter = 0
+unsafe var counter = 0
 
 fn bump(_ x: inout Int) {
-    counter += 1
+    unsafe { counter += 1 }
     x += 1
 }
 
@@ -411,10 +411,10 @@ fn main() {
 //@ agree: interpret
 module Test
 
-var counter = 0
+unsafe var counter = 0
 
 fn bump(_ x: inout Int) {
-    counter += 1
+    unsafe { counter += 1 }
     x += 1
 }
 
@@ -448,10 +448,10 @@ fn main() {
 //=== arguments-are-read-before-the-access-and-elements-pass-inout
 module Test
 
-var counter = 0
+unsafe var counter = 0
 
 fn bump(_ x: inout Int) {
-    counter += 1
+    unsafe { counter += 1 }
     x += 1
 }
 
@@ -491,10 +491,10 @@ fn main() {
 //@ agree: interpret
 module Test
 
-var counter = 0
+unsafe var counter = 0
 
 fn bump(_ x: inout Int) {
-    counter += 1
+    unsafe { counter += 1 }
     x += 1
 }
 
@@ -778,3 +778,1098 @@ fn main() {
     g(&x, &y)
     print(x + y)
 }
+
+// A build without the checks (docs/02 §2.3) keeps the array an element or a
+// range is lent from: moved out of its place for the call, and put back over
+// what was stored there meanwhile (#1589).
+//=== an-array-is-held-while-its-elements-are-lent
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Item {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("item \(n) freed")
+        n = -1
+    }
+}
+
+struct Row {
+    var items: Item[]
+}
+
+final class Owner {
+    var xs = [1, 2, 3, 4]
+    var items = [Item(1), Item(2)]
+    var rows = [Row(items: [Item(3), Item(4)])]
+}
+
+fn range(_ part: inout Int[:], _ owner: Owner, _ other: Int[]) {
+    part[0] = 9
+    owner.xs = other
+    print("lent \(part), there \(owner.xs)")
+    part[1] = 8
+}
+
+fn cleared(_ part: inout Int[:], _ owner: Owner) {
+    owner.xs.removeAll()
+    owner.xs.append(5)
+    part[0] = 7
+}
+
+fn element(_ item: inout Item, _ owner: Owner) {
+    owner.items = []
+    print("item \(item.n), \(owner.items.count) there")
+    item = Item(5)
+}
+
+fn nested(_ part: inout Item[:], _ owner: Owner) {
+    owner.rows = []
+    print("nested \(part[0].n)")
+}
+
+fn aliased(_ part: inout Int[:], _ all: inout Int[]) {
+    all = [5]
+    part[0] = 6
+    print("aliased \(part)")
+}
+
+fn whole(_ xs: inout Int[], _ owner: Owner) {
+    cleared(&xs[1..<3], owner)
+    xs.append(6)
+}
+
+fn narrower(_ part: inout Int[:], _ owner: Owner) {
+    cleared(&part[0..<1], owner)
+}
+
+fn failing(_ part: inout Int[:], _ owner: Owner) throws {
+    owner.xs = []
+    part[0] = 3
+    throw ParseError()
+}
+
+struct ParseError: Error { }
+
+fn main() {
+    let owner = Owner()
+    range(&owner.xs[2..<4], owner, [1])
+    print("\(owner.xs)")
+    range(&owner.xs[0..<2], owner, [7, 7, 7, 7, 7])
+    print("\(owner.xs)")
+    cleared(&owner.xs[1..<3], owner)
+    print("\(owner.xs)")
+    whole(&owner.xs, owner)
+    print("\(owner.xs)")
+    narrower(&owner.xs[1..<3], owner)
+    print("\(owner.xs)")
+    do {
+        try failing(&owner.xs[0..<1], owner)
+    } catch {
+        print("thrown, \(owner.xs)")
+    }
+
+    let same = owner
+    aliased(&owner.xs[0..<2], &same.xs)
+    print("\(owner.xs)")
+    element(&owner.items[0], owner)
+    print("\(owner.items.map({ $0.n }))")
+    nested(&owner.rows[0].items[0..<1], owner)
+    print("\(owner.rows.count)")
+    let clear = { owner.xs = [] }
+    owner.xs[0..<3].sort(by: { a, b in
+        clear()
+        return a > b
+    })
+    print("\(owner.xs)")
+}
+
+// Nothing is moved, retained or released where the call cannot reach the array.
+//=== an-array-the-call-cannot-reach-is-not-held
+//@ run: build {file} --emit sil -O2 --exclusivity=unchecked
+//@ view: grep ^sil @Test\.|load \[take\] .* \d+:5$|array_lend_range|array_empty
+module Test
+
+final class Owner {
+    var xs = [1, 2, 3, 4]
+    var other = 0
+}
+
+@inline(never)
+fn change(_ part: inout Int[:], _ owner: Owner) {
+    part[0] = 9
+    owner.other = 1
+}
+
+@inline(never)
+fn replace(_ part: inout Int[:], _ owner: Owner) {
+    owner.xs = []
+    part[0] = 9
+}
+
+@inline(never)
+fn lends(_ owner: Owner) {
+    change(&owner.xs[1..<3], owner)
+}
+
+@inline(never)
+fn reaches(_ owner: Owner) {
+    replace(&owner.xs[1..<3], owner)
+}
+
+fn main() {
+    let owner = Owner()
+    lends(owner)
+    reaches(owner)
+    print("\(owner.xs)")
+}
+// Lent whole, what a class's, a global's or an actor's place holds is the
+// callee's until the call ends, whatever puts another there (#1651).
+//=== a-whole-place-is-held-while-it-is-lent
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class R {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("r \(n) freed")
+        n = -1
+    }
+}
+
+struct Pair {
+    var first: R
+    var rest: R[]
+}
+
+protocol Holding { var n: Int { get } }
+struct Held: Holding {
+    let r: R
+    var n: Int => r.n
+}
+
+final class O {
+    var r = R(9)
+    var rs = [R(1), R(2)]
+    var pair = Pair(first: R(3), rest: [R(4)])
+    var held: any Holding = Held(r: R(5))
+    var optional: R? = R(6)
+    var text = "a text too long to be kept in place"
+}
+
+struct Shared {
+    @MainActor static var rs = [R(7), R(8)]
+}
+
+final class Counting {
+    var rs = [R(10), R(11)]
+
+    async fn go() {
+        await waits(&rs)
+        print("object has \(rs.count)")
+    }
+
+    async fn waits(_ lent: inout R[]) {
+        for r in lent {
+            rs = []
+            await Task.yield()
+            print("waits \(r.n)")
+        }
+    }
+}
+
+fn use(_ r: R, _ o: O) {
+    o.r = R(1)
+    print("used \(r.n)")
+}
+
+@inline(never)
+fn go(_ r: inout R, _ o: O) {
+    use(r, o)
+}
+
+/// The issue's other form: the array gone round is replaced meanwhile.
+@inline(never)
+fn round(_ rs: inout R[], _ o: O) {
+    for r in rs {
+        o.rs = []
+        print("round \(r.n)")
+    }
+
+    rs.append(R(12))
+}
+
+@inline(never)
+fn parts(_ pair: inout Pair, _ o: O) {
+    let first = pair.first
+    o.pair = Pair(first: R(13), rest: [])
+    print("parts \(first.n) \(pair.first.n) \(pair.rest[0].n)")
+    pair.first = R(14)
+}
+
+@inline(never)
+fn boxed(_ held: inout any Holding, _ o: O) {
+    o.held = Held(r: R(15))
+    print("boxed \(held.n)")
+}
+
+@inline(never)
+fn present(_ r: inout R?, _ o: O) {
+    if let there = r {
+        o.optional = none
+        print("some \(there.n)")
+    }
+}
+
+@inline(never)
+fn written(_ text: inout String, _ o: O) {
+    o.text = ""
+    text += ", and more"
+    print(text)
+}
+
+@MainActor
+@inline(never)
+fn global(_ rs: inout R[]) {
+    for r in rs {
+        Shared.rs = []
+        print("global \(r.n)")
+    }
+}
+
+@inline(never)
+fn through(_ rs: inout R[], _ change: () -> ()) {
+    for r in rs {
+        change()
+        print("through \(r.n)")
+    }
+}
+
+/// Gives back an element of what it was lent.
+@inline(never)
+fn first(_ rs: inout R[], _ o: O) -> R& {
+    let r = &rs[0]
+    o.rs = []
+    return r
+}
+
+struct Failed: Error { }
+
+@inline(never)
+fn failing(_ r: inout R, _ o: O) throws {
+    o.r = R(16)
+    r = R(17)
+    if r.n == 17 { throw Failed() }
+}
+
+@main
+async fn main() {
+    let o = O()
+    go(&o.r, o)
+    print("then \(o.r.n)")
+    round(&o.rs, o)
+    print("then \(o.rs.count)")
+    parts(&o.pair, o)
+    print("then \(o.pair.first.n) \(o.pair.rest.count)")
+    boxed(&o.held, o)
+    print("then \(o.held.n)")
+    present(&o.optional, o)
+    print("then \(o.optional == none)")
+    written(&o.text, o)
+    print("then \(o.text)")
+    global(&Shared.rs)
+    print("then \(Shared.rs.count)")
+    print("first \(first(&o.rs, o).n)")
+    let same = o
+    through(&o.rs, { same.rs = [] })
+    print("then \(o.rs.count)")
+    do {
+        try failing(&o.r, o)
+    } catch {
+        print("then \(o.r.n)")
+    }
+
+    let counting = Counting()
+    await counting.go()
+    Shared.rs = []
+}
+// Nothing is moved, retained or released for a whole place the call cannot reach.
+//=== a-whole-place-the-call-cannot-reach-is-not-held
+//@ run: build {file} --emit sil -O2 --exclusivity=unchecked
+//@ view: grep ^sil @Test\.|^  (?:%\d+ = (?:load \[take\]|alloc_stack \$\[Int\]|copy_value)|store|destroy_value) .*loc (?:23|28):5$
+module Test
+
+final class Owner {
+    var xs = [1, 2, 3, 4]
+    var text = "one"
+    var other = 0
+}
+
+@inline(never)
+fn grow(_ xs: inout Int[], _ owner: Owner) {
+    xs[0] = 5
+    owner.other = xs.count
+}
+
+@inline(never)
+fn replace(_ xs: inout Int[], _ owner: Owner) {
+    owner.xs = []
+    xs[0] = 9
+}
+
+@inline(never)
+fn lends(_ owner: Owner) {
+    grow(&owner.xs, owner)
+}
+
+@inline(never)
+fn reaches(_ owner: Owner) {
+    replace(&owner.xs, owner)
+}
+
+fn main() {
+    let owner = Owner()
+    lends(owner)
+    reaches(owner)
+    print("\(owner.xs)")
+}
+
+// A reference the call gives back into what it was lent, or leaves in it or
+// in another place it was given, is to the place that holds it after (#1651).
+//=== what-a-call-keeps-of-a-whole-place-is-in-the-place-after-1
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+/// Counts its number down as it goes, so that one freed reads -1.
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+struct Pair {
+    var a: String
+    var b: String
+    var rs: R[]
+}
+
+struct Ref {
+    let r: String&
+    let n: Int
+}
+
+union Kept {
+    one(String&)
+    two(Int)
+    both(Ref)
+}
+
+struct Own {
+    var refs: (String&)[]
+    var one: String&
+    var s: String
+}
+
+struct Failed: Error { }
+
+private let start: String = "start"
+
+final class O {
+    var pair = Pair(a: "a of it", b: "b of it", rs: [R(1), R(2)])
+    var own = Own(refs: [], one: start, s: "own text")
+}
+
+fn other() -> Pair => Pair(a: "another a", b: "another b", rs: [])
+
+@inline(never)
+fn element(_ p: inout Pair, _ o: O) -> R& {
+    let r = &p.rs[1]
+    o.pair = other()
+    return r
+}
+
+@inline(never)
+fn field(_ p: inout Pair, _ o: O) -> String& {
+    o.pair = other()
+    p.b += "!"
+    return p.b
+}
+
+@inline(never)
+fn maybe(_ p: inout Pair, _ o: O, _ gives: Bool) -> String&? {
+    o.pair = other()
+    return gives ? p.b : none
+}
+
+@inline(never)
+fn two(_ p: inout Pair, _ o: O) -> (String&, Int, String&) {
+    o.pair = other()
+    return (p.b, 7, p.a)
+}
+
+@inline(never)
+fn kept(_ p: inout Pair, _ o: O, _ which: Int) -> Kept {
+    o.pair = other()
+    return which == 0 ? .one(p.a) : which == 1 ? .two(5) : .both(Ref(r: p.b, n: 6))
+}
+
+@inline(never)
+fn several(_ p: inout Pair, _ o: O) -> (String&)[] {
+    o.pair = other()
+    return [p.a, p.b]
+}
+
+@inline(never)
+fn nested(_ p: inout Pair, _ o: O) -> [String: (String&)[]] {
+    o.pair = other()
+    return ["both": [p.a, p.b], "one": [p.b]]
+}
+
+@inline(never)
+fn fixed(_ p: inout Pair, _ o: O) -> (String&)[2] {
+    o.pair = other()
+    return [p.b, p.a]
+}
+
+@inline(never)
+fn into(_ p: inout Pair, _ to: inout (String&)[], _ o: O) {
+    to.append(p.b)
+    o.pair = other()
+}
+
+@inline(never)
+fn fails(_ p: inout Pair, _ to: inout (String&)[], _ o: O) throws(Failed) {
+    to.append(p.a)
+    o.pair = other()
+    if to.count > 1 {
+        throw Failed()
+    }
+}
+
+@inline(never)
+fn itself(_ own: inout Own, _ o: O) {
+    print("reads \(own.one)")
+    own.refs = [own.s]
+    own.one = own.s
+    o.own = Own(refs: [], one: start, s: "another own")
+}
+
+/// A closure has the parameter's value in a box, and no reference to it.
+@inline(never)
+fn closure(_ p: inout Pair, _ o: O) -> () -> String {
+    print("empty '\(o.pair.b)' \(o.pair.rs.count)")
+    return { p.b }
+}
+
+@main
+fn main() {
+    let o = O()
+    print("element \(element(&o.pair, o).n) of \(o.pair.rs.count)")
+    print("field \(field(&o.pair, o)) \(o.pair.b)")
+    if let s = maybe(&o.pair, o, true) {
+        print("maybe \(s) \(maybe(&o.pair, o, false) == none)")
+    }
+
+    let both = two(&o.pair, o)
+    print("two \(both.0) \(both.1) \(both.2)")
+    for i in 0..<3 {
+        match kept(&o.pair, o, i) {
+            case .one(let s)  => print("one \(s)")
+            case .two(let n)  => print("two \(n)")
+            case .both(let r) => print("both \(r.r) \(r.n)")
+        }
+    }
+
+    print("some \(several(&o.pair, o))")
+    let table = nested(&o.pair, o)
+    print("nested \(table["both"]!) \(table["one"]!)")
+    let pair = fixed(&o.pair, o)
+    print("fixed \(pair[0]) \(pair[1])")
+    var to: (String&)[] = []
+    into(&o.pair, &to, o)
+    print("into \(to)")
+    do {
+        try fails(&o.pair, &to, o)
+    } catch {
+        print("fails \(to)")
+    }
+
+    itself(&o.own, o)
+    print("itself \(o.own.one) \(o.own.refs)")
+    itself(&o.own, o)
+    print("again \(o.own.one) \(o.own.refs)")
+    print("closure \(closure(&o.pair, o)())")
+}
+
+//=== what-a-call-keeps-of-a-whole-place-is-in-the-place-after-2
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+/// Counts its number down as it goes, so that one freed reads -1.
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+struct Pair {
+    var a: String
+    var b: String
+    var rs: R[]
+}
+
+struct Ref {
+    let r: String&
+    let n: Int
+}
+
+union Kept {
+    one(String&)
+    two(Int)
+    both(Ref)
+}
+
+struct Own {
+    var refs: (String&)[]
+    var one: String&
+    var s: String
+}
+
+struct Failed: Error { }
+
+private let start: String = "start"
+
+final class O {
+    var pair = Pair(a: "a of it", b: "b of it", rs: [R(1), R(2)])
+    var own = Own(refs: [], one: start, s: "own text")
+}
+
+fn other() -> Pair => Pair(a: "another a", b: "another b", rs: [])
+
+@inline(never)
+fn element(_ p: inout Pair, _ o: O) -> R& {
+    let r = &p.rs[1]
+    o.pair = other()
+    return r
+}
+
+@inline(never)
+fn field(_ p: inout Pair, _ o: O) -> String& {
+    o.pair = other()
+    p.b += "!"
+    return p.b
+}
+
+@inline(never)
+fn maybe(_ p: inout Pair, _ o: O, _ gives: Bool) -> String&? {
+    o.pair = other()
+    return gives ? p.b : none
+}
+
+@inline(never)
+fn two(_ p: inout Pair, _ o: O) -> (String&, Int, String&) {
+    o.pair = other()
+    return (p.b, 7, p.a)
+}
+
+@inline(never)
+fn kept(_ p: inout Pair, _ o: O, _ which: Int) -> Kept {
+    o.pair = other()
+    return which == 0 ? .one(p.a) : which == 1 ? .two(5) : .both(Ref(r: p.b, n: 6))
+}
+
+@inline(never)
+fn several(_ p: inout Pair, _ o: O) -> (String&)[] {
+    o.pair = other()
+    return [p.a, p.b]
+}
+
+@inline(never)
+fn nested(_ p: inout Pair, _ o: O) -> [String: (String&)[]] {
+    o.pair = other()
+    return ["both": [p.a, p.b], "one": [p.b]]
+}
+
+@inline(never)
+fn fixed(_ p: inout Pair, _ o: O) -> (String&)[2] {
+    o.pair = other()
+    return [p.b, p.a]
+}
+
+@inline(never)
+fn into(_ p: inout Pair, _ to: inout (String&)[], _ o: O) {
+    to.append(p.b)
+    o.pair = other()
+}
+
+@inline(never)
+fn fails(_ p: inout Pair, _ to: inout (String&)[], _ o: O) throws(Failed) {
+    to.append(p.a)
+    o.pair = other()
+    if to.count > 1 {
+        throw Failed()
+    }
+}
+
+@inline(never)
+fn itself(_ own: inout Own, _ o: O) {
+    print("reads \(own.one)")
+    own.refs = [own.s]
+    own.one = own.s
+    o.own = Own(refs: [], one: start, s: "another own")
+}
+
+/// A closure has the parameter's value in a box, and no reference to it.
+@inline(never)
+fn closure(_ p: inout Pair, _ o: O) -> () -> String {
+    print("empty '\(o.pair.b)' \(o.pair.rs.count)")
+    return { p.b }
+}
+
+@main
+fn main() {
+    let o = O()
+    print("element \(element(&o.pair, o).n) of \(o.pair.rs.count)")
+    print("field \(field(&o.pair, o)) \(o.pair.b)")
+    if let s = maybe(&o.pair, o, true) {
+        print("maybe \(s) \(maybe(&o.pair, o, false) == none)")
+    }
+
+    let both = two(&o.pair, o)
+    print("two \(both.0) \(both.1) \(both.2)")
+    for i in 0..<3 {
+        match kept(&o.pair, o, i) {
+            case .one(let s)  => print("one \(s)")
+            case .two(let n)  => print("two \(n)")
+            case .both(let r) => print("both \(r.r) \(r.n)")
+        }
+    }
+
+    print("some \(several(&o.pair, o))")
+    let table = nested(&o.pair, o)
+    print("nested \(table["both"]!) \(table["one"]!)")
+    let pair = fixed(&o.pair, o)
+    print("fixed \(pair[0]) \(pair[1])")
+    var to: (String&)[] = []
+    into(&o.pair, &to, o)
+    print("into \(to)")
+    do {
+        try fails(&o.pair, &to, o)
+    } catch {
+        print("fails \(to)")
+    }
+
+    itself(&o.own, o)
+    print("itself \(o.own.one) \(o.own.refs)")
+    itself(&o.own, o)
+    print("again \(o.own.one) \(o.own.refs)")
+    print("closure \(closure(&o.pair, o)())")
+}
+
+//=== a-whole-place-is-held-for-a-method-that-may-be-overridden
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+/// Counts its number down as it goes, so that one freed reads -1.
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+/// What it holds may be called later, which keeps no reference to it.
+struct State {
+    var rs: R[]
+    var done: () -> Int
+}
+
+class Handler {
+    fn handle(_ state: inout State, _ o: Owner) -> Int => state.rs.count
+}
+
+final class Replaces: Handler {
+    override fn handle(_ state: inout State, _ o: Owner) -> Int {
+        let r = &state.rs[0]
+        o.state = State(rs: [], done: { 0 })
+        return r.n + state.done()
+    }
+}
+
+final class Owner {
+    var state = State(rs: [R(4)], done: { 3 })
+    var handles: Handler = Replaces()
+}
+
+/// A task that waits has its frame between: the reference is to the place.
+@inline(never)
+fn wait(_ text: inout String, _ o: Named) async -> String& {
+    await Task.yield()
+    o.name = "another"
+    return text
+}
+
+final class Named {
+    var name = "its own"
+}
+
+@main
+fn main() async {
+    let o = Owner()
+    print("handled \(o.handles.handle(&o.state, o)) \(o.state.rs.count)")
+    let named = Named()
+    print("waits \(await wait(&named.name, named)) \(named.name)")
+}
+//=== a-whole-place-is-held-for-a-method-that-may-be-overridden-unoptimised
+//@ source: a-whole-place-is-held-for-a-method-that-may-be-overridden
+//@ run: run -O0 --exclusivity=unchecked
+// Compiled in units, one of which knows nothing of what another keeps.
+//=== a-place-given-to-code-that-is-not-known-is-held
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+// A function value, a requirement, and a call that throws with a list of
+// references beside it.
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+struct State {
+    var rs: R[]
+    var name: String
+    var done: () -> Int
+}
+
+final class Owner {
+    var state = State(rs: [R(4)], name: "its own name", done: { 3 })
+}
+
+struct Failed: Error { }
+
+protocol Handles {
+    fn handle(_ state: inout State, _ o: Owner) -> () -> Int
+}
+
+struct Replaces: Handles {
+    fn handle(_ state: inout State, _ o: Owner) -> () -> Int {
+        let r = &state.rs[0]
+        o.state = State(rs: [], name: "another", done: { 0 })
+        let n = r.n
+        return { n }
+    }
+}
+
+fn pick(_ handles: any Handles, _ f: (inout State, Owner) -> () -> Int, _ o: Owner) {
+    print("value \(f(&o.state, o)()) \(o.state.rs.count)")
+    print("requirement \(handles.handle(&o.state, o)()) \(o.state.rs.count)")
+}
+
+@inline(never)
+fn fails(_ state: inout State, _ o: Owner, _ to: inout (String&)[]) throws(Failed) {
+    to.append(state.name)
+    o.state = State(rs: [], name: "another", done: { 0 })
+    if to.count > 1 {
+        throw Failed()
+    }
+}
+
+@inline(never)
+fn twice(_ o: Owner, _ to: inout (String&)[]) {
+    try? fails(&o.state, o, &to)
+    try? fails(&o.state, o, &to)
+}
+
+fn main() {
+    let o = Owner()
+    let replace = { (state: inout State, o: Owner) -> (() -> Int) in Replaces().handle(&state, o) }
+    pick(Replaces(), replace, o)
+    var names: (String&)[] = []
+    twice(o, &names)
+    print("throws \(names) \(o.state.name)")
+}
+//=== what-refers-to-itself-is-in-its-place-once-a-task-is-dropped
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+// The program ends while the value is lent to a call that waits.
+module Test
+
+import Sable.Concurrency
+
+struct Refers {
+    var name: String
+    var to: String&?
+}
+
+@MainActor
+final class Owner {
+    var refers: Refers = Refers(name: "refers to itself", to: none)
+    deinit {
+        if let to = refers.to {
+            print("dropped \(refers.name), \(to)")
+        }
+    }
+}
+
+@inline(never) @MainActor
+fn waits(_ refers: inout Refers, _ o: Owner, _ ready: Channel<Int>, _ never: Channel<Int>) async {
+    refers.to = refers.name
+    o.refers = Refers(name: "another", to: none)
+    await ready.send(1)
+    _ = await never.receive()
+    print("never")
+}
+
+@MainActor
+fn begin(_ ready: Channel<Int>) async {
+    let o = Owner()
+    let never = Channel<Int>()
+    await waits(&o.refers, o, ready, never)
+}
+
+@main @MainActor
+fn main() async {
+    let ready = Channel<Int>(capacity: 1)
+    Task.spawn { await begin(ready) }
+    _ = await ready.receive()
+}
+//=== what-refers-to-itself-is-in-its-place-once-a-task-is-dropped-unoptimised
+//@ source: what-refers-to-itself-is-in-its-place-once-a-task-is-dropped
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+//=== what-an-existential-holds-is-lent-as-the-existential-is
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+// A requirement that changes its value, and what it is given 'inout'; and the
+// existential opened for a generic function. A second thread shares them.
+module Test
+
+import Sable.Concurrency
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+protocol Changes {
+    fn count() -> Int
+    mutating fn change(_ o: O, _ given: inout R[])
+}
+
+struct Items: Changes {
+    var items: R[]
+
+    fn count() -> Int => items.count
+
+    mutating fn change(_ o: O, _ given: inout R[]) {
+        let item = &items[0]
+        let other = &given[0]
+        o.held = Items(items: [])
+        o.items = []
+        let n = item.n
+        print("\(n) \(other.n)")
+        items.append(R(n + 1))
+    }
+}
+
+final class O {
+    var held: any Changes = Items(items: [R(5)])
+    var items: R[] = [R(6)]
+}
+
+fn generic<T: Changes>(_ item: inout T, _ o: O, _ given: inout R[]) {
+    item.change(o, &given)
+}
+
+unsafe var kept: O? = O()
+
+fn main() {
+    _ = Thread.spawn { 1 }.join()
+    let o = unsafe { kept! }
+    o.held.change(o, &o.items)
+    print("\(o.held.count()) \(o.items.count)")
+    o.items.append(R(8))
+    generic(&o.held, o, &o.items)
+    print("\(o.held.count()) \(o.items.count)")
+    unsafe { kept = none }
+}
+//=== what-an-existential-holds-is-lent-as-the-existential-is-unoptimised
+//@ source: what-an-existential-holds-is-lent-as-the-existential-is
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_CHECK_SHARED=1
+//=== a-requirement-s-inout-argument-is-an-access
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+protocol Changes {
+    fn count() -> Int
+    mutating fn change(_ o: O, _ given: inout R[])
+}
+
+struct Items: Changes {
+    var items: R[]
+
+    fn count() -> Int => items.count
+
+    mutating fn change(_ o: O, _ given: inout R[]) {
+        let item = &items[0]
+        let other = &given[0]
+        o.held = Items(items: [])
+        o.items = []
+        let n = item.n
+        print("\(n) \(other.n)")
+        items.append(R(n + 1))
+    }
+}
+
+final class O {
+    var held: any Changes = Items(items: [R(5)])
+    var items: R[] = [R(6)]
+}
+
+fn generic<T: Changes>(_ item: inout T, _ o: O, _ given: inout R[]) {
+    item.change(o, &given)
+}
+
+fn main() {
+    let o = O()
+    var held: any Changes = Items(items: [R(1)])
+    held.change(O(), &o.items)
+    print(held.count())
+    held.change(o, &o.items)
+}
+//=== an-existential-opened-for-an-inout-parameter-is-an-access
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+protocol Changes {
+    fn count() -> Int
+    mutating fn change(_ o: O, _ given: inout R[])
+}
+
+struct Items: Changes {
+    var items: R[]
+
+    fn count() -> Int => items.count
+
+    mutating fn change(_ o: O, _ given: inout R[]) {
+        let item = &items[0]
+        let other = &given[0]
+        o.held = Items(items: [])
+        o.items = []
+        let n = item.n
+        print("\(n) \(other.n)")
+        items.append(R(n + 1))
+    }
+}
+
+final class O {
+    var held: any Changes = Items(items: [R(5)])
+    var items: R[] = [R(6)]
+}
+
+fn generic<T: Changes>(_ item: inout T, _ o: O, _ given: inout R[]) {
+    item.change(o, &given)
+}
+
+fn main() {
+    let o = O()
+    var items = [R(1)]
+    generic(&o.held, O(), &items)
+    print(o.held.count())
+    generic(&o.held, o, &items)
+}
+//=== a-place-lent-to-code-compiled-once-for-any-type-is-held
+//@ run: run -O2 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1
+// What such code gives back is of a type it does not know, and refers to
+// nothing it was lent.
+module Test
+
+final class R {
+    var n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { n = -1 }
+}
+
+struct State {
+    var rs: R[]
+}
+
+final class Owner {
+    var state = State(rs: [R(4)])
+}
+
+protocol Counts {
+    fn n() -> Int
+}
+
+struct One: Counts {
+    var a: Int
+    fn n() -> Int => a
+}
+
+struct Two<T: Counts>: Counts {
+    var x: T
+    fn n() -> Int => x.n() + 1
+}
+
+fn same<T: Counts>(_ x: T, _ state: inout State, _ o: Owner) -> T {
+    let r = &state.rs[0]
+    o.state = State(rs: [])
+    print("same \(r.n)")
+    return x
+}
+
+fn deep<T: Counts>(_ x: T, _ n: Int, _ o: Owner) {
+    if n > 0 {
+        deep(Two(x: x), n - 1, o)
+        return
+    }
+
+    let y = same(x, &o.state, o)
+    print("deep \(y.n()) \(o.state.rs.count)")
+}
+
+fn main() {
+    let o = Owner()
+    let x: any Counts = One(a: 1)
+    let y = same(x, &o.state, o)
+    print("\(y.n()) \(o.state.rs.count)")
+    deep(One(a: 2), 2, o)
+}
+//=== a-place-lent-to-code-compiled-once-for-any-type-is-held-unoptimised
+//@ source: a-place-lent-to-code-compiled-once-for-any-type-is-held
+//@ run: run -O0 --exclusivity=unchecked
+//@ env: SABLE_CHECK_LEAKS=1

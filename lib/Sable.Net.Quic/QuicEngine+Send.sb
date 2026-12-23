@@ -80,24 +80,24 @@ extension QuicEngine {
             closePending = false
             closesSent += 1
             packetsWhileClosing = 0
+            if datagramRoom < 192 {
+                // As if lost: a client's address not validated, that is owed
+                // less than a close in a packet of each level may take (RFC
+                // 9000 §10.2.1).
+                return none
+            }
+
             closeDatagram(&datagram)
             return datagram.count - start
         }
 
-        if mtuProbeDatagram(now, &datagram) {
+        if (isClient || addressValidated) && mtuProbeDatagram(now, &datagram) {
             return datagram.count - start
         }
 
-        var room = maxDatagramSize
-        if !isClient && !addressValidated {
-            let left = 3 * bytesReceived - bytesSent
-            if left < room {
-                room = left
-            }
-
-            if room < 48 {
-                return none
-            }
+        let room = datagramRoom
+        if room < 48 {
+            return none
         }
 
         // Room for the datagram, doubled when it grows: datagrams appended
@@ -110,6 +110,7 @@ extension QuicEngine {
         var packets = builtPackets
         builtPackets = []
         packets.removeAll(keepingCapacity: true)
+        validatesPath = false
         for index in 0..<3 {
             if let packet = buildPacket(index, room: room - (datagram.count - start), now, &datagram) {
                 packets.append(packet)
@@ -123,8 +124,10 @@ extension QuicEngine {
 
         // A datagram of an Initial packet is padded to 1200 bytes: the
         // client's always, the server's if it elicits an ACK (RFC 9000
-        // §14.1). The padding goes in the last packet, before its tag.
-        var pad = false
+        // §14.1). So is one that validates a path, for it to be known to
+        // carry as many (§8.2.1, §8.2.2), but for what a server may not send
+        // yet. The padding goes in the last packet, before its tag.
+        var pad = validatesPath
         for packet in packets {
             if packet.space == 0 && (isClient || packet.isAckEliciting) {
                 pad = true
@@ -137,6 +140,10 @@ extension QuicEngine {
             datagram.removeLast(16)
             datagram.append(repeating: 0, count: more + 16)
             packets[packets.count - 1].payloadCount += more
+        }
+
+        if validatesPath && pathChallenge != none {
+            pathChallengeShort = datagram.count - start < QuicEngine.datagramSize
         }
 
         var sentHandshake = false
@@ -159,6 +166,20 @@ extension QuicEngine {
 
         setLossTimer(now)
         return datagram.count - start
+    }
+
+    /// How long the next datagram may be: as the path carries, and, for a
+    /// server whose client's address is not validated, as three times what
+    /// came from it leaves.
+    var datagramRoom: Int {
+        get {
+            if isClient || addressValidated {
+                return maxDatagramSize
+            }
+
+            let left = 3 * bytesReceived - bytesSent
+            return left < maxDatagramSize ? left : maxDatagramSize
+        }
     }
 
     /// The packet, put together in the datagram, protected where it is:
@@ -295,7 +316,12 @@ extension QuicEngine {
         let isProbe = spaces[index].probes > 0
         let canSend = isProbe || congestion.canSend(headerCount + 16 + 64)
         let ackDue = spaces[index].ackPending && spaces[index].ackDeadline != none && !(now < spaces[index].ackDeadline!)
-        let wantsToSend = left >= 24 && canSend && hasSomethingToSend(index)
+        var wantsToSend = left >= 24 && hasSomethingToSend(index)
+        if wantsToSend && !canSend {
+            congestion.full(now)
+            wantsToSend = false
+        }
+
         if left < 24 || (!ackDue && !wantsToSend && !isProbe) {
             datagram.removeLast(datagram.count - start)
             return none
@@ -306,7 +332,7 @@ extension QuicEngine {
         var eliciting = false
         if spaces[index].ackPending && !early && (ackDue || wantsToSend || isProbe) {
             let before = datagram.count
-            appendAck(index, &datagram, now)
+            appendAck(index, &datagram, room: left, now)
             frames.append(.Ack(spaces[index].largestReceived))
             left -= datagram.count - before
         }
@@ -329,8 +355,9 @@ extension QuicEngine {
         return PlainPacket(space: index, start: start, headerCount: headerCount, lengthAt: lengthAt, numberLength: numberLength, number: number, payloadCount: payloadCount, frames: frames, isAckEliciting: eliciting, isEarly: early)
     }
 
-    /// The space's ACK frame, of every packet received from its floor on.
-    mutating fn appendAck(_ index: Int, _ payload: inout U8[], _ now: Instant) {
+    /// The space's ACK frame, of the packets received from its floor on, the
+    /// last ones of as many as there is room for.
+    mutating fn appendAck(_ index: Int, _ payload: inout U8[], room: Int, _ now: Instant) {
         if spaces[index].received.isEmpty {
             spaces[index].ackPending = false
             return
@@ -338,7 +365,7 @@ extension QuicEngine {
 
         let delay = (now - spaces[index].largestReceivedAt).totalMicroseconds >> 3
         let counts = spaces[index].ecnReceived
-        QuicFrame.encodeAck(&payload, spaces[index].largestReceived, delay > 0 ? delay : 0, spaces[index].received, ecn: counts.total > 0 ? counts : none)
+        QuicFrame.encodeAck(&payload, spaces[index].largestReceived, delay > 0 ? delay : 0, spaces[index].received, ecn: counts.total > 0 ? counts : none, room: room)
         spaces[index].ackPending = false
         spaces[index].ackDeadline = none
         spaces[index].elicitingSinceAck = 0
@@ -358,7 +385,7 @@ extension QuicEngine {
             return true
         }
 
-        if !pathResponses.isEmpty || pathChallengePending || !datagramsOut.isEmpty || dataBlockedPending {
+        if (!pathAnswers.isEmpty && owesPathAnswer) || pathChallengePending || !datagramsOut.isEmpty || dataBlockedPending {
             return true
         }
 
@@ -388,7 +415,22 @@ extension QuicEngine {
     mutating fn fill(_ index: Int, _ payload: inout U8[], _ frames: inout SentFrames, left room: Int, _ now: Instant) -> Bool {
         let limit = payload.count + room
         var eliciting = false
-        // CRYPTO first: the handshake comes before all else.
+        // What validates a path goes before all else: a server that may
+        // send little to a new address must still send its challenge.
+        while index == 2 && !pathAnswers.isEmpty && limit - payload.count >= 9, let data = takePathAnswer() {
+            QuicFrame.PathResponse(data).encode(into: &payload)
+            validatesPath = true
+            eliciting = true
+        }
+
+        if index == 2 && pathChallengePending, let challenge = pathChallenge, limit - payload.count >= 9 {
+            QuicFrame.PathChallenge(challenge).encode(into: &payload)
+            pathChallengePending = false
+            validatesPath = true
+            eliciting = true
+        }
+
+        // Then CRYPTO: the handshake comes before the streams.
         while limit - payload.count > 16 {
             let most = limit - payload.count - 1 - 8 - 4
             guard let (offset, count, _) = spaces[index].cryptoOut.take(most: most, limit: .max) else {
@@ -418,17 +460,6 @@ extension QuicEngine {
             QuicFrame.NewToken(QuicEngine.addressToken(for: remoteAddress, key: key, at: now)).encode(into: &payload)
             frames.append(.NewToken)
             newTokenPending = false
-            eliciting = true
-        }
-
-        while !pathResponses.isEmpty && limit - payload.count >= 9 {
-            QuicFrame.PathResponse(pathResponses.remove(at: 0)).encode(into: &payload)
-            eliciting = true
-        }
-
-        if pathChallengePending, let challenge = pathChallenge, limit - payload.count >= 9 {
-            QuicFrame.PathChallenge(challenge).encode(into: &payload)
-            pathChallengePending = false
             eliciting = true
         }
 
@@ -465,6 +496,10 @@ extension QuicEngine {
                 if each.sequence == sequence {
                     QuicFrame.NewConnectionId(sequence: sequence, retirePriorTo: 0, each.id, token: each.token).encode(into: &payload)
                     frames.append(.NewConnectionId(sequence))
+                    if sequence > sentLocalSequence {
+                        sentLocalSequence = sequence
+                    }
+
                     eliciting = true
                 }
             }
@@ -610,19 +645,32 @@ extension QuicEngine {
 
     /// The datagram that closes the connection, appended: CONNECTION_CLOSE
     /// in a packet of each space there are keys for, an application's code
-    /// given as APPLICATION_ERROR before 1-RTT (RFC 9000 §10.2.3).
+    /// given as APPLICATION_ERROR before 1-RTT (RFC 9000 §10.2.3). Its
+    /// reason is cut to what a datagram has room for (§19.19): one the path
+    /// does not carry would leave the peer untold.
     mutating fn closeDatagram(_ datagram: inout U8[]) {
         guard let frame = closeFrame else {
             return
         }
 
         let first = datagram.count
+        let room = datagramRoom
         var packets: PlainPacket[] = []
+        var owed = 0
+        for space in spaces {
+            if !space.isDiscarded && space.writeKeys != none {
+                owed += 1
+            }
+        }
+
         for index in 0..<3 {
             if spaces[index].isDiscarded || spaces[index].writeKeys == none {
                 continue
             }
 
+            // An even part of what is left, for each packet still owed.
+            let share = (room - (datagram.count - first)) / owed
+            owed -= 1
             let number = spaces[index].nextPacketNumber
             spaces[index].nextPacketNumber += 1
             let start = datagram.count
@@ -631,7 +679,7 @@ extension QuicEngine {
             if index < 2, case .ConnectionClose(_, _, _, let application) = frame, application {
                 QuicFrame.ConnectionClose(QuicTransportError.applicationError.code, frameType: 0, reason: "", application: false).encode(into: &datagram)
             } else {
-                frame.encode(into: &datagram)
+                frame.closing(within: share - headerCount - 16).encode(into: &datagram)
             }
 
             let payloadCount = QuicEngine.endPayload(&datagram, start + headerCount, 4)

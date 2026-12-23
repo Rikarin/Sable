@@ -82,7 +82,7 @@ extension FunctionLowering {
         var at = place
         while true {
             if let index = at as? BoundIndexAccess {
-                if let indexer = index.subscriptFunction, asArrayIndexing(index) == none, generator.subscriptModify(subscriptWitness(indexer, index.receiver)) != none {
+                if let indexer = index.subscriptFunction, asArrayIndexing(index) == none, generator.subscriptModify(subscriptWitness(indexer, index)) != none {
                     after.append(contentsOf: outer)
                 }
 
@@ -365,7 +365,7 @@ extension FunctionLowering {
         }
 
         if let subscripted = place as? BoundIndexAccess, let indexer = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none,
-            generator.subscriptModify(subscriptWitness(indexer, subscripted.receiver)) != none {
+            generator.subscriptModify(subscriptWitness(indexer, subscripted)) != none {
             return true
         }
 
@@ -1022,14 +1022,19 @@ extension FunctionLowering {
             return value
         }
 
-        // An enum's value is its case's name; a '@flags' enum's, the name
-        // of the case it is exactly, or else its integer.
+        // An enum's value is its case's name; a '@flags' enum's, the names
+        // of the cases it is made of (SilGen.flagsName).
         if let typed = at as? BoundExpression, let named = sub(typed.type) as? NamedTypeSymbol, named.typeKind == .Enum {
             if let enumType = value.type as? EnumType {
                 return caseName(value, enumType)
             }
 
-            return flagsName(value, named, at)
+            guard SilGen.isFlags(named, value.type), let describer = generator.reflector("describe", named) else {
+                return missing(at, "interpolating a value of '\(named.name)'")
+            }
+
+            let signature = SilGen.reflectorType("describe", value.type, none)
+            return emit(ApplyInst(emit(FunctionRefInst(describer, signature)), .string, [value, emit(IntegerLiteralInst(.int, 0))]))
         }
 
         let name = "string_from_\(value.type.description)"
@@ -1142,13 +1147,33 @@ extension FunctionLowering {
             owner = reference.referencedType
         }
 
-        let call = BoundCall(unary.syntax, none, callee, [unary.operand], type: unary.type)
-        if let declaring = SilGen.ownerOf(callee), declaring.isGenericDefinition {
-            call.substitution = .forType(owner)
-        } else {
-            call.substitution = .empty
+        // A superclass's, met for a subclass's operand, takes it as that
+        // class; an array extension's takes a slice of its elements; and a
+        // protocol extension's Self is the operand's type, as with an infix
+        // one's (userBinaryCall).
+        var operand = unary.operand
+        var substitution = TypeSubstitution.empty
+        if let declaring = SilGen.ownerOf(callee) {
+            if declaring.typeKind == .Class || declaring.typeKind == .Actor, let subclass = owner as? NamedTypeSymbol, subclass.typeKind == .Class || subclass.typeKind == .Actor,
+                subclass.originalDefinition !== declaring.originalDefinition, let inherited = SilGen.instanceOf(subclass, declaring) {
+                owner = inherited
+                operand = asSuperclass(operand, TypeSubstitution.forType(inherited).apply(callee.parameters[0].type))
+            }
+
+            if declaring.extendedArray != none {
+                substitution = Compilation.matchArray(declaring, owner) ?? TypeSubstitution.empty
+                if let slice = substitution.apply(callee.parameters[0].type) as? ArrayTypeSymbol, slice.arrayKind == .Slice, let given = sub(operand.type) as? ArrayTypeSymbol, given.arrayKind != .Slice {
+                    operand = BoundConversion(operand.syntax, slice, operand, .Identity)
+                }
+            } else if declaring.isGenericDefinition {
+                substitution = .forType(owner)
+            } else if declaring.originalDefinition.typeKind == .Protocol, let selfParameter = declaring.originalDefinition.selfTypeParameter, !(owner is TypeParameterSymbol) {
+                substitution = TypeSubstitution([selfParameter: owner])
+            }
         }
 
+        let call = BoundCall(unary.syntax, none, callee, [operand], type: unary.type)
+        call.substitution = substitution
         return expression(call)
     }
 
@@ -1371,9 +1396,10 @@ extension FunctionLowering {
     }
 
     /// The cast of an existential's box to a type, applied: the value as
-    /// that type, or none (see SilGen.existentialCast).
-    fn castBox(_ operand: BoundExpression, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
-        guard let cast = isAnyError(operand.type) ? generator.errorExistentialCast(target, at.syntax) : generator.existentialCast(target, at.syntax) else {
+    /// that type, or none; 'testing', whether it is one (see
+    /// SilGen.existentialCast).
+    fn castBox(_ operand: BoundExpression, _ target: TypeSymbol, _ at: BoundNode, testing: Bool = false) -> SilValue? {
+        guard let cast = isAnyError(operand.type) ? generator.errorExistentialCast(target, at.syntax, testing: testing) : generator.existentialCast(target, at.syntax, testing: testing) else {
             return missing(at, "the cast from '\(operand.type.toDisplayString())' to '\(target.toDisplayString())'")
         }
 
@@ -1402,7 +1428,7 @@ extension FunctionLowering {
     /// The box a cast function is given of a borrowed existential, or of an
     /// 'any Error', whose object is one (#948).
     fn boxAsked(_ value: SilValue) -> SilValue =>
-        value.type == generator.anyErrorType() ? generator.errorAsBox(current!, value) : emit(StructExtractInst(value, 0))
+        value.type == generator.anyErrorType() ? generator.errorAsBox(current!, value) : boxHolding(value)
 
     /// Whether the 'any Error' given boxes one of the type, or an object of
     /// a class derived from it: SilGen.errorIs, here.
@@ -1554,7 +1580,7 @@ extension FunctionLowering {
             return missing(at, "the result of '\(FunctionLowering.describe(at.syntax))' as '\(target.toDisplayString())'")
         }
 
-        let cast = emit(ApplyInst(emit(FunctionRefInst(made.name, made.type)), result, [emit(StructExtractInst(existential, 0))]))
+        let cast = emit(ApplyInst(emit(FunctionRefInst(made.name, made.type)), result, [boxHolding(existential)]))
         destroy(existential)
         let someIndex = result.caseIndex("Some")
         let present = function.addBlock()
@@ -1573,31 +1599,8 @@ extension FunctionLowering {
     }
 
     /// 'shape is Square', 'shape is Named': whether the existential's box
-    /// holds one.
-    fn existentialTest(_ test: BoundTypeTest) -> SilValue? {
-        guard let cast = castBox(test.operand, castTarget(test.testedType), test), let result = cast.type as? EnumType else {
-            return none
-        }
-
-        let someIndex = result.caseIndex("Some")
-        let present = function.addBlock()
-        _ = FunctionLowering.payload(present, result.cases[someIndex].payload)
-        let absent = function.addBlock()
-        let after = function.addBlock()
-        let answer = after.addArgument(.bool)
-        jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
-
-        current = present
-        destroy(cast)
-        branch(after, emit(IntegerLiteralInst(.bool, 1)))
-
-        current = absent
-        destroy(cast)
-        branch(after, emit(IntegerLiteralInst(.bool, 0)))
-
-        current = after
-        return answer
-    }
+    /// holds one, asked of it where it is.
+    fn existentialTest(_ test: BoundTypeTest) -> SilValue? => castBox(test.operand, castTarget(test.testedType), test, testing: true)
 
     /// The type a cast asks for: the wrapped one, of 'as?'.
     fn castTo(_ conversion: BoundConversion) -> TypeSymbol => castTarget(SilGen.asked(conversion, sub(conversion.type)))
@@ -1786,23 +1789,38 @@ extension FunctionLowering {
 
     /// The box a borrowed existential or 'any Error' keeps its value in:
     /// an error is one itself, whose class has the error's type as its
-    /// argument, as a box's has.
-    fn boxHolding(_ value: SilValue) -> SilValue => value.type == generator.anyErrorType() ? value : emit(StructExtractInst(value, 0))
+    /// argument, as a box's has. An existential that may be one of another
+    /// instance, converted, is asked for that one's.
+    fn boxHolding(_ value: SilValue) -> SilValue {
+        if value.type == generator.anyErrorType() {
+            return value
+        }
+
+        let box = emit(StructExtractInst(value, 0))
+        guard let layout = value.type as? StructType, generator.mayBeConverted(layout) else {
+            return box
+        }
+
+        return emit(BuiltinInst("box_innermost", box.type, [box]))
+    }
 
     /// 'x as? AnyObject' of an existential, an 'any Error', or a value of
     /// unspecialised code: the object, copied, where the value's dynamic
     /// type is a class.
     fn heldObjectCast(_ conversion: BoundConversion) -> SilValue? {
+        if isExistential(conversion.operand.type) {
+            return existentialDowncast(conversion)
+        }
+
         guard let resultType = lowerType(conversion.type), let value = borrow(conversion.operand) else {
             return none
         }
 
         var held = value
         var metadata: SilValue
-        if isExistential(conversion.operand.type) || isAnyError(conversion.operand.type) {
-            let box = boxHolding(value)
-            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [box]))
-            held = emit(BuiltinInst("box_held", SilGen.heldValue, [box]))
+        if isAnyError(conversion.operand.type) {
+            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [value]))
+            held = emit(BuiltinInst("box_held", SilGen.heldValue, [value]))
         } else {
             guard let opaqueMetadata = metadataOf(sub(conversion.operand.type)), value.type is OpaqueType else {
                 end(value)

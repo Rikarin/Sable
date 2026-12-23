@@ -53,8 +53,78 @@ struct SilToken {
     }
 }
 
+/// The functions SilPrinter.printExact wrote, each read only as it is asked
+/// for, with the declarations of the module it was written from: its code
+/// is of the named types of 'known', the module it is copied into, where
+/// that has one of the same name (KeptParts). One no longer of those types,
+/// as its body is lowered again, is not read, so says nothing.
+public final class SilTexts {
+    public let declarations: SilModule
+    var texts: Dictionary<String, Substring> = [:]
+
+    public init(_ declared: String, types known: SilModule) throws(SilParseError) {
+        let parser = try SilParser(declared)
+        parser.known = known
+        declarations = try parser.parseModule()
+    }
+
+    /// The functions of a text: each starts a line with 'sil @' and its name.
+    public fn add(_ text: String) {
+        let bytes = text.utf8Slice()
+        var name: String? = none
+        var from = 0
+        var at = 0
+        while at < bytes.count {
+            if bytes[at] == 0x73 && SilTexts.starts(bytes, at) {
+                if let before = name {
+                    texts[before] = text[String.Index(utf8Offset: from)..<String.Index(utf8Offset: at)]
+                }
+
+                var end = at + 5
+                while end < bytes.count && bytes[end] != 0x20 {
+                    end += 1
+                }
+
+                name = String(text[String.Index(utf8Offset: at + 5)..<String.Index(utf8Offset: end)])
+                from = at
+            }
+
+            while at < bytes.count && bytes[at] != 0x0A {
+                at += 1
+            }
+
+            at += 1
+        }
+
+        if let before = name {
+            texts[before] = text[String.Index(utf8Offset: from)..<text.endIndex]
+        }
+    }
+
+    static fn starts(_ bytes: U8[:], _ at: Int) -> Bool =>
+        at + 5 < bytes.count && bytes[at + 1] == 0x69 && bytes[at + 2] == 0x6C && bytes[at + 3] == 0x20 && bytes[at + 4] == 0x40
+
+    public fn has(_ name: String) -> Bool => texts[name] != none
+
+    /// The function of that name, made anew; none where it was not written.
+    /// Its types not 'known''s last as long as the declarations' owner.
+    public fn function(_ name: String) throws(SilParseError) -> SilFunction? {
+        guard let text = texts[name] else {
+            return none
+        }
+
+        let parser = try SilParser(String(text))
+        parser.silModule = declarations
+        return try parser.parseFunction()
+    }
+
+    /// What the functions' types last as long as.
+    public var owner: SilTypeOwner => declarations.ownedTypes
+}
+
 /// Stands in for a value used before it is defined, until the end of the
 /// function.
+@immutable
 final class SilPlaceholder: SilValue {
     static let instance = SilPlaceholder()
 
@@ -105,17 +175,8 @@ public final class SilParser {
         return try parser.parseModule()
     }
 
-    /// SIL read with the named types of 'known' where it declares one of
-    /// the same name: its code is of those (the module it is copied into,
-    /// KeptParts), and their declarations in the text are read and left.
-    public static fn parse(_ text: String, types known: SilModule) throws(SilParseError) -> SilModule {
-        let parser = try SilParser(text)
-        parser.known = known
-        return try parser.parseModule()
-    }
-
-    /// The module whose types the text's are ('parse(_:types:)'), and the
-    /// names of those taken.
+    /// The module whose types the text's are (SilTexts), and the names of
+    /// those taken.
     var known: SilModule? = none
     var borrowed = Set<String>()
 
@@ -150,7 +211,96 @@ public final class SilParser {
         return builder.build()
     }
 
+    /// Whether a byte of ASCII is of a name (isNameChar).
+    static fn isNameByte(_ c: U8) -> Bool => c >= 0x61 && c <= 0x7A || c >= 0x41 && c <= 0x5A || c >= 0x30 && c <= 0x39 || c == 0x5F || c == 0x2E || c == 0x24
+
+    /// 'tokenize' of text that is all ASCII with no escape in a string, as
+    /// nearly every function's is, whose tokens are cut out of it; none for
+    /// any other, or one that is malformed.
+    static fn tokenizeAscii(_ source: String) -> SilToken[]? {
+        let text = source.utf8Slice()
+        let count = text.count
+        for c in text {
+            if c >= 0x80 || c == 0x5C {
+                return none
+            }
+        }
+
+        let piece = { (from: Int, to: Int) in String(source[String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)]) }
+        var tokens: SilToken[] = []
+        tokens.reserveCapacity(count / 5)
+        var line = 1
+        var i = 0
+        while i < count {
+            let c = text[i]
+            if c == 0x0A {
+                line += 1
+                i += 1
+                continue
+            }
+
+            if c == 0x20 || c == 0x09 || c == 0x0D {
+                i += 1
+                continue
+            }
+
+            let start = i
+            let digit = c >= 0x30 && c <= 0x39
+            if c == 0x40 || c == 0x25 || c == 0x23 {
+                i += 1
+                while i < count && (isNameByte(text[i]) || c == 0x40 && isOperatorByte(text[i]) && (text[i - 1] == 0x2E || isOperatorByte(text[i - 1]))) {
+                    i += 1
+                }
+
+                tokens.append(SilToken(c == 0x40 ? .Global : c == 0x25 ? .Local : .Member, piece(start + 1, i), line))
+            } else if c == 0x22 {
+                i += 1
+                while i < count && text[i] != 0x22 && text[i] != 0x0A {
+                    i += 1
+                }
+
+                if i >= count || text[i] != 0x22 {
+                    return none
+                }
+
+                tokens.append(SilToken(.Text, piece(start + 1, i), line))
+                i += 1
+            } else if digit || c == 0x2D && i + 1 < count && text[i + 1] >= 0x30 && text[i + 1] <= 0x39 {
+                i += 1
+                while i < count && (isNameByte(text[i]) && text[i] != 0x5F && text[i] != 0x24 || text[i] == 0x2B || text[i] == 0x2D)
+                    && !(text[i] == 0x2D && text[i - 1] != 0x65 && text[i - 1] != 0x45) {
+                    i += 1
+                }
+
+                tokens.append(SilToken(.Number, piece(start, i), line))
+            } else if isNameByte(c) && c != 0x2E && c != 0x24 {
+                while i < count && isNameByte(text[i]) {
+                    i += 1
+                }
+
+                tokens.append(SilToken(.Word, piece(start, i), line))
+            } else if c == 0x2D && i + 1 < count && text[i + 1] == 0x3E {
+                tokens.append(SilToken(.Punctuation, "->", line))
+                i += 2
+            } else if c == 0x28 || c == 0x29 || c == 0x7B || c == 0x7D || c == 0x5B || c == 0x5D || c == 0x3A || c == 0x2C || c == 0x3D || c == 0x24 || c == 0x2A {
+                i += 1
+                tokens.append(SilToken(.Punctuation, piece(start, i), line))
+            } else {
+                return none
+            }
+        }
+
+        tokens.append(SilToken(.End, "", line))
+        return tokens
+    }
+
+    static fn isOperatorByte(_ c: U8) -> Bool => c == 0x3C || c == 0x3E || c == 0x3D || c == 0x21 || c == 0x2B || c == 0x2D || c == 0x2A || c == 0x2F || c == 0x25 || c == 0x26 || c == 0x7C || c == 0x5E || c == 0x7E || c == 0x3F
+
     static fn tokenize(_ source: String) throws(SilParseError) -> SilToken[] {
+        if let tokens = SilParser.tokenizeAscii(source) {
+            return tokens
+        }
+
         var text: Char[] = []
         for c in source {
             text.append(c)
@@ -318,6 +468,16 @@ public final class SilParser {
         try expect(name)
         try expect("]")
         return true
+    }
+
+    /// As 'acceptFlag', but a '[' before another word is left for what may
+    /// follow the flag: 'destroy_value [taking %1] %0' has no flag.
+    fn acceptOptionalFlag(_ name: String) throws(SilParseError) -> Bool {
+        guard at("["), index + 1 < tokens.count, tokens[index + 1].text == name else {
+            return false
+        }
+
+        return try acceptFlag(name)
     }
 
     fn expect(_ text: String) throws(SilParseError) {
@@ -567,10 +727,21 @@ public final class SilParser {
             }
 
             if accept("sil_global") {
-                let firstUse = try acceptFlag("lazy")
+                var flag = ""
+                if accept("[") {
+                    flag = accept("constant") ? "constant" : "lazy"
+                    if flag == "lazy" {
+                        try expect("lazy")
+                    }
+
+                    try expect("]")
+                }
+
                 let global = (try expect(.Global, "a global's name")).text
-                if firstUse {
+                if flag == "lazy" {
                     silModule.lazyGlobals.insert(global)
+                } else if flag == "constant" {
+                    silModule.constantGlobals.insert(global)
                 }
 
                 try expect(":")
@@ -995,7 +1166,7 @@ public final class SilParser {
         unresolvedCases = []
 
         try expect("{")
-        while !at("}") {
+        while current.kind != .End && !at("}") {
             try parseBlock()
         }
 
@@ -1171,15 +1342,21 @@ public final class SilParser {
             return OpaqueType(parameter)
         }
 
-        // '@flags("ShaderStage", U32)': a '@flags' enum, as its metadata knows it.
+        // '@flags("ShaderStage", U32)': a '@flags' enum, as its metadata knows it, or what holds one.
         if atGlobal("flags") {
             _ = next()
             try expect("(")
             let flagsName = (try expect(.Text, "a '@flags' enum's name")).text
             try expect(",")
             let raw = try parseTypeBody()
+            var parts: SilType[] = []
+            while current.text == "," {
+                _ = next()
+                parts.append(try parseTypeBody())
+            }
+
             try expect(")")
-            return FlagsType(flagsName, raw)
+            return FlagsType(flagsName, raw, parts)
         }
 
         if atGlobal("thick") {
@@ -1746,19 +1923,8 @@ public final class SilParser {
             }
 
             case "destroy_value" => {
-                var uncounted = false
-                var reuse = false
-                if accept("[") {
-                    if accept("reuse") {
-                        reuse = true
-                    } else {
-                        try expect("uncounted")
-                        uncounted = true
-                    }
-
-                    try expect("]")
-                }
-
+                let reuse = try acceptOptionalFlag("reuse")
+                let uncounted = !reuse && (try acceptOptionalFlag("uncounted"))
                 let taking = try takingList()
                 let destroyed = DestroyValueInst(try operand(0))
                 destroyed.uncounted = uncounted
@@ -1768,19 +1934,8 @@ public final class SilParser {
             }
 
             case "destroy_addr" => {
-                var uncounted = false
-                var reuse = false
-                if accept("[") {
-                    if accept("reuse") {
-                        reuse = true
-                    } else {
-                        try expect("uncounted")
-                        uncounted = true
-                    }
-
-                    try expect("]")
-                }
-
+                let reuse = try acceptOptionalFlag("reuse")
+                let uncounted = !reuse && (try acceptOptionalFlag("uncounted"))
                 let taking = try takingList()
                 let destroyed = DestroyAddrInst(try operand(0))
                 destroyed.uncounted = uncounted
@@ -1899,8 +2054,8 @@ public final class SilParser {
             case "return" => {
                 // A name followed by '=' is the next instruction's result,
                 // not the value returned: 'return' then '%3 = apply …'.
-                let following = tokens[index + 1]
-                if current.kind == .Local && !(following.kind == .Punctuation && following.text == "=") {
+                // The text may end here: then the token is the last, '.End'.
+                if current.kind == .Local && !(tokens[index + 1].kind == .Punctuation && tokens[index + 1].text == "=") {
                     return ReturnInst(try operand(0))
                 }
 

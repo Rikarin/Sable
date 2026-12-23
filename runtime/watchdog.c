@@ -183,6 +183,7 @@ void sable_watchdog(int64_t nanoseconds, int64_t grace, const SableString *messa
 
     if (watchdog_told && watchdog_task == current_task) {
         __atomic_store_n(&current_task->cancelled, false, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&current_task->cancel_held, false, __ATOMIC_SEQ_CST);
     }
 
     watchdog_task = current_task;

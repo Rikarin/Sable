@@ -61,14 +61,16 @@ public struct SilPassManager {
     /// The passes every build runs, in order, but a debug one: what keeps
     /// ARC's traffic down.
     ///
-    /// Copies are forwarded before loads are borrowed and after: each
-    /// uncovers more of the other. A release and an allocation after it are
-    /// paired last (ReuseMemory), and again after any pass that follows
-    /// these, once nothing else is to move.
+    /// What a large function's ways out end alike is shared first, so that
+    /// none after goes over as many copies of it as there are ways out
+    /// (ShareCleanups). Copies are forwarded before loads are borrowed and
+    /// after: each uncovers more of the other. A release and an allocation
+    /// after it are paired last (ReuseMemory), and again after any pass that
+    /// follows these, once nothing else is to move.
     public static var defaultPasses: (any SilPass)[] {
         get {
             return [
-                ReadElementReferences(), PromoteSlots(), InitFields(), TakeAppended(), ForwardCopies(), BorrowLoads(asksFields: true), ReadInPlace(), LendInlineArrays(), BorrowHeld(), BorrowViews(), ForwardCopies(), BorrowFields(), BorrowLocals(), BorrowLets(), BorrowWalks(),
+                ShareCleanups(), ReadElementReferences(), PromoteSlots(), InitFields(), TakeAppended(), ForwardCopies(), BorrowLoads(asksFields: true), ReadInPlace(), LendInlineArrays(), BorrowHeld(), BorrowViews(), ForwardCopies(), BorrowFields(), BorrowLocals(), BorrowLets(), BorrowWalks(),
                 PromoteToStack(), BorrowCaptures(), ReadInPlace(), HoistUniqueness(), TakePayloads(), OwnUpcasts(), TakeWalked(), ReuseAcrossBranches(), ReuseMemory(),
             ]
         }
@@ -568,7 +570,7 @@ public struct SilPassManager {
                             for (_, eraser) in silModule.errorErasers {
                                 pending.append(eraser.function)
                             }
-                        } else if (builtin.name == "opaque_box" || builtin.name == "opaque_box_unwrapped") && !boxing {
+                        } else if (builtin.name == "opaque_box" || builtin.name == "opaque_box_unwrapped" || builtin.name == "box_unwrapped") && !boxing {
                             boxing = true
                             for (_, boxer) in silModule.boxers {
                                 pending.append(boxer.function)
@@ -587,6 +589,14 @@ public struct SilPassManager {
                             casting = true
                             for (_, caster) in silModule.casters {
                                 pending.append(caster.function)
+                            }
+
+                            // What an optional in the box holds is boxed to be asked (#1386).
+                            if !boxing && (silModule.holdsOptionals || silModule.unit != none) {
+                                boxing = true
+                                for (_, boxer) in silModule.boxers {
+                                    pending.append(boxer.function)
+                                }
                             }
                         }
                     } else if let dispatch = instruction as? ClassMethodInst {
@@ -669,7 +679,10 @@ public struct SilPassManager {
             finished?("drop checks")
         }
 
+        HeldStorage.prune(silModule)
+
         let verifying = verification ?? SilPassManager.verification(optimised: false)
+        silModule.verification = verifying
         let slots = HotSlots.hide(silModule)
         for pass in passes {
             if let each = pass as? any SilFunctionPass {
@@ -688,6 +701,8 @@ public struct SilPassManager {
             }
         }
 
+        HeldStorage.run(silModule)
+        finished?("hold storage")
         slots?.restore()
         if verifying == .Ends {
             try SilPassManager.verify(silModule, "the passes (SABLE_VERIFY_PASSES=1 names the one)", finished, jobs: jobs)

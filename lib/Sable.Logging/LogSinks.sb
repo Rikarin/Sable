@@ -41,12 +41,16 @@ public final class InMemoryEventSink: LogEventSink {
 @immutable
 public final class ConsoleEventSink: LogEventSink {
     public let formatter: any LogEventFormatter
-    let output: (String) -> Void
+    let output: @Sendable (String) -> Void
 
     /// To standard output, or to standard error if told.
     public init(formatter: any LogEventFormatter = OutputTemplateFormatter(), standardError: Bool = false) {
         self.formatter = formatter
-        output = standardError ? { text in Runtime.writeError(text) } : { text in Console.write(text) }
+        if standardError {
+            output = { text in Runtime.writeError(text) }
+        } else {
+            output = { text in Console.write(text) }
+        }
     }
 
     /// Giving each batch's text to the function.
@@ -98,7 +102,8 @@ public enum RollingInterval: Sendable {
 /// path's name has the interval's time put before its extension
 /// ("logs/app-.log" is "logs/app-20261203.log" each day), and a file that
 /// would grow past the size limit is followed by another, "_001", "_002"…
-/// after the time. Of the files of the path, the newest `retain` are kept.
+/// after the time, numbered on from the highest there is. Of the files of
+/// the path, the newest `retain` are kept, and the one being written always.
 ///
 /// No file is renamed, and each batch is one append of whole lines: two
 /// processes, or two pipelines, may write the same path, each finding the
@@ -127,6 +132,12 @@ public final class FileEventSink: LogEventSink {
 
     // Whether the directory is known to be there.
     let madeDirectory: Atomic<Bool> = Atomic(false)
+
+    // The period of the file last written, and under its lock the file's
+    // sequence number, -1 before the first. Two fields and not one tuple:
+    // comparing a tuple's text copies it, for each batch.
+    let latest: Mutex<String> = Mutex("")
+    let latestSequence: Atomic<Int> = Atomic(-1)
 
     public init(
         _ path: String, rolling: RollingInterval = .Infinite, sizeLimit: Int? = 1_073_741_824, retain: Int? = 31,
@@ -214,15 +225,31 @@ public final class FileEventSink: LogEventSink {
         }
 
         let bytes = text.utf8.toArray()
-        // The last file of the period, and the next where it is full.
+        // The newest file of the period — the one written last where it is
+        // still there, else the highest number of those listed, the first
+        // ones perhaps pruned — and any another process has begun since.
         var sequence = 0
-        while files.exists(name(key, sequence + 1)) {
-            sequence += 1
+        var target = ""
+        var size: Int? = none
+        let last = latest.withLock { held in held == key ? latestSequence.load() : -1 }
+        if last >= 0 {
+            sequence = last
+            target = name(key, sequence)
+            size = sizeOf(target)
         }
 
-        var target = name(key, sequence)
-        // What is there, if anything: one call for both.
-        let size = try? files.metadata(target).size
+        if size == none {
+            sequence = newest(key)
+            target = name(key, sequence)
+            size = sizeOf(target)
+        }
+
+        while files.exists(name(key, sequence + 1)) {
+            sequence += 1
+            target = name(key, sequence)
+            size = sizeOf(target)
+        }
+
         var isNew = size == none
         if let limit = sizeLimit, let had = size {
             if had > 0 && had + bytes.count > limit {
@@ -240,42 +267,139 @@ public final class FileEventSink: LogEventSink {
             throw error
         }
 
+        if sequence != last {
+            latest.withLock { held in
+                held = key
+                latestSequence.store(sequence)
+            }
+        }
+
         if isNew {
-            prune()
+            prune(key, sequence)
         }
     }
 
-    // The oldest files of the path removed, past those it keeps.
-    fn prune() {
+    // The file's size; none where there is no file.
+    fn sizeOf(_ file: String) -> Int? {
+        return try? files.metadata(file).size
+    }
+
+    // The highest sequence number of the period's files, 0 where none has
+    // one.
+    fn newest(_ key: String) -> Int {
+        var last = 0
+        for each in own() {
+            if each.period == key && each.sequence > last {
+                last = each.sequence
+            }
+        }
+
+        return last
+    }
+
+    // The sink's files in its directory.
+    fn own() -> RolledFile[] {
+        guard let names = try? files.list(directory.isEmpty ? "." : directory) else {
+            return []
+        }
+
+        let digits = rolling.key(.fromUnix(0)).utf8.count
+        var mine: RolledFile[] = []
+        for each in names {
+            if let file = own(each, digits) {
+                mine.append(file)
+            }
+        }
+
+        return mine
+    }
+
+    // The file of the directory as one the sink names: the stem, the
+    // period's digits (none of no interval), perhaps "_" and a sequence
+    // number as `name` writes it, and the extension. None for another file
+    // that shares the stem and the extension ("app-audit.log", "apple.log"
+    // beside "app.log"), which is not the sink's to remove.
+    fn own(_ file: String, _ digits: Int) -> RolledFile? {
+        let bytes = file.utf8
+        let start = stem.utf8.count
+        let end = bytes.count - ext.utf8.count
+        if end < start || !file.hasPrefix(stem) || !file.hasSuffix(ext) {
+            return none
+        }
+
+        var at = start
+        while at < end && at - start < digits && FileEventSink.isDigit(bytes[at]) {
+            at += 1
+        }
+
+        if at - start != digits {
+            return none
+        }
+
+        let period = String.fromUtf8Lossy(bytes.toArray()[start..<at])
+        if at == end {
+            return RolledFile { name: file, period: period, sequence: 0 }
+        }
+
+        // 3 digits, or more with no 0 in front; past 18, no number of ours.
+        let count = end - at - 1
+        if bytes[at] != 0x5F || count < 3 || count > 18 || (count > 3 && bytes[at + 1] == 0x30) {
+            return none
+        }
+
+        at += 1
+        var sequence = 0
+        while at < end {
+            if !FileEventSink.isDigit(bytes[at]) {
+                return none
+            }
+
+            sequence = sequence * 10 + Int(bytes[at] - 0x30)
+            at += 1
+        }
+
+        return sequence == 0 ? none : RolledFile { name: file, period: period, sequence: sequence }
+    }
+
+    static fn isDigit(_ byte: U8) -> Bool {
+        return byte >= 0x30 && byte <= 0x39
+    }
+
+    // The oldest files of the path removed, past those it keeps; never the
+    // one just written, even where events of an earlier period made it the
+    // oldest, or none is to be kept.
+    fn prune(_ key: String, _ sequence: Int) {
         guard let keep = retain else {
             return
         }
 
-        guard let names = try? files.list(directory.isEmpty ? "." : directory) else {
-            return
-        }
-
-        var mine: String[] = []
-        for each in names {
-            if each.hasPrefix(stem) && each.hasSuffix(ext) {
-                mine.append(each)
-            }
-        }
-
-        // The time's digits, then "_001", sort as the files were made.
-        mine.sort()
+        var mine = own()
+        // By period, then by number: "_1000" is after "_999".
+        mine.sort(by: (a, b) => a.period == b.period ? a.sequence < b.sequence : a.period < b.period)
         var i = 0
-        while mine.count - i > keep {
-            let old = directory.isEmpty ? mine[i] : FilePath(directory).appending(mine[i]).string ?? mine[i]
+        while mine.count - i > keep && i < mine.count {
+            let each = mine[i]
+            i += 1
+            if each.period == key && each.sequence == sequence {
+                continue
+            }
+
+            let old = directory.isEmpty ? each.name : FilePath(directory).appending(each.name).string ?? each.name
             do {
                 try files.removeFile(old)
             } catch {
                 SelfLog.write("\(old) cannot be removed: \(error.description())")
             }
-
-            i += 1
         }
     }
+}
+
+// A file of a FileEventSink: its name, the period's part of that, and its
+// sequence number, 0 for the period's first.
+struct RolledFile {
+    let name: String
+    let period: String
+    let sequence: Int
 }
 
 /// A Sable.Diagnostics `LogSink` as a pipeline's sink — the systemd
@@ -339,7 +463,10 @@ public enum SyslogTransport: Sendable {
 /// A sink that sends each event to a syslog server as an RFC 5424
 /// message: its priority of the facility and the level, the time, the
 /// host, the application, the process, the template's event id as the
-/// message id, the properties as structured data, and the message.
+/// message id, the properties as structured data, and the message, with the
+/// error after it. A control character of any of them is escaped as
+/// Sable.Diagnostics' `LogText` escapes it, a line break as "\n", so that a
+/// server that writes messages to a file writes each on one line.
 ///
 /// ```sable
 /// let event = LogEvent(level: .Warning, template: "Disk {Name} low", properties: [LogProperty("Name", .Text("sda"))],
@@ -437,14 +564,35 @@ public final class SyslogSink: LogEventSink {
             data.append("-")
         }
 
-        let text = TextBuilder("<\(facility * 8 + severity)>1 " + event.timestamp.toString() + " " + SyslogSink.field(host) + " " + SyslogSink.field(application))
+        let text = TextBuilder("<\(facility * 8 + severity)>1 " + SyslogSink.time(event.timestamp) + " " + SyslogSink.field(host) + " " + SyslogSink.field(application))
         text.append(" \(process) " + ClefFormatter.eventId(event.template.text) + " " + data.build() + " ")
-        text.append(event.template.render(event.properties, format: "l"))
+        event.template.writeLine(event.properties, format: "l", into: text)
         if let error = event.error {
-            text.append("\n" + error.description())
+            LogText.write("\n" + error.description(), into: text)
         }
 
         return text.build()
+    }
+
+    // The time with at most six digits of a second's fraction, RFC 5424's
+    // most (§6.2.3.1), the others cut.
+    static fn time(_ time: UtcDateTime) -> String {
+        guard let (seconds, fraction) = time.toString().splitLastOnce(".") else {
+            return time.toString()
+        }
+
+        // The fraction, its 'Z' off.
+        var digits = fraction.slice(from: 0, to: fraction.count - 1)
+        if digits.count <= 6 {
+            return time.toString()
+        }
+
+        digits = digits.slice(from: 0, to: 6)
+        while digits.hasSuffix("0") {
+            digits = digits.slice(from: 0, to: digits.count - 1)
+        }
+
+        return digits.isEmpty ? seconds + "Z" : seconds + "." + digits + "Z"
     }
 
     // A header field: printable ASCII, '-' for none.
@@ -485,6 +633,6 @@ public final class SyslogSink: LogEventSink {
             buffer.append(c)
         }
 
-        return buffer.build()
+        return LogText.escaped(buffer.build())
     }
 }

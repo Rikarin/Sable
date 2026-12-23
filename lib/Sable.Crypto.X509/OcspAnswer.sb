@@ -1,0 +1,167 @@
+module Sable.Crypto.X509
+
+import Sable.Serialize.Asn1
+import Sable.Time
+
+/// What a responder says of a certificate.
+@derive(Equatable, Debug)
+public union OcspStatus: Sendable {
+    /// It is not revoked.
+    Good
+
+    /// It holds no longer since the time, for the reason if one is given.
+    Revoked(at: UtcDateTime, reason: RevocationReason?)
+
+    /// The responder does not know it: another may.
+    Unknown
+}
+
+/// A responder's answer for one certificate (OCSP's SingleResponse).
+///
+/// ```sable
+/// import Sable.Crypto
+/// let key = Ed25519PrivateKey.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+/// let now = UtcDateTime.fromUnix(1_800_000_000)
+/// let answer = OcspAnswer(try! OcspCertificateId(root, issuer: root), .Good, thisUpdate: now, nextUpdate: now.adding(.hours(12)))
+/// assert(answer.status == .Good && answer.nextUpdate == .fromUnix(1_800_043_200))
+/// ```
+@derive(Equatable, Debug)
+public struct OcspAnswer: Sendable {
+    /// Which certificate it is of.
+    public let certificate: OcspCertificateId
+
+    /// What is said of it.
+    public let status: OcspStatus
+
+    /// When that was known to be so.
+    public let thisUpdate: UtcDateTime
+
+    /// By when there is to be newer; none where there always is.
+    public let nextUpdate: UtcDateTime?
+
+    let unknownExtension: ObjectIdentifier?
+
+    /// The answer, its times in whole seconds.
+    public init(_ certificate: OcspCertificateId, _ status: OcspStatus, thisUpdate: UtcDateTime, nextUpdate: UtcDateTime?) {
+        self.certificate = certificate
+        self.status = match status {
+            case .Revoked(let at, let reason) => .Revoked(at: .fromUnix(at.secondsSinceEpoch), reason: reason)
+            default                           => status
+        }
+
+        self.thisUpdate = .fromUnix(thisUpdate.secondsSinceEpoch)
+        self.nextUpdate = nextUpdate.map { .fromUnix($0.secondsSinceEpoch) }
+        unknownExtension = none
+    }
+
+    init(reading reader: inout AsnReader) throws(AsnError) {
+        var single = try reader.readSequence()
+        certificate = try OcspCertificateId(reading: &single)
+        if single.isNext(.context(0)) {
+            try single.readNull(tag: .context(0))
+            status = .Good
+        } else if single.isNext(.context(1)) {
+            var info = try single.readSequence(tag: .context(1))
+            let at = (try info.readGeneralizedTime()).instant
+            var reason: RevocationReason? = none
+            if info.isNext(.context(0)) {
+                var tagged = try info.readExplicit(.context(0))
+                let number = try tagged.readEnumerated()
+                try tagged.finish()
+                reason = .of(number)
+                if reason == none {
+                    throw .OutOfRange(at: info.position, reason: "a revocation for the reason \(number)")
+                }
+            }
+
+            try info.finish()
+            status = .Revoked(at: at, reason: reason)
+        } else {
+            try single.readNull(tag: .context(2))
+            status = .Unknown
+        }
+
+        thisUpdate = (try single.readGeneralizedTime()).instant
+        var next: UtcDateTime? = none
+        if single.isNext(.context(0)) {
+            var tagged = try single.readExplicit(.context(0))
+            next = (try tagged.readGeneralizedTime()).instant
+            try tagged.finish()
+        }
+
+        nextUpdate = next
+        var unknown: ObjectIdentifier? = none
+        if single.isNext(.context(1)) {
+            var tagged = try single.readExplicit(.context(1))
+            for each in try CertificateExtension.readAll(&tagged) {
+                if each.isCritical {
+                    unknown = each.identifier
+                }
+            }
+
+            try tagged.finish()
+        }
+
+        unknownExtension = unknown
+        try single.finish()
+    }
+
+    fn write(_ writer: AsnWriter) throws(AsnError) {
+        try writer.beginSequence()
+        try certificate.write(writer)
+        match status {
+            case .Good => try writer.writeNull(tag: .context(0))
+            case .Revoked(let at, let reason) => {
+                try writer.beginSequence(tag: .context(1))
+                try writer.writeGeneralizedTime(at.withOffset(.utc), omitFraction: true)
+                if let reason {
+                    try writer.beginExplicit(.context(0))
+                    try writer.writeEnumerated(reason as Int)
+                    try writer.endExplicit()
+                }
+
+                try writer.endSequence()
+            }
+            case .Unknown => try writer.writeNull(tag: .context(2))
+        }
+
+        try writer.writeGeneralizedTime(thisUpdate.withOffset(.utc), omitFraction: true)
+        if let nextUpdate {
+            try writer.beginExplicit(.context(0))
+            try writer.writeGeneralizedTime(nextUpdate.withOffset(.utc), omitFraction: true)
+            try writer.endExplicit()
+        }
+
+        try writer.endSequence()
+    }
+
+    /// That the answer holds at the time, and says the certificate is good.
+    fn check(_ subject: DistinguishedName, at time: UtcDateTime) throws(CertificateError) {
+        if let unknownExtension {
+            throw .Invalid(reason: "the OCSP answer for \(subject) has a critical extension that is not known: \(unknownExtension)")
+        }
+
+        // Before its times: an old answer that it is revoked is still one,
+        // but for a hold, which may have ended.
+        if case .Revoked(_, let reason) = status {
+            if reason != .CertificateHold && reason != .RemoveFromList {
+                throw .Revoked(subject: "\(subject)")
+            }
+        }
+
+        if time.secondsSinceEpoch + OcspResponse.clockSkew < thisUpdate.secondsSinceEpoch {
+            throw .Invalid(reason: "the OCSP answer for \(subject) does not hold yet")
+        }
+
+        if time.secondsSinceEpoch > (nextUpdate?.secondsSinceEpoch ?? thisUpdate.secondsSinceEpoch + OcspResponse.lifetimeWithoutNext) {
+            throw .Invalid(reason: "the OCSP answer for \(subject) is out of date")
+        }
+
+        match status {
+            case .Good          => { }
+            case .Revoked(_, _) => throw .Revoked(subject: "\(subject)")
+            case .Unknown       => throw .RevocationUnknown(reason: "the OCSP responder does not know \(subject)")
+        }
+    }
+}

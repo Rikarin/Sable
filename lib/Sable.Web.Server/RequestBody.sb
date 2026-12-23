@@ -10,21 +10,43 @@ final class BodyState {
     var started: Bool = false
     var tooLarge: Bool = false
 
-    /// The length the request declared, if it did.
-    var declared: Int? = none
+    /// Whether what came of it was not a body, or ended short: nothing
+    /// after it is a request, and the answer is 400.
+    var malformed: Bool = false
 
-    /// The fewest bytes a second the body must come at, once begun.
-    var rate: Int? = none
+    /// The body a middleware put in the place of the request's, if one did
+    /// (`HttpServerRequest.replacing`), whose reader may set a limit too.
+    var replacement: HttpBody? = none
 
-    init(limit: Int?, rate: Int? = none) {
+    /// The length the request declared, if it did: kept as -1 if not, so
+    /// that a request's state is no larger than it was.
+    var declared: Int? {
+        get {
+            return declaredCount < 0 ? none : declaredCount
+        }
+        set {
+            declaredCount = newValue ?? -1
+        }
+    }
+
+    var declaredCount: Int = -1
+
+    /// The fewest bytes a second the body must come at, while waited for.
+    var rate: Int?
+
+    /// The fewest bytes a second the response must be taken at.
+    var responseRate: Int?
+
+    init(limit: Int?, rate: Int? = none, responseRate: Int? = none) {
         self.limit = limit
         self.rate = rate
+        self.responseRate = responseRate
     }
 }
 
 /// A request's body as a handler reads it: its limit kept, `100 Continue`
-/// sent before its first read when the client waits for one, and each read
-/// told to the connection, for its data rate.
+/// sent before its first read when the client waits for one, and the time
+/// each read waits told to the connection's timer, for its data rate.
 final class RequestBodyReader: AsyncReader {
     let inner: HttpBody
     let state: BodyState
@@ -32,17 +54,25 @@ final class RequestBodyReader: AsyncReader {
     /// What is called before the first read: `100 Continue` written.
     var beforeFirst: (async () throws(IoError) -> ())? = none
 
-    /// What is told of each read: how many bytes, and whether it ended.
-    let progress: (Int, Bool) -> ()
+    /// What the time a read waits is told to, and the stream's number there:
+    /// none for a body of no rate, a tunnel's bytes.
+    let timer: ConnectionTimer?
+    let id: Int
+
+    /// Whether the timer is told of the bytes as they are read: false where
+    /// they are counted as they come (HTTP/2).
+    let counts: Bool
 
     /// Where the trailer fields go once the inner body ends: the body that
     /// reads through this, so not held.
     weak var outer: HttpBody? = none
 
-    init(_ inner: HttpBody, _ state: BodyState, progress: @escaping (Int, Bool) -> ()) {
+    init(_ inner: HttpBody, _ state: BodyState, _ timer: ConnectionTimer?, id: Int = 0, counts: Bool = true) {
         self.inner = inner
         self.state = state
-        self.progress = progress
+        self.timer = timer
+        self.id = id
+        self.counts = counts
     }
 
     fn begin() async throws(IoError) {
@@ -58,6 +88,10 @@ final class RequestBodyReader: AsyncReader {
             }
         }
 
+        if counts {
+            timer?.bodyBegins(id)
+        }
+
         if let send = beforeFirst {
             beforeFirst = none
             try await send()
@@ -66,29 +100,60 @@ final class RequestBodyReader: AsyncReader {
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
         try await begin()
-        let got = try await inner.read(upTo: count)
+        var got: U8[] = []
+        timer?.readWaits(id, rate: state.rate)
+        do {
+            got = try await inner.read(upTo: count)
+        } catch {
+            broke(error)
+            timer?.readCame(id, 0, whole: false)
+            throw error
+        }
+
         try took(got.count)
         return got
     }
 
     fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
         try await begin()
-        let got = try await inner.read(into: &bytes)
+        var got = 0
+        timer?.readWaits(id, rate: state.rate)
+        do {
+            got = try await inner.read(into: &bytes)
+        } catch {
+            broke(error)
+            timer?.readCame(id, 0, whole: false)
+            throw error
+        }
+
         try took(got)
         return got
     }
 
+    /// Why a read failed, kept for the answer.
+    fn broke(_ error: IoError) {
+        if case .InvalidData(_) = error {
+            state.malformed = true
+        } else if case .UnexpectedEof = error {
+            state.malformed = true
+        }
+    }
+
     fn took(_ count: Int) throws(IoError) {
         state.read += count
+        if let clock = timer {
+            if clock.readCame(id, counts ? count : 0, whole: count > 0 && state.read == state.declared) {
+                throw .InvalidData(what: "the request's body came too slowly")
+            }
+        }
+
         if let most = state.limit {
             if state.read > most {
                 state.tooLarge = true
-                progress(count, true)
                 throw .InvalidData(what: "the request's body is longer than \(most) bytes")
             }
         }
 
-        progress(count, count == 0)
         if count == 0 {
             if let body = outer {
                 if !inner.trailers.isEmpty {

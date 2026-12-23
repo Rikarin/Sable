@@ -73,14 +73,33 @@ public struct RetryOptions<T>: Sendable {
     }
 
     /// The delay before the retry after the attempt (counted from 0) with
-    /// the outcome, its randomness drawn from `random` (each in 0..<1).
+    /// the outcome, its randomness drawn from `random` (each in 0..<1): what
+    /// the pipeline waits there, given the same numbers. Jitter draws one,
+    /// but for exponential backoff after the first attempt, whose delay is a
+    /// step from the delay before it: that draws two, the attempt before's
+    /// first, as the pipeline drew it then. However many attempts there
+    /// were, the delay is at most `maxDelay`, or `Duration.max`.
+    ///
+    /// ```sable
+    /// let options = RetryOptions<Int>(delay: .seconds(1), backoff: .Exponential, useJitter: true, maxDelay: .seconds(30))
+    /// let failed: Outcome<Int, any Error> = .Err(TimeoutError(.zero))
+    /// assert(options.retryDelay(attempt: 1, after: failed, random: { 0.5 }).totalMilliseconds == 1093)
+    /// assert(options.retryDelay(attempt: 5000, after: failed, random: { 0.5 }) == .seconds(30))
+    /// ```
     public fn retryDelay(attempt: Int, after outcome: Outcome<T, any Error>, random: () -> F64) -> Duration {
         var jitter = DecorrelatedJitter()
         return delay(attempt, outcome, random, &jitter)
     }
 
     fn delay(_ attempt: Int, _ outcome: Outcome<T, any Error>, _ random: () -> F64, _ jitter: inout DecorrelatedJitter) -> Duration {
-        var wait = delays.rule(attempt, outcome) ?? backedOff(attempt, random, &jitter)
+        var wait = Duration.zero
+        if let said = delays.rule(attempt, outcome) {
+            wait = said
+            jitter.drawn = none
+        } else {
+            wait = backedOff(attempt, random, &jitter)
+        }
+
         if let most = maxDelay {
             wait = wait < most ? wait : most
         }
@@ -94,7 +113,7 @@ public struct RetryOptions<T>: Sendable {
                 return useJitter ? spread(delay, random) : delay
             }
             case .Linear => {
-                let grown = delay.saturatingMul(attempt + 1)
+                let grown = delay.saturatingMul(attempt.saturatingAdd(1))
                 return useJitter ? spread(grown, random) : grown
             }
             case .Exponential => {
@@ -102,7 +121,7 @@ public struct RetryOptions<T>: Sendable {
                     return jitter.next(attempt, delay, random)
                 }
 
-                return attempt < 62 ? delay.saturatingMul(1 << attempt) : .max
+                return attempt < 62 ? delay.saturatingMul(1 << attempt) : longest(from: delay)
             }
         }
     }
@@ -113,20 +132,37 @@ public struct RetryOptions<T>: Sendable {
     }
 }
 
+// What a delay doubled for ever comes to: none stays none.
+fn longest(from delay: Duration) -> Duration {
+    return delay > Duration.zero ? .max : .zero
+}
+
 // Polly's DecorrelatedJitterBackoffV2: exponential growth, with the delay
-// drawn from a curve fitted to the decorrelated jitter's, each relative to
-// the last.
+// drawn from a curve fitted to the decorrelated jitter's, each the step from
+// the attempt before's place on the curve to its own.
 struct DecorrelatedJitter {
-    var previous: F64 = 0.0
+    // The number drawn for the attempt before, unless it drew none: the
+    // first, or one whose delay the generator said.
+    var drawn: F64? = none
 
     init() { }
 
     mutating fn next(_ attempt: Int, _ median: Duration, _ random: () -> F64) -> Duration {
-        let t = F64(attempt) + random()
-        let next = F64.pow(2.0, t) * F64.tanh((4.0 * t).squareRoot())
-        let step = next - previous
-        previous = next
-        return median.saturatingMul(step / 1.4)
+        let before = attempt == 0 ? 0.0 : drawn ?? random()
+        let now = random()
+        drawn = now
+        // A nanosecond doubled so often is past the longest Duration, long
+        // before the curve is past F64's range.
+        if attempt >= 64 {
+            return longest(from: median)
+        }
+
+        let from = attempt == 0 ? 0.0 : DecorrelatedJitter.curve(F64(attempt - 1) + before)
+        return median.saturatingMul((DecorrelatedJitter.curve(F64(attempt) + now) - from) / 1.4)
+    }
+
+    static fn curve(_ t: F64) -> F64 {
+        return F64.pow(2.0, t) * F64.tanh((4.0 * t).squareRoot())
     }
 }
 

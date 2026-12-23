@@ -1,0 +1,275 @@
+//=== a-binarys-folder-is-its-program
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_REGISTRY={case}/registry
+//@ timeout: 1200
+// #1423: an executable's entry has a folder of its own, whose files are its
+// program's, and not the library's; a build is made again when one of them
+// changes, and every command takes them for the binary's.
+sable run -q --bin app
+sable run -q --bin tool
+sable run -q --bin alone
+sable check -q
+$ {python} -I files.py {sable} tree --json
+write cli/text/words.sb "module Main\n\nfn word() -> String {\n    return \"changed\"\n}\n"
+sable run -q --bin app
+write cli/text/more.sb "module Main\n\nimport Many\n\nfn never() -> Int => twice(1)\n"
+sable check -q
+sable lint -q -p many
+sable build -q --bin tool
+sable fmt --check
+write src/lib.sb "module Many\n\npublic fn twice(_ n: Int) -> Int => n * options()\n"
+sable check -q | grep ^error|^ +-->
+sable build -q --bin tool | grep ^error|^ +-->
+//--- files.py
+import json, os, subprocess, sys
+answer = json.loads(subprocess.run(sys.argv[1:], capture_output=True, encoding="utf-8").stdout)
+for target in answer["members"][0]["targets"]:
+    print(target["kind"], target["name"], [os.path.relpath(each).replace(os.sep, "/") for each in target.get("files", [])], target.get("module"), target.get("imports"))
+print([module["name"] for module in answer["members"][0]["modules"]])
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "many",
+    version: "0.1.0",
+    targets: [
+        .library(path: "src/lib.sb"),
+        .executable("app", path: "cli/main.sb"),
+        .executable("tool", path: "src/bin/tool/main.sb"),
+        .executable("alone", path: "src/bin/alone.sb"),
+    ],
+}
+//--- src/lib.sb
+module Many
+
+public fn twice(_ n: Int) -> Int => n * 2
+//--- cli/main.sb
+module Main
+
+import Many
+
+fn main() {
+    print("\(word()) \(twice(2))")
+}
+//--- cli/text/words.sb
+module Main
+
+fn word() -> String {
+    return "four"
+}
+//--- src/bin/tool/main.sb
+module Main
+
+import Tool.Options
+
+fn main() {
+    print("tool \(options())")
+}
+//--- src/bin/tool/options.sb
+module Tool.Options
+
+import Sable.Collections
+
+public fn options() -> Int => Set([1, 1, 2]).count
+//--- src/bin/alone.sb
+module Main
+
+fn main() {
+    print("alone")
+}
+//=== binaries-by-their-places
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_REGISTRY={case}/registry
+//@ timeout: 1200
+// Without 'targets:', each 'src/bin/<name>/main.sb' is a binary beside each
+// 'src/bin/<name>.sb'; a folder there with no 'main.sb' is no target's.
+sable run -q --bin first
+sable run -q --bin second
+sable check -q
+$ {python} -I files.py {sable} tree --json
+write src/bin/second.sb "print(2)\n"
+sable check -q
+//--- files.py
+import json, os, subprocess, sys
+answer = json.loads(subprocess.run(sys.argv[1:], capture_output=True, encoding="utf-8").stdout)
+for target in answer["members"][0]["targets"]:
+    print(target["kind"], target["name"], [os.path.relpath(each).replace(os.sep, "/") for each in target.get("files", [])], target.get("module"), target.get("imports"))
+print([module["name"] for module in answer["members"][0]["modules"]])
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "places", version: "0.1.0" }
+//--- src/bin/first.sb
+module Main
+
+fn main() {
+    print("first")
+}
+//--- src/bin/second/main.sb
+module Main
+
+fn main() {
+    print("second \(help())")
+}
+//--- src/bin/second/help/help.sb
+module Main
+
+fn help() -> Int => 2
+//--- src/bin/notes/draft.sb
+this is not Sable
+//=== binaries-of-one-folder-and-one-inside-another
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_REGISTRY={case}/registry
+//@ timeout: 1200
+// Two entries in one folder each have its other files, never each other's
+// entry; the files of a folder inside it are the inner binary's, and those of
+// a package there that package's. An unused declaration of a shared file is
+// said once, and one that only the second binary uses is used.
+sable run -q --bin one
+sable run -q --bin two
+sable run -q --bin inner
+sable check -q
+sable lint -q
+$ {python} -I files.py {sable} tree --json
+//--- files.py
+import json, os, subprocess, sys
+answer = json.loads(subprocess.run(sys.argv[1:], capture_output=True, encoding="utf-8").stdout)
+for target in answer["members"][0]["targets"]:
+    print(target["kind"], target["name"], [os.path.relpath(each).replace(os.sep, "/") for each in target.get("files", [])], target.get("module"), target.get("imports"))
+print([module["name"] for module in answer["members"][0]["modules"]])
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "shares",
+    version: "0.1.0",
+    targets: [
+        .executable("one", path: "tools/one.sb"),
+        .executable("two", path: "tools/two.sb"),
+        .executable("inner", path: "tools/inner/main.sb"),
+    ],
+}
+//--- tools/one.sb
+module Main
+
+fn main() {
+    print("one \(shared())")
+}
+//--- tools/two.sb
+module Main
+
+fn main() {
+    print("two \(shared()) \(ofTwo())")
+}
+//--- tools/shared.sb
+module Main
+
+fn shared() -> Int => 7
+
+fn ofTwo() -> Int => 2
+
+fn ofNone() -> Int => 0
+//--- tools/inner/main.sb
+module Main
+
+fn main() {
+    print("inner \(shared())")
+}
+//--- tools/inner/shared.sb
+module Main
+
+fn shared() -> Int => 8
+//--- tools/other/package.sb
+import Sable.Build
+
+let manifest = Package { name: "other", version: "0.1.0" }
+//--- tools/other/src/lib.sb
+module Other
+
+not even Sable
+//=== a-binarys-files-are-generated-for-and-documented
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_REGISTRY={case}/registry
+//@ timeout: 1200
+// What a generator writes for a file beside the entry is in the program; a
+// package that is a binary alone is documented by all its files.
+sable run -q
+sable doc -q --json --out out | grep ^error
+$ {python} -I -c "import json; print(sorted(each['name'] for each in json.load(open('out/symbols.json', encoding='utf-8'))['symbols']))"
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "made",
+    version: "0.1.0",
+    targets: [.executable("made", path: "app/main.sb")],
+    dependencies: [.path("gen", "gen")],
+}
+//--- app/main.sb
+module App
+
+public fn main() {
+    print(Shape().area())
+}
+//--- app/shape.sb
+module App
+
+@area
+public struct Shape { }
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0" }
+//--- gen/generators/area.sb
+module Areas
+
+import Sable.Generators
+
+@generator("area")
+fn area(_ d: Declaration, into output: inout Output) {
+    output.add(file: "\(d.name).area.sb", "extension \(d.name) {\n    /// Its area.\n    public fn area() -> Int => 4\n}\n")
+}
+//=== a-change-to-a-binarys-file-is-one-to-the-binary
+//@ steps
+//@ requires: git
+//@ env: SABLE_HOME={case}/home GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false
+// The tests may run the binary, so a file of its program reaches them
+// (docs/05 §5.2.17); one that is no target's reaches nothing.
+cd app
+$ git -c init.defaultBranch=main init -q
+$ git add .
+$ git commit -q -m base
+write app/cli/words.sb "module Main\n\nfn word() -> String => \"other\"\n"
+sable test --affected main --list
+$ git checkout -q -- .
+write app/src/bin/notes/draft.sb "module Draft\n\nlet one = 1\n"
+sable test --affected main --list
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "words",
+    version: "0.1.0",
+    targets: [.executable("words", path: "cli/main.sb")],
+}
+//--- app/cli/main.sb
+module Main
+
+fn main() {
+    print(word())
+}
+//--- app/cli/words.sb
+module Main
+
+fn word() -> String => "word"
+//--- app/src/bin/notes/draft.sb
+module Draft
+//--- app/tests/words.sb
+module WordsTests
+
+import Sable.Testing
+
+@test
+fn says() {
+    expect(TestContext.executable("words") != none)
+}

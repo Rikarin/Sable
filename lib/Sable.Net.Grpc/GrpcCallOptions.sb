@@ -10,9 +10,13 @@ import Sable.Time
 /// ```sable
 /// var options = GrpcCallOptions(timeout: .seconds(2))
 /// options.metadata.add("authorization", "Bearer t0k3n")
-/// assert(options.timeoutField == "2000m")
+/// assert(options.timeoutField == "2000000u")
 /// ```
 public struct GrpcCallOptions: Sendable {
+    /// The units of `grpc-timeout`, from the finest, and the nanoseconds
+    /// of each.
+    static let timeoutUnits: (String, Int)[] = [("n", 1), ("u", 1000), ("m", 1000000), ("S", 1000000000), ("M", 60000000000), ("H", 3600000000000)]
+
     /// How long the call may take, from when it starts: past it, it ends
     /// `deadlineExceeded`, and the server is told (`grpc-timeout`).
     public var timeout: Duration? = none
@@ -29,25 +33,41 @@ public struct GrpcCallOptions: Sendable {
         self.compressed = compressed
     }
 
-    /// The timeout as `grpc-timeout` says it: whole milliseconds, at least
-    /// one.
+    /// The timeout as `grpc-timeout` says it: a number of at most eight
+    /// digits, in the finest unit they hold it in, rounded up to a whole one
+    /// of it, so that the server does not end the call before its deadline;
+    /// at least a nanosecond, as the number is above 0.
+    ///
+    /// ```sable
+    /// assert(GrpcCallOptions(timeout: .milliseconds(20)).timeoutField == "20000000n")
+    /// assert(GrpcCallOptions(timeout: .hours(48)).timeoutField == "172800S")
+    /// ```
     public var timeoutField: String? {
         get {
             guard let timeout = timeout else {
                 return none
             }
 
-            let millis = (timeout.totalNanoseconds + 999999) / 1000000
-            return "\(millis < 1 ? 1 : millis)m"
+            let nanoseconds = timeout > .zero ? timeout.totalNanoseconds : 1
+            for (letter, each) in GrpcCallOptions.timeoutUnits {
+                let count = nanoseconds / each + (nanoseconds % each > 0 ? 1 : 0)
+                if count <= 99999999 {
+                    return "\(count)\(letter)"
+                }
+            }
+
+            // Not reached: a Duration is under 2,562,048 hours.
+            return none
         }
     }
 
     /// The timeout `grpc-timeout` gives: a number of up to eight digits and
-    /// its unit (H, M, S, m, u, n).
+    /// its unit (H, M, S, m, u, n); the longest `Duration` for one past it.
     ///
     /// ```sable
     /// assert(GrpcCallOptions.parseTimeout("100m")! == .milliseconds(100))
     /// assert(GrpcCallOptions.parseTimeout("2S")! == .seconds(2))
+    /// assert(GrpcCallOptions.parseTimeout("99999999H")! == .max)
     /// assert(GrpcCallOptions.parseTimeout("5") == none)
     /// ```
     public static fn parseTimeout(_ text: String) -> Duration? {
@@ -65,14 +85,12 @@ public struct GrpcCallOptions: Sendable {
             value = value * 10 + Int(b - 0x30)
         }
 
-        return match bytes[bytes.count - 1] {
-            case 0x48 => .hours(value)
-            case 0x4D => .minutes(value)
-            case 0x53 => .seconds(value)
-            case 0x6D => .milliseconds(value)
-            case 0x75 => .microseconds(value)
-            case 0x6E => .nanoseconds(value)
-            case _    => none
+        for (letter, each) in GrpcCallOptions.timeoutUnits {
+            if text.hasSuffix(letter) {
+                return .nanoseconds(value.saturatingMul(each))
+            }
         }
+
+        return none
     }
 }

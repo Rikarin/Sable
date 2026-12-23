@@ -36,6 +36,13 @@ extension JsonBody {
     }
 }
 
+extension CreatedResult {
+    /// 201 with JSON of the type.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        operation.produces(T.self, status: 201)
+    }
+}
+
 extension Body {
     /// A body of any bytes.
     public static fn describeRequest(_ operation: inout OpenApiOperation) {
@@ -127,11 +134,20 @@ extension Endpoint {
     }
 
     /// Its operations needing the security scheme of the name met, of the
-    /// scopes (`OpenApiOptions.addSecurityScheme`).
+    /// scopes (`OpenApiOptions.addSecurityScheme`): with what its groups and
+    /// other calls say they need, all of it. A step that appends to
+    /// `OpenApiOperation.security` (`withOpenApi`) gives an alternative.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.group("/orders").withSecurity("key").get("") { () in "orders" }.withSecurity("oauth", scopes: ["read"])
+    /// let operation = field(field(field(try! app.openApiDocument(), "paths")!, "/orders")!, "get")!
+    /// assert(render(field(operation, "security")!) == #"[{"key":[],"oauth":["read"]}]"#)
+    /// ```
     @discardable
     public fn withSecurity(_ scheme: String, scopes: String[:] = []) -> Endpoint {
-        let requirement = OpenApiSecurityRequirement(scheme, scopes: scopes)
-        return withOpenApi { operation in operation.security.append(requirement) }
+        let needed = scopes.toArray()
+        return withOpenApi { operation in operation.requireSecurity(scheme, scopes: needed) }
     }
 
     /// A response of the status, of JSON of the type.
@@ -195,11 +211,12 @@ extension RouteGroup {
         return withOpenApi { operation in operation.tags.append(contentsOf: all) }
     }
 
-    /// Its endpoints' operations needing the security scheme of the name met.
+    /// Its endpoints' operations needing the security scheme of the name
+    /// met, with what else they say they need, all of it.
     @discardable
     public fn withSecurity(_ scheme: String, scopes: String[:] = []) -> RouteGroup {
-        let requirement = OpenApiSecurityRequirement(scheme, scopes: scopes)
-        return withOpenApi { operation in operation.security.append(requirement) }
+        let needed = scopes.toArray()
+        return withOpenApi { operation in operation.requireSecurity(scheme, scopes: needed) }
     }
 
     /// Its endpoints left out of documents.
@@ -211,7 +228,7 @@ extension RouteGroup {
 
 extension WebApplication {
     /// The OpenAPI 3.1 document of its endpoints: `RouteError` if its
-    /// routes are not ones.
+    /// routes are not ones, or two are one operation of it (`OpenApi`).
     ///
     /// ```sable
     /// @derive(Serializable)
@@ -229,12 +246,14 @@ extension WebApplication {
     /// assert(keysOf(field(field(document, "components")!, "schemas")!) == ["Order"])
     /// ```
     public fn openApiDocument(_ options: OpenApiOptions = OpenApiOptions()) throws(RouteError) -> JsonValue {
-        return OpenApi.document(of: try routes().endpoints, options)
+        return try OpenApi.document(of: try routes().endpoints, options)
     }
 
     /// The endpoint of the pattern that answers GET with its OpenAPI
     /// document: YAML if the pattern ends in ".yaml" or ".yml", else JSON.
-    /// It is left out of the document. ASP.NET Core's `MapOpenApi`.
+    /// It is left out of the document. ASP.NET Core's `MapOpenApi`. Where
+    /// two endpoints are one operation of the document, it answers a problem
+    /// of status 500 that names them.
     ///
     /// ```sable
     /// let app = WebApplication()
@@ -252,7 +271,14 @@ extension WebApplication {
         // The router of the request, not the application, whose endpoints
         // would then hold it.
         return get(pattern) { (context: RequestContext) in
-            let document = OpenApi.document(of: context.item("Sable.Web.Router", as: Router.self)!.endpoints, options)
+            var document = JsonValue.Null
+            do {
+                document = try OpenApi.document(of: context.item("Sable.Web.Router", as: Router.self)!.endpoints, options)
+            } catch {
+                // The endpoints it names are ones the document would have.
+                return try ProblemDetails.of(.internalServerError, detail: error.description()).response(in: context)
+            }
+
             if yaml {
                 return HttpResponse(.ok, body: HttpBody(text: try Yaml.print(OpenApi.yaml(document)), contentType: "application/yaml"))
             }
@@ -263,17 +289,23 @@ extension WebApplication {
 }
 
 extension OpenApi {
-    /// The JSON as YAML: a number that is an integer written as one.
+    /// The JSON as YAML: a number that is an integer written as one, and
+    /// one no F64 is with all its digits, as JSON's numbers are YAML's too.
     static fn yaml(_ value: JsonValue) -> YamlNode {
         return match value {
             case .Null            => .null()
             case .Bool(let value) => .bool(value)
-            case .Number(let value) => {
-                if value == value.rounded() && value < 9007199254740992.0 && value > -9007199254740992.0 {
-                    return .int(Int(value))
+            case .Number(let number) => {
+                if let whole = asInteger(value, as: Int.self) {
+                    return .int(whole)
                 }
 
-                return .float(value)
+                return .float(number)
+            }
+            case .BigNumber(let digits) => {
+                let node = YamlNode.int(0)
+                node.value = digits
+                return node
             }
             case .Text(let value) => .string(value)
             case .Array(let items) => {
@@ -292,7 +324,6 @@ extension OpenApi {
 
                 return .mapping(entries)
             }
-            default => .null()
         }
     }
 }

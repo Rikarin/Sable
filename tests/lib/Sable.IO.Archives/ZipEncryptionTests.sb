@@ -200,6 +200,46 @@ fn encryptedEntriesAreCopiedAsTheyAre() throws {
     expect((try copied.read(copied.entries[0], password: "sable")) == text)
 }
 
+/// ZipCrypto's check of the password is the time's where the sizes follow
+/// the bytes, and the CRC's where they do not: a copy is one or the other as
+/// what it is a copy of was, so its password is still the right one, and a
+/// copy of the copy's too.
+@test(arguments: [(sevenZipZipCrypto, "a.txt", false), (sevenZipZipCryptoStreamed, "stdin.txt", true)])
+fn zipCryptoIsCopiedWithItsCheck(_ written: (String, String, Bool)) throws {
+    let (archiveHex, name, isLate) = written
+    let temp = try Temp.directory()
+    let path = temp.path.appending("crypto.zip")
+    try File.writeBytes(path, hex(archiveHex))
+    for i in 0..<2 {
+        // What follows the copy is found where the archive says.
+        try Zip.update(path) { $0.set("added \(i)", [U8(i)]) }
+        let copied = try ZipArchive.open(path)
+        let entry = copied.entry(named: name)!
+        expect(entry.encryption == .ZipCrypto)
+        // The flags of the first header: an entry changed keeps its place.
+        expect(((try File.readBytes(path))[6] & 8) == (isLate ? 8 : 0))
+        expect((try copied.read(entry, password: "sable")) == text)
+        expectThrows(saying: "'\(name)' may not be used so") { _ = try copied.read(entry, password: "Sable") }
+        for k in 0...i {
+            expect((try copied.read(copied.entry(named: "added \(k)")!)) == [U8(k)])
+        }
+    }
+}
+
+/// 7-Zip, which reads an archive from its start as well, finds nothing wrong
+/// with the copy.
+@test(tags: ["slow"], timeout: .minutes(2))
+fn sevenZipReadsACopyOfZipCrypto() async throws {
+    let there = await has7z()
+    try skip(if: !there, "there is no 7z command")
+    let temp = try Temp.directory()
+    let path = temp.path.appending("crypto.zip")
+    try File.writeBytes(path, hex(sevenZipZipCryptoStreamed))
+    try Zip.update(path) { $0.set("added", [1]) }
+    let listed = await run("7z", ["t", "-psable", "crypto.zip"], in: temp.path)
+    expect((listed ?? "").contains("Everything is Ok"))
+}
+
 @test
 fn damageIsFound() throws {
     var bytes = hex(sevenZipAes256)

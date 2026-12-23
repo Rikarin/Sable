@@ -111,10 +111,14 @@ fn aFixDoesNotMakeDiagnosticsUnequal() {
 }
 
 /// An attribute's arguments are split at its own commas, not those in a
-/// string or in parentheses.
+/// string, a character or parentheses.
 @test
 fn argumentsAreSplitAtTheirOwnCommasOnly() {
     expect(SymbolAttribute("extern", "(\"c\", \"a, b\", (1, 2))").arguments == ["\"c\"", "\"a, b\"", "(1, 2)"])
+    expect(SymbolAttribute("split", "(',', 1)").arguments == ["','", "1"])
+    expect(SymbolAttribute("split", "('(', 1)").arguments == ["'('", "1"])
+    expect(SymbolAttribute("split", "('\\'', '\"', 1)").arguments == ["'\\''", "'\"'", "1"])
+    expect(SymbolAttribute("split", "(\"it's\", 1)").arguments == ["\"it's\"", "1"])
 }
 
 /// The text has a line for each declaration the bytes hold: the bytes
@@ -144,4 +148,38 @@ fn aBoundNodeFromAnotherFileIsPlacedInThatFilesBytes() {
     ])
     let dump = BoundDump.of(compilation.getSemanticModel(trees[1]))
     expect(dump.contains(" Literal 35..40 : Int integer 12345\n"), dump)
+}
+
+/// A member of a class that must give Self (#1391, S3027): its result
+/// written so, or the class made 'final'; only that where it cannot be.
+@test(arguments: [
+    ("static fn make() -> Self", "static fn make() -> C { return C() }", "static fn make() -> Self { return C() }"),
+    ("fn all() -> Self[]", "fn all() -> C[] { return [self] }", "fn all() -> Self[] { return [self] }"),
+    ("var twin: Self? { get }", "var twin: C? => self", "var twin: Self? => self"),
+    ("operator + (a: Self, b: Self) -> Self", "operator + (a: C, b: C) -> C { return a }", none),
+])
+fn aMemberThatMustGiveSelfHasFixes(_ requirement: String, _ member: String, _ asSelf: String?) {
+    let head = "module M\nprotocol P { \(requirement) }\n"
+    let source = head + "class C: P { \(member) }\n"
+    let (compilation, trees) = compiledFiles([(path: "m.sb", text: source)])
+    var found: SableDiagnostic[] = []
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { $0 === trees[0] }) where diagnostic.id == "S3027" {
+        found.append(diagnostic)
+    }
+
+    require(found.count == 1)
+    var written: String[] = []
+    for fix in found[0].fixes {
+        expect(fix.changes.count == 1)
+        let at = fix.changes[0].span
+        let before = TextSpan(from: 0, to: at.start).of(source)
+        written.append(before + fix.changes[0].newText + TextSpan(from: at.end, to: source.utf8Count).of(source))
+    }
+
+    var expected = [head + "final class C: P { \(member) }\n"]
+    if let result = asSelf {
+        expected.insert(head + "class C: P { \(result) }\n", at: 0)
+    }
+
+    expect(written == expected)
 }

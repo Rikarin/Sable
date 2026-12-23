@@ -1,0 +1,164 @@
+module Main
+
+// 'sable workspace <init|add|remove>' (#1206, docs/05 §5.2.3): makes a
+// 'workspace.sb', and edits its 'members' as 'sable add' edits a package's
+// dependencies (SableManifestEditor): the element alone, so that comments
+// and layout stay; a list that is computed is not edited, and is said.
+
+import Compiler.CodeGen
+import Sable.CommandLine
+import Sable.IO
+
+struct WorkspaceCommand {
+    static fn run(_ parsed: ParsedArguments) -> Int {
+        let action = parsed.subcommand ?? ""
+        let path = parsed.value("path") ?? ""
+        return PackageCommand.guard {
+            if action == "init" {
+                try WorkspaceCommand.initialise(".")
+            } else if action == "add" {
+                try WorkspaceCommand.add(path)
+            } else {
+                try WorkspaceCommand.remove(path)
+            }
+
+            return 0
+        }
+    }
+
+    /// A 'workspace.sb' in 'given': its member the package there, if one
+    /// is, else none yet.
+    static fn initialise(_ given: String) throws(PackageError) {
+        let directory = NativeBuild.fullPath(given)
+        let file = Path.join(directory, ManifestFiles.workspaceFile)
+        if ManifestFiles.has(directory, ManifestFiles.workspaceFile) {
+            throw PackageError("'\(file)' exists already; 'sable workspace add <path>' adds a member to it")
+        }
+
+        let hasPackage = ManifestFiles.has(directory, ManifestFiles.packageFile)
+        if hasPackage, let above = try Workspace.enclosing(directory) {
+            throw PackageError("the package here is a member of the workspace at \(above), and a member cannot be a workspace itself")
+        }
+
+        try Scaffold.writeText(file, "import Sable.Build\n\nlet workspace = Workspace {\n    members: [\(hasPackage ? "\".\"" : "")],\n}\n")
+        GlobalOptions.status("     Created workspace in \(directory)\(hasPackage ? ", the package here its member" : "")")
+    }
+
+    /// The root of the workspace a command is run in: the nearest directory
+    /// from here up with a 'workspace.sb'.
+    static fn root() throws(PackageError) -> String {
+        let here = NativeBuild.fullPath(".")
+        if ManifestFiles.has(here, ManifestFiles.workspaceFile) {
+            return here
+        }
+
+        if let above = Workspace.workspacesAbove(here).first {
+            return above
+        }
+
+        throw PackageError("there is no \(ManifestFiles.workspaceFile) in '\(here)' or above it; 'sable workspace init' makes one")
+    }
+
+    /// What 'members' says of the package in 'directory'; one on another
+    /// drive has no path from the root.
+    static fn written(_ directory: String, _ root: String) throws(PackageError) -> String {
+        let member = Workspace.relativePath(directory, root)
+        if FilePath(member).isAbsolute {
+            throw PackageError("'\(directory)' is on another drive than the workspace at \(root), which writes its members by their paths from there")
+        }
+
+        return member
+    }
+
+    /// Whether an entry of 'members' names the directory, in whatever case
+    /// where the file system takes one for the other.
+    static fn takes(_ root: String, _ entry: String, _ directory: String) -> Bool =>
+        Workspace.expand(root, entry).contains(where: { LocalPackage.asListed(root, $0) == directory })
+
+    /// Makes the package in 'given' a member of the workspace here, unless
+    /// it is one, by a pattern too.
+    static fn add(_ given: String) throws(PackageError) {
+        let root = try WorkspaceCommand.root()
+        let directory = LocalPackage.asListed(root, NativeBuild.fullPath(given))
+        let file = Path.join(root, ManifestFiles.workspaceFile)
+        if !ManifestFiles.has(directory, ManifestFiles.packageFile) {
+            throw PackageError("there is no \(ManifestFiles.packageFile) in '\(given)'\(Directory.exists(directory) ? "; 'sable init' makes a package there" : "; 'sable new' makes a package")")
+        }
+
+        if directory != root && ManifestFiles.has(directory, ManifestFiles.workspaceFile) {
+            throw PackageError("'\(given)' has a \(ManifestFiles.workspaceFile), and a member cannot be a workspace itself")
+        }
+
+        let spec = try ManifestFiles.loadWorkspace(root)
+        let member = try WorkspaceCommand.written(directory, root)
+        if Workspace.isExcluded(root, spec, directory) {
+            throw PackageError("the 'exclude' of \(file) takes '\(member)' out; take it off that list to make it a member")
+        }
+
+        if spec.members.contains(where: { WorkspaceCommand.takes(root, $0, directory) }) {
+            GlobalOptions.status("     Already a member of the workspace at \(root): `\(member)`")
+            return
+        }
+
+        if member.contains("*") {
+            throw PackageError("'\(member)' has a '*' in its name, which 'members' reads as a pattern")
+        }
+
+        // Its name is the workspace's to give once.
+        if let made = try? ManifestFiles.load(directory), let name = made.pkg?.name, let whole = try? Workspace.load(root, listing: true), let same = whole.members.first(where: { $0.name == name && $0.directory != directory }) {
+            throw PackageError("the workspace has a member called '\(name)' already, in '\(same.directory)'")
+        }
+
+        let original = Library.source(file)
+        try WorkspaceCommand.save(root, original, try SableManifestEditor.addWorkspaceMember(original, file, member), directory, isMember: true)
+        GlobalOptions.status("      Adding `\(member)` as a member of the workspace at \(root)")
+    }
+
+    /// Takes the package in 'given' out of the workspace here; its files
+    /// stay, and may be gone already.
+    static fn remove(_ given: String) throws(PackageError) {
+        let root = try WorkspaceCommand.root()
+        let directory = LocalPackage.asListed(root, NativeBuild.fullPath(given))
+        let file = Path.join(root, ManifestFiles.workspaceFile)
+        let spec = try ManifestFiles.loadWorkspace(root)
+        let member = Workspace.relativePath(directory, root)
+        if directory == root && ManifestFiles.has(root, ManifestFiles.packageFile) {
+            throw PackageError("the package beside \(ManifestFiles.workspaceFile) is always the workspace's")
+        }
+
+        // A pattern stands for others too.
+        for pattern in spec.members where pattern.contains("*") {
+            if !Workspace.isExcluded(root, spec, directory) && WorkspaceCommand.takes(root, pattern, directory) {
+                throw PackageError("'\(member)' is a member by the pattern \(SableManifestEditor.quote(pattern)) of \(file); add \(SableManifestEditor.quote(member)) to its 'exclude' by hand")
+            }
+        }
+
+        let names = spec.members.filter { !$0.contains("*") && WorkspaceCommand.takes(root, $0, directory) }
+        if names.isEmpty {
+            throw PackageError("'\(member)' is no member of the workspace at \(root)")
+        }
+
+        let original = Library.source(file)
+        try WorkspaceCommand.save(root, original, try SableManifestEditor.removeWorkspaceMembers(original, file, names), directory, isMember: false)
+        GlobalOptions.status("    Removing `\(member)` from the workspace at \(root); its files stay")
+    }
+
+    /// Writes an edited 'workspace.sb', and puts the original back where it
+    /// does not say what the command meant it to.
+    static fn save(_ root: String, _ original: String, _ edited: String, _ directory: String, isMember: Bool) throws(PackageError) {
+        let file = Path.join(root, ManifestFiles.workspaceFile)
+        try Scaffold.writeText(file, edited)
+        do {
+            let spec = try ManifestFiles.loadWorkspace(root)
+            let left = isMember
+                ? Workspace.memberDirectories(root, spec).contains(directory)
+                : !spec.members.contains(where: { WorkspaceCommand.takes(root, $0, directory) })
+            if !left {
+                throw PackageError("\(file) could not be edited so that it says that; it is as it was")
+            }
+        } catch {
+            try Scaffold.writeText(file, original)
+            throw error
+        }
+    }
+}

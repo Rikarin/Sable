@@ -1,0 +1,82 @@
+module GlobalAddressTests
+
+// Requests that go only to global addresses (HttpRequest.onlyGlobalAddresses
+// of Sable.Net.Http): tested with '@test' against servers on loopback, run
+// with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+
+fn guarded(_ url: String) throws -> HttpRequest {
+    var request = HttpRequest(.get, try Url.parse(url))
+    request.onlyGlobalAddresses = true
+    return request
+}
+
+/// What the request is refused for; none where it is not, for that.
+fn refusal(_ client: HttpClient, _ request: HttpRequest) async -> String? {
+    do {
+        _ = try await client.send(request)
+        return none
+    } catch {
+        if case .AddressRefused(let why) = error {
+            return why
+        }
+
+        return none
+    }
+}
+
+@test(arguments: [
+    "http://127.0.0.1:9/", "https://127.0.0.1:9/", "http://[::1]:9/", "http://[::ffff:10.0.0.1]:9/", "http://169.254.169.254/latest/meta-data",
+    "http://192.168.1.1/", "http://0.0.0.0:9/", "http://2130706433/", "http://localhost:9/",
+])
+fn addressesThatAreNotGlobalAreRefused(_ url: String) async throws {
+    let request = try guarded(url)
+    let connections = directHandler()
+    expect(await refusal(HttpClient(connections), request) == "\(request.url.hostname) has no address that is global")
+}
+
+// A connection kept from a request that may go anywhere is not used by one
+// that may not.
+@test
+fn aConnectionKeptIsNotAWayAround() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, connections: 1, log: log) { _ in Reply(.ok, text: "inside") }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    let url = "http://127.0.0.1:\(listener.port)/"
+    expect(try await client.getText(url) == "inside")
+    expect(connections.idleConnectionCount == 1)
+    expect(await refusal(client, try guarded(url)) == "127.0.0.1 has no address that is global")
+    expect(connections.idleConnectionCount == 1)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+    expect(log.requests.count == 1)
+}
+
+@test
+fn neitherIsAProxyNorAnAddressInTheHostsPlace() async throws {
+    let request = try guarded("http://example.com/")
+    let proxied = directHandler { $0.proxy = HttpProxy(try! Url.parse("http://127.0.0.1:9")) }
+    expect(await refusal(HttpClient(proxied), request) == "example.com is reached through a proxy, which asks for its address itself")
+    let elsewhere = directHandler { $0.connectTo = SocketAddress(.v4Loopback, port: 9) }
+    expect(await refusal(HttpClient(elsewhere), request) == "example.com has no address that is global")
+}
+
+@test
+fn http3IsNotSpokenForOne() async throws {
+    var request = try guarded("https://127.0.0.1:9/")
+    request.version = .Http3
+    request.versionPolicy = .Exact
+    let client = HttpClient(directHandler())
+    await expectThrows(saying: "\(HttpError.VersionUnavailable(.Http3))") { _ = try await client.send(request) }
+}

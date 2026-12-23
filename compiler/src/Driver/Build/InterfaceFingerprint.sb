@@ -129,8 +129,25 @@ struct ExtensionPrint {
 /// conformed, and where an array or an optional is, it is every extension.
 /// A program that conforms nothing by extension has none, however many
 /// members it adds.
+///
+/// Nor does a unit have one of a type it cannot see (#1413): 'seen' is the
+/// names of the types that it, the units it depends on and the standard
+/// library declare, or none for every type. A library is so one entry of
+/// the cache however the program conforms types of its own ('@derive').
 struct ConformingExtensions {
-    static fn shapes(_ prints: ExtensionPrint[], _ types: DeclaredTypes) -> String[] {
+    static fn shapes(_ all: ExtensionPrint[], _ types: DeclaredTypes, seen: Set<String>? = none) -> String[] {
+        let prints = all.filter({ print in
+            guard let names = seen else {
+                return true
+            }
+
+            return !types.knows(print.name) || names.contains(print.name)
+        })
+
+        return ConformingExtensions.shapes(of: prints, types)
+    }
+
+    static fn shapes(of prints: ExtensionPrint[], _ types: DeclaredTypes) -> String[] {
         var conformed = Set<String>()
         var all = false
         var classes = false
@@ -302,6 +319,44 @@ struct InterfaceFingerprint {
         return ' '
     }
 
+    /// The names a text may declare a type by: each word after one that
+    /// starts a type's declaration, in a comment too. The standard library's
+    /// are found so, without parsing a file of it (#182).
+    static fn addTypeWords(_ text: String, to names: inout Set<String>) {
+        let bytes = text.utf8Bytes()
+        var declares = false
+        var at = 0
+        while at < bytes.count {
+            if !InterfaceFingerprint.isWordByte(bytes[at]) {
+                at += 1
+                continue
+            }
+
+            let start = at
+            while at < bytes.count && InterfaceFingerprint.isWordByte(bytes[at]) {
+                at += 1
+            }
+
+            if declares {
+                names.insert(.fromUtf8Lossy(bytes[start..<at]))
+                declares = false
+                continue
+            }
+
+            // The shortest is 'enum', the longest 'typealias'.
+            if at - start >= 4 && at - start <= 9 {
+                declares = InterfaceFingerprint.typeStarters.contains(.fromUtf8Lossy(bytes[start..<at]))
+            }
+        }
+    }
+
+    static let typeStarters: Set<String> = Set(["struct", "class", "union", "enum", "actor", "protocol", "alias", "typealias", "associatedtype"])
+
+    /// A byte of an identifier: a letter, a digit, '_', or any past ASCII.
+    static fn isWordByte(_ byte: U8) -> Bool {
+        return byte >= 0x61 && byte <= 0x7A || byte >= 0x41 && byte <= 0x5A || byte >= 0x30 && byte <= 0x39 || byte == 0x5F || byte >= 0x80
+    }
+
     static fn typeNames(_ trees: SourceFile[]) -> DeclaredTypes {
         var types = DeclaredTypes()
         // Types are declared at the top of a file or inside other types:
@@ -322,37 +377,37 @@ struct InterfaceFingerprint {
 
                 if let s = StructDeclarationSyntax.cast(node) {
                     if s.typeParameters == none {
-                        types.concrete.insert(s.identifier.text)
+                        types.concrete.insert(s.identifier.name)
                     } else {
-                        types.generic.insert(s.identifier.text)
+                        types.generic.insert(s.identifier.name)
                     }
                 } else if let c = ClassDeclarationSyntax.cast(node) {
-                    types.classes.insert(c.identifier.text)
+                    types.classes.insert(c.identifier.name)
                     if c.typeParameters == none {
-                        types.concrete.insert(c.identifier.text)
+                        types.concrete.insert(c.identifier.name)
                     } else {
-                        types.generic.insert(c.identifier.text)
+                        types.generic.insert(c.identifier.name)
                     }
                 } else if let u = UnionDeclarationSyntax.cast(node) {
                     if u.typeParameters == none {
-                        types.concrete.insert(u.identifier.text)
+                        types.concrete.insert(u.identifier.name)
                     } else {
-                        types.generic.insert(u.identifier.text)
+                        types.generic.insert(u.identifier.name)
                     }
                 } else if let a = ActorDeclarationSyntax.cast(node) {
                     if a.typeParameters == none {
-                        types.concrete.insert(a.identifier.text)
+                        types.concrete.insert(a.identifier.name)
                     } else {
-                        types.generic.insert(a.identifier.text)
+                        types.generic.insert(a.identifier.name)
                     }
                 } else if let e = EnumDeclarationSyntax.cast(node) {
-                    types.concrete.insert(e.identifier.text)
+                    types.concrete.insert(e.identifier.name)
                 } else if let p = ProtocolDeclarationSyntax.cast(node) {
-                    types.abstracted.insert(p.identifier.text)
+                    types.abstracted.insert(p.identifier.name)
                 } else if let aliased = AliasDeclarationSyntax.cast(node) {
-                    types.abstracted.insert(aliased.identifier.text)
+                    types.abstracted.insert(aliased.identifier.name)
                 } else if let associated = AssociatedTypeDeclarationSyntax.cast(node) {
-                    types.abstracted.insert(associated.identifier.text)
+                    types.abstracted.insert(associated.identifier.name)
                 }
             }
         }
@@ -500,7 +555,7 @@ struct InterfaceFingerprint {
     }
 
     /// Whether a token can be a name: an identifier, or a keyword, which
-    /// names a declaration too ('struct get', 'fn region').
+    /// names a declaration too ('struct get', a method 'region').
     static fn isName(_ token: SyntaxToken) -> Bool => token.kind == SableKind.IdentifierToken.raw || SyntaxFacts.isKeyword(token.kind as SableKind)
 
     static fn lastName(_ extended: ExtensionDeclarationSyntax) -> String? {
@@ -510,7 +565,7 @@ struct InterfaceFingerprint {
 
         var last: String? = none
         for token in extended.type.node.descendantTokens() {
-            last = InterfaceFingerprint.isName(token) ? token.text : last
+            last = InterfaceFingerprint.isName(token) ? token.name : last
         }
 
         return last
@@ -635,7 +690,7 @@ struct InterfaceFingerprint {
         var identifiers = Set<String>()
         for token in tree.root.descendantTokens() {
             if InterfaceFingerprint.isName(token) {
-                identifiers.insert(token.text)
+                identifiers.insert(token.name)
             }
         }
 
@@ -664,7 +719,7 @@ struct InterfaceFingerprint {
             return none
         }
 
-        return last.text
+        return last.name
     }
 
     /// The names a unit writes that lowers the code of a member of a type
@@ -678,7 +733,7 @@ struct InterfaceFingerprint {
     static fn memberNames(_ member: SyntaxNode, _ owner: String?) -> String[] {
         let everyone = [DeclarationPrint.everyone]
         if let f = FunctionDeclarationSyntax.cast(member) {
-            return f.dotToken == none && InterfaceFingerprint.isName(f.identifier) ? [f.identifier.text] : everyone
+            return f.dotToken == none && InterfaceFingerprint.isName(f.identifier) ? [f.identifier.name] : everyone
         }
 
         guard let type = owner else {
@@ -700,10 +755,10 @@ struct InterfaceFingerprint {
             // which writes its name, or by the entry's, which takes every
             // place: its type's name is not needed.
             if FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw) {
-                return [binding.identifier.text]
+                return [binding.identifier.name]
             }
 
-            return [binding.identifier.text, type]
+            return [binding.identifier.name, type]
         }
 
         let nested = InterfaceFingerprint.declaredName(member)
@@ -727,12 +782,12 @@ struct InterfaceFingerprint {
                 return none
             }
 
-            return f.identifier.text
+            return f.identifier.name
         }
 
         if let field = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(field.declarator.pattern.node),
             InterfaceFingerprint.isName(binding.identifier), !InterfaceFingerprint.anyToken(member, none, SableKind.OpenBraceToken.raw) {
-            return binding.identifier.text
+            return binding.identifier.name
         }
 
         return none
@@ -742,15 +797,15 @@ struct InterfaceFingerprint {
     /// 'everyone'.
     static fn calledName(_ member: SyntaxNode) -> String {
         if let f = FunctionDeclarationSyntax.cast(member) {
-            return InterfaceFingerprint.isName(f.identifier) ? f.identifier.text : ""
+            return InterfaceFingerprint.isName(f.identifier) ? f.identifier.name : ""
         }
 
         if let field = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(field.declarator.pattern.node), InterfaceFingerprint.isName(binding.identifier) {
-            return binding.identifier.text
+            return binding.identifier.name
         }
 
         if let constant = ConstDeclarationSyntax.cast(member), InterfaceFingerprint.isName(constant.identifier) {
-            return constant.identifier.text
+            return constant.identifier.name
         }
 
         if ImportDeclarationSyntax.cast(member) != none || ModuleDeclarationSyntax.cast(member) != none {
@@ -776,35 +831,35 @@ struct InterfaceFingerprint {
     static fn declaredName(_ member: SyntaxNode) -> String {
         // 'fn Type.method' adds to a type, as an extension does.
         if let f = FunctionDeclarationSyntax.cast(member) {
-            return f.dotToken == none && InterfaceFingerprint.isName(f.identifier) ? f.identifier.text : DeclarationPrint.everyone
+            return f.dotToken == none && InterfaceFingerprint.isName(f.identifier) ? f.identifier.name : DeclarationPrint.everyone
         }
 
         if let s = StructDeclarationSyntax.cast(member) {
-            return s.identifier.text
+            return s.identifier.name
         }
 
         if let c = ClassDeclarationSyntax.cast(member) {
-            return c.identifier.text
+            return c.identifier.name
         }
 
         if let u = UnionDeclarationSyntax.cast(member) {
-            return u.identifier.text
+            return u.identifier.name
         }
 
         if let e = EnumDeclarationSyntax.cast(member) {
-            return e.identifier.text
+            return e.identifier.name
         }
 
         if let a = ActorDeclarationSyntax.cast(member) {
-            return a.identifier.text
+            return a.identifier.name
         }
 
         if let p = ProtocolDeclarationSyntax.cast(member) {
-            return p.identifier.text
+            return p.identifier.name
         }
 
         if let aliased = AliasDeclarationSyntax.cast(member) {
-            return aliased.identifier.text
+            return aliased.identifier.name
         }
 
         return DeclarationPrint.everyone
@@ -1076,7 +1131,7 @@ final class FingerprintWriter {
 
     fn token(_ token: SyntaxToken, _ positional: Bool) {
         if InterfaceFingerprint.isName(token) {
-            mentions.insert(token.text)
+            mentions.insert(token.name)
         }
 
         // 'var p: Int => 1' has the braces and the 'get' of '{ get => 1 }',
@@ -1148,7 +1203,7 @@ final class FingerprintWriter {
                 found = d.body.node
             }
         } else if let o = OperatorDeclarationSyntax.cast(node) {
-            if o.typeParameters == none && o.attributes.isEmpty {
+            if o.typeParameters == none && o.attributes.isEmpty && !FingerprintWriter.hasModifier(o.modifiers, SableKind.ConstKeyword.raw) {
                 found = o.body?.node ?? o.expressionBody?.node
             }
         } else if let a = AccessorSyntax.cast(node) {
@@ -1165,6 +1220,22 @@ final class FingerprintWriter {
         // Nothing in the signature that makes it generic or a reference
         // ('T&'; an '&' that is something else only errs on the safe side).
         if InterfaceFingerprint.anyToken(node, body, SableKind.SomeKeyword.raw, SableKind.AmpersandToken.raw) {
+            return none
+        }
+
+        // Nor a result of Self, which in a class that is not 'final' each unit
+        // with a subclass of it compiles the body for.
+        var signature = node
+        if accessor, let list = InterfaceFingerprint.parentOf(node), let property = InterfaceFingerprint.parentOf(list) {
+            // A 'const var's getter runs as a 'const fn' does.
+            if let declared = FieldDeclarationSyntax.cast(property), FingerprintWriter.hasModifier(declared.modifiers, SableKind.ConstKeyword.raw) {
+                return none
+            }
+
+            signature = property
+        }
+
+        if let written = FingerprintWriter.resultOf(signature), InterfaceFingerprint.anyToken(written, none, SableKind.CapitalSelfKeyword.raw) {
             return none
         }
 
@@ -1228,6 +1299,20 @@ final class FingerprintWriter {
         return none
     }
 
+    /// Where a method's or a subscript's result, or a property's type, is
+    /// written.
+    static fn resultOf(_ node: SyntaxNode) -> SyntaxNode? {
+        if let function = FunctionDeclarationSyntax.cast(node) {
+            return function.returnClause?.node
+        }
+
+        if let indexer = SubscriptDeclarationSyntax.cast(node) {
+            return indexer.returnClause.node
+        }
+
+        return FieldDeclarationSyntax.cast(node)?.declarator.typeAnnotation?.node
+    }
+
     static fn collect(_ node: SyntaxNode, _ tokens: inout SyntaxToken[]) {
         for child in InterfaceFingerprint.children(node) {
             if let token = child.token {
@@ -1288,6 +1373,6 @@ final class FingerprintWriter {
         }
 
         let last = tokens[tokens.count - 1]
-        return InterfaceFingerprint.isName(last) && concreteTypes.contains(last.text)
+        return InterfaceFingerprint.isName(last) && concreteTypes.contains(last.name)
     }
 }

@@ -72,12 +72,12 @@ struct PathDataReader {
                 case 0x48 => {
                     guard let x = number() else { return failed(path) }
                     let current = path.currentPoint ?? PointF.zero
-                    path.lineTo(PointF(x: x + origin.x, y: current.y))
+                    path.lineTo(PointF(x: finite(x + origin.x), y: current.y))
                 }
                 case 0x56 => {
                     guard let y = number() else { return failed(path) }
                     let current = path.currentPoint ?? PointF.zero
-                    path.lineTo(PointF(x: current.x, y: y + origin.y))
+                    path.lineTo(PointF(x: current.x, y: finite(y + origin.y)))
                 }
                 case 0x43 => {
                     guard let c1 = point(origin), let c2 = point(origin), let e = point(origin) else { return failed(path) }
@@ -102,7 +102,7 @@ struct PathDataReader {
                 }
                 case 0x41 => {
                     guard let rx = number(), let ry = number(), let angle = number(), let large = flag(), let sweep = flag(), let e = point(origin) else { return failed(path) }
-                    path.svgArc(rx, ry, angle * F32.pi / 180, large, sweep, e)
+                    path.svgArc(rx, ry, angle.truncatingRemainder(dividingBy: 360) * F32.pi / 180, large, sweep, e)
                 }
                 case 0x5A => path.close()
                 case _    => return failed(path)
@@ -124,7 +124,7 @@ struct PathDataReader {
     /// the current point.
     fn reflected(_ path: Path2D, _ control: PointF, _ follows: Bool) -> PointF {
         let current = path.currentPoint ?? PointF.zero
-        return follows ? PointF(x: 2 * current.x - control.x, y: 2 * current.y - control.y) : current
+        return follows ? PointF(x: finite(2 * current.x - control.x), y: finite(2 * current.y - control.y)) : current
     }
 
     fn isCommand(_ b: U8) -> Bool {
@@ -142,7 +142,7 @@ struct PathDataReader {
 
     mutating fn point(_ origin: PointF) -> PointF? {
         guard let x = number(), let y = number() else { return none }
-        return PointF(x: x + origin.x, y: y + origin.y)
+        return PointF(x: finite(x + origin.x), y: finite(y + origin.y))
     }
 
     /// An arc's flag, which may stand against the next number.
@@ -157,7 +157,9 @@ struct PathDataReader {
     }
 
     /// A number: a sign, digits with a point among or before them, and an
-    /// exponent.
+    /// exponent. One past `F32`'s range is the greatest finite number of its
+    /// sign, as CSS has it (Values and Units 4, §5.1: clamped to what is
+    /// supported), here for every number an SVG, a path or a colour has.
     mutating fn number() -> F32? {
         skipSpace()
         let begin = at
@@ -169,8 +171,16 @@ struct PathDataReader {
         }
 
         var digits = 0
+        // The power of ten the value is to have: digits past the 300th, which
+        // F64 could not take, only count, as an exponent may undo them.
+        var power = 0
         while at < bytes.count && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
-            value = value * 10 + F64(bytes[at] - 0x30)
+            if value < 1e300 {
+                value = value * 10 + F64(bytes[at] - 0x30)
+            } else {
+                power += 1
+            }
+
             at += 1
             digits += 1
         }
@@ -201,18 +211,33 @@ struct PathDataReader {
 
             var exponent = 0
             var seen = false
-            while e < bytes.count && bytes[e] >= 0x30 && bytes[e] <= 0x39 && exponent < 400 {
-                exponent = exponent * 10 + Int(bytes[e] - 0x30)
+            while e < bytes.count && bytes[e] >= 0x30 && bytes[e] <= 0x39 {
+                // Every digit is read; past 2^40, more change nothing.
+                if exponent < 1 << 40 {
+                    exponent = exponent * 10 + Int(bytes[e] - 0x30)
+                }
+
                 e += 1
                 seen = true
             }
 
             if seen {
                 at = e
-                value *= F64.pow(10, F64(down ? -exponent : exponent))
+                power += down ? -exponent : exponent
             }
         }
 
+        if power < -300 {
+            // In two steps, as 10^-324 is 0 and the value may be 10^300.
+            value *= 1e-300
+            power += 300
+        }
+
+        if value != 0 && power != 0 {
+            value *= F64.pow(10, F64(power))
+        }
+
+        value = value.minimum(F64(F32.greatestFiniteMagnitude))
         return F32(negative ? -value : value)
     }
 }
@@ -283,9 +308,9 @@ extension Path2D {
             let p3 = at(next)
             let d3 = at(next + F64.pi / 2)
             cubicTo(
-                PointF(x: F32(centerX + p0.0 + arm * d0.0), y: F32(centerY + p0.1 + arm * d0.1)),
-                PointF(x: F32(centerX + p3.0 - arm * d3.0), y: F32(centerY + p3.1 - arm * d3.1)),
-                PointF(x: F32(centerX + p3.0), y: F32(centerY + p3.1)))
+                PointF(x: finite(F32(centerX + p0.0 + arm * d0.0)), y: finite(F32(centerY + p0.1 + arm * d0.1))),
+                PointF(x: finite(F32(centerX + p3.0 - arm * d3.0)), y: finite(F32(centerY + p3.1 - arm * d3.1))),
+                PointF(x: finite(F32(centerX + p3.0)), y: finite(F32(centerY + p3.1))))
             angle = next
             p0 = p3
         }

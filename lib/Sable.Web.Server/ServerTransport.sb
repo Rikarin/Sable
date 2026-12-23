@@ -74,13 +74,20 @@ final class ServerTransport: AsyncReader, AsyncWriter {
     let raw: RawStream
     let tls: TlsStream<RawStream>?
 
+    /// What the time a write waits is told to, and the rate the client must
+    /// take it at.
+    let timer: ConnectionTimer
+    var writeRate: Int?
+
     // The bytes given back and not yet read again: pending[pendingAt...].
     var pending: U8[] = []
     var pendingAt: Int = 0
 
-    init(_ raw: RawStream, _ tls: TlsStream<RawStream>?) {
+    init(_ raw: RawStream, _ tls: TlsStream<RawStream>?, _ timer: ConnectionTimer, writeRate: Int?) {
         self.raw = raw
         self.tls = tls
+        self.timer = timer
+        self.writeRate = writeRate
     }
 
     /// The TCP connection under it, if nothing is between: what a file's
@@ -141,11 +148,50 @@ final class ServerTransport: AsyncReader, AsyncWriter {
     }
 
     fn write(_ bytes: U8[:]) async throws(IoError) {
-        if let secure = tls {
-            try await secure.write(bytes)
-        } else {
-            try await raw.write(bytes)
+        if bytes.isEmpty {
+            return
         }
+
+        timer.sendWaits(0, bytes.count, rate: writeRate)
+        do {
+            if let secure = tls {
+                try await secure.write(bytes)
+            } else {
+                try await raw.write(bytes)
+            }
+        } catch {
+            timer.sendDone(0)
+            throw error
+        }
+
+        timer.sendDone(0)
+    }
+
+    /// So many of the file's bytes from the offset sent by the system over
+    /// the TCP connection, 64 KiB at a time, so that a client that stops
+    /// taking them is found as soon as one of any other body: how many were,
+    /// fewer at the file's end.
+    fn sendFile(_ file: FileHandle, over tcp: TcpStream, offset: Int, count: Int) async throws(IoError) -> Int {
+        var sent = 0
+        while sent < count {
+            let step = count - sent < 65536 ? count - sent : 65536
+            var got = 0
+            timer.sendWaits(0, step, rate: writeRate)
+            do {
+                got = try await tcp.sendFile(file, offset: offset + sent, count: step)
+            } catch {
+                timer.sendDone(0)
+                throw error
+            }
+
+            timer.sendDone(0)
+            sent += got
+            if got < step {
+                break
+            }
+        }
+
+        return sent
     }
 
     fn close() {
@@ -231,6 +277,31 @@ final class BoundListener {
             certificates = given
         }
 
+        do {
+            return try .bind(endpoint, at: address, certificates)
+        } catch {
+            guard let other = endpoint.fallback(after: error) else {
+                throw error
+            }
+
+            return try .bind(endpoint, at: other, certificates)
+        }
+    }
+
+    /// What QUIC's bind failed with: the system's own error where the
+    /// machine has not the address' family, else that it is in use.
+    static fn failure(_ error: QuicError, at address: SocketAddress) -> IoError {
+        if case .Io(let cause) = error, ServerEndpoint.isWithoutFamily(cause) {
+            return cause
+        }
+
+        return .AddressInUse(address: "\(address) (UDP): \(error.description())")
+    }
+
+    /// TCP's listener at the address, and QUIC's where there are
+    /// certificates for it.
+    static fn bind(_ endpoint: ServerEndpoint, at address: SocketAddress, _ certificates: ServerCertificates?) throws(IoError) -> BoundListener {
+        let protocols = endpoint.protocols
         // HTTP/3 listens on the UDP port of TCP's. Where the system chooses
         // the port, one free for TCP may be another socket's for UDP, or
         // one the system keeps (Windows' excluded ranges, which ports given
@@ -253,7 +324,7 @@ final class BoundListener {
                             continue
                         }
 
-                        throw .AddressInUse(address: "\(at) (UDP): \(error.description())")
+                        throw failure(error, at: at)
                     }
                 }
             }
@@ -284,7 +355,7 @@ final class BoundListener {
                             continue
                         }
 
-                        throw .AddressInUse(address: "\(at) (UDP): \(error.description())")
+                        throw failure(error, at: at)
                     }
                 }
             }
@@ -299,7 +370,11 @@ final class BoundListener {
         tls.applicationProtocols = ["h3"]
         var options = QuicListenerOptions(tls: tls)
         options.backlog = endpoint.backlog
-        return try .bind(address, options: options)
+        if let given = endpoint.quic {
+            options.connection = given
+        }
+
+        return try .bind(address, dualStack: endpoint.dualStack, options: options)
     }
 
     /// Where it listens: for TCP, with the port the system chose; for

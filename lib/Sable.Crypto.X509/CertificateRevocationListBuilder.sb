@@ -1,0 +1,194 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Math
+import Sable.Serialize.Asn1
+import Sable.Time
+
+/// A revocation list to be made: what an authority says of the certificates
+/// it issued that hold no longer.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: key)
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Test")).issued(to: key.publicKey, by: root, signingKey: key)
+///
+/// var builder = CertificateRevocationListBuilder(number: 1)
+/// builder.revoke(certificate, reason: .KeyCompromise)
+/// let list = try! builder.issued(by: root, signingKey: key)
+/// assert(list.entry(for: certificate)!.reason == .KeyCompromise && list.isSigned(by: key.publicKey))
+///
+/// // The next has what the last had, and the next number.
+/// let next = try! CertificateRevocationListBuilder(after: list).issued(by: root, signingKey: key)
+/// assert("\(next.number!)" == "2" && next.revoked == list.revoked)
+/// ```
+public struct CertificateRevocationListBuilder {
+    /// The list's number, greater than that of the one before it; at most 20
+    /// bytes of it.
+    public var number: BigInt
+
+    /// When the list is made: now.
+    public var thisUpdate: UtcDateTime
+
+    /// By when there is to be another: a week from now. A list is not taken
+    /// after that.
+    public var nextUpdate: UtcDateTime
+
+    /// The certificates.
+    public var revoked: RevokedCertificate[] = []
+
+    /// Which certificates it is of, where it is not of all its issuer's.
+    public var issuingDistributionPoint: IssuingDistributionPoint? = none
+
+    /// Other extensions.
+    public var extensions: CertificateExtension[] = []
+
+    /// A list of no certificates yet.
+    public init(number: Int) {
+        self.number = BigInt(number)
+        thisUpdate = .fromUnix(UtcDateTime.now().secondsSinceEpoch)
+        nextUpdate = thisUpdate.adding(.days(7))
+    }
+
+    /// The list to follow another: of the same certificates and the same
+    /// point, with the number after its own. The other extensions it has are
+    /// not taken over.
+    public init(after list: CertificateRevocationList) {
+        self.init(number: 1)
+        if let last = list.number {
+            number = last + BigInt(1)
+        }
+
+        revoked = list.revoked
+        issuingDistributionPoint = list.issuingDistributionPoint
+    }
+
+    /// The certificate holds no longer, from the time on. One already in the
+    /// list has its entry replaced.
+    public mutating fn revoke(_ certificate: Certificate, reason: RevocationReason? = none, at time: UtcDateTime = UtcDateTime.now()) {
+        self.restore(certificate)
+        revoked.append(RevokedCertificate(serialNumber: certificate.serialNumber, date: .fromUnix(time.secondsSinceEpoch), reason: reason))
+    }
+
+    /// The certificate is taken out of the list, if it is there: one that
+    /// was on hold, or that has expired.
+    public mutating fn restore(_ certificate: Certificate) {
+        let serial = certificate.serialNumber.toArray()
+        revoked = revoked.filter { $0.serialNumber != serial }
+    }
+
+    /// The list, issued by an authority, whose own key is the one to sign
+    /// with.
+    public fn issued(by issuer: Certificate, signingKey: PrivateKey, algorithm given: SignatureAlgorithm? = none) throws(CertificateError) -> CertificateRevocationList {
+        if try issuer.publicKey() != signingKey.publicKey {
+            throw .Invalid(reason: "the key to sign with is not that of \(issuer.subject)")
+        }
+
+        if let usage = issuer.keyUsage {
+            if !usage.contains(.CrlSign) {
+                throw .NotForPurpose(reason: "the key of \(issuer.subject) is not for signing revocation lists")
+            }
+        }
+
+        try self.check()
+        let algorithm = try SignatureAlgorithm.chosen(given, for: signingKey)
+        let authority = issuer.subjectKeyIdentifier ?? CertificateBuilder.identifier(issuer.spki)
+        var signed: U8[] = []
+        do {
+            signed = try self.body(issuer.subject, authority, algorithm)
+        } catch {
+            throw .Invalid(reason: error.description())
+        }
+
+        return try .parse(der: try SignedDer.write(signed, algorithm, signingKey))
+    }
+
+    fn check() throws(CertificateError) {
+        if number < BigInt(0) || number.toBytes(.Big).count > 20 {
+            throw .Invalid(reason: "a revocation list's number is not negative, and of at most 20 bytes")
+        }
+
+        if nextUpdate.secondsSinceEpoch <= thisUpdate.secondsSinceEpoch {
+            throw .Invalid(reason: "a revocation list that is out of date as it is made")
+        }
+
+        for each in revoked {
+            if each.reason == .RemoveFromList {
+                throw .Invalid(reason: "a certificate that holds again is left out of a list that is not of changes alone")
+            }
+        }
+    }
+
+    fn body(_ issuer: DistinguishedName, _ authority: U8[:], _ algorithm: SignatureAlgorithm) throws(AsnError) -> U8[] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeInt(1)
+        try algorithm.write(writer)
+        try writer.writeEncoded(issuer.der)
+        try CertificateBuilder.writeTime(writer, thisUpdate)
+        try CertificateBuilder.writeTime(writer, nextUpdate)
+        if !revoked.isEmpty {
+            try writer.beginSequence()
+            for each in revoked {
+                try CertificateRevocationListBuilder.write(each, writer)
+            }
+
+            try writer.endSequence()
+        }
+
+        try writer.beginExplicit(.context(0))
+        try writer.beginSequence()
+        try CertificateBuilder.keyIdentifier(authority).write(writer)
+        let numbered = try CertificateBuilder.value(KnownExtensions.crlNumber, isCritical: false) { (value) throws(AsnError) in
+            try value.writeBigInt(number)
+        }
+
+        try numbered.write(writer)
+        if let point = issuingDistributionPoint {
+            let written = try CertificateBuilder.value(KnownExtensions.issuingDistributionPoint, isCritical: true) { (value) throws(AsnError) in
+                try point.write(value)
+            }
+
+            try written.write(writer)
+        }
+
+        for each in extensions {
+            try each.write(writer)
+        }
+
+        try writer.endSequence()
+        try writer.endExplicit()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    static fn write(_ each: RevokedCertificate, _ writer: AsnWriter) throws(AsnError) {
+        try writer.beginSequence()
+        try writer.writeIntegerBytes(each.serialNumber)
+        try CertificateBuilder.writeTime(writer, each.date)
+        // One that is not said is left out, as RFC 5280 asks.
+        let reason = each.reason == .Unspecified ? none : each.reason
+        if reason != none || each.invalidityDate != none {
+            try writer.beginSequence()
+            if let reason {
+                let written = try CertificateBuilder.value(KnownExtensions.reasonCode, isCritical: false) { (value) throws(AsnError) in
+                    try value.writeEnumerated(reason as Int)
+                }
+
+                try written.write(writer)
+            }
+
+            if let date = each.invalidityDate {
+                let written = try CertificateBuilder.value(KnownExtensions.invalidityDate, isCritical: false) { (value) throws(AsnError) in
+                    try value.writeGeneralizedTime(UtcDateTime.fromUnix(date.secondsSinceEpoch).withOffset(.utc))
+                }
+
+                try written.write(writer)
+            }
+
+            try writer.endSequence()
+        }
+
+        try writer.endSequence()
+    }
+}

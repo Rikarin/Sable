@@ -172,6 +172,29 @@ fn aContextPropertyIsOnEveryEventOfItsPipeline() {
     expect(sink.events[1].property("RequestId") == none)
 }
 
+// A later value of a name replaces the earlier (#1484), as Serilog's
+// innermost ForContext does; the pipeline it was made of keeps its own.
+@test
+fn aLaterContextReplacesAnEarlierOne() {
+    let sink = kept({ $0.override("First", .Error) }) { log in
+        let first = log.forContext("First")
+        first.forContext("Second").info("a")
+        first.forContext("SourceContext", "Third").info("b")
+        first.info("below the first's level")
+        log.forContext("Second").forContext("First").info("below it too")
+        let ada = log.forContext("User", "ada").forContext("Id", 1)
+        ada.forContext("User", "gus").info("c")
+        ada.info("d")
+        ada.info("e {User}", "own")
+    }
+
+    expect(sink.messages == ["a", "b", "c", "d", "e \"own\""], "\(sink.messages)")
+    expect(sink.events[0].properties == [LogProperty("SourceContext", .Text("Second"))])
+    expect(sink.events[1].properties == [LogProperty("SourceContext", .Text("Third"))])
+    expect(sink.events[2].properties == [LogProperty("User", .Text("gus")), LogProperty("Id", .Int(1))])
+    expect(sink.events[3].property("User") == .Text("ada") && sink.events[4].property("User") == .Text("own"))
+}
+
 @test
 fn filtersKeepAndDrop() {
     let sink = kept({ configuration in
@@ -583,9 +606,112 @@ fn aBufferFileThatIsNotCLEFIsSetAside() {
     expect(buffer.store([LogEvent(level: .Info, template: "x")]))
     let name = buffer.pending()[0]
     try! files.writeBytes(name, "not clef".utf8.toArray())
-    expect(buffer.read(name) == none)
+    expect(try! buffer.read(name).isEmpty)
     buffer.remove(name)
     expect(buffer.pending().isEmpty)
+}
+
+// A file system whose first reads fail, as a file's held by a virus scanner
+// or a backup do.
+@immutable
+final class Held: FileSystem {
+    let files: InMemoryFileSystem = InMemoryFileSystem()
+    let failing: Atomic<Int>
+
+    init(failing count: Int) {
+        failing = Atomic(count)
+    }
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] {
+        if failing.load() > 0 {
+            failing.add(-1)
+            throw .PermissionDenied(path: "held")
+        }
+
+        return try files.readBytes(path)
+    }
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
+        return try files.metadata(path, followLinks: followLinks)
+    }
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] {
+        return try files.list(path)
+    }
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        return try files.watch(filter)
+    }
+}
+
+// A batch whose file cannot be read stays, is said to SelfLog, and is sent
+// once it can be, those after it not held up (#1483).
+@test
+fn aBufferFileThatCannotBeReadStaysAndIsTriedAgain() async {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let files = Held(failing: 1)
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().writeTo(sink, durable: DurableLogBuffer("b", files: files)).create()
+    log.info("one")
+    await log.flush()
+    expect(sink.messages.isEmpty)
+    expect(DurableLogBuffer("b", files: files).pending().count == 1)
+    log.info("two")
+    await log.flush()
+    await log.close()
+    SelfLog.disable()
+    expect(sink.messages == ["one", "two"], "\(sink.messages)")
+    expect(DurableLogBuffer("b", files: files).pending().isEmpty)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 1 && lines[0].contains("cannot be read"), "\(lines)")
+}
+
+// The same at the next period, with no event logged after.
+@test
+fn aBufferFileThatCannotBeReadIsTriedAgainAtTheNextPeriod() async {
+    let clock = TestClock()
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().sleeping(on: clock).writeTo(sink, batching: .size(100, every: .seconds(2)), durable: DurableLogBuffer("b", files: Held(failing: 1))).create()
+    try! await clock.waitForSleepers()
+    log.info("one")
+    await log.flush()
+    expect(sink.messages.isEmpty)
+    await clock.advance(by: .seconds(2))
+    await Task.settle()
+    expect(sink.messages == ["one"], "\(sink.messages)")
+    await log.close()
 }
 
 @test

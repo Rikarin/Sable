@@ -186,14 +186,18 @@ each of its functions in words: `gives:N`, the parameters its result may be
 rooted in (`gives:-1`, what a closure it gives back captured); `keeps:N`,
 the closures it keeps past the call (`keeps:-1`, a closure's body that keeps
 what it captured); `fills:N`, the caller's variables it may put what the
-heap holds in; and, in a build that promotes to the stack, `borrows:N`, the
-parameters no reference given in which outlives the call. A function whose
+heap holds in; in a build that promotes to the stack, `borrows:N`, the
+parameters no reference given in which outlives the call; and `reads:N:…`,
+the fields and entries, of plain bits all, that are everything it reads of a
+struct or an inline array it is lent (#1260). A function whose
 words name no parameter gives back none and keeps no closure, but each of
 its parameters not named by `borrows:` may escape. The units
 lowered after it take a direct call to it as these words say, as the whole
 program would its body: root inference checks the call against them, and
 stack promotion makes in the caller's frame an object given only in
-borrowed parameters. A function another unit calls with no summary — one
+borrowed parameters, and an array's element lent after a call that may have
+changed the array is copied, before that call, only in the parts read (docs/05
+§5.4). A function another unit calls with no summary — one
 not lowered yet — is taken at its worst: its result rooted in every
 reference given, every closure kept, every parameter escaping. So is a
 method called through its class's table or a protocol's witness, in a unit
@@ -347,6 +351,38 @@ programs that want it. A read of a class's `let` field is never checked: the
 initialiser wrote it before anything could read it, and nothing can change it
 after.
 
+A program that breaks the rule in a build without the checks is wrong, and what
+such a build does with it is limited as follows:
+
+- **An element or a range of an array lent** (`f(&o.xs[i])`, `f(&o.xs[a..<b])`,
+  a part of an element, one of an array in an array) stays in memory for the
+  whole call. The array is moved out of its place where the call may reach that
+  place, and put back after it: meanwhile the place reads as an empty array, and
+  what was stored there is dropped when the call returns.
+- **A whole place lent** (`f(&o.item)`) is held the same: where the call may
+  reach the place, what is in it is moved into storage of the caller's own,
+  which the call is given, and moved back after it. So what the callee has
+  borrowed out of it (`g(item)`, `for x in items`) is not freed when something
+  replaces the value in the place; that value is dropped when the call returns.
+  Read meanwhile, the place is empty: an array or a string with nothing in it,
+  and anything else that is counted, a class's reference or a string in a union,
+  is none at all, whose use ends the program. A value that holds nothing counted
+  is written and read where it is. A reference into the value that the callee
+  gives back, or leaves in the value itself or in another `inout` argument,
+  refers to the place once the value is back in it.
+- **A closure** that has captured a reference into the value (`let name =
+  &item.name`, then `{ name }`) does not leave the call, whoever the callee is:
+  that is refused where the callee is compiled (§2.4, rule 6), so no caller has
+  to know of one. A closure that names the `inout` parameter itself has captured
+  no reference.
+- **An existential, and code compiled once for any type** (docs/06 §6.2), have
+  no such reference to leave either: a value that holds one is not made an
+  `any P` of, nor given to such code (§2.4, rule 7).
+
+The move is no copy and no retain, and is made only where the call may reach the
+place: one that calls nothing unknown, runs no unknown `deinit` and writes no
+such field has its place lent as it is, at no cost.
+
 ---
 
 ## 2.4 Root inference — borrow checking without annotations
@@ -393,6 +429,18 @@ compiler and displayed by `sable doc`, but not written by hand.
    (#1088).
 5. A function is **specialised per root shape** when that matters for codegen
    (Goose does this; it is monomorphisation on lifetimes rather than on types).
+6. A closure that captured a reference the function was given, or one into a
+   parameter's own storage, ends with the call: it may be called, and passed to
+   what does not keep it, but not returned, nor stored in what the caller lent
+   or in an object (S3061). A closure's type does not say what it captured, so a
+   caller could not hold it to the reference's root. A `T&` parameter itself no
+   closure captures (S3205), and a closure that was *given* may be returned: its
+   roots are the caller's to know.
+7. A value that holds a reference is not made an existential of, whatever it is
+   rooted in, nor given to a generic function that is compiled once for any type
+   (S3061). `any P` does not say what is in it: a requirement that changes the
+   value may leave a reference to another argument there, and its caller could
+   not know.
 
 ### What this rejects that Rust accepts
 
@@ -812,15 +860,22 @@ the churn** — is the idiom the language is designed to make natural.
 ## 2.7 Concurrency and memory
 
 - Tier 0 values are `Sendable` when all fields are.
-- Tier 2 classes are not `Sendable` unless they are `@immutable` or `actor`-
-  isolated. Refcount operations on shared classes are atomic; on classes the
+- Tier 2 classes are not `Sendable` unless they are `@immutable`, whose every
+  property is a `let` of a Sendable type (S3097), or `actor`-isolated. Refcount operations on shared classes are atomic; on classes the
   compiler proves are thread-local they are not. The header's flag word carries
   the decision at runtime for the cases the compiler cannot prove.
 - Regions are thread-affine by construction: a region reference is not
   `Sendable`, which falls directly out of root inference (`region` is not a
   `heap` root).
 - `actor` types get a serial executor and `await`-mediated access, Swift-style.
-  Data races on actor state are a compile error, not a runtime hazard.
+  Data races on actor state are a compile error, not a runtime hazard. An
+  `init` has the actor to itself until it gives `self` away, and does not
+  touch its state after (S3206).
+- A `Mutex` makes any value shareable, by being the only way to it: it is
+  given one that is Sendable, or that nobody else holds (S3207).
+- A global or a static property is shared by every task, so it is a `let` of a
+  Sendable type, isolated to `@MainActor`, or `unsafe`, whose uses vouch that
+  no two tasks change it at once (S3211, spec/SYNTAX.md §3).
 
 ### Which counts are atomic
 

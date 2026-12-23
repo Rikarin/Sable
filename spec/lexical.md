@@ -4,7 +4,8 @@
 
 Source files are UTF-8, no BOM. The compiler rejects a BOM rather than skipping
 it. Line terminators: `LF`, `CRLF`, or `CR` — all normalised to `LF` by the
-lexer, with the original preserved in trivia so the formatter round-trips.
+lexer, in the value of a multi-line or raw string too, with the original
+preserved in trivia and in the token's text so the formatter round-trips.
 
 ## 2. Trivia
 
@@ -37,7 +38,11 @@ is one character. Identifiers are compared after NFC normalisation, so
 conventional for "unused" but carries no special meaning except that `_`
 alone is the wildcard and is not an identifier.
 
-Escaped identifiers for keyword collisions: `` `class` ``, `` `match` ``.
+Escaped identifiers for keyword collisions: `` `class` ``, `` `match` ``. The
+backticks are not part of the name: `` `size` `` and `size` are one name,
+wherever it is declared or used (a type, a function, a case, a variable, a
+property, a parameter, a label), and a message and `sable doc` write them only
+where the name needs them.
 
 ## 4. Statement terminators (the newline rule)
 
@@ -82,7 +87,13 @@ Three consequences are deliberate and worth stating:
   parenthesise it instead.
 
 A `;` may be written explicitly to put several statements on one line. The
-formatter removes redundant ones.
+formatter puts each on a line of its own and removes redundant ones. It keeps
+one that a newline could not stand for: `a; -b` is two statements, and `-b` on
+the next line would go on with the first. A `;` with no statement before it
+(after a block's `}`, or a second `;`) is an empty statement, in a body and at
+the top level of a file that holds statements alike. It is as if it were not
+written: `{ f(); ; }` is a closure of one expression, which it returns. Among declarations, a type's
+members or those of a file that holds no statement, it is an error (S1008).
 
 ## 5. Keywords
 
@@ -111,7 +122,12 @@ variable's. They are reserved so that code written in either spelling is
 told so, and pointed at `T&` (S1013).
 
 A reserved keyword is a name only in backticks (`` `class` ``, §3), after `.`
-(a member's), and as a function's own name or a parameter's external label.
+(a member's), and as a method's own name or a parameter's external label. A
+free function, at the top level or in a body, is called by its name alone,
+where a keyword is the keyword, so its name takes the backticks:
+`` fn `none`() ``, called `` `none`() ``, or `Words.none()` through its
+module. `move` needs none, as `move(x)` calls a function of that name where
+there is one.
 Written where another name is wanted, or in an expression before what can only
 follow a name (`return class + 1`, `f(default)`, `"\(match)"`), it is refused
 with a message that says it is a keyword (S1017).
@@ -209,12 +225,18 @@ Suffixes are **not** supported — use a type annotation or `as`.
 ```
 FloatLiteral   = DecimalLit "." DecimalLit [ Exponent ]
                | DecimalLit Exponent
-               | HexLit "." HexDigits "p" [ Sign ] DecimalLit
+               | HexLit [ "." HexDigits ] ( "p" | "P" ) [ Sign ] DecimalLit
 Exponent       = ( "e" | "E" ) [ "+" | "-" ] DecimalLit
 ```
 
 Default type `F64`. `1.` and `.5` are **not** valid — a digit is required on
-both sides, so that `1..<5` and `x.0` lex unambiguously.
+both sides, so that `1..<5` and `x.0` lex unambiguously. A hexadecimal one
+always has its binary exponent: `0x1.8p3`, `0x1p-1075`.
+
+A literal is rounded to its type's nearest value, to zero where that is nearest
+(`1e-400`). One so large that it would round to an infinity is a compile error
+(S3200), as an integer literal that does not fit is: `1e400`, or `1e39` as an
+`F32`. An infinity is written `F64.infinity`.
 
 ### Character
 
@@ -310,8 +332,10 @@ opening delimiter, not at EOF.
 ```
 
 `#if` regions that are not taken are lexed into `DisabledText` trivia — they are
-not parsed, but they are preserved in the tree so the formatter does not destroy
-them and the IDE can offer to switch configurations. The directive lines
+not parsed, but they are preserved in the tree so the IDE can offer to switch
+configurations. The formatter reads the file once for each branch, whatever the
+conditions say, so `sable fmt` writes the same on every machine; it leaves a
+branch that does not parse as it is, and says so. The directive lines
 themselves are `Directive` trivia.
 
 A directive must be the first thing on its line, which is what separates it

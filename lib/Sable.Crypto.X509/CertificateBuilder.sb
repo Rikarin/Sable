@@ -44,6 +44,12 @@ public struct CertificateBuilder {
     /// The names it may issue certificates for, if they are some.
     public var nameConstraints: NameConstraints? = none
 
+    /// Where who answers whether it holds is, and its issuer's certificate.
+    public var authorityInformation: AuthorityInformation[] = []
+
+    /// Where the revocation lists that are of it are.
+    public var crlDistributionPoints: CrlDistributionPoint[] = []
+
     /// Other extensions.
     public var extensions: CertificateExtension[] = []
 
@@ -88,7 +94,11 @@ public struct CertificateBuilder {
             throw .Invalid(reason: "the key to sign with is not that of \(issuer.subject)")
         }
 
-        return try self.make(key, issuer.subject, issuer.subjectKeyIdentifier, signingKey, algorithm)
+        // The authority's key named as the authority names it, or, where it
+        // does not, as the library names a key: never by the subject's own
+        // key's name, which says it signed itself.
+        let authority = issuer.subjectKeyIdentifier ?? CertificateBuilder.identifier(try issuer.publicKey().spki)
+        return try self.make(key, issuer.subject, authority, signingKey, algorithm)
     }
 
     /// A name of a key: the first 20 bytes of the SHA-256 of what is in its
@@ -198,14 +208,32 @@ public struct CertificateBuilder {
             try writer.writeOctetString(identifier)
         })
 
-        all.append(try CertificateBuilder.value(KnownExtensions.authorityKeyIdentifier, isCritical: false) { (writer) throws(AsnError) in
-            try writer.beginSequence()
-            try writer.writeOctetString(authority ?? identifier.toArray(), tag: .context(0))
-            try writer.endSequence()
-        })
+        // None only where the certificate signs itself.
+        all.append(try CertificateBuilder.keyIdentifier(authority ?? identifier.toArray()))
+        if !crlDistributionPoints.isEmpty {
+            all.append(try CertificateBuilder.value(KnownExtensions.crlDistributionPoints, isCritical: false) { (writer) throws(AsnError) in
+                try CrlDistributionPoint.writeAll(crlDistributionPoints, writer)
+            })
+        }
+
+        if !authorityInformation.isEmpty {
+            all.append(try CertificateBuilder.value(KnownExtensions.authorityInformation, isCritical: false) { (writer) throws(AsnError) in
+                try AuthorityInformation.writeAll(authorityInformation, writer)
+            })
+        }
 
         all.append(contentsOf: extensions)
         return all
+    }
+
+    /// The extension that names the key a certificate or a list is signed
+    /// with.
+    static fn keyIdentifier(_ authority: U8[:]) throws(AsnError) -> CertificateExtension {
+        return try value(KnownExtensions.authorityKeyIdentifier, isCritical: false) { (writer) throws(AsnError) in
+            try writer.beginSequence()
+            try writer.writeOctetString(authority, tag: .context(0))
+            try writer.endSequence()
+        }
     }
 
     /// Alternative names' extension, if there are some.
@@ -215,12 +243,7 @@ public struct CertificateBuilder {
         }
 
         return [try value(KnownExtensions.subjectAlternativeName, isCritical: isCritical) { (writer) throws(AsnError) in
-            try writer.beginSequence()
-            for name in names {
-                try name.write(writer)
-            }
-
-            try writer.endSequence()
+            try GeneralName.writeAll(names, writer)
         }]
     }
 

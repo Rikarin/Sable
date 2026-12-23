@@ -1,0 +1,141 @@
+module Compiler.Syntax
+
+// The ';'s the formatter takes out (#1569, spec/lexical.md §4). It does so
+// in the text, before the tree it writes is read: a ';' that says nothing a
+// line's end does not becomes a space, or, between two statements of a line,
+// the line break, and a line of nothing else goes. The text keeps its
+// length, so every place in it is where it was.
+
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+struct RedundantSemicolons {
+    /// The bytes of the text, those of redundant ';'s written over.
+    var bytes: U8[]
+    var found: Bool = false
+
+    /// The file's text without its redundant ';'s; none where it has none.
+    static fn removed(_ root: SyntaxNode) -> String? {
+        let text = root.fullText
+        if !text.contains(";") {
+            return none
+        }
+
+        var removal = RedundantSemicolons(bytes: text.utf8Bytes())
+        removal.remove(Shape.tokensOf(root).filter { !$0.isMissing })
+        return removal.found ? .fromUtf8Lossy(removal.bytes) : none
+    }
+
+    mutating fn remove(_ tokens: SyntaxToken[]) {
+        // Whether the line has code that no ';' or line break ended yet, and
+        // whether it has anything but white space.
+        var hasCode = false
+        var hasText = false
+        var before: SyntaxToken? = none
+        for (i, token) in tokens.enumerated() {
+            for piece in token.green.leadingTrivia {
+                RedundantSemicolons.pass(piece, &hasCode, &hasText)
+            }
+
+            if token.kind != SableKind.SemicolonToken.raw {
+                // What a '{' opens starts after it, on its line or not.
+                hasCode = token.kind != SableKind.OpenBraceToken.raw
+                hasText = true
+                before = token
+            } else {
+                var next = i + 1
+                while next < tokens.count && tokens[next].kind == SableKind.SemicolonToken.raw {
+                    next += 1
+                }
+
+                if RedundantSemicolons.isNeeded(token, before, next < tokens.count ? tokens[next] : none) {
+                    hasCode = false
+                    hasText = true
+                    before = token
+                } else {
+                    found = true
+                    let breaks = hasCode && i + 1 < tokens.count && RedundantSemicolons.isBetween(token, tokens[i + 1])
+                    bytes[token.span.start] = breaks ? 0x0A : 0x20
+                    if breaks {
+                        hasCode = false
+                        hasText = false
+                    } else if !hasText {
+                        blankLine(token)
+                    }
+                }
+            }
+
+            for piece in token.green.trailingTrivia {
+                RedundantSemicolons.pass(piece, &hasCode, &hasText)
+            }
+        }
+    }
+
+    static fn pass(_ piece: GreenNode, _ hasCode: inout Bool, _ hasText: inout Bool) {
+        if piece.kind == SableKind.NewLineTrivia.raw || Shape.isDirectiveOrDisabled(piece.kind) {
+            hasCode = false
+            hasText = false
+        } else if piece.kind != SableKind.WhitespaceTrivia.raw {
+            hasText = true
+        }
+    }
+
+    /// Whether a ';' stands between two statements of one line: what is
+    /// after it is code, on its line.
+    static fn isBetween(_ semicolon: SyntaxToken, _ next: SyntaxToken) -> Bool {
+        return next.kind != SableKind.SemicolonToken.raw && next.kind != SableKind.CloseBraceToken.raw && next.kind != SableKind.EndOfFile.raw && !Shape.has(semicolon.green.trailingTrivia, .NewLineTrivia)
+            && !Shape.has(next.green.leadingTrivia, .NewLineTrivia)
+    }
+
+    /// Takes the break of a line that was nothing but ';'s with them, where
+    /// it would be left as a blank line.
+    mutating fn blankLine(_ semicolon: SyntaxToken) {
+        var at = semicolon.span.end
+        for piece in semicolon.green.trailingTrivia {
+            if piece.kind == SableKind.NewLineTrivia.raw {
+                for i in at..<at + piece.width {
+                    bytes[i] = 0x20
+                }
+            } else if piece.kind != SableKind.WhitespaceTrivia.raw {
+                return
+            }
+
+            at += piece.width
+        }
+    }
+
+    /// Whether a ';' says what a line break in its place would not: the next
+    /// line would go on with the statement ('a; -b', 'a; .c()', 'f(); { }'),
+    /// or a word alone that is a name before it would begin what follows
+    /// ('open; class C { }'); or, in a type's body on one line, it is
+    /// between two members, which stay there.
+    static fn isNeeded(_ semicolon: SyntaxToken, _ before: SyntaxToken?, _ after: SyntaxToken?) -> Bool {
+        guard let last = before, let next = after, last.kind != SableKind.SemicolonToken.raw, next.kind != SableKind.CloseBraceToken.raw, next.kind != SableKind.EndOfFile.raw else {
+            return false
+        }
+
+        guard let owner = Shape.parentOf(semicolon) else {
+            return false
+        }
+
+        if owner.kind == SableKind.FieldDeclaration.raw, let type = Shape.parentOf(owner), Shape.isTypeDeclaration(type), Shape.isOneLineTypeBody(type) {
+            return true
+        }
+
+        // What ends in a '}' and takes no ';' as its own goes no further.
+        if owner.kind == SableKind.EmptyStatement.raw && last.kind == SableKind.CloseBraceToken.raw {
+            return false
+        }
+
+        guard let lastKind = SableKind.of(last.kind), let nextKind = SableKind.of(next.kind) else {
+            return true
+        }
+
+        if nextKind == .WhileKeyword {
+            return false
+        }
+
+        return nextKind == .OpenBraceToken || !Lexer.endsAtLineBreak(lastKind, nextKind) || SyntaxFacts.isSoftKeyword(lastKind) && Shape.firstToken(owner) == last
+    }
+}

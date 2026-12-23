@@ -588,7 +588,7 @@ SableArray *sable_inline_bytes(const SableInlineLayout *layout, const uint8_t *p
         return NULL;
     }
 
-    SableArray *array = sable_alloc(type, (int64_t)sizeof(SableArray));
+    SableArray *array = array_alloc(type);
     array->count = array->capacity = size;
     array->elements = buffer_alloc(size);
     memcpy(array->elements, p, (size_t)size);

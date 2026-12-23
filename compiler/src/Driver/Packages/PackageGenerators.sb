@@ -61,7 +61,11 @@ struct PackageGenerators {
     /// whose runs were kept are counted, and the runs made and taken from
     /// what was kept (docs/08 §8.6).
     static fn run(_ graph: PackageGraph, _ memberName: String, dev: Bool = false, directories: String[] = PackageBuilder.harnessDirectories, optimise: Bool, timings: BuildTimings? = none) -> GeneratedSources {
-        let started = BuildTimings.start(timings)
+        let generating = BuildSteps.current.begin(.Generate, of: memberName)
+        defer {
+            generating.end(timings, "generate")
+        }
+
         let ranBefore = SourceGenerators.ran.load()
         let reusedBefore = SourceGenerators.reused.load()
         let engine = GeneratorEngine(graph, memberName, dev: dev, { pkg in
@@ -85,7 +89,6 @@ struct PackageGenerators {
         engine.keeps = "optimise=\(optimise ? "True" : "False")"
         engine.timings = timings
         if !engine.hasGenerators {
-            BuildTimings.end(timings, "generate", started)
             return .nothing
         }
 
@@ -147,7 +150,6 @@ struct PackageGenerators {
             Lines.error("  Generators: \(ran) run(s) made, \(reused) kept")
         }
 
-        BuildTimings.end(timings, "generate", started)
         return GeneratedSources(byOrigin, errors, warnings)
     }
 
@@ -157,9 +159,9 @@ struct PackageGenerators {
     static fn paths(_ pkg: ResolvedPackage, _ memberName: String, _ dev: Bool, _ directories: String[] = PackageBuilder.harnessDirectories) -> String[] {
         var paths = pkg.pkg.librarySources()
         if pkg.name == memberName {
-            for bin in pkg.pkg.bins {
-                if !paths.contains(bin.path) {
-                    paths.append(bin.path)
+            for file in pkg.pkg.bins.flatMap({ $0.sources }) {
+                if !paths.contains(file) {
+                    paths.append(file)
                 }
             }
 
@@ -225,19 +227,11 @@ struct PackageGenerators {
         return tree
     }
 
-    /// A file of a package as 'parse' gives it, but parsed only once
+    /// A file of a package as PackageBuilder.parse gives it, but parsed only once
     /// something reads its nodes: a build whose generators' output is kept
     /// by its front key parses only the files that changed (GeneratorFrontKey).
     static fn deferred(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimise: Bool) -> SourceFile {
         let tree = SourceFile(deferred: PackageGenerators.fileName(graph, pkg, path), Library.source(path), PackageGenerators.optionsFor(graph, pkg, optimise), packageName: pkg.name, directory: Path.directory(path))
-        return tree
-    }
-
-    /// A file of a package, parsed as the build parses it (SourceOf): named
-    /// as the workspace's root sees it, with the package's features and the
-    /// attributes its generators answer to.
-    static fn parse(_ graph: PackageGraph, _ pkg: ResolvedPackage, _ path: String, _ optimise: Bool) -> SourceFile {
-        let tree = SourceFile(PackageGenerators.fileName(graph, pkg, path), .parse(Library.source(path), PackageGenerators.optionsFor(graph, pkg, optimise)), packageName: pkg.name, directory: Path.directory(path))
         return tree
     }
 
@@ -351,7 +345,7 @@ struct PackageGenerators {
 
             for file in files {
                 let relative = (Path.relative(file, to: member.directory) ?? file).replacing("\\", with: "/")
-                inputs.append(GeneratorInputFile(path: relative, text: Library.source(file)))
+                inputs.append(GeneratorInputFile(path: relative, reading: file))
             }
         }
 
@@ -577,7 +571,7 @@ final class GeneratorEngine {
             }
 
             for input in inputs {
-                parts.append("\(input.path)\n\(CacheKey.checksum(input.text))")
+                parts.append(CacheKey.checksum(input.fields))
             }
 
             parts.append(contentsOf: dependencyKeys)

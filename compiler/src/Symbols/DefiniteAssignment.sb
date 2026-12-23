@@ -14,6 +14,7 @@ module Compiler.Symbols
 // BitArray); the bindings are numbered by a Symbol-keyed dictionary.
 
 import Compiler.Syntax
+import Sable.Collections
 import Sable.Syntax
 
 /// The first read of a binding before it is assigned: where, and what to
@@ -21,6 +22,76 @@ import Sable.Syntax
 struct UnassignedRead {
     let node: BoundNode
     let message: String
+}
+
+/// What an initialiser's body does with the object as a whole: whether it
+/// hands the work to 'self.init(…)', and the bits, after those of its fields,
+/// for that call made and for a class's object not yet let go of by an
+/// initialiser that threw.
+final class SelfFlow {
+    let tracked: InitializedSelf
+
+    /// The body calls 'self.init(…)' somewhere, so on every path that returns.
+    let delegates: Bool
+
+    /// The body calls 'super.init(…)' somewhere.
+    let callsSuper: Bool
+
+    /// Set once 'self.init(…)', or a struct's 'self = …', has run.
+    let built: Int
+
+    /// Cleared where an initialiser called on a class's object threw, which
+    /// let the object go.
+    let alive: Int
+
+    /// The fields some way out leaves unset, reported there.
+    var neverSet: Set<String> = Set()
+
+    init(_ graph: ControlFlowGraph, _ tracked: InitializedSelf, _ bits: Int) {
+        var delegates = false
+        var callsSuper = false
+        for at in graph.allOps() {
+            if at.op.kind == .Delegate, let called = at.op.symbol {
+                if called === tracked.type {
+                    delegates = true
+                } else {
+                    callsSuper = true
+                }
+            }
+        }
+
+        self.tracked = tracked
+        self.delegates = delegates
+        self.callsSuper = callsSuper
+        built = bits
+        alive = bits + 1
+    }
+
+    /// An object other references may hold, which an initialiser that throws
+    /// frees; a struct is made again by another call.
+    var isObject: Bool => tracked.type.typeKind == .Class || tracked.type.typeKind == .Actor
+
+    /// Why self, or this field of it, cannot be used here, if it cannot;
+    /// 'name' is what is used.
+    fn refusal(_ name: String, _ field: FieldSymbol?, _ state: Bool[], _ index: Dictionary<Symbol, Int>) -> String? {
+        if !state[alive] {
+            return "'\(name)' is used here after the initialiser called on this object threw, which let the object go"
+        }
+
+        if delegates {
+            return tracked.whole != none || state[built] ? none : "'\(name)' is used here before 'self.init' is called, which sets every field"
+        }
+
+        if let own = field, InitializedSelf.declares(tracked.type, own) {
+            return none
+        }
+
+        if let superclass = tracked.superclass, let bit = index[superclass], !state[bit] {
+            return "'\(name)' is used here before 'super.init' is called, which builds the part of the object that is '\(superclass.name)'"
+        }
+
+        return none
+    }
 }
 
 public struct DefiniteAssignment {
@@ -71,13 +142,29 @@ public struct DefiniteAssignment {
             }
         }
 
-        if index.isEmpty {
+        if index.isEmpty && initialized == none {
             return
+        }
+
+        var start = Bool[](repeating: false, count: index.count)
+        var flow: SelfFlow? = none
+        if let tracked = initialized {
+            let object = SelfFlow(graph, tracked, index.count)
+            start.append(false)
+            start.append(true)
+
+            // Never called: its 'init()' ran first, or the missing call is
+            // reported once, at the initialiser.
+            if let superclass = tracked.superclass, !object.delegates, !object.callsSuper {
+                start[index[superclass]!] = true
+            }
+
+            flow = object
         }
 
         let reachable = graph.reachable()
         let blocks = graph.blocks
-        let count = index.count
+        let count = start.count
 
         var assignedOut: Bool[][] = []
         for _ in 0..<blocks.count {
@@ -95,8 +182,8 @@ public struct DefiniteAssignment {
                     continue
                 }
 
-                var state = DefiniteAssignment.entering(block, graph, assignedOut, count, reachable)
-                DefiniteAssignment.transfer(block, &state, index, initialized, false, &silent)
+                var state = DefiniteAssignment.entering(block, graph, assignedOut, start, reachable)
+                DefiniteAssignment.transfer(block, &state, index, flow, false, &silent)
 
                 if state != assignedOut[block.ordinal] {
                     assignedOut[block.ordinal] = state
@@ -108,13 +195,19 @@ public struct DefiniteAssignment {
         // Then once more, reporting the first read of each unassigned
         // binding.
         var first: Dictionary<Symbol, UnassignedRead> = [:]
+        if let object = flow {
+            for field in DefiniteAssignment.unsetFields(graph, assignedOut, start, index, object, reachable) {
+                object.neverSet.insert(field)
+            }
+        }
+
         for block in blocks {
             if !reachable[block.ordinal] {
                 continue
             }
 
-            var state = DefiniteAssignment.entering(block, graph, assignedOut, count, reachable)
-            DefiniteAssignment.transfer(block, &state, index, initialized, true, &first)
+            var state = DefiniteAssignment.entering(block, graph, assignedOut, start, reachable)
+            DefiniteAssignment.transfer(block, &state, index, flow, true, &first)
         }
 
         var reads: UnassignedRead[] = []
@@ -127,10 +220,10 @@ public struct DefiniteAssignment {
             diagnostics.error(.ERR_UseBeforeAssignment, read.node.syntax.span, read.message)
         }
 
-        DefiniteAssignment.reportReassigned(graph, index, reachable, diagnostics)
+        DefiniteAssignment.reportReassigned(graph, index, flow, reachable, diagnostics)
 
-        if let tracked = initialized {
-            DefiniteAssignment.reportUnset(graph, assignedOut, index, tracked, reachable, diagnostics, initializer)
+        if let object = flow {
+            DefiniteAssignment.reportUnset(graph, assignedOut, start, index, object, reachable, diagnostics, initializer)
         }
 
         // Every way back to the caller — a 'return', or falling off the end —
@@ -138,7 +231,7 @@ public struct DefiniteAssignment {
         for parameter in outs {
             var unassigned = false
             for exit in [graph.returnBlock, graph.end] {
-                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[parameter]!] {
+                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, start, reachable)[index[parameter]!] {
                     unassigned = true
                     break
                 }
@@ -154,11 +247,29 @@ public struct DefiniteAssignment {
     /// reaches with the 'let' already assigned: a second assignment on that
     /// path, or one a loop runs again. The forward "may" problem beside the
     /// "must" one: the meet is union, and blocks start at "nothing assigned".
-    static fn reportReassigned(_ graph: ControlFlowGraph, _ index: Dictionary<Symbol, Int>, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+    /// An initialiser's own 'let' fields are held to the same, one with an
+    /// initial value having it from the start, and so are its calls of
+    /// 'self.init' and 'super.init', the last bit: once on each path.
+    static fn reportReassigned(_ graph: ControlFlowGraph, _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         var later: Dictionary<Symbol, Int> = [:]
         for (symbol, _) in index {
             if let local = symbol as? LocalSymbol, local.isAssignedLater {
                 later[local] = later.count
+            } else if let field = symbol as? FieldSymbol, !field.isMutable {
+                later[field] = later.count
+            }
+        }
+
+        var start = Bool[](repeating: false, count: later.count)
+        if let object = flow {
+            for field in object.tracked.given {
+                later[field] = later.count
+                start.append(!object.delegates)
+            }
+
+            if object.delegates || object.callsSuper {
+                later[object.tracked.type] = later.count
+                start.append(false)
             }
         }
 
@@ -181,9 +292,9 @@ public struct DefiniteAssignment {
                     continue
                 }
 
-                var state = DefiniteAssignment.mayEnter(block, graph, assignedOut, count, reachable)
+                var state = DefiniteAssignment.mayEnter(block, graph, assignedOut, start, reachable)
                 var ignored: BoundNode[] = []
-                DefiniteAssignment.mayTransfer(block, &state, later, &ignored)
+                DefiniteAssignment.mayTransfer(block, &state, later, flow, &ignored)
                 if state != assignedOut[block.ordinal] {
                     assignedOut[block.ordinal] = state
                     changed = true
@@ -197,25 +308,36 @@ public struct DefiniteAssignment {
                 continue
             }
 
-            var state = DefiniteAssignment.mayEnter(block, graph, assignedOut, count, reachable)
-            DefiniteAssignment.mayTransfer(block, &state, later, &reassigned)
+            var state = DefiniteAssignment.mayEnter(block, graph, assignedOut, start, reachable)
+            DefiniteAssignment.mayTransfer(block, &state, later, flow, &reassigned)
         }
 
         reassigned.sort { $0.syntax.span.start < $1.syntax.span.start }
         for node in reassigned {
             if let access = node as? BoundLocalAccess {
                 diagnostics.error(.ERR_NotAssignable, node.syntax.span, "'\(access.local.name)' is a 'let' and may already have its value here: a 'let' is assigned once on each path, and not again by a loop")
+            } else if let access = node as? BoundFieldAccess {
+                let hasValue = flow.map({ $0.tracked.givenLet(access.field) != none }) ?? false
+                let message = hasValue
+                    ? "'\(access.field.name)' is a 'let' with an initial value, which is the one it keeps"
+                    : "'\(access.field.name)' is a 'let' and may already have its value here: a 'let' is assigned once on each path, and not again by a loop"
+                diagnostics.error(.ERR_NotAssignable, node.syntax.span, message)
+            } else if let call = node as? BoundCall {
+                let called = call.receiver is BoundSuperAccess ? "super.init" : "self.init"
+                diagnostics.error(.ERR_MissingSuperInit, node.syntax.span, "'\(called)' is called here where this object may already have been built: an initialiser calls one of 'self.init' and 'super.init' once on each path, and not again in a loop")
             }
         }
     }
 
     /// What may hold on entry to a block: the union of what its reachable
     /// predecessors leave.
-    static fn mayEnter(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ count: Int, _ reachable: Bool[]) -> Bool[] {
-        var state = Bool[](repeating: false, count: count)
+    static fn mayEnter(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ reachable: Bool[]) -> Bool[] {
         if block === graph.entry {
-            return state
+            return start
         }
+
+        let count = start.count
+        var state = Bool[](repeating: false, count: count)
 
         for predecessor in block.predecessors {
             if reachable[predecessor.ordinal] {
@@ -229,16 +351,58 @@ public struct DefiniteAssignment {
         return state
     }
 
-    static fn mayTransfer(_ block: BasicBlock, _ state: inout Bool[], _ later: Dictionary<Symbol, Int>, _ reassigned: inout BoundNode[]) {
+    /// Whether a 'let' is written in a closure or local function it is not
+    /// declared in: refused where it was bound, and no value it is given.
+    static fn isInNestedBody(_ write: SyntaxNode, _ symbol: Symbol) -> Bool {
+        let declared = (symbol as? LocalSymbol)?.location
+        var at = write.parent
+        while let node = at {
+            if ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || FunctionDeclarationSyntax.cast(node) != none {
+                return declared.map({ $0.start < node.span.start || $0.start >= node.span.end }) ?? true
+            }
+
+            if InitDeclarationSyntax.cast(node) != none {
+                return false
+            }
+
+            at = node.parent
+        }
+
+        return false
+    }
+
+    static fn mayTransfer(_ block: BasicBlock, _ state: inout Bool[], _ later: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reassigned: inout BoundNode[]) {
         for op in block.ops {
+            if let object = flow, let bit = later[object.tracked.type] {
+                if op.kind == .Delegate {
+                    if state[bit] {
+                        reassigned.append(op.node)
+                    }
+
+                    state[bit] = true
+                    continue
+                }
+
+                // A struct's initialiser that threw made nothing: another may.
+                if op.kind == .Abandon && !object.isObject {
+                    state[bit] = false
+                    continue
+                }
+
+                if let symbol = op.symbol, symbol === object.tracked.type {
+                    continue
+                }
+            }
+
             guard let symbol = op.symbol, let bit = later[symbol] else {
                 continue
             }
 
             if op.kind == .Declare {
                 state[bit] = false
-            } else if op.kind == .Write {
-                if state[bit] {
+            } else if op.kind == .Write && !DefiniteAssignment.isInNestedBody(op.node.syntax, symbol) {
+                // 'self = …' and 'self.init(…)' give every field its value.
+                if state[bit] && (op.node is BoundLocalAccess || op.node is BoundFieldAccess) {
                     reassigned.append(op.node)
                 }
 
@@ -247,16 +411,44 @@ public struct DefiniteAssignment {
         }
     }
 
-    /// The fields an initialiser leaves unset on some way out of it: off the
-    /// end, or by a 'return'. A throw builds nothing, so it need not.
-    static fn reportUnset(_ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ index: Dictionary<Symbol, Int>, _ tracked: InitializedSelf, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag, _ at: TextSpan) {
-        let count = index.count
+    /// The names of the fields some way out of an initialiser, but a throw,
+    /// leaves unset. One that delegates leaves them all to 'self.init(…)'.
+    static fn unsetFields(_ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reachable: Bool[]) -> String[] {
         var missing: String[] = []
-        for field in tracked.fields {
+        if flow.delegates {
+            return missing
+        }
+
+        for field in flow.tracked.fields {
             for exit in [graph.end, graph.returnBlock] {
-                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[field]!] {
+                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, start, reachable)[index[field]!] {
                     missing.append(field.name)
                     break
+                }
+            }
+        }
+
+        return missing
+    }
+
+    /// The fields an initialiser leaves unset on some way out of it: off the
+    /// end, or by a 'return'. A throw builds nothing, so it need not.
+    static fn reportUnset(_ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reachable: Bool[], _ diagnostics: Compiler.Syntax.DiagnosticBag, _ at: TextSpan) {
+        let tracked = flow.tracked
+        let missing = DefiniteAssignment.unsetFields(graph, assignedOut, start, index, flow, reachable)
+        var returns = false
+        var leavesUnbuilt = false
+        var leavesUndelegated = false
+        for exit in [graph.end, graph.returnBlock] {
+            if reachable[exit.ordinal] {
+                let state = DefiniteAssignment.entering(exit, graph, assignedOut, start, reachable)
+                returns = true
+                if let superclass = tracked.superclass, !state[index[superclass]!] {
+                    leavesUnbuilt = true
+                }
+
+                if !state[flow.built] {
+                    leavesUndelegated = true
                 }
             }
         }
@@ -264,35 +456,23 @@ public struct DefiniteAssignment {
         // The superclass's part of the object: built by 'super.init(…)' on
         // every way out — or, by a body that never calls it, implicitly, when
         // all the superclass's 'init()' does is give its fields their initial
-        // values.
-        if let superclass = tracked.superclass {
-            var called = false
-            for each in graph.allOps() {
-                if each.op.kind == .Write, let written = each.op.symbol, written === superclass {
-                    called = true
-                    break
-                }
+        // values. A body that calls 'self.init(…)' leaves everything to it,
+        // the fields' initial values too, and so calls it on every way out.
+        if flow.delegates {
+            if leavesUndelegated && tracked.whole == none {
+                diagnostics.error(.ERR_MissingSuperInit, at, "'self.init' is not called on every path through this initialiser: one that calls it leaves every field to it")
             }
-
-            var unbuilt = false
-            for exit in [graph.end, graph.returnBlock] {
-                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[superclass]!] {
-                    unbuilt = true
-                    break
-                }
-            }
-
-            if unbuilt && (called || !tracked.superclassInitIsImplicit) {
-                let message = called
-                    ? "'super.init' is not called on every path through this initialiser; '\(superclass.name)' is left unbuilt"
-                    : "this initialiser never calls 'super.init', which '\(superclass.name)' needs to build its part of the object"
-                diagnostics.error(.ERR_MissingSuperInit, at, message)
+        } else if let superclass = tracked.superclass {
+            if flow.callsSuper && leavesUnbuilt {
+                diagnostics.error(.ERR_MissingSuperInit, at, "'super.init' is not called on every path through this initialiser; '\(superclass.name)' is left unbuilt")
+            } else if !flow.callsSuper && !tracked.superclassInitIsImplicit && returns {
+                diagnostics.error(.ERR_MissingSuperInit, at, "this initialiser never calls 'super.init', which '\(superclass.name)' needs to build its part of the object")
             }
         }
 
         if let whole = tracked.whole {
             for exit in [graph.end, graph.returnBlock] {
-                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, count, reachable)[index[whole]!] {
+                if reachable[exit.ordinal] && !DefiniteAssignment.entering(exit, graph, assignedOut, start, reachable)[index[whole]!] {
                     diagnostics.error(.ERR_MissingFieldInitializer, at, "'self' is not given a value on every path through this initialiser: assign 'self = …', or call 'self.init(…)'")
                     break
                 }
@@ -331,11 +511,12 @@ public struct DefiniteAssignment {
 
     /// What holds on entry to a block: the meet of what its reachable
     /// predecessors leave.
-    static fn entering(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ count: Int, _ reachable: Bool[]) -> Bool[] {
+    static fn entering(_ block: BasicBlock, _ graph: ControlFlowGraph, _ assignedOut: Bool[][], _ start: Bool[], _ reachable: Bool[]) -> Bool[] {
         if block === graph.entry {
-            return Bool[](repeating: false, count: count)
+            return start
         }
 
+        let count = start.count
         var state = Bool[](repeating: true, count: count)
         for predecessor in block.predecessors {
             if reachable[predecessor.ordinal] {
@@ -349,27 +530,9 @@ public struct DefiniteAssignment {
         return state
     }
 
-    static fn transfer(_ block: BasicBlock, _ state: inout Bool[], _ index: Dictionary<Symbol, Int>, _ tracked: InitializedSelf?, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) {
+    static fn transfer(_ block: BasicBlock, _ state: inout Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow?, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) {
         for op in block.ops {
-            // Self as a whole: a method called on it, or self passed on, may
-            // read any field, so all of them must have their values by now.
-            if let initializing = tracked, let symbol = op.symbol, symbol === initializing.type, op.kind == .Read {
-                if reporting && report[initializing.type] == none {
-                    var unset: String[] = []
-                    for field in initializing.fields {
-                        if !state[index[field]!] {
-                            unset.append(field.name)
-                        }
-                    }
-
-                    if !unset.isEmpty {
-                        let verb = unset.count == 1 ? "is" : "are"
-                        report[initializing.type] = UnassignedRead(node: op.node, message: "'self' is used here before \(DefiniteAssignment.names(unset)) \(verb) initialised")
-                    } else if let whole = initializing.whole, !state[index[whole]!] {
-                        report[initializing.type] = UnassignedRead(node: op.node, message: "'self' is used here before the initialiser gives it a value")
-                    }
-                }
-
+            if let object = flow, DefiniteAssignment.transferSelf(op, &state, index, object, reporting, &report) {
                 continue
             }
 
@@ -382,19 +545,114 @@ public struct DefiniteAssignment {
             } else if op.kind == .Write {
                 state[bit] = true
             } else if op.kind == .Read && !state[bit] && reporting {
-                var replace = true
-                if let earlier = report[symbol] {
-                    replace = op.node.syntax.span.start < earlier.node.syntax.span.start
-                }
-
-                if replace {
-                    let message = symbol is FieldSymbol
-                        ? "'\(symbol.name)' is read here before the initialiser assigns it"
-                        : "'\(symbol.name)' is read here before anything assigns to it"
-                    report[symbol] = UnassignedRead(node: op.node, message: message)
-                }
+                let message = symbol is FieldSymbol
+                    ? "'\(symbol.name)' is read here before the initialiser assigns it"
+                    : "'\(symbol.name)' is read here before anything assigns to it"
+                DefiniteAssignment.note(symbol, op.node, message, &report)
             }
         }
+    }
+
+    /// The step's effect on the object an initialiser builds, and what is
+    /// wrong with it: 'super.init(…)' comes after every field of the class's
+    /// own has its value, as the superclass may call a method the class
+    /// overrides; self, and a superclass's fields, are used only after it;
+    /// and nothing of self is used, a field written included, before
+    /// 'self.init(…)'. False for a step still to be taken as a binding's is.
+    static fn transferSelf(_ op: FlowOp, _ state: inout Bool[], _ index: Dictionary<Symbol, Int>, _ flow: SelfFlow, _ reporting: Bool, _ report: inout Dictionary<Symbol, UnassignedRead>) -> Bool {
+        let tracked = flow.tracked
+        if op.kind == .Abandon {
+            state[flow.built] = false
+            if flow.isObject {
+                state[flow.alive] = false
+            }
+
+            if let superclass = tracked.superclass {
+                state[index[superclass]!] = false
+            }
+
+            if let whole = tracked.whole {
+                state[index[whole]!] = false
+            }
+
+            return true
+        }
+
+        guard let symbol = op.symbol else {
+            return false
+        }
+
+        if op.kind == .Delegate {
+            if symbol === tracked.type {
+                if reporting && !state[flow.alive], let message = flow.refusal("self", none, state, index) {
+                    DefiniteAssignment.note(tracked.type, op.node, message, &report)
+                }
+
+                state[flow.built] = true
+            } else if reporting && !flow.delegates {
+                var unset = DefiniteAssignment.unset(tracked, state, index)
+                unset.removeAll { flow.neverSet.contains($0) }
+                if !unset.isEmpty {
+                    let verb = unset.count == 1 ? "is" : "are"
+                    DefiniteAssignment.note(symbol, op.node, "'super.init' is called here before \(DefiniteAssignment.names(unset)) \(verb) initialised: '\(symbol.name)' may call a method that reads what this class adds", &report)
+                }
+            }
+
+            return true
+        }
+
+        // Self as a whole: a method called on it, or self passed on, may
+        // read any field, so all of them must have their values by now.
+        if symbol === tracked.type {
+            if op.kind == .Write {
+                state[flow.built] = true
+            } else if reporting && op.kind == .Read {
+                let unset = flow.delegates ? [] : DefiniteAssignment.unset(tracked, state, index)
+                if !unset.isEmpty {
+                    let verb = unset.count == 1 ? "is" : "are"
+                    DefiniteAssignment.note(symbol, op.node, "'self' is used here before \(DefiniteAssignment.names(unset)) \(verb) initialised", &report)
+                } else if let whole = tracked.whole, !state[index[whole]!] {
+                    DefiniteAssignment.note(symbol, op.node, "'self' is used here before the initialiser gives it a value", &report)
+                } else if let message = flow.refusal("self", none, state, index) {
+                    DefiniteAssignment.note(symbol, op.node, message, &report)
+                }
+            }
+
+            return true
+        }
+
+        if op.node is BoundFieldAccess, let field = symbol as? FieldSymbol {
+            if let message = flow.refusal(field.name, field, state, index) {
+                if reporting {
+                    DefiniteAssignment.note(field, op.node, message, &report)
+                }
+
+                return true
+            }
+        }
+
+        return op.kind == .Touch
+    }
+
+    /// The names of the fields with no value yet.
+    static fn unset(_ tracked: InitializedSelf, _ state: Bool[], _ index: Dictionary<Symbol, Int>) -> String[] {
+        var unset: String[] = []
+        for field in tracked.fields {
+            if !state[index[field]!] {
+                unset.append(field.name)
+            }
+        }
+
+        return unset
+    }
+
+    /// Keeps the earliest report about each symbol.
+    static fn note(_ symbol: Symbol, _ node: BoundNode, _ message: String, _ report: inout Dictionary<Symbol, UnassignedRead>) {
+        if let earlier = report[symbol], earlier.node.syntax.span.start <= node.syntax.span.start {
+            return
+        }
+
+        report[symbol] = UnassignedRead(node: node, message: message)
     }
 
     static fn names(_ names: String[]) -> String {

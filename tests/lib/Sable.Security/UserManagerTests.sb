@@ -189,6 +189,53 @@ async fn aUserSignsInByNameOrAddress() throws {
     assertEqual(try await users.signIn("bob", password: ""), .Failed)
 }
 
+// However the name stands, one password is hashed: the time it takes says
+// nothing of who has an account.
+@test
+async fn aFailedSignInIsTheSameWorkForAnyName() throws {
+    let hashes = Atomic(0)
+    let own = cheap()
+    let counting = PasswordHasher(hash: { (password) in
+        hashes.add(1)
+        return own.hash(password: password)
+    }) { (password, stored) in
+        hashes.add(1)
+        return own.verify(password: password, against: stored)
+    }
+
+    let options = IdentityOptions(lockout: .after(2, for: .minutes(5)), requireConfirmedEmail: true)
+    let users = UserManager(store: MemoryUserStore(), hasher: counting, options: options, clock: TestClock(at: start))
+    let ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    _ = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    _ = try await users.create(userName: "passkeys-only")
+    _ = try await users.create(userName: "unconfirmed", email: "new@example.com", password: "correct horse")
+    let locked = try await users.create(userName: "locked", password: "correct horse")
+    _ = try await users.setLockoutEnd(locked, start.adding(.hours(1)))
+    for name in ["ada", "ada@example.com", "nobody", "nobody@example.com", "passkeys-only", "unconfirmed", "locked"] {
+        let before = hashes.load()
+        let result = try await users.signIn(name, password: "wrong")
+        assertEqual(hashes.load() - before, 1, name)
+        if name == "locked" {
+            assertEqual(result, .LockedOut(until: start.adding(.hours(1))))
+        } else if name != "ada@example.com" {
+            assertEqual(result, .Failed, name)
+        }
+    }
+
+    // Nor does a name taken register with less work than a new one.
+    for name in ["ada", "grace"] {
+        let before = hashes.load()
+        _ = try? await users.create(userName: name, password: "correct horse")
+        assertEqual(hashes.load() - before, 1, name)
+    }
+
+    // A password changed or checked of a user of none, too.
+    let bare = try await users.findByName("passkeys-only")!
+    let before = hashes.load()
+    expect(!(try await users.checkPassword(bare, "wrong")))
+    assertEqual(hashes.load() - before, 1)
+}
+
 @test
 async fn failuresLockAUserOutForAWhile() throws {
     let clock = TestClock(at: start)
@@ -257,7 +304,9 @@ async fn anAddressNotConfirmedIsNotAllowedWhereTheOptionsSaySo() throws {
     let users = manager(TestClock(at: start), options: IdentityOptions(requireConfirmedEmail: true))
     let ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
     assertEqual(try await users.signIn("ada", password: "correct horse"), .NotAllowed(reason: "the address is not confirmed"))
-    _ = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    // Which only whoever knows the password is told.
+    assertEqual(try await users.signIn("ada", password: "wrong"), .Failed)
+    _ = try await users.confirmEmail(try await users.findById(ada.id)!, token: users.emailConfirmationToken(for: ada))
     expect(try await users.signIn("ada", password: "correct horse").succeeded)
 }
 

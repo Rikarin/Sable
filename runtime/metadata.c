@@ -328,7 +328,7 @@ static bool conforms_by_name(const SableTypeMetadata *type, const char *name, si
     buffer[length] = 0;
     SableProtocol protocol;
     sable_set_ref(&protocol.name, buffer);
-    return sable_type_conformance(type, &protocol) != NULL;
+    return type_conforms(type, &protocol);
 }
 
 // Whether a value of the first type is one of the second — 't.isInstance(x)'

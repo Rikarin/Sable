@@ -1076,7 +1076,14 @@ a `GenericType` — its name, how many type arguments it takes, and a function
 that makes its metadata from theirs (compiler/src/SIL/SilGenGenericTypes.sb) as
 `Stack<T>.self` does in code compiled once, after asking whether each meets
 its constraints. The type arguments of a type are its metadata's, those of
-an existential of a generic protocol's instance too.
+an existential of a generic protocol's instance too. An instance made so has
+its conformances from the generic type's templates, tables of witnesses
+compiled once. Where a witness cannot be (`SABLE_GENERICS_TRACE=1` says which
+and why), there is no template, and the unit registers that instead
+(`sable_register_untemplated`): the instance's record of the conformance,
+which the generic type declares, is then not answered for, by `isSubtype`, by
+a cast or by a constraint, rather than found to have no table once called
+through (#1759).
 
 Inside such code, a type made of a type parameter as a value — `T[].self`,
 `T?.self`, `(T, Int).self`, `Box<T>.self` — is its metadata made at run

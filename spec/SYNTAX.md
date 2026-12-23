@@ -2405,6 +2405,15 @@ not meet its constraints; and it gives a type's arguments back. A generic
 protocol's stands for `any Source<…>`, whose arguments it knows, and which it
 does not make.
 
+A type the program writes nowhere, `Pair<Zoo, Row>` of two types found as it
+runs, is laid out then. A generic class with a superclass, or with a stored
+closure whose type names a type parameter, is not laid out so: `instantiate`
+never gives one, be the type used elsewhere or not. A type made so conforms
+to the protocols its generic type does, where the members that conformance
+is made of can be compiled once for every type argument, as a function
+opened on a `Type` is (above); where one cannot, `isSubtype(of:)` is false
+and `as?` gives none.
+
 ```sable
 let pair = Pair.self
 let made = pair.instantiate([Int.self, String.self])!  // Pair<Int, String>

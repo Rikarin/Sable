@@ -480,8 +480,14 @@ extension ShapeChecker {
             }
         }
 
-        if callee.functionKind == .Initializer && callee.isSynthesized && !callee.parameters.isEmpty, let made = call.type as? NamedTypeSymbol, made.isConstructed, made.typeKind == .Struct,
+        if callee.functionKind == .Initializer && callee.isSynthesized && generator.compilation.inheritedInitializers[callee] == none, let made = call.type as? NamedTypeSymbol, made.isConstructed,
             SilGen.isHeld(v(made), own) {
+            // A class's own implicit 'init()': its object is made here, its
+            // fields' initial values lowered here too (#1759).
+            if made.typeKind != .Struct {
+                return callee.parameters.isEmpty && implicitInitAllowed(callee, made)
+            }
+
             return argumentsSimple(call.arguments) && call.arguments.count == SilGen.storedFields(made.originalDefinition).count
         }
 
@@ -658,6 +664,43 @@ extension ShapeChecker {
         }
 
         return throwsAllowed(calleeSubstitution.apply(calleeThrown)) || no()
+    }
+
+    /// Whether 'Repo<T>()', of a generic class or actor that declares no
+    /// initialiser, can be made here: its object as a written initialiser
+    /// compiled once makes it, and the initial values, which are of the
+    /// class's own type parameters, for one of them bound to a type
+    /// parameter of this function, or to a type that mentions none.
+    fn implicitInitAllowed(_ callee: FunctionSymbol, _ made: NamedTypeSymbol) -> Bool {
+        let definition = made.originalDefinition
+        guard definition.typeKind == .Class || definition.typeKind == .Actor, generator.makesObjectsOnce(definition),
+            made.typeArguments.allSatisfy({ self.isOwn($0) || !self.mentions($0) }) else {
+            return no()
+        }
+
+        var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[] = []
+        for parameter in definition.typeParameters {
+            for constraint in parameter.constraints {
+                for part in CompositionTypeSymbol.partsOf(constraint) {
+                    guard let proto = part as? NamedTypeSymbol, SilGen.isTabledProtocol(proto) else {
+                        return no()
+                    }
+
+                    SilGen.require(&requirements, parameter, proto.originalDefinition)
+                }
+            }
+        }
+
+        let checker = ShapeChecker(generator, GenericShape(definition.typeParameters, requirements), callee)
+        for member in definition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, let value = generator.fieldInitializer(field), !checker.allows(value, false) {
+                return no()
+            }
+        }
+
+        describes = describes || checker.describes
+        debugDescribes = debugDescribes || checker.debugDescribes
+        return true
     }
 
     /// A subscript's 'some P' index, which says nothing of what it is bound

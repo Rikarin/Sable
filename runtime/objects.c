@@ -425,6 +425,34 @@ void sable_register_template(const char *name, const SableWitnessTable *table, c
     template_count++;
 }
 
+// The conformances of generic types that no template serves, by the generic
+// type's name: code compiled once cannot run their witnesses, so an instance
+// made at run time, which has a record of what its declaration says, does
+// not conform (#1759). Few, and asked only where a record names no table.
+static struct {
+    const char *name;
+    size_t length;
+    const SableProtocol *protocol;
+    int64_t image;
+} *untemplated;
+static int64_t untemplated_count, untemplated_capacity;
+
+void sable_register_untemplated(const char *name, const SableProtocol *protocol) {
+    if (untemplated_count == untemplated_capacity) {
+        untemplated_capacity = untemplated_capacity == 0 ? 4 : untemplated_capacity * 2;
+        untemplated = realloc(untemplated, (size_t)untemplated_capacity * sizeof *untemplated);
+        if (untemplated == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    untemplated[untemplated_count].name = name;
+    untemplated[untemplated_count].length = strlen(name);
+    untemplated[untemplated_count].protocol = protocol;
+    untemplated[untemplated_count].image = registering_image;
+    untemplated_count++;
+}
+
 typedef struct SableTemplateInstance {
     const SableTypeMetadata *type;
     const SableWitnessTable *template_table;
@@ -543,6 +571,7 @@ void sable_register_structural(const SableStructuralConformance *list, int64_t c
 static void forget_image_tables(int64_t image) {
     FORGET_IMAGE(registered_tables, registered_count, image);
     FORGET_IMAGE(templates, template_count, image);
+    FORGET_IMAGE(untemplated, untemplated_count, image);
     FORGET_IMAGE(structural, structural_count, image);
     for (SableTemplateInstance *at = __atomic_load_n(&template_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
         if (image_owns(image, at->type) || image_owns(image, at->template_table)) {
@@ -644,9 +673,34 @@ const SableWitnessTable *sable_witness_table(const SableTypeMetadata *type, cons
     return NULL;
 }
 
+// Whether the type conforms to the protocol, so that its requirements can be
+// called: it has a record, and where that names no table and no template
+// serves the type's instances, a table of the very type's own.
+static bool type_conforms(const SableTypeMetadata *type, const SableProtocol *protocol) {
+    const SableConformance *record = sable_type_conformance(type, protocol);
+    if (record == NULL || conformance_witnesses(record) != NULL || untemplated_count == 0) {
+        return record != NULL;
+    }
+
+    for (const SableTypeMetadata *at = type; at != NULL; at = superclass_of(at)) {
+        if (at->argument_count == 0 || type_name_of(at) == NULL) {
+            continue;
+        }
+
+        for (int64_t i = 0; i < untemplated_count; i++) {
+            if (same_protocol(untemplated[i].protocol, protocol) && is_instance_of(at, untemplated[i].name, untemplated[i].length)) {
+                return sable_witness_table(type, protocol) != NULL;
+            }
+        }
+    }
+
+    return true;
+}
+
 // Whether the object's dynamic type conforms to the protocol: 'x is P' on a class reference.
 bool sable_conforms(const void *object, const SableProtocol *protocol) {
-    return object != NULL && sable_conformance(*(const SableMetadata *const *)object, protocol) != NULL;
+    const SableMetadata *metadata = object == NULL ? NULL : *(const SableMetadata *const *)object;
+    return metadata != NULL && type_conforms(metadata->type, protocol);
 }
 
 // The field of the object's type that holds 'target' at 'object', or null:

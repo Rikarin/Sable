@@ -3372,6 +3372,18 @@ same beside its object, and the unit the program starts in, compiled after
 the others, makes it for their types: it is compiled again when they ask for
 something else (`.asked`). A unit's key has its dependencies' entries, since
 what they ask is in their bodies.
+*The libraries are made before the program* (#1707). A build makes the
+libraries its cache lacks in passes of their own
+(`IncrementalBuild.separately`): the standard library, then each dependency
+once all that it depends on is made, and last the program. Each pass takes
+the libraries made before it from the records the cache keeps of them, never
+from their files, as a build with a warm cache does, so that a program's IR
+and objects, and a dependency's, are the same bytes whether or not the cache
+had its libraries, and however many threads `-j` gave
+(`a-build-writes-the-same-objects-with-a-cold-and-a-warm-cache` of
+`build-cache-tests.sb`). A library's records are written once its unit is
+lowered, so the next pass does not wait for its object, which is compiled
+meanwhile.
 An unoptimised build of a single file (`sable build -O0`, `-g`, and `sable
 run` of either) is compiled the same way, the file its one unit, so that it
 compiles only itself against a warm cache; an optimised one is compiled

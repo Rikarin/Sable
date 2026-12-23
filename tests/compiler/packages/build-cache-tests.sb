@@ -146,6 +146,153 @@ import Base
 fn main() {
     print("second: \(numbersValue() + baseValue())")
 }
+//=== a-build-writes-the-same-objects-with-a-cold-and-a-warm-cache
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// #1707: a program built with its libraries was compiled against their files,
+// and against what the cache keeps of them once they were there, which made
+// other code of it. Its libraries are made first now, and it is compiled
+// against what is kept of them either way: a dependency's object and the
+// program's are the same bytes, made with one thread or several.
+cd published/base-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd published/numbers-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd app
+sable build --release -j 8 --timings | grep Built|whole
+$ target/release/app
+$ {python} -I ../objects.py release keep
+delete app/target
+sable build --release -j 1 --timings | grep Built|whole
+$ {python} -I ../objects.py release same
+delete app/target
+delete home/cache
+sable build --release -j 1 | -
+$ {python} -I ../objects.py release same
+delete app/target
+sable build -j 1 | -
+$ target/dev/app
+$ {python} -I ../objects.py dev keep
+delete app/target
+sable build -j 8 | -
+$ {python} -I ../objects.py dev same
+//--- objects.py
+# Keeps the hashes of the objects of the program and its libraries, or says
+# which are not as they were.
+import glob
+import hashlib
+import json
+import os
+import sys
+
+profile, what = sys.argv[1:]
+found = {}
+for directory in [f"target/{profile}/cache/objects", "../home/cache"]:
+    for path in glob.glob(directory + "/**/*.o*", recursive=True):
+        if path.endswith((".o", ".obj")):
+            found[os.path.relpath(path, directory).replace(os.sep, "/")] = hashlib.sha256(open(path, "rb").read()).hexdigest()
+kept = f"../{profile}.json"
+if what == "keep":
+    json.dump(found, open(kept, "w"))
+    print("kept" if found else "none found")
+else:
+    before = json.load(open(kept))
+    print("\n".join(name for name in sorted(before) if before[name] != found.get(name)) or "the same")
+//--- published/base-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "base", version: "1.0.0", dependencies: [] }
+//--- published/base-1.0.0/src/lib.sb
+module Base
+
+import Sable.Collections
+
+public struct Tally<Key: Hashable & Comparable> {
+    var counts: SortedDictionary<Key, Int> = SortedDictionary()
+
+    public init() { }
+
+    public mutating fn add(_ key: Key) {
+        counts[key] = (counts[key] ?? 0) + 1
+    }
+
+    public fn most() -> (key: Key, count: Int)? {
+        var best: (key: Key, count: Int)? = none
+        for (key, count) in counts {
+            if count > (best?.count ?? 0) {
+                best = (key: key, count: count)
+            }
+        }
+
+        return best
+    }
+}
+//--- published/numbers-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "numbers",
+    version: "1.0.0",
+    dependencies: [.registry("base", "1")],
+}
+//--- published/numbers-1.0.0/src/lib.sb
+module Numbers
+
+import Base
+
+public struct Summary {
+    public let mode: Int
+    public let sorted: Int[]
+    public let shown: String
+}
+
+public fn summary(_ numbers: Int[]) -> Summary {
+    var tally = Tally<Int>()
+    for number in numbers {
+        tally.add(number)
+    }
+
+    let sorted = numbers.sorted()
+    return Summary(mode: tally.most()?.key ?? 0, sorted: sorted, shown: "\(sorted.map { "<\($0)>" })")
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.registry("numbers", "1"), .registry("base", "1")],
+}
+//--- app/src/main.sb
+module App
+
+import Base
+import Numbers
+import Sable.Collections
+import Sable.Diagnostics
+
+struct Entry {
+    let name: String
+    let summary: Summary
+    var next: (Int, String)? = none
+}
+
+@main
+fn main() {
+    let made = summary([3, 1, 3, 2])
+    var words = Tally<String>()
+    for word in ["b", "a", "b"] {
+        words.add(word)
+    }
+
+    precondition(made.sorted.count == 4, "\(made)")
+    var entries = Set<String>()
+    entries.insert(made.shown)
+    let entry = Entry(name: words.most()?.key ?? "", summary: made)
+    print(entry)
+    print("\(entries.count) \([entry.name, "z"].sorted(by: { $0 > $1 })) \(SpanKind.Server)")
+}
 //=== a-value-a-kept-library-boxed-is-written-out
 //@ steps
 //@ env: SABLE_HOME={case}/home

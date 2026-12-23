@@ -301,7 +301,8 @@ struct BuildSettings {
 }
 
 /// What a build did: 'kind' is 'fresh' (nothing to do), 'incremental',
-/// 'whole' or 'failed'.
+/// 'whole' or 'failed'; or, of one pass of a build, 'libraries': it made
+/// some of the libraries, and the next goes on (LibrariesMade).
 struct BuildOutcome {
     let succeeded: Bool
     let errors: String[]
@@ -538,6 +539,41 @@ final class ProgramSources {
     }
 }
 
+/// The libraries a build compiled separately makes, those its cache has not:
+/// each pass of the build (IncrementalBuild.pass) lowers the ones it has
+/// everything for — the standard library, then the dependencies compiled
+/// against that alone, and so on — and the last the program. So a library,
+/// and the program, is always compiled against others as the cache keeps them
+/// (LibrarySymbols), and what it is compiled to is the same whether they
+/// were there already or not (#1707). Their objects are made while the later
+/// passes run: what those read of a library is written on its own first
+/// ('records'), before its entry in the cache is whole.
+final class LibrariesMade {
+    let pool: CodegenPool
+
+    /// Where the records of the libraries made go, a directory each.
+    let staging: String
+
+    /// The directory of the records of each library made, by the unit's name.
+    var records: Dictionary<String, String> = [:]
+
+    /// What was said of each dependency made as it was checked.
+    var warnings: Dictionary<String, String[]> = [:]
+
+    init(_ pool: CodegenPool, _ staging: String) {
+        self.pool = pool
+        self.staging = staging
+    }
+
+    /// Waits for what is still compiled, and leaves no record behind.
+    fn end() {
+        _ = pool.finish()
+        if !records.isEmpty {
+            try? Directory.remove(staging, recursive: true)
+        }
+    }
+}
+
 /// A unit of a build compiled separately: a library's unit — the standard
 /// library's, or a registry or git dependency's — is kept in the shared
 /// build cache as an archive (LibraryUnit) that programs link against,
@@ -561,6 +597,10 @@ final class BuildUnit {
 
     /// For a library's unit, where its object, archive and records are.
     var library: LibraryUnit? = none
+
+    /// Not kept, and compiled by a pass of the build after this one, which
+    /// compiles the libraries it is compiled against (LibrariesMade).
+    var waits: Bool = false
 
     /// A library unit's key in the shared cache.
     var entry: CacheKey? = none
@@ -1050,10 +1090,17 @@ struct IncrementalBuild {
     /// unit of the workspace's own — and of one reused, what was kept. A
     /// dependency's unit keeps none: its warnings are said as it is
     /// compiled, and its archive is every project's.
-    static fn unitWarnings(_ own: BuildUnit[], _ check: ((BuildUnit) -> String[])?) -> String[] {
+    /// 'made': of the dependencies compiled by an earlier pass of the build.
+    static fn unitWarnings(_ own: BuildUnit[], _ made: LibrariesMade, _ check: ((BuildUnit) -> String[])?) -> String[] {
         var warnings: String[] = []
         for unit in own {
-            if !unit.cached {
+            if unit.waits {
+                continue
+            }
+
+            if let said = made.warnings[unit.name] {
+                warnings.append(contentsOf: said)
+            } else if !unit.cached {
                 guard let checking = check else {
                     continue
                 }
@@ -1125,6 +1172,27 @@ struct IncrementalBuild {
     static fn separately(
         _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
         _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan
+    ) -> BuildOutcome {
+        let made = LibrariesMade(CodegenPool(timings, progress), Path.join(cacheDirectory, "libraries"))
+        defer {
+            made.end()
+        }
+
+        while true {
+            let outcome = IncrementalBuild.pass(sources, known, fileHashes, embeds, library, given, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, made)
+            if outcome.kind != "libraries" {
+                return outcome
+            }
+        }
+    }
+
+    /// One pass of a build compiled separately: the libraries that are not
+    /// kept and have everything they are compiled against ('libraries', and
+    /// another pass follows), or the program, once there are none.
+    static fn pass(
+        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
+        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan,
+        _ made: LibrariesMade
     ) -> BuildOutcome {
         var settings = given
         let objects = Path.join(cacheDirectory, "objects")
@@ -1537,16 +1605,19 @@ struct IncrementalBuild {
             }
         }
 
-        timings?.count("declarations keyed by name", by: used)
+        if made.records.isEmpty {
+            timings?.count("declarations keyed by name", by: used)
+        }
+
         BuildTimings.end(timings, "unit graph", started)
 
         for unit in units {
             if unit.isLibrary {
-                let kept = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, settings.native.targetOrHost)
+                let kept = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, settings.native.targetOrHost, records: made.records[unit.name])
                 unit.library = kept
                 unit.objectPath = kept.objectPath
                 unit.abiPath = kept.abi
-                unit.cached = kept.exists
+                unit.cached = kept.exists || made.records[unit.name] != none
             } else {
                 unit.objectPath = Path.join(objects, unit.key + ".o")
                 unit.abiPath = Path.withoutExtension(unit.objectPath) + ".abi"
@@ -1615,21 +1686,40 @@ struct IncrementalBuild {
             entryUnit.missed = "other units ask something else of each other's types"
         }
 
+        // The libraries before the program (LibrariesMade): of those not
+        // kept, the ones that need none that is not.
+        var lacking = Set<String>()
+        for unit in units {
+            if unit.isLibrary && !unit.cached {
+                lacking.insert(unit.name)
+            }
+        }
+
+        let makesLibraries = !lacking.isEmpty
         var stale: BuildUnit[] = []
         for unit in units {
-            if !unit.cached {
+            if unit.cached {
+                continue
+            }
+
+            unit.waits = makesLibraries && (!unit.isLibrary || unit !== standard && (!standard.cached || IncrementalBuild.needsOf(unit, own, plans).contains(where: { lacking.contains($0) })))
+            if !unit.waits {
                 stale.append(unit)
             }
         }
 
-        timings?.count("units reused", by: units.count - stale.count)
+        // Said by the last pass, in the place of the first.
+        timings?.count("units reused", by: makesLibraries ? 0 : units.count - stale.count - made.records.count)
         timings?.count("units compiled", by: stale.count)
-        IncrementalBuild.sayLooked(own, standard, cacheDirectory, cache, settings.profile)
+        if made.records.isEmpty {
+            IncrementalBuild.sayLooked(own, standard, cacheDirectory, cache, settings.profile)
+        }
+
         let steps = BuildSteps.current
         steps.of(own[0].packageName)
         if !stale.isEmpty {
             // The program checked, and each unit compiled.
-            progress.add(1 + stale.count)
+            progress.add(makesLibraries ? stale.count : 1 + stale.count)
         }
 
         // A unit compiled again is checked and lowered from its source; the
@@ -1655,10 +1745,10 @@ struct IncrementalBuild {
         // The libraries' declarations from their symbols, where each is kept:
         // the standard library's, then each dependency's after those it was
         // compiled against — as far as each is kept and has them.
-        let symbols = IncrementalBuild.librariesOf(standard, own, sources)
+        let symbols = IncrementalBuild.librariesOf(standard, own, plans, sources)
         let program = sources.program
         let target = settings.native.targetOrHost
-        var warnings = IncrementalBuild.unitWarnings(own, none)
+        var warnings = IncrementalBuild.unitWarnings(own, made, none)
         if !stale.isEmpty {
             var all = program
             all.append(contentsOf: library)
@@ -1692,7 +1782,7 @@ struct IncrementalBuild {
                     let unit = own[k]
                     // One that tries each type that conforms to a protocol has
                     // what every unit declares in its code (#953).
-                    if unit.cached || unit.isLibrary || !context.seen(unit.name) || unit.triesEach {
+                    if unit.cached || unit.waits || unit.isLibrary || !context.seen(unit.name) || unit.triesEach {
                         continue
                     }
 
@@ -1740,7 +1830,23 @@ struct IncrementalBuild {
 
             compilation.meter = bodiesChecked.meter
             LibraryGenerators.writing.withLock { $0.compilation = compilation }
-            let errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
+            var errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
+            if makesLibraries && !errors.isEmpty {
+                // A declaration of the program's own is wrong: said with what
+                // else is, as where the libraries were kept.
+                for unit in own {
+                    if unit.waits {
+                        for tree in unit.trees {
+                            checking.insert(tree)
+                        }
+
+                        unit.waits = false
+                    }
+                }
+
+                errors = IncrementalBuild.diagnostics(compilation, all, program, checking, .Error)
+            }
+
             // The program's own: the standard library's are not the
             // program's to act on. A unit of the workspace's is reused with
             // those it had (unitWarnings).
@@ -1774,7 +1880,7 @@ struct IncrementalBuild {
                 return byFile
             }
 
-            warnings = IncrementalBuild.unitWarnings(own, { unit in
+            warnings = IncrementalBuild.unitWarnings(own, made, { unit in
                 var mine = Set<SourceFile>()
                 for tree in unit.trees {
                     if checked.contains(tree) {
@@ -1815,11 +1921,13 @@ struct IncrementalBuild {
 
             // Said now, above the bar, while the units are lowered and
             // compiled; with no bar, by the caller once the build is done.
-            if ProgressDisplay.isShown && !warnings.isEmpty {
+            if !makesLibraries && ProgressDisplay.isShown && !warnings.isEmpty {
                 warned?.early(warnings)
             }
 
-            progress.step()
+            if !makesLibraries {
+                progress.step()
+            }
 
             let index = timings == none ? .index(compilation) : timings!.measure("index", { SilProgram.index(compilation) })
             // A library's files are named the same in every program, and
@@ -1879,7 +1987,7 @@ struct IncrementalBuild {
                 k -= 1
             }
 
-            if !own[0].isLibrary && !own[0].cached {
+            if !own[0].isLibrary && !own[0].cached && !own[0].waits {
                 ordered.append(own[0])
             }
 
@@ -1905,7 +2013,7 @@ struct IncrementalBuild {
             // more after the others of the program's own, before the unit
             // the program starts in, against what they said; they are
             // checked against what it said the first time (#996).
-            let pool = CodegenPool(timings, progress)
+            let pool = made.pool
             var retried = Set<String>()
             var at = 0
             while at < ordered.count {
@@ -2106,6 +2214,15 @@ struct IncrementalBuild {
                     let abi = lowered.abi
                     let asks = lowered.asks
                     let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
+                    // What the passes after this one read of it.
+                    let records = Path.join(made.staging, unit.entry!.hash)
+                    _ = try? Directory.create(records, recursive: true)
+                    let staged = LibraryUnit(cache, unit.entry!, settings.profile, unit.libraryName, target, records: records)
+                    if staged.writeRecords(abi, asks, roots, files, in: records) {
+                        made.records[name] = records
+                        made.warnings[name] = IncrementalBuild.inOrder(unit.trees, fileWarnings[name] ?? [:])
+                    }
+
                     let making = pool.unit(unit.packageName, name, objects: 1)
                     pool.start(name, making, library: true, waitsForTasks: true) {
                         kept.write(abi, asks, roots, { temporary in LlvmCompile.compile(ir!, temporary, native, unit: name) }, target, files)
@@ -2150,6 +2267,17 @@ struct IncrementalBuild {
                 }
             }
 
+            if makesLibraries {
+                fronts.write()
+                // One whose records could not be written is read from its
+                // entry, once that is whole.
+                if stale.contains(where: { made.records[$0.name] == none }), let failed = pool.finish() {
+                    return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+                }
+
+                return BuildOutcome(true, [], "libraries", stale.count, 0)
+            }
+
             if let failed = pool.finish() {
                 return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
             }
@@ -2174,7 +2302,7 @@ struct IncrementalBuild {
                     return again
                 }
 
-                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count, again.reused - stale.count)
+                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count + made.records.count, again.reused - stale.count - made.records.count)
                 outcome.warnings = again.warnings
                 return outcome
             }
@@ -2189,10 +2317,15 @@ struct IncrementalBuild {
                     return again
                 }
 
-                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count, again.reused - stale.count)
+                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count + made.records.count, again.reused - stale.count - made.records.count)
                 outcome.warnings = again.warnings
                 return outcome
             }
+        }
+
+        // The libraries, where nothing of the program was compiled.
+        if let failed = made.pool.finish() {
+            return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
         }
 
         // The runtime, as an archive of its own.
@@ -2253,23 +2386,23 @@ struct IncrementalBuild {
                 }
             }
 
-            let made = NativeObjects.linkLibrary(parts, executable, .Dynamic, settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
+            let plugin = NativeObjects.linkLibrary(parts, executable, .Dynamic, settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
             linking.end(timings, "link")
-            if !made.succeeded {
-                return .failed(["the plugin did not link:\n\(made.output)"])
+            if !plugin.succeeded {
+                return .failed(["the plugin did not link:\n\(plugin.output)"])
             }
 
-            var outcome = BuildOutcome(true, [], "incremental", stale.count, units.count - stale.count)
+            var outcome = BuildOutcome(true, [], "incremental", stale.count + made.records.count, units.count - stale.count - made.records.count)
             outcome.warnings = warnings
             return outcome
         }
 
         var linked = IncrementalBuild.linkInputs(units, settings)
         if let hostManifest = settings.native.pluginHostManifest {
-            let (made, object) = NativeBuild.pluginHostObject(settings.native, hostManifest, cache, objects)
-            if !made.succeeded {
+            let (table, object) = NativeBuild.pluginHostObject(settings.native, hostManifest, cache, objects)
+            if !table.succeeded {
                 linking.end(timings, "link")
-                return .failed(["internal error: the table of the runtime's symbols did not compile:\n\(made.output)"])
+                return .failed(["internal error: the table of the runtime's symbols did not compile:\n\(table.output)"])
             }
 
             linked.append(object)
@@ -2377,7 +2510,7 @@ struct IncrementalBuild {
 
         BuildTimings.end(timings, "cache upkeep", started)
 
-        var outcome = BuildOutcome(true, [], "incremental", stale.count, units.count - stale.count)
+        var outcome = BuildOutcome(true, [], "incremental", stale.count + made.records.count, units.count - stale.count - made.records.count)
         outcome.warnings = warnings
         return outcome
     }
@@ -3596,15 +3729,16 @@ struct IncrementalBuild {
     /// from their symbols (Compilation.create's 'libraries'): the standard
     /// library's, then each kept dependency's after those it depends on
     /// (which come after it in 'own'), its trees then over its source,
-    /// parsed only where something asks. As far as each is kept and has
-    /// symbols: one that is not is declared from source, and so is every one
-    /// after it, which may name it.
-    static fn librariesOf(_ standard: BuildUnit, _ own: BuildUnit[], _ sources: ProgramSources) -> LibrarySymbols[] {
+    /// parsed only where something asks. One that is not kept, or has no
+    /// symbols, is declared from source, and so is every one that depends on
+    /// it.
+    static fn librariesOf(_ standard: BuildUnit, _ own: BuildUnit[], _ plans: UnitPlan[], _ sources: ProgramSources) -> LibrarySymbols[] {
         guard let symbols = IncrementalBuild.symbolsOf(standard) else {
             return []
         }
 
         var libraries = [symbols]
+        var fromSource = Set<String>()
         var i = own.count
         while i > 0 {
             i -= 1
@@ -3613,13 +3747,16 @@ struct IncrementalBuild {
                 continue
             }
 
-            guard unit.cached, let kept = unit.library, File.exists(kept.symbols), let bytes = try? File.readBytes(kept.symbols) else {
-                break
+            let needs = IncrementalBuild.needsOf(unit, own, plans)
+            guard unit.cached, !needs.contains(where: { fromSource.contains($0) }), let kept = unit.library, File.exists(kept.symbols), let bytes = try? File.readBytes(kept.symbols) else {
+                fromSource.insert(unit.name)
+                continue
             }
 
             unit.trees = sources.deferred(i)
             guard let read = LibrarySymbols.read(bytes, unit.trees) else {
-                break
+                fromSource.insert(unit.name)
+                continue
             }
 
             libraries.append(read)

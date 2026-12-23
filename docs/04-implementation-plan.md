@@ -3224,6 +3224,17 @@ member at a time.
   one of a library module nothing imports yet (every library module is
   compiled once, in the background, for its names; until then a list of
   names is marked incomplete, so that the editor asks again).
+- The kind of a place, for an editor's snippets and postfix templates
+  (`sable/placeKind`, of a text document position, #1411): `{ kind }`, one of
+  `file` (with `statements`, whether the file runs statements at its top),
+  `typeMembers` (with `type`, what declares them: `struct`, `extension`),
+  `statement`, `expression`, `type`, `attribute`, `parameterList`,
+  `matchArms`, `accessors`, `name`, `comment`, `string` and `disabled` (what
+  an `#if` leaves out). After a value and a `.`, `receiver` is the value's
+  `range`, its `type` as written, its `typeKind` (`array`, `optional`,
+  `enum`…) and whether `for` goes over it (`iterable`). The kind is read from
+  the tree the parser recovered, so it is there in code that is not whole and
+  compiles nothing; only the receiver's type is bound, as a completion's is.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred

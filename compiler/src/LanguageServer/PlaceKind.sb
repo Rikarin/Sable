@@ -1,0 +1,291 @@
+module Main
+
+// 'sable/placeKind' (#1411): what kind of place a position is — where a
+// file's declarations go, a type's members, a statement, an expression, a
+// comment — for an editor to offer the snippets and templates that go
+// there; and what a value before a '.' is, for a postfix template
+// ('value.if', 'list.for'). The kind is read from the tree alone, as the
+// parser recovered it, so it compiles nothing and answers in code that is
+// broken too; the value's type is bound as a completion binds it.
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// What kind of place a position is. The protocol's names are these, from
+/// a small letter.
+enum PlaceKind {
+    /// Where a file's declarations go.
+    File
+
+    /// Where a type's or an extension's members go.
+    TypeMembers
+
+    /// Where a statement goes: a body, a closure, an arm of a 'match' that
+    /// is a statement.
+    Statement
+
+    /// Where a value goes.
+    Expression
+
+    /// Where a type is written.
+    Type
+
+    /// An attribute's name, after its '@'.
+    Attribute
+
+    /// Among a function's or a closure's parameters.
+    ParameterList
+
+    /// Where a 'match' has its next 'case'.
+    MatchArms
+
+    /// Where a property has its next accessor.
+    Accessors
+
+    /// The name a declaration gives.
+    Name
+
+    Comment
+
+    /// A string's or a character's text, not a value in it.
+    String
+
+    /// What an '#if' leaves out.
+    Disabled
+}
+
+extension LanguageServer {
+    /// 'sable/placeKind', of a text-document position: '{ kind, ... }'. At
+    /// a type's members, 'type' says what declares them ('struct',
+    /// 'extension'); at a file's top, 'statements' that the file runs
+    /// statements there; and after a value and a '.', 'receiver' says what
+    /// the value is: '{ range, type, typeKind, iterable }'.
+    fn placeKind(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        let (document, offset) = try locate(snapshot, parameters)
+        let root = document.file.root
+        let (kind, holder) = LanguageServer.placeKindOf(root, document.lines.bytes, offset)
+        let name = "\(kind)"
+        var members = [member("kind", text(name.slice(from: 0, to: 1).lowercased() + name.slice(from: 1, to: name.count)))]
+        if kind == .TypeMembers, let type = holder {
+            members.append(member("type", text(GeneratorRequests.typeParts(type)?.keyword ?? "extension")))
+        }
+
+        if kind == .File, let unit = CompilationUnitSyntax.cast(root) {
+            members.append(member("statements", boolean(unit.members.contains(where: { TopLevelStatementSyntax.cast($0) != none }))))
+        }
+
+        if kind == .Expression, let access = LanguageServer.accessBefore(root, LanguageServer.nameStart(document.lines.bytes, offset)) {
+            let receiver = access.expression.node
+            let model = try editContext(snapshot, document, offset).model
+            // A type's name before the '.' is no value.
+            if model.getBoundNode(receiver) as? BoundTypeExpression == none, let type = model.getDeclaredTypeOf(receiver) ?? model.getTypeOf(receiver), !type.isError {
+                members.append(member("receiver", object([
+                    member("range", Lsp.range(document.lines.rangeOf(receiver.span))),
+                    member("type", text(SymbolDisplay.type(type))),
+                    member("typeKind", text(GeneratorTypeTable.shape(type).0)),
+                    member("iterable", boolean(LanguageServer.isIterable(type))),
+                ])))
+            }
+        }
+
+        return object(members)
+    }
+
+    /// Whether 'for' goes over a type's values.
+    static fn isIterable(_ type: TypeSymbol) -> Bool {
+        if type is ArrayTypeSymbol {
+            return true
+        }
+
+        return Conversions.supertypes(type).contains(where: { ["Sequence", "AsyncSequence"].contains($0.name) && GeneratorTypeTable.moduleOf($0) == CoreLibrary.moduleName })
+    }
+
+    /// The access to a member whose '.' is just before an offset.
+    static fn accessBefore(_ root: SyntaxNode, _ start: Int) -> MemberAccessExpressionSyntax? {
+        guard let dot = LanguageServer.tokenBefore(root, start), dot.kind == SableKind.DotToken.raw || dot.kind == SableKind.QuestionDotToken.raw,
+            let parent = LanguageServer.tokenParent(dot) else {
+            return none
+        }
+
+        return MemberAccessExpressionSyntax.cast(parent)
+    }
+
+    /// The kind of place an offset is, and the node it is a place of, where
+    /// that says more: the type whose members go there.
+    static fn placeKindOf(_ root: SyntaxNode, _ bytes: U8[], _ offset: Int) -> (kind: PlaceKind, holder: SyntaxNode?) {
+        if let inside = LanguageServer.textAround(root, offset) {
+            return (kind: inside, holder: none)
+        }
+
+        // Where the name the caret is in starts, before the modifiers
+        // written already: 'public static |' is where 'static' is.
+        var start = LanguageServer.nameStart(bytes, offset)
+        var before = LanguageServer.tokenBefore(root, start)
+        while let token = before, LanguageServer.declarationModifiers.contains(token.text), token.kind != SableKind.UnsafeKeyword.raw, token.kind != SableKind.AsyncKeyword.raw,
+            token.parent.map({ ArgumentSyntax.cast($0) == none && IdentifierNameSyntax.cast($0) == none && MemberAccessExpressionSyntax.cast($0) == none }) ?? true {
+            start = token.span.start
+            before = token.previous.flatMap { LanguageServer.tokenBefore(root, $0.span.end) }
+        }
+
+        guard let previous = before else {
+            return (kind: .File, holder: none)
+        }
+
+        let kind = previous.kind as SableKind
+        let parent = LanguageServer.tokenParent(previous)
+        match kind {
+            case .AtToken => return (kind: .Attribute, holder: none)
+            case .LetKeyword, .VarKeyword, .ConstKeyword, .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .UnionKeyword, .EnumKeyword, .ProtocolKeyword, .AliasKeyword =>
+                return (kind: .Name, holder: none)
+            case .ExtensionKeyword => return (kind: .Type, holder: none)
+            case _                 => { }
+        }
+
+        if kind == .IdentifierToken || kind == .ImportKeyword || kind == .ModuleKeyword || kind == .DotToken, let holder = parent, LanguageServer.isModuleName(holder) {
+            // The next line's: the name has ended.
+            if !LanguageServer.newLineBetween(bytes, previous.span.end, start) {
+                return (kind: .Name, holder: none)
+            }
+        }
+
+        // An arm's body: a statement where the 'match' is one.
+        if kind == .FatArrowToken, let holder = parent, let arm = MatchArmSyntax.cast(holder) {
+            let whole = LanguageServer.syntaxParent(arm.node)
+            let isStatement = whole.flatMap { LanguageServer.syntaxParent($0) }.map({ ExpressionStatementSyntax.cast($0) != none }) ?? false
+            return (kind: isStatement ? .Statement : .Expression, holder: none)
+        }
+
+        // After a closure's 'a, b in', its body.
+        if kind == .InKeyword, let holder = parent, ClosureHeaderSyntax.cast(holder) != none {
+            return (kind: .Statement, holder: none)
+        }
+
+        let place = LanguageServer.completionPlace(root, bytes, start)
+        match place {
+            case .Attribute => return (kind: .Attribute, holder: none)
+            case .TopLevel  => return (kind: .File, holder: none)
+            case .Statement => return (kind: .Statement, holder: none)
+            case .Type      => return (kind: .Type, holder: none)
+            case .Member    => return (kind: .TypeMembers, holder: LanguageServer.typeAround(previous, start))
+            case _          => { }
+        }
+
+        // A place in a list, by what the list is.
+        var child: SyntaxNode? = none
+        var at = parent
+        while let node = at {
+            if node.span.start < start && (start < node.span.end || (node.lastToken?.isMissing ?? false)) {
+                if ParameterSyntax.cast(node) != none || ClosureParameterSyntax.cast(node) != none {
+                    // Its name: what is after its ':' is its type's, or its
+                    // default's.
+                    return (kind: previous.kind == SableKind.EqualsToken.raw ? .Expression : .ParameterList, holder: none)
+                }
+
+                if let list = ParameterListSyntax.cast(node), start > list.openToken.span.start {
+                    return (kind: .ParameterList, holder: none)
+                }
+
+                if CaptureListSyntax.cast(node) != none || ClosureHeaderSyntax.cast(node) != none || ClosureSignatureSyntax.cast(node) != none {
+                    return (kind: .ParameterList, holder: none)
+                }
+
+                if let whole = MatchExpressionSyntax.cast(node), start >= whole.openBraceToken.span.end, child == none || start >= child!.span.end {
+                    return (kind: .MatchArms, holder: none)
+                }
+
+                if let accessors = AccessorListSyntax.cast(node), start >= accessors.openBraceToken.span.end {
+                    return (kind: .Accessors, holder: none)
+                }
+
+                if TypeSyntax.cast(node) != none || BaseTypeListSyntax.cast(node) != none || GenericParameterListSyntax.cast(node) != none || TypeArgumentListSyntax.cast(node) != none {
+                    return (kind: .Type, holder: none)
+                }
+
+                if ExpressionSyntax.cast(node) != none || StatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                    break
+                }
+            }
+
+            child = node
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return (kind: .Expression, holder: none)
+    }
+
+    /// Whether a node is, or is in, a file's 'module' line or an 'import'.
+    static fn isModuleName(_ node: SyntaxNode) -> Bool {
+        var at: SyntaxNode? = node
+        while let each = at {
+            if ModuleDeclarationSyntax.cast(each) != none || ImportDeclarationSyntax.cast(each) != none {
+                return true
+            }
+
+            if DeclarationSyntax.cast(each) != none || StatementSyntax.cast(each) != none || ExpressionSyntax.cast(each) != none {
+                return false
+            }
+
+            at = each.parent
+        }
+
+        return false
+    }
+
+    /// The comment, the string or the disabled text an offset is in.
+    static fn textAround(_ root: SyntaxNode, _ offset: Int) -> PlaceKind? {
+        if offset > 0, let trivia = root.trivia(at: offset - 1) {
+            let kind = trivia.kind as SableKind
+            let ended = trivia.text.hasSuffix("*/") && trivia.span.end == offset
+            if trivia.span.start < offset && !ended {
+                match kind {
+                    case .LineCommentTrivia, .BlockCommentTrivia, .DocCommentTrivia, .ModuleDocCommentTrivia => return .Comment
+                    case .DisabledTextTrivia                                                                 => return .Disabled
+                    case _                                                                                   => { }
+                }
+            }
+        }
+
+        guard let token = root.token(at: offset > 0 ? offset - 1 : 0) else {
+            return none
+        }
+
+        let kind = token.kind as SableKind
+        match kind {
+            // In an interpolated string, but not in a value in it.
+            case .InterpolatedStringStartToken, .InterpolatedTextToken, .InterpolationEndToken => return token.span.start < offset ? .String : none
+            case .StringLiteralToken, .MultilineStringLiteralToken, .RawStringLiteralToken, .CharLiteralToken => {
+                if token.span.start >= offset {
+                    return none
+                }
+
+                // After its last quote, unless it has none.
+                let written = token.text
+                let quote = kind == .CharLiteralToken ? "'" : "\""
+                let bare = written.replacing("#", with: "")
+                let closed = bare.hasSuffix(quote) && bare.count > (bare.hasPrefix("\"\"\"") ? 5 : 1)
+                return offset < token.span.end || !closed ? .String : none
+            }
+            case _ => return none
+        }
+    }
+
+    /// The type or extension whose members' place an offset is.
+    static fn typeAround(_ before: SyntaxToken, _ start: Int) -> SyntaxNode? {
+        var at = LanguageServer.tokenParent(before)
+        while let node = at {
+            if node.span.start < start && (start < node.span.end || (node.lastToken?.isMissing ?? false))
+                && (GeneratorRequests.typeParts(node) != none || ExtensionDeclarationSyntax.cast(node) != none) {
+                return node
+            }
+
+            at = LanguageServer.syntaxParent(node)
+        }
+
+        return none
+    }
+}

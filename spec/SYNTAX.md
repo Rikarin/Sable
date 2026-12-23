@@ -909,7 +909,7 @@ public open class Document: Serializable, Equatable {
   subscript only read that gives `Self` (or `Self?`, `Self[]`, a tuple of
   them) gives an object of the class it is called on, a subclass's where that
   is one: `B.make()` is a `B`, for `static fn make() -> Self` of its
-  superclass `A`. In such a member `Self` is that class: `self` is one,
+  superclass `A`. One that gives `Self.Type` gives that class. In such a member `Self` is that class: `self` is one,
   `Self(…)` makes one with a `required` initialiser (S3045), and an `A` is
   not (S3004). In a parameter, a stored property and the other members of the
   class, `Self` is the class itself; in a `final` class it always is.

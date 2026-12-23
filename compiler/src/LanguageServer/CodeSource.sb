@@ -1,0 +1,243 @@
+module Main
+
+// The code a refactoring reads and changes: a document's, or an example's in
+// one of its doc comments, each with what the compiler knows of it; and
+// every use of a declaration in the workspace, as references and rename
+// find them, but with the code around each to change.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A document's code, or an example's in its doc comments, with its model.
+final class CodeSource {
+    let analysis: Analysis
+    let document: LspDocument
+    let tree: SourceFile
+    let model: SemanticModel
+
+    // The model's, which does not keep it: an example's is held here alone.
+    // sable:allow unused_internal
+    let compilation: Compilation
+
+    init(_ analysis: Analysis, _ document: LspDocument, _ tree: SourceFile, _ compilation: Compilation) {
+        self.analysis = analysis
+        self.document = document
+        self.tree = tree
+        self.compilation = compilation
+        model = compilation.getSemanticModel(tree)
+    }
+
+    /// Whether it is an example, and not the document's own code.
+    var isExample: Bool => tree !== document.file
+
+    /// Where a span of it is in the document: an example's line is the
+    /// comment's, without its '/// '.
+    fn inDocument(_ span: TextSpan) -> TextSpan {
+        return TextSpan(from: inDocument(span.start), to: inDocument(span.end))
+    }
+
+    fn inDocument(_ offset: Int) -> Int {
+        if !isExample {
+            return offset
+        }
+
+        let lines = SourceLines(tree.text)
+        let own = SourceLines(document.text)
+        let position = lines.linePosition(offset)
+        let column = offset - lines.position(position.line, 1)
+        return own.position(position.line, 1) + LanguageServer.docPrefixLength(own.lineText(position.line)) + column
+    }
+
+    /// The model of the member a node is in.
+    fn modelOf(_ node: SyntaxNode) -> SemanticModel {
+        return SemanticModel.findMember(tree.root, node.span.start).map { model.getMemberModel($0) } ?? model
+    }
+
+    /// Where a node is, as a refusal says it.
+    fn place(_ node: SyntaxNode) -> String => LanguageServer.placeText(document, inDocument(node.span.start))
+}
+
+/// A use of a declaration: its name in some code.
+struct CodeUse {
+    let source: CodeSource
+    let token: SyntaxToken
+}
+
+/// A call of a function, or of one bound to it, in some code.
+struct CodeCall {
+    let source: CodeSource
+    let syntax: InvocationExpressionSyntax
+    let bound: BoundCall
+}
+
+extension LanguageServer {
+    /// The errors of the examples in documents' doc comments that mention
+    /// one of some names: each as the document and the offset it is at.
+    static fn exampleErrors(_ analysis: Analysis, _ documents: LspDocument[], _ names: Set<String>) -> (document: LspDocument, offset: Int, error: SableDiagnostic)[] {
+        var found: (document: LspDocument, offset: Int, error: SableDiagnostic)[] = []
+        for source in LanguageServer.exampleSources(analysis, mentioning: { text in
+            names.contains(where: { text.contains($0) })
+        }, of: documents) {
+            for member in Analysis.membersOf(source.tree.root) {
+                for diagnostic in source.model.getMemberModel(member).getDiagnostics() where diagnostic.severity == .Error {
+                    found.append((document: source.document, offset: source.inDocument(diagnostic.span.start), error: diagnostic))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// A symbol as each analysis that compiles its declaration has it: the
+    /// one it was found in, and each other package that depends on its.
+    fn counterparts(_ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol) throws(LspError) -> (analysis: Analysis, symbol: Symbol)[] {
+        var found = [(analysis: analysis, symbol: symbol)]
+        guard let declaration = symbol.declarations.first, let owner = analysis.documentOf(declaration), let name = Symbol.nameTokenOf(symbol, declaration) else {
+            return found
+        }
+
+        let path = LspWorkspace.fullPath(owner.file.path)
+        for project in snapshot.layout.allProjects where project.directory != analysis.key && project !== ProjectLayout.libraryCopies {
+            let key = project.directory
+            if snapshot.layout.keyOf(path) != key && !project.dependencies.contains(where: { LspWorkspace.fullPath($0.path) == path }) {
+                continue
+            }
+
+            var named = false
+            for (_, each) in snapshot.documents where !named && each.text.contains(symbol.name) && snapshot.keyOf(each) == key {
+                named = true
+            }
+
+            if !named {
+                continue
+            }
+
+            let other = try analysisOf(snapshot, key)
+            if other.contains(owner.file), let same = other.model(owner.file).getSymbolAt(name.span.start) {
+                found.append((analysis: other, symbol: same))
+            }
+        }
+
+        return found
+    }
+
+    /// The code of each document, and of each example in one, that mentions
+    /// a name, in the analyses of 'counterparts': each document once.
+    static fn sources(_ analyses: Analysis[], mentioning name: String) -> CodeSource[] {
+        var found: CodeSource[] = []
+        var seen = Set<String>()
+        for analysis in analyses {
+            var fresh: LspDocument[] = []
+            for document in analysis.documents where document.text.contains(name) {
+                if seen.insert(LspWorkspace.keyOf(document.uri)) {
+                    fresh.append(document)
+                    found.append(CodeSource(analysis, document, document.file, analysis.compilation))
+                }
+            }
+
+            found.append(contentsOf: LanguageServer.exampleSources(analysis, mentioning: { $0.contains(name) }, of: fresh))
+        }
+
+        return found
+    }
+
+    /// Every use of a symbol by its name in the workspace, its declaration
+    /// among them, in documents and in the examples of their doc comments.
+    fn uses(_ snapshot: LspSnapshot, _ analysis: Analysis, _ symbol: Symbol) throws(LspError) -> CodeUse[] {
+        var found: CodeUse[] = []
+        let known = try counterparts(snapshot, analysis, symbol)
+        for source in LanguageServer.sources(known.map { $0.analysis }, mentioning: symbol.name) {
+            guard let same = known.first(where: { $0.analysis === source.analysis })?.symbol else {
+                continue
+            }
+
+            for span in source.model.findReferences(same) {
+                if let token = SemanticModel.findToken(source.tree.root, span.start) {
+                    found.append(CodeUse(source: source, token: token))
+                }
+            }
+
+            analyses.bound(source.analysis)
+        }
+
+        return found
+    }
+
+    /// The call a function's name is the callee of, or that makes a value of
+    /// the type it names.
+    static fn callAround(_ token: SyntaxToken) -> InvocationExpressionSyntax? {
+        var child = token.parent
+        while let node = child, let parent = LanguageServer.syntaxParent(node) {
+            if let call = InvocationExpressionSyntax.cast(parent) {
+                return call.expression.node == node ? call : none
+            }
+
+            if let access = MemberAccessExpressionSyntax.cast(parent), access.name.node == node {
+                child = parent
+            } else if let member = ImplicitMemberAccessExpressionSyntax.cast(parent), member.name.node == node {
+                child = parent
+            } else {
+                return none
+            }
+        }
+
+        return none
+    }
+
+    /// The bound call of a call's syntax.
+    static fn boundCall(_ source: CodeSource, _ call: InvocationExpressionSyntax) -> BoundCall? {
+        return source.modelOf(call.node).getBoundNode(call.node).flatMap { SemanticModel.unconverted($0) as? BoundCall }
+    }
+
+    /// Every call of a function in the workspace. Any other use of its name
+    /// — as a value, in a pattern — is in 'others'. An initialiser's are
+    /// found by what each call is bound to.
+    fn calls(_ snapshot: LspSnapshot, _ analysis: Analysis, _ function: FunctionSymbol) throws(LspError) -> (calls: CodeCall[], others: CodeUse[]) {
+        var calls: CodeCall[] = []
+        var others: CodeUse[] = []
+        if function.functionKind != .Initializer {
+            for use in try uses(snapshot, analysis, function) {
+                if let declared = use.source.modelOf(use.token.parent!).getSymbolAt(use.token.span.start), !use.source.isExample, let first = declared.declarations.first,
+                    let name = Symbol.nameTokenOf(declared, first), name.span == use.token.span, first.root == use.source.tree.root {
+                    continue
+                }
+
+                if let call = LanguageServer.callAround(use.token), let bound = LanguageServer.boundCall(use.source, call) {
+                    calls.append(CodeCall(source: use.source, syntax: call, bound: bound))
+                } else {
+                    others.append(use)
+                }
+            }
+
+            return (calls: calls, others: others)
+        }
+
+        // 'T(…)', '.init(…)', 'self.init(…)' and 'super.init(…)'.
+        var owner = function.containingSymbol
+        if let ext = owner as? ExtensionSymbol {
+            owner = ext.extendedType
+        }
+
+        var known = [(analysis: analysis, symbol: function as Symbol)]
+        for (other, type) in owner == none ? [] : try counterparts(snapshot, analysis, owner!) where other !== analysis {
+            if let same = (type as? NamedTypeSymbol)?.members(named: "init").first(where: { SemanticModel.sameSymbol($0, function) }) {
+                known.append((analysis: other, symbol: same))
+            }
+        }
+
+        for source in LanguageServer.sources(known.map { $0.analysis }, mentioning: "(") {
+            let symbol = known.first(where: { $0.analysis === source.analysis })!.symbol
+            for node in source.tree.root.descendantNodes() {
+                guard let call = InvocationExpressionSyntax.cast(node), let bound = LanguageServer.boundCall(source, call), SemanticModel.sameSymbol(bound.function, symbol) else {
+                    continue
+                }
+
+                calls.append(CodeCall(source: source, syntax: call, bound: bound))
+            }
+        }
+
+        return (calls: calls, others: others)
+    }
+}

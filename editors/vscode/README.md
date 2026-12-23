@@ -19,6 +19,8 @@ through `sable` too.
   code after reads comes back). **Organize imports** sorts the imports and drops the unused ones;
   to run it on save, add `"source.organizeImports": "explicit"` to `editor.codeActionsOnSave`.
   Each edit is formatted when the file was.
+- **A file moved** to another module's folder has its `module` line, its imports and what must be
+  `public` changed with it.
 - **Inlay hints** for inferred types (of locals, and of closures), for the parameter an argument
   without a label is for, and for the roots the compiler infers; each kind can be turned off.
 - **Status**: the `{}` by the language's name in the status bar shows the package the file is in,

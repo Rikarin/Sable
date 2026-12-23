@@ -3235,6 +3235,18 @@ member at a time.
   `enum`…) and whether `for` goes over it (`iterable`). The kind is read from
   the tree the parser recovered, so it is there in code that is not whole and
   compiles nothing; only the receiver's type is bound, as a completion's is.
+- Files moved (`workspace/willRenameFiles`, for `**/*.sb`, #1430): one that
+  goes to a folder whose files are of another module is given that `module`
+  line; it imports what it used of its old module, what used it imports the
+  new one, and what is named across the two is made `public` with what its
+  signature names (a struct's own initialiser written out), in every member of the
+  workspace that depends on the package and in doc examples. Files moved
+  together see each other as they did. Where the folder has no module, more
+  than one, or the file's own, there is no edit. The `public`s are annotated,
+  to be confirmed, for a client that takes annotations.
+  The edit is tried first (`EditPlan.sb`): the packages it reaches are
+  compiled with it, and it is not given where there is a new error or a name
+  would name another declaration than it did.
 - Inlay hints: the type of each `let`/`var` written without one; the
   parameter an argument without a label is for, where the call takes more than
   one and the argument is not already that name; a closure's inferred

@@ -276,6 +276,9 @@ of these (a line starting `//` is a comment):
 | `log "<text>"` | the server logs (on standard error) a line with the text, not taken by an earlier `log`; shown from the text on, with `<n> ms` as `{n} ms` |
 | `open <path>` | `textDocument/didOpen` of that file of the case, version 1, with its text |
 | `write <path> "<text>"`, `delete <path>`, `copy <from> <to>` | a file of the case's directory written, deleted, or copied there (a directory with what is in it) |
+| `refactor <path> <line>:<character>[-<line>:<character>] <id> [<options>]` | `sable/refactor` of that place of a file of the case's, lines and characters from 0 as the protocol has them, `<options>` its JSON: the reason, where it is refused; else its edit is made, as `apply` makes one |
+| `apply <id>` | the workspace edit that request `<id>` was answered with (its `result`, or that one's `edit`), made in a copy of the case's directory: how each file it changes, makes or moves differs, then what `sable check` says of the program there. The files a `workspace/willRenameFiles` asked about are moved in the copy after its edit |
+| `run` | `sable run` of the case's package and of the copy: whether they print the same |
 | `raw "<text>"` | the text written to the server as it is, unframed |
 
 A pattern is JSON that a message matches when it has what the pattern has:

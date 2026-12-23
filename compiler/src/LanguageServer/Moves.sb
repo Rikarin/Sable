@@ -1,0 +1,441 @@
+module Main
+
+// Code that goes to another file or module (#1430, #1201): what it uses
+// and what uses it are then seen from elsewhere. An import is added where a
+// file names what is now another module's; a declaration used from another
+// module is made public, with the types its signature names; and one
+// private to its file is made its module's. 'workspace/willRenameFiles'
+// is this for whole files, moved by the editor.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// Code that goes elsewhere: a document, or a declaration of one.
+struct MovedCode {
+    let document: LspDocument
+
+    /// The declaration; none for the whole document.
+    let node: SyntaxNode?
+
+    /// The file it is in after, and that file's module.
+    let path: String
+    let moduleName: String?
+
+    fn holds(_ document: LspDocument, _ offset: Int) -> Bool {
+        return self.document.file === document.file && (node.map { $0.span.contains(offset) } ?? true)
+    }
+}
+
+/// Works out what a move needs beside it, into a plan.
+final class MovePlanner {
+    let server: LanguageServer
+    let snapshot: LspSnapshot
+    let plan: EditPlan
+    let moved: MovedCode[]
+
+    /// The import lines the code of a file that is made is to have, by the
+    /// file's key.
+    var needed: Dictionary<String, String[]> = [:]
+
+    /// The declarations seen to, by where they are.
+    var opened = Set<String>()
+
+    init(_ server: LanguageServer, _ snapshot: LspSnapshot, _ plan: EditPlan, _ moved: MovedCode[]) {
+        self.server = server
+        self.snapshot = snapshot
+        self.plan = plan
+        self.moved = moved
+    }
+
+    /// Where a place is after: the file's key and its module.
+    fn after(_ document: LspDocument, _ offset: Int) -> (key: String, moduleName: String?, isMoved: Bool) {
+        if let to = moved.first(where: { $0.holds(document, offset) }) {
+            return (key: LspWorkspace.keyOf(LspWorkspace.uriOf(to.path)), moduleName: to.moduleName, isMoved: true)
+        }
+
+        return (key: LspWorkspace.keyOf(document.uri), moduleName: LanguageServer.moduleOf(document), isMoved: false)
+    }
+
+    /// Looks through all that names what moves, and all that it names.
+    fn run() throws(LspError) {
+        var names = Set<String>()
+        var paths = Set<String>()
+        for each in moved {
+            paths.insert(LspWorkspace.fullPath(each.document.file.path))
+            for token in (each.node ?? each.document.file.root).descendantTokens() where token.kind == SableKind.IdentifierToken.raw {
+                if let parent = token.parent, LanguageServer.declares(parent, token) {
+                    names.insert(token.text)
+                }
+            }
+        }
+
+        for name in names {
+            plan.names.insert(name)
+        }
+
+        // The packages that compile what moves.
+        var keys: String[] = []
+        for each in moved {
+            let key = snapshot.keyOf(each.document)
+            if !keys.contains(key) {
+                keys.append(key)
+            }
+        }
+
+        for project in snapshot.layout.allProjects where !keys.contains(project.directory) && project !== ProjectLayout.libraryCopies {
+            if project.dependencies.contains(where: { paths.contains(LspWorkspace.fullPath($0.path)) }) {
+                keys.append(project.directory)
+            }
+        }
+
+        for key in keys {
+            let analysis = try server.analysisOf(snapshot, key)
+            for document in analysis.documents {
+                let isMoved = moved.contains(where: { $0.document.file === document.file })
+                if !isMoved && !names.contains(where: { document.text.contains($0) }) {
+                    continue
+                }
+
+                try look(analysis, document, names)
+            }
+        }
+    }
+
+    fn look(_ analysis: Analysis, _ document: LspDocument, _ names: Set<String>) throws(LspError) {
+        let source = CodeSource(analysis, document, document.file, analysis.compilation)
+        for token in document.file.root.descendantTokens() {
+            let start = token.span.start
+            if !SyntaxFacts.canName(token.kind as SableKind) {
+                continue
+            }
+
+            let here = after(document, start)
+            if !here.isMoved && !names.contains(token.text) {
+                continue
+            }
+
+            guard let symbol = source.model.getSymbolAt(start) else {
+                continue
+            }
+
+            try see(analysis, here, symbol)
+            if symbol is NamedTypeSymbol, let call = LanguageServer.callAround(token), let bound = LanguageServer.boundCall(source, call), bound.function.functionKind == .Initializer {
+                try see(analysis, here, bound.function)
+            }
+        }
+
+        server.analyses.bound(analysis)
+    }
+
+    /// A symbol is named at a place: it has to be seen from there.
+    fn see(_ analysis: Analysis, _ here: (key: String, moduleName: String?, isMoved: Bool), _ symbol: Symbol) throws(LspError) {
+        if symbol is LocalSymbol || symbol is ParameterSymbol || symbol is TypeParameterSymbol || symbol is ModuleSymbol {
+            return
+        }
+
+        guard let declaration = symbol.declarations.first, let owner = analysis.documentOf(declaration) else {
+            // Another package's or the library's, whose import a file that
+            // is made needs too.
+            if here.isMoved, let home = symbol.containingModule?.name, home != CoreLibrary.moduleName {
+                need(here.key, "import \(home)")
+            }
+
+            return
+        }
+
+        let there = after(owner, declaration.span.start)
+        if there.key == here.key || !(here.isMoved || there.isMoved) {
+            return
+        }
+
+        if there.moduleName != here.moduleName {
+            if let home = there.moduleName {
+                need(here.key, "import \(home)")
+            }
+
+            try open(analysis, symbol)
+        } else if symbol.containingSymbol is ModuleSymbol, symbol.declaredAccessibility == .Private {
+            widen(owner, declaration, to: "")
+        }
+    }
+
+    fn need(_ key: String, _ line: String) {
+        if !(needed[key] ?? []).contains(line) {
+            needed[key, default: []].append(line)
+        }
+    }
+
+    /// Makes a declaration public, with what holds it and what its
+    /// signature names.
+    fn open(_ analysis: Analysis, _ symbol: Symbol) throws(LspError) {
+        guard let declaration = symbol.declarations.first, let owner = analysis.documentOf(declaration) else {
+            return
+        }
+
+        let isInit = (symbol as? FunctionSymbol)?.functionKind == .Initializer
+        if !opened.insert(LanguageServer.placeOf(analysis, symbol).text + (isInit ? " init" : "")) {
+            return
+        }
+
+        var holder = symbol.containingSymbol
+        if let ext = holder as? ExtensionSymbol {
+            holder = ext.extendedType
+        }
+
+        if let type = holder as? NamedTypeSymbol {
+            try open(analysis, type)
+            if type.typeKind == .Protocol && !(symbol.containingSymbol is ExtensionSymbol) || symbol is EnumCaseSymbol || symbol is UnionCaseSymbol {
+                return
+            }
+        }
+
+        // A struct's own initialiser, that nothing declares.
+        if isInit, InitDeclarationSyntax.cast(declaration) == none {
+            if symbol.declaredAccessibility != .Public, let written = LanguageServer.initializer(analysis, owner, declaration, access: "public ") {
+                let index = plan.source(owner)
+                plan.change(owner, written.span, written.text)
+                plan.toConfirm.append((source: index, span: written.span))
+            }
+
+            return
+        }
+
+        if symbol.declaredAccessibility != .Public {
+            widen(owner, declaration, to: "public")
+        }
+
+        // What its signature names.
+        var types: TypeSymbol[] = []
+        if let function = symbol as? FunctionSymbol {
+            types = function.parameters.map { $0.type }
+            types.append(function.returnType)
+            if let thrown = function.thrownType {
+                types.append(thrown)
+            }
+        } else if let field = symbol as? FieldSymbol {
+            types = [field.type]
+        } else if let type = symbol as? NamedTypeSymbol {
+            types = type.baseTypes
+            if type.typeKind == .Union {
+                for member in type.members {
+                    if let each = member as? UnionCaseSymbol {
+                        types.append(contentsOf: each.payload.map { $0.type })
+                    }
+                }
+            }
+
+            // What meets a public protocol's requirement is public too.
+            for member in type.members where member is FunctionSymbol || member is FieldSymbol {
+                if member.declarations.isEmpty || member.declaredAccessibility == .Public || analysis.documentOf(member.declarations[0]) == none || GeneratorRequests.typeParts(member.declarations[0]) != none {
+                    continue
+                }
+
+                let meets = LanguageServer.relatives(analysis, member).contains(where: { ($0.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol }) || type.typeKind == .Protocol
+                if meets && type.typeKind != .Protocol {
+                    try open(analysis, member)
+                }
+            }
+        }
+
+        for type in types {
+            try openTypes(analysis, type)
+        }
+    }
+
+    fn openTypes(_ analysis: Analysis, _ type: TypeSymbol) throws(LspError) {
+        if let named = type as? NamedTypeSymbol {
+            try open(analysis, named.originalDefinition)
+            for argument in named.typeArguments {
+                try openTypes(analysis, argument)
+            }
+
+            return
+        }
+
+        for component in type.componentTypes {
+            try openTypes(analysis, component)
+        }
+    }
+
+    /// Writes another access before a declaration: 'public', or none for
+    /// its module's.
+    fn widen(_ document: LspDocument, _ declaration: SyntaxNode, to access: String) {
+        var first: SyntaxToken? = none
+        for token in declaration.descendantTokens() {
+            if token.parent.map({ LanguageServer.isIn($0, { AttributeSyntax.cast($0) != none }) }) ?? false {
+                continue
+            }
+
+            let kind = token.kind as SableKind
+            if kind == .PublicKeyword || kind == .OpenKeyword {
+                return
+            }
+
+            if first == none {
+                first = token
+            }
+
+            if kind == .PrivateKeyword || kind == .InternalKeyword || kind == .PackageKeyword {
+                // 'private(set)' says nothing of the declaration.
+                if token.next?.kind == SableKind.OpenParenToken.raw {
+                    break
+                }
+
+                let span = access.isEmpty ? TextSpan(from: token.span.start, to: token.next?.span.start ?? token.span.end) : token.span
+                note(document, span, access)
+                return
+            }
+
+            if !LanguageServer.declarationModifiers.contains(token.text) {
+                break
+            }
+        }
+
+        if let token = first, !access.isEmpty {
+            note(document, TextSpan(start: token.span.start, length: 0), access + " ")
+        }
+    }
+
+    fn note(_ document: LspDocument, _ span: TextSpan, _ text: String) {
+        let index = plan.source(document)
+        if plan.changes[index].contains(where: { $0.span == span && $0.text == text }) {
+            return
+        }
+
+        if span.isEmpty {
+            plan.attach(document, span.start, text)
+        } else {
+            plan.change(document, span, text)
+        }
+
+        if text.hasPrefix("public") {
+            plan.toConfirm.append((source: index, span: span))
+        }
+    }
+
+    /// Adds the imports the workspace's own files are to have; those of a
+    /// file that is made are left in 'needed'.
+    fn addImports() {
+        for (key, lines) in needed {
+            var document = snapshot.documents[key]
+            var own = document.flatMap { LanguageServer.moduleOf($0) }
+            if let to = moved.first(where: { $0.node == none && LspWorkspace.keyOf(LspWorkspace.uriOf($0.path)) == key }) {
+                document = to.document
+                own = to.moduleName
+            }
+
+            if let known = document {
+                LanguageServer.addImports(plan, known, lines.sorted(by: { compareText($0, $1) < 0 }), own: own)
+            }
+        }
+    }
+}
+
+extension LanguageServer {
+    static fn isVoid(_ type: TypeSymbol) -> Bool => ["Void", "()"].contains(SymbolDisplay.type(type))
+
+    /// Whether a token is the name its node declares.
+    static fn declares(_ node: SyntaxNode, _ token: SyntaxToken) -> Bool {
+        if let binding = BindingPatternSyntax.cast(node) {
+            // A field's, not a local's.
+            return binding.identifier.span == token.span && LanguageServer.isIn(node, { FieldDeclarationSyntax.cast($0) != none })
+        }
+
+        guard DeclarationSyntax.cast(node) != none else {
+            return false
+        }
+
+        return token.previous.map({ !["module", "import", "."].contains($0.text) }) ?? true
+    }
+
+    // Files moved by the editor
+    // -----------------------------------------------------------------------
+
+    /// 'workspace/willRenameFiles': files the editor is about to move, all
+    /// at once. One that goes to a folder whose files are of another module
+    /// becomes that module's, and what it uses and what uses it see each
+    /// other as before. Null where there is nothing to change, or, with a
+    /// message, where no edit would leave the program as it was.
+    fn willRenameFiles(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
+        var going: (document: LspDocument, path: String)[] = []
+        for file in Lsp.items(Lsp.get(parameters, "files")) {
+            guard let old = Lsp.string(file, "oldUri"), let new = Lsp.string(file, "newUri"), let document = snapshot.find(old), let path = LspWorkspace.pathOf(new) else {
+                continue
+            }
+
+            going.append((document: document, path: path))
+        }
+
+        var moved: MovedCode[] = []
+        for (document, path) in going {
+            let folder = LanguageServer.folderKey(path)
+            var kept = LanguageServer.moduleOf(document)
+            if folder != LanguageServer.folderKey(document.file.path) {
+                var found: String[] = []
+                for (_, other) in snapshot.documents where LanguageServer.folderKey(other.file.path) == folder && !going.contains(where: { $0.document.file === other.file }) {
+                    if let name = LanguageServer.moduleOf(other), !found.contains(name) {
+                        found.append(name)
+                    }
+                }
+
+                // One module there is, and it is not this one's.
+                if found.count == 1 {
+                    kept = found[0]
+                }
+            }
+
+            moved.append(MovedCode(document: document, node: none, path: path, moduleName: kept))
+        }
+
+        if !moved.contains(where: { $0.moduleName != LanguageServer.moduleOf($0.document) }) {
+            return null()
+        }
+
+        for each in moved where LanguageServer.hasSyntaxErrors(each.document) {
+            log("moved as it is: \(each.document.file.path) has a syntax error")
+            return null()
+        }
+
+        let plan = EditPlan()
+        plan.movedAlready = true
+        for each in moved {
+            plan.moved[plan.source(each.document)] = each.path
+            if let name = each.moduleName, name != LanguageServer.moduleOf(each.document), let unit = CompilationUnitSyntax.cast(each.document.file.root) {
+                if let line = unit.moduleName {
+                    plan.change(each.document, line.name.node.span, name)
+                } else {
+                    plan.insert(each.document, 0, "module \(name)\n\n")
+                }
+
+                // An import of what is its own now.
+                for importing in unit.imports where importing.name.node.text.trimmed() == name {
+                    let bytes = each.document.lines.bytes
+                    let start = LanguageServer.lineStartOf(bytes, importing.node.span.start)
+                    plan.change(each.document, TextSpan(from: start, to: (LanguageServer.lineEndOf(bytes, importing.node.span.end) + 1).min(other: bytes.count)), "")
+                }
+            }
+        }
+
+        let planner = MovePlanner(self, snapshot, plan, moved)
+        try planner.run()
+        planner.addImports()
+        if let reason = try problem(with: plan, snapshot) {
+            let names = moved.map { Path.fileName($0.document.file.path) }.joined(separator: ", ")
+            showOnce("move", names + reason, "\(names) moved without an edit, which would leave the program wrong: \(reason)")
+            return null()
+        }
+
+        return try workspaceEdit(plan)
+    }
+
+    /// The folder of a path, as one text for each folder.
+    static fn folderKey(_ path: String) -> String {
+        let full = LspWorkspace.fullPath(path)
+        return String(full.dropLast(Path.fileName(full).count))
+    }
+}

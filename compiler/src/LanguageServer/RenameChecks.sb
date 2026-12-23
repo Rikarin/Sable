@@ -230,23 +230,52 @@ extension LanguageServer {
             return found
         }
 
+        for source in LanguageServer.exampleSources(analysis, mentioning: { $0.contains(name) }) {
+            let model = source.model
+            let root = source.tree.root
+            var uses: TextSpan[] = []
+            for token in root.descendantTokens() where token.text == name {
+                if let named = model.getSymbolAt(token.span.start), symbols.contains(where: { SemanticModel.sameSymbol(named, $0) }) {
+                    uses.append(token.span)
+                }
+            }
+
+            for symbol in symbols where LanguageServer.labelsArguments(symbol) {
+                uses.append(contentsOf: LanguageServer.argumentLabels(root, { member in model.getMemberModel(member) }, symbol))
+            }
+
+            for use in uses {
+                let span = source.inDocument(use)
+                if span.end <= source.document.text.utf8Count && span.of(source.document.text) == name {
+                    found.append((document: source.document, span: span))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The examples of the doc comments of an analysis's documents, or of
+    /// those given, that mention what is asked for: each compiled, as 'sable test
+    /// --doc' compiles it, with the package.
+    static fn exampleSources(_ analysis: Analysis, mentioning isMentioned: (String) -> Bool, of documents: LspDocument[]? = none) -> CodeSource[] {
         var examples: (document: LspDocument, tree: SourceFile)[] = []
         var counts: Dictionary<String, Int> = [:]
-        for document in analysis.documents {
+        for document in documents ?? analysis.documents {
             let text = document.text
-            if !text.contains("```sable") || !text.contains(name) {
+            if !text.contains("```sable") || !isMentioned(text) {
                 continue
             }
 
             for tree in DocExamples.extract(document.file, &counts) {
-                if tree.text.contains(name) {
+                if isMentioned(tree.text) {
                     examples.append((document: document, tree: tree))
                 }
             }
         }
 
         if examples.isEmpty {
-            return found
+            return []
         }
 
         var trees = analysis.compilation.syntaxTrees
@@ -260,36 +289,7 @@ extension LanguageServer {
         }
 
         let compilation = Compilation(trees, analysis.compilation.options)
-        for (document, tree) in examples {
-            let model = compilation.getSemanticModel(tree)
-            let lines = SourceLines(tree.text)
-            let own = SourceLines(document.text)
-            var uses: TextSpan[] = []
-            for token in tree.root.descendantTokens() where token.text == name {
-                if let named = model.getSymbolAt(token.span.start), symbols.contains(where: { SemanticModel.sameSymbol(named, $0) }) {
-                    uses.append(token.span)
-                }
-            }
-
-            for symbol in symbols where LanguageServer.labelsArguments(symbol) {
-                uses.append(contentsOf: LanguageServer.argumentLabels(tree.root, { member in model.getMemberModel(member) }, symbol))
-            }
-
-            for use in uses {
-                // The example's line is the comment's, without its '/// '.
-                let position = lines.linePosition(use.start)
-                let lineStart = own.position(position.line, 1)
-                let comment = own.lineText(position.line)
-                let column = use.start - lines.position(position.line, 1)
-                let start = lineStart + LanguageServer.docPrefixLength(comment) + column
-                let span = TextSpan(start: start, length: use.length)
-                if span.end <= document.text.utf8Count && span.of(document.text) == name {
-                    found.append((document: document, span: span))
-                }
-            }
-        }
-
-        return found
+        return examples.map { CodeSource(analysis, $0.document, $0.tree, compilation) }
     }
 
     /// How many bytes of a doc comment's line come before its text: the

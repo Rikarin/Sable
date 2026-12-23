@@ -1793,6 +1793,9 @@ class LspSession:
     def __init__(self, command, cwd, env, masks):
         import threading
         self.cwd, self.masks = cwd, masks
+        self.sable, self.env = command[0], env
+        # A copy of the case's directory with the last workspace edit made.
+        self.edited = None
         self.process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.received, self.taken, self.log, self.logged = [], set(), [], set()
@@ -1871,6 +1874,112 @@ class LspSession:
         text = json.dumps(value if selector is None else lsp_select(value, selector), ensure_ascii=False, sort_keys=True)
         return text if selector is None else f"{selector} = {text}"
 
+    def path_of(self, uri):
+        """Where a file of the case, by its URI, is under the case's directory."""
+        from urllib.parse import unquote
+        home = unquote(self.masks.uris["{case-uri}"]).lower()
+        name = unquote(uri)
+        if not name.lower().startswith(home + "/"):
+            raise BadTest(f"session: an edit of a file that is not the case's: {uri}")
+        return name[len(home) + 1:]
+
+    def apply(self, edit, moves):
+        """Makes a workspace edit, and then the moves asked about, in a copy
+        of the case's directory, and checks the program there: the lines that
+        say what changed and what the check found."""
+        import difflib
+        if self.edited is None:
+            broken = [line for line in self.checked(self.cwd) if line != "after: checked"]
+            if broken:
+                raise BadTest("session: the program is wrong before anything is changed: " + "; ".join(broken))
+            self.edited = self.cwd.rstrip("\\/") + "-edited"
+        shutil.rmtree(self.edited, ignore_errors=True)
+        shutil.copytree(self.cwd, self.edited, ignore=shutil.ignore_patterns("target"))
+
+        def at(uri):
+            return os.path.join(self.edited, *self.path_of(uri).split("/"))
+
+        def read(uri):
+            with open(at(uri), encoding="utf-8", newline="") as f:
+                return f.read()
+
+        out, texts, order = [], {}, []
+
+        def changed(uri, edits):
+            name = self.path_of(uri)
+            if name not in texts:
+                texts[name] = read(uri)
+                order.append(name)
+            text = read(uri)
+            lines = text.split("\n")
+
+            def offset(position):
+                before = sum(len(line) + 1 for line in lines[:position["line"]])
+                line = lines[position["line"]] if position["line"] < len(lines) else ""
+                return before + len(line.encode("utf-16-le")[:position["character"] * 2].decode("utf-16-le"))
+
+            for each in sorted(edits, key=lambda e: offset(e["range"]["start"]), reverse=True):
+                text = text[:offset(each["range"]["start"])] + each["newText"] + text[offset(each["range"]["end"]):]
+            with open(at(uri), "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            if any("annotationId" in each for each in edits):
+                out.append(f"{name}: to be confirmed")
+
+        def moved(old, new):
+            before, after = self.path_of(old), self.path_of(new)
+            os.makedirs(os.path.dirname(at(new)), exist_ok=True)
+            os.replace(at(old), at(new))
+            out.append(f"{before} moved to {after}")
+            if before in texts:
+                texts[after] = texts.pop(before)
+                order[order.index(before)] = after
+
+        for step in (edit or {}).get("documentChanges", []):
+            kind = step.get("kind")
+            if kind == "create":
+                os.makedirs(os.path.dirname(at(step["uri"])), exist_ok=True)
+                with open(at(step["uri"]), "x"):
+                    pass
+            elif kind == "rename":
+                moved(step["oldUri"], step["newUri"])
+            elif kind == "delete":
+                os.remove(at(step["uri"]))
+            else:
+                changed(step["textDocument"]["uri"], step["edits"])
+        for uri, edits in (edit or {}).get("changes", {}).items():
+            changed(uri, edits)
+        for move in moves:
+            moved(move["oldUri"], move["newUri"])
+        for name in sorted(order):
+            with open(os.path.join(self.edited, *name.split("/")), encoding="utf-8", newline="") as f:
+                after = f.read()
+            out.append(f"--- {name}")
+            for line in difflib.unified_diff(texts[name].splitlines(), after.splitlines(), lineterm="", n=2):
+                if not line.startswith(("---", "+++")):
+                    out.append("@@" if line.startswith("@@") else line.rstrip())
+        out.extend(self.checked(self.edited))
+        return out
+
+    def command(self, directory, *arguments):
+        return subprocess.run([self.sable, *arguments], cwd=directory, env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+
+    def checked(self, directory):
+        """The errors of the program in a directory, or that it has none."""
+        done = self.command(directory, "check", "-q", "--message-format", "json") if any(os.path.exists(os.path.join(directory, f"{name}.sb")) for name in ("package", "workspace")) else \
+            self.command(directory, "check", "-q", "--message-format", "json", *sorted(n for n in os.listdir(directory) if n.endswith(".sb")))
+        errors = []
+        for line in (done.stdout + done.stderr).decode("utf-8", "replace").splitlines():
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if message.get("type") == "diagnostic" and message["severity"] == "error":
+                errors.append(f"after: {message.get('file')}:{message.get('line')}: error {message.get('code')}: {message['message']}")
+        if done.returncode != 0 and not errors:
+            errors.append((done.stdout + done.stderr).decode("utf-8", "replace"))
+        return errors or ["after: checked"]
+
     def run(self, script, timeout):
         """Plays the session; returns the output, the problems found and the exit status."""
         out, problems, exited = [], [], False
@@ -1892,7 +2001,7 @@ class LspSession:
             if selector != "-":
                 out.append(self.shown(value, selector))
 
-        answers = {}
+        answers, asked, refactored, ran = {}, {}, 0, None
 
         def answered(value):
             # '"{{<id>:<selector>}}"': that part of the answer to request <id>.
@@ -1939,7 +2048,7 @@ class LspSession:
                     if answer is None:
                         problems.append(f"session: no answer to {message['method']} (id {message['id']})")
                         break
-                    answers[message["id"]] = answer
+                    answers[message["id"]], asked[message["id"]] = answer, message
                     if until is not None and not lsp_matches(until, answer):
                         problems.append(f"session: {message['method']} never answered {json.dumps(until)}")
                     show(answer, selector)
@@ -1985,6 +2094,40 @@ class LspSession:
                 elif word == "copy":
                     source, target = rest.split()
                     shutil.copytree(source, path(target)) if os.path.isdir(source) else shutil.copy(source, path(target))
+                elif word == "refactor":
+                    # 'refactor <path> <line>:<character>[-<line>:<character>] <id> [<options>]'
+                    name, place, refactoring, options = (rest.split(None, 3) + [""])[:4]
+                    first, _, last = place.partition("-")
+                    start, end = ([int(n) for n in each.split(":")] for each in (first, last or first))
+                    refactored += 1
+                    answer = self.ask({"jsonrpc": "2.0", "id": f"refactor-{refactored}", "method": "sable/refactor", "params": {
+                        "textDocument": {"uri": self.masks.uris["{case-uri}"] + "/" + name}, "id": refactoring,
+                        "range": {"start": {"line": start[0], "character": start[1]}, "end": {"line": end[0], "character": end[1]}},
+                        **({"options": json.loads(options)} if options else {})}})
+                    if answer is None:
+                        problems.append(f"session: no answer to '{text}'")
+                        break
+                    out.append(f"{refactoring} at {name} {place}")
+                    out.extend(["refused: " + self.masks.mask(answer["error"]["message"])] if "error" in answer else self.apply(answer["result"], []))
+                elif word == "apply":
+                    key = int(rest) if rest.isdigit() else rest
+                    if key not in answers:
+                        raise BadTest(f"session: no answer to request {key} yet")
+                    moves = asked[key]["params"].get("files", []) if asked[key]["method"] == "workspace/willRenameFiles" else []
+                    if "error" in answers[key]:
+                        problems.append(f"session: request {key} was refused: {answers[key]['error']['message']}")
+                        break
+                    result = answers[key].get("result") or {}
+                    out.extend(self.apply(result.get("edit", result), moves))
+                elif word == "run":
+                    # The program as it was and as it is: what each prints.
+                    if ran is None:
+                        ran = self.command(self.cwd, "run", "-q")
+                    before, after = ran, self.command(self.edited, "run", "-q")
+                    if (before.stdout, before.returncode) == (after.stdout, after.returncode):
+                        out.append("run: the same output")
+                    else:
+                        out.append("run: other output: " + self.masks.mask((after.stdout + after.stderr).decode("utf-8", "replace")))
                 elif word == "raw":
                     self.write(raw=json.loads(rest).encode("utf-8"))
                 else:
@@ -2007,6 +2150,8 @@ class LspSession:
             if self.process.poll() is None:
                 self.process.kill()
                 status = self.process.wait()
+            if self.edited is not None:
+                shutil.rmtree(self.edited, ignore_errors=True)
         if problems and self.log:
             problems.append("the server logged:\n" + "\n".join(self.log[-30:]))
         return "".join(line + "\n" for line in out), problems, status

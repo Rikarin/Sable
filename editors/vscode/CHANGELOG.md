@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A file moved to another module's folder has its `module` line, the imports and the access its
+  package then needs changed with it, after asking where something is made `public`.
 - A package's manifest is `package.sb` (and `workspace.sb`) alone: the extension no longer
   activates on `sable.toml` or ships its JSON schema. Lint names and levels complete in `lints:`,
   from the language server, which has the one list of the lints.

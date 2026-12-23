@@ -56,9 +56,9 @@ The tables:
   record is the first code point of a run (5 digits) and the category (1
   digit, its place in CATEGORIES); a run lasts until the next one starts.
 - <property>Table (White_Space, Alphabetic, Uppercase, Lowercase,
-  Case_Ignorable, XID_Start, XID_Continue): where the property turns on and off, alternately, from
-  off below the first. A record is a code point (5 digits); a scalar has the
-  property when the number of records at or below it is odd.
+  Case_Ignorable, Default_Ignorable_Code_Point, XID_Start, XID_Continue):
+  where the property turns on and off, alternately, from off below
+  the first. A record is a code point (5 digits); a scalar has the property when the number of records at or below it is odd.
 - upperCase, lowerCase, foldingCase: the simple (one scalar to one) case
   mappings and case folding (C + S), staged (below): what is added to the
   code point modulo 2^16, a mapping never leaving its plane, plus 2^16 when
@@ -1008,6 +1008,7 @@ def main():
         ("uppercaseTable", "DerivedCoreProperties.txt", "Uppercase"),
         ("lowercaseTable", "DerivedCoreProperties.txt", "Lowercase"),
         ("caseIgnorableTable", "DerivedCoreProperties.txt", "Case_Ignorable"),
+        ("defaultIgnorableTable", "DerivedCoreProperties.txt", "Default_Ignorable_Code_Point"),
         ("xidStartTable", "DerivedCoreProperties.txt", "XID_Start"),
         ("xidContinueTable", "DerivedCoreProperties.txt", "XID_Continue"),
     ]:

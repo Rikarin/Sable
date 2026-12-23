@@ -187,6 +187,13 @@ function's `return`s say which it is, so one that gives only what the function
 itself returns, straight, through other functions or as part of another value,
 and one with no value to return, has none and is an error (S3166).
 
+Only the whole result of a function, an operator, a subscript or a computed
+property is hidden so. A `some P` inside a result's type (`(some P)[]`,
+`(some P)?`, `() -> some P`), or as a stored property's type, a union case's
+payload, what a function throws or a closure's result, is an error (S3115):
+nothing there says which type it is. `any P` or the concrete type does, and a
+struct can be made that conforms to a protocol of its own.
+
 As a parameter's type, `some P` is the other way round: the caller picks the
 type, and the parameter is an anonymous type parameter. Each `some` parameter
 is a type parameter of its own, so

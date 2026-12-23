@@ -324,7 +324,7 @@ public final class TypeBinder {
     /// A function's result type, where a 'some P' is the function's own:
     /// the type its body returns, hidden.
     public fn bindReturnType(_ syntax: TypeSyntax, _ function: FunctionSymbol, _ scope: FileScope?) -> TypeSymbol {
-        let type = bindValueType(syntax, function, scope)
+        let type = givenType(bindValueType(syntax, function, scope), syntax.node.span, hides: true)
         guard var opaque = type as? OpaqueTypeSymbol, opaque.origin == none else {
             return type
         }
@@ -458,7 +458,7 @@ public final class TypeBinder {
             }
 
             if let errorType = written.errorType {
-                return self.bindValueType(errorType, function, scope)
+                return self.givenType(self.bindValueType(errorType, function, scope), errorType.node.span)
             }
 
             return self.compilation.core.anyError // bare 'throws' is 'throws(any Error)'
@@ -708,6 +708,31 @@ public final class TypeBinder {
         return type
     }
 
+    /// The type a declaration gives a result, a field, a union's case or
+    /// what it throws. A 'some P' is the type a function's body returns or a
+    /// computed property's getter does, as the whole of it ('hides'):
+    /// anywhere else no value says which it is, and it is S3115 (#1698).
+    public fn givenType(_ type: TypeSymbol, _ span: TextSpan, hides: Bool = false) -> TypeSymbol {
+        var found = TypeBinder.someParameterIn(type)
+        if hides, let whole = type as? OpaqueTypeSymbol {
+            found = none
+            for argument in whole.arguments {
+                found = found ?? TypeBinder.someParameterIn(argument)
+            }
+        }
+
+        guard let loose = found else {
+            return type
+        }
+
+        let place = type is OpaqueTypeSymbol && !hides ? "" : " in '\(type.toDisplayString())'"
+        return error(
+            .ERR_SomeNotAParameter,
+            span,
+            "'\(loose.toDisplayString())'\(place) stands for no type here: only the whole result of a function or of a computed property may be 'some P'; write 'any \(loose.constraint.toDisplayString())', or the concrete type"
+        )
+    }
+
     /// The first 'some P' in a type that is no result's or local's own, or
     /// none.
     public static fn someParameterIn(_ type: TypeSymbol) -> OpaqueTypeSymbol? {
@@ -725,7 +750,7 @@ public final class TypeBinder {
 
     public fn bindUnionCaseFieldType(_ parameter: ParameterSymbol, _ syntax: UnionCaseFieldSyntax) {
         let scope = compilation.currentScope
-        parameter.typeResolver = { self.bindValueType(syntax.type, parameter.containingSymbol ?? parameter, scope) }
+        parameter.typeResolver = { self.givenType(self.bindValueType(syntax.type, parameter.containingSymbol ?? parameter, scope), syntax.type.node.span) }
 
         self.`defer`(about: parameter, { _ = parameter.type })
     }
@@ -743,7 +768,7 @@ public final class TypeBinder {
             }
 
             if let annotation = declaration.declarator.typeAnnotation {
-                let annotated = self.bindValueType(annotation.type, field, scope)
+                let annotated = self.givenType(self.bindValueType(annotation.type, field, scope), annotation.type.node.span, hides: field.isComputed)
                 if let opaque = annotated as? OpaqueTypeSymbol, opaque.origin == none && field.isComputed {
                     return opaque.withOrigin(field)
                 }

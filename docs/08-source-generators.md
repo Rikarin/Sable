@@ -166,13 +166,13 @@ not the compiler's symbols:
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
-| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes. With no initialiser declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`), whether it is `mutating`, what it throws (`thrown`), its own generic parameters, and its parameters' `modifier`, `isVariadic`, `isAutoclosure` and `isEscaping`; an initialiser, operator or subscript it requires is among them, by its `keyword` |
+| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initialiser declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initialiser, operator or subscript it requires is among them, by its `keyword` |
 | `properties` | Every property a type declares, not its extensions': stored and computed, static and not, each a `Member` with its `keyword` (`"var"`, `"let"` or `"const"`), `isStatic`, `isComputed`, `isSettable` (where it can be read: `private(set)` is not), its type as `returned`, and its attributes. A protocol's required properties (`"var"`, with their type as `returned` and `isSettable`) and associated types (`"associatedtype"`), those of the protocols it refines among them |
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
 | `fields` | A type's stored fields: name, type, `var` or `let`, whether it has a default, its attributes |
 | `cases` | A union's cases and their payloads, or an enum's cases and their raw values |
-| `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes |
+| `parameters` | A function's parameters: label, name, type, whether it has a default and which, its attributes, its `modifier` (`"inout"`, `"out"`, `"consuming"`, `"in"` or `""`), `isVariadic`, `isAutoclosure` and `isEscaping`. A `Member`'s are the same |
 | `returnType`, `returned` | A function's return type, as written and resolved |
 | `isAsync`, `throws` | A function's effects |
 | `imports` | The imports of the file it is in |

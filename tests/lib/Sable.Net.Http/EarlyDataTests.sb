@@ -9,6 +9,7 @@ import HttpSupport
 import Sable.Collections
 import Sable.Concurrency
 import Sable.Crypto
+import Sable.IO
 import Sable.Net
 import Sable.Net.Http
 import Sable.Net.Quic
@@ -120,9 +121,14 @@ final class HeldPath {
     }
 }
 
-/// Every request answered with 200 and its method.
-fn answerAll(_ listener: QuicListener) async {
+/// Every request answered with 200: but as 'tooEarly' says of a request of
+/// a connection after the first, by its place there from 0, 425. The places
+/// of the requests of those connections are kept in 'asked'.
+fn answerAll(_ listener: QuicListener, _ asked: Mutex<Int> = Mutex(0), tooEarly: @escaping @Sendable (Int) -> Bool = { _ in false }) async {
+    var connections = 0
     while let connection = try? await listener.accept() {
+        connections += 1
+        let first = connections == 1
         _ = Task.spawn {
             var others: QuicStream[] = []
             while let stream = try? await connection.acceptStream() {
@@ -133,7 +139,12 @@ fn answerAll(_ listener: QuicListener) async {
 
                 _ = try? await stream.readAll()
                 var fields = HttpHeaders()
-                fields.add(":status", "200")
+                let place = first ? -1 : asked.withLock { (count: inout Int) in
+                    count += 1
+                    return count - 1
+                }
+
+                fields.add(":status", place >= 0 && tooEarly(place) ? "425" : "200")
                 var encoder = QpackEncoder()
                 _ = try? await stream.write(Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded())
                 stream.finishWriting()
@@ -144,11 +155,32 @@ fn answerAll(_ listener: QuicListener) async {
     }
 }
 
+/// What came of the request of a second connection.
+struct EarlyRun {
+    /// The streams of the connection's 0-RTT packets.
+    var streams: Set<Int> = Set()
+    var status: HttpStatus = .ok
+
+    /// How many requests the server had on it.
+    var requests: Int = 0
+
+    /// How many responses a RetryHandler was asked of.
+    var attempts: Int = 0
+    var timings: HttpTimings = HttpTimings()
+}
+
 /// The streams of a second connection's 0-RTT packets, on which a request
-/// of the method goes: what the server sends is held till the stream
-/// awaited has come early, so that the request is made before the
-/// handshake is over.
+/// of the method goes.
 fn earlyStreams(_ method: HttpMethod, awaiting stream: Int?, asked: Bool = true) async throws -> Set<Int> {
+    let run = try await earlyRun(method, awaiting: stream, asked: asked, body: { method.isSafe ? none : HttpBody(bytes: [1, 2, 3]) })
+    expect(run.status == .ok && run.requests == 1)
+    return run.streams
+}
+
+/// A request of the method on a second connection: what the server sends is
+/// held till the stream awaited has come early, so that the request is made
+/// before the handshake is over.
+fn earlyRun(_ method: HttpMethod, awaiting stream: Int?, asked: Bool = true, body: @escaping @Sendable () -> HttpBody? = { none }, tooEarly: @escaping @Sendable (Int) -> Bool = { _ in false }) async throws -> EarlyRun {
     // A numeric host: early data is for one of a single address.
     let pki = TestPki(host: "127.0.0.1")
     let early = EarlyStreams(awaiting: stream ?? -1)
@@ -160,10 +192,13 @@ fn earlyStreams(_ method: HttpMethod, awaiting stream: Int?, asked: Bool = true)
     let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
     let path = try HeldPath(to: listener.localAddress)
     let carrying = Task.spawn { await path.carry() }
-    let serving = Task.spawn { await answerAll(listener) }
+    let requests = Mutex(0)
+    let serving = Task.spawn { await answerAll(listener, requests, tooEarly: tooEarly) }
+    let attempts = Mutex(0)
+    let timer = HttpRequestTimer()
 
     let sessions = TlsSessionCache()
-    fn send(_ method: HttpMethod) async throws -> HttpStatus {
+    fn send(_ method: HttpMethod, _ body: HttpBody?) async throws -> HttpStatus {
         // Its own connections, so that the connection is a new one.
         let connections = directHandler { options in
             options.tls = pki.clientOptions()
@@ -171,10 +206,17 @@ fn earlyStreams(_ method: HttpMethod, awaiting stream: Int?, asked: Bool = true)
             options.tls.earlyData = asked
         }
 
-        var request = HttpRequest(method, try Url.parse("https://127.0.0.1:\(path.port)/"), body: method.isSafe ? none : HttpBody(bytes: [1, 2, 3]))
+        var request = HttpRequest(method, try Url.parse("https://127.0.0.1:\(path.port)/"), body: body)
         request.version = .Http3
         request.versionPolicy = .Exact
-        let response = try await HttpClient(connections).send(request)
+        request.timer = timer
+        attempts.withLock { $0 = 0 }
+        let retrying = RetryHandler(connections, policy: { (request, attempt, outcome) in
+            attempts.withLock { $0 += 1 }
+            return .Stop
+        })
+
+        let response = try await HttpClient(retrying).send(request)
         _ = try await response.body.bytes()
         // The ticket comes after the handshake: a bounded number of looks.
         for _ in 0..<500 {
@@ -189,7 +231,7 @@ fn earlyStreams(_ method: HttpMethod, awaiting stream: Int?, asked: Bool = true)
         return response.status
     }
 
-    expect(try await send(.get) == .ok)
+    expect(try await send(.get, none) == .ok)
     expect(sessions.count(host: "127.0.0.1") > 0 && early.seen.withLock { $0.isEmpty })
     if stream != none {
         path.hold()
@@ -199,13 +241,17 @@ fn earlyStreams(_ method: HttpMethod, awaiting stream: Int?, asked: Bool = true)
         }
     }
 
-    expect(try await send(method) == .ok)
-    let seen = early.seen.withLock { $0 }
+    var run = EarlyRun()
+    run.status = try await send(method, body())
+    run.streams = early.seen.withLock { $0 }
+    run.requests = requests.withLock { $0 }
+    run.attempts = attempts.withLock { $0 }
+    run.timings = timer.timings
     listener.close()
     path.close()
     await serving.value
     await carrying.value
-    return seen
+    return run
 }
 
 @test(timeout: .seconds(60))
@@ -224,4 +270,40 @@ fn aRequestThatMayNotBeRepeatedWaitsForTheHandshake(_ method: HttpMethod) async 
 fn nothingGoesEarlyUnlessItIsAskedFor() async throws {
     expect(!TlsClientOptions().earlyData && !HttpConnectionOptions().tls.earlyData)
     expect(try await earlyStreams(.get, awaiting: none, asked: false).isEmpty)
+}
+
+@test(timeout: .seconds(60))
+fn aRequestAnswered425InEarlyDataIsSentOnceMoreAfterTheHandshake() async throws {
+    let run = try await earlyRun(.get, awaiting: 0, tooEarly: { $0 == 0 })
+    expect(run.status == .ok && run.requests == 2)
+    expect(run.streams.contains(0) && !run.streams.contains(4))
+    // It is no failure of the request's, and its times are the second's.
+    expect(run.attempts == 1)
+    expect(run.timings.began! > .zero && run.timings.isConnectionReused)
+}
+
+@test(timeout: .seconds(60))
+fn a425AfterTheHandshakeIsGivenAsItIs() async throws {
+    let run = try await earlyRun(.get, awaiting: 0, tooEarly: { _ in true })
+    expect(run.status == .tooEarly && run.requests == 2 && run.attempts == 1)
+}
+
+@test(timeout: .seconds(60))
+fn a425ToARequestThatDidNotGoEarlyIsGivenAsItIs() async throws {
+    let run = try await earlyRun(.get, awaiting: none, asked: false, tooEarly: { _ in true })
+    expect(run.status == .tooEarly && run.requests == 1)
+    let posted = try await earlyRun(.post, awaiting: 10, body: { HttpBody(bytes: [1, 2, 3]) }, tooEarly: { _ in true })
+    expect(posted.status == .tooEarly && posted.requests == 1)
+}
+
+@test(timeout: .seconds(60))
+fn aRequestAnswered425WhoseBodyCannotBeSentAgainIsNot() async throws {
+    let pipe = Pipe()
+    let reader = pipe.reader
+    try await pipe.writer.write([1, 2, 3])
+    await pipe.writer.complete()
+    let once = try await earlyRun(.get, awaiting: 0, body: { HttpBody(stream: reader) }, tooEarly: { _ in true })
+    expect(once.status == .tooEarly && once.requests == 1)
+    let again = try await earlyRun(.get, awaiting: 0, body: { HttpBody(bytes: [1, 2, 3]) }, tooEarly: { $0 == 0 })
+    expect(again.status == .ok && again.requests == 2)
 }

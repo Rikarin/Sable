@@ -345,7 +345,11 @@ public final class HttpClientHandler: HttpHandler {
     /// none of which can have been processed, or one that may be sent
     /// twice (`HttpRequest.isRepeatable`); and then whole, its body from
     /// its start.
-    fn sendOnce(_ request: HttpRequest, attempt: Int = 1) async throws(HttpError) -> HttpResponse {
+    ///
+    /// One that went in early data and is answered 425 Too Early is sent
+    /// again once, after the handshake (RFC 8470 §5.2): `early` is false
+    /// then, and no attempt is counted.
+    fn sendOnce(_ request: HttpRequest, attempt: Int = 1, early: Bool = true) async throws(HttpError) -> HttpResponse {
         request.timing?.begin()
         let proxy = proxyFor(request.url)
         let key = HttpClientHandler.originKey(request.url, proxy, onlyGlobal: request.onlyGlobalAddresses)
@@ -369,11 +373,16 @@ public final class HttpClientHandler: HttpHandler {
 
             if let at = port {
                 if let connection = try await http3(request.url, key, port: at, mustUse: needsHttp3, timing: request.timing) {
-                    if let response = try await sendHttp3(connection, request, last: attempt >= 3) {
-                        return response
+                    if let (response, wentEarly) = try await sendHttp3(connection, request, last: attempt >= 3, early: early) {
+                        if !wentEarly || response.status != .tooEarly || !HttpClientHandler.isReplayable(request) {
+                            return response
+                        }
+
+                        response.body.close()
+                        return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt, early: false)
                     }
 
-                    return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1)
+                    return try await sendOnce(HttpClientHandler.replayed(request), attempt: attempt + 1, early: early)
                 }
 
                 request.timing?.reconnect()
@@ -540,12 +549,13 @@ public final class HttpClientHandler: HttpHandler {
         }
     }
 
-    /// The response to the request over the shared HTTP/3 connection; none
+    /// The response to the request over the shared HTTP/3 connection, and
+    /// whether the request went in early data, if `early` lets it; none
     /// where the server refused it unanswered (H3_REQUEST_REJECTED), so that
     /// it is sent again on another — unless this was the last chance.
-    fn sendHttp3(_ connection: Http3ClientConnection, _ request: HttpRequest, last: Bool) async throws(HttpError) -> HttpResponse? {
+    fn sendHttp3(_ connection: Http3ClientConnection, _ request: HttpRequest, last: Bool, early: Bool) async throws(HttpError) -> (HttpResponse, Bool)? {
         do {
-            return try await connection.send(request)
+            return try await connection.send(request, early: early)
         } catch {
             if !last && HttpClientHandler.isReplayable(request) {
                 if case .Http3(let code, _) = error {

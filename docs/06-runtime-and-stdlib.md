@@ -1715,7 +1715,8 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     (beginUse; HTTP/3's have one of 30 s), 0-RTT
                     (early data of a resumed session, off unless asked for;
                     the server's TlsReplayCache takes none twice, and
-                    Sable.Net.Http sends only requests of a safe method in it).
+                    Sable.Net.Http sends only requests of a safe method in it,
+                    and one answered 425 Too Early again after).
                     Datagrams go and come in batches where the system
                     can (Linux's GSO and GRO), and a connection can be
                     traced in qlog. QuicEngine is the same with no I/O,

@@ -147,6 +147,9 @@ let http3MostUnread: Int = 65536
 @immutable
 final class Http3ClientConnection {
     let quic: QuicConnection
+
+    /// Whether a request may go before the handshake is over.
+    let sendsEarly: Bool
     let control: QuicStream
     let encoderStream: QuicStream
     let decoderStream: QuicStream
@@ -155,8 +158,9 @@ final class Http3ClientConnection {
     let maxPushes: Int
     let state: Mutex<Http3State>
 
-    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int) {
+    init(_ quic: QuicConnection, control: QuicStream, encoder: QuicStream, decoder: QuicStream, maxFieldSectionSize: Int, maxPushes: Int, sendsEarly: Bool) {
         self.quic = quic
+        self.sendsEarly = sendsEarly
         self.control = control
         encoderStream = encoder
         decoderStream = decoder
@@ -227,7 +231,7 @@ final class Http3ClientConnection {
             throw .Io(.Disconnected)
         }
 
-        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes)
+        let client = Http3ClientConnection(connection, control: streams[0], encoder: streams[1], decoder: streams[2], maxFieldSectionSize: options.maxResponseHeadersLength, maxPushes: options.maxPushes, sendsEarly: options.tls.earlyData)
         unsafe {
             _ = Task.detached { await client.acceptStreams() }
         }
@@ -720,11 +724,13 @@ final class Http3ClientConnection {
 
     // ---- Requests ---------------------------------------------------------------
 
-    /// The response to the request, once its head has come.
-    fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+    /// The response to the request, once its head has come, and whether the
+    /// server had the request in early data: before the handshake was over,
+    /// which one of a safe method may go, unless `early` is false.
+    fn send(_ request: HttpRequest, early: Bool = true) async throws(HttpError) -> (HttpResponse, Bool) {
         try enter()
         do {
-            return try await exchange(request)
+            return try await exchange(request, early: early && sendsEarly && request.method.isSafe)
         } catch {
             leave()
             throw error
@@ -733,15 +739,15 @@ final class Http3ClientConnection {
 
     /// The request sent and its response's head read: its body, when it
     /// ends, is the end of the request.
-    fn exchange(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+    fn exchange(_ request: HttpRequest, early: Bool) async throws(HttpError) -> (HttpResponse, Bool) {
         if maxPushes > 0 && request.method == .get && request.body == none {
             if let (pushStream, pushReader) = try await takePush(request.authority, request.target) {
                 pushReader.maxFrameSize = maxFieldSectionSize
-                return try await response(request, pushStream, pushReader, pushed: true)
+                return (try await response(request, pushStream, pushReader, pushed: true), false)
             }
         }
 
-        let requestStream = try await openRequestStream(early: request.method.isSafe)
+        let requestStream = try await openRequestStream(early: early)
         if let last = state.withLock({ $0.goaway }), requestStream.id >= last {
             requestStream.abortWrite(errorCode: Http3ErrorCode.requestCancelled.code)
             throw .Http3(.requestRejected, "the server is ending the connection")
@@ -760,6 +766,7 @@ final class Http3ClientConnection {
         head.append(contentsOf: section)
         var sending: HttpBodySending? = none
         var unsent: HttpError? = none
+        let wentEarly = early && !quic.isHandshakeOver
         do {
             try await requestStream.write(head)
             if let body = request.body {
@@ -809,7 +816,9 @@ final class Http3ClientConnection {
         let reader = Http3FrameReader(requestStream)
         reader.maxFrameSize = maxFieldSectionSize
         do {
-            return try await response(request, requestStream, reader, pushed: false, sending: sending)
+            let answer = try await response(request, requestStream, reader, pushed: false, sending: sending)
+            // Early data the server did not take was sent it again after.
+            return (answer, wentEarly && quic.isEarlyDataAccepted)
         } catch {
             stop(requestStream, sending)
             if let why = unsent {
@@ -915,7 +924,7 @@ final class Http3ClientConnection {
     /// only a safe method may be (RFC 8470 §4).
     fn openRequestStream(early: Bool) async throws(HttpError) -> QuicStream {
         do {
-            if !early {
+            if !early && sendsEarly {
                 try await quic.waitForHandshake()
             }
 

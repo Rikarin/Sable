@@ -187,11 +187,35 @@ final class PackageGraph {
         return files
     }
 
-    /// What linking 'member''s binaries needs from the build scripts of it
-    /// and its dependencies.
-    fn linkArguments(_ member: String) -> String[] {
+    /// The C libraries a package names for what is built ('linkedLibraries',
+    /// docs/05 §5.2.18).
+    fn linkedLibraries(_ pkg: ResolvedPackage) -> LinkedLibrarySpec[] {
+        let os = target?.os ?? Library.hostOs()
+        let arch = target?.arch ?? Library.hostArch()
+        return pkg.pkg.manifest.linkedLibraries.filter { $0.appliesTo(os, arch) }
+    }
+
+    /// What linking 'member''s binaries needs from it and its dependencies:
+    /// the C libraries each names, and those its build script found; with
+    /// 'dev', a link of its tests, its dev-dependencies' too. A package's
+    /// come before those of what it depends on, as a linker that reads
+    /// archives once, in order, needs them.
+    fn linkArguments(_ member: String, dev: Bool = false) -> String[] {
         var arguments: String[] = []
-        for pkg in closure(member) {
+        for pkg in closure(member, dev: dev) {
+            for library in linkedLibraries(pkg) {
+                for folder in library.paths {
+                    let search = "-L" + BuildScripts.fullPath(folder, pkg.pkg.directory)
+                    if !arguments.contains(search) {
+                        arguments.append(search)
+                    }
+                }
+
+                if !arguments.contains("-l" + library.name) {
+                    arguments.append("-l" + library.name)
+                }
+            }
+
             if let output = buildOutputs[pkg.name] {
                 for argument in output.linkArguments {
                     if !arguments.contains(argument) {
@@ -205,10 +229,23 @@ final class PackageGraph {
     }
 
     /// What the build scripts of 'member' and its dependencies wrote, as
-    /// their fingerprints: what a build that links them is keyed by.
-    fn linkInputs(_ member: String) -> String {
+    /// their fingerprints, and what each C library named is in its folders:
+    /// what a build that links them is keyed by.
+    fn linkInputs(_ member: String, dev: Bool = false) -> String {
         var fingerprints: String[] = []
-        for pkg in closure(member) {
+        for pkg in closure(member, dev: dev) {
+            for library in linkedLibraries(pkg) {
+                for folder in library.paths {
+                    let directory = BuildScripts.fullPath(folder, pkg.pkg.directory)
+                    for file in ["\(library.name).lib", "lib\(library.name).a", "lib\(library.name).so", "lib\(library.name).dylib", "lib\(library.name).tbd"] {
+                        let path = Path.join(directory, file)
+                        if File.exists(path) {
+                            fingerprints.append(BuildScripts.fingerprint(path))
+                        }
+                    }
+                }
+            }
+
             if let output = buildOutputs[pkg.name], !output.fingerprint.isEmpty {
                 fingerprints.append(output.fingerprint)
             }

@@ -1,0 +1,76 @@
+module Main
+
+// What a linker's words of a C library mean (Driver/LinkErrors.sb, #1752):
+// each linker's, of which a test's own machine has one; and the libraries
+// a manifest names (docs/05 §5.2.18). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+@test(arguments: [
+    ("ld64.lld: error: undefined symbol: shape_extra\n>>> referenced by main.o", ["shape_extra"]),
+    ("lld-link: error: undefined symbol: shape_extra\r\n>>> referenced by main.obj\r\n\r\nlld-link: error: undefined symbol: __declspec_like\r\n", ["shape_extra", "__declspec_like"]),
+    ("ld.lld: error: undefined symbol: shape_extra\n>>> referenced by a.o:(main)\n\nld.lld: error: undefined reference: other", ["shape_extra", "other"]),
+    ("wasm-ld: error: main.o: undefined symbol: shape_extra", ["shape_extra"]),
+    ("/usr/bin/ld: main.o: in function `main':\nmain.c:(.text+0x5): undefined reference to `shape_extra'\ncollect2: error: ld returned 1", ["shape_extra"]),
+    ("main.obj : error LNK2019: unresolved external symbol shape_extra referenced in function main", ["shape_extra"]),
+    ("Undefined symbols for architecture arm64:\n  \"_shape_extra\", referenced from:\n      _main in main.o\nld: symbol(s) not found for architecture arm64", ["shape_extra"]),
+    ("ld.lld: error: cannot open crt1.o", []),
+])
+fn undefinedSymbolsAreRead(_ output: String, _ symbols: String[]) {
+    expect(LinkErrors.undefinedSymbols(output) == symbols)
+}
+
+@test(arguments: [
+    "lld-link: error: could not open 'shapes.lib': no such file or directory",
+    "ld.lld: error: unable to find library -lshapes",
+    "ld64.lld: error: library not found for -lshapes",
+    "ld: library 'shapes' not found",
+    "/usr/bin/ld: cannot find -lshapes: No such file or directory",
+])
+fn missingLibrariesAreRead(_ output: String) {
+    expect(LinkErrors.missingLibraries(output, ["-Lc/lib", "-lshape", "-lshapes"]) == ["shapes"])
+}
+
+@test
+fn anUndefinedSymbolIsPlacedAtItsExtern() {
+    let tree = SourceFile("a.sb", .parse("module A\n\n@extern(\"c\", \"shape_other\")\nfn other() -> I32\n\n@extern(\"c\")\nfn shape_extra() -> I32\n", ParseOptions(targetOs: "linux", targetArch: "x86_64", symbols: Set([]))))
+    let failed = NativeBuildResult(false, "ld.lld: error: undefined symbol: shape_other\nld.lld: error: undefined symbol: shape_extra\n")
+    let said = require(LinkErrors.of(failed, [tree], NativeOptions()))
+    expect(said.count == 2)
+    expect(said[0].hasPrefix("error[S8000]: the C function 'shape_other' is in no library the program links"), said[0])
+    expect(said[0].contains("a.sb:4:4"), said[0])
+    expect(said[1].contains("a.sb:7:4"), said[1])
+
+    // One of the compiler's own is the compiler's failure.
+    let own = NativeBuildResult(false, "ld.lld: error: undefined symbol: shape_other\nld.lld: error: undefined symbol: sable.A.gone\n")
+    expect(LinkErrors.of(own, [tree], NativeOptions()) == none)
+    expect(LinkErrors.of(NativeBuildResult(true, ""), [tree], NativeOptions()) == none)
+}
+
+@test
+fn linkedLibrariesAreRead() {
+    let manifest = parsedManifest(packageHeader + "[[linked-libraries]]\nname = \"shapes\"\npaths = [\"c/lib\"]\n\n[[linked-libraries]]\nname = \"m\"\nwhen = \"os(linux)\"\n")
+    expect(manifest.linkedLibraries.map { $0.name } == ["shapes", "m"])
+    expect(manifest.linkedLibraries[0].paths == ["c/lib"])
+    expect(manifest.linkedLibraries[0].appliesTo("windows", "x86_64"))
+    expect(manifest.linkedLibraries[1].appliesTo("linux", "arm64"))
+    expect(!manifest.linkedLibraries[1].appliesTo("macos", "arm64"))
+}
+
+@test(arguments: [
+    ("[[linked-libraries]]\npaths = [\"c\"]\n", "a [[linked-libraries]] needs a name"),
+    ("[[linked-libraries]]\nname = \"c/lib/libz.a\"\n", "is not a library's name"),
+    ("[[linked-libraries]]\nname = \"z\"\nwhen = \"os(amiga)\"\n", "is not a condition"),
+    ("[[linked-libraries]]\nname = \"z\"\npaths = [\"\"]\n", "a folder has a name"),
+    ("[linked-libraries]\nz = \"c\"\n", "must be an array of tables"),
+])
+fn aLibraryWrittenWronglyIsRefused(_ text: String, _ said: String) {
+    let errors = manifestErrors(packageHeader + text)
+    expect(errors.contains(where: { $0.message.contains(said) }), "\(errors.map { $0.message })")
+}

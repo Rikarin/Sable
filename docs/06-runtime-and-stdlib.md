@@ -6305,8 +6305,8 @@ fn main() {
 }
 ```
 
-The package's build script prints `sable:link-lib=z` (docs/05 §5.6); or there is
-no library at the link, and `DynamicLibrary.open("libz.so.1")` looks the
+The package names the library, `linkedLibraries: [.library("z")]` (docs/05
+§5.2.18), or its build script finds it (§5.6); or there is no library at the link, and `DynamicLibrary.open("libz.so.1")` looks the
 functions up. `InteropTests` builds and runs the example as it stands here.
 
 What holds it together:

@@ -188,6 +188,17 @@ struct DependencyCondition {
     }
 }
 
+/// A C library the package's programs link ('[[linked-libraries]]', docs/05
+/// §5.2.18): its name, the folders it is in, relative to the package, and
+/// the system or architecture it is for.
+struct LinkedLibrarySpec {
+    let name: String
+    let paths: String[]
+    let when: String?
+
+    fn appliesTo(_ os: String, _ arch: String) -> Bool => when == none || DependencyCondition.holds(when!, os, arch)
+}
+
 /// A binary target: its name, its entry file, and the other files of its
 /// program, which LocalPackage finds in its folder (BinaryFolders).
 struct BinTarget {
@@ -438,6 +449,9 @@ final class Manifest {
 
     var lints: ManifestLints = ManifestLints()
 
+    /// '[[linked-libraries]]' (docs/05 §5.2.18), in the order written.
+    var linkedLibraries: LinkedLibrarySpec[] = []
+
     /// '[generators] inputs' (docs/08 §8.3).
     var generatorInputs: String[] = []
 
@@ -523,6 +537,7 @@ final class Manifest {
         made.build = build
         made.registryPath = registryPath
         made.lints = lints
+        made.linkedLibraries = linkedLibraries
         made.generatorInputs = generatorInputs
         made.generatorStepLimit = generatorStepLimit
         made.tests = tests
@@ -680,7 +695,7 @@ final class ManifestReader {
     }
 
     fn read(_ root: TomlValue) throws(PackageError) -> Manifest {
-        let known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "tests", "modules", "platforms"]
+        let known = ["package", "lib", "bin", "dependencies", "dev-dependencies", "build-dependencies", "tools", "linked-libraries", "features", "profile", "workspace", "targets", "build", "registry", "lints", "generators", "tests", "modules", "platforms"]
         for key in root.keys {
             if known.contains(key) {
                 continue
@@ -821,6 +836,7 @@ final class ManifestReader {
         }
 
         let tools = readDependencies(root, "tools", tools: true)
+        let linkedLibraries = readLinkedLibraries(root)
         let features = readFeatures(root, dependencies)
         let (dev, release, customProfiles) = readProfiles(root)
         var build: BuildSpec? = none
@@ -914,6 +930,7 @@ final class ManifestReader {
         manifest.build = build
         manifest.registryPath = registry
         manifest.lints = lints
+        manifest.linkedLibraries = linkedLibraries
         manifest.generatorInputs = generatorInputs
         manifest.generatorStepLimit = generatorStepLimit
         manifest.tests = tests
@@ -1211,6 +1228,51 @@ final class ManifestReader {
         }
 
         return spec
+    }
+
+    /// '[[linked-libraries]]': the C libraries, each with a name a linker
+    /// takes.
+    fn readLinkedLibraries(_ root: TomlValue) -> LinkedLibrarySpec[] {
+        let section = "linked-libraries"
+        guard let value = root.get(section) else {
+            return []
+        }
+
+        if !(value.isArray && value.isArrayOfTables) {
+            errorAt(value, section, "must be an array of tables: [[\(section)]]")
+            return []
+        }
+
+        var found: LinkedLibrarySpec[] = []
+        for element in value.items {
+            warnUnknown(element, section, ["name", "paths", "when"])
+            let paths = strings(element, "paths", "\(section).paths") ?? []
+            if paths.contains("") {
+                error(element, "paths", "\(section).paths", "a folder has a name: '.' is the package's own")
+            }
+
+            let when = string(element, "when", "\(section).when")
+            if let condition = when, !DependencyCondition.isValid(condition) {
+                error(element, "when", "\(section).when", "'\(condition)' \(ManifestReader.conditionMessage)")
+            }
+
+            guard let name = string(element, "name", "\(section).name") else {
+                if element.get("name") == none {
+                    errorAt(element, section, "a [[\(section)]] needs a name")
+                }
+
+                continue
+            }
+
+            if name.isEmpty || !BuildScripts.isLibraryName(name) {
+                error(element, "name", "\(section).name", "'\(name)' is not a library's name: it is what a linker takes, without its folder, a 'lib' before it or an extension, as 'z' for libz.a, libz.so or z.lib; its folders are 'paths:'")
+                continue
+            }
+
+            found.append(LinkedLibrarySpec(name: name, paths: paths, when: when))
+        }
+
+        return found
     }
 
     static var conditionMessage: String => "is not a condition: os(macos), os(linux), os(windows), os(wasi), os(browser), arch(arm64), arch(x64) or arch(wasm32)"

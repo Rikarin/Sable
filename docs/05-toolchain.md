@@ -1036,7 +1036,8 @@ fn makeTextView() throws -> ObjCClass {
 Its objects are made by `alloc` and `init…` sent as any other's, a `Field`
 attached to each. `sable bindgen --cpp` binds C++ headers
 the same way, through a C++ shim it writes beside the module (docs/06,
-"Calling C++"). `sable toolchain` installs
+"Calling C++"). The library that has the functions of either is the package's to
+name (§5.2.18). `sable toolchain` installs
 toolchains side by side in `$SABLE_HOME/toolchains/<version>`, downloaded
 from the GitHub release of that version for this platform and checked
 against its `SHA256SUMS` (or from `$SABLE_RELEASES`, a URL or a directory
@@ -1292,6 +1293,8 @@ let manifest = Package {
   compiler has no lint by, or a level there is not, is an error at its line,
   as S3399 is for `// sable:allow`; the editor completes the names and the
   levels.
+- `linkedLibraries:` are the C libraries the package's `@extern("c")`
+  functions are in, with their folders (§5.2.18).
 - What `sable publish` does with the package is said in it too:
   `readme: "README.md"` (a file inside the package, always published, an
   error at publish if it is missing); `keywords:` (at most five, lower-case,
@@ -2372,6 +2375,51 @@ against a full run, which only CI's runs of them can measure.
 - **The manifest is Sable**, evaluated before the build and published
   evaluated (§5.2.1).
 
+### 5.2.18 C libraries a package links
+
+A package whose `@extern("c")` functions are in a C library, other than the
+system's own C library, names it (#1752):
+
+```sable
+import Sable.Build
+
+let manifest = Package {
+    name: "shapes",
+    version: "0.1.0",
+    linkedLibraries: [
+        .library("my_shapes", paths: ["c/lib"]),
+        .library("m", when: .os(.Linux)),
+        .library("user32", when: .os(.Windows)),
+    ],
+}
+```
+
+- The name is what a linker takes: `my_shapes` is `libmy_shapes.a`,
+  `libmy_shapes.so` or `libmy_shapes.dylib`, and `my_shapes.lib` on Windows
+  — a static library or the import library of a DLL, as the linker finds it.
+- `paths:` are the folders it is in, relative to the package, looked in
+  before the system's own.
+- `when:` is a dependency's (§5.2.4): the library is linked only in a build
+  for that system or architecture. One in another folder on each is listed
+  once for each.
+- Every program with the package in it links it: its executables, its tests
+  and benchmarks, and those of a package that depends on it, which writes
+  nothing. A library file in one of the folders is part of the build's key, so
+  one built again is linked again.
+- Those a build script finds, `sable:link-lib=` and `sable:link-search=`
+  (§5.6), are linked beside them: a script is for a library whose place is
+  found out, or that the build itself compiles.
+- A shared library is looked for by the system as the program starts, and
+  the build copies none: it is beside the program on Windows, or on `PATH`;
+  elsewhere where the system looks, or beside the program with the profile's
+  `rpath: true`.
+- `sable publish` puts the folders in the package as any other files, unless
+  `include:` or `exclude:` leaves them out.
+
+A function no library has is an error at the `@extern` function that names it
+(S8000), and a library that is not in its folders, nor where the system has
+its own, an error that says where it was looked for. In the canonical TOML each
+is a `[[linked-libraries]]`, with `name`, `paths` and `when`.
 
 ---
 
@@ -4586,7 +4634,8 @@ What it leaves: the `.sb` files it writes under `$OUT_DIR` are compiled into
 the package's library, and what it prints as `sable:link-lib=NAME`,
 `sable:link-search=DIR`, `sable:rerun-if-changed=PATH` and
 `sable:warning=TEXT` goes to the link (and the test harness's), the cache and
-the user. It runs again only when its text, the manifest, the profile, the
+the user. A C library whose name and folder are known needs no script: the
+package names it (§5.2.18). It runs again only when its text, the manifest, the profile, the
 features, the target, the toolchain, a tool it runs (its locked version and
 source; for a path tool, the executable built), or a file it read or
 directory it listed changed —

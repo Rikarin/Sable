@@ -93,7 +93,8 @@ a side cannot be -1.0
   instead of macros: ordinary Sable functions that write code while a package
   compiles.
 - **C interop.** `@extern` and `@export` follow the platform's C calling
-  convention, and `sable bindgen` writes declarations from a C header.
+  convention, `sable bindgen` writes declarations from a C header, and a
+  package names the C libraries it links.
 - **One tool.** `sable` builds, runs, tests, benchmarks, formats, lints,
   documents, debugs and manages packages, and serves the language server.
 

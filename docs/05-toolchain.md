@@ -2168,6 +2168,12 @@ of `compiler/` that is reached and whose tests run apart under
 nothing of reaches, and `select.py` then takes any change to `compiler/src/`
 to reach the code generator, until the pin is a release that has it.
 
+The jobs that test the compiler start only on the systems it was built on:
+the `built` job (`tools/ci/built.py`) takes the others out of the matrices,
+from the artifacts the run has. A macOS build that found no runner would
+otherwise leave a dozen jobs waiting for one, with nothing to test. The run
+is red all the same, by the build.
+
 *Not done yet* (#629): CI's time on three pull requests (one of the library
 alone, one of the front end, one of code generation), with the selection
 against a full run, which only CI's runs of them can measure.

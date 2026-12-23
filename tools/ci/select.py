@@ -72,7 +72,7 @@ LIBRARY_SHARDS = {"ubuntu-24.04": 4, "macos-15": 5, "windows-2025": 4}
 CLANG20_CASE = "tests/compiler/codegen/vectorization-tests.sb"
 
 # What CI is run by: a change here runs everything.
-CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools/library-tests.py",
+CI_INPUTS = (".github/", "tools/ci/select.py", "tools/ci/built.py", "tools/compiler-tests.py", "tools/library-tests.py",
              "tools/affected-tests.py", "tools/sable_executable.py", "tools/bootstrap/", "action.yml",
              "tools/llvm/release.txt")
 

@@ -6745,10 +6745,12 @@ generated code.
 
 `throws(E)` lowers to:
 
-- The return value in the normal register(s).
-- The error in a dedicated register (`x21` on arm64, `r12` on x86-64 — the
-  Swift convention, which is well tested).
-- A flag/branch at the call site, costing a predictable-not-taken branch.
+- One result of three parts: whether it threw, the return value, and the
+  error (`{ i1, i64, ptr }` for an `Int`). LLVM's C convention gives a small
+  one back in the ordinary result registers, a larger one in memory. No
+  register is set aside for the error, as Swift's `swiftcc` does.
+- A test of the first part and a branch at the call site, which is
+  predictable where nothing is thrown.
 
 No unwinding tables, no landing pads, no `__cxa_throw`. A throw is a return.
 This is why typed throws are cheap enough to use everywhere, and why Sable does

@@ -374,7 +374,9 @@ Order matters; each of these is a self-contained lowering:
   anything whose layout is not statically known.
 - Calling convention: the platform C convention, plus Sable-specific rules —
   `self` in a dedicated register where one is free, error register for
-  `throws`, `@guaranteed` parameters not retained.
+  `throws`, `@guaranteed` parameters not retained. (As built: the platform's
+  C convention throughout, with no register of its own for `self` or the
+  error; docs/06 §6.6.)
 - Debug info (DWARF / CodeView) from the first day a binary is produced.
   Retrofitting debug info is awful; emitting it alongside is easy.
 - Targets in order: `arm64-apple-darwin` → `x86_64-linux-gnu` →

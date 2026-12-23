@@ -538,8 +538,8 @@ extension Binder {
     /// is of the type's own type parameters. One that is '@Sendable' was
     /// checked as what other tasks run.
     static fn lentTo(_ function: FunctionSymbol) -> Int[] {
-        guard function.functionKind == .Ordinary, !function.isStatic, let type = Binder.initializedType(function)?.originalDefinition, type.typeKind == .Class, !type.typeParameters.isEmpty,
-            Sendability.has(type, "immutable") else {
+        guard function.functionKind == .Ordinary, !function.isStatic, function.parameters.contains(where: { $0.type is FunctionTypeSymbol }),
+            let type = Binder.initializedType(function)?.originalDefinition, Binder.sharesWhatItHolds(type) else {
             return []
         }
 
@@ -623,7 +623,7 @@ extension Binder {
                 error(
                     .ERR_NotSendable,
                     given.syntax.span,
-                    "'\(method)' lends this what the '\(holder)' holds, and it may give some of it out, where the code here has it with no lock, so what it gives must be Sendable, and '\(gives.toDisplayString())' is not: \(reason)"
+                    "'\(method)' lends this what the '\(holder)' holds, and it may give some of it out, which the code here may use after that, so what it gives must be Sendable, and '\(gives.toDisplayString())' is not: \(reason)"
                 )
             }
 
@@ -639,9 +639,19 @@ extension Binder {
             .ERR_NotSendable,
             at.span,
             isResult
-            ? "this may be what the '\(holder)' holds, given out of '\(method)' to code that has it with no lock, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason); give out what is Sendable, or do the work in the closure"
+            ? "this may be what the '\(holder)' holds, given out of '\(method)' to code that may use it after that, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason); give out what is Sendable, or do the work in the closure"
             : "what the '\(holder)' holds may be reached only in '\(method)', and this may keep it where the code around has it too, or put in it what the code around keeps, which is not Sendable: \(reason); keep a value that is Sendable, or move one in by the capture list, '[value = move value]'"
         )
+    }
+
+    /// What an initialiser is given that every task which has what it makes
+    /// may reach: all of an actor's, and what 'handedOver' says.
+    static fn givenToHold(_ function: FunctionSymbol, _ made: TypeSymbol) -> Int[] {
+        guard function.functionKind == .Initializer, let type = made as? NamedTypeSymbol else {
+            return []
+        }
+
+        return type.typeKind == .Actor ? Int[](0..<function.parameters.count) : Binder.handedOver(function, type)
     }
 
     /// Why a function whose call is looked at for what it is given (S3207)
@@ -657,13 +667,7 @@ extension Binder {
             return none
         }
 
-        var given: Int[] = []
-        if made.typeKind == .Actor {
-            given.append(contentsOf: 0..<function.parameters.count)
-        } else if isSharedByAll(type.returnType) {
-            given = Binder.handedOver(function, type.returnType)
-        }
-
+        let given = made.typeKind == .Actor || isSharedByAll(type.returnType) ? Binder.givenToHold(function, type.returnType) : []
         for i in given where i < type.parameterTypes.count && !function.parameters[i].isSendable {
             if let reason = whyNotSendable(type.parameterTypes[i]) {
                 return "every task that has the '\(made.name)' reaches what it is given, and '\(type.parameterTypes[i].toDisplayString())' is not Sendable: \(reason); each call is looked at for who else has that, so '\(made.name).init' cannot be taken as a value; call it in a closure instead, with a value made there"

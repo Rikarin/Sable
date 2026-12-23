@@ -3274,10 +3274,18 @@ awaited as the scope ends.
   `let all = $0`, `$0 = []`, with nothing of `all` put back. A closure
   that is not written in the call is `@Sendable`, or a function by its name,
   and gives what is Sendable. `unsafe { }` round the closure vouches for it.
+- A `@noncopy` struct that is Sendable whatever its type parameter is, as a
+  pool's `Lease` is, holds nothing it says: what it lends is taken back as it
+  goes, and both rules hold for it as for such a class. `lease.value` and a
+  `ThreadLocal`'s `value`, which give the value itself, are there only where it
+  is Sendable (S3023); `withValue` lends any.
 - As both rules are of a call, a function they hold for is no value where
   what it would take or lend is not Sendable: `let make: (Book) ->
   Mutex<Book> = Mutex.init` is an error (S3207), and so is an actor's `init`
-  that takes what is not Sendable. A closure that calls it is checked.
+  that takes what is not Sendable. A closure that calls it is checked. Nor
+  does it meet a protocol's requirement there, through which it would be
+  called unchecked: `extension Mutex: Made { }`, of a protocol with
+  `init(_ value: Held)`, needs `where Value: Sendable` (S3207).
 - A lock whose readers have the value at once, `RwLock`, and what gives one
   value to every task that asks, `OnceCell`, `Lazy` and `AtomicReference`, are
   Sendable only of what is Sendable.

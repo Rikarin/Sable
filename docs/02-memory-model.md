@@ -891,6 +891,14 @@ the churn** — is the idiom the language is designed to make natural.
 - A `Mutex` makes any value shareable, by being the only way to it: it is
   given one that is Sendable, or that nobody else holds, and nothing that is
   not Sendable leaves it by what `withLock`'s closure gives or stores (S3207).
+- What a pool lends is the lease's until it goes, and what a `ThreadLocal`
+  holds is reached by every task that runs on its thread, one of which may take
+  it to another thread as it waits. So of what is not Sendable neither gives
+  the value itself (`value` is there only where it is Sendable, S3023), and
+  `withValue`'s closure is held to what a `Mutex`'s is. `unsafe { }` round it
+  vouches that nothing waits, or gives the object back, while what it gave is
+  used. `pool.keep(move lease)` takes an object out of its pool for good, and
+  gives any.
 - An `RwLock`, a `OnceCell`, a `Lazy` and an `AtomicReference` give one value
   to many tasks at once, so tasks may share one only of a Sendable value. They
   say so by a field of `Holds<Value>`, Sable.Core's `PhantomData`, as an address

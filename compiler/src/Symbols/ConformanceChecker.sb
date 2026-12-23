@@ -1181,14 +1181,14 @@ public struct ConformanceChecker {
     /// are each read off every array extension, and were most of the time
     /// binding took.
     public static fn resolveAssociated(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol, cached: Bool = true) -> TypeSymbol? {
-        let keep = cached && ConformanceChecker.inferring.value.isEmpty
+        let keep = cached && ConformanceChecker.inferring.held.isEmpty
         if keep, let known = conformer.knownAssociated(associated) {
             return known.bound
         }
 
         let version = NamedTypeSymbol.declarationVersion
         let questions = ConformanceQuestions.current
-        let inTheMiddle = !questions.asked.isEmpty || !Conversions.asking.value.isEmpty
+        let inTheMiddle = !questions.asked.isEmpty || !Conversions.asking.held.isEmpty
         let answeredShort = questions.answeredShort
         let bound = ConformanceChecker.workOutAssociated(conformer, associated)
 
@@ -1236,13 +1236,13 @@ public struct ConformanceChecker {
         }
 
         let conformer = given.originalDefinition
-        for asking in ConformanceChecker.inferring.value {
+        for asking in ConformanceChecker.inferring.held {
             if asking.conformer === conformer && asking.associated === associated {
                 return none
             }
         }
 
-        ConformanceChecker.inferring.value.append(Inferring(conformer: conformer, associated: associated))
+        ConformanceChecker.inferring.held.append(Inferring(conformer: conformer, associated: associated))
         defer {
             ConformanceChecker.forget(conformer, associated)
         }
@@ -1312,11 +1312,11 @@ public struct ConformanceChecker {
     }
 
     static fn forget(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol) {
-        var i = ConformanceChecker.inferring.value.count - 1
+        var i = ConformanceChecker.inferring.held.count - 1
         while i >= 0 {
-            let asking = ConformanceChecker.inferring.value[i]
+            let asking = ConformanceChecker.inferring.held[i]
             if asking.conformer === conformer && asking.associated === associated {
-                ConformanceChecker.inferring.value.remove(at: i)
+                ConformanceChecker.inferring.held.remove(at: i)
                 return
             }
 
@@ -1855,6 +1855,7 @@ public struct ConformanceChecker {
                 ConformanceChecker.reportIsolatedWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
             }
 
+            ConformanceChecker.reportUncheckedWitness(type, proto, site, candidate, diagnostics, requiredHere)
             return
         }
 
@@ -2219,6 +2220,61 @@ public struct ConformanceChecker {
                     + "\(what) must be Sendable, and '\(held.toDisplayString())' is not: \(reason)",
                     requiredHere()
                 )
+            }
+        }
+    }
+
+    /// A member whose calls are looked at for who else has what they are given,
+    /// or for where what they lend goes, as a 'Mutex''s are, is called through
+    /// the protocol by code that sees neither: it meets a requirement only
+    /// where all of that is Sendable (S3207, #1748).
+    static fn reportUncheckedWitness(
+        _ type: NamedTypeSymbol,
+        _ proto: NamedTypeSymbol,
+        _ site: ConformanceSite,
+        _ witness: FunctionSymbol,
+        _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        _ requiredHere: () -> DiagnosticLocation?
+    ) {
+        guard let owner = Binder.initializedType(witness), owner.typeKind != .Protocol else {
+            return
+        }
+
+        let view = ConformanceChecker.witnessView(witness, type)
+        let equivalence = TypeEquivalence.forSymbol(site.route.within)
+        fn why(_ part: TypeSymbol) -> String? {
+            let held = site.route.pinned.apply(view.apply(part))
+            var walked = HeldTypes(in: equivalence)
+            return Sendability.why(held, &walked).map { "'\(held.toDisplayString())' is not: \($0)" }
+        }
+
+        for i in Binder.givenToHold(witness, TypeBinder.ownConstruction(owner)) where !witness.parameters[i].isSendable {
+            if let reason = why(witness.parameters[i].type) {
+                ConformanceChecker.report(
+                    diagnostics,
+                    .ERR_NotSendable,
+                    site.at,
+                    "'\(site.name).init' cannot meet '\(proto.name)''s requirement: every task that has the '\(owner.name)' reaches what it is given, and code that makes one through the protocol is not looked at "
+                    + "for who else has that, so it must be Sendable, and \(reason)",
+                    requiredHere()
+                )
+                return
+            }
+        }
+
+        for i in Binder.lentTo(witness) {
+            for lent in (witness.parameters[i].type as! FunctionTypeSymbol).parameterTypes {
+                if let reason = why(lent) {
+                    ConformanceChecker.report(
+                        diagnostics,
+                        .ERR_NotSendable,
+                        site.at,
+                        "'\(site.name).\(witness.name)' cannot meet '\(proto.name)''s requirement: it lends its closure what the '\(owner.name)' holds, and code that calls it through the protocol is not looked at "
+                        + "for where that goes, so it must be Sendable, and \(reason)",
+                        requiredHere()
+                    )
+                    return
+                }
             }
         }
     }

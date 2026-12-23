@@ -7074,7 +7074,7 @@ actor or the task that started them may start or run any.
   and, for the main thread and the pool's, as the program does, once no task
   runs. `withValue` takes a closure that cannot wait, so that no value is held
   across an `await`, after which a task may be on another thread; `value` is a
-  copy. There is no `@threadLocal static var`: a `static let` of a
+  copy, there only where the value is Sendable. There is no `@threadLocal static var`: a `static let` of a
   `ThreadLocal` is one.
 - **`TaskLocal<T>`** is bound by `withValue` for as long as its body runs, by a
   node put before the running task's others, which its children begin with:

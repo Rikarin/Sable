@@ -338,6 +338,13 @@ passed on to what borrows it, and replaced, but not moved out: the caller
 still has it. So may a closure that does not escape, or a local function, use
 it.
 
+A `@noncopy` parameter taken the ordinary way, and the `self` of a member that
+changes nothing, are borrowed, and a closure that does not escape, or a local
+function, reads them where they are, without a copy or a count: `precondition`'s
+message, `[1, 2].map { world.read($0) }`, an `async` closure that is awaited
+there. It may not move or change them, and one that may outlive the call may
+not capture them (S3058).
+
 ### Exclusivity
 
 Swift's law of exclusivity: while an `inout` access is in progress, no other

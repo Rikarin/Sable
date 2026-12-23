@@ -310,6 +310,10 @@ extension FunctionLowering {
         _ closureExpression: BoundNode, _ codeSymbol: FunctionSymbol, _ codeBody: BoundBlock, _ thick: ThickFunctionType, _ captures: Capture[], _ name: String,
         _ standIns: Dictionary<BoundExpression, BoundExpression>? = none
     ) -> SilValue? {
+        if outlivesLent(captures, closureExpression) {
+            return none
+        }
+
         var contextClass: ClassType? = none
         if !captures.isEmpty {
             contextClass = contextType(closureExpression, captures, name)
@@ -412,6 +416,8 @@ extension FunctionLowering {
             var stored = loweredField
             if capture.boxed {
                 stored = generator.boxType(loweredField)
+            } else if capture.lent {
+                stored = .address(loweredField)
             } else if capture.kind == .Weak {
                 stored = generator.held(.Weak, loweredField)
             } else if capture.kind == .Unowned {
@@ -455,7 +461,79 @@ extension FunctionLowering {
         return made
     }
 
-    /// What goes into a closure's context for one capture: a box, or a value.
+    /// Where a @noncopy value this function only borrows is, for a closure
+    /// that cannot outlive the call to read it (#1719): its own place, or a
+    /// slot that holds it without owning it.
+    fn lentPlace(_ value: SilValue) -> SilValue {
+        if value.type is AddressType {
+            return value
+        }
+
+        let slot = newSlot(value.type)
+        slot.unmanaged = true
+        _ = emit(StoreInst(value, slot, .Assign))
+        return slot
+    }
+
+    /// In a closure's code: what it is lent, borrowed where it is, and read
+    /// from then on as the parameter, or the self, it is around the closure.
+    fn borrowLentCaptures(_ info: ClosureInfo) {
+        guard let contextValue = context else {
+            return
+        }
+
+        var lent: Capture[] = []
+        for (_, capture) in info.captures where capture.lent {
+            lent.append(capture)
+        }
+
+        lent.sort(by: { $0.field < $1.field })
+        for capture in lent {
+            let borrowed = emit(LoadBorrowInst(emit(LoadInst(emit(RefElementAddrInst(contextValue, capture.field)), .Trivial))))
+            lentCaptures.append(borrowed)
+            if case .Of(let captured) = capture.key {
+                if let parameter = captured as? ParameterSymbol {
+                    parameters[parameter] = borrowed
+                }
+            } else {
+                selfValue = borrowed
+            }
+        }
+    }
+
+    /// Whether a closure that may outlive the call captures a @noncopy
+    /// parameter, or self, that this function only borrows; reported, before
+    /// the closure's code is lowered, which would report it again.
+    fn outlivesLent(_ captures: Capture[], _ at: BoundNode) -> Bool {
+        for capture in captures where !capture.lent && !capture.boxed && capture.initializer == none {
+            if case .Of(let captured) = capture.key {
+                if let parameter = captured as? ParameterSymbol, let value = parameters[parameter], outlivesLent(parameter.name, sub(parameter.type), value, at) {
+                    return true
+                }
+            } else if let value = selfValue, outlivesLent("self", sub(capture.type), value, at) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn outlivesLent(_ name: String, _ type: TypeSymbol, _ value: SilValue, _ at: BoundNode) -> Bool {
+        guard SilGen.isMoveOnly(value.type), !(value is SilArgument && function.type.isOwned(function.entry.arguments.firstIndex(where: { $0 === value }) ?? -1)) else {
+            return false
+        }
+
+        generator.report(
+            .ERR_CopyOfNoncopyable,
+            at.syntax.span,
+            "'\(name)' is of @noncopy type '\(type.toDisplayString())' and borrowed for the call, which this closure may outlive, so it cannot capture it: give the closure what it needs of '\(name)' instead"
+        )
+        failQuietly(at.syntax, "capturing '\(name)'")
+        return true
+    }
+
+    /// What goes into a closure's context for one capture: a box, a value,
+    /// or the address of one that is lent.
     fn capturedValue(_ capture: Capture, _ at: BoundNode) -> SilValue? {
         if case .Of(let captured) = capture.key {
             if let local = captured as? LocalSymbol {
@@ -486,6 +564,10 @@ extension FunctionLowering {
                 }
 
                 if let value = parameters[parameter] {
+                    if capture.lent && generatorState == none {
+                        return lentPlace(value)
+                    }
+
                     return owned(value)
                 }
 
@@ -517,10 +599,18 @@ extension FunctionLowering {
         }
 
         if let value = selfValue {
+            if capture.lent && generatorState == none {
+                return lentPlace(value)
+            }
+
             return owned(value)
         }
 
         if let selfSlot = selfAddress {
+            if capture.lent {
+                return lentPlace(selfSlot)
+            }
+
             return emit(LoadInst(selfSlot))
         }
 

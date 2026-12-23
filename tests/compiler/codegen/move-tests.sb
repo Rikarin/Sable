@@ -3555,6 +3555,156 @@ fn main() throws {
     print("\(files.count) \(pair.1)")
 }
 
+//=== a-closure-that-does-not-escape-reads-a-borrowed-noncopy-parameter
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1719: the closure reads the caller's value where it is, whole and once
+// destroyed.
+module Test
+
+@noncopy
+struct World {
+    let id: Int
+    var names: String[] = ["a", "b"]
+
+    fn read(_ i: Int) -> Int => i + id
+
+    fn all() -> Int {
+        precondition(id > 0, "world \(id) \(names)")
+        return twice { read(1) + self.names.count }
+    }
+
+    async fn later() -> Int => await twiceLater {
+        await Task.yield()
+        return self.names.count
+    }
+
+    var spread: Int {
+        get {
+            return twice { id }
+        }
+    }
+
+    deinit {
+        print("gone \(id)")
+    }
+}
+
+@noncopy
+struct Holder<T> {
+    let value: T
+    let n: Int
+
+    fn all() -> Int => twice { self.n }
+}
+
+enum Oops: Error {
+    Bad
+}
+
+fn twice(_ body: () -> Int) -> Int => body() + body()
+
+async fn twiceLater(_ body: async () -> Int) -> Int {
+    let first = await body()
+    return first + await body()
+}
+
+fn check(_ world: World) {
+    precondition(world.id == 7, "world \(world.id)")
+}
+
+fn values(_ world: World) -> Int[] => [1, 2].map { world.read($0) }
+
+fn nested(_ world: World) -> Int => twice { twice { world.read(1) } + world.names.count }
+
+fn local(_ world: World) -> Int {
+    fn one() -> Int => world.read(1)
+    fn two(_ n: Int) -> Int => n + twice { world.names.count } + one()
+    return one() + two(3)
+}
+
+fn maybe(_ world: World?) -> Int => twice { world?.read(1) ?? 0 }
+
+fn failing(_ world: World) throws -> Int {
+    return try [1, 2].map { (i) throws in
+        if i == world.id - 5 {
+            throw Oops.Bad
+        }
+
+        return world.id
+    }.count
+}
+
+fn generic<T>(_ world: World, _ holder: Holder<String>, _ value: T) -> Int => twice {
+    print("\(value) \(holder.value)")
+    return world.read(holder.n)
+}
+
+async fn later(_ world: World) -> Int => await twiceLater {
+    await Task.yield()
+    return world.read(1) + world.names.count
+}
+
+@main
+async fn main() {
+    let world = World(id: 7)
+    check(world)
+    print("\(values(world)) \(nested(world)) \(local(world)) \(world.all()) \(world.spread)")
+    do {
+        print("\(try failing(world))")
+    } catch {
+        print("caught")
+    }
+
+    let holder = Holder(value: "held", n: 3)
+    print("\(generic(world, holder, 1.5)) \(holder.all())")
+    print("\(await later(world)) \(await world.later())")
+    let other: World? = World(id: 8)
+    print("\(maybe(other)) \(maybe(none))")
+}
+
+//=== a-closure-that-may-outlive-the-call-does-not-capture-a-borrowed-noncopy-parameter
+//@ view: claims
+module Test
+
+@noncopy
+struct World {
+    var id: Int = 7
+
+    fn kept() -> () -> Int => { self.id }   //! S3058 'self' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+
+    fn moved() -> Int => once { eat(self) }   //! S3058 'self' is captured by a closure, so its @noncopy value 'World' can be borrowed but not moved
+}
+
+fn once(_ body: () -> Int) -> Int => body()
+
+fn eat(_ world: consuming World) -> Int => world.id
+
+fn given(_ world: World) -> () -> Int => { world.id }   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+
+fn assigned(_ world: World, _ to: inout () -> Int) {
+    let read = { world.id }   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+    to = read
+}
+
+fn consumed(_ world: World) -> Int => once { eat(world) }   //! S3058 'world' is captured by a closure, so its @noncopy value 'World' can be borrowed but not moved
+
+fn nested(_ world: World) -> Int => once { once { eat(world) } }   //! S3058 'world' is captured by a closure, so its @noncopy value 'World' can be borrowed but not moved
+
+fn named(_ world: World) -> (Int) -> Int {
+    fn add(_ n: Int) -> Int => n + world.id   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+    return add
+}
+
+async fn detached(_ world: World) -> Int {
+    let task = Task.detached { world.id }   //! S3058 'world' is of @noncopy type 'World' and borrowed for the call, which this closure may outlive
+    return await task.value
+}
+
+@main
+fn main() {
+}
+
 //=== a-chain-goes-on-through-what-a-noncopy-optional-holds
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1

@@ -254,6 +254,37 @@ fn theHarnessIsInstrumentedInProcess(_ engine: FuzzEngine) {
     expect(text.contains("__sanitizer_cov_trace_") == (engine == .LibFuzzer))
 }
 
+/// A fuzz build's harness is written in parts, each instrumented and
+/// compiled by itself, of the targets asked for alone (#1129): the memory
+/// LLVM needs is a part's. The same harness made again has them all kept.
+@test
+fn theHarnessIsCompiledInParts() {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set(["DEBUG"]))
+    let root = try! Temp.directory()
+    let directory = Path.join("\(root.path)", "build")
+    for engine in [FuzzEngine.LibFuzzer, .LibFuzzer, .Replay] {
+        let context = require(HarnessParts.fuzzContext(directory, engine))
+        let before = try! Directory.list(context.directory).count
+        let result = TestHarness.compile([SourceFile("test.sb", .parse(fuzzTargets, options))], kind: .Fuzz, parts: context, fuzzing: { $0.qualifiedName == "Bytes.throwsOnOne" })
+        require(result.succeeded, result.errors.joined(separator: "\n"))
+        expect(result.emitted == none && result.parts.count > 1, "\(result.parts.count) parts")
+        expect(result.tests.count > 1, "every target is known, though one is built")
+        expect(result.parts.contains(where: { $0.ir != none }) == (before == 0), "what is kept is not written again")
+        let pool = CodegenPool(none)
+        let (keys, paths) = UnitParts.compile(result.parts, context, describers: result.describers, FuzzBuild.harnessOptions, "program", "harness", pool, fuzzing: engine)
+        expect(pool.finish() == none)
+        expect(keys.count == result.parts.count)
+        var instrumented = 0
+        for path in paths {
+            let text = String.fromUtf8Lossy(try! File.readBytes(path))
+            instrumented += text.contains("__sanitizer_cov_8bit_counters_init") ? 1 : 0
+        }
+
+        expect(instrumented > 0 == (engine == .LibFuzzer), "\(instrumented) parts are counted")
+    }
+}
+
 @test
 fn failuresAreToldApartByWhatTheySay() {
     expect(FuzzCommand.signature("fatal error: found it\n  at t.sb:8:9\n  at Bytes.findsFuzz\n") == "fatal error: found it at t.sb:8:9")

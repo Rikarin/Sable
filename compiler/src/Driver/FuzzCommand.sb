@@ -205,6 +205,26 @@ struct FuzzLayout {
     }
 }
 
+/// What a fuzz build is made of once the program is compiled: where the
+/// program is, all its targets by name, those the harness runs with their
+/// numbers in it, and the harness: its parts (HarnessParts), or its module
+/// where it is compiled whole; neither where it runs
+/// none.
+struct FuzzProgram {
+    let directory: String
+    let targetDirectory: String
+    let link: String[]
+    let targets: String[]
+    let chosen: (target: (name: String, location: String), index: Int)[]
+    var emitted: EmittedIr?
+    var parts: (part: UnitPart, ir: EmittedIr?)[]
+    let describers: String?
+    let describes: Bool
+
+    /// Whether a target it runs has a mutator of its own.
+    let mutates: Bool
+}
+
 struct FuzzCommand {
     static var usage: String => Commands.find("fuzz")!.help()
 
@@ -474,42 +494,19 @@ struct FuzzCommand {
             return 1
         }
 
-        if engine == .Replay && (options.replay || options.fixed) && !FuzzBuild.hasSanitizers {
+        if engine == .Replay && !options.list && !FuzzBuild.hasSanitizers {
             Lines.error("sable fuzz: '\(NativeBuild.compilerPath)' cannot link -fsanitize=address,undefined, which the replay build is made with; set CC to a clang that has its sanitizers")
             return 1
         }
 
-        guard let program = HarnessPrograms.of(options.files, [], optimise: false) else {
+        guard var program = FuzzCommand.compiled(options, engine) else {
             return 1
         }
 
-        let result = TestHarness.compile(program.trees, kind: .Fuzz)
-        for warning in result.warnings {
-            Lines.error(warning)
-            Lines.error("")
-        }
-
-        if !result.succeeded {
-            for problem in result.errors {
-                Lines.error(problem)
-                Lines.error("")
-            }
-
-            DiagnosticDocs.writeHint(result.errors)
-            return 1
-        }
-
-        let targets = result.tests
-        var chosen: (target: TestFunction, index: Int)[] = []
-        for i in 0..<targets.count {
-            if options.target == none || targets[i].qualifiedName.contains(options.target!) {
-                chosen.append((target: targets[i], index: i))
-            }
-        }
-
+        let chosen = program.chosen
         if options.list {
             for (target, _) in chosen {
-                Lines.out("\(target.qualifiedName): fuzz (\(target.location))")
+                Lines.out("\(target.name): fuzz (\(target.location))")
             }
 
             Lines.out(chosen.count == 1 ? "1 fuzz target" : "\(chosen.count) fuzz targets")
@@ -517,10 +514,10 @@ struct FuzzCommand {
         }
 
         if chosen.isEmpty {
-            if targets.isEmpty {
+            if program.targets.isEmpty {
                 Lines.error("sable fuzz: the program has no @fuzz functions")
             } else {
-                Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(targets.map { $0.qualifiedName }.joined(separator: ", "))")
+                Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(program.targets.joined(separator: ", "))")
             }
 
             return 1
@@ -529,13 +526,12 @@ struct FuzzCommand {
         if !options.replay && !options.fixed && chosen.count > 1 && (options.minimise != none || (options.duration == none && options.runs == none)) {
             let what = options.minimise == none ? "fuzzing with no --duration" : "minimising"
             let named = options.target == none ? "there are" : "'\(options.target!)' names"
-            Lines.error("sable fuzz: \(what) takes one target, and \(named) \(chosen.count): \(chosen.map { $0.target.qualifiedName }.joined(separator: ", "))")
+            Lines.error("sable fuzz: \(what) takes one target, and \(named) \(chosen.count): \(chosen.map { $0.target.name }.joined(separator: ", "))")
             return 1
         }
 
-        let root = FuzzLayout.of(program.targetDirectory, "").root
-        let binary = Path.join(Path.join(root, "build"), FuzzBuild.executable(engine == .LibFuzzer ? "fuzzer" : "replay"))
-        let build = FuzzBuild.build(result.emitted!, binary, engine, link: program.link)
+        let binary = Path.join(FuzzCommand.buildDirectory(program.targetDirectory), FuzzBuild.executable(engine == .LibFuzzer ? "fuzzer" : "replay"))
+        let build = FuzzCommand.build(&program, binary, engine)
         if !build.succeeded {
             Lines.error("internal error: the fuzz build failed:")
             Lines.writeError(build.output)
@@ -544,7 +540,7 @@ struct FuzzCommand {
 
         if options.fixed {
             for (target, index) in chosen {
-                FuzzCommand.cleanFixed(.of(program.targetDirectory, target.qualifiedName), binary, engine, index, options.engineArguments)
+                FuzzCommand.cleanFixed(.of(program.targetDirectory, target.name), binary, engine, index, options.engineArguments)
             }
 
             return 0
@@ -553,7 +549,7 @@ struct FuzzCommand {
         if options.replay {
             var failed = false
             for (target, index) in chosen {
-                let (crashes, corpus) = FuzzCommand.savedInputs(program.directory, program.targetDirectory, target.qualifiedName)
+                let (crashes, corpus) = FuzzCommand.savedInputs(program.directory, program.targetDirectory, target.name)
                 var inputs = options.inputs
                 if inputs.isEmpty {
                     inputs = crashes
@@ -569,7 +565,7 @@ struct FuzzCommand {
                     }
                 }
 
-                Lines.out("\(target.qualifiedName): \(inputs.count) input\(inputs.count == 1 ? "" : "s") run, \(failures.count) fail\(failures.count == 1 ? "s" : "")")
+                Lines.out("\(target.name): \(inputs.count) input\(inputs.count == 1 ? "" : "s") run, \(failures.count) fail\(failures.count == 1 ? "s" : "")")
                 for (input, report) in failures {
                     Lines.out("  \(input): \(FuzzCommand.signature(report!))")
                 }
@@ -610,11 +606,72 @@ struct FuzzCommand {
                 break
             }
 
-            let code = FuzzCommand.fuzz(binary, .of(program.targetDirectory, target.qualifiedName), index, program.directory, options)
+            let code = FuzzCommand.fuzz(binary, .of(program.targetDirectory, target.name), index, program.directory, options)
             worst = worst > code ? worst : code
         }
 
         return worst
+    }
+
+    /// The program compiled into its harness; none, having said why, where it
+    /// does not compile. Its trees, symbols and SIL go as this returns: for
+    /// the compiler's own targets they are gigabytes, which would be held
+    /// while LLVM compiles the harness and for as long as it is fuzzed
+    /// (#1129).
+    static fn compiled(_ options: FuzzOptions, _ engine: FuzzEngine) -> FuzzProgram? {
+        guard let program = HarnessPrograms.of(options.files, [], optimise: false) else {
+            return none
+        }
+
+        let parts = options.list ? none : HarnessParts.fuzzContext(FuzzCommand.buildDirectory(program.targetDirectory), engine)
+        // The build is of the targets named alone: what no other reaches of
+        // the program is not compiled. '--list' compiles none.
+        let result = TestHarness.compile(program.trees, kind: .Fuzz, parts: parts, fuzzing: { target in
+            !options.list && (options.target == none || target.qualifiedName.contains(options.target!))
+        })
+
+        for warning in result.warnings {
+            Lines.error(warning)
+            Lines.error("")
+        }
+
+        if !result.errors.isEmpty {
+            for problem in result.errors {
+                Lines.error(problem)
+                Lines.error("")
+            }
+
+            DiagnosticDocs.writeHint(result.errors)
+            return none
+        }
+
+        var chosen: (target: (name: String, location: String), index: Int)[] = []
+        for target in result.tests {
+            if options.target == none || target.qualifiedName.contains(options.target!) {
+                chosen.append((target: (name: target.qualifiedName, location: target.location), index: chosen.count))
+            }
+        }
+
+        return FuzzProgram(directory: program.directory, targetDirectory: program.targetDirectory, link: program.link, targets: result.tests.map({ $0.qualifiedName }), chosen: chosen, emitted: result.emitted, parts: result.parts, describers: result.describers, describes: result.describes, mutates: result.tests.contains(where: { target in
+            target.mutator != none && chosen.contains(where: { $0.target.name == target.qualifiedName })
+        }))
+    }
+
+    /// Where the fuzz builds of a program are.
+    static fn buildDirectory(_ targetDirectory: String) -> String => Path.join(Path.join(targetDirectory, "fuzz"), "build")
+
+    /// The harness compiled and linked into 'output', and let go of.
+    static fn build(_ program: inout FuzzProgram, _ output: String, _ engine: FuzzEngine) -> NativeBuildResult {
+        if let whole = program.emitted {
+            program.emitted = none
+            return FuzzBuild.build(whole, output, engine, link: program.link, mutates: program.mutates)
+        }
+
+        guard let context = HarnessParts.fuzzContext(FuzzCommand.buildDirectory(program.targetDirectory), engine) else {
+            return NativeBuildResult(false, "cannot write to \(FuzzCommand.buildDirectory(program.targetDirectory))")
+        }
+
+        return HarnessParts.buildFuzz(&program, context, output, engine, chosen: none)
     }
 
     /// Fuzzes one target, and sums up what it found. FuzzCommand.Fuzz.
@@ -678,30 +735,17 @@ struct FuzzCommand {
     }
 
     /// The environment the fuzz build runs a target in: its number, and
-    /// ASan's options (asanOptions) unless ASAN_OPTIONS asks for others.
+    /// ASan's options (FuzzBuild.asanOptions) unless ASAN_OPTIONS asks for others.
     /// FuzzCommand.Environment.
     static fn environment(_ target: Int) -> (String, String)[] {
         var environment = [("SABLE_FUZZ_TARGET", "\(target)")]
         environment.append(contentsOf: LlvmLibrary.forPrograms)
         if (Environment.variable("ASAN_OPTIONS") ?? "").isEmpty {
-            environment.append(("ASAN_OPTIONS", FuzzCommand.asanOptions))
+            environment.append(("ASAN_OPTIONS", FuzzBuild.asanOptions))
         }
 
         return environment
     }
-
-    /// ASan as a target runs under it: without its leak check (the runtime
-    /// has its own), and with less memory of its own than it keeps by
-    /// default (#939). A process runs input after input, and ASan holds
-    /// what it freed in a quarantine (256 MB by default) and every distinct
-    /// stack an allocation or a free was made from (30 frames each), which
-    /// it never lets go of: what the target itself holds stays flat, but a
-    /// process of the compiler's targets passed 2 GB within 60 inputs and
-    /// was stopped as out of memory, blamed on whichever input it was
-    /// running. What is given up: a use after free is caught only while the
-    /// block is among the last 64 MB of those freed, and a report's
-    /// stacks of where a block was made and freed have 8 frames.
-    static let asanOptions: String = "detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8"
 
     static fn size(_ path: String) -> Int => (try? File.metadata(path))?.size ?? 0
 
@@ -812,6 +856,7 @@ struct FuzzCommand {
         Lines.out("")
         Lines.write(summary)
         Lines.out("kept under \(layout.directory)")
+
         return failing.isEmpty ? 0 : 1
     }
 

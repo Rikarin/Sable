@@ -708,9 +708,19 @@ and `benches/`) or of the files named (a directory is every file under it, as
 for `sable test`; the first file's directory has the seeds and `target/`). The
 program is built as a library: the compiler writes a harness whose `@export` functions
 take an input a byte at a time and run the target on it, and a C shim is
-libFuzzer's entry point. clang compiles the IR, the runtime and the shim with
-`-fsanitize=fuzzer,address,undefined`: SanitizerCoverage counts every edge of
-the Sable code with no rewriting. libFuzzer runs in fork mode (`-j n`
+libFuzzer's entry point. The build is of the targets named, and only what they
+reach of the program and of the standard library is lowered and compiled
+(#1129): the program is checked whole, but what lowering alone finds wrong
+with a function no target reaches is `sable check`'s to say. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
+(§5.8, stage 9), and clang compiles the runtime and the shim with
+`-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
+the Sable code with no rewriting. The
+harness is compiled in parts, one a source file, as a test build's is (§5.4,
+"A test harness in parts"), each kept in `target/fuzz/build/fuzzer-parts/` (or
+`replay-parts/`): several at once, and after a change only those it reached.
+Whole, LLVM took 14 GB for the compiler's own (`compiler/fuzz`), more than a
+runner has; and what the compiler made of the program is let go of before LLVM
+compiles it, so that it is not held while the harness is fuzzed. libFuzzer runs in fork mode (`-j n`
 processes), so a failure does not end the run: until `--duration` is up or
 Ctrl-C, it keeps the inputs that reach new code in
 `target/fuzz/<Module.function>/corpus/` (seeded from the package's

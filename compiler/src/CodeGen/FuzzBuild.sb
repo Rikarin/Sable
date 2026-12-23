@@ -45,7 +45,18 @@ public struct FuzzBuild {
         void sable_harness_fuzz_push(uint8_t byte);
         void sable_harness_fuzz_run(int64_t target);
 
+        #ifdef SABLE_FUZZ_CHOSEN
+        /* '--harness-out': the one target it was built for, under ASan's
+           options as 'sable fuzz' gives them in the environment. */
+        const char *__asan_default_options(void) {
+            return "\(FuzzBuild.asanOptions)";
+        }
+        #endif
+
         static int64_t sable_fuzz_target(void) {
+        #ifdef SABLE_FUZZ_CHOSEN
+            return SABLE_FUZZ_CHOSEN;
+        #else
             static int64_t target = -1;
             if (target < 0) {
                 const char *chosen = getenv("SABLE_FUZZ_TARGET");
@@ -55,6 +66,7 @@ public struct FuzzBuild {
                 }
             }
             return target;
+        #endif
         }
 
         int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -93,6 +105,10 @@ public struct FuzzBuild {
 
         #ifdef SABLE_FUZZ_REPLAY
         int main(int argc, char **argv) {
+            if (argc < 2) {
+                fprintf(stderr, "usage: %s <input>...\\n", argv[0]);
+                return 2;
+            }
             for (int i = 1; i < argc; i++) {
                 FILE *file = fopen(argv[i], "rb");
                 if (!file) {
@@ -119,6 +135,19 @@ public struct FuzzBuild {
         #endif
 
         """
+
+    /// ASan as a target runs under it: without its leak check (the runtime
+    /// has its own), and with less memory of its own than it keeps by
+    /// default (#939). A process runs input after input, and ASan holds
+    /// what it freed in a quarantine (256 MB by default) and every distinct
+    /// stack an allocation or a free was made from (30 frames each), which
+    /// it never lets go of: what the target itself holds stays flat, but a
+    /// process of the compiler's targets passed 2 GB within 60 inputs and
+    /// was stopped as out of memory, blamed on whichever input it was
+    /// running. What is given up: a use after free is caught only while the
+    /// block is among the last 64 MB of those freed, and a report's
+    /// stacks of where a block was made and freed have 8 frames.
+    public static let asanOptions: String = "detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8"
 
     /// What starts the line each build writes before it runs an input:
     /// libFuzzer's own words, which the replay build's 'main' uses too.
@@ -149,19 +178,32 @@ public struct FuzzBuild {
         }
     }
 
-    /// The harness compiled in this process into the object 'path', with
-    /// 'programAttributes', every frame kept for the sanitizers' reports
+    /// The same of a harness to debug ('--harness-out -g'): not optimised,
+    /// with debug information.
+    public static var debugOptions: NativeOptions {
+        get {
+            var options = FuzzBuild.harnessOptions
+            options.optLevel = "0"
+            options.debugInfo = true
+            return options
+        }
+    }
+
+    /// The harness, or the part of it named (a part's own helpers are its
+    /// alone, of the same names as another's), compiled in this process into
+    /// the object 'path', with 'programAttributes', every frame kept for the sanitizers' reports
     /// ('-fno-omit-frame-pointer') and the engine's instrumentation.
-    public static fn compileHarness(_ emitted: EmittedIr, _ path: String, _ engine: FuzzEngine) -> NativeBuildResult {
+    public static fn compileHarness(_ emitted: EmittedIr, _ path: String, _ engine: FuzzEngine, part: String? = none, debug: Bool = false) -> NativeBuildResult {
         let c = LlvmLibrary.chosen()
         LlvmCompile.askSanitizers(c, .host)
-        return LlvmCompile.compile(emitted, path, FuzzBuild.harnessOptions, unit: "harness", namesFrames: true, adding: FuzzBuild.programAttributes, framePointers: true, instrumenting: FuzzBuild.instrumentation(engine))
+        return LlvmCompile.compile(emitted, path, debug ? FuzzBuild.debugOptions : FuzzBuild.harnessOptions, unit: part ?? "harness", namesFrames: part == none, adding: FuzzBuild.programAttributes, framePointers: true, instrumenting: FuzzBuild.instrumentation(engine))
     }
 
     /// clang's flags for the runtime and the shim, and the link: a little
     /// optimised, as libFuzzer wants it, frames kept for the sanitizers'
-    /// reports, and the engine's sanitizers. FuzzBuild.Flags.
-    public static fn flags(_ engine: FuzzEngine, mutates: Bool = false) -> String[] {
+    /// reports, and the engine's sanitizers. 'chosen': the number of the
+    /// one target the build is for ('--harness-out'). FuzzBuild.Flags.
+    public static fn flags(_ engine: FuzzEngine, mutates: Bool = false, chosen: Int? = none) -> String[] {
         var flags = ["-O1", "-g", "-fno-omit-frame-pointer"]
         flags.append(engine == .LibFuzzer ? "-fsanitize=fuzzer,address,undefined" : "-fsanitize=address,undefined")
         flags.append(contentsOf: ["-fno-sanitize-recover=all", "-Wno-override-module"])
@@ -171,15 +213,19 @@ public struct FuzzBuild {
             flags.append("-DSABLE_FUZZ_MUTATOR")
         }
 
+        if let target = chosen {
+            flags.append("-DSABLE_FUZZ_CHOSEN=\(target)")
+        }
+
         return flags
     }
 
     /// The whole command line after clang's name: the harness's object,
     /// the runtime and the shim, built for this machine into 'output', with
     /// what the package's build scripts add to the link. FuzzBuild.Arguments.
-    public static fn arguments(_ harness: String, _ runtime: String, _ shim: String, _ output: String, _ engine: FuzzEngine, _ host: NativeTarget, link: String[] = [], mutates: Bool = false) -> String[] {
+    public static fn arguments(_ harness: String, _ runtime: String, _ shim: String, _ output: String, _ engine: FuzzEngine, _ host: NativeTarget, link: String[] = [], mutates: Bool = false, chosen: Int? = none) -> String[] {
         var arguments = FuzzBuild.targetFlags(host)
-        arguments.append(contentsOf: FuzzBuild.flags(engine, mutates: mutates))
+        arguments.append(contentsOf: FuzzBuild.flags(engine, mutates: mutates, chosen: chosen))
         arguments.append(contentsOf: [harness, runtime, shim, "-o", output])
         arguments.append(contentsOf: NativeBuild.platformLinkFlags(host.platform))
 
@@ -188,6 +234,12 @@ public struct FuzzBuild {
         // them ('crossLinkFlags').
         if host.platform == .Windows, let builtins = NativeBuild.windowsBuiltins(host, none) {
             arguments.append(builtins)
+        }
+
+        // Two constants with the same bytes are not made one: AddressSanitizer,
+        // which registers each, finds two of different types at one address.
+        if host.platform == .Windows {
+            arguments.append("-Wl,-opt:noicf")
         }
 
         arguments.append(contentsOf: link)
@@ -216,26 +268,16 @@ public struct FuzzBuild {
         #endif
     }
 
-    /// Builds the harness into 'output', unless what is there was built from
-    /// the same program the same way: a key of all that goes into it (the
-    /// harness's object among it) is kept beside it ('.key'), and the link
-    /// is not run again. FuzzBuild.Build.
-    public static fn build(_ emitted: EmittedIr, _ output: String, _ engine: FuzzEngine, link: String[] = []) -> NativeBuildResult {
-        let host = NativeTarget.host
-        if host.platform != .Linux && host.platform != .MacOS && host.platform != .Windows {
-            emitted.discard()
-            return NativeBuildResult(false, "sable fuzz runs on Linux, macOS and Windows, not on \(host.triple)")
-        }
-
+    /// Builds the harness, compiled whole, into 'output' (link).
+    /// FuzzBuild.Build.
+    public static fn build(_ emitted: EmittedIr, _ output: String, _ engine: FuzzEngine, link: String[] = [], mutates: Bool = false, chosen: Int? = none, debug: Bool = false) -> NativeBuildResult {
         guard let directory = try? Scratch.directory(startingWith: "sable-fuzz-") else {
             emitted.discard()
             return NativeBuildResult(false, "cannot make a temporary directory")
         }
 
-        let root = "\(directory.path)"
-        let harness = Path.join(root, host.platform == .Windows ? "harness.obj" : "harness.o")
-        let mutates = emitted.defines("sable_harness_fuzz_mutate")
-        let compiled = FuzzBuild.compileHarness(emitted, harness, engine)
+        let harness = Path.join("\(directory.path)", NativeTarget.host.platform == .Windows ? "harness.obj" : "harness.o")
+        let compiled = FuzzBuild.compileHarness(emitted, harness, engine, debug: debug)
         if !compiled.succeeded {
             return compiled
         }
@@ -244,27 +286,51 @@ public struct FuzzBuild {
             return NativeBuildResult(false, "cannot read the harness's object '\(harness)'")
         }
 
+        return FuzzBuild.link([harness], "\(HashAlgorithm.Sha256.digest(of: object))", output, engine, link: link, mutates: mutates, chosen: chosen)
+    }
+
+    /// Links the harness's objects with the runtime and the shim into
+    /// 'output', unless what is there was built from the same program the
+    /// same way: a key of all that goes into it ('identity' is the objects')
+    /// is kept beside it ('.key'), and the link is not run again. With
+    /// 'chosen', a build of that one target to keep ('--harness-out'),
+    /// always linked, and no key beside it.
+    public static fn link(_ objects: String[], _ identity: String, _ output: String, _ engine: FuzzEngine, link: String[] = [], mutates: Bool = false, chosen: Int? = none) -> NativeBuildResult {
+        let host = NativeTarget.host
+        if host.platform != .Linux && host.platform != .MacOS && host.platform != .Windows {
+            return NativeBuildResult(false, "sable fuzz runs on Linux, macOS and Windows, not on \(host.triple)")
+        }
+
+        guard let directory = try? Scratch.directory(startingWith: "sable-fuzz-") else {
+            return NativeBuildResult(false, "cannot make a temporary directory")
+        }
+
+        let root = "\(directory.path)"
         let keyFile = output + ".key"
-        let keyText = "sable-fuzz-3\n\(NativeObjects.compilerIdentity)\n\(LlvmLibrary.identity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(HashAlgorithm.Sha256.digest(of: object))"
+        let keyText = "sable-fuzz-4\n\(NativeObjects.compilerIdentity)\n\(LlvmLibrary.identity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(identity)"
         let key = "\(HashAlgorithm.Sha256.digest(of: keyText.utf8Bytes()))"
-        if File.exists(output) && File.exists(keyFile), let kept = try? File.read(keyFile), kept == key {
+        if chosen == none && File.exists(output) && File.exists(keyFile), let kept = try? File.read(keyFile), kept == key {
             return FuzzBuild.placeSanitizerRuntime(output, host)
         }
 
+        // A harness in parts has hundreds of objects, more than a command
+        // line on Windows holds: clang reads their names from a file.
+        let listed = Path.join(root, "objects.rsp")
         let shim = Path.join(root, "fuzz.c")
         var runtime = ""
         do {
             runtime = try NativeBuild.writeRuntime(Path.join(root, "runtime"))
             try File.write(shim, FuzzBuild.shim)
+            try File.write(listed, objects.map({ "\"\($0.replacing("\\", with: "\\\\"))\"\n" }).joined())
             try Directory.create(Path.directory(NativeBuild.fullPath(output)), recursive: true)
-            if File.exists(keyFile) {
+            if chosen == none && File.exists(keyFile) {
                 try File.remove(keyFile)
             }
         } catch {
             return NativeBuildResult(false, "\(error)")
         }
 
-        guard let (exitCode, text) = NativeBuild.run(NativeBuild.compilerPath, FuzzBuild.arguments(harness, runtime, shim, output, engine, host, link: link, mutates: mutates)) else {
+        guard let (exitCode, text) = NativeBuild.run(NativeBuild.compilerPath, FuzzBuild.arguments("@" + listed, runtime, shim, output, engine, host, link: link, mutates: mutates, chosen: chosen)) else {
             return NativeBuildResult(false, "could not start \(NativeBuild.compilerPath)")
         }
 
@@ -272,7 +338,10 @@ public struct FuzzBuild {
             return NativeBuildResult(false, text)
         }
 
-        _ = try? File.write(keyFile, key)
+        if chosen == none {
+            _ = try? File.write(keyFile, key)
+        }
+
         return FuzzBuild.placeSanitizerRuntime(output, host)
     }
 

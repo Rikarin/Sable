@@ -176,6 +176,23 @@ block, is 56. The compiler (`RuntimeRecord.arrayHeader`) reads and writes the
 header's fields inline, so the layout is part of what it and the runtime agree
 on.
 
+**Strings.** A string is one block: its header, how many bytes and how many
+scalars it has, and its UTF-8 bytes (`SableString`, `runtime/strings.c`). It
+is a value, and a slot that holds one may be added to: `text += piece` (the
+builtin `string_append`) writes the piece after the text's bytes where the
+slot's is the only reference to the string and its block has room, and
+otherwise moves the text to a block that has. There is no capacity in the
+string. A block of a size class has the class's size; a text past 1 KB that
+nothing else refers to moves to a block of a power of two bytes, or of half as
+much again as one, and is marked (`STRING_GROWN`), so its room is known from
+its length. So a loop of `+=` copies each byte a bounded number of times, and
+takes time in proportion to what it adds (#1655). A text that is shared, or a
+literal, is copied to a block of just its size, as `+` makes one. What `a + b`
+or an interpolation adds is added a piece at a time, with no string of it made
+first. The pieces are evaluated before the text is read, as an `inout`
+argument is reached once the others are evaluated: where `f()` itself changes
+`text`, `text += f()` adds to what `f` left.
+
 **Immortal objects.** An object with the immortal flag (bit 0 of the flags)
 is never counted: `sable_retain`, `sable_release` and compiled code's inline
 forms of them leave it alone, and it is never released. Its count is never

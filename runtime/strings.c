@@ -524,6 +524,131 @@ SableString *sable_string_concat(const SableString *a, const SableString *b) {
     return s;
 }
 
+// ---- Added to in place
+//
+// 'text += piece' (the builtin string_append): the bytes go after the text's
+// own, where nothing else refers to it and its block has room; what is copied
+// is then what is added. A string has no capacity of its own to keep: a block
+// of a size class has the class's room, and one of malloc's that was grown
+// here is marked STRING_GROWN, which says that its size is the step its
+// contents' size is under (grown_size) — the same step for as long as they
+// fit. A text that has to move and that nothing else refers to moves to a
+// block of the next class or step, so that adding to it a little at a time
+// copies each byte a bounded number of times. One that is shared, or a
+// literal, is copied to a block of just its size, as '+' makes one: most are
+// added to once.
+//
+// Kept in C (#871), as sable_string_concat is: a string's block is made, moved
+// and let go of here.
+
+// The bit an inline block has for its references, on a string: never one.
+enum { STRING_GROWN = SABLE_LINKED };
+
+// The size of a grown block that holds 'size' bytes: a power of two, or half
+// as much again as one.
+static int64_t grown_size(int64_t size) {
+    int64_t power = 2 * SMALL_LARGEST;
+    while (power < size) {
+        power *= 2;
+    }
+
+    return power / 4 * 3 >= size ? power / 4 * 3 : power;
+}
+
+// The bytes the block of a string holds, its header's among them.
+static inline int64_t string_room(const SableString *string, uint32_t flags) {
+    unsigned class = (flags & SABLE_CLASS_MASK) >> SABLE_CLASS_SHIFT;
+    if (class != 0) {
+        return small_sizes[class];
+    }
+
+    int64_t size = (int64_t)sizeof(SableString) + string->length;
+    return flags & STRING_GROWN ? grown_size(size) : size;
+}
+
+// Whether a string may be changed where it is: the only reference to it is
+// asked for, and it is not a number's text in a frame.
+static inline bool string_alone(const SableString *string, uint32_t flags) {
+    return strong_count(&string->header) == 1 && (flags & SABLE_STACK) == 0;
+}
+
+// A string of the text's bytes with room after them for 'length' in all, in
+// the text's place; its count and length are still the text's.
+__attribute__((noinline)) static SableString *string_moved(SableString *string, int64_t length, bool alone) {
+    int64_t size = (int64_t)sizeof(SableString) + length;
+    bool grown = alone && small_class(size) == 0;
+    if (grown) {
+        size = grown_size(size);
+        // Where C's memory can, it grows the block without copying it.
+        if ((object_flags(&string->header) & SABLE_CLASS_MASK) == 0 && !tracking) {
+            forget_string(&string->header);
+            SableString *larger = realloc(string, (size_t)size);
+            if (larger == NULL) {
+                sable_trap("out of memory");
+            }
+
+            if (__builtin_expect(sable_counting, 0)) {
+                count_allocated(size);
+            }
+
+            larger->header.flags |= STRING_GROWN;
+            return larger;
+        }
+    }
+
+    SableString *moved = alloc_object(&sable_string_metadata, size, false);
+    if (grown) {
+        moved->header.flags |= STRING_GROWN;
+    }
+
+    moved->length = string->length;
+    moved->count = string->count;
+    copy_bytes_to(moved->bytes, string->bytes, string->length);
+    sable_release(&string->header);
+    return moved;
+}
+
+// The pieces are borrowed, so a text added to itself is held twice, and moves.
+void sable_string_append(SableString **slot, const SableString *piece) {
+    SableString *string = *slot;
+    uint32_t flags = object_flags(&string->header);
+    int64_t length = string->length + piece->length;
+    bool alone = string_alone(string, flags);
+    if (!alone || (int64_t)sizeof(SableString) + length > string_room(string, flags)) {
+        string = string_moved(string, length, alone);
+        *slot = string;
+    }
+
+    copy_bytes_to(string->bytes + string->length, piece->bytes, piece->length);
+    string->length = length;
+    string->count += piece->count;
+}
+
+// The same of several, end to end.
+void sable_string_append_many(SableString **slot, int64_t n, SableString *const *pieces) {
+    SableString *string = *slot;
+    uint32_t flags = object_flags(&string->header);
+    int64_t length = string->length;
+    for (int64_t i = 0; i < n; i++) {
+        length += pieces[i]->length;
+    }
+
+    bool alone = string_alone(string, flags);
+    if (!alone || (int64_t)sizeof(SableString) + length > string_room(string, flags)) {
+        string = string_moved(string, length, alone);
+        *slot = string;
+    }
+
+    char *end = string->bytes + string->length;
+    for (int64_t i = 0; i < n; i++) {
+        copy_bytes_to(end, pieces[i]->bytes, pieces[i]->length);
+        end += pieces[i]->length;
+        string->count += pieces[i]->count;
+    }
+
+    string->length = length;
+}
+
 // Kept in C (#871): a load of the header's field. The compiler calls it where
 // it lowers an empty reason (SilGenInline), and so does a program the pinned
 // release builds.

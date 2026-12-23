@@ -731,13 +731,20 @@ extension FunctionLowering {
     }
 
     fn interpolation(_ interpolated: BoundInterpolatedString) -> SilValue? {
-        guard let syntax = InterpolatedStringExpressionSyntax.cast(interpolated.syntax) else {
-            return missing(interpolated, "this interpolated string")
-        }
-
         // Every piece first, then one string of them all: an
         // interpolation of five pieces is one allocation, not four.
         var pieces: SilValue[] = []
+        return interpolationPieces(interpolated, &pieces) ? joined(pieces) : none
+    }
+
+    /// The pieces of an interpolation, in order, each held; false when one
+    /// could not be lowered.
+    fn interpolationPieces(_ interpolated: BoundInterpolatedString, _ pieces: inout SilValue[]) -> Bool {
+        guard let syntax = InterpolatedStringExpressionSyntax.cast(interpolated.syntax) else {
+            _ = missing(interpolated, "this interpolated string")
+            return false
+        }
+
         var hole = 0
         for content in syntax.contents {
             var piece: SilValue
@@ -750,11 +757,11 @@ extension FunctionLowering {
                 piece = emit(StringLiteralInst(value))
             } else {
                 if hole >= interpolated.parts.count {
-                    return none
+                    return false
                 }
 
                 guard let written = self.hole(interpolated.parts[hole], interpolated.formats[hole]) else {
-                    return none
+                    return false
                 }
 
                 piece = written
@@ -764,7 +771,77 @@ extension FunctionLowering {
             pieces.append(hold(piece))
         }
 
-        return joined(pieces)
+        return true
+    }
+
+    /// The strings a text is made of, end to end, each held: a chain of
+    /// '+'s and an interpolation's pieces apart, so that adding them to
+    /// another makes no string of them first. False when one could not be
+    /// lowered.
+    fn textPieces(_ text: BoundExpression, _ pieces: inout SilValue[]) -> Bool {
+        if evaluated[text] == none {
+            if isStringConcat(text) {
+                let concat = text as! BoundBinaryOperator
+                return textPieces(concat.left, &pieces) && textPieces(concat.right, &pieces)
+            }
+
+            if let interpolated = text as? BoundInterpolatedString {
+                return interpolationPieces(interpolated, &pieces)
+            }
+        }
+
+        guard let piece = borrow(text) else {
+            return false
+        }
+
+        pieces.append(piece)
+        return true
+    }
+
+    /// What 'text += added' adds, where the target is a String and '+' the
+    /// built-in one.
+    fn addedText(_ assigning: BoundAssignment) -> BoundExpression? {
+        guard let written = AssignmentExpressionSyntax.cast(assigning.syntax), written.operatorToken.kind == SableKind.PlusEqualsToken.raw,
+            let sum = assigning.value as? BoundBinaryOperator, sum.left === assigning.target, isStringConcat(sum), evaluated[sum] == none else {
+            return none
+        }
+
+        return sum.right
+    }
+
+    /// 'text += added': the pieces first — as an inout argument's access
+    /// begins once the call's other arguments are evaluated — then added
+    /// where the text is, in its own buffer when nothing else holds it.
+    fn appendText(_ target: BoundExpression, _ added: BoundExpression) -> SilValue? {
+        var pieces: SilValue[] = []
+        guard textPieces(added, &pieces) else {
+            return none
+        }
+
+        if pieces.isEmpty {
+            pieces.append(hold(emit(StringLiteralInst(""))))
+        }
+
+        if let element = target as? BoundIndexAccess, element.subscriptFunction == none {
+            checkKeptSlice(element.receiver)
+        }
+
+        var borrows: SilValue[] = []
+        guard let place = placeOf(target, &borrows, []) else {
+            endAll(borrows)
+            return none
+        }
+
+        beginDeferred(borrows)
+        var operands = [place]
+        operands.append(contentsOf: pieces)
+        _ = emit(BuiltinInst("string_append", .unit, operands))
+        endAll(borrows)
+        while let piece = pieces.popLast() {
+            end(piece)
+        }
+
+        return UnitValue.instance
     }
 
     /// Held strings, joined: the one itself, or one string of them all,

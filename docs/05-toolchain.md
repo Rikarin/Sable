@@ -200,8 +200,9 @@ given `--json` whose answer is one document, that document on one line:
 given), and every line it would write to standard error is one too, on
 standard output: an editor reads one stream. `sable run`'s program is the
 exception after `{"type":"run",...}` (above); `sable test` writes its run's
-events, as `--json -` does (below); `dump`, `interpret`, `lsp`, `repl` and
-`debug` write what is theirs, as their help says. Each object has a `type`; a
+events, as `--json -` does (below); `dump`, `interpret`, `lsp` and
+`debug` write what is theirs, as their help says, and `repl` as "A session for
+an editor" below. Each object has a `type`; a
 reader passes over a type, and a member, it does not know. What is added —
 a type, a member — is not a breaking change; what is renamed, removed or
 given another meaning is, and is said in the release's notes. The types:
@@ -235,6 +236,53 @@ given another meaning is, and is said in the release's notes. The types:
 | `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name); a line each `--refresh` |
 | `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `cancelled`, `calls` (`[{function, await}]`) |
 | `heap`, `retainer` | `diag heap` | a type's `typeName`, `objects`, `bytes`; with `--retained`, an object that keeps the most alive: `retained`, `own`, `path` (`[{typeName, field}]`) |
+
+**A session for an editor** (#1179). `sable repl --json` (or
+`--message-format json`) is the session above with a request in place of an
+entry: a JSON object on a line of standard input, answered by objects in the
+style of the messages above, one to a line, each with the request's `id`. The
+editor chooses the ids, strings or whole numbers. Requests are answered one at
+a time, in the order they came, so more may be sent before the first is done;
+the input's end is a `quit` after them.
+
+| Request's `type` | members | does |
+|---|---|---|
+| `eval` | `text`, and `file`, `line`, `column`, where the text is from (`repl`, 1, 1) | evaluates one entry |
+| `file` | the same | evaluates a file's text, or a selection of it: each import, each statement and each run of declarations is an entry, up to the first that fails; its `module` line is passed over |
+| `type` | the same | an expression's type, without running it |
+| `complete` | `text`, `offset` (UTF-16 units; the text's end where left out) | what may be written there |
+| `reset` | | forgets everything entered |
+| `stop` | none, or the `id` of a request | stops what runs, or that request, which is not begun where it still waits; seen to at once, and not answered itself: the request is |
+| `quit` | no `id` needed | ends the session, once what came before is done |
+
+| Answer's `type` | members |
+|---|---|
+| `session` | the first line: `version` of this protocol (1, raised by a breaking change), `modules` of the package |
+| `printed` | `stream` (`stdout`, `stderr`), `text`: a line the entry wrote, with its line end; what ends without one comes when the entry does, or as it grows past 64 KiB. With no `id`, what a task an earlier entry left running wrote. The two streams are each in order, not one with the other |
+| `diagnostic` | as every command's: its place is in `file`, counted from the request's `line` and `column` |
+| `trap` | `message`, `file`, `line`, `column` (left out where it has none), `frames` (the functions it was in, the innermost first, without the entry itself) |
+| `result` | once for `eval`, once for each entry of `file` that was begun: `status`, `file`, `line`, `endLine` (where the entry begins and ends), `names` it declared, and for an expression with a value `name` (`res0`), `valueType`, `value` |
+| `type` | `valueType` |
+| `completions` | `start` (where the name being written begins, in UTF-16 units), `items` (`[{name, kind, detail}]`) |
+| `message` | `text`: what was imported, that the process ended and its values are gone, or what is wrong with a request |
+| `done` | `status`: the last line about a request, and there is one for each |
+
+A `status` is `ok`; `error`, it did not compile; `trap`; `stopped`; or `lost`,
+the session's process ended, and the values made so far with it. After any of
+them the session goes on.
+
+```
+→ {"id":1,"type":"eval","text":"let rows = load()"}
+← {"type":"result","id":1,"status":"ok","file":"repl","line":1,"endLine":1,"names":["rows"]}
+← {"type":"done","id":1,"status":"ok"}
+→ {"id":2,"type":"eval","text":"while true { }"}
+→ {"type":"stop"}
+← {"type":"result","id":2,"status":"stopped","file":"repl","line":1,"endLine":1,"names":[]}
+← {"type":"done","id":2,"status":"stopped"}
+→ {"id":3,"type":"eval","text":"rows.count","file":"notes.sb","line":12}
+← {"type":"result","id":3,"status":"ok","file":"notes.sb","line":12,"endLine":12,"names":["res0"],"name":"res0","valueType":"Int","value":"1000000"}
+← {"type":"done","id":3,"status":"ok"}
+```
 
 `sable tree --json` adds `profiles` (`[{name, optLevel, debug}]`: `dev`,
 `release`, then the workspace's own) and, for each package,

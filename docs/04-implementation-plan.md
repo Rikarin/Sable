@@ -3429,7 +3429,7 @@ loaded in any test.
   `tests/` — into `target/doc` at the workspace root; `--open` opens it in
   `$BROWSER` or the system's browser. Not yet: doc tests, search beyond the
   index.
-- **`sable repl`** (#1185; docs/05 §5.2.1 says what a session does):
+- **`sable repl`** (#1185, #1179; docs/05 §5.2.1 says what a session does):
   the session's program is one of the build's, `SableSession`
   (`Driver/Repl/SessionBuild.sb`): the package's units, the library's and the
   runtime, with a table of all their symbols, and a `main` that serves
@@ -3455,7 +3455,7 @@ loaded in any test.
   `ReplCommand.sb` is the console: on a terminal, `LineEditor` gives
   readline's editing keys, ↑/↓ history (kept in `~/.sable/repl_history`) and
   Tab completion of keywords and the session's names; `:type`, `:reset`,
-  `:help`, `:quit`.
+  `:help`, `:quit`. `ReplJson.sb` is the editor's protocol.
 - **Lints** (`src/Sable.Symbols/Lints/`): `Lint` over a file's
   `SemanticModel` and bound bodies, `LintConfiguration` (levels by name,
   `fromTable` for a manifest's levels), `// sable:allow name` comments

@@ -92,6 +92,26 @@ final class ReplScreen {
     }
 }
 
+/// Where a session's output goes: a person's screen, or an editor.
+@immutable
+final class ReplOutput {
+    let json: Bool
+    let screen: ReplScreen = ReplScreen()
+    let wire: ReplWire = ReplWire()
+
+    init(json: Bool) {
+        self.json = json
+    }
+
+    fn printed(_ text: String, _ errors: Bool) {
+        if json {
+            wire.printed(text, errors)
+        } else {
+            screen.printed(text, errors)
+        }
+    }
+}
+
 struct ReplCommand {
     static fn run(_ parsed: ParsedArguments) -> Int {
         let noPackage = parsed.flag("no-package")
@@ -99,12 +119,13 @@ struct ReplCommand {
             return ToolCommands.badUsage("repl")
         }
 
-        let screen = ReplScreen()
+        let json = QueryCommand.isJson(parsed)
+        let output = ReplOutput(json: json)
         var made: ReplSession? = none
         var memberName: String? = none
         if !noPackage && Workspace.findManifestDirectory(".") != none {
             let status = PackageCommand.guard {
-                let (session, name) = try ReplCommand.packageSession(request, screen)
+                let (session, name) = try ReplCommand.packageSession(request, output)
                 made = session
                 memberName = name
                 return session == none ? 1 : 0
@@ -118,8 +139,8 @@ struct ReplCommand {
             return 2
         }
 
-        let session = made ?? ReplSession([], ReplCommand.settings(), none, none, { text, errors in screen.printed(text, errors) })
-        let interactive = Console.isInputTerminal
+        let session = made ?? ReplSession([], ReplCommand.settings(), none, none, { text, errors in output.printed(text, errors) })
+        let interactive = Console.isInputTerminal && !json
         if interactive {
             Lines.out("Sable repl. ':help' for help, ':quit' to leave.")
             if let member = memberName, !session.packageModules.isEmpty {
@@ -134,6 +155,11 @@ struct ReplCommand {
         defer {
             registration?.cancel()
             session.close()
+        }
+
+        if json {
+            ReplJson.run(session, output.wire)
+            return 0
         }
 
         let editor = interactive && Console.isOutputTerminal ? ReplCommand.editor(session) : none
@@ -180,7 +206,7 @@ struct ReplCommand {
                 break
             }
 
-            screen.show(result, of: entry)
+            output.screen.show(result, of: entry)
         }
 
         return 0
@@ -210,7 +236,7 @@ struct ReplCommand {
     /// The session of a package, whose library and dependencies its program
     /// has, built as a debug build builds them; none, having printed why, when
     /// they do not compile.
-    static fn packageSession(_ request: BuildRequest, _ screen: ReplScreen) throws(PackageError) -> (ReplSession?, String) {
+    static fn packageSession(_ request: BuildRequest, _ output: ReplOutput) throws(PackageError) -> (ReplSession?, String) {
         let workspace = try PackageCommand.loadWorkspace()
         let member = try PackageOperations.member(workspace, request.packageNames.first)
         var resolving = request
@@ -222,7 +248,7 @@ struct ReplCommand {
         let settings = PackageUnits.settingsFor(graph, member.name, profile, resolving, profile.debug ? workspace.root : none)
         let units = try PackageUnits.libraryUnits(graph, member.name, generated)
         let cache = Path.join(Path.join(workspace.targetDirectory, profile.name), "cache")
-        let session = ReplSession(units, settings, member.name, cache, { text, errors in screen.printed(text, errors) })
+        let session = ReplSession(units, settings, member.name, cache, { text, errors in output.printed(text, errors) })
         var errors = generated.errors
         if errors.isEmpty, let problem = session.prepare() {
             errors = [problem.message]

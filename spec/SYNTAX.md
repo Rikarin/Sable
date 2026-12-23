@@ -311,7 +311,8 @@ A protocol by its name alone is no type a value has: wherever a type is that of
 a value (a parameter, a result, a variable, a field, an element, a type
 argument), it is written `any P`, and `P` is S3068. It stands alone in a list of
 conformances, in a constraint, after `some` and after `is`. `AnyObject` is a
-type as it is.
+type as it is. In a constraint and a list of conformances it is the name alone:
+`T: some P` and `T: any P` are S3024.
 
 A tuple's labels name its elements and change nothing else: a tuple converts
 to one of the same element types, in the same order, with labels added or
@@ -2004,6 +2005,15 @@ A generic type's record pattern may leave out its type arguments where the
 value it is matched against says them: `case Box { value: let v }` of a
 `Box<String>`, or of a `Box<String>?`.
 
+A record pattern reads properties: those of a struct, of a class (`case Node {
+item: let i }`) or an actor from inside it, its own, inherited or computed, as
+the arm could write `value.item`. Each is read once, in the order written, and
+one after a property that does not match is not read. Of a value whose type is
+not the pattern's — a superclass, an `any Shape`, a union's member — it tests
+the type first, as `case let r as Rect` does, so `case Rect { w: let w }` takes
+an `any Shape` that holds a `Rect`. Only a struct's stored properties count as
+its parts where a match is checked for what it leaves out.
+
 A literal or a range against an `Int | String` is of one of the union's
 members, and matches that member: `case 5` tests for the `Int` and then its
 value, `case "a"..."f"` for the `String`. A name (`case limit`, `0..<limit`) is
@@ -2172,6 +2182,12 @@ after, name the overload without a type: `Thing.init(seed:)`,
 overload of those labels is S3007; a name that is no function's is S3020.
 In a method of its type, a method named alone is `self`'s: `moved` is
 `self.moved`, as in a call.
+
+A generic function, or an initialiser of a generic type, takes its type
+arguments from the function type wanted: `[1, 2].map(Box.init)` makes a
+`Box<Int>` of each. One that `rethrows` throws, as a value, what its closures
+throw in that type: `let f: ((Int) -> Int) -> Int[] = xs.map` throws nothing,
+and a `((Int) throws -> Int) throws -> Int[]` may.
 
 ```sable
 let make = Thing.init(seed:)             // (Int) -> Thing, of several inits
@@ -2400,7 +2416,9 @@ let m = await s.measure()
 ```
 
 So are a get-only property of `Self` and a member of an extension of `P`
-that gives `Self` back. A requirement stays out of reach through `any P`
+that gives `Self` back. An operator is called through its first operand, where
+that is `Self` and the other's type is known: `e * 4` of an `any Scales<Int>`
+whose requirement is `operator * (a: Self, b: T) -> Int`. A requirement stays out of reach through `any P`
 when a parameter mentions `Self` or an associated type (`fn same(_ other:
 Self)`, since two existentials may hold two types), when its result is made
 of one in another way (`(Self, Int)`, `Self??`, S3161), when an associated

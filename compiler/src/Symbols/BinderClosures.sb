@@ -968,7 +968,7 @@ extension Binder {
                     continue
                 }
 
-                let type = Binder.ownFunctionType(candidate, inferred)
+                let type = takenAs(candidate, inferred, wanted)
                 guard let kind = conversions.classify(type, wanted, false) else {
                     continue
                 }
@@ -1068,7 +1068,7 @@ extension Binder {
         }
 
         // 'a?.save' is there only where 'a' is, as 'a?.count' is (#1661).
-        let type = Binder.ownFunctionType(function, substitution)
+        let type = takenAs(function, substitution, Binder.expand(expected) as? FunctionTypeSymbol)
         let reference = BoundFunctionReference(group.syntax, group.isOptionalChain ? OptionalTypeSymbol(type) : type, through, function)
         reference.substitution = substitution
         return reference
@@ -1306,7 +1306,18 @@ extension Binder {
 
         let type = Binder.ownFunctionType(candidate, TypeSubstitution(itself))
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        if !TypeSubstitution.unify(Binder.apply(type, known), wanted, own, &map) || own.contains(where: { map[$0] == none }) {
+        let unified = TypeSubstitution.unify(Binder.apply(type, known), wanted, own, &map)
+
+        // 'fn run<E: Error>(_ f: () throws(E) -> Int)' where one that takes a
+        // '() -> Int' is wanted: nothing is thrown, as in a call (#1709).
+        for i in 0..<type.parameterTypes.count where i < wanted.parameterTypes.count {
+            if let thrown = (type.parameterTypes[i] as? FunctionTypeSymbol)?.thrownType as? TypeParameterSymbol, own.contains(where: { $0 === thrown }), map[thrown] == none,
+                let given = wanted.parameterTypes[i] as? FunctionTypeSymbol, given.thrownType == none {
+                map[thrown] = core.never
+            }
+        }
+
+        if !unified || own.contains(where: { map[$0] == none }) {
             return none
         }
 
@@ -1324,6 +1335,44 @@ extension Binder {
         }
 
         return inferred
+    }
+
+    /// The type a function has as a value where 'wanted' is: its own, but
+    /// that one that is 'rethrows' throws what the functions it is given
+    /// there do, 'let f: ((Int) -> Int) -> Int[] = xs.map', and one that
+    /// 'throws(Never)' throws nothing (#1709).
+    fn takenAs(_ function: FunctionSymbol, _ substitution: TypeSubstitution, _ wanted: FunctionTypeSymbol?) -> FunctionTypeSymbol {
+        let type = Binder.ownFunctionType(function, substitution)
+        guard let thrown = type.thrownType else {
+            return type
+        }
+
+        var taken = type.parameterTypes
+        for i in 0..<taken.count {
+            guard let parameter = taken[i] as? FunctionTypeSymbol, let itself = parameter.thrownType else {
+                continue
+            }
+
+            if throwsNothing(itself) {
+                taken[i] = parameter.throwing(none)
+            } else if function.isRethrows, let other = wanted, i < other.parameterTypes.count, let given = other.parameterTypes[i] as? FunctionTypeSymbol {
+                taken[i] = parameter.throwing(given.thrownType)
+            }
+        }
+
+        var leaves: TypeSymbol? = thrown
+        if function.isRethrows {
+            leaves = TypeBinder.rethrownType(taken, function.rethrownAlso.map { substitution.apply($0) })
+        }
+
+        if let left = leaves, throwsNothing(left) {
+            leaves = none
+        }
+
+        let made = FunctionTypeSymbol(taken, type.returnType, isAsync: type.isAsync, thrownType: leaves)
+        made.inOutParameters = type.inOutParameters
+        made.escapingParameters = type.escapingParameters
+        return made
     }
 
     /// A function's type with these type arguments, each 'some P'

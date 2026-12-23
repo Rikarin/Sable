@@ -192,7 +192,9 @@ property is hidden so. A `some P` inside a result's type (`(some P)[]`,
 `(some P)?`, `() -> some P`), or as a stored property's type, a union case's
 payload, what a function throws or a closure's result, is an error (S3115):
 nothing there says which type it is. `any P` or the concrete type does, and a
-struct can be made that conforms to a protocol of its own.
+struct can be made that conforms to a protocol of its own. Nor does a
+protocol's requirement or an `abstract` member, which have no body: a protocol
+that leaves the type to each conformer has an associated type for it.
 
 As a parameter's type, `some P` is the other way round: the caller picks the
 type, and the parameter is an anonymous type parameter. Each `some` parameter
@@ -362,7 +364,8 @@ is: on a `T: P`, on a `some P` (a parameter's is a type parameter), and on
 an `any P` where the same requirement written as a method could be called
 on it: `Self` is the first operand's type, which the existential is opened
 for as a method's receiver is, and the other operand's type mentions
-neither `Self` nor an associated type. A result of `Self` is erased again,
+neither `Self` nor an associated type. A type parameter of the protocol is
+known there: an `Int` on an `any Scales<Int>`. A result of `Self` is erased again,
 as a method's is: `x - 1` of `operator - (a: Self, b: Int) -> Self` is an
 `any P`. Where the other operand is a `Self`, as in `operator * (a: Self,
 b: Self) -> Self`, an `any P` could not say that both are of one type, and

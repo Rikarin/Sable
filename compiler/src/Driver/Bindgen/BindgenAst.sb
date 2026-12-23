@@ -10,8 +10,8 @@ import Sable.Collections
 import Sable.Text
 
 extension Bindgen {
-    static fn fromAst(_ root: ClangNode, _ sources: BindgenSource[], _ several: Bool, _ headerName: String, _ moduleName: String, _ macros: Macro[], _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ options: BindgenOptions) throws(BindgenError) -> String {
-        let context = BindgenContext()
+    static fn fromAst(_ root: ClangNode, _ sources: BindgenSource[], _ several: Bool, _ headerName: String, _ moduleName: String, _ macros: Macro[], _ target: BindgenTarget, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ options: BindgenOptions) throws(BindgenError) -> String {
+        let context = BindgenContext(target)
         var texts: String[] = []
         for s in sources {
             texts.append(s.text)
@@ -459,6 +459,7 @@ extension Bindgen {
         }
 
         try Bindgen.ownLayouts(laidOwn, context, probe, &unbindable)
+        try Bindgen.checkBitFields(structs, context, probe, &unbindable)
 
         var changed = true
         while changed {
@@ -564,7 +565,7 @@ extension Bindgen {
             guard let name = context.enums[id] else {
                 for (constant, value) in values {
                     if bound.insert(constant) {
-                        constants.append("public let \(Bindgen.identifier(constant)): \(raw) = \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context)))\n")
+                        constants.append("public let \(Bindgen.identifier(constant)): \(raw) = \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context), context.target))\n")
                         constantTypes[constant] = raw
                     }
                 }
@@ -598,7 +599,7 @@ extension Bindgen {
             body.append("public struct \(name): Equatable {\n    public var rawValue: \(raw)\n\n")
             body.append("    public init(rawValue: \(raw)) {\n        self.rawValue = rawValue\n    }\n\n")
             for (constant, value) in values {
-                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context))))\n")
+                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(Bindgen.enumValue(value, raw, Bindgen.scalar(raw, context), context.target)))\n")
             }
 
             body.append("\n    public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.rawValue == rhs.rawValue\n}\n")
@@ -766,35 +767,58 @@ extension Bindgen {
                 attribute = layout + "\n"
             }
 
-            body.append("\n\(attribute)public struct \(name)\(chainable ? ": Chainable" : "") {\n")
+            let members = TextBuilder()
             let accessors = TextBuilder()
+            let (laid, offsets) = Bindgen.placed(node, context, 0)
             var units = 0
             var end = 0
+            var natural = 1
             var f = 0
+
+            // The integers C packs bit-fields in, and bytes of no field, each a part of the storage.
+            fn unit(_ bytes: Int) -> String {
+                let storage = "bits\(units)"
+                units += 1
+                members.append("    public var \(storage): U\(bytes * 8) = 0\n")
+                end = Bindgen.round(end, bytes) + bytes
+                natural = natural.max(other: bytes)
+                return storage
+            }
+
+            // Bytes of no field, up to where one of the alignment comes at 'at' by itself.
+            fn pad(to at: Int, _ align: Int) {
+                while Bindgen.round(end, align) < at {
+                    _ = unit(1)
+                }
+            }
+
             while f < fields.count {
                 let field = fields[f]
                 if Bindgen.isBitfield(field) {
-                    // A run of bit-fields: the integers C packs them in, and a property for each.
-                    var run: ClangNode[] = []
-                    var b = f
-                    while b < fields.count && Bindgen.isBitfield(fields[b]) {
-                        run.append(fields[b])
-                        b += 1
-                    }
-
-                    for (unit, members) in Bindgen.bitUnits(run, context, at: end) {
-                        let storage = "bits\(units)"
-                        units += 1
-                        body.append("    public var \(storage): \(unit) = 0\n")
-                        for (member, offset, width) in members {
-                            Bindgen.bitField(accessors, member, storage, unit, offset, width, context, unbindable)
+                    // A run of bit-fields, and a property for each.
+                    var run: BitField[] = []
+                    while f < fields.count && Bindgen.isBitfield(fields[f]) {
+                        let width = Bindgen.bitWidth(fields[f])
+                        if width > 0 {
+                            run.append(BitField(node: fields[f], offset: offsets[f], width: width, bytes: Bindgen.bitFieldBytes(fields[f], context)))
                         }
 
-                        let bytes = ((try? Int.parse(Lexer.slice(unit, 1, unit.utf8Count))) ?? 8) / 8
-                        end = Bindgen.round(end, bytes) + bytes
+                        f += 1
                     }
 
-                    f += run.count
+                    let limit = f < fields.count ? offsets[f] / 8 : laid.size
+                    var pieces: (name: String, at: Int, bytes: Int)[] = []
+                    for member in run {
+                        while end * 8 < member.offset + member.width {
+                            let first = end.max(other: member.offset / 8)
+                            let bytes = Bindgen.unitBytes(run, from: first, limit: limit, align: laid.align)
+                            pad(to: first, bytes)
+                            pieces.append((name: unit(bytes), at: first, bytes: bytes))
+                        }
+
+                        Bindgen.bitField(accessors, member, pieces, context, unbindable)
+                    }
+
                     continue
                 }
 
@@ -808,12 +832,27 @@ extension Bindgen {
                     zero = start
                 }
 
-                body.append("    public var \(fieldName): \(type) = \(zero)\n")
                 let layout = Bindgen.layout(Bindgen.strip(Bindgen.qualType(field)), context, 0)
+                if fields.contains(where: { Bindgen.isBitfield($0) }) {
+                    pad(to: offsets[f] / 8, layout.align)
+                }
+
+                members.append("    public var \(fieldName): \(type) = \(zero)\n")
                 end = Bindgen.round(end, layout.align) + layout.size
+                natural = natural.max(other: layout.align)
                 f += 1
             }
 
+            // As large and as aligned as C's, which bit-fields may make it beyond what their bytes do.
+            if fields.contains(where: { Bindgen.isBitfield($0) }) {
+                pad(to: laid.size, laid.align)
+                if natural < laid.align {
+                    attribute = "@align(\(laid.align))\n"
+                }
+            }
+
+            body.append("\n\(attribute)public struct \(name)\(chainable ? ": Chainable" : "") {\n")
+            body.append(members.build())
             body.append(accessors.build())
             if pNext {
                 body.append("""

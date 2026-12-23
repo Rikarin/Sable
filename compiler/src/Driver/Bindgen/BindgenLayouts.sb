@@ -150,5 +150,38 @@ extension Bindgen {
         }
     }
 
+    /// Asks clang whether each record with bit-fields is as large and as
+    /// aligned as it is taken to be: one that is not, by an option clang was
+    /// given ('-mno-ms-bitfields') or an attribute, is left out.
+    static fn checkBitFields(_ records: ClangNode[], _ context: BindgenContext, _ probe: (String[]) throws(BindgenError) -> [String: Probed], _ unbindable: inout [String: String]) throws(BindgenError) {
+        var asked: (String, String, CLayout)[] = []
+        for record in records {
+            let id = ClangJson.id(record)
+            let fields = Bindgen.fields(record).filter({ Bindgen.isBitfield($0) })
+            if fields.isEmpty || unbindable[id] != none {
+                continue
+            }
+
+            if fields.contains(where: { Bindgen.bitFieldBytes($0, context) > 8 }) {
+                unbindable[id] = "it has a bit-field of an '__int128'"
+            } else if let c = context.cSpelling[id] {
+                asked.append((id, c, Bindgen.recordLayout(record, context, 0)))
+            }
+        }
+
+        if asked.isEmpty {
+            return
+        }
+
+        let probed = try probe(asked.flatMap({ ["sizeof(\($0.1))", "_Alignof(\($0.1))"] }))
+        for (id, c, taken) in asked {
+            let size = probed["sizeof(\(c))"]?.bits.map { $0 unchecked as Int }
+            let align = probed["_Alignof(\(c))"]?.bits.map { $0 unchecked as Int }
+            if size != taken.size || align != taken.align {
+                unbindable[id] = "C lays out its bit-fields its own way: \(size ?? 0) bytes aligned to \(align ?? 0), where the target's rules make \(taken.size) aligned to \(taken.align)"
+            }
+        }
+    }
+
     static fn round(_ n: Int, _ to: Int) -> Int => (n + to - 1) / to * to
 }

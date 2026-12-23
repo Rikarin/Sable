@@ -820,7 +820,9 @@ the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
 array in a struct is an inline array (`CFloat[4]`), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
-value. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
+value: where the target clang reads the header for has them (`-- --target=`, or
+the host's), so a module with bit-fields is one for Windows, or one for the
+other systems. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
 long`, `NS_ENUM`) or C's `int`, and one of a header only included is that
 integer. A struct under `#pragma pack`, or aligned its own way, is laid out as
 clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on

@@ -1039,3 +1039,177 @@ fn main() {
     holds.last = 4
     words("Holds", holds)
 }
+//=== a-bit-field-is-where-the-targets-c-has-it
+//@ steps
+//@ requires: clang
+// #1705: elsewhere than on Windows a bit-field takes the next bits, whatever type the last had,
+// and is in the bytes of the fields beside it; Windows' C gives each type units of its own. The
+// program sets every field and leaves each struct's size, alignment and bytes in a file, which
+// same.py compares with what clang makes of the same values for that target.
+sable bindgen bits.h --module Bits -o src/bits.sb -- --target=x86_64-unknown-linux-gnu | -
+sable run -q
+$ {python} -I same.py x86_64-unknown-linux-gnu
+sable bindgen bits.h --module Bits -o src/bits.sb -- --target=aarch64-unknown-linux-gnu | -
+sable run -q
+$ {python} -I same.py aarch64-unknown-linux-gnu
+sable bindgen bits.h --module Bits -o src/bits.sb -- --target=aarch64-apple-macos | -
+sable run -q
+$ {python} -I same.py aarch64-apple-macos
+sable bindgen bits.h --module Bits -o src/bits.sb -- --target=x86_64-pc-windows-msvc | -
+sable run -q
+$ {python} -I same.py x86_64-pc-windows-msvc
+//--- bits.h
+struct A { char c; int a : 3; };
+struct B { long long a : 3; int b : 5; };
+struct C { int a : 3; char c; };
+struct Shared { unsigned char a : 4; unsigned short b : 9; unsigned c : 19; unsigned d : 1; };
+struct Unnamed { char c; int : 5; unsigned a : 2; int : 20; unsigned b : 9; };
+struct Tail { char c; int : 5; };
+struct Zero { char a : 3; int : 0; char b : 2; short : 0; char c; };
+struct Bools { _Bool a : 1; int b : 6; _Bool c : 1; char d; };
+struct Crossing { int a : 20; long long b : 40; int c : 5; };
+struct Around { char c; struct A a; struct Unnamed u; char d; };
+union Either { unsigned char a : 3; int b : 11; int : 0; };
+union Small { int a : 3; char c; };
+struct Both { char c; union Either e; union Small s; };
+//--- same.py
+import re
+import subprocess
+import sys
+
+target = sys.argv[1]
+sables = {line.split(":")[0]: [int(n) for n in line.split(":")[1].split()] for line in open("bits.txt")}
+source = '#include "bits.h"\n'
+values = {
+    "A": ("struct A", ["{ 65, 2 }", "{ -1, -1 }"]),
+    "B": ("struct B", ["{ 3, -7 }", "{ -1, -1 }"]),
+    "C": ("struct C", ["{ -3, 66 }", "{ -1, -1 }"]),
+    "Shared": ("struct Shared", ["{ 5, 300, 70000, 1 }", "{ 15, 511, 524287, 1 }"]),
+    "Unnamed": ("struct Unnamed", ["{ 67, 2, 257 }", "{ -1, 3, 511 }"]),
+    "Tail": ("struct Tail", ["{ 67 }", "{ -1 }"]),
+    "Zero": ("struct Zero", ["{ 2, -2, 68 }", "{ -1, -1, -1 }"]),
+    "Bools": ("struct Bools", ["{ 1, 21, 1, 69 }", "{ 1, -1, 1, -1 }"]),
+    "Crossing": ("struct Crossing", ["{ 300000, 400000000000LL, 9 }", "{ -1, -1, -1 }"]),
+    "Around": ("struct Around", ["{ 70, { 65, 2 }, { 67, 2, 257 }, 71 }", "{ -1, { -1, -1 }, { -1, 3, 511 }, -1 }"]),
+    "Either": ("union Either", ["{ .b = -345 }", "{ .b = -1 }"]),
+    "Small": ("union Small", ["{ .a = 2 }", "{ .a = -1 }"]),
+    "Both": ("struct Both", ["{ 72, { .b = 513 }, { .a = -2 } }", "{ -1, { .b = -1 }, { .a = -1 } }"]),
+}
+for name, (kind, given) in values.items():
+    source += f"int shape_{name}[2] = {{ sizeof({kind}), _Alignof({kind}) }};\n"
+    source += f"{kind} value_{name} = {given[0]};\n{kind} mask_{name} = {given[1]};\n"
+open("bits.c", "w", newline="").write(source)
+made = subprocess.run(["clang", "--target=" + target, "-S", "-w", "-o", "-", "bits.c"], capture_output=True, text=True, encoding="utf-8")
+if made.returncode != 0:
+    sys.exit(made.stderr)
+
+# Each variable's bytes, of the assembly clang writes.
+sizes = {"byte": 1, "short": 2, "hword": 2, "long": 4, "word": 4, "quad": 8, "xword": 8}
+data, name = {}, None
+for line in made.stdout.splitlines():
+    line = re.split(r"\s(?:#|//|;)", line)[0].strip()
+    if found := re.match(r"_?((?:shape|value|mask)_\w+):", line):
+        name = found[1]
+        data[name] = b""
+    elif line.startswith((".section", ".text", ".data", ".globl", ".addrsig")):
+        name = None
+    elif name and (found := re.match(r"\.(\w+)\s+(.*)", line)):
+        what, value = found[1], found[2]
+        if what in sizes:
+            for part in value.split(","):
+                data[name] += (int(part, 0) % (1 << 8 * sizes[what])).to_bytes(sizes[what], "little")
+        elif what in ("zero", "space"):
+            count, *fill = value.split(",")
+            data[name] += bytes([int(fill[0], 0) % 256 if fill else 0]) * int(count, 0)
+        elif what in ("ascii", "asciz"):
+            text = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value[1:-1])
+            for escape, plain in [("\\n", "\n"), ("\\t", "\t"), ("\\r", "\r"), ("\\f", "\f"), ("\\b", "\b"), ('\\"', '"'), ("\\\\", "\\")]:
+                text = text.replace(escape, plain)
+            data[name] += text.encode("latin-1") + (b"\0" if what == "asciz" else b"")
+
+wrong = []
+for name in values:
+    shape = data["shape_" + name]
+    mask = data["mask_" + name]
+    want = [int.from_bytes(shape[:4], "little"), int.from_bytes(shape[4:], "little")] + [a & b for a, b in zip(data["value_" + name], mask)]
+    got = sables[name][:2] + [a & b for a, b in zip(sables[name][2:], mask)]
+    if want != got:
+        wrong.append(f"{name}: C {want}, Sable {got}")
+print("\n".join(wrong) or f"the {len(values)} are as clang has them for {target}")
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module Main
+
+import Bits
+import Sable.IO
+
+fn bytes<T>(_ name: String, _ value: T) -> String {
+    var copy = value
+    var text = "\(name): \(MemoryLayout<T>.size) \(MemoryLayout<T>.alignment)"
+    Memory.withPointer(to: &copy) { p in
+        unsafe {
+            let bytes = p.cast(to: U8.self)
+            for i in 0..<MemoryLayout<T>.size {
+                text += " \((bytes + i).load())"
+            }
+        }
+    }
+    return text + "\n"
+}
+
+fn main() throws {
+    var a = A()
+    a.c = 65
+    a.a = 2
+    var b = B()
+    b.a = 3
+    b.b = -7
+    var c = C()
+    c.a = -3
+    c.c = 66
+    var shared = Shared()
+    shared.a = 5
+    shared.b = 300
+    shared.c = 70000
+    shared.d = 1
+    var unnamed = Unnamed()
+    unnamed.c = 67
+    unnamed.a = 2
+    unnamed.b = 257
+    var tail = Tail()
+    tail.c = 67
+    var zero = Zero()
+    zero.a = 2
+    zero.b = -2
+    zero.c = 68
+    var bools = Bools()
+    bools.a = true
+    bools.b = 21
+    bools.c = true
+    bools.d = 69
+    var crossing = Crossing()
+    crossing.a = 300000
+    crossing.b = 400_000_000_000
+    crossing.c = 9
+    let either = Either(b: -345)
+    let small = Small(a: 2)
+    var around = Around()
+    around.c = 70
+    around.a = a
+    around.u = unnamed
+    around.d = 71
+    var both = Both()
+    both.c = 72
+    both.e = Either(b: 513)
+    both.s = Small(a: -2)
+    var text = bytes("A", a) + bytes("B", b) + bytes("C", c) + bytes("Shared", shared) + bytes("Unnamed", unnamed)
+    text += bytes("Tail", tail) + bytes("Zero", zero) + bytes("Bools", bools) + bytes("Crossing", crossing)
+    text += bytes("Around", around) + bytes("Either", either) + bytes("Small", small) + bytes("Both", both)
+    try File.write("bits.txt", text)
+    print("\(a.c) \(a.a) \(b.a) \(b.b) \(c.a) \(c.c) \(shared.a) \(shared.b) \(shared.c) \(shared.d)")
+    print("\(unnamed.a) \(unnamed.b) \(zero.a) \(zero.b) \(zero.c) \(bools.a) \(bools.b) \(bools.c) \(bools.d)")
+    print("\(crossing.a) \(crossing.b) \(crossing.c) \(either.a) \(either.b) \(small.a) \(both.e.b) \(both.s.a)")
+}

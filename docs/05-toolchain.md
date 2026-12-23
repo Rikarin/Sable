@@ -715,7 +715,8 @@ with a function no target reaches is `sable check`'s to say. Its SIL is
 optimised as a release build's, for the inputs run in the time (#934). The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
 (§5.8, stage 9), and clang compiles the runtime and the shim with
 `-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
-the Sable code with no rewriting. The
+the Sable code with no rewriting, and none of the runtime's C, whose edges
+said more of an input's length than of what the target made of it (#1234). The
 harness is compiled in parts, one a source file, as a test build's is (§5.4,
 "A test harness in parts"), each kept in `target/fuzz/build/fuzzer-parts/` (or
 `replay-parts/`): several at once, and after a change only those it reached.
@@ -6025,7 +6026,10 @@ checked), their options given to LLVM once a process
 (`LlvmCompile.askSanitizers`), as clang's BackendUtil runs them. clang
 compiles the runtime and the shim with AddressSanitizer and UBSan, and
 links them with libFuzzer's and the sanitizers' runtimes: it reads no IR,
-so Ubuntu's clang 18 links what LLVM 23 compiled.
+so Ubuntu's clang 18 links what LLVM 23 compiled. The runtime's C is not
+instrumented for coverage: filling an array with the input reached new
+edges and new counts of them with each length, four fifths of what
+libFuzzer kept inputs for, and it spent its time on those.
 
 **ThreadSanitizer.** `tools/tsan/run.sh` (CI's tsan job) handed the
 printed program to Ubuntu's clang 18 too. `sable build --emit obj
@@ -6107,12 +6111,14 @@ single-file programs at `-g`, `-O2` and `-O3`. A 20-second `sable fuzz`
 found a planted four-byte input on Windows (clang 23); in an Ubuntu
 container with its clang 18, as `fuzz.yml` has it, the build linked and
 ran (libFuzzer loaded the harness's counters and table, 750,000 runs,
-coverage 122) but found no input in its 20 seconds.
+coverage 122) but found no input in its 20 seconds. Nothing was wrong with
+the harness: it found the input in two runs of five in 40 seconds each, at
+up to 1.4 million inputs, and with the runtime's C no longer counted in
+five of five, in 3 to 6 seconds, at a quarter to half a million.
 
 **Not done.** macOS's runtime is shipped by the macOS package as the
 others are, but no Mac ran it. A release for another host's targets
 (`sable target add`) still needs clang to make their runtime.
-`fuzz.yml` has not been dispatched on the branch.
 
 ### Stages
 

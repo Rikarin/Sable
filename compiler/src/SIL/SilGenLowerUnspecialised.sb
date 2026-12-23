@@ -671,7 +671,14 @@ extension FunctionLowering {
             var argument: SilValue? = none
             positions.append(arguments.count)
             if callee.parameters[i].modifier == .InOut {
-                argument = address(call.arguments[i], &borrows)
+                // One of the requirement's own type parameter's type, of a
+                // type known here: the same storage, seen as the witness's
+                // (#1688).
+                argument = inoutArgument(call.arguments[i], &borrows)
+                let expected = type.parameters[arguments.count]
+                if let place = argument, place.type != expected, SilType.mentionsOpaque(expected) {
+                    argument = genericInout(place, sub(call.arguments[i].type), expected, &borrows)
+                }
             } else if SilType.isIndirect(type.parameters[arguments.count]) {
                 // Where it is, or, of a type the requirements in force make
                 // known here, in a slot of its own.
@@ -1122,6 +1129,25 @@ extension FunctionLowering {
 
         borrows.append(borrowed)
         return genericLent(borrowed, type, expected, &borrows)
+    }
+
+    /// Where an inout argument is, seen as the type parameter's value an
+    /// unspecialised callee changes there. A struct with closures of type
+    /// parameters here is converted there to its types' convention for the
+    /// call, and back after (#894).
+    fn genericInout(_ place: SilValue, _ given: TypeSymbol, _ expected: SilType, _ borrows: inout SilValue[]) -> SilValue? {
+        if (expected as? AddressType)?.pointee is OpaqueType && holdsClosuresHere(given) {
+            if !reconveneHere(place, given, none, toKnown: true) {
+                endAll(borrows)
+                return none
+            }
+
+            borrows.append(WriteBack({
+                _ = self.reconveneHere(place, given, none, toKnown: false)
+            }))
+        }
+
+        return emit(BuiltinInst("opaque_cast", expected, [place]))
     }
 
     /// An argument for a 'consuming' parameter of a type parameter's type,

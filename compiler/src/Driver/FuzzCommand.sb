@@ -232,6 +232,12 @@ struct FuzzCommand {
     /// '-- -timeout=' says otherwise.
     static let inputSeconds: Int = 20
 
+    /// The runtime checks a target's leaks itself (FuzzBuild.asanOptions).
+    /// libFuzzer, unless told, runs an input again to look for one, whenever
+    /// more was allocated than freed: each input, for a target that keeps
+    /// anything from one to the next (#934).
+    static let noLeaks: String = "-detect_leaks=0"
+
     /// How long one input may run in a run with these options of
     /// libFuzzer's: the last '-timeout=' of them, else 'inputSeconds'.
     static fn timeoutSeconds(_ extra: String[]) -> Int {
@@ -408,6 +414,7 @@ struct FuzzCommand {
             arguments.append("-timeout=\(FuzzCommand.inputSeconds)")
         }
 
+        arguments.append(FuzzCommand.noLeaks)
         arguments.append("-print_final_stats=1")
         if let file = dictionary {
             arguments.append("-dict=\(file)")
@@ -425,7 +432,7 @@ struct FuzzCommand {
     /// '<input>.min': the user's options that hold for running an input,
     /// after its own, so that theirs count. FuzzCommand.MinimiseArguments.
     static fn minimiseArguments(_ input: String, _ seconds: Int, _ extra: String[] = []) -> String[] {
-        var arguments = ["-minimize_crash=1", "-max_total_time=\(seconds)", "-timeout=\(FuzzCommand.inputSeconds)"]
+        var arguments = ["-minimize_crash=1", "-max_total_time=\(seconds)", "-timeout=\(FuzzCommand.inputSeconds)", FuzzCommand.noLeaks]
         arguments.append(contentsOf: FuzzCommand.replayOptions(extra))
         arguments.append(contentsOf: ["-exact_artifact_path=\(input).min", input])
         return arguments
@@ -577,7 +584,7 @@ struct FuzzCommand {
         }
 
         if let minimised = options.minimise {
-            let code = FuzzCommand.runEngine(binary, FuzzCommand.minimiseArguments(minimised, FuzzCommand.minimiseSeconds, options.engineArguments), FuzzCommand.environment(chosen[0].index))
+            let code = FuzzCommand.runEngine(binary, FuzzCommand.minimiseArguments(minimised, FuzzCommand.minimiseSeconds, options.engineArguments), FuzzCommand.environment(chosen[0].index, fuzzing: true))
             if File.exists(minimised + ".min") {
                 Lines.out("\(minimised): minimised to \(FuzzCommand.size(minimised + ".min")) bytes, in \(minimised).min")
             } else {
@@ -625,8 +632,10 @@ struct FuzzCommand {
 
         let parts = options.list ? none : HarnessParts.fuzzContext(FuzzCommand.buildDirectory(program.targetDirectory), engine)
         // The build is of the targets named alone: what no other reaches of
-        // the program is not compiled. '--list' compiles none.
-        let result = TestHarness.compile(program.trees, kind: .Fuzz, parts: parts, fuzzing: { target in
+        // the program is not compiled. '--list' compiles none. Its SIL is
+        // optimised, as an input of the compiler's then takes two thirds of
+        // the time (#934).
+        let result = TestHarness.compile(program.trees, kind: .Fuzz, optLevel: "2", parts: parts, fuzzing: { target in
             !options.list && (options.target == none || target.qualifiedName.contains(options.target!))
         })
 
@@ -702,7 +711,7 @@ struct FuzzCommand {
         seeds.append(contentsOf: options.seeds)
         let began = UtcDateTime.now()
         var progress = FuzzProgress()
-        let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target), watching: &progress)
+        let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target, fuzzing: true), watching: &progress)
         let took = UtcDateTime.now().durationSince(began).totalNanoseconds
         FuzzRun(began: began, seconds: took < 0 ? 0 : took / 1_000_000_000, inputs: progress.inputs, edges: progress.edges).add(to: layout.runs)
         let summary = FuzzCommand.summarise(layout, binary, target, before, options.runs == none ? FuzzCommand.minimiseSeconds : FuzzCommand.quickMinimiseSeconds, options.engineArguments)
@@ -735,13 +744,15 @@ struct FuzzCommand {
     }
 
     /// The environment the fuzz build runs a target in: its number, and
-    /// ASan's options (FuzzBuild.asanOptions) unless ASAN_OPTIONS asks for others.
+    /// ASan's options (FuzzBuild.asanOptions; 'fuzzing' looks for an input
+    /// that fails, FuzzBuild.fuzzingAsanOptions) unless ASAN_OPTIONS asks for
+    /// others.
     /// FuzzCommand.Environment.
-    static fn environment(_ target: Int) -> (String, String)[] {
+    static fn environment(_ target: Int, fuzzing: Bool = false) -> (String, String)[] {
         var environment = [("SABLE_FUZZ_TARGET", "\(target)")]
         environment.append(contentsOf: LlvmLibrary.forPrograms)
         if (Environment.variable("ASAN_OPTIONS") ?? "").isEmpty {
-            environment.append(("ASAN_OPTIONS", FuzzBuild.asanOptions))
+            environment.append(("ASAN_OPTIONS", fuzzing ? FuzzBuild.fuzzingAsanOptions : FuzzBuild.asanOptions))
         }
 
         return environment
@@ -820,7 +831,7 @@ struct FuzzCommand {
             for (input, report) in group.inputs {
                 let name = Path.fileName(input)
                 if input == minimise {
-                    _ = FuzzCommand.runEngine(fuzzer, FuzzCommand.minimiseArguments(input, minimiseSeconds, extra), FuzzCommand.environment(target), quiet: true)
+                    _ = FuzzCommand.runEngine(fuzzer, FuzzCommand.minimiseArguments(input, minimiseSeconds, extra), FuzzCommand.environment(target, fuzzing: true), quiet: true)
                 }
 
                 _ = try? File.write(input + ".txt", report!)
@@ -966,7 +977,8 @@ struct FuzzCommand {
             #else
             let artifactPrefix = "-artifact_prefix=\(artifacts.path)/"
             #endif
-            var given = options
+            var given = [FuzzCommand.noLeaks]
+            given.append(contentsOf: options)
             given.append(contentsOf: ["-timeout=\(seconds)", artifactPrefix, input])
             let arguments = given
             let done = try Thread.blockOn {

@@ -711,7 +711,8 @@ take an input a byte at a time and run the target on it, and a C shim is
 libFuzzer's entry point. The build is of the targets named, and only what they
 reach of the program and of the standard library is lowered and compiled
 (#1129): the program is checked whole, but what lowering alone finds wrong
-with a function no target reaches is `sable check`'s to say. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
+with a function no target reaches is `sable check`'s to say. Its SIL is
+optimised as a release build's, for the inputs run in the time (#934). The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
 (§5.8, stage 9), and clang compiles the runtime and the shim with
 `-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
 the Sable code with no rewriting. The
@@ -745,13 +746,18 @@ time, not `sable`: libFuzzer holds `-rss_limit_mb` to the peak `getrusage`
 gives, which on Linux a program inherits from the process that started it,
 here `sable` after compiling the harness (#853). Unless `ASAN_OPTIONS` is
 set, the target runs with `detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8`:
-the runtime checks leaks itself, and ASan's own memory — the blocks it holds
+the runtime checks leaks itself (so libFuzzer is told `-detect_leaks=0` too:
+it runs an input again to look for one, each input of a target that keeps
+anything between them), and ASan's own memory — the blocks it holds
 back after they are freed, and every distinct stack a block was made or freed
 from, which it never lets go of — otherwise grows with every input a process
 runs, to past libFuzzer's 2 GB within 60 of the compiler's (#939). What that
 gives up: a use after free is caught while the block is among the last 64 MB
 freed rather than 256, and a report shows 8 frames of where a block was made
-and freed rather than 30. libFuzzer's runtime comes with LLVM's clang; Apple's
+and freed rather than 30. While it looks for a failing input it keeps one
+frame (`malloc_context_size=1`), as walking eight at every allocation is, on
+Windows, over half of the time of an input of the compiler's (#934); what it
+finds is replayed with eight, and it is that report that is told. libFuzzer's runtime comes with LLVM's clang; Apple's
 has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
 sanitizers — is what runs there. On Windows LLVM's clang has libFuzzer and

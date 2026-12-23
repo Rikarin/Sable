@@ -66,46 +66,51 @@ struct NotHeld: Error {
 }
 
 /// A file's offsets in UTF-16 units, which the C# counts in, from the
-/// port's UTF-8 byte offsets and back.
+/// port's UTF-8 byte offsets and back. Kept by the file (SourceFile.offsets):
+/// a compilation reads the places of the library's declarations, whose files
+/// the process keeps.
+@immutable
 final class Utf16Offsets {
     let ascii: Bool
-    var toUtf16: Int[] = []
-    var toUtf8: Int[] = []
+    let toUtf16: Int[]
+    let toUtf8: Int[]
 
     init(_ text: String) {
         ascii = text.isAscii
         if ascii {
+            toUtf16 = []
+            toUtf8 = []
             return
         }
 
         let bytes = text.utf8Bytes()
         var units = 0
-        toUtf16.reserveCapacity(bytes.count + 1)
+        var there: Int[] = []
+        there.reserveCapacity(bytes.count + 1)
+        // Back: the byte each unit starts at.
+        var back: Int[] = []
+        back.reserveCapacity(bytes.count + 1)
         var k = 0
         while k < bytes.count {
             let b = Int(bytes[k])
             let width = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4
             for _ in 0..<width {
-                toUtf16.append(units)
-                toUtf8.append(-1)
+                there.append(units)
+            }
+
+            back.append(k)
+            if width == 4 {
+                back.append(-1)
             }
 
             k += width
             units += width == 4 ? 2 : 1
         }
 
-        toUtf16.append(units)
-        // Back: the byte each unit starts at.
-        toUtf8 = []
-        for _ in 0...units {
-            toUtf8.append(-1)
-        }
-
-        var at = toUtf16.count - 1
-        while at >= 0 {
-            toUtf8[toUtf16[at]] = at
-            at -= 1
-        }
+        there.append(units)
+        back.append(k)
+        toUtf16 = there
+        toUtf8 = back
     }
 
     fn utf16(_ offset: Int) -> Int {
@@ -336,7 +341,6 @@ public final class LibrarySymbols {
     static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[], _ table: Symbol[], _ constants: Dictionary<String, U8[]>) throws(NotHeld) -> U8[] {
         let output = BinaryOutput()
         var trees: Dictionary<SourceFile, Int> = [:]
-        var offsets: Dictionary<SourceFile, Utf16Offsets> = [:]
         for i in 0..<files.count {
             trees[files[i]] = i
         }
@@ -344,16 +348,6 @@ public final class LibrarySymbols {
         var ids: Dictionary<Symbol, Int> = [:]
         for i in 0..<table.count {
             ids[table[i]] = i
-        }
-
-        let offsetsOf = { (tree: SourceFile) in
-            if let known = offsets[tree] {
-                return known
-            }
-
-            let made = Utf16Offsets(tree.text)
-            offsets[tree] = made
-            return made
         }
 
         output.compact(table.count)
@@ -366,7 +360,7 @@ public final class LibrarySymbols {
                 }
 
                 output.compact(file + 1)
-                LibrarySymbols.writePlace(output, declaration, offsetsOf(tree))
+                LibrarySymbols.writePlace(output, declaration, tree.offsets)
                 output.bool(compilation.getDeclaredSymbol(declaration).map { $0 === symbol } ?? false)
             } else {
                 output.compact(0)
@@ -384,7 +378,7 @@ public final class LibrarySymbols {
                 if function.functionKind == .Subscript {
                     output.bool(function.hasSetter)
                     output.bool(function.isExpressionBodied)
-                    try LibrarySymbols.writeAccessors(output, compilation, function, offsetsOf)
+                    try LibrarySymbols.writeAccessors(output, compilation, function)
                 }
             } else if let field = symbol as? FieldSymbol {
                 if field.hiddenType != none || LibrarySymbols.isHidden(field.type) {
@@ -408,7 +402,7 @@ public final class LibrarySymbols {
                         output.bool(false)
                     }
                 } else {
-                    try LibrarySymbols.writeAccessors(output, compilation, field, offsetsOf)
+                    try LibrarySymbols.writeAccessors(output, compilation, field)
                 }
             } else if let aliasDeclared = symbol as? AliasSymbol, aliasDeclared.type is RecursiveUnionTypeSymbol {
                 throw NotHeld("the recursive union '\(aliasDeclared.name)'")
@@ -625,7 +619,7 @@ public final class LibrarySymbols {
     }
 
     /// A property's or a subscript's accessors, in the order written.
-    static fn writeAccessors(_ output: BinaryOutput, _ compilation: Compilation, _ owner: Symbol, _ offsetsOf: (SourceFile) -> Utf16Offsets) throws(NotHeld) {
+    static fn writeAccessors(_ output: BinaryOutput, _ compilation: Compilation, _ owner: Symbol) throws(NotHeld) {
         // A backing field is declared where its property is: the accessors are the property's.
         var accessors: AccessorSyntax[] = []
         let declarations = owner.declarations
@@ -664,7 +658,7 @@ public final class LibrarySymbols {
             }
 
             output.byte(Int((declared != none ? .Declared : AccessorKind.Requirement) as U8))
-            LibrarySymbols.writePlace(output, syntax.node, offsetsOf(tree!))
+            LibrarySymbols.writePlace(output, syntax.node, tree!.offsets)
             output.string(accessorFunction.name)
             output.bool(accessorFunction.isAsync)
             output.bool(accessorFunction.hasBody)
@@ -801,24 +795,18 @@ public final class LibrarySymbols {
             throw SymbolsUnreadable("the facts are of other symbols")
         }
 
-        var offsets: Dictionary<Int, Utf16Offsets> = [:]
         let place = { (file: Int) throws(SymbolsUnreadable) in
             if file < 1 || file > self.trees.count {
                 throw SymbolsUnreadable("a place in no file of the library's")
             }
 
             let tree = self.trees[file - 1]
-            var known = offsets[file]
-            if known == none {
-                known = Utf16Offsets(tree.text)
-                offsets[file] = known
-            }
-
+            let offsets = tree.offsets
             let start = try input.compact()
             let length = try input.compact()
             let kind = try input.compact()
-            let from = known!.utf8(start)
-            return SymbolSource(tree, from, known!.utf8(start + length) - from, LibrarySymbols.portKind(kind))
+            let from = offsets.utf8(start)
+            return SymbolSource(tree, from, offsets.utf8(start + length) - from, LibrarySymbols.portKind(kind))
         }
 
         for symbol in table {

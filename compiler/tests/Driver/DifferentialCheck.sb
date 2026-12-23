@@ -118,8 +118,9 @@ public struct DifferentialCheck {
     /// reported as it names it, and the rest by 'check' itself
     /// (FuzzVerification, #934).
     public static fn checkForFuzzing(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        FuzzVerification.takeLibraryAsChecked(DifferentialCheck.parsed(source, "0"))
         if FuzzVerification.eachPass(source) {
-            return DifferentialCheck.check(source)
+            return DifferentialCheck.checkWhole(source)
         }
 
         let quick = DifferentialCheck.checkQuickly(source)
@@ -127,83 +128,109 @@ public struct DifferentialCheck {
             return quick
         }
 
-        return (outcome: none, problem: FuzzVerification.report(found, DifferentialCheck.check(source).problem))
+        return (outcome: none, problem: FuzzVerification.report(found, DifferentialCheck.checkWhole(source).problem))
     }
 
-    /// 'check' with what it repeats done once: the program is parsed and
-    /// type-checked once, with 'DEBUG', and lowered from that for each way;
-    /// its SIL is verified as lowered, and after the last pass of each way.
+    /// 'check' for a fuzzer: the library as a release build has it, which
+    /// its second way compiles with, is taken as checked too.
+    static fn checkWhole(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        FuzzVerification.takeLibraryAsChecked(DifferentialCheck.parsed(source, "2"))
+        return DifferentialCheck.check(source)
+    }
+
+    /// 'check' with what it repeats done once: the program is parsed,
+    /// type-checked and lowered once, with 'DEBUG'; interpreted as lowered,
+    /// verified, and again after the optimising passes, verified after the
+    /// last.
     ///
     /// What 'check' catches and this does not: SIL a pass breaks and a later
     /// one of the same run mends or drops, where the program still runs the
-    /// same; and what '#if' makes of the program or the library in a release
+    /// same; what the passes of an unoptimised build, which are among the
+    /// optimising ones, do wrong only where those have not run before them;
+    /// and what '#if' makes of the program or the library in a release
     /// build, which is 'assert' and the check of a dropped Continuation,
     /// neither of which a generated program reaches. A program that does not
-    /// compile here is 'check''s to report, as is the first, with which the
-    /// library is checked.
+    /// compile here is 'check''s to report.
     static fn checkQuickly(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
         let tree = DifferentialCheck.parsed(source, "0")
         let options = tree.options
         let (program, reported, _) = LibraryGenerators.expand([tree])
         if !reported.isEmpty {
-            return DifferentialCheck.check(source)
+            return DifferentialCheck.checkWhole(source)
         }
 
         let library = Library.forProgram(program, options)
         guard let symbols = Library.keptSymbols(program, library, options) else {
-            return DifferentialCheck.check(source)
+            return DifferentialCheck.checkWhole(source)
         }
 
         var files = program
         files.append(contentsOf: library)
         let compilation = Compilation.create(files, options, libraries: [symbols])
         guard let standard = LibraryCheck.checkFor(compilation, program)?.skipped else {
-            return DifferentialCheck.check(source)
+            return DifferentialCheck.checkWhole(source)
         }
 
         for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { !standard($0) }) {
             if diagnostic.severity == .Error {
-                return DifferentialCheck.check(source)
+                return DifferentialCheck.checkWhole(source)
             }
         }
 
-        // Lowering one compilation twice gives the same SIL, so the second
-        // is not verified as lowered.
-        let reference = DifferentialCheck.lowered(compilation, standard, "0", "as it is lowered", verified: false)
-        guard let first = reference.outcome else {
-            return reference
+        let (silModule, problem) = DifferentialCheck.lowered(compilation, standard, "as it is lowered")
+        guard let reference = silModule else {
+            return (outcome: none, problem: problem)
+        }
+
+        let problems = SilVerifier.verify(reference)
+        if !problems.isEmpty {
+            return (outcome: none, problem: "a generated program lowers to SIL the verifier rejects:\n\(problems.joined(separator: "\n"))")
+        }
+
+        // The reference is the SIL no pass has seen, which the optimising
+        // passes then take as it is: what is made of it to be interpreted
+        // (AsyncLowering) is for tasks, and a generated program has none.
+        let waits = reference.functions.contains(where: { $0.type.isAsync })
+        reference.asyncLowered = !waits
+        let ran = DifferentialCheck.interpreted(reference, "as it is lowered")
+        guard let first = ran.outcome else {
+            return ran
         }
 
         if first.tooLong {
             return (outcome: none, problem: none)
         }
 
-        return DifferentialCheck.compared(first, DifferentialCheck.lowered(compilation, standard, "2", "through the optimising passes", verified: true), source)
-    }
+        // Lowering one compilation twice gives the same SIL.
+        var optimised = reference
+        if waits {
+            let (again, wrong) = DifferentialCheck.lowered(compilation, standard, "through the optimising passes")
+            guard let made = again else {
+                return (outcome: none, problem: wrong)
+            }
 
-    /// The checked program lowered, through the passes of the level and
-    /// interpreted. 'verified': its SIL as lowered is known to be sound.
-    static fn lowered(_ compilation: Compilation, _ standard: @escaping (SourceFile) -> Bool, _ optLevel: String, _ how: String, verified: Bool) -> (outcome: DifferentialOutcome?, problem: String?) {
-        let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: standard)
-        if !diagnostics.isEmpty {
-            return (outcome: none, problem: "a generated program does not lower \(how):\n\(diagnostics.map({ $0.diagnostic.message }).joined(separator: "\n"))")
+            optimised = made
         }
 
-        if !verified {
-            let problems = SilVerifier.verify(silModule)
-            if !problems.isEmpty {
-                return (outcome: none, problem: "a generated program lowers to SIL the verifier rejects:\n\(problems.joined(separator: "\n"))")
-            }
+        optimised.asyncLowered = false
+        do {
+            try SilPassManager.run(optimised, SilPassManager.optimisingPasses, verification: .Ends)
+        } catch {
+            return (outcome: none, problem: "a generated program does not compile through the optimising passes: \(error.message)")
+        }
+
+        return DifferentialCheck.compared(first, DifferentialCheck.interpreted(optimised, "through the optimising passes"), source)
+    }
+
+    /// The checked program lowered, what it reaches alone.
+    static fn lowered(_ compilation: Compilation, _ standard: @escaping (SourceFile) -> Bool, _ how: String) -> (silModule: SilModule?, problem: String?) {
+        let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: standard)
+        if !diagnostics.isEmpty {
+            return (silModule: none, problem: "a generated program does not lower \(how):\n\(diagnostics.map({ $0.diagnostic.message }).joined(separator: "\n"))")
         }
 
         SilPassManager.removeUnreachable(silModule)
-        do {
-            try SilPassManager.run(silModule, SilPassManager.forLevel(optLevel), verification: .Ends)
-        } catch {
-            return (outcome: none, problem: "a generated program does not compile \(how): \(error.message)")
-        }
-
-        return DifferentialCheck.interpreted(silModule, how)
+        return (silModule: silModule, problem: none)
     }
 
     /// The program built natively and run at -O0 and at -O3, against the

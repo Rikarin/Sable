@@ -266,7 +266,9 @@ so an `inner` that is `none` makes `.Some(.Some(none))`, which holds a value.
 The literal `none` takes the type it is written for and is never wrapped:
 `let d: Int??? = none` is the outermost none. Assignment, arguments, returns
 and `==`/`!=` convert alike, so `d == inner` compares the two by what they
-hold, with `inner` wrapped to `d`'s depth first. An optional never converts
+hold, with `inner` wrapped to `d`'s depth first. `==` does so inside a tuple
+and an array too: `(name, 1) == ("a", 1)` of a `name: String?`, and an
+`Int?[]` with an `Int[]`. An optional never converts
 to a shallower one: that takes unwrapping.
 
 ### Type syntax
@@ -949,6 +951,11 @@ own name:
 - A generic protocol is named with the arguments of the conformance it is
   for, so that a type that conforms to it twice implements each; without
   them it is an error (S3002).
+- Only a function is written for one protocol. A property is the type's, one
+  whatever conformance asks for it, and `var P.name: T` is an error (S1004):
+  a type cannot conform to two protocols, or to a generic one twice, that
+  require a property of one name with different types. Where that is wanted,
+  the requirement is a function.
 
 ```sable
 class Log: Sink<Int>, Sink<String> {
@@ -1987,6 +1994,10 @@ case "a" | "b" | "c"           // string alternatives
 case crc32Kind                 // a value in scope, compared with '=='
 case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
+
+A generic type's record pattern may leave out its type arguments where the
+value it is matched against says them: `case Box { value: let v }` of a
+`Box<String>`, or of a `Box<String>?`.
 
 A literal or a range against an `Int | String` is of one of the union's
 members, and matches that member: `case 5` tests for the `Int` and then its

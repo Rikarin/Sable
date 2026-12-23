@@ -659,10 +659,46 @@ extension Binder {
         return BoundErrorPattern(pattern.node)
     }
 
+    /// The instance of a generic type that a record pattern names without
+    /// its arguments, 'Box { value: let v }': the one the value it is
+    /// matched against is, or holds as an optional or a union of types does
+    /// (#1699). None where that is no instance of it, or of two.
+    fn instanceMeant(_ syntax: TypeSyntax, _ input: TypeSymbol) -> NamedTypeSymbol? {
+        var held = Conversions.innermost(input)
+        var instances: NamedTypeSymbol[] = []
+        for part in StructuralUnionTypeSymbol.of(held)?.cases ?? [held] {
+            held = Conversions.innermost(part)
+            if let named = held as? NamedTypeSymbol, named.originalDefinition !== named {
+                instances.append(named)
+            }
+        }
+
+        // One written with arguments, 'Outer<String>.Spot', says which it is.
+        if instances.isEmpty || syntax.node.descendantTokens().contains(where: { $0.kind == SableKind.LessToken.raw }) {
+            return none
+        }
+
+        diagnosticBag.suppress()
+        let written = compilation.typeBinder.bindOwner(syntax, containingSymbol, scope)
+        diagnosticBag.unsuppress()
+        let meant = instances.filter { $0.originalDefinition === written }
+        guard meant.count == 1 else {
+            return none
+        }
+
+        // Bound once more for what is said of its use.
+        _ = compilation.typeBinder.bindOwner(syntax, containingSymbol, scope)
+        return meant[0]
+    }
+
     fn bindRecordPattern(_ pattern: RecordPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
         var owner = inputType
         if let typeSyntax = pattern.type {
-            owner = sub(compilation.typeBinder.bindType(typeSyntax, containingSymbol, scope))
+            if let meant = instanceMeant(typeSyntax, inputType) {
+                owner = meant
+            } else {
+                owner = sub(compilation.typeBinder.bindType(typeSyntax, containingSymbol, scope))
+            }
         }
 
         var fields: BoundRecordPatternField[] = []

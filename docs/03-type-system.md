@@ -822,6 +822,7 @@ The subtyping relation is deliberately small:
   () -> T      <: () throws -> T          (effects: one that throws less,
   () throws(E) -> T  <: () throws -> T     or does not suspend, is one
   () -> T      <: async () -> T            that may)
+  F?           <: G?           when F <: G, both function types   (none stays none)
   @noncopy T   </: anything               (no subtyping for move-only types)
 ```
 

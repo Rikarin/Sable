@@ -1994,22 +1994,26 @@ extension Binder {
             compared = core.void
         } else if left.type is TupleTypeSymbol && right.type is TupleTypeSymbol {
             // Tuples of different types do not compare: '==' is not defined
-            // for them, as for any two different types.
-            if !conversions.hasImplicitConversion(right.type, left.type, sourceIsLiteral: Binder.isLiteral(right)) {
+            // for them, as for any two different types — but where one holds
+            // an optional of what the other does (#1699).
+            compared = left.type
+            if conversions.hasImplicitConversion(right.type, left.type, sourceIsLiteral: Binder.isLiteral(right)) {
+                right = convert(right, compared, right.syntax)
+            } else if Binder.differInOptionals(left.type, right.type) {
+                comparedRight = right.type
+            } else {
                 return none
             }
-
-            compared = left.type
-            right = convert(right, compared, right.syntax)
         } else if let leftArray = left.type as? ArrayTypeSymbol, let rightArray = right.type as? ArrayTypeSymbol {
             // The comparison is of one element of each, bound once and made
             // for each index in turn.
-            if !leftArray.elementType.equals(rightArray.elementType) {
+            if !Binder.differInOptionals(leftArray.elementType, rightArray.elementType) {
                 return none
             }
 
             compared = leftArray.elementType
-        } else if let (leftPayload, rightPayload) = optionalArrays(left.type, right.type) {
+            comparedRight = rightArray.elementType
+        } else if let (leftPayload, rightPayload) = Binder.optionalParts(left.type, right.type) {
             // 'Int[]?' and 'Int[:]', whose arrays compare where neither is
             // the other's type: each an optional of its own.
             if !(left.type is OptionalTypeSymbol) {
@@ -2078,10 +2082,10 @@ extension Binder {
         var equal: BoundExpression
         if compared.equals(core.void) {
             equal = BoundLiteral(syntax, core.bool, .Token(.Boolean(true)))
-        } else if let tuple = compared as? TupleTypeSymbol {
+        } else if let tuple = compared as? TupleTypeSymbol, let other = rightType as? TupleTypeSymbol {
             var all: BoundExpression? = none
             for i in 0..<tuple.elementTypes.count {
-                let element = bindBinaryOperator(syntax, .Equal, BoundTupleElementAccess(syntax, tuple.elementTypes[i], leftAccess, i), BoundTupleElementAccess(syntax, tuple.elementTypes[i], rightAccess, i), operatorToken, symbolOverride: "==")
+                let element = bindBinaryOperator(syntax, .Equal, BoundTupleElementAccess(syntax, tuple.elementTypes[i], leftAccess, i), BoundTupleElementAccess(syntax, other.elementTypes[i], rightAccess, i), operatorToken, symbolOverride: "==")
                 if let before = all {
                     all = BoundBinaryOperator(syntax, core.bool, .LogicalAnd, before, element)
                 } else {
@@ -2103,20 +2107,62 @@ extension Binder {
         return result
     }
 
-    /// What two operands hold, one an optional or both, that are arrays of
-    /// one element but not one type: an array and a slice, or an inline
-    /// array. None for any others.
-    fn optionalArrays(_ left: TypeSymbol, _ right: TypeSymbol) -> (TypeSymbol, TypeSymbol)? {
+    /// What two operands hold, one an optional or both, that are arrays or
+    /// tuples and not of one type, but compare: an array and a slice, or an
+    /// inline array, or two that differ in optionals. None for any others.
+    static fn optionalParts(_ left: TypeSymbol, _ right: TypeSymbol) -> (TypeSymbol, TypeSymbol)? {
         guard left is OptionalTypeSymbol || right is OptionalTypeSymbol else {
             return none
         }
 
-        guard let leftArray = ((left as? OptionalTypeSymbol)?.underlyingType ?? left) as? ArrayTypeSymbol, let rightArray = ((right as? OptionalTypeSymbol)?.underlyingType ?? right) as? ArrayTypeSymbol,
-            !leftArray.equals(rightArray), leftArray.elementType.equals(rightArray.elementType) else {
+        let leftPart = (left as? OptionalTypeSymbol)?.underlyingType ?? left
+        let rightPart = (right as? OptionalTypeSymbol)?.underlyingType ?? right
+        guard leftPart is ArrayTypeSymbol && rightPart is ArrayTypeSymbol || leftPart is TupleTypeSymbol && rightPart is TupleTypeSymbol,
+            !leftPart.equals(rightPart), Binder.differInOptionals(leftPart, rightPart) else {
             return none
         }
 
-        return (leftArray, rightArray)
+        return (leftPart, rightPart)
+    }
+
+    /// Whether two types are one, or the same tuple or array but for a part
+    /// that is an optional in one and what it holds in the other, which '=='
+    /// compares as it compares the two alone: '(String?, Int)' and
+    /// '(String, Int)', 'Int[]?[]' and 'Int[][]'. The arrays may be of any
+    /// kind.
+    static fn differInOptionals(_ left: TypeSymbol, _ right: TypeSymbol) -> Bool {
+        if left.equals(right) {
+            return true
+        }
+
+        if left is OptionalTypeSymbol || right is OptionalTypeSymbol {
+            // The deeper of the two holds what the other is made one of.
+            let depth = Binder.optionalDepth(left) - Binder.optionalDepth(right)
+            let leftPart = depth < 0 ? left : (left as! OptionalTypeSymbol).underlyingType
+            let rightPart = depth > 0 ? right : (right as! OptionalTypeSymbol).underlyingType
+            return Binder.differInOptionals(leftPart, rightPart)
+        }
+
+        if let leftArray = left as? ArrayTypeSymbol, let rightArray = right as? ArrayTypeSymbol {
+            return Binder.differInOptionals(leftArray.elementType, rightArray.elementType)
+        }
+
+        if let leftTuple = left as? TupleTypeSymbol, let rightTuple = right as? TupleTypeSymbol, leftTuple.elementTypes.count == rightTuple.elementTypes.count {
+            for i in 0..<leftTuple.elementTypes.count {
+                // Labels are added or left out, never changed.
+                if let leftLabel = leftTuple.elementNames[i], let rightLabel = rightTuple.elementNames[i], leftLabel != rightLabel {
+                    return false
+                }
+
+                if !Binder.differInOptionals(leftTuple.elementTypes[i], rightTuple.elementTypes[i]) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
     }
 
     /// How many optionals deep a type is: 0 for an 'Int', 2 for an 'Int??'.
@@ -2741,7 +2787,7 @@ extension Binder {
         var found: FunctionSymbol[] = []
         for proto in Binder.refinedClosure(start) {
             for member in proto.members {
-                if let requirement = member as? FunctionSymbol, requirement.isAbstract, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator,
+                if let requirement = member as? FunctionSymbol, requirement.isAbstract, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.declaresGeneric,
                     reaches(requirement) {
                     found.append(requirement)
                 }

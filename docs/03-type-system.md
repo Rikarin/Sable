@@ -200,7 +200,10 @@ be of different types, and in the body they are two types. A function that
 wants one type for both names it: `fn both<T: Named>(_ a: T, _ b: T)`. Only a
 parameter's whole type can be `some P`: one inside it (`() -> some P`,
 `(some P) -> Int`, `(some P)[]`, `some P...`) or in a closure's parameter is
-no type a call could choose, and is an error (S3115). Taken as a value, such
+no type a call could choose, and is an error (S3115). So is one in a type a
+body writes, `some P.self`, `f<some P>()` or `x is some P`, where nothing
+says what it is: `any P.self`, or the concrete type's, does. A local's whole
+type can be one, that of its value. Taken as a value, such
 a function is given its types by the function type wanted, as a generic one
 is: `let f: (S) -> String = name` for `fn name(_ x: some Named) -> String`.
 A `some P` result that hides a `some` parameter's type

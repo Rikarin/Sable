@@ -647,7 +647,7 @@ extension FunctionLowering {
             let key = SilGen.slotName(callee)
             guard let existentialLayout = layout, let requirement = generator.requirementOf(existentialLayout, key, of: instanceAsked(callee, reference.substitution)), let entryType = requirement.type,
                 entryType.parameters[0] is OpaqueType else {
-                return missing(reference, "the requirement '\(callee.name)' of '\(sub(receiver.type).toDisplayString())' as a value")
+                return callingClosure(reference, callee, receiver)
             }
 
             var middle: SilType[] = []
@@ -658,7 +658,7 @@ extension FunctionLowering {
             }
 
             if FunctionType(middle, entryType.result, thrown: entryType.thrown) != thick.signature {
-                return missing(reference, "the requirement '\(callee.name)' of '\(sub(receiver.type).toDisplayString())' as a value")
+                return callingClosure(reference, callee, receiver)
             }
 
             guard let existential = expression(receiver) else {
@@ -676,11 +676,16 @@ extension FunctionLowering {
         if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol {
             guard let concrete = sub(receiver.type) as? NamedTypeSymbol, concrete.typeKind != .Protocol,
                 let witnessFunction = implementationByArguments(concrete, callee, reference.substitution, callee.parameters.map { sub(reference.substitution.apply($0.type)) })
-                ?? SilGen.implementation(concrete, callee), witnessFunction.builtin == none else {
-                return missing(reference, "the requirement '\(callee.name)' of '\(sub(receiver.type).toDisplayString())' as a value")
+                ?? SilGen.implementation(concrete, callee) else {
+                return callingClosure(reference, callee, receiver)
             }
 
             callee = witnessFunction
+        }
+
+        // A '@builtin' method has no function of its own to name.
+        if callee.builtin != none {
+            return callingClosure(reference, reference.function, receiver)
         }
 
         guard let referenced = referencedFunction(reference, callee) else {
@@ -691,10 +696,17 @@ extension FunctionLowering {
         let type = referenced.type
 
         // A mutating method changes the value it is called on, which the
-        // closure's copy is not; a consuming one takes what it is given.
-        if type.parameters[0] is AddressType || !type.owned.isEmpty {
-            let kind = type.parameters[0] is AddressType ? "mutating" : "consuming"
-            return missing(reference, "the \(kind) method '\(callee.name)' as a value")
+        // closure's copy is not.
+        if type.parameters[0] is AddressType {
+            return missing(reference, "the mutating method '\(callee.name)' as a value")
+        }
+
+        // One that takes a value of another type than the receiver's, as an
+        // array's takes the slice of it all, or that keeps what it is given,
+        // is called as a call of it is.
+        let seen = lowerType(receiver.type)
+        if !type.owned.isEmpty || !(type.parameters[0] is ClassType) && seen != type.parameters[0] {
+            return callingClosure(reference, reference.function, receiver)
         }
 
         var rest: SilType[] = []
@@ -732,6 +744,59 @@ extension FunctionLowering {
         }
 
         return emit(PartialApplyInst(emit(FunctionRefInst(thunk.name, thunk.type)), boxedValue, thick))
+    }
+
+    /// A function as a value where it is not one to name: a closure of its
+    /// type that calls it, as '{ [r = receiver] in r.f($0) }' would, so the
+    /// call is lowered as any call of it is — a '@builtin' as its
+    /// instructions, an array as the slice a method takes, an initialiser
+    /// nobody wrote as what it does. The receiver is evaluated here, once.
+    fn callingClosure(_ reference: BoundFunctionReference, _ callee: FunctionSymbol, _ receiver: BoundExpression?) -> SilValue? {
+        guard let type = reference.type as? FunctionTypeSymbol else {
+            return missing(reference, "'\(callee.name)' as a value")
+        }
+
+        let syntax = reference.syntax
+        let code = FunctionSymbol("", symbol, syntax, .Private, .Ordinary)
+        code.isAsync = type.isAsync
+        let thrown = type.thrownType
+        code.thrownTypeResolver = { thrown }
+        let returned = type.returnType
+        code.returnTypeResolver = { returned }
+
+        var captures: BoundCapture[] = []
+        var through: BoundExpression? = none
+        if let given = receiver {
+            let held = LocalSymbol("$receiver", symbol, none, false)
+            let heldType = given.type
+            held.typeResolver = { heldType }
+            captures.append(BoundCapture(syntax, held, .ByValue, given))
+            through = BoundLocalAccess(syntax, held)
+        }
+
+        var parameters: ParameterSymbol[] = []
+        var arguments: BoundExpression[] = []
+        for i in 0..<type.parameterTypes.count {
+            let parameter = ParameterSymbol("$\(i)", none, code, none, i)
+            parameter.modifier = type.isInOut(i) ? .InOut : .None
+            parameter.isEscaping = type.isEscaping(i)
+            let parameterType = type.parameterTypes[i]
+            parameter.typeResolver = { parameterType }
+            parameters.append(parameter)
+            arguments.append(BoundParameterAccess(syntax, parameter))
+        }
+
+        code.parameters = parameters
+        let call = BoundCall(syntax, through, callee, arguments, type: type.returnType)
+        call.substitution = reference.substitution
+        var statements: BoundStatement[] = []
+        if type.returnType.equals(core.void) {
+            statements.append(BoundExpressionStatement(syntax, call))
+        } else {
+            statements.append(BoundReturn(syntax, call))
+        }
+
+        return closureValue(BoundClosure(syntax, type, code, captures, BoundBlock(syntax, [], statements)))
     }
 
     fn getterCall(_ access: BoundFieldAccess, _ receiver: BoundExpression, _ getter: FunctionSymbol) -> BoundCall {

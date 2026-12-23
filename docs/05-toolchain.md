@@ -3874,10 +3874,13 @@ and the first to rename keeps it. A unit whose archive does not link, or
 whose `.abi` disagrees with the program's, makes the build compile the
 program whole, as with any unit.
 
-`sable cache list` shows the entries with the fetched packages, each with the
-profile it was made for (the runtime's too), and where two are of the same
-package, target and profile, what tells each from the others: a version, a
-flag, a module, a feature, as in `(release, -flto)` (#1412). `sable cache
+`sable cache list` shows the fetched packages, and the entries summed up: a
+row for each kind of a package's, target and profile (the runtime's too) with
+how many there are, their size and when one was last used, and one row for all
+that other builds of the compiler made. With `-v` it shows each entry, and
+where two are of the same package, target and profile, what tells each from
+the others: a version, a flag, a module, a feature, as in `(release, -flto)`
+(#1412). Its JSON has each entry either way. `sable cache
 prune [--max-age <days>]` removes the entries another build of the compiler
 wrote, and its records that a library checks cleanly (below), the entries,
 packages and evaluated manifests no build has used in that many days

@@ -54,6 +54,7 @@ struct CacheCommand {
     static fn list() -> Int {
         let packages = CacheCommand.packages()
         let json = GlobalOptions.current.messageFormat == "json"
+        let each = GlobalOptions.current.verbosity == .Verbose
         for fetched in packages {
             if json {
                 let line = JsonLine()
@@ -71,8 +72,14 @@ struct CacheCommand {
 
         let cache = BuildCache.standard
         let entries = cache.entries()
-        let details = CacheEntry.details(entries)
-        for (i, entry) in entries.enumerated() {
+        let details = json || each ? CacheEntry.details(entries) : []
+        if !json && !each {
+            for row in CacheCommand.rows(entries) {
+                Lines.out(row)
+            }
+        }
+
+        for (i, entry) in entries.enumerated() where json || each {
             if json {
                 let line = JsonLine()
                 line.string("type", "buildEntry")
@@ -132,6 +139,63 @@ struct CacheCommand {
 
         Lines.out("\(packages.count) package(s), \(CacheCommand.describe(packageBytes)); \(entries.count) build entr\(entries.count == 1 ? "y" : "ies"), \(CacheCommand.describe(entryBytes))\(unfinished.isEmpty ? "" : "; \(unfinished.count) unfinished, \(CacheCommand.describe(unfinishedBytes))"); in \(PackageEnvironment.cacheDirectory)")
         return 0
+    }
+
+    /// The entries summed up for a person: a row for each kind of each
+    /// package, target and profile, the largest first, and one for all that
+    /// other compilers made, which 'prune' removes.
+    static fn rows(_ entries: CacheEntry[]) -> String[] {
+        var kinds: Dictionary<String, Int> = [:]
+        var sums: (cells: String[], count: Int, bytes: Int, lastUsed: UtcDateTime)[] = []
+        var others = (count: 0, bytes: 0, lastUsed: UtcDateTime.unixEpoch)
+        for entry in entries {
+            if !entry.current {
+                others.count += 1
+                others.bytes += entry.bytes
+                others.lastUsed = entry.lastUsed > others.lastUsed ? entry.lastUsed : others.lastUsed
+                continue
+            }
+
+            let cells = ["\(entry.packageName) \(entry.kind)", entry.target, entry.profile]
+            let key = cells.joined(separator: "\n")
+            if let at = kinds[key] {
+                sums[at].count += 1
+                sums[at].bytes += entry.bytes
+                sums[at].lastUsed = entry.lastUsed > sums[at].lastUsed ? entry.lastUsed : sums[at].lastUsed
+            } else {
+                kinds[key] = sums.count
+                sums.append((cells: cells, count: 1, bytes: entry.bytes, lastUsed: entry.lastUsed))
+            }
+        }
+
+        sums.sort(by: { a, b in a.bytes > b.bytes })
+        if others.count > 0 {
+            sums.append((cells: ["other compilers'", "", ""], count: others.count, bytes: others.bytes, lastUsed: others.lastUsed))
+        }
+
+        var widths = [0, 0, 0]
+        for sum in sums {
+            for i in 0..<widths.count {
+                widths[i] = widths[i].max(other: EmbeddedFiles.utf16Count(sum.cells[i]))
+            }
+        }
+
+        var rows: String[] = []
+        for sum in sums {
+            var row = ""
+            for i in 0..<widths.count {
+                row += CacheCommand.padRight(sum.cells[i], widths[i]) + "  "
+            }
+
+            let count = CacheCommand.padLeft("\(sum.count)", 4) + (sum.count == 1 ? " entry  " : " entries")
+            rows.append("\(row)\(count)  \(CacheCommand.padLeft(CacheCommand.describe(sum.bytes), 8))  used \(CacheCommand.date(sum.lastUsed))")
+        }
+
+        if others.count > 0 {
+            rows[rows.count - 1] += "  ('sable cache prune' removes them)"
+        }
+
+        return rows
     }
 
     static fn prune(_ days: Int) -> Int {

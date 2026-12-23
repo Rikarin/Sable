@@ -1,0 +1,187 @@
+//@ env: SABLE_VERIFY_PASSES=1
+//@ check: clean
+// A generic requirement called through an existential, 'p.handle(request,
+// next: …)' of an 'any P', tests for the few types the program puts in one
+// and calls the witness of each for the type arguments the call gives (the
+// pass 'guess-witnesses', #865): through the witness table it is one
+// function for every type, its values opaque and a closure given it wrapped.
+//
+// guesses-sil, what each function is held to:
+// - M.plain: 'class_is:any$box$of$M.Twice' and '…M.Once' tested, no witness
+//   called there through the table and nothing opaque; what neither is goes
+//   through the table still;
+// - M.nexted: the same with a closure, which on the guessed paths is called
+//   unwrapped, and wrapped ('$reabstract$') only where the table is used;
+// - M.crowded: three types conform to M.Crowd, so none is guessed at;
+// - M.given: the requirement takes a struct that holds a closure of its type
+//   parameter, converted for the table's function, so none is guessed at;
+// - M.single: M.Unboxed conforms to M.Lone too, but nothing puts one in an
+//   existential: it is not tested for.
+
+//=== guesses
+//@ run: interpret -O2
+//@ agree: interpret
+module M
+
+import Sable.Concurrency
+
+protocol Step: Sendable {
+    fn plain<R>(_ r: R) -> R
+    fn next<R>(_ r: R, _ next: () throws -> R) throws -> R
+    async fn waits<R>(_ r: R, _ next: async () throws -> R) throws -> R
+    fn after<R>(_ r: R, _ next: () -> R, _ by: Int) -> R
+}
+
+struct Refused: Error {
+    let by: String
+}
+
+struct Once: Step {
+    let name: String
+
+    fn plain<R>(_ r: R) -> R { return r }
+    fn next<R>(_ r: R, _ next: () throws -> R) throws -> R { return try next() }
+    async fn waits<R>(_ r: R, _ next: async () throws -> R) throws -> R { return try await next() }
+    fn after<R>(_ r: R, _ next: () -> R, _ by: Int) -> R { return by > 0 ? next() : r }
+}
+
+// Calls it twice, and gives what it was given where that throws.
+@immutable
+final class Twice: Step {
+    let name: String
+
+    init(_ name: String) { self.name = name }
+
+    fn plain<R>(_ r: R) -> R { return r }
+
+    fn next<R>(_ r: R, _ next: () throws -> R) throws -> R {
+        do {
+            _ = try next()
+            return try next()
+        } catch {
+            return r
+        }
+    }
+
+    async fn waits<R>(_ r: R, _ next: async () throws -> R) throws -> R {
+        _ = try await next()
+        return try await next()
+    }
+
+    fn after<R>(_ r: R, _ next: () -> R, _ by: Int) -> R { return by > 0 ? next() : next() }
+}
+
+final class Holder {
+    var next: () -> String
+
+    init(_ next: @escaping () -> String) { self.next = next }
+
+    @inline(never)
+    fn change(_ to: String) -> Int {
+        next = { "\(to), changed" }
+        return 1
+    }
+}
+
+@inline(never)
+fn plain(_ step: any Step, _ text: String) -> String { return step.plain(text) }
+
+@inline(never)
+fn nexted(_ step: any Step, _ text: String, _ fails: Bool) throws -> String {
+    var calls = 0
+    let made = try step.next(text, {
+        calls += 1
+        if fails {
+            throw Refused { by: text }
+        }
+
+        return "\(text)\(calls)"
+    })
+
+    return "\(made) after \(calls)"
+}
+
+@inline(never)
+async fn waited(_ step: any Step, _ many: Int[]) throws -> Int[] {
+    var calls = 0
+    return try await step.waits(many, {
+        calls += 1
+        var made = many
+        made.append(calls)
+        return made
+    })
+}
+
+protocol Crowd {
+    fn same<R>(_ r: R) -> R
+}
+
+struct A: Crowd { fn same<R>(_ r: R) -> R { return r } }
+
+struct B: Crowd { fn same<R>(_ r: R) -> R { return r } }
+
+struct C: Crowd { fn same<R>(_ r: R) -> R { return r } }
+
+@inline(never)
+fn crowded(_ one: any Crowd) -> Int { return one.same(5) }
+
+protocol Lone {
+    fn same<R>(_ r: R) -> R
+}
+
+struct Boxed: Lone { fn same<R>(_ r: R) -> R { return r } }
+
+struct Unboxed: Lone { fn same<R>(_ r: R) -> R { return r } }
+
+// The closure is read before 'change' gives the holder another.
+@inline(never)
+fn replaced(_ step: any Step, _ holder: Holder) -> String {
+    return step.after("none", holder.next, holder.change("a text long enough for the heap"))
+}
+
+struct Later<T> {
+    let run: () -> T
+}
+
+protocol Runner {
+    fn run<T>(_ later: Later<T>) -> T
+}
+
+struct Runs: Runner { fn run<T>(_ later: Later<T>) -> T { return later.run() } }
+
+@inline(never)
+fn given(_ runner: any Runner, _ n: Int) -> Int {
+    return runner.run(Later { run: { n * 2 } })
+}
+
+@inline(never)
+fn single(_ one: any Lone) -> Int { return one.same(6) }
+
+fn main() {
+    let steps: (any Step)[] = [Once { name: "once" }, Twice("twice")]
+    for step in steps {
+        print(plain(step, "a text long enough for the heap"))
+        print(try! nexted(step, "text", false))
+        do {
+            print(try nexted(step, "text", true))
+        } catch let refused as Refused {
+            print("refused by \(refused.by)")
+        } catch {
+            print("something else")
+        }
+
+        let first = step.plain("a first text for the heap")
+        let holder = Holder({ first })
+        print("\(replaced(step, holder)); \(replaced(step, holder))")
+        print(try! Thread.blockOn { try await waited(step, [7, 8]) })
+    }
+
+    print(crowded(A()) + crowded(B()) + crowded(C()))
+    print(given(Runs(), 21))
+    print(single(Boxed()) + Unboxed().same(1))
+}
+
+//=== guesses-sil
+//@ source: guesses
+//@ run: dump sil -O2
+//@ view: sil sil:M.plain sil:M.nexted sil:M.crowded sil:M.given sil:M.single

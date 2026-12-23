@@ -49,16 +49,32 @@ public final class Mediator {
     /// The response of the request's handler, through the pipeline's
     /// behaviours. With no handler registered it is MediatorError.NoHandler.
     public async fn send<R: Request>(_ request: R) throws -> R.Response {
+        let scope = self.scope
         guard let handling = try scope.find(RequestHandling<R>.self) else {
             throw MediatorError.NoHandler(request: R.self)
         }
 
-        let behaviors = try scope.resolveAll((any PipelineBehavior).self)
-        if behaviors.isEmpty {
+        let registered = try scope.registrations((any PipelineBehavior).self)
+        if registered.isEmpty {
             return try await handling.call(scope, request)
         }
 
+        if registered.count == 1 {
+            return try await Mediator.through(try scope.give((any PipelineBehavior).self, registered[0]), handling, scope, request)
+        }
+
+        var behaviors: (any PipelineBehavior)[] = []
+        behaviors.reserveCapacity(registered.count)
+        for each in registered {
+            behaviors.append(try scope.give((any PipelineBehavior).self, each))
+        }
+
         return try await Mediator.through(behaviors, handling, scope, request)
+    }
+
+    // The request, given to the one behaviour there is and then to its handler.
+    static async fn through<R: Request>(_ behavior: any PipelineBehavior, _ handling: RequestHandling<R>, _ scope: ServiceScope, _ request: R) throws -> R.Response {
+        return try await behavior.handle(request, next: { try await handling.call(scope, request) })
     }
 
     // The request, given to the behaviours and then to its handler: apart
@@ -82,17 +98,18 @@ public final class Mediator {
     /// Tells every handler of the notification, as `publishing` says. With
     /// none registered it does nothing.
     public async fn publish<N: Notification>(_ notification: N) throws {
-        let handlings = try scope.resolveAll(NotificationHandling<N>.self)
+        let scope = self.scope
+        let handlings = try scope.registrations(NotificationHandling<N>.self)
         match publishing {
             case .Sequential => {
                 for handling in handlings {
-                    try await handling.call(scope, notification)
+                    try await scope.give(NotificationHandling<N>.self, handling).call(scope, notification)
                 }
             }
             case .Concurrent => {
                 var handlers: BoundHandler<N>[] = []
                 for handling in handlings {
-                    handlers.append(try handling.bind(scope))
+                    handlers.append(try scope.give(NotificationHandling<N>.self, handling).bind(scope))
                 }
 
                 try await Mediator.all(handlers, notification)

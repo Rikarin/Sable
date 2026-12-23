@@ -701,12 +701,7 @@ final class Specialiser {
                 }
 
                 if !natural.isEmpty {
-                    var naturals: String[] = []
-                    for (i, type) in natural {
-                        naturals.append("\(i)=\(type.description)")
-                    }
-
-                    if let direct = copyFor(plan.changed(key: "\(plan.key)|\(naturals.joined(separator: ","))", natural: natural), hot: hot),
+                    if let direct = copyFor(plan.changed(key: Specialiser.naturalKey(plan, natural), natural: natural), hot: hot),
                         callCopy(function, call, plan.changed(key: plan.key, natural: natural), direct) {
                         for closure in reabstracted {
                             Specialiser.dropReabstraction(function, closure)
@@ -1068,6 +1063,18 @@ final class Specialiser {
         if !gone.isEmpty {
             Specialiser.removeEach(function, gone)
         }
+    }
+
+    /// The key of the copy a plan makes that takes these closures, by index, as they were made.
+    static fn naturalKey(_ plan: SpecialiserPlan, _ natural: Dictionary<Int, ThickFunctionType>) -> String {
+        var naturals: String[] = []
+        for i in 0..<plan.roles.count {
+            if let type = natural[i] {
+                naturals.append("\(i)=\(type.description)")
+            }
+        }
+
+        return "\(plan.key)|\(naturals.joined(separator: ","))"
     }
 
     /// The closure arguments of a call that the caller reabstracted to the
@@ -2343,8 +2350,18 @@ final class SpecialisedCopy {
     fn copyCall(_ call: SilInstruction) throws(SpecialiseRefused) {
         let callee = try raw(call.operands[0])
         var arguments: SilValue[] = []
+
+        // The closures this copy takes as its caller made them that it
+        // passes on, as a witness does all it is given: the copy it calls
+        // takes them so too.
+        var natural: Dictionary<Int, ThickFunctionType> = [:]
         for i in 1..<call.operands.count {
-            arguments.append(try value(call.operands[i]))
+            if callee is SpecialisedGenericReference, let given = try raw(call.operands[i]) as? SpecialisedNaturalClosure {
+                natural[i - 1] = given.closure.type as! ThickFunctionType
+                arguments.append(given.closure)
+            } else {
+                arguments.append(try value(call.operands[i]))
+            }
         }
 
         if let natural = callee as? SpecialisedNaturalClosure {
@@ -2391,7 +2408,7 @@ final class SpecialisedCopy {
             return
         }
 
-        let (copy, passed, outAddress) = try copyOf(genericReference.function, arguments, call is TryApplyInst)
+        let (copy, passed, outAddress) = try copyOf(genericReference.function, arguments, call is TryApplyInst, natural)
         let reference = try emit(FunctionRefInst(copy.name, copy.type), call)
         if let tryApply = call as? TryApplyInst {
             if (try substitute(tryApply.resultType)) != copy.type.result {
@@ -2460,11 +2477,14 @@ final class SpecialisedCopy {
 
     /// The copy a call of a generic function or a witness, with types now
     /// known, calls instead; what it is passed of the arguments, and where
-    /// the call was to write a result the copy returns.
-    fn copyOf(_ name: String, _ arguments: SilValue[], _ throwing: Bool) throws(SpecialiseRefused) -> (SilFunction, SilValue[], SilValue?) {
-        guard let function = silModule.find(name), let calleePlan = specialiser.planCall(function, arguments) else {
+    /// the call was to write a result the copy returns. 'natural' are the
+    /// arguments, by index, that are closures as they were made.
+    fn copyOf(_ name: String, _ arguments: SilValue[], _ throwing: Bool, _ natural: Dictionary<Int, ThickFunctionType> = [:]) throws(SpecialiseRefused) -> (SilFunction, SilValue[], SilValue?) {
+        guard let function = silModule.find(name), let known = specialiser.planCall(function, arguments) else {
             throw SpecialiseRefused("a call of \(name) whose types are not known")
         }
+
+        let calleePlan = natural.isEmpty ? known : known.changed(key: Specialiser.naturalKey(known, natural), natural: natural)
 
         if throwing && calleePlan.has(.Out) {
             throw SpecialiseRefused("a throwing call of \(name) with an indirect result")

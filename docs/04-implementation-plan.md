@@ -1814,8 +1814,14 @@ loop versioning, simplification again (#179, #228).
   subclass, tests for each class and calls it directly, the vtable left for
   the rest (`SpeculativeDevirtualise`); the test is `class_is`, which for a
   class nothing inherits from is one comparison of the object's metadata,
-  and the call is then inlined. A protocol requirement on a generic is
-  already direct (generics are specialised). A call through an
+  and the call is then inlined. So is a generic requirement called through an
+  existential, `behavior.handle(request, next: next)` (`GuessWitnesses`,
+  #865), before generics are specialised: through the table it is one
+  function for every type, its values opaque and a closure given it wrapped;
+  each guess calls the witness for the type arguments the call gives, with
+  the closure as it was, and the test is `class_is` of the existential's box,
+  for the one or two types the program puts in one. A protocol requirement on
+  a generic is already direct (generics are specialised). A call through an
   existential made in the function (#179) calls the witness directly: the
   closure the existential holds has no context, so it is found through the
   struct and the slot it was put in, and its code called with

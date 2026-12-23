@@ -858,7 +858,11 @@ the churn** — is the idiom the language is designed to make natural.
   `Sendable`, which falls directly out of root inference (`region` is not a
   `heap` root).
 - `actor` types get a serial executor and `await`-mediated access, Swift-style.
-  Data races on actor state are a compile error, not a runtime hazard.
+  Data races on actor state are a compile error, not a runtime hazard. An
+  `init` has the actor to itself until it gives `self` away, and does not
+  touch its state after (S3206).
+- A `Mutex` makes any value shareable, by being the only way to it: it is
+  given one that is Sendable, or that nobody else holds (S3207).
 - A global or a static property is shared by every task, so it is a `let` of a
   Sendable type, isolated to `@MainActor`, or `unsafe`, whose uses vouch that
   no two tasks change it at once (S3211, spec/SYNTAX.md §3).

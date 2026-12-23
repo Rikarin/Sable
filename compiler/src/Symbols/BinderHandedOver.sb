@@ -1,0 +1,301 @@
+module Compiler.Symbols
+
+// What is given to a type every task may share whatever it holds, as a
+// 'Mutex' is (docs/02 §2.7): the lock keeps two tasks from the value only
+// where nobody has it but the lock (#1687). A value that is not Sendable is
+// one nobody else has where it is made in the call, of nothing another holds,
+// or moved out of a local that alone holds it.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Whether a value is its expression's alone: no other code can reach what it
+/// refers to once it is given. A global holds only what is Sendable (S3211),
+/// so what a function gives refers to nothing but what it was given.
+struct SoleHolder {
+    let context: TypeEquivalence?
+
+    /// The body the value is given in, where a local's other uses are.
+    let body: BoundNode
+
+    /// The locals being looked into: one whose value is made of another's
+    /// that is made of it holds nothing more.
+    var looking = Set<LocalSymbol>()
+
+    init(_ context: TypeEquivalence?, _ body: BoundNode) {
+        self.context = context
+        self.body = body
+    }
+
+    fn isSendable(_ type: TypeSymbol) -> Bool {
+        var walked = HeldTypes(in: context)
+        return type.isError || Sendability.why(type, &walked) == none
+    }
+
+    mutating fn isSole(_ value: BoundExpression) -> Bool {
+        if isSendable(value.type) || ScopeChecker.inUnsafe(value.syntax) {
+            return true
+        }
+
+        if let closure = value as? BoundClosure {
+            return closure.captures.allSatisfy({ $0.initializer == none || self.isSole($0.initializer!) }) && !reachesOut(closure)
+        }
+
+        if let unary = value as? BoundUnaryOperator, unary.operatorKind == .Move {
+            guard let moved = unary.operand as? BoundLocalAccess else {
+                return isSole(unary.operand)
+            }
+
+            return holdsAlone(moved.local, except: moved)
+        }
+
+        if value is BoundLocalAccess || value is BoundParameterAccess || value is BoundSelfAccess || value is BoundSuperAccess {
+            return false
+        }
+
+        // A named function carries nothing; a method, what it is called on;
+        // a local one, what it captures.
+        if let reference = value as? BoundFunctionReference {
+            return !Binder.isLocalFunction(reference.function) && (reference.receiver.map { self.isSole($0) } ?? !SoleHolder.hasSelf(reference.function))
+        }
+
+        if let access = value as? BoundFieldAccess, access.receiver == none {
+            return false
+        }
+
+        // What a call gives may be any of what it is given: self too, where
+        // it is left out.
+        if let call = value as? BoundCall, Binder.isLocalFunction(call.function) || call.receiver == none && SoleHolder.hasSelf(call.function) {
+            return false
+        }
+
+        for child in value.children {
+            guard let part = child as? BoundExpression else {
+                return false
+            }
+
+            if !(part is BoundTypeExpression) && !isSole(part) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn hasSelf(_ function: FunctionSymbol) -> Bool {
+        return !function.isStatic && function.functionKind != .Initializer && !(function.containingSymbol is ModuleSymbol)
+    }
+
+    /// Whether a closure's body names something of the code around it that
+    /// is not Sendable, or a 'var' it shares.
+    mutating fn reachesOut(_ closure: BoundClosure) -> Bool {
+        var inner = Set<Symbol>()
+        inner.insert(closure.symbol)
+        for capture in closure.captures {
+            inner.insert(capture.symbol)
+        }
+
+        var pending: BoundNode[] = [closure.body]
+        var nodes: BoundNode[] = []
+        while let node = pending.popLast() {
+            nodes.append(node)
+            if let nested = node as? BoundClosure {
+                inner.insert(nested.symbol)
+            } else if let local = node as? BoundLocalFunction {
+                inner.insert(local.symbol)
+            }
+
+            pending.append(contentsOf: node.children)
+        }
+
+        for node in nodes {
+            var named: Symbol? = none
+            var isShared = false
+            var type: TypeSymbol? = none
+            if let access = node as? BoundLocalAccess {
+                named = access.local
+                isShared = access.local.isMutable
+                type = access.local.isSendable ? none : access.local.type
+            } else if let access = node as? BoundParameterAccess {
+                named = access.parameter
+                isShared = access.parameter.modifier == .InOut
+                type = access.parameter.isSendable ? none : access.parameter.type
+            } else if let access = node as? BoundSelfAccess {
+                if access.isMutable && !access.type.isReferenceType || !isSendable(access.type) {
+                    return true
+                }
+            } else if let called = (node as? BoundCall)?.function ?? (node as? BoundFunctionReference)?.function, Binder.isLocalFunction(called), !inner.contains(called) {
+                return true
+            }
+
+            guard let symbol = named, !inner.contains(symbol), let owner = symbol.containingSymbol, !inner.contains(owner) else {
+                continue
+            }
+
+            if isShared || (type.map({ !self.isSendable($0) }) ?? false) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a local alone holds its value: it was given one nobody else
+    /// has, and no other use of it hands that on.
+    mutating fn holdsAlone(_ local: LocalSymbol, except moved: BoundLocalAccess) -> Bool {
+        if !looking.insert(local) {
+            return true
+        }
+
+        // Each node on the way down, the one looked at last.
+        var path: BoundNode[] = []
+        var alone = true
+        var declared = false
+
+        fn visit(_ node: BoundNode, _ holder: inout SoleHolder) {
+            if !alone {
+                return
+            }
+
+            if let declaration = node as? BoundLocalDeclaration, declaration.local === local {
+                declared = true
+                alone = declaration.initializer.map { holder.isSole($0) } ?? true
+            } else if let access = node as? BoundLocalAccess, access.local === local, access !== moved {
+                alone = !path.contains(where: { $0 is BoundClosure || $0 is BoundLocalFunction }) && holder.keepsIn(access, path)
+            }
+
+            path.append(node)
+            for child in node.children {
+                visit(child, &holder)
+            }
+
+            path.popLast()
+        }
+
+        visit(body, &self)
+        return alone && declared
+    }
+
+    /// Whether what is done with a value where it is named hands it to
+    /// nobody: 'path' is the nodes around it.
+    mutating fn keepsIn(_ access: BoundLocalAccess, _ path: BoundNode[]) -> Bool {
+        var used: BoundExpression = access
+        for around in path.reversed() {
+            if around is BoundExpressionStatement || around is BoundDiscard {
+                return true
+            }
+
+            if let assignment = around as? BoundAssignment {
+                if assignment.target === used && !isSole(assignment.value) {
+                    return false
+                }
+
+                return assignment.target === used || isSendable(used.type)
+            }
+
+            guard let expression = around as? BoundExpression else {
+                return isSendable(used.type)
+            }
+
+            // What a call is given beside it could keep it.
+            if let call = expression as? BoundCall {
+                if Binder.isLocalFunction(call.function) || call.receiver == none && SoleHolder.hasSelf(call.function) {
+                    return false
+                }
+
+                if let receiver = call.receiver, receiver !== used, !(receiver is BoundTypeExpression), !isSole(receiver) {
+                    return false
+                }
+
+                for argument in call.arguments where argument !== used {
+                    if !isSole(argument) {
+                        return false
+                    }
+                }
+            } else if !(expression is BoundFieldAccess || expression is BoundIndexAccess || expression is BoundConversion || expression is BoundTupleElementAccess || expression is BoundTry
+                || expression is BoundUnaryOperator || expression is BoundInterpolationHole || expression is BoundInterpolatedString || expression is BoundBinaryOperator) {
+                return false
+            }
+
+            used = expression
+            if isSendable(used.type) {
+                return true
+            }
+        }
+
+        return isSendable(used.type)
+    }
+}
+
+extension Binder {
+    /// What the initialiser of a type that is Sendable whatever it holds is
+    /// given to hold, where that is not Sendable itself: its parameters of
+    /// the type's own type parameters. A closure is what its parameter says.
+    static fn handedOver(_ function: FunctionSymbol, _ made: TypeSymbol) -> Int[] {
+        guard function.functionKind == .Initializer, let type = made as? NamedTypeSymbol, type.typeKind == .Class, type.isConstructed, Sendability.has(type.originalDefinition, "immutable") else {
+            return []
+        }
+
+        var found: Int[] = []
+        for i in 0..<function.parameters.count {
+            let parameter = function.parameters[i]
+            let held = (parameter.type as? OptionalTypeSymbol)?.underlyingType ?? parameter.type
+            if !parameter.isSendable, !(held is FunctionTypeSymbol), type.originalDefinition.typeParameters.contains(where: { TypeSubstitution.mentions(held, $0) }) {
+                found.append(i)
+            }
+        }
+
+        return found
+    }
+
+    /// Notes a call to look at once its body is bound (checkHandedOver).
+    fn noteHandedOver(_ call: BoundCall) {
+        if !diagnosticBag.isSuppressed, call.function.functionKind == .Initializer, !Binder.handedOver(call.function, call.type).isEmpty {
+            handedOver[call.syntax] = call
+        }
+    }
+
+    /// The calls of a body that make what every task may share, given what
+    /// is not Sendable: each value must be one nobody else holds (S3207).
+    fn checkHandedOver(_ body: BoundNode) {
+        let calls = handedOver
+        handedOver = [:]
+        for (_, call) in calls {
+            if !isSharedByAll(call.type) {
+                continue
+            }
+
+            for i in Binder.handedOver(call.function, call.type) where i < call.arguments.count {
+                let given = call.arguments[i]
+                var holder = SoleHolder(conversions.equivalence, body)
+                if holder.isSole(given) {
+                    continue
+                }
+
+                var walked = HeldTypes(in: conversions.equivalence)
+                let reason = Sendability.why(given.type, &walked) ?? ""
+                let written = given.syntax.text.trimmed()
+                let kind = (call.type as? NamedTypeSymbol)?.name ?? ""
+                var advice = "make it here, as in '\(kind)(...)' of a new value"
+                if (given as? BoundLocalAccess)?.local.isSelf == false {
+                    advice = "move it, '\(kind)(move \(written))', out of a local that alone holds it"
+                } else if given is BoundUnaryOperator {
+                    advice = "move it out of a local that alone holds it: this one was given to other code, or was made of what other code holds"
+                }
+
+                error(
+                    .ERR_NotSendable,
+                    given.syntax.span,
+                    "every task that has the '\(kind)' reaches what it holds, and the code here may keep this value too, so it must be Sendable, and '\(given.type.toDisplayString())' is not: \(reason); \(advice)"
+                )
+            }
+        }
+    }
+
+    /// Whether a type is Sendable though what it is of is not.
+    fn isSharedByAll(_ type: TypeSymbol) -> Bool {
+        var walked = HeldTypes(in: conversions.equivalence)
+        return Sendability.why(type, &walked) == none
+    }
+}

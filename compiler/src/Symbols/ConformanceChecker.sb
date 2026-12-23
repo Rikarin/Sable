@@ -730,7 +730,25 @@ public struct ConformanceChecker {
                 "the member it overrides",
                 diagnostics
             )
+            ConformanceChecker.reportIsolatedOverride(type, function, overridden, diagnostics)
         }
+    }
+
+    /// The main actor's member that overrides one that is not: a call
+    /// through the base class runs it on any thread (#1687).
+    static fn reportIsolatedOverride(_ type: NamedTypeSymbol, _ member: Symbol, _ overridden: Symbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if !Binder.onMainActor(member) || Binder.onMainActor(overridden) {
+            return
+        }
+
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_IsolatedWitness,
+            member,
+            "'\(type.name).\(member.name)' is isolated to the main actor, so it cannot override '\(ConformanceChecker.ownerName(overridden)).\(overridden.name)', which is not: "
+            + "a call through '\(ConformanceChecker.ownerName(overridden))' may run on any thread; declare it 'nonisolated', reaching only what is, or make '\(ConformanceChecker.ownerName(overridden))' '@MainActor'",
+            overridden.declaredHere("the member it overrides")
+        )
     }
 
     /// Whether a member of a class may take a slot in its vtable for where
@@ -1032,6 +1050,8 @@ public struct ConformanceChecker {
                 + "which can be written, but cannot be"
             )
         }
+
+        ConformanceChecker.reportIsolatedOverride(type, property, overridden, diagnostics)
     }
 
     /// The nearest base-class property of this name, if any, and the base's
@@ -1828,7 +1848,7 @@ public struct ConformanceChecker {
             if requirement.isAsync {
                 ConformanceChecker.reportUnsendableWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
             } else {
-                ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
+                ConformanceChecker.reportIsolatedWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
             }
 
             return
@@ -1963,8 +1983,8 @@ public struct ConformanceChecker {
             return
         }
 
-        if !candidate.isStatic && (candidate.isMutable || candidate.isComputed) {
-            ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
+        if candidate.isMutable || candidate.isComputed {
+            ConformanceChecker.reportIsolatedWitness(type, proto, requirement, candidate, diagnostics, requiredHere)
         }
     }
 
@@ -2117,19 +2137,23 @@ public struct ConformanceChecker {
     /// into the actor without waiting its turn. Swift's rule. An async
     /// requirement is met — its caller waits, and the witness hops into the
     /// actor first (SilGen's Crossing, as any call from outside the actor) —
-    /// so this is asked of synchronous ones and of properties.
+    /// so this is asked of synchronous ones and of properties. The same of
+    /// what is '@MainActor', its static members and its initialisers among
+    /// it, but where the requirement is too, whose callers are there (#1687).
     static fn reportIsolatedWitness(
         _ type: NamedTypeSymbol,
         _ proto: NamedTypeSymbol,
+        _ requirement: Symbol,
         _ witness: Symbol,
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
         _ requiredHere: () -> DiagnosticLocation?
     ) {
-        if type.typeKind != .Actor || ConformanceChecker.declaredNonisolated(witness) {
+        let isMain = Binder.onMainActor(witness)
+        if type.typeKind != .Actor && !isMain || isMain && (requirement.isOnMainActor || witness.isSynthesized) || ConformanceChecker.declaredNonisolated(witness) {
             return
         }
 
-        if let function = witness as? FunctionSymbol, function.isStatic || function.functionKind == .Initializer {
+        if !isMain, !Binder.isIsolable(witness) || (witness as? FunctionSymbol)?.functionKind == .Initializer {
             return
         }
 
@@ -2141,7 +2165,10 @@ public struct ConformanceChecker {
             diagnostics,
             .ERR_IsolatedWitness,
             witness,
-            "'\(type.name).\(witness.name)' is isolated to the actor, so it cannot meet '\(proto.name)''s requirement: "
+            isMain
+            ? "'\(type.name).\(witness.name)' is isolated to the main actor, so it cannot meet '\(proto.name)''s requirement: code reaching it through the protocol may run on any thread; "
+            + "declare it 'nonisolated', reaching only what is, or make '\(proto.name)' '@MainActor', or its requirement 'async'"
+            : "'\(type.name).\(witness.name)' is isolated to the actor, so it cannot meet '\(proto.name)''s requirement: "
             + "code reaching it through the protocol would not wait for the actor; declare it 'nonisolated', reaching only what is",
             requiredHere()
         )

@@ -3171,8 +3171,25 @@ awaited as the scope ends.
   spawned on a `Thread.scope`'s scope may name a `var` of the function around
   it, if it is that thread's alone for the length of the scope. An `inout`
   parameter, and `self` in a `mutating` member, are a `var` too.
+- What a `Mutex` is given, every task that has it reaches, so nobody else may
+  have it: `Mutex(value)`, and the `init` of any `@immutable` class that takes
+  a value of its own type parameter, takes one that is Sendable, one made
+  there (`Mutex(Counter())`, `Mutex(Log(name))`), of nothing that others
+  hold, or one moved out of a local that alone holds it, `Mutex(move book)`
+  (S3207).
+- An actor's `init` runs without a turn, as nobody else has the actor yet.
+  Once `self` has been given to other code — a task's closure, a local, an
+  argument, a method that may do so — it reaches the actor's `var`s and its
+  isolated methods no more (S3206), as in Swift: do that before, or in a
+  method that the maker calls with `await`.
 - `@MainActor` pins a declaration to the main executor: the main thread,
-  which runs the program's entry.
+  which runs the program's entry. A class that derives from a `@MainActor`
+  one is it too; what overrides, or meets a synchronous requirement of, what
+  is not isolated must be `nonisolated` (S3237), as a caller through the base
+  class or the protocol may be on any thread. A `deinit` runs on the thread
+  that lets go last: it may use the object's own stored state, whose other
+  owners are gone, where that is Sendable (S3207), and nothing else of the
+  main actor's.
 - `for await x in stream { }` iterates an `AsyncSequence`; `for try await`
   one whose Failure is not Never.
 

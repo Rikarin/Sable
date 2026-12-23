@@ -222,7 +222,13 @@ extension Binder {
                 return .Anywhere
             }
 
-            if here.hasAttribute("MainActor") {
+            // The last to let go of an object may be any thread: its 'deinit'
+            // runs there.
+            if let function = here as? FunctionSymbol, function.functionKind == .Deinitializer, function.isOnMainActor {
+                return .Anywhere
+            }
+
+            if here.saysMainActor {
                 return .Main
             }
 
@@ -363,6 +369,22 @@ extension Binder {
             return
         }
 
+        // Its own stored state a 'deinit' has alone, as nobody else has the
+        // object any more; what that refers to, others may.
+        if !field.isStatic, !field.isComputed, Binder.isSelf(receiver), isInDeinit {
+            var walked = HeldTypes(in: conversions.equivalence)
+            if let reason = Sendability.why(type, &walked) {
+                error(
+                    .ERR_NotSendable,
+                    syntax.span,
+                    "a 'deinit' runs on whichever thread lets go of the object last, not on the main actor, and others may have what '\(field.name)' refers to, "
+                    + "so it must be Sendable here, and '\(type.toDisplayString())' is not: \(reason); let go of it in a method that the main actor calls before"
+                )
+            }
+
+            return
+        }
+
         if isPlaceBeingWritten(syntax) && !isReadOnTheWay(syntax, type) {
             reportIsolatedWrite(field, syntax)
             return
@@ -373,6 +395,22 @@ extension Binder {
         }
 
         checkSendable(type, syntax.span, "'\(field.name)'", field)
+    }
+
+    /// Whether the code being bound is a 'deinit''s, or in a closure of one.
+    var isInDeinit: Bool {
+        get {
+            var at: Symbol? = containingSymbol
+            while let function = at as? FunctionSymbol {
+                if function.functionKind == .Deinitializer {
+                    return true
+                }
+
+                at = function.containingSymbol
+            }
+
+            return false
+        }
     }
 
     /// Records that reaching a member of an actor from here waits for its

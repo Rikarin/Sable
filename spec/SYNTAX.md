@@ -806,7 +806,10 @@ enum cases.
   that throws part way through made nothing: the fields it had set are
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
-- `@noncopy struct` makes the type move-only and may declare `deinit`.
+- `@noncopy struct` makes the type move-only and may declare `deinit`. The
+  value is the `deinit`'s own until it ends: it may set the struct's fields,
+  call `mutating` methods of them and of the struct, and lend them `inout`.
+  What it leaves in them is destroyed after it.
 - A stored property's closure may be `@Sendable`, as a parameter's may
   (§19): what is stored in it, by an initialiser, an assignment or its
   initial value, is checked as an argument to such a parameter is, so the

@@ -872,7 +872,12 @@ the churn** — is the idiom the language is designed to make natural.
   `init` has the actor to itself until it gives `self` away, and does not
   touch its state after (S3206).
 - A `Mutex` makes any value shareable, by being the only way to it: it is
-  given one that is Sendable, or that nobody else holds (S3207).
+  given one that is Sendable, or that nobody else holds, and nothing that is
+  not Sendable leaves it by what `withLock`'s closure gives or stores (S3207).
+- An `RwLock`, a `OnceCell`, a `Lazy` and an `AtomicReference` give one value
+  to many tasks at once, so tasks may share one only of a Sendable value. They
+  say so by a field of `Holds<Value>`, Sable.Core's `PhantomData`, as an address
+  says nothing of what is there.
 - A global or a static property is shared by every task, so it is a `let` of a
   Sendable type, isolated to `@MainActor`, or `unsafe`, whose uses vouch that
   no two tasks change it at once (S3211, spec/SYNTAX.md §3).

@@ -277,6 +277,14 @@ struct SourceGenerators {
     static let compiled: Mutex<Dictionary<String, OnceCell<CompiledGenerators>>> = Mutex([:])
     static let runs: Mutex<Dictionary<String, RunOutput>> = Mutex([:])
 
+    /// The output of a run, if it is known: whole once it is kept, and only
+    /// read from then on, by any thread.
+    static fn knownRun(_ key: String) -> RunOutput? {
+        return unsafe {
+            SourceGenerators.runs.withLock({ $0[key] })
+        }
+    }
+
     /// How many times a generator program has been run, for tests of the cache.
     static let executions: Atomic<Int> = Atomic(0)
 
@@ -326,7 +334,7 @@ struct SourceGenerators {
             if keep && SourceGenerators.allKept(group) {
                 // Each run given the same before, by this compiler: nothing to compile or run.
                 for request in group {
-                    outputs.append(SourceGenerators.runs.withLock({ $0[request.key] }))
+                    outputs.append(SourceGenerators.knownRun(request.key))
                 }
             } else {
                 let compiling = BuildTimings.start(input.timings)
@@ -403,7 +411,7 @@ struct SourceGenerators {
     static fn allKept(_ group: GeneratorRun[]) -> Bool {
         var all = true
         for request in group {
-            if SourceGenerators.runs.withLock({ $0[request.key] }) != none {
+            if SourceGenerators.knownRun(request.key) != none {
                 continue
             }
 
@@ -426,7 +434,10 @@ struct SourceGenerators {
 
             let output = RunOutput(messages, files, mappings: mappings)
             // Kept if no other thread kept one first (TryAdd).
-            _ = SourceGenerators.runs.withLock({ $0.insert(output, forKey: request.key) })
+            unsafe {
+                _ = SourceGenerators.runs.withLock({ $0.insert(output, forKey: request.key) })
+            }
+
             SourceGenerators.reused.add(1)
         }
 
@@ -603,9 +614,12 @@ struct SourceGenerators {
 
     /// The generator program, compiled once per text for the run.
     static fn compile(_ generatorSet: GeneratorSet) -> CompiledGenerators {
-        let cell = SourceGenerators.compiled.withLock({ compiled in
-            compiled.orInsertWith(generatorSet.key, { OnceCell() })
-        })
+        // The cell has a lock of its own, and the program it holds a gate.
+        let cell = unsafe {
+            SourceGenerators.compiled.withLock({ compiled in
+                compiled.orInsertWith(generatorSet.key, { OnceCell() })
+            })
+        }
 
         return cell.getOrInit({
             let made = SourceGenerators.compileUncached(generatorSet)
@@ -915,7 +929,7 @@ struct SourceGenerators {
         var outputs: RunOutput?[] = []
         var pending: Int[] = []
         for i in 0..<requests.count {
-            if let known = SourceGenerators.runs.withLock({ $0[requests[i].key] }) {
+            if let known = SourceGenerators.knownRun(requests[i].key) {
                 outputs.append(known)
             } else {
                 outputs.append(none)
@@ -954,7 +968,9 @@ struct SourceGenerators {
             for i in 0..<pending.count {
                 if let output = read[i] {
                     outputs[pending[i]] = output
-                    _ = SourceGenerators.runs.withLock({ $0.updateValue(output, forKey: requests[pending[i]].key) })
+                    unsafe {
+                        _ = SourceGenerators.runs.withLock({ $0.updateValue(output, forKey: requests[pending[i]].key) })
+                    }
                 }
             }
 

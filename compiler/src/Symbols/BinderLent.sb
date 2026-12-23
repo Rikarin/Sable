@@ -1,0 +1,675 @@
+module Compiler.Symbols
+
+// What a type every task may share lends to a closure, as 'Mutex.withLock'
+// does (docs/02 §2.7): only the closure may have it, and only while it runs
+// (#1708). So where what is lent is not Sendable, the closure gives out
+// nothing of it, stores none of it in what the code around has, and puts
+// nothing in it that the code around keeps, as Swift's 'inout sending'
+// parameter and 'sending' result have it.
+//
+// What may reach one another is one group: what the lock holds is one, what
+// the code around holds another, and each local starts as its own. A local
+// joins what it is made of, and a call joins all it is given, as it could
+// keep any of it in any other. The two groups must stay apart, whatever the
+// order things are done in.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Groups of locals that may reach one another, among what a lock holds and
+/// what the code around its closure does.
+struct LentGroups {
+    /// Places in 'parents': what is lent, and what the code around holds.
+    static let lent = 0
+    static let around = 1
+
+    var parents = [0, 1]
+    var places: Dictionary<Symbol, Int> = [:]
+
+    mutating fn place(_ symbol: Symbol) -> Int {
+        if let known = places[symbol] {
+            return known
+        }
+
+        let made = parents.count
+        parents.append(made)
+        places[symbol] = made
+        return made
+    }
+
+    fn find(_ place: Int) -> Int {
+        var at = place
+        while parents[at] != at {
+            at = parents[at]
+        }
+
+        return at
+    }
+
+    /// Whether they were joined: not where that would join what is lent
+    /// with what is around, which stay apart, for the next mistake.
+    mutating fn join(_ a: Int, _ b: Int) -> Bool {
+        let first = find(a)
+        let second = find(b)
+        if first == second {
+            return true
+        }
+
+        if first.max(other: second) == LentGroups.around {
+            return false
+        }
+
+        parents[first.max(other: second)] = first.min(other: second)
+        return true
+    }
+}
+
+/// Looks through one closure that is lent what a lock holds.
+struct LentChecker {
+    let context: TypeEquivalence?
+
+    /// Whether a value is its expression's alone, asked of what a capture
+    /// list moves in.
+    var holder: SoleHolder
+
+    /// The symbols declared in the closure: any other is of the code around.
+    var inner = Set<Symbol>()
+
+    /// The local functions declared in it, whose calls reach what they do.
+    var functions: Dictionary<FunctionSymbol, BoundLocalFunction> = [:]
+    var asking = Set<FunctionSymbol>()
+
+    var groups = LentGroups()
+
+    /// The local that took all the lock held out of it, if the closure
+    /// begins with one.
+    var taken: LocalSymbol? = none
+
+    /// The first mistake: where, and what is done there.
+    var found: (at: SyntaxNode, isResult: Bool, type: TypeSymbol)? = none
+
+    init(_ context: TypeEquivalence?, _ body: BoundNode) {
+        self.context = context
+        holder = SoleHolder(context, body)
+    }
+
+    mutating fn check(_ closure: BoundClosure) {
+        note(closure)
+        captured(closure)
+        check(closure.symbol, closure.body)
+    }
+
+    /// One given as a local function of the code around.
+    mutating fn check(local function: FunctionSymbol, _ body: BoundBlock) {
+        for parameter in function.parameters {
+            inner.insert(parameter)
+        }
+
+        noteWithin(body)
+        check(function, body)
+    }
+
+    mutating fn check(_ function: FunctionSymbol, _ body: BoundBlock) {
+        for parameter in function.parameters {
+            _ = groups.join(groups.place(parameter), LentGroups.lent)
+        }
+
+        taken = takenOut(function, body)
+        walk(body)
+        for value in LentChecker.returned(body) {
+            var into: Int[] = []
+            reached(value, &into)
+            if into.contains(where: { self.groups.find($0) == LentGroups.lent }) {
+                fail(value.syntax, value.type, isResult: true)
+            }
+        }
+    }
+
+    /// The local a body takes all that is lent into, putting something else
+    /// in its place, before it does anything more: 'let all = $0; $0 = []'.
+    /// The lock has none of that then, and the local is one of its own.
+    mutating fn takenOut(_ function: FunctionSymbol, _ body: BoundBlock) -> LocalSymbol? {
+        let lent = function.parameters.filter { !self.isSendable($0.type) }
+        guard lent.count == 1, body.statements.count > 1, let declaration = body.statements[0] as? BoundLocalDeclaration, let initial = declaration.initializer as? BoundParameterAccess,
+            initial.parameter === lent[0], let assignment = (body.statements[1] as? BoundExpressionStatement)?.expression as? BoundAssignment,
+            let target = assignment.target as? BoundParameterAccess, target.parameter === lent[0] else {
+            return none
+        }
+
+        var into: Int[] = []
+        reached(assignment.value, &into)
+        return into.contains(where: { self.groups.find($0) == LentGroups.lent }) ? none : declaration.local
+    }
+
+    mutating fn fail(_ at: SyntaxNode, _ type: TypeSymbol, isResult: Bool = false) {
+        if found == none {
+            found = (at: at, isResult: isResult, type: type)
+        }
+    }
+
+    // What is declared inside.
+
+    mutating fn note(_ closure: BoundClosure) {
+        inner.insert(closure.symbol)
+        for parameter in closure.symbol.parameters {
+            inner.insert(parameter)
+        }
+
+        for capture in closure.captures where capture.initializer != none {
+            inner.insert(capture.symbol)
+        }
+
+        noteWithin(closure.body)
+    }
+
+    mutating fn noteWithin(_ node: BoundNode) {
+        if let closure = node as? BoundClosure {
+            note(closure)
+            for capture in closure.captures {
+                if let initializer = capture.initializer {
+                    noteWithin(initializer)
+                }
+            }
+
+            return
+        }
+
+        if let declaration = node as? BoundLocalDeclaration {
+            inner.insert(declaration.local)
+        } else if let binding = node as? BoundBindingPattern {
+            inner.insert(binding.local)
+        } else if let binding = node as? BoundConditionBinding, let local = binding.local {
+            inner.insert(local)
+        } else if let loop = node as? BoundForEach, let element = loop.element {
+            inner.insert(element)
+        } else if let handled = node as? BoundTry, let local = handled.errorLocal {
+            inner.insert(local)
+        } else if let handled = node as? BoundDo {
+            for clause in handled.catches {
+                if let local = clause.errorLocal {
+                    inner.insert(local)
+                }
+            }
+        } else if let local = node as? BoundLocalFunction {
+            functions[local.symbol] = local
+            inner.insert(local.symbol)
+            for parameter in local.symbol.parameters {
+                inner.insert(parameter)
+            }
+        }
+
+        for child in node.children {
+            noteWithin(child)
+        }
+    }
+
+    // What a value may reach.
+
+    fn isSendable(_ type: TypeSymbol) -> Bool {
+        return holder.isSendable(type)
+    }
+
+    mutating fn place(of symbol: Symbol) -> Int {
+        return inner.contains(symbol) ? groups.place(symbol) : LentGroups.around
+    }
+
+    /// The groups a value reaches into: none for one that is Sendable, or
+    /// made of nothing that is not.
+    mutating fn reached(_ node: BoundNode, _ into: inout Int[]) {
+        if let value = node as? BoundExpression, isSendable(value.type) || ScopeChecker.inUnsafe(value.syntax) {
+            return
+        }
+
+        if let access = node as? BoundLocalAccess {
+            into.append(place(of: access.local))
+        } else if let access = node as? BoundParameterAccess {
+            into.append(place(of: access.parameter))
+        } else if node is BoundSelfAccess || node is BoundSuperAccess {
+            into.append(LentGroups.around)
+        } else if let access = node as? BoundFieldAccess {
+            if let receiver = access.receiver, !(receiver is BoundTypeExpression) {
+                reached(receiver, &into)
+            } else {
+                into.append(LentGroups.around)
+            }
+        } else if let closure = node as? BoundClosure {
+            // A capture list's own names are places of their own.
+            for capture in closure.captures where capture.initializer != none {
+                into.append(groups.place(capture.symbol))
+            }
+
+            named(in: closure.body, but: closure.symbol, &into)
+        } else if let reference = node as? BoundFunctionReference {
+            if let receiver = reference.receiver {
+                reached(receiver, &into)
+            } else {
+                called(reference.function, &into)
+            }
+        } else if let call = node as? BoundCall {
+            called(call.function, receiver: call.receiver, &into)
+            for i in 0..<call.arguments.count {
+                given(call.arguments[i], isKept(call.function, i, call.arguments.count), &into)
+            }
+        } else if let call = node as? BoundIndirectCall {
+            reached(call.callee, &into)
+            for argument in call.arguments {
+                given(argument, false, &into)
+            }
+        } else if let chosen = node as? BoundMatch {
+            for arm in chosen.arms {
+                reached(arm.body, &into)
+            }
+        } else {
+            for child in node.children {
+                reached(child, &into)
+            }
+        }
+    }
+
+    /// What a call reaches by what it calls: its receiver, or what a local
+    /// function captures.
+    mutating fn called(_ function: FunctionSymbol, receiver: BoundExpression? = none, _ into: inout Int[]) {
+        if let receiver = receiver {
+            if !(receiver is BoundTypeExpression) {
+                reached(receiver, &into)
+            }
+        } else if Binder.isLocalFunction(function) {
+            guard let local = functions[function], let body = local.body else {
+                into.append(LentGroups.around)
+                return
+            }
+
+            if asking.insert(function) {
+                named(in: body, but: function, &into)
+                asking.remove(function)
+            }
+        } else if SoleHolder.hasSelf(function), let type = Binder.initializedType(function), !isSendable(type) {
+            into.append(LentGroups.around)
+        }
+    }
+
+    /// What is given to a call: a closure it runs and does not keep gives it
+    /// what it returns, and no more.
+    mutating fn given(_ argument: BoundExpression, _ isKept: Bool, _ into: inout Int[]) {
+        guard !isKept, let closure = LentChecker.closure(argument) else {
+            reached(argument, &into)
+            return
+        }
+
+        for value in LentChecker.returned(closure.body) {
+            reached(value, &into)
+        }
+    }
+
+    fn isKept(_ function: FunctionSymbol, _ index: Int, _ count: Int) -> Bool {
+        return function.parameters.count != count || function.parameters[index].isEscaping || !(function.parameters[index].type is FunctionTypeSymbol)
+    }
+
+    /// What code names of what is around it that is not Sendable, or a 'var'
+    /// it shares.
+    mutating fn named(in body: BoundNode, but function: FunctionSymbol, _ into: inout Int[]) {
+        var pending = [body]
+        while let node = pending.popLast() {
+            if ScopeChecker.inUnsafe(node.syntax) {
+                continue
+            }
+
+            if let access = node as? BoundLocalAccess {
+                if !isSendable(access.local.type) && !access.local.isSendable || access.local.isMutable && !inner.contains(access.local) {
+                    into.append(place(of: access.local))
+                }
+            } else if let access = node as? BoundParameterAccess {
+                if !isSendable(access.parameter.type) && !access.parameter.isSendable || access.parameter.modifier == .InOut {
+                    into.append(place(of: access.parameter))
+                }
+            } else if let access = node as? BoundSelfAccess {
+                if !isSendable(access.type) || access.isMutable && !access.type.isReferenceType {
+                    into.append(LentGroups.around)
+                }
+            } else if let call = node as? BoundCall, call.receiver == none, call.function !== function {
+                called(call.function, &into)
+            } else if let reference = node as? BoundFunctionReference, reference.receiver == none, reference.function !== function {
+                called(reference.function, &into)
+            }
+
+            pending.append(contentsOf: node.children)
+        }
+    }
+
+    // What is done with them.
+
+    /// Joins all of the groups, which one thing done may join: a mistake
+    /// where that brings what is lent and what is around together.
+    mutating fn meet(_ reached: Int[], _ at: SyntaxNode, _ type: TypeSymbol) {
+        for i in 1..<reached.count.max(other: 1) {
+            if !groups.join(reached[0], reached[i]) {
+                fail(at, type)
+                return
+            }
+        }
+    }
+
+    mutating fn give(_ local: Symbol, _ type: TypeSymbol, _ value: BoundNode, _ at: SyntaxNode) {
+        if isSendable(type) || local === taken {
+            return
+        }
+
+        var into = [groups.place(local)]
+        reached(value, &into)
+        meet(into, at, type)
+    }
+
+    /// A capture list's names, of what each is given.
+    mutating fn captured(_ closure: BoundClosure) {
+        for capture in closure.captures {
+            if let initializer = capture.initializer, !holder.isSole(initializer) {
+                give(capture.symbol, initializer.type, initializer, capture.syntax)
+            }
+        }
+    }
+
+    mutating fn bind(_ pattern: BoundNode, _ value: BoundNode) {
+        if let binding = pattern as? BoundBindingPattern {
+            give(binding.local, binding.local.type, value, binding.syntax)
+        }
+
+        for child in pattern.children {
+            bind(child, value)
+        }
+    }
+
+    mutating fn walk(_ node: BoundNode) {
+        if let declaration = node as? BoundLocalDeclaration, let initializer = declaration.initializer {
+            give(declaration.local, declaration.local.type, initializer, initializer.syntax)
+        } else if let declaration = node as? BoundPatternDeclaration {
+            bind(declaration.pattern, declaration.initializer)
+        } else if let binding = node as? BoundConditionBinding {
+            if let local = binding.local {
+                give(local, local.type, binding.source, binding.source.syntax)
+            }
+
+            if let pattern = binding.pattern {
+                bind(pattern, binding.source)
+            }
+        } else if let loop = node as? BoundForEach, let element = loop.element {
+            give(element, element.type, loop.sequence, loop.sequence.syntax)
+        } else if let chosen = node as? BoundMatch {
+            for arm in chosen.arms {
+                for pattern in arm.patterns {
+                    bind(pattern, chosen.subject)
+                }
+            }
+        } else if let assignment = node as? BoundAssignment {
+            if !isSendable(assignment.value.type) {
+                var into: Int[] = []
+                reached(assignment.value, &into)
+                stored(assignment.target, &into)
+                meet(into, assignment.syntax, assignment.value.type)
+            }
+        } else if let call = node as? BoundCall {
+            met(call.arguments, call)
+        } else if let call = node as? BoundIndirectCall {
+            met(call.arguments, call)
+        } else if let closure = node as? BoundClosure {
+            captured(closure)
+        } else if let access = node as? BoundIndexAccess, access.indices.contains(where: { !self.isSendable($0.type) }) {
+            var into: Int[] = []
+            for child in access.children {
+                reached(child, &into)
+            }
+
+            meet(into, access.syntax, access.receiver.type)
+        } else if let binary = node as? BoundBinaryOperator, binary.method != none, !isSendable(binary.type) {
+            var into: Int[] = []
+            reached(binary.left, &into)
+            reached(binary.right, &into)
+            meet(into, binary.syntax, binary.type)
+        }
+
+        for child in node.children {
+            walk(child)
+        }
+    }
+
+    /// What a value goes into: what the place is a part of, whatever that
+    /// place's own type.
+    mutating fn stored(_ target: BoundExpression, _ into: inout Int[]) {
+        if let access = target as? BoundLocalAccess {
+            into.append(place(of: access.local))
+        } else if let access = target as? BoundParameterAccess {
+            into.append(place(of: access.parameter))
+        } else if let access = target as? BoundFieldAccess, let receiver = access.receiver, !(receiver is BoundTypeExpression) {
+            stored(receiver, &into)
+        } else if let access = target as? BoundIndexAccess {
+            stored(access.receiver, &into)
+        } else if let access = target as? BoundTupleElementAccess {
+            stored(access.children[0] as! BoundExpression, &into)
+        } else if let converted = target as? BoundConversion {
+            stored(converted.operand, &into)
+        } else if target is BoundSelfAccess || target is BoundSuperAccess || target is BoundFieldAccess {
+            into.append(LentGroups.around)
+        } else {
+            reached(target, &into)
+        }
+    }
+
+    /// A call's receiver and arguments, any of which it may keep in any
+    /// other, and what a closure it runs is given of them.
+    mutating fn met(_ arguments: BoundExpression[], _ node: BoundExpression) {
+        var into: Int[] = []
+        var type: TypeSymbol? = none
+        var run: BoundClosure[] = []
+        if let call = node as? BoundCall {
+            called(call.function, receiver: call.receiver, &into)
+            type = call.receiver?.type
+        } else if let call = node as? BoundIndirectCall {
+            reached(call.callee, &into)
+        }
+
+        for i in 0..<arguments.count {
+            let argument = arguments[i]
+            var isKept = false
+            if let call = node as? BoundCall {
+                isKept = self.isKept(call.function, i, arguments.count)
+            }
+
+            if !isKept, let closure = LentChecker.closure(argument) {
+                run.append(closure)
+            }
+
+            given(argument, isKept, &into)
+            if type == none || self.isSendable(type!) {
+                type = argument.type
+            }
+        }
+
+        meet(into, node.syntax, type ?? node.type)
+        for closure in run {
+            for parameter in closure.symbol.parameters where !isSendable(parameter.type) {
+                var met = [groups.place(parameter)]
+                met.append(contentsOf: into)
+                meet(met, closure.syntax, parameter.type)
+            }
+        }
+
+        if let call = node as? BoundCall, let local = functions[call.function] {
+            for i in 0..<arguments.count where i < local.symbol.parameters.count && !isSendable(arguments[i].type) {
+                var given = [groups.place(local.symbol.parameters[i])]
+                reached(arguments[i], &given)
+                meet(given, arguments[i].syntax, arguments[i].type)
+            }
+        }
+    }
+
+    /// The values a body returns, of its own and of no closure within it.
+    static fn returned(_ body: BoundNode) -> BoundExpression[] {
+        var values: BoundExpression[] = []
+        var pending = [body]
+        while let node = pending.popLast() {
+            if node is BoundClosure || node is BoundLocalFunction {
+                continue
+            }
+
+            if let given = node as? BoundReturn, let value = given.value {
+                values.append(value)
+            }
+
+            pending.append(contentsOf: node.children)
+        }
+
+        return values
+    }
+
+    /// The closure an argument is, written there.
+    static fn closure(_ argument: BoundExpression) -> BoundClosure? {
+        var at = argument
+        while let converted = at as? BoundConversion {
+            at = converted.operand
+        }
+
+        return at as? BoundClosure
+    }
+}
+
+extension Binder {
+    /// The closures a method of a type that is Sendable whatever it holds
+    /// lends what it holds: its parameters of function type that take what
+    /// is of the type's own type parameters. One that is '@Sendable' was
+    /// checked as what other tasks run.
+    static fn lentTo(_ function: FunctionSymbol) -> Int[] {
+        guard function.functionKind == .Ordinary, !function.isStatic, let type = Binder.initializedType(function)?.originalDefinition, type.typeKind == .Class, !type.typeParameters.isEmpty,
+            Sendability.has(type, "immutable") else {
+            return []
+        }
+
+        var found: Int[] = []
+        for i in 0..<function.parameters.count {
+            if let taken = function.parameters[i].type as? FunctionTypeSymbol, taken.parameterTypes.contains(where: { lent in
+                type.typeParameters.contains(where: { TypeSubstitution.mentions(lent, $0) })
+            }) {
+                found.append(i)
+            }
+        }
+
+        return found
+    }
+
+    /// The closures a call lends what is not Sendable.
+    fn lentTo(_ function: FunctionSymbol, _ substitution: TypeSubstitution) -> Int[] {
+        return Binder.lentTo(function).filter { i in
+            let taken = substitution.apply(function.parameters[i].type) as? FunctionTypeSymbol
+            return taken?.parameterTypes.contains(where: { self.whyNotSendable($0) != none }) ?? false
+        }
+    }
+
+    fn whyNotSendable(_ type: TypeSymbol) -> String? {
+        var walked = HeldTypes(in: conversions.equivalence)
+        return Sendability.why(type, &walked)
+    }
+
+    /// The calls of a body that lend a closure what a lock holds: it stays
+    /// the lock's (S3207).
+    fn checkLent(_ body: BoundNode) {
+        let calls = lentCalls
+        lentCalls = [:]
+        for (_, call) in calls {
+            let holder = Binder.initializedType(call.function)?.name ?? ""
+            for i in lentTo(call.function, call.substitution) where i < call.arguments.count {
+                checkLent(call.arguments[i], call.function.name, holder, body)
+            }
+        }
+    }
+
+    fn checkLent(_ given: BoundExpression, _ method: String, _ holder: String, _ body: BoundNode) {
+        if ScopeChecker.inUnsafe(given.syntax) {
+            return
+        }
+
+        var argument = given
+        while let inside = (argument as? BoundConversion)?.operand ?? (argument as? BoundClosure)?.wrapped {
+            argument = inside
+        }
+
+        // One that a method like it was itself given, handed on: what it does
+        // was looked at where that was called.
+        if let passed = (argument as? BoundParameterAccess)?.parameter, let taker = passed.containingSymbol as? FunctionSymbol,
+            Binder.lentTo(taker).contains(where: { taker.parameters[$0] === passed }) {
+            return
+        }
+
+        var checker = LentChecker(conversions.equivalence, body)
+        if let closure = argument as? BoundClosure {
+            checker.check(closure)
+        } else if let reference = argument as? BoundFunctionReference, Binder.isLocalFunction(reference.function), let local = localBodies[reference.function] {
+            checker.check(local: reference.function, local)
+        } else {
+            // One that is Sendable, or a named function, can keep nothing of
+            // it: what it gives is all there is to look at.
+            let gives = (argument.type as? FunctionTypeSymbol)?.returnType ?? argument.type
+            let named = argument as? BoundFunctionReference
+            var keepsNothing = (argument as? BoundLocalAccess)?.local.isSendable ?? (argument as? BoundParameterAccess)?.parameter.isSendable ?? (argument as? BoundFieldAccess)?.field.isSendable ?? false
+            if let function = named?.function {
+                keepsNothing = named?.receiver.map { self.whyNotSendable($0.type) == none } ?? !SoleHolder.hasSelf(function)
+            }
+
+            if !keepsNothing {
+                error(
+                    .ERR_NotSendable,
+                    given.syntax.span,
+                    "'\(method)' lends this closure what the '\(holder)' holds, which is not Sendable, and it may keep some of it, or have put in it what the code here keeps; write the closure here, or make it '@Sendable'"
+                )
+            } else if let reason = whyNotSendable(gives) {
+                error(
+                    .ERR_NotSendable,
+                    given.syntax.span,
+                    "'\(method)' lends this what the '\(holder)' holds, and it may give some of it out, where the code here has it with no lock, so what it gives must be Sendable, and '\(gives.toDisplayString())' is not: \(reason)"
+                )
+            }
+
+            return
+        }
+
+        guard let (at, isResult, type) = checker.found else {
+            return
+        }
+
+        let reason = whyNotSendable(type) ?? ""
+        error(
+            .ERR_NotSendable,
+            at.span,
+            isResult
+            ? "this may be what the '\(holder)' holds, given out of '\(method)' to code that has it with no lock, so it must be Sendable, and '\(type.toDisplayString())' is not: \(reason); give out what is Sendable, or do the work in the closure"
+            : "what the '\(holder)' holds may be reached only in '\(method)', and this may keep it where the code around has it too, or put in it what the code around keeps, which is not Sendable: \(reason); keep a value that is Sendable, or move one in by the capture list, '[value = move value]'"
+        )
+    }
+
+    /// Why a function whose call is looked at for what it is given (S3207)
+    /// is no value here: a call through the value would not be. None where
+    /// all it takes is Sendable.
+    fn whyNoValue(_ function: FunctionSymbol, _ substitution: TypeSubstitution) -> String? {
+        let type = Binder.ownFunctionType(function, substitution)
+        if !lentTo(function, substitution).isEmpty {
+            return "'\(function.name)' lends its closure what is not Sendable, and each call is looked at for where that goes, so it cannot be taken as a value; call it in a closure instead"
+        }
+
+        guard function.functionKind == .Initializer, let made = Binder.initializedType(function) else {
+            return none
+        }
+
+        var given: Int[] = []
+        if made.typeKind == .Actor {
+            given.append(contentsOf: 0..<function.parameters.count)
+        } else if isSharedByAll(type.returnType) {
+            given = Binder.handedOver(function, type.returnType)
+        }
+
+        for i in given where i < type.parameterTypes.count && !function.parameters[i].isSendable {
+            if let reason = whyNotSendable(type.parameterTypes[i]) {
+                return "every task that has the '\(made.name)' reaches what it is given, and '\(type.parameterTypes[i].toDisplayString())' is not Sendable: \(reason); each call is looked at for who else has that, so '\(made.name).init' cannot be taken as a value; call it in a closure instead, with a value made there"
+            }
+        }
+
+        return none
+    }
+}

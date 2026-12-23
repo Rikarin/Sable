@@ -3211,6 +3211,23 @@ awaited as the scope ends.
   there (`Mutex(Counter())`, `Mutex(Log(name))`), of nothing that others
   hold, or one moved out of a local that alone holds it, `Mutex(move book)`
   (S3207).
+- What a lock holds, it lends: a method of such a class that takes a closure
+  given a value of the class's own type parameter, as `withLock` and `read`
+  do. What that closure gives, throws or stores outside itself is Sendable, or
+  made in it of nothing it was lent; and what it puts in the lock is
+  Sendable, made there, or moved in by the capture list,
+  `m.withLock([book = move book] { $0.append(book) })` (S3207). What a
+  closure takes out whole is its own to give: one that begins
+  `let all = $0`, `$0 = []`, with nothing of `all` put back. A closure
+  that is not written in the call is `@Sendable`, or a function by its name,
+  and gives what is Sendable. `unsafe { }` round the closure vouches for it.
+- As both rules are of a call, a function they hold for is no value where
+  what it would take or lend is not Sendable: `let make: (Book) ->
+  Mutex<Book> = Mutex.init` is an error (S3207), and so is an actor's `init`
+  that takes what is not Sendable. A closure that calls it is checked.
+- A lock whose readers have the value at once, `RwLock`, and what gives one
+  value to every task that asks, `OnceCell`, `Lazy` and `AtomicReference`, are
+  Sendable only of what is Sendable.
 - An actor's `init` runs without a turn, as nobody else has the actor yet.
   Once `self` has been given to other code — a task's closure, a local, an
   argument, a method that may do so — it reaches the actor's `var`s and its

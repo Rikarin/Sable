@@ -12,6 +12,7 @@ import Sable.Time
 /// context.log("tried \(context.attempt) time")
 /// expect(!context.cancellation.isCancellationRequested)
 /// ```
+@immutable
 public final class TestContext {
     /// The running test's; outside a test, one with no name and no limit.
     public static var current: TestContext => TestState.context
@@ -28,11 +29,8 @@ public final class TestContext {
 
     /// When its time is up, in `Runtime.monotonicNanoseconds()`; 0 for never.
     let deadline: Int
-    var source: CancellationTokenSource?
-
-    // What cancels it, waiting for the deadline: not to be waited for once the test has ended.
-    var timer: Task<Void>?
-    var attached: Int
+    let deadlines: Mutex<TestDeadline>
+    let attached: Atomic<Int>
 
     init(_ name: String, _ location: String, _ tags: String[], attempt: Int, deadline: Int) {
         self.name = name
@@ -40,9 +38,8 @@ public final class TestContext {
         self.tags = tags
         self.attempt = attempt
         self.deadline = deadline
-        source = none
-        timer = none
-        attached = 0
+        deadlines = Mutex(TestDeadline())
+        attached = Atomic(0)
     }
 
     /// Cancelled once the test's time is up, or it has ended: for what it calls that takes a
@@ -53,31 +50,41 @@ public final class TestContext {
                 return .never
             }
 
-            if let source = source {
-                return source.token
-            }
-
-            let made = CancellationTokenSource()
-            source = made
-            let left = deadline - Runtime.monotonicNanoseconds()
-            if left <= 0 {
-                made.cancel()
-            } else {
-                timer = Task.detached {
-                    try? await Task.sleep(nanoseconds: left)
-                    made.cancel()
+            let deadline = self.deadline
+            return deadlines.withLock { (kept: inout TestDeadline) in
+                if let source = kept.source {
+                    return source.token
                 }
-            }
 
-            return made.token
+                let made = CancellationTokenSource()
+                kept.source = made
+                let left = deadline - Runtime.monotonicNanoseconds()
+                if left <= 0 {
+                    // Nothing can be registered on it yet.
+                    made.cancel()
+                } else {
+                    kept.timer = Task.detached {
+                        try? await Task.sleep(nanoseconds: left)
+                        made.cancel()
+                    }
+                }
+
+                return made.token
+            }
         }
     }
 
     // The test has ended: what it left running is cancelled.
     fn end() {
-        source?.cancel()
-        timer?.cancel()
-        timer = none
+        // Its handlers are run outside the lock.
+        let ended = deadlines.withLock { (kept: inout TestDeadline) in
+            let had = kept
+            kept.timer = none
+            return had
+        }
+
+        ended.source?.cancel()
+        ended.timer?.cancel()
     }
 
     /// The time the test has left; none when it has no limit.
@@ -138,11 +145,11 @@ public final class TestContext {
 
     /// Keeps the bytes as a file of the test's, which the reports name.
     public fn attach(bytes: U8[], named name: String) {
-        attached += 1
+        let number = attached.add(1) + 1
         // Joined by FilePath: the root may be a Windows path, with '\'.
         let root = FilePath(Runtime.environment("SABLE_TEST_ATTACHMENTS") ?? "target/test-attachments")
         let directory = root.appending(fileName(self.name))
-        let path = directory.appending("\(attached)-\(attachmentName(name))")
+        let path = directory.appending("\(number)-\(attachmentName(name))")
         do {
             try Directory.create(directory, recursive: true)
             try File.writeBytes(path, bytes)
@@ -153,6 +160,14 @@ public final class TestContext {
 
         Runtime.writeError("\(attachmentMark)\(path)\n")
     }
+}
+
+// What cancels a test's token at its deadline, once the token is asked for.
+struct TestDeadline {
+    var source: CancellationTokenSource? = none
+
+    // Waits for the deadline: not to be waited for once the test has ended.
+    var timer: Task<Void>? = none
 }
 
 // A file's name that has no directory in it, its extension kept.

@@ -44,11 +44,14 @@ public final class MockMethod<A, R, E: Error>: MockMember {
     fn record(_ arguments: A) -> MockAnswer<A, R, E>? {
         let number = MockRecorder.counter.add(1) + 1
         return state.withLock { state in
-            state.made.append(MockInvocation(number: number, arguments: arguments, verified: false))
+            // What a test looks at once the calls are made: the caller may
+            // go on with an argument of its own, as with a mock in any test.
+            state.made.append(unsafe { MockInvocation(number: number, arguments: arguments, verified: false) })
             var i = state.stubs.count - 1
             while i >= 0 {
-                if state.stubs[i].matches(arguments) {
-                    return state.stubs[i].next()
+                // The test's own closures and values, as it gave them.
+                if unsafe { state.stubs[i].matches(arguments) } {
+                    return unsafe { state.stubs[i].next() }
                 }
 
                 i -= 1
@@ -100,7 +103,8 @@ public final class MockMethod<A, R, E: Error>: MockMember {
     }
 
     fn add(_ stub: MockStub<A, R, E>) {
-        state.withLock { $0.stubs.append(stub) }
+        // Changed only under the lock from here on, by 'answer' and 'next'.
+        state.withLock { $0.stubs.append(unsafe { stub }) }
     }
 
     fn answer(_ stub: MockStub<A, R, E>, _ answer: MockAnswer<A, R, E>) {
@@ -108,7 +112,7 @@ public final class MockMethod<A, R, E: Error>: MockMember {
     }
 
     public fn calls(verified: Bool) -> (Int, String)[] {
-        let made = state.withLock { $0.made }
+        let made = invocations()
         var all: (Int, String)[] = []
         for call in made {
             if verified || !call.verified {
@@ -119,29 +123,23 @@ public final class MockMethod<A, R, E: Error>: MockMember {
         return all
     }
 
-    // The calls the predicate matches, counted by a verification if it is one.
-    fn matching(_ matches: (A) -> Bool, verifying: Bool) -> MockInvocation<A>[] {
-        let made = state.withLock { $0.made }
-        var found: MockInvocation<A>[] = []
-        var counted: Int[] = []
-        for call in made {
-            if matches(call.arguments) {
-                found.append(call)
-                counted.append(call.number)
-            }
+    // The calls made so far, in order.
+    fn invocations() -> MockInvocation<A>[] {
+        // The arguments are the test's, which has them already.
+        return unsafe {
+            state.withLock { $0.made }
         }
+    }
 
-        if verifying && !counted.isEmpty {
-            state.withLock { state in
-                for i in 0..<state.made.count {
-                    if counted.contains(state.made[i].number) {
-                        state.made[i].verified = true
-                    }
+    // Counts the calls of some numbers as verified.
+    fn verified(_ numbers: Int[]) {
+        state.withLock { state in
+            for i in 0..<state.made.count {
+                if numbers.contains(state.made[i].number) {
+                    state.made[i].verified = true
                 }
             }
         }
-
-        return found
     }
 
     // What its calls were, a line each, for a failure.

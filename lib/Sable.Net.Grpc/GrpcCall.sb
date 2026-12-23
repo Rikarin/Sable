@@ -288,26 +288,23 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// How the call failed, if it did before it was committed: with no
     /// head, with a head not of 200, or with a trailers-only response.
     fn uncommitted() -> GrpcStatus? {
-        let (response, status) = state.withLock { ($0.response, $0.status) }
-        guard let head = response else {
-            return status
-        }
+        return state.withLock { all in
+            guard let head = all.response else {
+                return all.status
+            }
 
-        if head.status.code != 200 {
-            return GrpcStatus(GrpcStatusCode(httpStatus: head.status.code), "the response was \(head.status)")
-        }
+            if head.status.code != 200 {
+                return GrpcStatus(GrpcStatusCode(httpStatus: head.status.code), "the response was \(head.status)")
+            }
 
-        return GrpcStatus.of(fields: head.headers)
+            return GrpcStatus.of(fields: head.headers)
+        }
     }
 
     /// The pushback a trailers-only response gives: how long the server
     /// asks the client to wait, or not to retry at all.
     fn pushback() -> String? {
-        guard let response = state.withLock({ $0.response }) else {
-            return none
-        }
-
-        return response.headers["grpc-retry-pushback-ms"]
+        return state.withLock { $0.response?.headers["grpc-retry-pushback-ms"] }
     }
 
     fn arrived(_ response: HttpResponse) {
@@ -316,7 +313,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
                 return false
             }
 
-            all.response = response
+            // The call's from here on: what sent for it is done with it.
+            all.response = unsafe { response }
             all.sending = none
             return true
         }
@@ -352,7 +350,8 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             all.deadline = none
             let sending = all.sending
             all.sending = none
-            return (all.response, sending, timer, true)
+            // To be closed, which any task may do.
+            return unsafe { (all.response, sending, timer, true) }
         }
 
         if !ended {
@@ -483,17 +482,18 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// response's are its header fields).
     public var trailers: HttpHeaders {
         get {
-            let (got, frames) = state.withLock { ($0.response, $0.frames) }
-            guard let response = got else {
-                return HttpHeaders()
-            }
+            return state.withLock { all in
+                guard let response = all.response else {
+                    return HttpHeaders()
+                }
 
-            if let sent = frames?.trailers {
-                return sent
-            }
+                if let sent = all.frames?.trailers {
+                    return sent
+                }
 
-            let trailers = response.body.trailers
-            return trailers.isEmpty && response.headers.contains("grpc-status") ? response.headers : trailers
+                let trailers = response.body.trailers
+                return trailers.isEmpty && response.headers.contains("grpc-status") ? response.headers : trailers
+            }
         }
     }
 
@@ -501,9 +501,9 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
     /// have come.
     public fn headers() async throws(GrpcStatus) -> HttpHeaders {
         try await awaitHead()
-        let (response, status) = state.withLock { ($0.response, $0.status) }
-        if let response = response {
-            return response.headers
+        let (headers, status) = state.withLock { ($0.response?.headers, $0.status) }
+        if let headers = headers {
+            return headers
         }
 
         throw status ?? GrpcStatus(.internalError, "the call has no response")
@@ -548,7 +548,11 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
 
     fn next() async throws(GrpcStatus) -> Response? {
         try await awaitHead()
-        let (got, read, status) = state.withLock { ($0.response, $0.frames, $0.status) }
+        // One task at a time reads the response: the one that has 'reading'.
+        let (got, read, status) = unsafe {
+            state.withLock { ($0.response, $0.frames, $0.status) }
+        }
+
         if let status = status {
             return try ended(status)
         }
@@ -595,7 +599,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             // message is kept for who reads it next.
             if error.code == .cancelled && Task.isCancelled {
                 let ended = state.withLock { (all: inout GrpcCallState) in
-                    all.frames = reader
+                    all.frames = unsafe { reader }
                     return all.status
                 }
 
@@ -606,7 +610,7 @@ public final class GrpcCall<Request: ProtoCodable, Response: ProtoCodable> {
             throw state.withLock { $0.status } ?? error
         }
 
-        state.withLock { $0.frames = reader }
+        state.withLock { $0.frames = unsafe { reader } }
         if let message = bytes {
             do {
                 return try Response.parse(message)

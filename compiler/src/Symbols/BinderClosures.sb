@@ -183,6 +183,13 @@ extension Binder {
         hasParameterList: Bool
     ) -> BoundExpression {
         let expected = Binder.expand(expectedType) as? FunctionTypeSymbol
+        let isOfFailed = closureOfFailedCall == syntax.node
+        let wasInFailed = isInFailedCall
+        isInFailedCall = isOfFailed
+        closureOfFailedCall = none
+        defer {
+            isInFailedCall = wasInFailed
+        }
 
         let symbol = FunctionSymbol("", containingSymbol, syntax.node, .Private, .Ordinary)
         symbol.isTaskBody = isTaskBody(syntax.node)
@@ -265,7 +272,7 @@ extension Binder {
                 }
             } else if let wanted = expected, i < wanted.parameterTypes.count, !isOpen(wanted.parameterTypes[i]) {
                 parameterType = wanted.parameterTypes[i]
-            } else {
+            } else if !isOfFailed {
                 error(.ERR_CannotInferType, parameterSyntax.node.span, "the type of '\(parameterSyntax.identifier.name)' cannot be inferred here, so write it")
             }
 
@@ -753,8 +760,28 @@ extension Binder {
             return BoundParameterAccess(syntax.node, parameter)
         }
 
-        error(.ERR_NameNotFound, syntax.node.span, "'\(name)' is only available inside a closure whose parameter types are known")
+        if !isInFailedCall {
+            error(.ERR_NameNotFound, syntax.node.span, "'\(name)' is only available inside a closure whose parameter types are known")
+        }
+
         return BoundError(syntax.node)
+    }
+
+    /// Binds the closures of a call that is an error, so that their bodies
+    /// are checked still. What only the call would say, the types of their
+    /// parameters or what '.On' is, is not asked for again (#1686).
+    fn bindClosuresAnyway(_ syntaxes: ExpressionSyntax[]) {
+        for syntax in syntaxes where Binder.isClosure(syntax) {
+            if Binder.isFunctionSyntax(syntax) {
+                closureOfFailedCall = Binder.unparenthesised(syntax).node
+                _ = bindExpression(syntax)
+                closureOfFailedCall = none
+            } else {
+                diagnosticBag.suppress()
+                _ = bindExpression(syntax)
+                diagnosticBag.unsuppress()
+            }
+        }
     }
 
     /// True for a type inference has not settled yet.
@@ -969,7 +996,7 @@ extension Binder {
             chosen = only
 
             // Nothing says what a generic function's own type parameters are.
-            if let first = only.ownTypeParameters.first {
+            if let first = only.ownTypeParameters.first ?? Binder.unsaidOfType(only, substitution).first {
                 error(
                     .ERR_CannotInferTypeArgument,
                     group.syntax.span,
@@ -1259,7 +1286,8 @@ extension Binder {
     /// A 'some P' parameter's is settled as a declared one is: 'let f: (S)
     /// -> String = one' for 'fn one(_ x: some P)' as for '<T: P>(_ x: T)'.
     fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
-        let own = candidate.ownTypeParameters
+        var own = candidate.ownTypeParameters
+        own.append(contentsOf: Binder.unsaidOfType(candidate, known))
         if own.isEmpty {
             return known
         }
@@ -1296,11 +1324,16 @@ extension Binder {
     /// A function's type with these type arguments, each 'some P'
     /// parameter's among them (FunctionSymbol.applyOwn).
     static fn ownFunctionType(_ function: FunctionSymbol, _ substitution: TypeSubstitution) -> FunctionTypeSymbol {
-        if function.opaqueTypeParameters.isEmpty {
-            return Binder.apply(function.functionType, substitution)
+        var type = function.functionType
+        if function.functionKind == .Initializer {
+            type = Binder.makingItsType(type)
         }
 
-        return function.applyOwn(function.functionType, substitution) as! FunctionTypeSymbol
+        if function.opaqueTypeParameters.isEmpty {
+            return Binder.apply(type, substitution)
+        }
+
+        return function.applyOwn(type, substitution) as! FunctionTypeSymbol
     }
 
     // -----------------------------------------------------------------------

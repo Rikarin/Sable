@@ -33,6 +33,14 @@
 //@ run: fuzz --coverage
 //=== a-coverage-file-goes-with-coverage
 //@ run: fuzz --status --lcov a.info
+//=== json-goes-to-standard-output
+//@ run: fuzz --json events.json
+//=== json-is-no-answer-of-a-replay
+//@ run: fuzz --replay --json -
+//=== debug-information-is-for-a-harness-to-keep
+//@ run: fuzz -g
+//=== a-harness-to-keep-is-not-fuzzed
+//@ run: fuzz --harness-out h --runs 5
 //=== crashes-goes-with-clean
 //@ run: fuzz --crashes
 //=== clean-takes-crashes-or-fixed
@@ -489,6 +497,162 @@ fn findsFuzz(_ data: U8[:]) {
 
 @fuzz
 fn other(_ data: U8[:]) {
+}
+
+@main
+fn main() {
+}
+//=== what-is-kept-is-said-as-json
+//@ steps
+// '--status --json' and '--list --json' (#1189): an object a target, with
+// every run, each failure with its place and the command that runs it
+// again. The last run of 'Bytes.other' was cut short: its process is gone,
+// and '--status' says so with the numbers it had, in text too.
+write target/fuzz/Bytes.finds/corpus/a "abc"
+write target/fuzz/Bytes.finds/crashes/crash-1 "FUZZY!"
+write target/fuzz/Bytes.finds/crashes/crash-1.min "FUZZ"
+write target/fuzz/Bytes.finds/crashes/crash-1.txt "fatal error: found it\n  at t.sb:6:9\n"
+write target/fuzz/Bytes.finds/crashes/crash-2 "new"
+write target/fuzz/Bytes.finds/crashes/crash-3 "x"
+write target/fuzz/Bytes.finds/crashes/crash-3.txt "passes now; it said:\nfatal error: old\n"
+write target/fuzz/Bytes.finds/crashes/slow-unit-5 "slow"
+write target/fuzz/Bytes.finds/runs.tsv "began\tseconds\tinputs\tedges\tended\n2026-01-05T12:00:00Z\t40\t10\t12\twhole\n2026-01-06T12:00:00Z\t5400\t120456\t3912\tstopped\n"
+write target/fuzz/Bytes.other/running.json "{\"began\":\"2026-01-07T12:00:00Z\",\"duration\":28800,\"process\":2147483000,\"seconds\":7200,\"inputs\":1234567,\"edges\":890,\"inputsPerSecond\":171,\"failures\":0,\"processStarted\":\"2026-01-07T11:59:00Z\"}\n"
+sable fuzz t.sb --status --json | grep -o ^{"type":"fuzzTarget","name":"[^"]*","function":\w+|"running":.*?"corpus":\d+|"message":.*?"column":(?:\d+|null)|(?:crash|slow-unit)-\d(?:\.min)?"[],]|"bytes":\d+,"replay":\[[^]]*\]|"\w+":\[\]|"bytes":\d+}$
+sable fuzz t.sb --status
+sable fuzz t.sb --list --json
+//--- t.sb
+module Bytes
+
+@fuzz
+fn finds(_ data: U8[:]) {
+    if data.count == 4 {
+        fatalError("found it")
+    }
+}
+
+@fuzz
+fn other(_ data: U8[:]) {
+}
+
+@main
+fn main() {
+}
+//=== a-run-under-way-is-told-of-and-a-signal-ends-it-well
+//@ steps
+//@ requires: os:linux|macos libfuzzer
+//@ stderr: none
+// A run of an hour (#1189): another 'sable' says how far it is, from what
+// it writes every few seconds; SIGTERM, which a service manager sends, ends
+// it as Ctrl-C does, in time to record it, and to replay, minimise and
+// group what failed. The events say all of it. A first run, of the empty
+// input, builds what a busy machine takes longer over than 'until' waits.
+sable fuzz t.sb --runs 1 | grep -o 0 failing inputs
+start fuzz sable fuzz t.sb --duration 1h --json - | grep -o ^{"event":"(?:run|started|ran|finished|ended)"|"count":1|"duration":3600|"ended":"stopped"|"message":"[^"]*"|"failed":1,"stopped":true
+until "running":\{.*"failures":[1-9] -- sable fuzz t.sb --status --json | grep -o "running":{"began"|"duration":3600
+sable fuzz t.sb --status | grep -o running, (?=\d+ s of 1 h)|failed so far
+signal fuzz TERM
+end fuzz
+sable fuzz t.sb --status --json | grep -o "running":null|"ended":"[^"]*"|"message":"[^"]*"
+//--- t.sb
+module Bytes
+
+@fuzz
+fn finds(_ data: U8[:]) {
+    if data.count > 1 && data[0] > 127 {
+        fatalError("found it")
+    }
+}
+
+@main
+fn main() {
+}
+//=== a-run-whose-process-is-killed-was-cut-short
+//@ steps
+//@ requires: libfuzzer
+//@ stderr: none
+// Killed, a run can say nothing: '--status' says that it was cut short,
+// with what it had last written, and the next run makes it a line of
+// 'runs.tsv', and replays, minimises and groups what it found (#1189). The
+// next run tries one input, the empty one, which passes, as the first
+// does, which builds what a busy machine takes longer over than 'until'
+// waits.
+sable fuzz t.sb --runs 1 | grep -o 0 failing inputs
+start fuzz sable fuzz t.sb --duration 1h
+until "running":\{.*"failures":[1-9] -- sable fuzz t.sb --status --json | grep -o "running":{"began"
+kill fuzz
+until cut short -- sable fuzz t.sb --status --json | grep -o "running":null|"ended":"[^"]*"|"message":(?:null|"[^"]*")
+sable fuzz t.sb --runs 1 | grep -o fatal error.*
+sable fuzz t.sb --status --json | grep -o "running":null|"ended":"[^"]*"|"message":(?:null|"[^"]*")
+//--- t.sb
+module Bytes
+
+@fuzz
+fn finds(_ data: U8[:]) {
+    if data.count > 1 && data[0] > 127 {
+        fatalError("found it")
+    }
+}
+
+@main
+fn main() {
+}
+//=== a-harness-to-debug-runs-the-inputs-it-is-given
+//@ steps
+//@ requires: sanitizers
+// '--harness-out' (#1222): a program of the one target named, which runs
+// each input once, in its own process, so that a debugger stops where one
+// fails; needing no libFuzzer, and nothing in its environment.
+write abc "abc"
+write fuzz "FUZZ"
+sable fuzz t.sb --harness-out h.exe
+sable fuzz t.sb finds --harness-out h.exe -g
+$ ./h.exe abc
+$ {python} -I fails.py ./h.exe abc fuzz abc | grep ^Running|^fatal|^  at t.sb
+$ ./h.exe | grep -o ^usage
+sable fuzz t.sb other --harness-out h.exe
+$ ./h.exe fuzz
+files . *.key
+//--- fails.py
+# Runs a program: 1 where it failed, whichever way its system says so.
+import subprocess
+import sys
+
+sys.exit(subprocess.run(sys.argv[1:]).returncode != 0)
+//--- t.sb
+module Bytes
+
+@fuzz
+fn other(_ data: U8[:]) {
+}
+
+@fuzz
+fn finds(_ data: U8[:]) {
+    if data.count == 4 && data[0] == 70 {
+        fatalError("found it")
+    }
+}
+
+@main
+fn main() {
+}
+//=== a-harness-to-debug-has-the-targets-lines
+//@ steps
+//@ requires: sanitizers gdb os:linux
+//@ stderr: none
+// Under a debugger a failing input stops in the target, whose source it
+// has (#1222). GDB reads no PDB, which is what Windows has.
+write fuzz "FUZZ"
+sable fuzz t.sb --harness-out h.exe -g
+$ gdb -batch -ex run -ex bt --args ./h.exe fuzz | grep -o t\.sb:6
+//--- t.sb
+module Bytes
+
+@fuzz
+fn finds(_ data: U8[:]) {
+    if data.count == 4 && data[0] == 70 {
+        fatalError("found it")
+    }
 }
 
 @main

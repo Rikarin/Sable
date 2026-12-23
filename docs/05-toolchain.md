@@ -16,7 +16,7 @@ sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
-sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise, --status, --clean
+sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise, --status, --clean, --harness-out
 sable check [--deny-warnings] [--json]  type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
@@ -232,6 +232,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `summary` | `lint` | `lints`, `errors`: how many it found, and how many of them are errors |
 | `explanation` | `explain` | `code`, `title`, and for `explain <code>`, `markdown`, the page |
 | `unformatted` | `fmt --check` | `file` |
+| `fuzzTarget` | `fuzz --status` | above, "For a program to read" |
 | `dependency` | `outdated` | §5.2.7 |
 | `counters` | `diag counters` | `pid`, `counters` (an object of each counter's value by name); a line each `--refresh` |
 | `task` | `diag tasks` | `number` (-1 is `main`), `parent` and `waitsFor` (or null), `state`, `cancelled`, `calls` (`[{function, await}]`) |
@@ -712,7 +713,8 @@ libFuzzer's entry point. The build is of the targets named, and only what they
 reach of the program and of the standard library is lowered and compiled
 (#1129): the program is checked whole, but what lowering alone finds wrong
 with a function no target reaches is `sable check`'s to say. Its SIL is
-optimised as a release build's, for the inputs run in the time (#934). The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
+optimised as a release build's, for the inputs run in the time (#934), but
+for `--harness-out -g`. The compiler instruments the harness itself, as clang's `-fsanitize=fuzzer,address` would
 (§5.8, stage 9), and clang compiles the runtime and the shim with
 `-fsanitize=address,undefined`: SanitizerCoverage counts every edge of
 the Sable code with no rewriting, and none of the runtime's C, whose edges
@@ -782,11 +784,60 @@ that tried and how many edges of the program they reached, the corpus's
 inputs, the inputs that fail and in brackets how many different failures they
 are, the slow ones, and the size. Each run is a line of `runs.tsv`, beside
 `summary.txt`: when it began, its seconds, the inputs tried and the edges,
-taken from libFuzzer's own progress. An input's `.txt` begins with `passes
+taken from libFuzzer's own progress, and how it ended (`whole`, `stopped`,
+`cut short`). An input's `.txt` begins with `passes
 now` once a run has found that it fails no more, and it is not counted as
 failing. A target that has something kept and no function any more is said to
 have none. For one target each failure follows: what it says, its smallest
 input (the minimised copy, if that is smaller) and the command that replays it.
+
+*A run under way.* Every two seconds a run writes how far it is to
+`running.json`, whole or not at all: when it began, how long it is for, its
+process, and so far its seconds, inputs, edges, inputs a second and new
+failing inputs. `--status` in another terminal, or another day, shows it as
+`running, 3 h of 8 h` with those numbers (#1189). As the fuzzer ends, and
+before anything is replayed, the run becomes a line of `runs.tsv` and the file
+goes. Where the process is gone and the file is not (it was killed, or the
+machine went down), the run was `cut short`: `--status` says so with the
+numbers it had last, and the next run of the target makes it a line of
+`runs.tsv` and replays, minimises and groups its failures with its own. A
+process that is another's now, by the time it started, is not the run's.
+Ctrl-C, SIGTERM and SIGHUP all end a run well: libFuzzer is ended, the run is
+recorded, its failures are replayed, what each says is written down, and then
+one of each is minimised; no other target is started. A second signal ends
+the command there. A `sable fuzz` that is killed takes its fuzzer with it.
+
+*For a program to read.* `--status --json` is all of it, an object a line for
+each target: `type` (`fuzzTarget`), `name`, `function` (whether the program has
+it still), `directory`, `running` (the members of `running.json`: `began`,
+`duration` in seconds or null, `process`, `seconds`, `inputs`, `edges`,
+`inputsPerSecond`, `failures`; null where none is under way), `runs` (`[{began,
+seconds, inputs, edges, ended}]`, the last one last), `corpus` (how many
+inputs), `failures`, `passing` (the inputs that failed once and pass now),
+`slow` (the slow ones) and `bytes`. A failure is `message` and `report` (both
+null for one not run since it was kept), `file`, `line` and `column` where the
+report names a place, `inputs` (their paths), `smallest`, `bytes` (its size)
+and `replay` (the words of the command that runs it again). `--list --json` is
+`name`, `file` and `line` of each target. `--json -` on a run prints its events
+in place of its text, as `sable test`'s does (libFuzzer's own lines go to
+standard error still): `run` (`count` targets); then for each, `started` (the
+members of `running` and `directory`), `progress` every two seconds,
+`failure` as each new failing input is found (`input`, `kind`: `crash`,
+`timeout`, `oom`, `leak`; `bytes`), `ran` as the fuzzer ends (a run's
+members) and `finished` once the failures are replayed and minimised
+(`failures`, `passing`, `slow`); and `ended` (`failed`, how many targets have a
+failure, and `stopped`, whether a signal ended it). `--message-format json`
+asks for the same of each.
+
+*Under a debugger.* `sable fuzz <target> --harness-out <path>` builds a program
+of that one target and runs nothing (#1222): `<path> <input>...` runs those
+inputs once each, in this process, saying `Running: <input>` before each, and
+ends where one fails. With `-g` it is not optimised and has debug information,
+so that `lldb <path> -- crash-1.min`, then `run`, stops in the target where the
+input fails; on Windows, where a trap ends the process, the runtime stops the
+debugger there first. It has AddressSanitizer and UBSan as a replay does, with the same
+options, needs nothing in its environment, and any clang with the sanitizers
+builds it, Apple's too.
 
 `--status --coverage` replays one target's corpus and seeds, all of them and
 not what fails, in the counting build of `sable test --coverage`, and gives

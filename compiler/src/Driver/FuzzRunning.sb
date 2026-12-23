@@ -1,0 +1,327 @@
+module Main
+
+// A run of 'sable fuzz' as it goes (docs/05 §5.1, #1189): what is kept of it
+// every few seconds, for '--status' of another process, and the events of
+// '--json -'.
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Serialize.Json
+import Sable.Text
+import Sable.Time
+
+/// How a run came to its end.
+enum FuzzEnd {
+    /// By itself: its time was up, its inputs tried, or, with '--runs', one
+    /// failed.
+    Whole
+
+    /// Asked to end, by Ctrl-C or a signal, and recorded.
+    Stopped
+
+    /// Its process ended without a word: what was last written of it is all
+    /// there is.
+    CutShort
+
+    /// As 'runs.tsv' and '--status --json' have it.
+    var name: String {
+        get {
+            return match self {
+                case .Whole    => "whole"
+                case .Stopped  => "stopped"
+                case .CutShort => "cut short"
+            }
+        }
+    }
+
+    static fn named(_ name: String) -> FuzzEnd => name == "stopped" ? .Stopped : name == "cut short" ? .CutShort : .Whole
+}
+
+/// A run under way, as 'running.json' of its target has it: written every
+/// 'FuzzWatch.period', whole or not at all, and removed once the run is a
+/// line of 'runs.tsv'.
+struct FuzzRunning {
+    let began: UtcDateTime
+
+    /// How long the run is for, in seconds; none until stopped.
+    let duration: Int?
+
+    /// The 'sable fuzz' that runs it, and when that started, as the system
+    /// says it (empty where it does not): an identifier is given again.
+    let process: Int
+    let started: String
+
+    /// How long it had run when this was written, what it had tried and
+    /// reached, how many inputs a second, and how many new inputs failed.
+    var seconds: Int = 0
+    var inputs: Int = 0
+    var edges: Int = 0
+    var perSecond: Int = 0
+    var failures: Int = 0
+
+    /// A run this process begins now.
+    static fn begin(_ milliseconds: Int?) -> FuzzRunning {
+        return FuzzRunning(began: .now(), duration: milliseconds.map { ($0 + 999) / 1000 }, process: Process.id(), started: FuzzRunning.startOf(Process.id()) ?? "")
+    }
+
+    /// When a process started; none for one that is not running.
+    static fn startOf(_ id: Int) -> String? {
+        do {
+            guard let process = try Process.find(id: id) else {
+                return none
+            }
+
+            return process.startTime.map({ $0.iso8601() }) ?? ""
+        } catch {
+            return none
+        }
+    }
+
+    /// Whether the process that wrote this runs still.
+    var isAlive: Bool {
+        get {
+            guard let now = FuzzRunning.startOf(process) else {
+                return false
+            }
+
+            return now == started
+        }
+    }
+
+    /// The run as 'runs.tsv' has it.
+    fn run(_ ended: FuzzEnd) -> FuzzRun => FuzzRun(began: began, seconds: seconds, inputs: inputs, edges: edges, ended: ended)
+
+    /// Its members in JSON, as the file, '--status --json' and the events
+    /// have them.
+    fn describe(_ json: JsonLine) {
+        json.string("began", began.iso8601())
+        if let asked = duration {
+            json.number("duration", asked)
+        } else {
+            json.null("duration")
+        }
+
+        json.number("process", process)
+        measure(json)
+    }
+
+    /// Those of them that change as it goes.
+    fn measure(_ json: JsonLine) {
+        json.number("seconds", seconds)
+        json.number("inputs", inputs)
+        json.number("edges", edges)
+        json.number("inputsPerSecond", perSecond)
+        json.number("failures", failures)
+    }
+
+    /// Written beside the file and put in its place, so that who reads it
+    /// has the whole of one writing. What cannot be written now (on Windows,
+    /// while another reads it) is by the next.
+    fn write(to file: String) {
+        let json = JsonLine()
+        describe(json)
+        json.string("processStarted", started)
+        let written = file + ".new"
+        do {
+            try File.write(written, json.build() + "\n")
+            try File.rename(from: written, to: file)
+        } catch {
+            _ = try? File.remove(written)
+        }
+    }
+
+    /// What a file has; none for one that is not there, or is no such file.
+    static fn read(_ file: String) -> FuzzRunning? {
+        guard let text = try? File.read(file), let value = try? Sable.Serialize.Json.parse(text) else {
+            return none
+        }
+
+        let number = { (name: String) in
+            field(value, name).flatMap({ asNumber($0) }).map { Int.clamping($0) }
+        }
+
+        guard let written = field(value, "began").flatMap({ asText($0) }), let began = try? UtcDateTime.parse(written), let process = number("process") else {
+            return none
+        }
+
+        var running = FuzzRunning(began: began, duration: number("duration"), process: process, started: field(value, "processStarted").flatMap({ asText($0) }) ?? "")
+        running.seconds = number("seconds") ?? 0
+        running.inputs = number("inputs") ?? 0
+        running.edges = number("edges") ?? 0
+        running.perSecond = number("inputsPerSecond") ?? 0
+        running.failures = number("failures") ?? 0
+        return running
+    }
+}
+
+extension FuzzLayout {
+    /// The run under way, or the last one that was cut short: none where
+    /// each came to its end, or this one is a line of 'runs.tsv' already
+    /// (its process ended between the two).
+    fn unfinished() -> FuzzRunning? {
+        guard let left = FuzzRunning.read(running), FuzzRun.last(runs).map({ $0.began.iso8601() }) != left.began.iso8601() else {
+            return none
+        }
+
+        return left
+    }
+
+    /// Every run told of, the one cut short last among them.
+    fn everyRun() -> FuzzRun[] {
+        var every = FuzzRun.all(runs)
+        if let left = unfinished(), !left.isAlive {
+            every.append(left.run(.CutShort))
+        }
+
+        return every
+    }
+
+    /// Makes a run that was cut short a line of 'runs.tsv', before another
+    /// begins.
+    fn settle() {
+        if let left = unfinished(), !left.isAlive {
+            left.run(.CutShort).add(to: runs)
+        }
+
+        _ = try? File.remove(running)
+    }
+}
+
+/// Follows a run as it goes: libFuzzer's lines ('see') and, every 'period',
+/// the inputs that failed since ('tick'). Any thread may ask.
+@immutable
+final class FuzzWatch {
+    static let period: Duration = .seconds(2)
+
+    let layout: FuzzLayout
+
+    /// Whether the run is told as events ('--json -').
+    let events: Bool
+
+    struct State {
+        var running: FuzzRunning
+        var progress: FuzzProgress = FuzzProgress()
+
+        /// The failing inputs seen, from before the run or in it.
+        var seen: Set<String>
+    }
+
+    let state: Mutex<State>
+    let clock: Stopwatch<MonotonicClock>
+
+    init(_ layout: FuzzLayout, _ milliseconds: Int?, before: Set<String>, events: Bool) {
+        self.layout = layout
+        self.events = events
+        state = Mutex(State(running: .begin(milliseconds), seen: before))
+        clock = Stopwatch(clock: MonotonicClock())
+    }
+
+    /// The run as it is now.
+    var now: FuzzRunning => state.withLock { (held: inout State) in held.running }
+
+    fn see(_ line: String) {
+        state.withLock { (held: inout State) in
+            held.progress.see(line)
+        }
+    }
+
+    /// Says that the run has begun.
+    fn begin() {
+        let running = now
+        running.write(to: layout.running)
+        if events {
+            let json = FuzzEvents.of("started", layout.target)
+            running.describe(json)
+            json.string("directory", layout.directory)
+            TestEvents.print(json.build())
+        }
+    }
+
+    /// Writes how far the run is, and says each input that failed since.
+    fn tick() {
+        let saved = layout.savedCrashes()
+        let seconds = clock.elapsed.totalMilliseconds / 1000
+        let (running, found) = state.withLock { (held: inout State) in
+            var found: String[] = []
+            for input in saved {
+                if held.seen.insert(input) {
+                    found.append(input)
+                }
+            }
+
+            held.running.seconds = seconds
+            held.running.inputs = held.progress.inputs
+            held.running.edges = held.progress.edges
+            held.running.perSecond = held.progress.perSecond ?? (seconds > 0 ? held.progress.inputs / seconds : 0)
+            held.running.failures += found.count
+            return (held.running, found)
+        }
+
+        running.write(to: layout.running)
+        if !events {
+            return
+        }
+
+        for input in found {
+            let json = FuzzEvents.of("failure", layout.target)
+            json.string("input", input)
+            json.string("kind", FuzzEvents.kind(input))
+            json.number("bytes", FuzzCommand.size(input))
+            TestEvents.print(json.build())
+        }
+
+        let json = FuzzEvents.of("progress", layout.target)
+        running.measure(json)
+        TestEvents.print(json.build())
+    }
+
+    /// The fuzzer has ended: the run is a line of 'runs.tsv', before any
+    /// failure of it is looked at, which takes its time.
+    fn end(_ ended: FuzzEnd) {
+        tick()
+        let run = now.run(ended)
+        run.add(to: layout.runs)
+        _ = try? File.remove(layout.running)
+        if events {
+            let json = FuzzEvents.of("ran", layout.target)
+            run.describe(json)
+            TestEvents.print(json.build())
+        }
+    }
+}
+
+/// The run of 'sable fuzz --json -', an object a line as each thing
+/// happens, as 'sable test''s (TestEvents).
+struct FuzzEvents {
+    static fn begin(_ targets: Int) {
+        TestEvents.print("{\"event\":\"run\",\"count\":\(targets)}")
+    }
+
+    static fn of(_ event: String, _ target: String) -> JsonLine {
+        let json = JsonLine()
+        json.string("event", event)
+        json.string("name", target)
+        return json
+    }
+
+    /// What libFuzzer calls a failure by the name it gives its input:
+    /// 'crash', 'timeout', 'oom', 'leak'.
+    static fn kind(_ input: String) -> String {
+        let name = Path.fileName(input)
+        return name.split("-", maxSplits: 1, omittingEmpty: false).first.map({ String($0) }) ?? name
+    }
+
+    /// A target's failures are replayed, minimised and grouped: each that
+    /// there is.
+    static fn finished(_ layout: FuzzLayout, _ options: FuzzOptions) {
+        let json = FuzzEvents.of("finished", layout.target)
+        FuzzCommand.describeFailures(layout, options, json)
+        TestEvents.print(json.build())
+    }
+
+    static fn end(_ failed: Int, stopped: Bool) {
+        TestEvents.print("{\"event\":\"ended\",\"failed\":\(failed),\"stopped\":\(stopped)}")
+    }
+}

@@ -327,6 +327,77 @@ fn whatARunTriedAndReached() {
     }
 
     expect(progress.inputs == 1031 && progress.edges == 3911, "\(progress.inputs) \(progress.edges)")
+    expect(progress.perSecond == none)
+    progress.see("#2048: cov: 3920 ft: 4100 corp: 390 exec/s: 118 oom/timeout/crash: 0/0/1 time: 17s job: 4 dft_time: 0")
+    expect(progress.inputs == 2048 && progress.edges == 3920 && progress.perSecond == 118)
+}
+
+/// A harness to keep ('--harness-out') runs the one target it was built
+/// for; any other takes it from the environment.
+@test
+fn aHarnessToKeepHasItsTarget() {
+    let kept = FuzzBuild.flags(.Replay, chosen: 3)
+    expect(kept.contains("-DSABLE_FUZZ_CHOSEN=3") && kept.contains("-DSABLE_FUZZ_REPLAY") && kept.contains("-O1"), "\(kept)")
+    expect(!FuzzBuild.flags(.Replay).contains(where: { $0.contains("CHOSEN") }))
+    expect(FuzzBuild.debugOptions.debugInfo && !FuzzBuild.debugOptions.optimise)
+}
+
+/// A run under way is read as it was written, and one whose process is gone
+/// (or whose identifier is another's now) is one cut short, with the
+/// numbers it had, until the next run makes it a line of 'runs.tsv' (#1189).
+@test
+fn aRunCutShortIsToldOf() throws {
+    try withTemporaryDirectory({ root in
+        let layout = FuzzLayout.of(root, "M.f")
+        try Directory.create(layout.directory, recursive: true)
+        expect(layout.unfinished() == none && layout.everyRun().isEmpty)
+
+        var running = FuzzRunning.begin(8 * 3600 * 1000)
+        running.seconds = 7200
+        running.inputs = 1234567
+        running.edges = 890
+        running.perSecond = 171
+        running.failures = 2
+        running.write(to: layout.running)
+        let read = require(layout.unfinished())
+        expect(read.isAlive && read.duration == 28800 && read.process == Process.id())
+        expect(read.began.iso8601() == running.began.iso8601())
+        expect(read.seconds == 7200 && read.inputs == 1234567 && read.edges == 890 && read.perSecond == 171 && read.failures == 2)
+        expect(layout.everyRun().isEmpty, "a run under way is not one that ended")
+        expect(FuzzCommand.soFar(read) == "running, 2 h of 8 h")
+
+        // The same identifier, of a process that started at another time.
+        let gone = FuzzRunning(began: running.began, duration: none, process: running.process, started: "another", seconds: 60, inputs: 5, edges: 4)
+        gone.write(to: layout.running)
+        expect(!require(layout.unfinished()).isAlive)
+        let cut = layout.everyRun()
+        expect(cut.count == 1 && cut[0].ended == .CutShort && cut[0].inputs == 5 && cut[0].seconds == 60)
+
+        // Its file is read once more where the process ended before it was
+        // removed: the line that is there counts.
+        layout.settle()
+        expect(!File.exists(layout.running))
+        expect(require(FuzzRun.last(layout.runs)).ended == .CutShort)
+        gone.write(to: layout.running)
+        expect(layout.everyRun().count == 1)
+
+        try File.write(layout.running, "{\"began\":")
+        expect(layout.unfinished() == none, "half a file is no run")
+    })
+}
+
+/// Where a failure is, for an editor: a trap's place, a sanitizer's with
+/// its column or without; none where nothing names one.
+@test(arguments: [
+    ("fatal error: found it: 3\n  at src/t.sb:8:9\n", "src/t.sb", 8, 9),
+    ("fatal error: found it\n  at C:\\w\\t.sb:8:9\n", "C:\\w\\t.sb", 8, 9),
+    ("SUMMARY: AddressSanitizer: heap-buffer-overflow strings.c:41 in sable_string_slice\n", "strings.c", 41, 0),
+    ("SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior arrays.c:12:7 in \n", "arrays.c", 12, 7),
+    ("SUMMARY: libFuzzer: out-of-memory\n", "", 0, 0),
+])
+fn whereAFailureIs(_ report: String, _ file: String, _ line: Int, _ column: Int) {
+    let place = FuzzFailure(input: "crash-1", passes: false, report: report).place
+    expect((place?.file ?? "") == file && (place?.line ?? 0) == line && (place?.column ?? 0) == column, "\(place?.file ?? "none")")
 }
 
 /// Each run is a line of 'runs.tsv', and '--status' reads the last.
@@ -340,7 +411,7 @@ fn aRunIsALineOfItsFile() throws {
         }
 
         let last = require(FuzzRun.last(file))
-        expect(last.began.iso8601() == "2026-01-06T12:00:00Z" && last.seconds == 60 && last.inputs == 11 && last.edges == 20)
+        expect(last.began.iso8601() == "2026-01-06T12:00:00Z" && last.seconds == 60 && last.inputs == 11 && last.edges == 20 && last.ended == .Whole)
         expect(try File.readLines(file).count == 3)
     })
 }

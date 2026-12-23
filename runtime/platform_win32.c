@@ -344,8 +344,13 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
 // handler of SIGABRT, as libFuzzer's is ('sable fuzz', #909), hears of it
 // first, as of the abort a trap is on POSIX: it keeps the input that
 // trapped, and ends the program itself.
+// A debugger stops at it, as at that abort: 'exit' is nothing it stops at.
 _Noreturn static void stop_trapped(void) {
     fflush(stderr);
+    if (IsDebuggerPresent()) {
+        __debugbreak();
+    }
+
     void (*handler)(int) = signal(SIGABRT, SIG_DFL);
     if (handler != SIG_DFL && handler != SIG_IGN && handler != SIG_ERR) {
         handler(SIGABRT);

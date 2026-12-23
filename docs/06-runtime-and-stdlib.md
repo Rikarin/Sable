@@ -482,7 +482,7 @@ compiled once calls one on an existential it holds as other code does,
 opening the existential and passing the metadata it has (#813). Where the
 member cannot be compiled once, the entry traps, and a value of the type
 put in an existential of the protocol is an error at the type's declaration
-(S7005). A requirement that convention cannot pass yet (an initialiser,
+(S7005), which shows what in the member's body is the reason. A requirement that convention cannot pass yet (an initialiser,
 async with a value of `Self` or an associated type other than `self`, or
 `Self` inside another type than an optional or a tuple) has an empty entry,
 and a call of it through an existential is not lowered (S7000). Each witness

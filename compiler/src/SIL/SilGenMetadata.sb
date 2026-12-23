@@ -276,14 +276,14 @@ extension SilGen {
     /// witness traps ('trapWitness'): generic over parameters of their own,
     /// met by a member that cannot be compiled once. (A static one or an
     /// initialiser is reached through a metatype, not a value boxed.)
-    fn trappingWitnesses(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> String[] {
-        var found: String[] = []
+    fn trappingWitnesses(_ table: SilWitnessTable, _ protocolType: NamedTypeSymbol) -> (text: String, requirement: FunctionSymbol)[] {
+        var found: (text: String, requirement: FunctionSymbol)[] = []
         let requirements = genericRequirements(protocolType)
         var i = 0
         while i < table.entries.count && i < requirements.count {
             if let witness = table.entries[i].function, witness.hasPrefix("$generic$witness$trap$"), let member = requirements[i].member as? FunctionSymbol, !member.isStatic,
                 member.functionKind != .Initializer {
-                found.append("'\(requirements[i].member.name)' of '\(protocolType.originalDefinition.toDisplayString())'")
+                found.append((text: "'\(member.name)' of '\(protocolType.originalDefinition.toDisplayString())'", requirement: member))
             }
 
             i += 1
@@ -301,7 +301,7 @@ extension SilGen {
             let instance = TypeSubstitution.forType(protocolType).apply(refined) as! NamedTypeSymbol
             if let baseTable = silModule.findWitnessTable(table.conformer, name) {
                 for each in trappingWitnesses(baseTable, instance) {
-                    if !found.contains(each) {
+                    if !found.contains(where: { $0.text == each.text }) {
                         found.append(each)
                     }
                 }
@@ -334,7 +334,22 @@ extension SilGen {
             return
         }
 
-        let message = "'\(concrete.toDisplayString())' cannot be used as 'any \(protocolType.toDisplayString())': \(traps.joined(separator: ", ")) is copied for each type, and cannot be compiled once as a call through an existential needs"
+        let message = "'\(concrete.toDisplayString())' cannot be used as 'any \(protocolType.toDisplayString())': \(traps.map({ $0.text }).joined(separator: ", ")) is copied for each type, and cannot be compiled once as a call through an existential needs"
+
+        // What in the member that meets it is the reason, where it is.
+        var reasons: DiagnosticLocation[] = []
+        for trap in traps {
+            if let met = implementationOf(concrete, trap.requirement), let refused = refusedNodes[met] {
+                reasons.append(.at(refused, "code compiled once for every type cannot do this yet"))
+            }
+        }
+
+        fn explained(_ given: SableDiagnostic) -> SableDiagnostic {
+            var diagnostic = given
+            diagnostic.related.append(contentsOf: reasons)
+            return diagnostic
+        }
+
         let held = diagnosticBag.suppressedErrors
         if let named = concrete as? NamedTypeSymbol, let location = named.originalDefinition.location {
             var anchor: SyntaxNode? = none
@@ -342,9 +357,9 @@ extension SilGen {
                 anchor = named.originalDefinition.declarations[0]
             }
 
-            addAnchored(.error(.ERR_WitnessNotCompiledOnce, location, message), anchor)
+            addAnchored(explained(.error(.ERR_WitnessNotCompiledOnce, location, message)), anchor)
         } else {
-            diagnosticBag.error(.ERR_WitnessNotCompiledOnce, at.span, message)
+            diagnosticBag.add(explained(.error(.ERR_WitnessNotCompiledOnce, at.span, message)))
         }
 
         // Held back where lowering only tries something: said again where

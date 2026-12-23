@@ -3273,6 +3273,35 @@ awaited as the scope ends.
   that lets go last: it may use the object's own stored state, whose other
   owners are gone, where that is Sendable (S3207), and nothing else of the
   main actor's.
+- **Where a task runs.** One of `Task.spawn`, `Task.detached`, a group's
+  `spawn` or `async let` runs on whichever worker thread is free, and after an
+  `await` it may be on another. An actor's code runs on its actor, `@MainActor`
+  code on the main thread; an `async` function that is neither runs where its
+  caller does. A task a `LocalExecutor` starts runs where the code that has the
+  executor is: at once, in `frame.start { … }`, up to its first wait, and
+  after that only in `frame.runReady()`, whatever thread it was woken by. As it is
+  never anywhere else, nor in the middle of other code, its closure is not
+  `@Sendable`: it may capture what is not Sendable, and a `var`. What it makes
+  itself is as anywhere: an `async let` in it is a child on the workers, whose
+  captures are Sendable. What it gives back is Sendable (S3007), as any task
+  has its handle.
+- A `LocalExecutor` is itself not Sendable, so it stays with who has it, an
+  actor, the main actor or one task: no other captures it (S3236), is given it
+  (S3207) or finds it in a global (S3211). Where the compiler does not see it,
+  through a lock it is kept in or `unsafe`, starting or running tasks from
+  elsewhere while some are unfinished traps.
+
+```sable
+let frame = LocalExecutor()
+let opening = LocalTaskGroup(on: frame)      // those of one owner
+_ = opening.start { try await door.open() }  // 'door' need not be Sendable
+while running {
+    frames.wakeAll()                         // a WaitList 'nextFrame()' parks in
+    frame.runReady()                         // here, in the order they became ready
+}
+opening.cancelAll()                          // their waits end, in the next runReady()
+```
+
 - `for await x in stream { }` iterates an `AsyncSequence`; `for try await`
   one whose Failure is not Never.
 

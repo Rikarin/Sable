@@ -176,6 +176,9 @@ public final class SilInterpreter {
         self.stepLimit = stepLimit
         self.depthLimit = depthLimit
 
+        // The program's own task is the main actor's.
+        mainTask.isolation = SilGen.mainActor
+
         // What runs a module needs its async functions made coroutines first.
         AsyncLowering.run(silModule)
     }
@@ -592,6 +595,12 @@ public final class SilInterpreter {
     var nextTicket: Int = 0
     let mainTask: InterpretedTask = InterpretedTask()
 
+    // SilInterpreterLocal.sb: the LocalExecutors and their groups, by
+    // handle; and the group the next task spawned is started in, if on one.
+    var executors: Dictionary<Int, InterpretedExecutor> = [:]
+    var localGroups: Dictionary<Int, InterpretedLocalGroup> = [:]
+    var startingIn: InterpretedLocalGroup? = none
+
     // Tasks and groups name one another (a parent its children and each
     // child its parent, a group the task waiting on it and each task its
     // group), until each is done with: those a program left unfinished are
@@ -609,6 +618,11 @@ public final class SilInterpreter {
             task.children = []
             task.group = none
             task.parkedIn = none
+            if let local = task.local {
+                local.runner = none
+                local.executor.clear()
+                task.local = none
+            }
         }
 
         for (_, group) in groups {
@@ -2939,8 +2953,14 @@ extension SilInterpreter {
                 return SilInterpreter.movedBack(SilInterpreter.reference(operands[0]), SilInterpreter.reference(operands[1]), SilInterpreter.reference(operands[2]))
             }
 
-            // An actor's identity: the interpreter's hops never wait, so need none.
-            case "address_to_int" => return 0
+            // An actor's identity, for a hop: the object's, while it lives.
+            case "address_to_int" => {
+                guard let field = operands[0] as? Field, field.instance.type.fields[field.index].name == SilGen.executorField else {
+                    return 0
+                }
+
+                return ObjectIdentity(field.instance).hashValue
+            }
 
             // Nothing to keep from an interpreter, which optimises nothing.
             case "black_box" => return none
@@ -4139,6 +4159,11 @@ extension SilInterpreter {
         // Those of tasks, which the interpreter runs itself.
         if ["sable_task_shield_enter", "sable_task_shield_leave", "sable_task_handle_cancelled", "sable_task_handle_finished"].contains(name) {
             return try task(name.dropFirst(SilBuiltins.runtimePrefix.count).toString(), operands, depth)
+        }
+
+        // A LocalExecutor's, which it runs itself too.
+        if name.hasPrefix("sable_local_") {
+            return try local(name.dropFirst("sable_local_".utf8Count).toString(), operands, depth)
         }
 
         // The runtime's function of a '@builtin' no table has (#751).

@@ -1,0 +1,359 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// Sable.Core's LocalExecutor, interpreted as the runtime runs it
+/// (runtime/executors.c) with no pool: its tasks are run in the middle of the
+/// code that starts them or runs those ready, and wherever one is woken it goes
+/// to the executor's queue, but while it is on an actor of its own.
+final class InterpretedExecutor {
+    /// The wait list woken as a task is made ready and none was.
+    let arrivals: Int
+
+    // Its tasks and groups name it back, until 'clear'.
+
+    /// Those started in no group.
+    // sable:allow reference_cycle
+    let alone: InterpretedLocalGroup = InterpretedLocalGroup()
+
+    // sable:allow reference_cycle
+    let ready: Deque<InterpretedTask> = Deque()
+
+    /// Those made ready while it runs what is, for the next time.
+    // sable:allow reference_cycle
+    var later: InterpretedTask[] = []
+
+    /// The thread that runs those ready.
+    var turn: InterpretedThread? = none
+
+    var unfinished: Int = 0
+
+    /// How many of its tasks run, one in the middle of another.
+    var depth: Int = 0
+
+    /// Who started those unfinished: an actor or, on none, a task.
+    var ownerActor: Int = 0
+
+    // sable:allow reference_cycle
+    var ownerTask: InterpretedTask? = none
+
+    /// Made, and not run yet.
+    // sable:allow reference_cycle
+    var begun: InterpretedTask? = none
+
+    init(_ arrivals: Int) {
+        self.arrivals = arrivals
+    }
+
+    /// Unlinked, as the interpreter goes.
+    fn clear() {
+        alone.tasks = []
+        alone.executor = none
+        ready.removeAll()
+        later = []
+        ownerTask = none
+        begun = none
+    }
+}
+
+/// The tasks of a LocalTaskGroup, or of none, in the order they were started.
+final class InterpretedLocalGroup {
+    // The executor's own names it back, until 'clear'.
+    // sable:allow reference_cycle
+    var executor: InterpretedExecutor? = none
+
+    var tasks: InterpretedTask[] = []
+    var cancelled: Bool = false
+
+    init() { }
+}
+
+/// A task's place in its LocalExecutor.
+final class InterpretedLocal {
+    let executor: InterpretedExecutor
+    var group: InterpretedLocalGroup
+
+    /// The task whose code it was last run in, there.
+    // sable:allow reference_cycle
+    var runner: InterpretedTask? = none
+
+    /// It runs there now, or did as it was last run.
+    var here: Bool = true
+
+    /// The actor it is on is the one of the code that runs it, not its own.
+    var lent: Bool = false
+
+    init(_ executor: InterpretedExecutor, _ group: InterpretedLocalGroup) {
+        self.executor = executor
+        self.group = group
+    }
+
+    /// Whether the task goes on in the executor.
+    fn isBound(_ task: InterpretedTask) -> Bool => task.isolation == 0 || lent
+}
+
+extension SilInterpreter {
+    /// Whether the running task must wait to be where it asks to: only one
+    /// that is to come back to its LocalExecutor.
+    fn hop(_ target: Int) -> Bool {
+        let task = current
+        if task.isolation == target {
+            return false
+        }
+
+        task.isolation = target
+        guard let local = task.local else {
+            return false
+        }
+
+        local.lent = local.here && target != 0 && isLent(task, target)
+        if !local.isBound(task) || local.here {
+            return false
+        }
+
+        enqueue(task)
+        return true
+    }
+
+    /// Whether the code that runs the task, in its executor, is on the actor.
+    fn isLent(_ task: InterpretedTask, _ target: Int) -> Bool {
+        if target == SilGen.mainActor {
+            return currentThread === mainThread
+        }
+
+        var at = task
+        while let local = at.local, local.here, let runner = local.runner {
+            if runner.isolation == target {
+                return true
+            }
+
+            at = runner
+        }
+
+        return false
+    }
+
+    fn enqueueLocal(_ task: InterpretedTask, _ executor: InterpretedExecutor, behind: Bool) {
+        let turning = executor.turn != none
+        let now = !turning || !behind && executor.turn === currentThread
+        let wakes = !(turning && now) && (now ? executor.ready.isEmpty : executor.later.isEmpty)
+        if now {
+            executor.ready.append(task)
+        } else {
+            executor.later.append(task)
+        }
+
+        if wakes {
+            wakeAll(executor.arrivals)
+        }
+    }
+
+    /// Whose code runs: the actor it is on, else the task, or the one that
+    /// runs it in its executor.
+    fn localOwner() -> (isolation: Int, task: InterpretedTask?) {
+        var task = current
+        while true {
+            if task.isolation != 0 {
+                return (isolation: task.isolation, task: none)
+            }
+
+            guard let local = task.local, local.here, let runner = local.runner else {
+                return (isolation: 0, task: task)
+            }
+
+            task = runner
+        }
+    }
+
+    fn isOwner(_ executor: InterpretedExecutor) -> Bool {
+        let (isolation, task) = localOwner()
+        return isolation == executor.ownerActor && task === executor.ownerTask
+    }
+
+    fn enterLocal(_ executor: InterpretedExecutor) throws(SilTrap) {
+        if executor.unfinished == 0 {
+            let (isolation, task) = localOwner()
+            executor.ownerActor = isolation
+            executor.ownerTask = task
+        } else if !isOwner(executor) {
+            throw SilTrap("a LocalExecutor is used by another task or actor than the one that started its unfinished tasks, which may share what is not Sendable with it", located: false)
+        }
+    }
+
+    /// The task just spawned, with no parent, not queued: 'begin' runs it.
+    fn spawnLocal(_ group: InterpretedLocalGroup, _ operands: AnyValue[]) -> Int {
+        startingIn = none
+        let executor = group.executor!
+        let task = InterpretedTask(operands[0]! as! String, operands[1]! as! String, operands[2]! as! String, operands[3])
+        let by = current
+        task.cancelled = spawnCancelled || group.cancelled
+        spawnCancelled = false
+        task.priority = by.priority
+        task.escalated = by.priority
+        task.locals = SilInterpreter.retained(by.locals)
+        task.local = InterpretedLocal(executor, group)
+        group.tasks.append(task)
+        executor.unfinished += 1
+        executor.begun = task
+        nextHandle += 1
+        tasks[nextHandle] = task
+        task.handle = nextHandle
+        return nextHandle
+    }
+
+    /// Finished, or dropped.
+    fn leaveExecutor(_ task: InterpretedTask) {
+        guard let local = task.local else {
+            return
+        }
+
+        if let at = local.group.tasks.firstIndex(where: { $0 === task }) {
+            local.group.tasks.remove(at: at)
+        }
+
+        local.executor.unfinished -= 1
+        local.runner = none
+    }
+
+    fn stepLocal(_ executor: InterpretedExecutor, _ task: InterpretedTask) throws(SilTrap) {
+        let local = task.local!
+        local.runner = current
+        local.here = true
+        if local.lent && !isLent(task, task.isolation) {
+            local.lent = false
+            enqueue(task)
+            return
+        }
+
+        executor.depth += 1
+        defer {
+            executor.depth -= 1
+        }
+
+        try step(task)
+    }
+
+    fn runLocal(_ executor: InterpretedExecutor) throws(SilTrap) {
+        executor.turn = currentThread
+        defer {
+            executor.turn = none
+            for task in executor.later {
+                executor.ready.append(task)
+            }
+
+            executor.later = []
+        }
+
+        while let task = executor.ready.removeFirst() {
+            try stepLocal(executor, task)
+        }
+    }
+
+    fn cancelLocal(_ group: InterpretedLocalGroup, _ depth: Int) throws(SilTrap) {
+        for task in group.tasks {
+            try cancel(task, depth)
+        }
+    }
+
+    fn local(_ name: String, _ operands: AnyValue[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let handle = SilInterpreter.integer(operands[0])
+        match name {
+            case "executor_new" => {
+                nextHandle += 1
+                let executor = InterpretedExecutor(handle)
+                executor.alone.executor = executor
+                executors[nextHandle] = executor
+                return nextHandle
+            }
+
+            case "executor_prepare" => {
+                let executor = executors[handle]!
+                try enterLocal(executor)
+                startingIn = localGroups[SilInterpreter.integer(operands[1])] ?? executor.alone
+                return none
+            }
+
+            case "executor_begin" => {
+                let executor = executors[handle]!
+                let task = executor.begun!
+                executor.begun = none
+                try stepLocal(executor, task)
+                return none
+            }
+
+            case "executor_run" => {
+                let executor = executors[handle]!
+                if executor.depth > 0 {
+                    throw SilTrap("'runReady' is called by a task of the same LocalExecutor, which runs until it waits", located: false)
+                }
+
+                try enterLocal(executor)
+                wakeSleepers()
+                pollSockets(0)
+                try pollSources()
+                try runLocal(executor)
+                return none
+            }
+
+            case "executor_has_ready" => {
+                let executor = executors[handle]!
+                return !executor.ready.isEmpty || !executor.later.isEmpty
+            }
+
+            case "executor_unfinished" => return executors[handle]!.unfinished
+
+            // Its tasks cancelled, and run once more.
+            case "executor_free" => {
+                let executor = executors[handle]!
+                if executor.unfinished > 0 {
+                    try cancelLocal(executor.alone, depth)
+                    if executor.depth == 0 && isOwner(executor) {
+                        try runLocal(executor)
+                    }
+                }
+
+                executors.remove(handle)
+                if executor.unfinished == 0 {
+                    executor.clear()
+                }
+
+                return none
+            }
+
+            case "group_new" => {
+                nextHandle += 1
+                let group = InterpretedLocalGroup()
+                group.executor = executors[handle]
+                localGroups[nextHandle] = group
+                return nextHandle
+            }
+
+            case "group_cancel" => {
+                let group = localGroups[handle]!
+                group.cancelled = true
+                try cancelLocal(group, depth)
+                return none
+            }
+
+            case "group_unfinished" => return localGroups[handle]!.tasks.count
+
+            // Its tasks are their executor's alone from now on.
+            case "group_free" => {
+                let group = localGroups[handle]!
+                try cancelLocal(group, depth)
+                let alone = group.executor!.alone
+                for task in group.tasks {
+                    task.local!.group = alone
+                    alone.tasks.append(task)
+                }
+
+                group.tasks = []
+                group.executor = none
+                localGroups.remove(handle)
+                return none
+            }
+
+            default => throw SilTrap("'sable_local_\(name)' is the runtime's, which the interpreter does not have; build the program to run it")
+        }
+    }
+}

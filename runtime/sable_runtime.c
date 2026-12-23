@@ -110,6 +110,7 @@ static void coverage_write(void) {}
 #if SABLE_RUNTIME_STANDARD
 #include "frames.c"
 #include "tasks.c"
+#include "executors.c"
 #ifdef SABLE_BROWSER
 #include "page.c"
 #endif

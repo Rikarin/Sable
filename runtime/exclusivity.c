@@ -48,6 +48,51 @@ static inline void accesses_swap(SableAccesses *other) {
     *other = here;
 }
 
+// The accesses of a task run in the middle of other code (executors.c) put
+// after that code's, which stay in progress: what it does then is checked
+// against both. A thread's list ends an access by the last of its storage, so
+// the code's stay where they are, before the task's.
+static inline void accesses_join(SableAccesses *other) {
+    if (other->count == 0) {
+        return;
+    }
+
+    SableAccesses *state = &sable_access_state;
+    int64_t count = state->count + other->count;
+    if (count > state->capacity) {
+        state->capacity = count * 2;
+        state->list = realloc(state->list, (size_t)state->capacity * sizeof(SableAccess));
+        if (state->list == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    memcpy(state->list + state->count, other->list, (size_t)other->count * sizeof(SableAccess));
+    state->count = count;
+    other->count = 0;
+}
+
+// And taken from it as the task waits, or finishes: those after the first 'around'.
+static inline void accesses_part(SableAccesses *other, int64_t around) {
+    SableAccesses *state = &sable_access_state;
+    int64_t count = state->count - around;
+    if (count <= 0) {
+        return;
+    }
+
+    if (count > other->capacity) {
+        other->capacity = count * 2;
+        other->list = realloc(other->list, (size_t)other->capacity * sizeof(SableAccess));
+        if (other->list == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    memcpy(other->list, state->list + around, (size_t)count * sizeof(SableAccess));
+    other->count = count;
+    state->count = around;
+}
+
 // A storage of no bytes still has a place: one byte of it.
 static bool overlaps(const SableAccess *access, const char *storage, int64_t size) {
     const char *end = storage + (size > 0 ? size : 1);

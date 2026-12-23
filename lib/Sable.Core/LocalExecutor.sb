@@ -1,0 +1,223 @@
+module Sable.Core
+
+/// An executor of a library's own: it runs tasks where and when the code that
+/// has it says, on that code's thread. What a game's frame loop runs its
+/// coroutines with, an interface's event loop its handlers, or a simulation
+/// its actors in an order of its own; C#'s `SynchronizationContext`, .NET's
+/// `TaskScheduler`.
+///
+/// `start` runs a task at once, there, up to its first wait, and gives its
+/// handle. From then on it goes on only in `runReady()`, which runs every task
+/// that can go on, in the order they became ready. So a task is never run in
+/// the middle of other code, nor on another thread, and may use what is not
+/// Sendable: the objects of the frame.
+///
+/// ```sable
+/// final class Door {
+///     var height = 0
+/// }
+///
+/// let frame = LocalExecutor()
+/// let frames = WaitList()      // woken once a frame
+/// let door = Door()
+/// let opening = frame.start {
+///     while door.height < 3 {
+///         door.height += 1
+///         await frames.park()
+///     }
+///
+///     return "open"
+/// }
+/// assert(door.height == 1)     // run up to its first wait
+///
+/// while !opening.isFinished {  // the program's own loop
+///     frames.wakeAll()
+///     frame.runReady()
+/// }
+///
+/// assert(door.height == 3)
+/// // In async code: assert(await opening.value.get() == "open")
+/// ```
+///
+/// **What a task waits for** may be anything: another task, a file, a socket,
+/// a sleep, an actor. It comes back to the executor, to go on in the next
+/// `runReady()`, whatever thread it was woken by. An async function it calls
+/// runs where it does. What it makes itself is a task as any other, on
+/// the worker threads: an `async let`, a group's child, `Task.spawn`'s, whose
+/// closures are `@Sendable` for that. An actor's code runs on the actor, and
+/// `@MainActor` code on the main thread; where the executor is that actor's or
+/// the main actor's own, there is no other place to go, and it runs in
+/// `runReady()` too.
+///
+/// **A library's own waits** are made of a `WaitList`, as `seconds(2)` or
+/// `nextFrame()` are: the task parks in it, and the library wakes it. Such a
+/// wait allocates nothing. One made with `parkCancellably()` and
+/// `Task.checkCancellation()` ends with a CancellationError once the task is
+/// cancelled.
+///
+/// **One turn.** `runReady()` runs the tasks ready as it is called, and those
+/// that they make ready, as one that waits for another's value is once that
+/// has finished. A task that says `await Task.yield()` goes on in the next
+/// call, and so does one woken by another thread meanwhile. A task cannot call
+/// it: that traps.
+///
+/// **When to call it.** `hasReady` says whether a task can go on, and
+/// `arrivals` is woken when one can and none could, so that a loop with
+/// nothing else to do may wait until then: `waitUntilReady()` in async code,
+/// and in a thread of the system's own loop, whatever a task that waits for
+/// `arrivals` does to wake it.
+///
+/// **Whose it is.** It is not Sendable: it belongs to the code that made it,
+/// which may be the main actor's, another actor's or one task's. While it has
+/// unfinished tasks, no other may start or run any, which traps where the
+/// compiler does not see it. A task is no child of the one that starts it,
+/// which does not wait for it, nor cancels it: `LocalTaskGroup` cancels the
+/// tasks of one owner. It has the priority of the code that starts it, for the
+/// tasks it makes itself; here tasks run in order, whatever their priority.
+///
+/// **Its end.** Letting go of the executor cancels its unfinished tasks and
+/// runs them once more, there and then, so that their `defer`s run. One that
+/// waits all the same never goes on, and what it holds is given back as the
+/// program ends. A task keeps what it captured, the executor too if that is
+/// among it: such a one is cancelled by who has its handle or its group.
+/// Waiting for a task of it where nothing is left to run it waits for what
+/// cannot come: in the program's own task that stops the program, saying that
+/// every task waits; a thread that blocks for it (`Thread.blockOn`) waits for
+/// ever.
+public final class LocalExecutor {
+    let handle: Int
+
+    /// Woken each time a task can go on and none could before: what a loop
+    /// that has nothing else to do waits for. It is Sendable, so that a task or
+    /// a thread elsewhere may wait for it and wake the loop its own way.
+    ///
+    /// ```sable
+    /// let frame = LocalExecutor()
+    /// let ticket = frame.arrivals.ticket
+    /// _ = frame.start { await Task.yield() }
+    /// assert(frame.hasReady && frame.arrivals.ticket == ticket + 1)
+    /// ```
+    public let arrivals: WaitList
+
+    /// An executor with no task.
+    public init() {
+        arrivals = WaitList()
+        handle = LocalExecutor.make(arrivals.handle)
+    }
+
+    deinit {
+        LocalExecutor.free(handle)
+    }
+
+    /// The body started as a task of the executor's: run now, here, up to its
+    /// first wait, before this returns. What it captures need not be Sendable.
+    /// The task's value is what the body gives or the error it throws,
+    /// CancellationError among them: `get()` gives the one or throws the other,
+    /// and needs no `try` where the body throws nothing.
+    ///
+    /// ```sable
+    /// let frame = LocalExecutor()
+    /// var steps: Int[] = []
+    /// let task = frame.start {
+    ///     steps.append(1)
+    ///     try await Task.sleep(nanoseconds: 3_600_000_000_000)
+    ///     steps.append(3)
+    /// }
+    /// steps.append(2)
+    /// task.cancel()
+    /// frame.runReady()
+    /// assert(steps == [1, 2] && task.isFinished)
+    /// ```
+    public fn start<T: Sendable, E: Error>(_ body: @escaping async () throws(E) -> T) -> Task<Outcome<T, E>> {
+        return start(in: 0, body)
+    }
+
+    fn start<T: Sendable, E: Error>(in group: Int, _ body: @escaping async () throws(E) -> T) -> Task<Outcome<T, E>> {
+        LocalExecutor.prepare(handle, group)
+        unsafe {
+            // Not run beside the code around it, as a task of Task.spawn's
+            // is, but in the middle of it: here, and in 'runReady()'.
+            let task = Task.spawn { await outcome(of: body) }
+            LocalExecutor.begin(handle)
+            return task
+        }
+    }
+
+    /// Runs every task that can go on, up to its next wait, in the order they
+    /// became ready, and those they make ready; returns once none can. Traps in
+    /// a task of the executor's own.
+    public fn runReady() {
+        LocalExecutor.run(handle)
+    }
+
+    /// Whether `runReady()` has a task to run.
+    public var hasReady: Bool => LocalExecutor.anyReady(handle)
+
+    /// How many of its tasks have not finished.
+    ///
+    /// ```sable
+    /// let frame = LocalExecutor()
+    /// _ = frame.start { await Task.yield() }
+    /// assert(frame.unfinishedCount == 1)
+    /// frame.runReady()
+    /// assert(frame.unfinishedCount == 0)
+    /// ```
+    public var unfinishedCount: Int => LocalExecutor.unfinished(handle)
+
+    /// Waits until `runReady()` has a task to run, or the running task is
+    /// cancelled: for async code that has nothing else to do.
+    ///
+    /// ```sable
+    /// fn answer() async -> Int {
+    ///     let frame = LocalExecutor()
+    ///     let task = frame.start { await Task.spawn { 6 * 7 }.value }
+    ///     while !task.isFinished {
+    ///         await frame.waitUntilReady()
+    ///         frame.runReady()
+    ///     }
+    ///
+    ///     return await task.value.get()
+    /// }
+    /// ```
+    public fn waitUntilReady() async {
+        while !Task.isCancelled {
+            let ticket = arrivals.ticket
+            if hasReady {
+                return
+            }
+
+            await arrivals.parkCancellably(since: ticket)
+        }
+    }
+
+    @builtin("local_executor_new")
+    static fn make(_ arrivals: Int) -> Int
+
+    @builtin("local_executor_free")
+    static fn free(_ handle: Int)
+
+    // The next task this thread spawns is the executor's, in the group or, for
+    // 0, in none; it is run by 'begin'.
+    @builtin("local_executor_prepare")
+    static fn prepare(_ handle: Int, _ group: Int)
+
+    @builtin("local_executor_begin")
+    static fn begin(_ handle: Int)
+
+    @builtin("local_executor_run")
+    static fn run(_ handle: Int)
+
+    @builtin("local_executor_has_ready")
+    static fn anyReady(_ handle: Int) -> Bool
+
+    @builtin("local_executor_unfinished")
+    static fn unfinished(_ handle: Int) -> Int
+}
+
+fn outcome<T, E: Error>(of body: async () throws(E) -> T) async -> Outcome<T, E> {
+    do {
+        return .Ok(try await body())
+    } catch {
+        return .Err(error)
+    }
+}

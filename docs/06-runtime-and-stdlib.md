@@ -1925,7 +1925,7 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     Task.sleep(for:), Timer, Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
                     (Task (isFinished, isCancellationRequested),
-                    TaskGroup, WaitList, AsyncSequence with map,
+                    TaskGroup, WaitList, LocalExecutor, LocalTaskGroup, AsyncSequence with map,
                     filter, compactMap, flatMap, prefix, dropFirst,
                     drop(while:), enumerated, scan, chained, distinct,
                     chunked, reduce, first(where:), allSatisfy, count,
@@ -6830,6 +6830,10 @@ closure runs and a panic in it is reported as not caught.
   and its children, so it does not invert; one waiting for an actor
   escalates the task holding it.
 
+- **A library's own executor** (runtime/executors.c, Sable.Core's
+  `LocalExecutor`) runs the tasks started on it where and when the code that
+  has it says: a frame loop's coroutines, an interface's handlers. See below.
+
 - **Epochs** (runtime/epochs.c) free what a lock-free collection unlinked
   once no thread can be reading it, as Rust's crossbeam-epoch does: an
   operation pins its thread (`Runtime.epochPin`, a store and a fence on the
@@ -6843,6 +6847,114 @@ closure runs and a panic in it is reported as not caught.
   (.NET's design, Vyukov's ring), each slot claimed by one compare-and-swap,
   a lock taken only to append a segment, the segments left behind retired
   so. The interpreter, one thread, frees what was retired as it unpins.
+
+### A library's own executor
+
+```sable
+import Sable.IO
+
+final class Door {                       // of the frame's: not Sendable
+    var height = 0
+}
+
+final class FrameLoop {
+    let executor = LocalExecutor()
+    let frames = WaitList()
+    var time: F64 = 0
+
+    // The waits are the library's own, made of a WaitList.
+    fn nextFrame() async throws(CancellationError) {
+        await frames.parkCancellably()
+        try Task.checkCancellation()
+    }
+
+    fn seconds(_ duration: F64) async throws(CancellationError) {
+        let end = time + duration
+        while time < end {
+            try await nextFrame()
+        }
+    }
+
+    fn turn(after passed: F64) {
+        time += passed
+        frames.wakeAll()
+        executor.runReady()
+    }
+}
+
+let loop = FrameLoop()
+let door = Door()
+let tasks = LocalTaskGroup(on: loop.executor)
+_ = tasks.start {
+    try await loop.seconds(2)
+    let text = try await AsyncFileHandle(taking: File.open("door.txt")).read(upTo: 10)
+    door.height = text.count             // on the loop's thread again
+}
+loop.turn(after: 0.016)
+tasks.cancelAll()                        // as the door goes: its waits end …
+loop.executor.runReady()                 // … and its defers run, here
+```
+
+**Where a task runs**
+
+| code | runs |
+|---|---|
+| the task's closure, and the `async` functions it calls | in `start`, up to the first wait; then in `runReady()` |
+| what it awaits elsewhere (a file, a socket, a sleep, another task) | there; the task goes on in the next `runReady()` |
+| an actor's method it calls | on the actor, taken at once if it is free; if it waits in there, on a worker; back in the next `runReady()` |
+| a method of the actor that has the executor, or `@MainActor` code where the main actor has it | in `runReady()`, as the code that calls that is on the actor already |
+| `async let`, a group's `spawn`, `Task.spawn`, `Task.blocking` in it | as anywhere: on the workers, their captures Sendable |
+
+**Why it is safe.** `start` takes a closure that is not `@Sendable`, so nothing
+of what it captured may be reached from two threads at once. It is not: the
+executor is a plain class, which the compiler lets no other task, thread or
+actor have (S3236, S3207, S3211); a task's body is resumed in two places
+only, `start` and `runReady()`, both called by who has the executor, one task
+at a time; a wake from another thread puts the task in the queue, under a lock,
+and runs nothing; and while a task is in an actor's method, on a worker, only
+that method's code runs, which was given what is Sendable. The task's handle is
+Sendable, and so is all it gives. What the compiler does not see (an executor in
+a `Mutex`, `unsafe`) stops at a check: while tasks are unfinished, only the
+actor or the task that started them may start or run any.
+
+**What was decided**
+
+- *`runReady()` in a task of the same executor* traps: it would run others in the
+  middle of that one. Another executor's may be run there.
+- *A turn* runs those ready as it is called and those that these make ready, so
+  that a task waiting for another's value goes on with it. `Task.yield()` is
+  until the next turn, and so is a wake from another thread while the turn
+  runs, which so comes to an end. A wait for the next frame is a `WaitList`
+  woken once a frame: a loop of them goes round once a frame, however often
+  `runReady()` is called.
+- *`start` in a task of it* runs the new one at once, in the middle of that
+  one, as it does in any code. It is a call: in a checked build an access in
+  progress around it is one for the task too (docs/02 §2.3).
+- *Whose child it is*: nobody's. The code that starts it does not wait for it and
+  its cancellation does not reach it; an owner's `LocalTaskGroup` does. It has
+  the priority and the task-locals of the code that starts it, as a child has.
+- *Priorities* do not order the queue, which is in the order tasks became ready; a
+  task's own children have its priority on the workers.
+- *Letting go of the executor* cancels its tasks and runs a last turn, so that
+  the waits a cancellation ends do, and `defer`s run, there. A task that waits
+  all the same never goes on; what it holds is given back as the program ends.
+  A `LocalTaskGroup` keeps its executor; letting go of the group cancels its
+  tasks, which end in the next turn.
+- *Blocking for such a task* where it would have to run cannot end. The program's
+  own task awaiting it, with nothing else to run, stops the program ("every
+  task is waiting"), and `Thread.blockOn` on a worker or in a task traps as it
+  does always; a thread of the program's own blocked on it waits for ever. Await
+  it from another task, or run turns until `isFinished`.
+- *A trap in a task* is a trap: it ends the program.
+- *Knowing that something is ready*: `hasReady`; `arrivals`, a `WaitList` woken as
+  a task is made ready and none was; and `waitUntilReady()`, which waits for it.
+  A system's own loop that sleeps is woken by a task that waits for `arrivals`,
+  with its `ticket` taken before `hasReady` is asked, so none is missed.
+- *`SABLE_WORKERS=0`, WASI and the interpreter*: the same, but the other tasks have
+  only the main thread, and run while the program's own task waits: a loop
+  awaits something once a turn (`await Task.yield()`) for these. Sleeps and
+  sockets are looked at in each `runReady()`.
+- *Allocations*: a wait allocates nothing; a start, the task and its frames.
 
 ### Threads, locals and parallel loops
 

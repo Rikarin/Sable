@@ -1,0 +1,83 @@
+module Sable.Core
+
+/// The tasks of one owner on a LocalExecutor, cancelled together: an object of
+/// a game or a window that has some keeps one, and they end with it. Unlike a
+/// `TaskGroup`'s children nobody waits for them, and unlike `task.cancel()`
+/// there is no handle to keep for each.
+///
+/// ```sable
+/// final class Door {
+///     let tasks: LocalTaskGroup
+///     let frames: WaitList
+///     var height = 0
+///
+///     init(_ frame: LocalExecutor, _ frames: WaitList) {
+///         tasks = LocalTaskGroup(on: frame)
+///         self.frames = frames
+///     }
+///
+///     fn open() {
+///         _ = tasks.start([weak self] {
+///             while let door = self {
+///                 door.height += 1
+///                 await door.frames.parkCancellably()
+///                 try Task.checkCancellation()
+///             }
+///         })
+///     }
+/// }
+///
+/// let frame = LocalExecutor()
+/// let frames = WaitList()
+/// let door = Door(frame, frames)
+/// door.open()
+/// door.tasks.cancelAll()
+/// frame.runReady()
+/// assert(door.height == 1 && door.tasks.isEmpty)
+/// ```
+///
+/// A cancelled task's waits end as `task.cancel()` ends them; it goes on, and
+/// its `defer`s run, in the executor's next `runReady()`. Letting go of the
+/// group cancels its tasks too: capture the owner weakly in one that is to end
+/// with it, as a task keeps what it captured until it has finished.
+public final class LocalTaskGroup {
+    let executor: LocalExecutor
+    let handle: Int
+
+    /// A group with no task, of tasks on the executor.
+    public init(on executor: LocalExecutor) {
+        self.executor = executor
+        handle = LocalTaskGroup.make(executor.handle)
+    }
+
+    deinit {
+        LocalTaskGroup.free(handle)
+    }
+
+    /// The body started on the executor, as its `start` does, and one of the
+    /// group's. In a group cancelled already, it starts cancelled.
+    public fn start<T: Sendable, E: Error>(_ body: @escaping async () throws(E) -> T) -> Task<Outcome<T, E>> {
+        return executor.start(in: handle, body)
+    }
+
+    /// Cancels every task of the group that has not finished, and every one
+    /// started in it from now on.
+    public fn cancelAll() {
+        LocalTaskGroup.cancel(handle)
+    }
+
+    /// Whether every task started in it has finished.
+    public var isEmpty: Bool => LocalTaskGroup.unfinished(handle) == 0
+
+    @builtin("local_group_new")
+    static fn make(_ executor: Int) -> Int
+
+    @builtin("local_group_free")
+    static fn free(_ handle: Int)
+
+    @builtin("local_group_cancel")
+    static fn cancel(_ handle: Int)
+
+    @builtin("local_group_unfinished")
+    static fn unfinished(_ handle: Int) -> Int
+}

@@ -20,6 +20,7 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
 import Sable.Process
+import Sable.Syntax
 import Sable.Testing
 import Sable.Text
 import Sable.Time
@@ -475,4 +476,59 @@ fn onlyWhatPassesNowIsCleared() throws {
         expect(fileNames(FuzzLayout.files(layout.crashes)) == left, "\(FuzzLayout.files(layout.crashes))")
         expect(layout.savedCrashes().map({ FuzzFailure.of($0).signature }) == ["fatal error: found it", "fatal error: found it", "hangs: stopped after 2 s"])
     })
+}
+
+/// The names after 'targets:' in fuzz.yml: a matrix's list, or one of its
+/// entries.
+fn nightlyTargets(_ workflow: String) -> String[] {
+    var found: String[] = []
+    for line in workflow.split("\n") {
+        let written = line.trimmed().replacing("- targets: ", with: "targets: ")
+        guard written.hasPrefix("targets: ") else {
+            continue
+        }
+
+        let names = written.replacing("targets: ", with: "").replacing("[", with: "").replacing("]", with: "")
+        for each in names.split(", ") where !each.hasPrefix("$") {
+            found.append(each)
+        }
+    }
+
+    return found
+}
+
+/// Every '@fuzz' function of the repository is in one of fuzz.yml's
+/// matrices: FuzzAudio's seven were in none, and nothing said so.
+@test
+fn theNightlyRunHasEveryTarget() throws {
+    let nightly = nightlyTargets(try File.read(".github/workflows/fuzz.yml"))
+    require(nightly.contains("FuzzText."), "\(nightly)")
+    var files = ["tools/fuzz/inline_layout.sb"]
+    for directory in ["tools/fuzz/targets", "compiler/fuzz"] {
+        for name in try Directory.list(directory) where name.hasSuffix(".sb") {
+            files.append(directory + "/" + name)
+        }
+    }
+
+    var count = 0
+    for file in files {
+        let text = try File.read(file)
+        guard let unit = CompilationUnitSyntax.cast(SyntaxNode(ParsedFile.parse(text, .host).root)), let named = text.split("\n").first(where: { $0.hasPrefix("module ") }) else {
+            fail("\(file) is no module's")
+            continue
+        }
+
+        let moduleName = named.replacing("module ", with: "").trimmed()
+        for member in unit.members {
+            guard let function = FunctionDeclarationSyntax.cast(member), function.attributes.contains(where: { $0.name.node.text.trimmed() == "fuzz" }) else {
+                continue
+            }
+
+            let target = "\(moduleName).\(function.identifier.name)"
+            count += 1
+            expect(nightly.contains(where: { target.contains($0) }), "\(target), of \(file), is in no matrix of .github/workflows/fuzz.yml")
+        }
+    }
+
+    expect(count > 50, "\(count) targets")
 }

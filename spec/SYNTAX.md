@@ -638,8 +638,8 @@ declaration (S1016); a local `let` or `var` takes none but `async`.
 
 ### Generators
 
-A function, method, computed property or closure whose result is
-`some Sequence<T>` or `some Iterator<T>` and whose body contains `yield` is a
+A function (a local one too), method, computed property or closure whose
+result is `some Sequence<T>` or `some Iterator<T>` and whose body contains `yield` is a
 **generator**: each `yield` gives the next element, and `return` (with no
 value), or the end of the body, ends it.
 
@@ -670,7 +670,8 @@ extension Sequence {                     // for every sequence, each its own
 ```
 
 - **Lazy.** Calling it runs nothing: it captures its arguments (and `self`)
-  by value. The body runs a step at a time, as `next()` asks for each
+  by value; a closure and a local function capture what is around them as
+  any other does. The body runs a step at a time, as `next()` asks for each
   element; each `makeIterator()` starts it afresh. An `inout` or `out`
   parameter is an error (S3483) — the call has returned before the body runs.
 - **Throwing.** A generator declared `throws(E)` (bare `throws`: `any

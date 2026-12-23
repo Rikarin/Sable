@@ -1013,11 +1013,16 @@ extension FunctionLowering {
             return
         }
 
+        let yielding = generator.generatorMade(callee)
         if !callee.ownTypeParameters.isEmpty {
             // It is instantiated for each call's type arguments, as a
             // generic function of the module is — with this instance's
             // for the type parameters around it.
             let genericName = generator.localFunctionName(function.name, callee.name)
+            if let made = yielding {
+                nameParts(made, genericName, local.syntax)
+            }
+
             if !generator.captures(callee) {
                 generator.declareLocalGeneric(callee, localBody, genericName, source, substitution)
                 return
@@ -1055,22 +1060,37 @@ extension FunctionLowering {
                 return
             }
 
+            let captures = generator.capturesOf(callee, localBody, [], selfLowered: { self.lowerType($0) })
+            let name = generator.localFunctionName(function.name, callee.name)
+            if let made = yielding {
+                // Its body, lowered with its type, may call it.
+                generator.names[callee] = name
+                locate(local.syntax)
+                if let value = generatorValue(local, localBody, captures, name, made, { self.localFunctionType(callee) }) {
+                    keepLocalFunction(callee, value, local)
+                }
+
+                return
+            }
+
             guard let thick = localFunctionType(callee) else {
                 fail(local.syntax, "the local function '\(callee.name)'")
                 return
             }
 
             locate(local.syntax)
-            let name = generator.localFunctionName(function.name, callee.name)
-            guard let value = closureOf(local, callee, localBody, thick, generator.capturesOf(callee, localBody, [], selfLowered: { self.lowerType($0) }), name) else {
+            guard let value = closureOf(local, callee, localBody, thick, captures, name) else {
                 return
             }
 
-            let holder = LocalSymbol("$" + callee.name, core.unit, none, false)
-            slots[holder] = newSlot(thick, callee.name)
-            bindLocal(holder, value, local.syntax, declaration: true)
-            localFunctions[callee] = holder
+            keepLocalFunction(callee, value, local)
             return
+        }
+
+        let name = generator.localFunctionName(function.name, callee.name)
+        if let made = yielding {
+            generator.names[callee] = name
+            nameParts(made, name, local.syntax)
         }
 
         guard let type = generator.signatureOf(callee, local.syntax, substitution) else {
@@ -1078,7 +1098,19 @@ extension FunctionLowering {
             return
         }
 
-        generator.lowerLocalFunction(callee, localBody, generator.localFunctionName(function.name, callee.name), type, source, substitution)
+        generator.lowerLocalFunction(callee, localBody, name, type, source, substitution)
+        if let made = yielding {
+            lowerParts(made, local.syntax)
+        }
+    }
+
+    /// Keeps the closure a local function is in a slot of its own, which its
+    /// calls read, for the rest of the scope.
+    fn keepLocalFunction(_ callee: FunctionSymbol, _ value: SilValue, _ local: BoundLocalFunction) {
+        let holder = LocalSymbol("$" + callee.name, core.unit, none, false)
+        slots[holder] = newSlot(value.type, callee.name)
+        bindLocal(holder, value, local.syntax, declaration: true)
+        localFunctions[callee] = holder
     }
 
     /// The closure a local function that captures is. A function type has
@@ -1093,7 +1125,7 @@ extension FunctionLowering {
             return none
         }
 
-        return lowerType(SilGen.typeOf(local)) as? ThickFunctionType
+        return lowerType(generator.localType(local)) as? ThickFunctionType
     }
 
     /// A local function that captures, as the closure it is: from its slot
@@ -1110,12 +1142,14 @@ extension FunctionLowering {
         }
 
         if local === symbol, let own = context, let thick = localFunctionType(local) {
-            let reference = emit(FunctionRefInst(function.name, thick.implementation))
+            // A generator's body is its iterator's; its code is its call's.
+            let name = generator.generatorMade(local) == none ? function.name : generator.names[local] ?? function.name
+            let reference = emit(FunctionRefInst(name, thick.implementation))
             return emit(PartialApplyInst(reference, emit(CopyValueInst(own)), thick))
         }
 
         if let holder = localFunctions[local] {
-            return expression(BoundLocalAccess(at.syntax, holder, narrowed: SilGen.typeOf(local)))
+            return expression(BoundLocalAccess(at.syntax, holder, narrowed: generator.localType(local)))
         }
 
         return missing(at, "the local function '\(local.name)' here")

@@ -373,3 +373,204 @@ fn main() {
         await run()
     }
 }
+//=== a-local-function-is-a-generator
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// #1725: a function declared in another's body may yield, and captures as
+// another local function does.
+sable run x.sb
+sable run -O2 x.sb
+sable interpret x.sb
+//--- x.sb
+module Main
+
+fn main() {
+    fn count(_ n: Int) -> some Sequence<Int> {
+        for i in 0..<n {
+            yield i
+        }
+    }
+
+    for x in count(2) {
+        print(x)
+    }
+
+    // A value never assigned again, a variable shared, and a closure.
+    let names = ["a", "b"]
+    var calls = 0
+    let mark = (s: String) => s + "!"
+    fn marked(from start: Int) -> some Sequence<String> {
+        calls += 1
+        defer {
+            calls += 10
+        }
+
+        for name in names[start..<names.count] {
+            yield mark(name)
+        }
+    }
+
+    print(calls)
+    let all = marked(from: 0)
+    for name in all {
+        print(name)
+    }
+
+    for name in all {
+        print(name)
+        break
+    }
+
+    print(calls)
+
+    // Itself, and another local generator.
+    fn down(_ n: Int) -> some Sequence<Int> {
+        if n == 0 {
+            return
+        }
+
+        yield n
+        for x in down(n - 1).map({ $0 }) {
+            yield x
+        }
+    }
+
+    fn both() -> some Sequence<Int> {
+        for x in down(2) {
+            yield x + calls
+        }
+
+        for x in count(1) {
+            yield x
+        }
+    }
+
+    print(both().map { $0 })
+
+    // One in a generator, over what that one captures.
+    fn outer(_ n: Int) -> some Sequence<Int> {
+        fn inner() -> some Sequence<Int> {
+            yield n * calls
+            calls += 1
+        }
+
+        for x in inner() {
+            yield x
+        }
+
+        for x in inner() {
+            yield x
+        }
+    }
+
+    print(outer(2).map { $0 })
+
+    // As a value, an iterator, and in a closure.
+    let f = count
+    print(f(3).map { $0 }.sum())
+    fn odd() -> some Iterator<Int> {
+        yield names.count + 1
+        yield 5
+    }
+
+    var iterator = odd()
+    print("\(iterator.next() ?? 0) \(iterator.next() ?? 0) \(iterator.next() == none)")
+    print([1, 2].map { n in marked(from: n - 1).map { $0 }.count })
+}
+//=== a-local-generator-throws-waits-and-is-generic
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1 SABLE_CHECK_LEAKS=1
+// #1725: one that throws, one that is async, one with type parameters of its
+// own, and those in a method and in a generic function.
+sable run x.sb
+sable run -O2 x.sb
+sable interpret x.sb
+//--- x.sb
+module Main
+
+struct Bad: Error {}
+
+struct Row {
+    let cells: Int[]
+
+    fn doubled() -> Int[] {
+        fn each() -> some Sequence<Int> {
+            for c in cells {
+                yield c * 2
+            }
+        }
+
+        return each().map { $0 }
+    }
+}
+
+fn pairs<T>(_ items: T[]) -> Int {
+    fn twice() -> some Sequence<T> {
+        for item in items {
+            yield item
+            yield item
+        }
+    }
+
+    var n = 0
+    for _ in twice() {
+        n += 1
+    }
+
+    return n
+}
+
+async fn waits() {
+    let step = 10
+    async fn ticks(_ n: Int) -> some AsyncSequence<Int> {
+        for i in 0..<n {
+            await Task.yield()
+            yield i * step
+        }
+    }
+
+    for await t in ticks(3) {
+        print(t)
+    }
+}
+
+async fn main() {
+    let limit = 2
+    fn upTo(_ n: Int) throws -> some Sequence<Int> {
+        for i in 0..<n {
+            if i == limit {
+                throw Bad()
+            }
+
+            yield i
+        }
+    }
+
+    do {
+        for try x in upTo(5) {
+            print(x)
+        }
+    } catch {
+        print("threw")
+    }
+
+    fn repeated<T>(_ item: T, _ n: Int) -> some Sequence<T> {
+        for _ in 0..<n {
+            yield item
+        }
+    }
+
+    fn capped<T>(_ items: T[]) -> some Sequence<T> {
+        for item in items[0..<limit] {
+            yield item
+        }
+    }
+
+    print(repeated("x", 2).map { $0 })
+    print(repeated(7, 1).map { $0 })
+    print(capped([1, 2, 3]).map { $0 })
+    print(capped(["a", "b", "c"]).map { $0 })
+    print(Row(cells: [1, 2]).doubled())
+    print("\(pairs([1, 2])) \(pairs(["a"]))")
+    await waits()
+}

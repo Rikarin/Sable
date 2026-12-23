@@ -36,6 +36,10 @@ struct TestOptions {
     /// place of the harness, for any target, with no C compiler or sysroot.
     var emitsIr: Bool = false
 
+    /// '--emit sil' and '--emit asm', and '--function': what the tests
+    /// chosen were compiled to, or the functions named, in place of a run.
+    var emits: EmittedFunctions = EmittedFunctions()
+
     /// The workspace members '-p' names, each given once or more.
     var packageNames: String[] = []
 
@@ -86,7 +90,7 @@ struct TestCommand {
 
     /// The options each run of the selection is given as they were, after
     /// its own: how the harness is built and run.
-    static let passedNames: String[] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "harness-out", "emit"]
+    static let passedNames: String[] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "harness-out", "emit", "function"]
 
     static fn badUsage() -> Int {
         Lines.writeError("\(TestCommand.usage)\(Platform.newline)")
@@ -230,7 +234,13 @@ struct TestCommand {
             options.output = NativeBuild.fullPath(path)
         }
 
-        options.emitsIr = parsed.value("emit") == "llvm-ir"
+        let stages = parsed.values("emit")
+        options.emitsIr = stages.contains("llvm-ir")
+        options.emits = EmittedFunctions(sil: stages.contains("sil"), asm: stages.contains("asm"), named: parsed.values("function"))
+        if options.emits.isAsked ? options.emitsIr || options.output != none || options.coverage : !options.emits.named.isEmpty {
+            return TestCommand.badUsage()
+        }
+
         if options.emitsIr && options.output == none {
             Lines.writeError("sable: --emit llvm-ir writes the harness's IR to --harness-out's path\(Platform.newline)")
             return TestCommand.badUsage()
@@ -487,7 +497,7 @@ struct TestCommand {
 
         // A package's harness built before from the same sources, with the
         // same options, is run again (TestCommandMembers.sb).
-        let kept = TestCommand.keptHarness(options, trees, cache)
+        let kept = options.emits.isAsked ? none : TestCommand.keptHarness(options, trees, cache)
         var measuring: CoverageMap? = none
         let steps = BuildSteps.current
         steps.start()
@@ -507,7 +517,7 @@ struct TestCommand {
             let harnessName = HarnessParts.name(directory, cache, own, options)
             plan.add(3)
             let inParts = partsContext?.seen(harnessName) == true ? partsContext : none
-            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none, target: options.target, parts: inParts)
+            var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none, apart: options.emits.isAsked, target: options.target, parts: inParts)
 
             plan.step()
             plan.step()
@@ -533,13 +543,22 @@ struct TestCommand {
                 return 0
             }
 
+            // Named functions alone need no harness that runs.
+            if options.emits.isAsked && !options.emits.takesChosen(options.harnessArguments) {
+                steps.finish()
+                return options.emits.write(result, native, Set())
+            }
+
             if let problem = NativeBuild.missingRuntimeCompiler(native) {
                 Lines.writeError("sable: \(problem)\(Platform.newline)")
                 return 1
             }
 
             let build = inParts != none && result.emitted == none ? HarnessParts.build(result, inParts!, executable, native, steps.packageName, plan) : BuildSteps.wholeProgram { NativeBuild.build(result.emitted!, executable, native) }
-            result.emitted = none
+            if !options.emits.isAsked {
+                result.emitted = none
+            }
+
             if build.succeeded, let context = partsContext {
                 _ = try? File.write(context.seenPath(harnessName), harnessName + "\n")
             }
@@ -554,6 +573,11 @@ struct TestCommand {
             }
 
             plan.close()
+            if options.emits.isAsked {
+                steps.finish()
+                return TestCommand.emit(options, executable, result, native)
+            }
+
             TestCommand.keepHarness(kept, executable, result.warnings)
             measuring = result.coverage
         }
@@ -640,6 +664,31 @@ struct TestCommand {
         }
 
         return code
+    }
+
+    /// What the tests that the harness's arguments select were compiled to,
+    /// and the functions named.
+    static fn emit(_ options: TestOptions, _ executable: String, _ built: HarnessResult, _ native: NativeOptions) -> Int {
+        if !TestCommand.runsHere(native.targetOrHost) || native.targetOrHost.runsOnDevice {
+            Lines.writeError("sable: which tests are chosen is the harness's to say, and this machine does not run one for \(native.targetOrHost.given): name them by --function alone\(Platform.newline)")
+            return 1
+        }
+
+        var describing = ["--describe"]
+        describing.append(contentsOf: options.harnessArguments)
+        let described = TestRunner.capture(executable, describing, [], none)
+        if !described.started || described.status != 0 {
+            Lines.writeError(described.errors)
+            return described.started && described.status > 0 ? described.status : 1
+        }
+
+        // A case is 'Module.function(arguments)': its function's.
+        var chosen = Set<String>()
+        for test in TestRunner.parse(described.output).0 {
+            chosen.insert(String(test.name.split("(", maxSplits: 1, omittingEmpty: false)[0]))
+        }
+
+        return options.emits.write(built, native, chosen)
     }
 
     static fn execute(_ executable: String, _ options: TestOptions, _ environment: (String, String)[]) -> Int {

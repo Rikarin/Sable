@@ -1,0 +1,101 @@
+module Main
+
+// What '--emit sil' and '--emit asm' print of the harness 'sable test' and
+// 'sable bench' build: the functions of the tests or benchmarks chosen and
+// those '--function' names (#783, #1221); and which functions such a name
+// takes, for 'sable dump' too.
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Sable.Collections
+
+/// Which stages '--emit' asks for, and the functions '--function' names: each a
+/// SIL name ('Module.Type.method'), which takes it and its closures and
+/// specialisations; one ending in '*', every function whose name starts with
+/// what is before it.
+struct EmittedFunctions: Sendable {
+    var sil: Bool = false
+    var asm: Bool = false
+    var named: String[] = []
+
+    /// Whether anything is printed, in place of a run.
+    var isAsked: Bool => sil || asm
+
+    /// Whether the tests or benchmarks are printed: those the filters given
+    /// choose, or, where nothing is chosen or named, every one. Named
+    /// functions alone are printed alone.
+    fn takesChosen(_ harnessArguments: String[]) -> Bool {
+        return named.isEmpty || !harnessArguments.isEmpty
+    }
+
+    /// Writes them, of the harness built with the options; the exit code: 1
+    /// where a name is of no function, misspelt, or, in the assembly,
+    /// inlined into each of its callers. 'chosen' is the names of the tests
+    /// or benchmarks chosen, as 'Module.function'.
+    fn write(_ built: HarnessResult, _ native: NativeOptions, _ chosen: Set<String>) -> Int {
+        guard let silModule = built.silModule, let emitted = built.emitted else {
+            return 1
+        }
+
+        var inSil = Set<String>()
+        var inAssembly = Set<String>()
+        if sil {
+            for function in silModule.functions {
+                if !function.blocks.isEmpty && EmittedFunctions.wanted(function.name, chosen, named, &inSil) {
+                    Lines.out(SilPrinter.print(function))
+                }
+            }
+        }
+
+        if asm {
+            let assembly = NativeBuild.linkedAssembly(emitted.isTaken ? built.again!() : emitted, native)
+            if !assembly.succeeded {
+                Lines.writeError(assembly.output)
+                return 1
+            }
+
+            for (symbol, text) in NativeBuild.functionsOf(assembly.output) {
+                if symbol.hasPrefix("sable.") && EmittedFunctions.wanted(String(symbol.dropFirst(6)), chosen, named, &inAssembly) {
+                    Lines.out(text)
+                }
+            }
+        }
+
+        var status = 0
+        for name in named {
+            if sil && !inSil.contains(name) {
+                Lines.error("sable: no function '\(name)' in the SIL")
+                status = 1
+            }
+
+            if asm && !inAssembly.contains(name) {
+                Lines.error("sable: no function '\(name)' in the assembly\(sil && inSil.contains(name) ? ": it is inlined into each of its callers" : "")")
+                status = 1
+            }
+        }
+
+        return status
+    }
+
+    /// Whether the function 'symbol' is printed: one chosen, or one of its
+    /// closures, 'Module.function$…', or one that a name takes, each name
+    /// that does added to 'found'.
+    static fn wanted(_ symbol: String, _ chosen: Set<String>, _ named: String[], _ found: inout Set<String>) -> Bool {
+        let base = String(symbol.split("$", maxSplits: .max, omittingEmpty: false)[0])
+        var taken = chosen.contains(base)
+        for name in named {
+            if EmittedFunctions.takes(name, symbol) || name == base {
+                found.insert(name)
+                taken = true
+            }
+        }
+
+        return taken
+    }
+
+    /// Whether a name is the function 'symbol''s; or, ending in '*', is of
+    /// every function whose name starts with what is before it.
+    static fn takes(_ name: String, _ symbol: String) -> Bool {
+        return name.hasSuffix("*") ? symbol.hasPrefix(String(name.dropLast(1))) : name == symbol
+    }
+}

@@ -214,7 +214,13 @@ fn dump(_ parsed: ParsedArguments) -> Int {
     let layer = parsed.value("layer") ?? ""
     let layers = ["tokens", "tree", "symbols", "bound", "diagnostics", "roundtrip", "reparse", "interface", "sil", "ir", "asm"]
     if !layers.contains(layer) || (parsed.flag("each-pass") && layer != "sil") || (parsed.flag("after-llvm") && layer != "ir")
-        || (parsed.contains("function") && layer != "sil" && layer != "ir") {
+        || (parsed.contains("function") && layer != "sil" && layer != "ir" && layer != "asm") {
+        return ToolCommands.badUsage("dump")
+    }
+
+    // A package's functions, by name, or one file's.
+    let ofPackage = parsed.values("inputs").isEmpty && parsed.contains("function")
+    if !ofPackage && (parsed.values("inputs").isEmpty || parsed.contains("package") || parsed.contains("bin")) {
         return ToolCommands.badUsage("dump")
     }
 
@@ -263,6 +269,24 @@ fn dump(_ parsed: ParsedArguments) -> Int {
     }
 
     let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
+    var program = SourceProgram()
+    if ofPackage {
+        guard let own = PackageCommand.sourceProgram(parsed, optimise: optimise, target: triple != none ? target : none) else {
+            return 1
+        }
+
+        program = own
+    } else if inputs.count == 1 && (layer == "sil" || layer == "ir" || layer == "asm") {
+        let path = inputs[0]
+        program.trees = [SourceFile(path.replacing("\\", with: "/"), .parse(Library.source(path), options), directory: BuildCommand.directoryOf(path))]
+    }
+
+    let isCompiled = !program.trees.isEmpty
+    // Of a package's library, what is asked for is kept, whatever calls it.
+    let keeping: ((String) -> Bool)? = program.isLibrary ? { name in
+        functions.contains(where: { EmittedFunctions.takes($0, name) })
+    } : none
+
     let output = TextBuilder()
     var status = 0
     if layer == "tokens" {
@@ -356,7 +380,7 @@ fn dump(_ parsed: ParsedArguments) -> Int {
                 output.append("\n\n")
             }
         }
-    } else if layer == "sil" && inputs.count == 1 {
+    } else if layer == "sil" && isCompiled {
         // With --each-pass, each pass's module is written as it is printed
         // (#676): all of them, for a large program, are more than one
         // string holds.
@@ -369,7 +393,7 @@ fn dump(_ parsed: ParsedArguments) -> Int {
         }
 
         Library.releasesAfterLowering = true
-        let (text, _, failed) = sil(inputs[0], options, eachPass, level ?? "0", eachPassTo: eachPass ? streamed : none)
+        let (text, _, failed) = Pipeline.compile(program.trees, eachPass, optLevel: level ?? "0", library: program.isLibrary, eachPassTo: eachPass ? streamed : none, keeping: keeping)
         if failed {
             output.append(text)
             var written = StandardOutput()
@@ -378,13 +402,13 @@ fn dump(_ parsed: ParsedArguments) -> Int {
         }
 
         keepFunctions(output, text, false, functions, found)
-        status = missingFunctions(found, false, functions)
-    } else if layer == "asm" && inputs.count == 1 {
+        status = missingFunctions(found, "SIL", functions)
+    } else if layer == "asm" && isCompiled {
         // The program's module compiled to the target's assembly in this
         // process, at its opt-level, as an object of it is: what the tests
         // of a frame read, with no clang of another LLVM to read the IR.
         Library.releasesAfterLowering = true
-        let (_, compiled, failed) = sil(inputs[0], options, false, level ?? "0", printing: false)
+        let (_, compiled, failed) = Pipeline.compile(program.trees, false, optLevel: level ?? "0", printing: false, library: program.isLibrary, keeping: keeping)
         if failed {
             return 1
         }
@@ -401,14 +425,29 @@ fn dump(_ parsed: ParsedArguments) -> Int {
                 return 1
             }
 
-            output.append(assembly.output)
+            if functions.isEmpty {
+                output.append(assembly.output)
+            } else {
+                let found = FoundFunctions()
+                for (symbol, text) in NativeBuild.functionsOf(assembly.output) {
+                    let name = symbol.hasPrefix("sable.") ? String(symbol.dropFirst(6)) : symbol
+                    for given in functions where EmittedFunctions.takes(given, name) || EmittedFunctions.takes(given, symbol) {
+                        found.names.insert(given)
+                        output.append(text)
+                        output.append("\n")
+                        break
+                    }
+                }
+
+                status = missingFunctions(found, "assembly", functions)
+            }
         }
-    } else if layer == "ir" && inputs.count == 1 {
+    } else if layer == "ir" && isCompiled {
         // The program's IR after the passes of its opt-level, as 'sable
         // build --emit llvm-ir' writes it: no debug information, the
         // target's header first (DumpCommand).
         Library.releasesAfterLowering = true
-        let (_, compiled, failed) = sil(inputs[0], options, false, level ?? "0", printing: false)
+        let (_, compiled, failed) = Pipeline.compile(program.trees, false, optLevel: level ?? "0", printing: false, library: program.isLibrary, keeping: keeping)
         if failed {
             return 1
         }
@@ -604,24 +643,16 @@ fn bound(_ path: String, _ options: ParseOptions) -> String {
     return output.build()
 }
 
-/// The program lowered to SIL and through the passes of the opt-level
-/// ('Pipeline.compile'), the file as given its name.
-fn sil(_ path: String, _ options: ParseOptions, _ eachPass: Bool, _ optLevel: String, printing: Bool = true, eachPassTo: ((String) -> Void)? = none) -> (String, SilModule?, Bool) {
-    let text = Library.source(path)
-    let tree = SourceFile(path.replacing("\\", with: "/"), .parse(text, options), directory: BuildCommand.directoryOf(path))
-    return Pipeline.compile([tree], eachPass, optLevel: optLevel, printing: printing, eachPassTo: eachPassTo)
-}
-
 /// Of a SIL or IR dump, the functions of the names given, each from its
 /// first line ('sil @name', 'define ... @name(') to its closing brace and a
 /// blank line, with each '// after' line of '--each-pass'; or all of it when
-/// no name is given. An IR function is named as in SIL, or with the
-/// 'sable.' its symbol has. Returns the exit status: 1 when a name is of no
+/// no name is given; 'M.f*' is each whose name starts with 'M.f'. An IR
+/// function is named as in SIL, or with the 'sable.' its symbol has. Returns the exit status: 1 when a name is of no
 /// function. DumpCommand.OnlyFunctions.
 fn onlyFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: String[]) -> Int {
     let found = FoundFunctions()
     keepFunctions(output, text, ir, names, found)
-    return missingFunctions(found, ir, names)
+    return missingFunctions(found, ir ? "IR" : "SIL", names)
 }
 
 /// The names of the functions 'keepFunctions' kept, over every piece of a
@@ -652,7 +683,7 @@ fn keepFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: Str
         var wanted: String? = none
         if let name = functionName(line, ir) {
             for given in names {
-                if wanted == none && (given == name || (ir && "sable." + given == name)) {
+                if wanted == none && (EmittedFunctions.takes(given, name) || (ir && EmittedFunctions.takes("sable." + given, name))) {
                     wanted = given
                 }
             }
@@ -681,11 +712,11 @@ fn keepFunctions(_ output: TextBuilder, _ text: String, _ ir: Bool, _ names: Str
 
 /// The exit status of a dump limited to functions: 1, each named, when a
 /// name given is of no function kept.
-fn missingFunctions(_ found: FoundFunctions, _ ir: Bool, _ names: String[]) -> Int {
+fn missingFunctions(_ found: FoundFunctions, _ dumped: String, _ names: String[]) -> Int {
     var status = 0
     for name in names {
         if !found.names.contains(name) {
-            printFailure("sable: no function '\(name)' in the \(ir ? "IR" : "SIL")")
+            printFailure("sable: no function '\(name)' in the \(dumped)")
             status = 1
         }
     }

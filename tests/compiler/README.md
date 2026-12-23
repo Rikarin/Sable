@@ -233,10 +233,10 @@ Views:
 - `claims`: the `//!` claims of the case's files are compared with the
   diagnostics it reported (below).
 
-`sable dump sil` and `dump ir` take `--function <name>` (repeatable): only
-that function of the program, `sil @<name>` or its `define`, to its closing
-brace, with `--each-pass` under each pass's line; a name of no function
-exits 1. It is `view: sil <name>` done by the compiler, and the IR's only
+`sable dump sil`, `dump ir` and `dump asm` take `--function <name>`
+(repeatable): only that function of the program, `sil @<name>` or its
+`define`, to its closing brace, with `--each-pass` under each pass's line, or
+for `'<prefix>*'` each whose name starts so; a name of no function exits 1. It is `view: sil <name>` done by the compiler, and the IR's only
 such filter.
 
 Checks:

@@ -10,9 +10,17 @@ module Main
 // 'clean', 'debug', 'repl', 'target' and 'toolchain' their commands'.
 
 import Compiler.CodeGen
+import Compiler.Symbols
 import Sable.Collections
 import Sable.CommandLine
 import Sable.IO
+
+/// The files of a program 'sable dump' lowers, its entry file first, or of a
+/// library, which has none.
+struct SourceProgram {
+    var trees: SourceFile[] = []
+    var isLibrary: Bool = false
+}
 
 struct PackageCommand {
     /// The options of a package's build (ArgumentParser.buildingPackage),
@@ -80,6 +88,50 @@ struct PackageCommand {
     /// The workspace of this directory (PackageCommand.LoadWorkspace); with
     /// 'listing', to list its members, those with errors too.
     static fn loadWorkspace(listing: Bool = false) throws(PackageError) -> Workspace => try .load(NativeBuild.fullPath("."), listing: listing)
+
+    /// The program 'sable dump' is asked for of the package in this
+    /// directory or the nearest above it, or '-p''s: its library, or the
+    /// binary '--bin' names, or the one it has where it has no library;
+    /// none, having said why, where there is none, or its generators fail.
+    static fn sourceProgram(_ parsed: ParsedArguments, optimise: Bool, target: NativeTarget?) -> SourceProgram? {
+        do {
+            let workspace = try PackageCommand.loadWorkspace()
+            let members = try PackageBuilder.selected(workspace, parsed.values("package"))
+            guard members.count == 1, let member = members.first else {
+                throw PackageError(HarnessPrograms.severalMembers(workspace))
+            }
+
+            var bin: BinTarget? = none
+            if let named = parsed.value("bin") {
+                bin = member.bins.first(where: { $0.name == named })
+                if bin == none {
+                    throw PackageError("no binary called '\(named)' in \(member.name)")
+                }
+            } else if member.librarySources().isEmpty {
+                if member.bins.count != 1 {
+                    throw PackageError(member.bins.isEmpty ? "\(member.name) has no library and no binary" : "\(member.name) has no library and several binaries; say which with --bin: \(member.bins.map { $0.name }.joined(separator: ", "))")
+                }
+
+                bin = member.bins[0]
+            }
+
+            var request = BuildRequest()
+            request.packageNames = [member.name]
+            request.profile = optimise ? "release" : "dev"
+            request.target = target
+            let graph = try PackageBuilder.resolve(workspace, request)
+            let generated = PackageGenerators.run(graph, member.name, optimise: optimise)
+            if !generated.errors.isEmpty {
+                PackageBuilder.failed(generated.errors, member.name)
+                return none
+            }
+
+            return SourceProgram(trees: try PackageBuilder.program(graph, member.name, bin, generated, optimise: optimise, target: target), isLibrary: bin == none)
+        } catch {
+            _ = PackageCommand.report(error)
+            return none
+        }
+    }
 
     /// A package system's error on standard error, as the C#'s Report
     /// writes it; the exit code, 1.

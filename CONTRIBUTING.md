@@ -354,7 +354,10 @@ and never to change the tree.
 `sable dump tree <file.sb>` prints the syntax tree, every node, token and
 trivia, including the missing tokens and skipped text error recovery
 produces; `sable dump tokens` the tokens. `--emit sil` and `--emit llvm-ir`
-print what a file lowers to (`sable build <file.sb> --emit sil`).
+print what a file lowers to (`sable build <file.sb> --emit sil`), and
+`--function <name>` one function of it: of a file or a package, `sable dump
+sil -p <member> --function <name>`; of the tests, `sable test --emit sil
+--function <name>`.
 
 ## Fuzzing
 

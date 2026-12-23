@@ -1,0 +1,150 @@
+module Sable.Serialize
+
+// What a decoder keeps of a value's members besides the value: those it
+// leaves out ('excluding'), and, where the format's options refuse a member
+// that nothing reads ('rejectUnknownMembers'), those that have been read.
+// The decoders of TOML, YAML, CBOR and MessagePack have one each, or none
+// where there is nothing to keep, so that reading costs nothing more; a
+// JsonDecoder keeps the same by where each key lies (JsonInput).
+
+// The members read of one value, and of the values in it. An alias's value
+// is another at each place it stands for, as each is read by itself.
+final class MemberReads {
+    var members: [String: MemberReads] = [:]
+    var elements: [Int: MemberReads] = [:]
+
+    // Whether the value was read as it is, all that is in it with it.
+    var isWhole: Bool = false
+}
+
+// What was read, in order: a checkpoint is a place in it.
+final class MemberJournal {
+    var entries: MemberJournalEntry[] = []
+}
+
+// A member of the value read, or the whole of the value where there is no
+// key.
+struct MemberJournalEntry {
+    let reads: MemberReads
+    let key: String?
+}
+
+package final class MemberScope {
+    let excluded: String[]
+    let reads: MemberReads?
+    let journal: MemberJournal
+
+    init(_ reads: MemberReads?, _ journal: MemberJournal, excluded: String[] = []) {
+        self.reads = reads
+        self.journal = journal
+        self.excluded = excluded
+    }
+
+    /// The scope of a document's root, which keeps what is read; none where
+    /// unknown members are not refused.
+    package static fn root(rejectUnknownMembers: Bool) -> MemberScope? {
+        return rejectUnknownMembers ? MemberScope(MemberReads(), MemberJournal()) : none
+    }
+
+    /// The scope of the same value with the keys left out too.
+    package static fn excluding(_ keys: String[], from scope: MemberScope?) -> MemberScope {
+        guard let scope = scope else {
+            return MemberScope(none, MemberJournal(), excluded: keys)
+        }
+
+        var all = scope.excluded
+        all.append(contentsOf: keys)
+        return MemberScope(scope.reads, scope.journal, excluded: all)
+    }
+
+    package fn excludes(_ key: String) -> Bool {
+        return excluded.contains(key)
+    }
+
+    /// The member counts as read: the scope of its value.
+    package fn member(_ key: String) -> MemberScope? {
+        guard let reads = reads else {
+            return none
+        }
+
+        if let known = reads.members[key] {
+            return MemberScope(known, journal)
+        }
+
+        let made = MemberReads()
+        reads.members[key] = made
+        journal.entries.append(MemberJournalEntry { reads: reads, key: key })
+        return MemberScope(made, journal)
+    }
+
+    /// The scope of a sequence's element.
+    package fn element(_ index: Int) -> MemberScope? {
+        guard let reads = reads else {
+            return none
+        }
+
+        if let known = reads.elements[index] {
+            return MemberScope(known, journal)
+        }
+
+        let made = MemberReads()
+        reads.elements[index] = made
+        return MemberScope(made, journal)
+    }
+
+    /// The value was read as it is: every member in it counts as read.
+    package fn readWhole() {
+        if let reads = reads {
+            if !reads.isWhole {
+                reads.isWhole = true
+                journal.entries.append(MemberJournalEntry { reads: reads, key: none })
+            }
+        }
+    }
+
+    /// Where reading stands (`Decoder.checkpoint()`).
+    package var checkpoint: Int => journal.entries.count
+
+    /// What was read since the checkpoint is unread again.
+    package fn rollBack(to checkpoint: Int) {
+        while journal.entries.count > checkpoint {
+            let entry = journal.entries.removeLast()
+            if let key = entry.key {
+                entry.reads.members.remove(key)
+            } else {
+                entry.reads.isWhole = false
+            }
+        }
+    }
+
+    /// Throws `UnknownMember` for the first member of a map in the value
+    /// that nothing has read; 'value' is a decoder of it with no scope.
+    package fn requireEveryMemberRead<D: Decoder>(of value: D) throws(SerializeError) {
+        if let reads = reads {
+            try requireRead(value, reads)
+        }
+    }
+}
+
+fn requireRead<D: Decoder>(_ value: D, _ reads: MemberReads?) throws(SerializeError) {
+    if reads?.isWhole ?? false {
+        return
+    }
+
+    let kind = value.kind
+    if kind == .Map {
+        for member in try value.decodeMap() {
+            guard let read = reads?.members[member.key] else {
+                throw .UnknownMember(path: value.path, name: member.key)
+            }
+
+            try requireRead(member.value, read)
+        }
+    } else if kind == .Sequence {
+        var index = 0
+        for element in try value.decodeSequence() {
+            try requireRead(element, reads?.elements[index])
+            index += 1
+        }
+    }
+}

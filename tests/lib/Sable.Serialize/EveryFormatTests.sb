@@ -50,6 +50,228 @@ fn anErrorsPathIsTheSameInEveryFormat() {
     }
 }
 
+// ---- Members a type has not (rejectUnknownMembers) ------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Sensor {
+    var sensor: String
+
+    @serialize(defaulted)
+    var value: Int = 6
+
+    @serialize(skip)
+    var session: String = ""
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(untagged)
+union Either {
+    Pair(a: Int, b: String)
+    Single(a: Int)
+}
+
+@derive(Serializable, Equatable, Debug)
+union Shape {
+    Dot
+    Circle(radius: Int)
+    At(Sensor)
+}
+
+@derive(Serializable, Equatable, Debug)
+@serialize(tag: "type")
+union Event {
+    Click(x: Int, y: Int)
+    Idle
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Contact {
+    var mail: String
+    var phone: String?
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Person {
+    var name: String
+
+    @serialize(flatten)
+    var contact: Contact
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Counted {
+    var name: String
+
+    @serialize(flatten)
+    var rest: [String: Int]
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Outer {
+    var name: String
+    var inner: Sensor
+    var tags: [String: Int]
+    var list: Sensor[]
+}
+
+// What reading the JSON's value as the type says in each format, with
+// unknown members refused: 'ok', or the error.
+fn strictly<T: Serializable>(_ type: T.Type, _ json: String) throws -> String[] {
+    fn said(_ read: () throws -> T) -> String {
+        do {
+            _ = try read()
+            return "ok"
+        } catch {
+            return error.description()
+        }
+    }
+
+    let node = try Json.decode(YamlNode.self, from: json)
+    let yaml = try Yaml.encode(node)
+    let toml = try Toml.encode(node)
+    let cbor = try Cbor.encode(node)
+    let packed = try MessagePack.encode(node)
+    // Without the option, each takes it.
+    _ = try Yaml.decode(type, from: yaml)
+    _ = try Toml.decode(type, from: toml)
+    _ = try Cbor.decode(type, from: cbor)
+    _ = try MessagePack.decode(type, from: packed)
+    return [
+        said { try Json.decode(type, from: json, options: ParseOptions(rejectUnknownMembers: true)) },
+        said { try Yaml.decode(type, from: yaml, YamlOptions(rejectUnknownMembers: true)) },
+        said { try Toml.decode(type, from: toml, rejectUnknownMembers: true) },
+        said { try TomlDocument.parse(toml).decode(type, rejectUnknownMembers: true) },
+        said { try Cbor.decode(type, from: cbor, rejectUnknownMembers: true) },
+        said { try MessagePack.decode(type, from: packed, rejectUnknownMembers: true) },
+    ]
+}
+
+fn expectStrictly<T: Serializable>(_ type: T.Type, _ json: String, _ said: String) throws {
+    assertEqual(try strictly(type, json), String[](repeating: said, count: 6), json)
+}
+
+@test
+fn everyFormatRefusesAMemberNoFieldReads() throws {
+    try expectStrictly(Sensor.self, #"{"sensor": "a", "value": 1}"#, "ok")
+    try expectStrictly(Sensor.self, #"{"sensor": "a", "valeu": 1}"#, "$: 'valeu' is not a member of the type")
+    try expectStrictly(Sensor.self, #"{"sensor": "a", "session": "s"}"#, "$: 'session' is not a member of the type")
+    let good = #"{"name": "n", "inner": {"sensor": "s"}, "tags": {"x": 1}, "list": [{"sensor": "t", "value": 2}]}"#
+    try expectStrictly(Outer.self, good, "ok")
+    let inside = #"{"name": "n", "inner": {"sensor": "s", "it's": 1}, "tags": {}, "list": []}"#
+    try expectStrictly(Outer.self, inside, "$.inner: 'it's' is not a member of the type")
+    let inList = #"{"name": "n", "inner": {"sensor": "s"}, "tags": {}, "list": [{"sensor": "t"}, {"sensor": "u", "x": {"deep": 1}}]}"#
+    try expectStrictly(Outer.self, inList, "$.list[1]: 'x' is not a member of the type")
+}
+
+@test
+fn everyFormatCountsWhatAFlattenedFieldReads() throws {
+    try expectStrictly(Person.self, #"{"name": "n", "mail": "m", "phone": "p"}"#, "ok")
+    try expectStrictly(Person.self, #"{"name": "n", "mail": "m", "fone": "p"}"#, "$: 'fone' is not a member of the type")
+    try expectStrictly(Counted.self, #"{"name": "n", "a": 1, "b": 2}"#, "ok")
+}
+
+@test
+fn everyFormatForgetsWhatAFailedCaseRead() throws {
+    // Pair reads 'b' and fails at it; Single takes the value, without 'b'.
+    try expectStrictly(Wrapped.self, #"{"all": [{"a": 1}, {"a": 2, "b": "y"}]}"#, "ok")
+    try expectStrictly(Wrapped.self, #"{"all": [{"a": 1}, {"a": 1, "b": 2}]}"#, "$.all[1]: 'b' is not a member of the type")
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Wrapped {
+    var all: Either[]
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Drawn {
+    var shapes: Shape[]
+    var events: Event[]
+}
+
+@test
+fn everyFormatCountsACasesNameAndPayload() throws {
+    let good = #"{"shapes": ["Dot", {"Circle": {"radius": 2}}, {"At": {"sensor": "s"}}], "events": [{"type": "Click", "x": 1, "y": 2}, {"type": "Idle"}]}"#
+    try expectStrictly(Drawn.self, good, "ok")
+    try expectStrictly(Drawn.self, #"{"shapes": [{"Circle": {"radius": 2, "r": 1}}], "events": []}"#, "$.shapes[0].Circle: 'r' is not a member of the type")
+    try expectStrictly(Drawn.self, #"{"shapes": [], "events": [{"type": "Idle", "x": 1}]}"#, "$.events[0]: 'x' is not a member of the type")
+}
+
+// A value of any shape has every member there is.
+@test
+fn aValueReadAsItIsHasNoUnknownMember() throws {
+    let json = #"{"name": "n", "any": {"deep": [{"x": 1}]}}"#
+    let node = try Json.decode(YamlNode.self, from: json)
+    try expectStrictly(Loose<YamlNode>.self, json, "ok")
+    _ = try Yaml.decode(Loose<YamlNode>.self, from: try Yaml.encode(node), YamlOptions(rejectUnknownMembers: true))
+    _ = try Toml.decode(Loose<TomlValue>.self, from: try Toml.encode(node), rejectUnknownMembers: true)
+    _ = try Cbor.decode(Loose<CborValue>.self, from: try Cbor.encode(node), rejectUnknownMembers: true)
+    _ = try MessagePack.decode(Loose<MessagePackValue>.self, from: try MessagePack.encode(node), rejectUnknownMembers: true)
+}
+
+@derive(Serializable)
+struct Loose<T: Serializable> {
+    var name: String
+    var any: T
+}
+
+@test
+fn aDecoderOfEachFormatSaysWhatWasNotRead() throws {
+    let node = try Json.decode(YamlNode.self, from: #"{"a": 1, "b": [{"c": 2}]}"#)
+    try expectSaysWhatWasNotRead(YamlDecoder(node, rejectUnknownMembers: true)) { try $0.requireEveryMemberRead() }
+    try expectSaysWhatWasNotRead(try TomlDecoder.parse(try Toml.encode(node), rejectUnknownMembers: true)) { try $0.requireEveryMemberRead() }
+    try expectSaysWhatWasNotRead(try CborDecoder.parse(try Cbor.encode(node), rejectUnknownMembers: true)) { try $0.requireEveryMemberRead() }
+    try expectSaysWhatWasNotRead(try MessagePackDecoder.parse(try MessagePack.encode(node), rejectUnknownMembers: true)) { try $0.requireEveryMemberRead() }
+    try YamlDecoder(node).requireEveryMemberRead()
+    try CborDecoder.parse(try Cbor.encode(node)).requireEveryMemberRead()
+}
+
+fn expectSaysWhatWasNotRead<D: Decoder>(_ root: D, _ require: (D) throws -> ()) throws {
+    _ = try root.field("a").decodeInt()
+    expectThrows(saying: "$: 'b' is not a member of the type") {
+        try require(root)
+    }
+
+    let mark = root.checkpoint()
+    let items = try root.field("b").decodeSequence()
+    expectThrows(saying: "$.b[0]: 'c' is not a member of the type") {
+        try require(items[0])
+    }
+
+    _ = try root.field("b").element(0).field("c").decodeInt()
+    expect(root.field("z").isMissing && root.field("b").element(7).isMissing)
+    try require(root)
+    root.rollBack(to: mark)
+    expectThrows(saying: "$: 'b' is not a member of the type") {
+        try require(root)
+    }
+}
+
+// An alias's members are read where the alias stands, and those merged too.
+@test
+fn anAliassMembersAreReadAtEachPlace() throws {
+    let text = "a: &s {sensor: s, unit: C}\nb: *s\n"
+    expectThrows(saying: "$.b: 'unit' is not a member of the type") {
+        _ = try Yaml.decode(Aliased.self, from: text, YamlOptions(rejectUnknownMembers: true))
+    }
+
+    let merged = "a: &s {sensor: s, unit: C}\nb: {<<: *s, value: 2}\n"
+    expectThrows(saying: "$.b: 'unit' is not a member of the type") {
+        _ = try Yaml.decode(Aliased.self, from: merged, YamlOptions(mergeKeys: true, rejectUnknownMembers: true))
+    }
+
+    let all = try Yaml.decodeAll(Sensor.self, from: "--- {sensor: a}\n--- {sensor: b}\n", YamlOptions(rejectUnknownMembers: true))
+    assertEqual(all.map { $0.sensor }, ["a", "b"])
+    expectThrows(saying: "$: 'x' is not a member of the type") {
+        _ = try Yaml.decodeAll(Sensor.self, from: "--- {sensor: a}\n--- {sensor: b, x: 1}\n", YamlOptions(rejectUnknownMembers: true))
+    }
+}
+
+@derive(Serializable)
+struct Aliased {
+    var a: [String: String]
+    var b: Sensor
+}
+
 @test
 fn aTextFormatsErrorSaysTheLineAndTheColumn() {
     expect(describePosition(Position(offset: 7, line: 2, column: 3)) == "line 2, column 3")

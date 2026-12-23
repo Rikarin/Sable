@@ -21,24 +21,36 @@ public final class TomlDecoder: Decoder {
     let parent: TomlDecoder?
     let key: String?
     let index: Int
-    let excluded: String[]?
 
-    init(_ node: TomlNode?, parent: TomlDecoder?, key: String?, index: Int, excluded: String[]? = none) {
+    // The members left out and those read, none of either almost always.
+    let scope: MemberScope?
+
+    init(_ node: TomlNode?, parent: TomlDecoder?, key: String?, index: Int, scope: MemberScope? = none) {
         self.node = node
         self.parent = parent
         self.key = key
         self.index = index
-        self.excluded = excluded
+        self.scope = scope
+    }
+
+    // A decoder of the document's own table.
+    init(_ root: TomlNode, rejectUnknownMembers: Bool) {
+        self.node = root
+        self.parent = none
+        self.key = none
+        self.index = -1
+        self.scope = .root(rejectUnknownMembers: rejectUnknownMembers)
     }
 
     /// A decoder of the table the text is; SerializeError.Syntax when it is
-    /// not TOML, or nests deeper than that.
-    public static fn parse(_ text: String, maximumDepth: Int = 128) throws(SerializeError) -> TomlDecoder {
-        return try .parse(bytes: text.utf8Bytes(), maximumDepth: maximumDepth)
+    /// not TOML, or nests deeper than that. Where unknown members are to be
+    /// refused, `requireEveryMemberRead()` says whether there was one.
+    public static fn parse(_ text: String, maximumDepth: Int = 128, rejectUnknownMembers: Bool = false) throws(SerializeError) -> TomlDecoder {
+        return try .parse(bytes: text.utf8Bytes(), maximumDepth: maximumDepth, rejectUnknownMembers: rejectUnknownMembers)
     }
 
     /// A decoder of the table the UTF-8 bytes are.
-    public static fn parse(bytes: U8[], maximumDepth: Int = 128) throws(SerializeError) -> TomlDecoder {
+    public static fn parse(bytes: U8[], maximumDepth: Int = 128, rejectUnknownMembers: Bool = false) throws(SerializeError) -> TomlDecoder {
         var parser = TomlParser(bytes, maximumDepth)
         do {
             try parser.parse()
@@ -46,7 +58,14 @@ public final class TomlDecoder: Decoder {
             throw .Syntax(reason: "not TOML: " + error.description())
         }
 
-        return TomlDecoder(parser.root, parent: none, key: none, index: -1)
+        return TomlDecoder(parser.root, rejectUnknownMembers: rejectUnknownMembers)
+    }
+
+    // The value of the type the document is, and no member of it unread.
+    fn decodeRoot<T: Serializable>(_ type: T.Type) throws(SerializeError) -> T {
+        let value = try T.decode(from: self)
+        try requireEveryMemberRead()
+        return value
     }
 
     /// Where the value is, from the document's root.
@@ -62,6 +81,27 @@ public final class TomlDecoder: Decoder {
 
             return "$"
         }
+    }
+
+    /// Throws `UnknownMember` for the first member of a table in the value
+    /// that nothing has read, where it was parsed to refuse one
+    /// (`rejectUnknownMembers`): what `Toml.decode` asks once the type is
+    /// decoded, of the tables in the value too.
+    public fn requireEveryMemberRead() throws(SerializeError) {
+        if let scope = scope {
+            try scope.requireEveryMemberRead(of: TomlDecoder(node, parent: parent, key: key, index: index))
+        }
+    }
+
+    /// Where reading stands: how much has been read, where unknown members
+    /// are refused.
+    public fn checkpoint() -> Int {
+        return scope?.checkpoint ?? 0
+    }
+
+    /// What was read since the checkpoint is unread again.
+    public fn rollBack(to checkpoint: Int) {
+        scope?.rollBack(to: checkpoint)
     }
 
     // ---- What it holds -------------------------------------------------------
@@ -187,6 +227,7 @@ public final class TomlDecoder: Decoder {
             throw mismatch("a value")
         }
 
+        scope?.readWhole()
         return node.value
     }
 
@@ -200,7 +241,7 @@ public final class TomlDecoder: Decoder {
 
         var all: TomlDecoder[] = []
         for child in node.children {
-            all.append(TomlDecoder(child, parent: self, key: none, index: all.count))
+            all.append(TomlDecoder(child, parent: self, key: none, index: all.count, scope: scope?.element(all.count)))
         }
 
         return all
@@ -214,7 +255,7 @@ public final class TomlDecoder: Decoder {
             }
         }
 
-        return TomlDecoder(found, parent: self, key: none, index: index)
+        return TomlDecoder(found, parent: self, key: none, index: index, scope: found == none ? none : scope?.element(index))
     }
 
     // ---- Maps and structs ----------------------------------------------------
@@ -229,7 +270,7 @@ public final class TomlDecoder: Decoder {
         for i in 0..<node.keys.count {
             let key = node.keys[i]
             if !excludes(key) {
-                all.append(DecodedMember { key: key, value: TomlDecoder(node.children[i], parent: self, key: key, index: -1) })
+                all.append(DecodedMember { key: key, value: TomlDecoder(node.children[i], parent: self, key: key, index: -1, scope: scope?.member(key)) })
             }
         }
 
@@ -247,7 +288,7 @@ public final class TomlDecoder: Decoder {
     /// (or this is not a table).
     public fn field(_ key: String) -> TomlDecoder {
         let found = excludes(key) ? none : node?.child(key)
-        return TomlDecoder(found, parent: self, key: key, index: -1)
+        return TomlDecoder(found, parent: self, key: key, index: -1, scope: found == none ? none : scope?.member(key))
     }
 
     public fn hasField(_ key: String) -> Bool {
@@ -255,20 +296,11 @@ public final class TomlDecoder: Decoder {
     }
 
     fn excludes(_ key: String) -> Bool {
-        if let excluded = excluded {
-            return excluded.contains(key)
-        }
-
-        return false
+        return scope?.excludes(key) ?? false
     }
 
     public fn excluding(_ keys: String[]) -> TomlDecoder {
-        var all = excluded ?? []
-        for key in keys {
-            all.append(key)
-        }
-
-        return TomlDecoder(node, parent: parent, key: key, index: index, excluded: all)
+        return TomlDecoder(node, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
     }
 
     // ---- Unions --------------------------------------------------------------
@@ -282,6 +314,7 @@ public final class TomlDecoder: Decoder {
 
         if let node = node {
             if node.isTable && node.keys.count == 1 {
+                _ = scope?.member(node.keys[0])
                 return node.keys[0]
             }
         }
@@ -293,7 +326,7 @@ public final class TomlDecoder: Decoder {
     public fn casePayload() -> TomlDecoder {
         if let node = node {
             if node.isTable && node.keys.count == 1 {
-                return TomlDecoder(node.children[0], parent: self, key: node.keys[0], index: -1)
+                return TomlDecoder(node.children[0], parent: self, key: node.keys[0], index: -1, scope: scope?.member(node.keys[0]))
             }
         }
 

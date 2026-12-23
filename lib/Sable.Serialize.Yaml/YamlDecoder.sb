@@ -15,7 +15,9 @@ import Sable.Serialize
 /// assert(root.field("other").isMissing)
 /// ```
 public final class YamlDecoder: Decoder {
-    /// The node it reads, as it is written; none for a field that is not there.
+    /// The node it reads, as it is written; none for a field that is not
+    /// there. Looking at it does not count as reading its members, where
+    /// unknown ones are refused; decoding a YamlNode does.
     public let node: YamlNode?
 
     // What the node is, an alias looked through.
@@ -23,32 +25,45 @@ public final class YamlDecoder: Decoder {
     let parent: YamlDecoder?
     let key: String?
     let index: Int
-    let excluded: String[]?
 
-    init(_ node: YamlNode?, parent: YamlDecoder?, key: String?, index: Int, excluded: String[]? = none) {
+    // The members left out and those read, none of either almost always.
+    let scope: MemberScope?
+
+    init(_ node: YamlNode?, parent: YamlDecoder?, key: String?, index: Int, scope: MemberScope? = none) {
         self.node = node
         self.resolved = node?.resolved
         self.parent = parent
         self.key = key
         self.index = index
-        self.excluded = excluded
+        self.scope = scope
     }
 
     /// A decoder of the node.
-    public init(_ node: YamlNode) {
+    ///
+    /// ```sable
+    /// let service = try! Yaml.parse("name: web\nprot: 80\n")
+    /// let decoder = YamlDecoder(service, rejectUnknownMembers: true)
+    /// assert(try! decoder.field("name").decodeString() == "web")
+    /// do {
+    ///     try decoder.requireEveryMemberRead()
+    /// } catch {
+    ///     assert(error.description() == "$: 'prot' is not a member of the type")
+    /// }
+    /// ```
+    public init(_ node: YamlNode, rejectUnknownMembers: Bool = false) {
         self.node = node
         self.resolved = node.resolved
         self.parent = none
         self.key = none
         self.index = -1
-        self.excluded = none
+        self.scope = .root(rejectUnknownMembers: rejectUnknownMembers)
     }
 
     /// A decoder of the one document the text is; SerializeError.Syntax when
     /// it is not one.
     public static fn parse(_ text: String, _ options: YamlOptions = YamlOptions()) throws(SerializeError) -> YamlDecoder {
         do {
-            return YamlDecoder(try Yaml.parse(text, options))
+            return YamlDecoder(try Yaml.parse(text, options), rejectUnknownMembers: options.rejectUnknownMembers)
         } catch {
             throw .Syntax(reason: "not YAML: " + error.description())
         }
@@ -67,6 +82,27 @@ public final class YamlDecoder: Decoder {
 
             return "$"
         }
+    }
+
+    /// Throws `UnknownMember` for the first member of a mapping in the value
+    /// that nothing has read, where it was parsed to refuse one
+    /// (`rejectUnknownMembers`): what `Yaml.decode` asks once the type is
+    /// decoded, of the mappings in the value too.
+    public fn requireEveryMemberRead() throws(SerializeError) {
+        if let scope = scope {
+            try scope.requireEveryMemberRead(of: YamlDecoder(node, parent: parent, key: key, index: index))
+        }
+    }
+
+    /// Where reading stands: how much has been read, where unknown members
+    /// are refused.
+    public fn checkpoint() -> Int {
+        return scope?.checkpoint ?? 0
+    }
+
+    /// What was read since the checkpoint is unread again.
+    public fn rollBack(to checkpoint: Int) {
+        scope?.rollBack(to: checkpoint)
     }
 
     // ---- What it holds -------------------------------------------------------
@@ -231,7 +267,7 @@ public final class YamlDecoder: Decoder {
         let node = try take(.Sequence, "a sequence")
         var all: YamlDecoder[] = []
         for item in node.items {
-            all.append(YamlDecoder(item, parent: self, key: none, index: all.count))
+            all.append(YamlDecoder(item, parent: self, key: none, index: all.count, scope: scope?.element(all.count)))
         }
 
         return all
@@ -243,7 +279,7 @@ public final class YamlDecoder: Decoder {
             item = resolved[index]
         }
 
-        return YamlDecoder(item, parent: self, key: none, index: index)
+        return YamlDecoder(item, parent: self, key: none, index: index, scope: item == none ? none : scope?.element(index))
     }
 
     // ---- Maps and structs ----------------------------------------------------
@@ -257,7 +293,7 @@ public final class YamlDecoder: Decoder {
             }
 
             if !excludes(key) {
-                all.append(DecodedMember { key: key, value: YamlDecoder(entry.value, parent: self, key: key, index: -1) })
+                all.append(DecodedMember { key: key, value: YamlDecoder(entry.value, parent: self, key: key, index: -1, scope: scope?.member(key)) })
             }
         }
 
@@ -276,7 +312,7 @@ public final class YamlDecoder: Decoder {
             }
         }
 
-        return YamlDecoder(value, parent: self, key: key, index: -1)
+        return YamlDecoder(value, parent: self, key: key, index: -1, scope: value == none ? none : scope?.member(key))
     }
 
     public fn hasField(_ key: String) -> Bool {
@@ -284,20 +320,11 @@ public final class YamlDecoder: Decoder {
     }
 
     fn excludes(_ key: String) -> Bool {
-        if let excluded = excluded {
-            return excluded.contains(key)
-        }
-
-        return false
+        return scope?.excludes(key) ?? false
     }
 
     public fn excluding(_ keys: String[]) -> YamlDecoder {
-        var all = excluded ?? []
-        for key in keys {
-            all.append(key)
-        }
-
-        return YamlDecoder(node, parent: parent, key: key, index: index, excluded: all)
+        return YamlDecoder(node, parent: parent, key: key, index: index, scope: .excluding(keys, from: scope))
     }
 
     // ---- Unions --------------------------------------------------------------
@@ -310,6 +337,7 @@ public final class YamlDecoder: Decoder {
 
             if resolved.kind == .Mapping && resolved.entries.count == 1 {
                 if let name = resolved.entries[0].key.text {
+                    _ = scope?.member(name)
                     return name
                 }
             }
@@ -322,7 +350,8 @@ public final class YamlDecoder: Decoder {
         if let resolved = resolved {
             if resolved.kind == .Mapping && resolved.entries.count == 1 {
                 let entry = resolved.entries[0]
-                return YamlDecoder(entry.value, parent: self, key: entry.key.text ?? "", index: -1)
+                let name = entry.key.text ?? ""
+                return YamlDecoder(entry.value, parent: self, key: name, index: -1, scope: scope?.member(name))
             }
         }
 

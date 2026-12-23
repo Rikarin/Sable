@@ -89,8 +89,10 @@ static void coverage_write(void) {}
 #endif
 #include "traps.c"
 #include "processor.c"
-#include "numbers.c"
 #include "strings.c"
+#ifndef SABLE_SINCE_0_26
+#include "numbers.c"
+#endif
 #include "hashing.c"
 #include "random.c"
 #include "arrays.c"

@@ -406,6 +406,15 @@ static int encode(int32_t scalar, char *out) {
 
 // A line at a time, whatever other threads print meanwhile.
 void sable_print_string(const SableString *s) {
+    // A short one, any number's among them, in one call with its line break.
+    char line[64];
+    if (s->length < (int64_t)sizeof line) {
+        memcpy(line, s->bytes, (size_t)s->length);
+        line[s->length] = '\n';
+        fwrite(line, 1, (size_t)s->length + 1, stdout);
+        return;
+    }
+
     flockfile(stdout);
     fwrite(s->bytes, 1, (size_t)s->length, stdout);
     fputc('\n', stdout);
@@ -739,7 +748,7 @@ SableString *sable_string_utf8_slice(const SableString *s, int64_t from, int64_t
 // What a Substring is read through: a range of a string's bytes, its owner
 // and two offsets, which the library has checked are scalar boundaries
 // inside it. A piece is compared, searched and hashed in Sable
-// (String+Runs.sb) and parsed as a float by numbers.c.
+// (String+Runs.sb).
 
 // How many scalars the bytes from one offset up to another hold.
 //
@@ -963,199 +972,44 @@ SableString *sable_string_from_char(int32_t scalar) {
     return make_string(bytes, encode(scalar, bytes));
 }
 
-// Digits written straight into the string, not through snprintf: an
-// interpolated number is common, and the format machinery is most of its cost.
-static SableString *string_from_magnitude(uint64_t magnitude, bool negative) {
-    int length = count_digits(magnitude) + negative;
-    SableString *string = new_string(length, length);
-    write_digits(magnitude, string->bytes + length);
-    if (negative) {
-        string->bytes[0] = '-';
+// ---- A number's text
+//
+// Written by Sable.Core (NumberText.sb) into room in the caller's frame, which
+// a string is then made of. Its bytes are of whole words, as a block's size
+// is, and copied by them: the text's room is, and longer than it. It is ASCII.
+SableString *sable_string_from_ascii(const char *text, int64_t length) {
+    __builtin_assume(length > 0 && length <= 48);
+    SableString *string = alloc_object(&sable_string_metadata, (int64_t)sizeof(SableString) + ((length + 7) & ~(int64_t)7), false);
+    string->length = length;
+    string->count = length;
+    memcpy(string->bytes, text, 8);
+    if (length > 8) {
+        memcpy(string->bytes + 8, text + 8, 8);
+        for (int64_t i = 16; i < length; i += 8) {
+            memcpy(string->bytes + i, text + i, 8);
+        }
     }
 
     return string;
 }
 
-SableString *sable_string_from_int(int64_t value) {
-    return string_from_magnitude(value < 0 ? 0 - (uint64_t)value : (uint64_t)value, value < 0);
-}
-
-static SableString *make_ascii(const char *text, int length) {
-    return make_counted(text, length, length);
-}
-
-SableString *sable_string_from_f64(double value) {
-    char text[FLOAT_TEXT];
-    return make_ascii(text, format_f64(value, text));
-}
-
-SableString *sable_string_from_f32(float value) {
-    char text[FLOAT_TEXT];
-    return make_ascii(text, format_f32(value, text));
-}
-
-// F16 the same way, against a half: 0.1, not 0.0999755859375.
-static int format_f16(float value, char *text) {
-    return format_narrow(value, 11, -14, text);
-}
-
-SableString *sable_string_from_f16(float value) {
-    char text[FLOAT_TEXT];
-    return make_ascii(text, format_f16(value, text));
-}
-
-// A 128-bit integer arrives as its two halves, low first, and is written in
-// decimal from the magnitude up.
-static void format_128(uint64_t low, uint64_t high, bool is_signed, char *text, size_t size) {
-    unsigned __int128 magnitude = ((unsigned __int128)high << 64) | low;
-    bool negative = is_signed && (int64_t)high < 0;
-    if (negative) {
-        magnitude = 0 - magnitude;
-    }
-
-    char digits[48];
-    char *end = digits + sizeof digits, *start = end;
-
-    // Nineteen digits at a time, as many as 64 bits hold.
-    const uint64_t power = 10000000000000000000u;
-    while (magnitude >= power) {
-        end -= 19;
-        start = write_digits((uint64_t)(magnitude % power), start);
-        magnitude /= power;
-        while (start > end) {
-            *--start = '0';
-        }
-    }
-
-    start = write_digits((uint64_t)magnitude, start);
-    end = digits + sizeof digits;
-    if (negative) {
-        *--start = '-';
-    }
-
-    snprintf(text, size, "%.*s", (int)(end - start), start);
-}
-
-SableString *sable_string_from_i128(uint64_t low, uint64_t high) {
-    char text[48];
-    format_128(low, high, true, text, sizeof text);
-    return make_cstring(text);
-}
-
-SableString *sable_string_from_u128(uint64_t low, uint64_t high) {
-    char text[48];
-    format_128(low, high, false, text, sizeof text);
-    return make_cstring(text);
-}
-
-SableString *sable_string_from_uint(uint64_t value) {
-    return string_from_magnitude(value, false);
-}
-
-// ---- A number's text in the frame
-//
-// Where the compiler found that nothing keeps a number's text past the
-// function that made it (docs/04 §3.7), it is written into the caller's
-// frame: 'memory' is the room of a string's header and SABLE_FRAME_TEXT
-// bytes more, enough for any integer of 64 bits and any F64. Like every
-// object made there, it is never freed, and its last release only ends it.
-// It is ASCII, so no scalar position is ever remembered for it.
-
+// Where the compiler found that nothing keeps the text past the function that
+// made it (docs/04 §3.7), it is written where a string's own bytes are.
+// 'memory' is then the room of a string's header and SABLE_FRAME_TEXT bytes
+// more, enough for any integer of 64 bits and any F64. Like every object made
+// there, it is never freed, and its last release only ends it. No scalar
+// position is ever remembered for it.
 enum { SABLE_FRAME_TEXT = 32 };
-_Static_assert(FLOAT_TEXT <= SABLE_FRAME_TEXT, "an F64's text fits in a frame's string");
 
-static SableString *frame_header(void *memory, int length) {
+SableString *sable_string_in_frame(void *memory, int64_t length) {
     SableString *string = sable_stack_object(memory, &sable_string_metadata, (int64_t)sizeof(SableString));
     string->length = length;
     string->count = length;
     return string;
 }
 
-static SableString *frame_magnitude(void *memory, uint64_t magnitude, bool negative) {
-    int length = count_digits(magnitude) + negative;
-    SableString *string = frame_header(memory, length);
-    write_digits(magnitude, string->bytes + length);
-    if (negative) {
-        string->bytes[0] = '-';
-    }
-
-    return string;
-}
-
-SableString *sable_string_from_int_in(void *memory, int64_t value) {
-    return frame_magnitude(memory, value < 0 ? 0 - (uint64_t)value : (uint64_t)value, value < 0);
-}
-
-SableString *sable_string_from_uint_in(void *memory, uint64_t value) {
-    return frame_magnitude(memory, value, false);
-}
-
-static int format_bf16(float value, char *text);
-
-static SableString *frame_text(void *memory, const char *text, int length) {
-    SableString *string = frame_header(memory, length);
-    memcpy(string->bytes, text, (size_t)length);
-    return string;
-}
-
-SableString *sable_string_from_f64_in(void *memory, double value) {
-    char text[FLOAT_TEXT];
-    return frame_text(memory, text, format_f64(value, text));
-}
-
-// A narrower float, as the float it widens to exactly.
-SableString *sable_string_from_f32_in(void *memory, float value) {
-    char text[FLOAT_TEXT];
-    return frame_text(memory, text, format_f32(value, text));
-}
-
-SableString *sable_string_from_f16_in(void *memory, float value) {
-    char text[FLOAT_TEXT];
-    return frame_text(memory, text, format_f16(value, text));
-}
-
-SableString *sable_string_from_bf16_in(void *memory, float value) {
-    char text[FLOAT_TEXT];
-    return frame_text(memory, text, format_bf16(value, text));
-}
-
 SableString *sable_string_from_bool(bool value) {
     return make_cstring(value ? "true" : "false");
-}
-
-// An optional sign and decimal digits, and nothing else.
-bool sable_string_to_int(const SableString *s, int64_t *out) {
-    char text[32];
-    int64_t i = s->length > 0 && (s->bytes[0] == '+' || s->bytes[0] == '-') ? 1 : 0;
-    if (i >= s->length || s->length >= (int64_t)sizeof text) {
-        return false;
-    }
-
-    for (int64_t j = i; j < s->length; j++) {
-        if (s->bytes[j] < '0' || s->bytes[j] > '9') {
-            return false;
-        }
-    }
-
-    memcpy(text, s->bytes, (size_t)s->length);
-    text[s->length] = '\0';
-    errno = 0;
-    long long value = strtoll(text, NULL, 10);
-    if (errno == ERANGE) {
-        return false;
-    }
-
-    *out = value;
-    return true;
-}
-
-// A decimal number that is finite as a double, rounded to the nearest one.
-bool sable_string_to_f64(const SableString *s, int64_t from, int64_t to, double *out) {
-    return parse_f64(s->bytes + from, to - from, out);
-}
-
-bool sable_string_to_f32(const SableString *s, int64_t from, int64_t to, float *out) {
-    return parse_f32(s->bytes + from, to - from, out);
 }
 
 int64_t sable_char_to_int(int32_t c) {
@@ -1166,32 +1020,6 @@ bool sable_char_is_digit(int32_t c) {
     return c >= '0' && c <= '9';
 }
 
-void sable_print_int(int64_t value) {
-    printf("%lld\n", (long long)value);
-}
-
-void sable_print_uint(uint64_t value) {
-    printf("%llu\n", (unsigned long long)value);
-}
-
-void sable_print_i128(uint64_t low, uint64_t high) {
-    char text[48];
-    format_128(low, high, true, text, sizeof text);
-    puts(text);
-}
-
-void sable_print_u128(uint64_t low, uint64_t high) {
-    char text[48];
-    format_128(low, high, false, text, sizeof text);
-    puts(text);
-}
-
-void sable_print_f16(float value) {
-    char text[FLOAT_TEXT];
-    text[format_f16(value, text)] = '\0';
-    puts(text);
-}
-
 void sable_print_char(int32_t scalar) {
     char bytes[5];
     int length = encode(scalar, bytes);
@@ -1199,34 +1027,6 @@ void sable_print_char(int32_t scalar) {
     fwrite(bytes, 1, (size_t)length + 1, stdout);
 }
 
-void sable_print_f32(float value) {
-    char text[FLOAT_TEXT];
-    text[format_f32(value, text)] = '\0';
-    puts(text);
-}
-
-void sable_print_f64(double value) {
-    char text[FLOAT_TEXT];
-    text[format_f64(value, text)] = '\0';
-    puts(text);
-}
-
 void sable_print_bool(bool value) {
     fputs(value ? "true\n" : "false\n", stdout);
-}
-
-// BF16, a float's top sixteen bits, the way F16 is written.
-static int format_bf16(float value, char *text) {
-    return format_narrow(value, 8, -126, text);
-}
-
-SableString *sable_string_from_bf16(float value) {
-    char text[FLOAT_TEXT];
-    return make_ascii(text, format_bf16(value, text));
-}
-
-void sable_print_bf16(float value) {
-    char text[FLOAT_TEXT];
-    text[format_bf16(value, text)] = '\0';
-    puts(text);
 }

@@ -845,7 +845,9 @@ nothing to retain, and one of the frame a header retained, released and
 let go of for nothing. A number's
 text (`string_from_Int` and the like, an integer of up to 64 bits or any
 float) is written into the frame as `string_from_frame_Int`: a string's header
-and 32 bytes, more than any of them needs. Made in a loop, it is promoted when it is gone before the loop
+and 32 bytes, more than any of them needs. Either is given the number and the
+library's function that writes its digits (`Runtime.writeInt` and the others of
+`NumberText.sb`), which it calls with the address of the room. Made in a loop, it is promoted when it is gone before the loop
 comes round, however many blocks the body has: every value holding it is
 made where the allocation's block dominates (or made and gone in one
 block), and each local slot holding it is emptied of it on every path back

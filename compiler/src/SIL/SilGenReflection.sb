@@ -343,7 +343,7 @@ extension SilGen {
             return false
         }
 
-        return SilBuiltins.find("cmp_eq_\(loweredType.description)") != none && SilBuiltins.find("string_from_\(loweredType.description)") != none
+        return SilBuiltins.find("cmp_eq_\(loweredType.description)") != none && SilBuiltins.hasText(loweredType)
     }
 
     /// What 'Reflect.kind' says of a type.
@@ -796,6 +796,33 @@ extension SilGen {
         return s.emit(EnumInst(optional, optional.caseIndex("Some"), boxed))
     }
 
+    /// The function that writes a number's text (SilBuiltins.textWriter), or
+    /// none of a type not a number.
+    fn textWriter(_ type: SilType) -> FunctionRefInst? {
+        guard let name = SilBuiltins.textWriter(type), let runtime = core.unit.type(named: "Runtime") else {
+            return none
+        }
+
+        for member in runtime.members(named: name) {
+            if let writer = member as? FunctionSymbol, let lowered = names[writer],
+                let signature = silModule.find(lowered)?.type ?? external(lowered) ?? signatureOf(writer, compilation.syntaxTrees[0].root, .empty) {
+                return FunctionRefInst(lowered, signature)
+            }
+        }
+
+        return none
+    }
+
+    /// A number's text, a Bool's or a Char's.
+    fn textOf(_ s: Synthesis, _ value: SilValue) -> SilValue {
+        var operands = [value]
+        if let writer = textWriter(value.type) {
+            operands.append(s.emit(writer))
+        }
+
+        return s.emit(BuiltinInst(SilBuiltins.textPrefix + value.type.description, .string, operands))
+    }
+
     /// A part written out, owned: scalars in place, anything else by its own
     /// describing function.
     fn describePart(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ depth: SilValue) -> SilValue {
@@ -819,7 +846,7 @@ extension SilGen {
         }
 
         if loweredType == .char {
-            return s.join(s.join(s.text("'"), s.emit(BuiltinInst("string_from_Char", .string, [value]))), s.text("'"))
+            return s.join(s.join(s.text("'"), textOf(s, value)), s.text("'"))
         }
 
         if loweredType == .unit {
@@ -832,8 +859,8 @@ extension SilGen {
             return s.emit(ApplyInst(s.emit(FunctionRefInst(describe, SilGen.reflectorType("describe", loweredType, none))), .string, [value, s.int(0)]))
         }
 
-        if loweredType is ScalarType && SilBuiltins.find("string_from_\(loweredType.description)") != none {
-            return s.emit(BuiltinInst("string_from_\(loweredType.description)", .string, [value]))
+        if SilBuiltins.hasText(loweredType) {
+            return textOf(s, value)
         }
 
         // 'any Error': the error the object holds, as its box writes it.
@@ -877,7 +904,7 @@ extension SilGen {
     /// arguments, one value of two cases would read as two values (#1715).
     /// The cases are taken greatest value first, each whose bits are all
     /// still left, as .NET's Enum.ToString takes them.
-    static fn flagsName(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
+    fn flagsName(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
         let compare = "cmp_eq_\(raw.type)"
         let joined = s.function.addBlock()
         let made = joined.addArgument(.string)
@@ -900,14 +927,14 @@ extension SilGen {
             s.block = next
         }
 
-        _ = s.emit(BranchInst(joined, [SilGen.flagsNames(s, raw, flags)]))
+        _ = s.emit(BranchInst(joined, [flagsNames(s, raw, flags)]))
         s.block = joined
         return made
     }
 
     /// The names of the cases a '@flags' value is made of, and the integer
     /// of its other bits: what 'flagsName' writes of a value no one case is.
-    static fn flagsNames(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
+    fn flagsNames(_ s: Synthesis, _ raw: SilValue, _ flags: NamedTypeSymbol) -> SilValue {
         let type = raw.type
         let info = SilType.integerInfo(type) ?? (bits: 64, signed: true)
 
@@ -983,7 +1010,7 @@ extension SilGen {
         let result = finished.addArgument(.string)
         _ = s.emit(CondBranchInst(number, write, [], done, []))
         s.block = write
-        _ = s.emit(BranchInst(finished, [SilGen.appended(s, text, started, s.emit(BuiltinInst("string_from_\(type)", .string, [rest])))]))
+        _ = s.emit(BranchInst(finished, [SilGen.appended(s, text, started, textOf(s, rest))]))
         s.block = done
         _ = s.emit(BranchInst(finished, [text]))
         s.block = finished
@@ -1070,7 +1097,7 @@ extension SilGen {
     fn synthesiseDescribe(_ s: Synthesis, _ value: SilValue, _ depth: SilValue, _ type: TypeSymbol, _ shape: ReflectedShape) {
         let shown = type.toPlainString()
         if SilGen.isFlags(type, value.type) {
-            _ = s.emit(ReturnInst(SilGen.flagsName(s, value, type as! NamedTypeSymbol)))
+            _ = s.emit(ReturnInst(flagsName(s, value, type as! NamedTypeSymbol)))
             return
         }
 
@@ -1294,7 +1321,7 @@ extension SilGen {
             let slot = s.slot(result, s.emit(BuiltinInst("array_empty", result)))
             s.loop(value, { index, item in
                 let made = partOf(item, element, {
-                    return s.emit(BuiltinInst("string_from_Int", .string, [index]))
+                    return self.textOf(s, index)
                 })
 
                 _ = s.emit(BuiltinInst("array_append", .unit, [slot, made]))

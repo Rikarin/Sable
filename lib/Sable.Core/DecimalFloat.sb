@@ -1,0 +1,576 @@
+module Sable.Core
+
+// The float a decimal names: F64's and F32's 'parse' of a number that is
+// digits, a point and an exponent (parseF64, parseF32), which most texts are,
+// and the nearest float to it, rounded once with ties to even.
+//
+// A text's first nineteen digits and its power of ten are nearly always
+// enough: an exact pair of floats, divided or multiplied once (W. Clinger,
+// "How to Read Floating Point Numbers Accurately", 1990), or the digits
+// times 128 bits of the power (D. Lemire, "Number Parsing at a Gigabyte per
+// Second", 2021, after M. Eisel). Where they do not say, all its digits are
+// compared with the points halfway between floats as whole numbers.
+
+/// What a decimal number's text says: its first nineteen significant digits
+/// and the power of ten they are times, digits after them that are not zeros
+/// making it 'inexact'; and where its digits start and end, for all of them.
+struct DecimalText {
+    let digits: U64
+    let exponent: Int
+    let negative: Bool
+    let inexact: Bool
+    let start: Int
+    let end: Int
+}
+
+/// A binary format, as a decimal is rounded to it.
+struct DecimalTarget {
+    let fractionBits: Int
+    let bias: Int
+
+    /// The exponent field of an infinity.
+    let infinite: Int
+
+    /// The powers of ten below which nineteen digits are zero, and past which
+    /// one is infinite.
+    let least: Int
+    let most: Int
+
+    /// Those with which 64 bits can be halfway between two floats.
+    let tieLeast: Int
+    let tieMost: Int
+
+    static var f64: DecimalTarget => DecimalTarget(fractionBits: 52, bias: 1023, infinite: 0x7FF, least: -342, most: 308, tieLeast: -4, tieMost: 23)
+    static var f32: DecimalTarget => DecimalTarget(fractionBits: 23, bias: 127, infinite: 0xFF, least: -64, most: 38, tieLeast: -17, tieMost: 10)
+
+    var infinity: U64 => U64(infinite) << U64(fractionBits)
+}
+
+/// The bits of no finite float: what the first nineteen digits do not say.
+var uncertainFloat: U64 => 0xFFFF_FFFF_FFFF_FFFF
+
+let exactPowersF64: F64[] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+let exactPowersF32: F32[] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10]
+
+extension String {
+    /// Whether the bytes from one offset up to another are a decimal number —
+    /// a sign, digits with a point, an exponent, and nothing else — that is
+    /// finite as an F64, and the F64 when they are.
+    fn parseF64(_ from: Int, _ to: Int) -> (Bool, F64) {
+        guard let text = decimalText(self, from, to) else {
+            return (false, 0)
+        }
+
+        // Both are exact, and one operation rounds once.
+        if !text.inexact && text.digits <= 1 << 53 && text.exponent >= -22 && text.exponent <= 22 {
+            let digits = F64.converting(text.digits)
+            let value = text.exponent < 0 ? digits / exactPowersF64[0 &- text.exponent] : digits * exactPowersF64[text.exponent]
+            return (true, text.negative ? -value : value)
+        }
+
+        var bits = nearestFloat(text, .f64)
+        if bits == uncertainFloat {
+            bits = exactFloat(self, text, .f64)
+        }
+
+        // Too large for an F64.
+        if bits == DecimalTarget.f64.infinity {
+            return (false, 0)
+        }
+
+        return (true, .fromBits(text.negative ? bits | 1 << 63 : bits))
+    }
+
+    /// The same as an F32, rounded to it once from the decimal: through an
+    /// F64 it would be rounded twice, and a decimal just past the point
+    /// halfway between two floats can land on it as an F64, and then go the
+    /// wrong way.
+    fn parseF32(_ from: Int, _ to: Int) -> (Bool, F32) {
+        guard let text = decimalText(self, from, to) else {
+            return (false, 0)
+        }
+
+        if !text.inexact && text.digits <= 1 << 24 && text.exponent >= -10 && text.exponent <= 10 {
+            let digits = F32.converting(text.digits)
+            let value = text.exponent < 0 ? digits / exactPowersF32[0 &- text.exponent] : digits * exactPowersF32[text.exponent]
+            return (true, text.negative ? -value : value)
+        }
+
+        var bits = nearestFloat(text, .f32)
+        if bits == uncertainFloat {
+            bits = exactFloat(self, text, .f32)
+        }
+
+        if bits == DecimalTarget.f32.infinity {
+            return (false, 0)
+        }
+
+        return (true, .fromBits(.truncating(text.negative ? bits | 1 << 31 : bits)))
+    }
+}
+
+// ---- The text -----------------------------------------------------------------
+
+/// Whether eight bytes are all digits: with 0x30 off it and with 0x46 on it,
+/// a digit's byte keeps its high bit clear.
+@inline(always)
+fn eightDigits(_ word: U64) -> Bool =>
+    (((word &+ 0x4646_4646_4646_4646) | (word &- 0x3030_3030_3030_3030)) & 0x8080_8080_8080_8080) == 0
+
+/// The number eight digits write, the first of them in the lowest byte: pairs
+/// put together, then pairs of pairs, then those.
+@inline(always)
+fn eightDigitsValue(_ digits: U64) -> U64 {
+    var word = digits &- 0x3030_3030_3030_3030
+    word = word &* 10 &+ (word >> 8)
+    let mask: U64 = 0x0000_00FF_0000_00FF
+    return ((word & mask) &* 0x000F_4240_0000_0064 &+ (word >> 16 & mask) &* 0x0000_2710_0000_0001) >> 32
+}
+
+/// The digits from an offset on after the number before them, modulo 2^64,
+/// and where they end.
+@inline(always)
+fn digitRun(_ text: String, _ from: Int, _ end: Int, _ before: U64) -> (U64, Int) {
+    var at = from
+    var value = before
+    while end &- at >= 8 {
+        let word = text.utf8Word(at)
+        if !eightDigits(word) {
+            break
+        }
+
+        value = value &* 100_000_000 &+ eightDigitsValue(word)
+        at = at &+ 8
+    }
+
+    while at < end {
+        let digit = text.utf8Byte(at) &- 0x30
+        if digit > 9 {
+            break
+        }
+
+        value = value &* 10 &+ U64(digit)
+        at = at &+ 1
+    }
+
+    return (value, at)
+}
+
+/// A decimal number and nothing else: no infinities, NaN, hexadecimal or
+/// white space. None where the text is not that.
+@inline(always)
+fn decimalText(_ text: String, _ from: Int, _ end: Int) -> DecimalText? {
+    var start = from
+    var negative = false
+    if start < end {
+        let sign = text.utf8Byte(start)
+        if sign == 0x2D || sign == 0x2B {
+            negative = sign == 0x2D
+            start = start &+ 1
+        }
+    }
+
+    var (digits, at) = digitRun(text, start, end, 0)
+    var count = at &- start
+    var exponent = 0
+    if at < end && text.utf8Byte(at) == 0x2E {
+        let point = at &+ 1
+        (digits, at) = digitRun(text, point, end, digits)
+        exponent = point &- at
+        count = count &+ at &- point
+    }
+
+    if count == 0 {
+        return none
+    }
+
+    let last = at
+    if at < end {
+        let written = writtenExponent(text, at, end)
+        if written == .min {
+            return none
+        }
+
+        exponent = exponent &+ written
+    }
+
+    var inexact = false
+    if count > 19 {
+        var dropped = 0
+        (digits, dropped, inexact) = firstDigits(text, start, last)
+        exponent = exponent &+ dropped
+    }
+
+    return DecimalText(digits: digits, exponent: exponent, negative: negative, inexact: inexact, start: start, end: last)
+}
+
+/// The exponent that is the rest of a number's text, or Int's least where
+/// that is not what it is.
+fn writtenExponent(_ text: String, _ from: Int, _ end: Int) -> Int {
+    if (text.utf8Byte(from) | 0x20) != 0x65 {
+        return .min
+    }
+
+    var at = from + 1
+    var negative = false
+    if at < end {
+        let sign = text.utf8Byte(at)
+        if sign == 0x2D || sign == 0x2B {
+            negative = sign == 0x2D
+            at += 1
+        }
+    }
+
+    if at == end {
+        return .min
+    }
+
+    var exponent = 0
+    while at < end {
+        let digit = text.utf8Byte(at) &- 0x30
+        if digit > 9 {
+            return .min
+        }
+
+        // Further than the length of any text could bring back.
+        if exponent < Int.max / 20 {
+            exponent = exponent * 10 + Int(digit)
+        }
+
+        at += 1
+    }
+
+    return negative ? 0 &- exponent : exponent
+}
+
+/// The first nineteen significant digits of a text of more digits than that
+/// from one offset up to another, how many follow them, and whether one of
+/// those is not zero. Zeros before the first digit that is none are left out.
+@inline(never)
+fn firstDigits(_ text: String, _ from: Int, _ end: Int) -> (U64, Int, Bool) {
+    var at = from
+    while at < end {
+        let byte = text.utf8Byte(at)
+        if byte != 0x30 && byte != 0x2E {
+            break
+        }
+
+        at = at &+ 1
+    }
+
+    let first = at
+    var digits: U64 = 0
+    (digits, at) = digitRun(text, at, end.min(other: at &+ 19), 0)
+    if at < end && text.utf8Byte(at) == 0x2E && at &- first < 19 {
+        (digits, at) = digitRun(text, at &+ 1, end.min(other: first &+ 20), digits)
+    }
+
+    var follow = end &- at
+    var more = false
+    while at < end {
+        let byte = text.utf8Byte(at)
+        if byte == 0x2E {
+            follow = follow &- 1
+        } else if byte != 0x30 {
+            more = true
+        }
+
+        at = at &+ 1
+    }
+
+    return (digits, follow, more)
+}
+
+// ---- The float ----------------------------------------------------------------
+
+/// The bits of the float nearest the number, its sign aside, where its first
+/// digits say which: where they, and one more in the last place if others
+/// follow, are nearest to one float.
+@inline(always)
+fn nearestFloat(_ text: DecimalText, _ target: DecimalTarget) -> U64 {
+    let bits = nearestTo(text.digits, text.exponent, target)
+    if text.inexact && nearestTo(text.digits &+ 1, text.exponent, target) != bits {
+        return uncertainFloat
+    }
+
+    return bits
+}
+
+/// 'nearestFloat' compiled for each format, whose numbers are then constants
+/// in it.
+@inline(always)
+fn nearestTo(_ digits: U64, _ exponent: Int, _ target: DecimalTarget) -> U64 =>
+    target.fractionBits == 52 ? nearestF64(digits, exponent) : nearestF32(digits, exponent)
+
+@inline(never)
+fn nearestF64(_ digits: U64, _ exponent: Int) -> U64 => nearestFloat(digits, exponent, .f64)
+
+@inline(never)
+fn nearestF32(_ digits: U64, _ exponent: Int) -> U64 => nearestFloat(digits, exponent, .f32)
+
+/// The bits of the float nearest digits × 10^exponent, ties to even: the
+/// digits, shifted up to 64 bits, times the first 64 bits of the power, and
+/// times the next 64 where those leave the float's bits uncertain;
+/// 'uncertainFloat' where all 128 do.
+@inline(always)
+fn nearestFloat(_ digits: U64, _ exponent: Int, _ target: DecimalTarget) -> U64 {
+    if digits == 0 || exponent < target.least {
+        return 0
+    }
+
+    if exponent > target.most {
+        return target.infinity
+    }
+
+    // The table's powers are rounded up; the proof has them rounded down, but
+    // for the exact ones and their reciprocals.
+    let entry = 2 &* (exponent &- leastPowerOfTen)
+    var highPower = powersOfTen[entry]
+    var lowPower = powersOfTen[entry &+ 1]
+    let rounded = exponent < -27 || exponent > 55
+    if rounded {
+        highPower = highPower &- (lowPower == 0 ? 1 : 0)
+        lowPower = lowPower &- 1
+    }
+
+    let zeros = digits.leadingZeroCount
+    let shifted = digits << U64(zeros)
+    var (high, low) = shifted.multipliedFullWidth(by: highPower)
+    let mask = uncertainFloat >> U64(target.fractionBits + 3)
+    if (high & mask) == mask {
+        let more = shifted.multipliedHigh(by: lowPower)
+        low = low &+ more
+        high = high &+ (low < more ? 1 : 0)
+    }
+
+    if rounded && low == uncertainFloat {
+        return uncertainFloat
+    }
+
+    let upper = Int(high >> 63)
+    let dropped = U64(upper &+ 61 &- target.fractionBits)
+    var fraction = high >> dropped
+    var binary = floorLog2(ofTenTo: exponent) &+ 63 &+ upper &- zeros &+ target.bias
+    if binary <= 0 {
+        // Subnormal, or rounded up to the least normal.
+        let shift = 1 &- binary
+        if shift >= 64 {
+            return 0
+        }
+
+        fraction = fraction >> U64(shift)
+        return (fraction &+ (fraction & 1)) >> 1
+    }
+
+    // Exactly halfway, nothing being below the bit that says so: to even.
+    if low <= 1 && exponent >= target.tieLeast && exponent <= target.tieMost && (fraction & 3) == 1 && (fraction << dropped) == high {
+        fraction = fraction & ~1
+    }
+
+    fraction = (fraction &+ (fraction & 1)) >> 1
+    if fraction >= 2 << U64(target.fractionBits) {
+        fraction = fraction >> 1
+        binary = binary &+ 1
+    }
+
+    if binary >= target.infinite {
+        return target.infinity
+    }
+
+    return fraction & ~(1 << U64(target.fractionBits)) | U64.truncating(binary) << U64(target.fractionBits)
+}
+
+/// The floor of log2(10^e), for every power of ten a float has.
+@inline(always)
+fn floorLog2(ofTenTo e: Int) -> Int => (e &* 1741647) >> 19
+
+// ---- All the digits -----------------------------------------------------------
+
+/// The bits of the float nearest the text's number, from every digit of it:
+/// from the float its first digits come nearest to, a float up or down for as
+/// long as the number is past the point halfway to the next.
+@inline(never)
+fn exactFloat(_ text: String, _ number: DecimalText, _ target: DecimalTarget) -> U64 {
+    // As many digits as a point halfway between two F64s has, 767, and then
+    // whether there are more.
+    var digits = WideNatural()
+    var exponent = number.exponent
+    var taken = 0
+    var more = false
+    for at in number.start..<number.end {
+        let digit = text.utf8Byte(at) &- 0x30
+        if digit > 9 || digit == 0 && taken == 0 {
+            continue
+        }
+
+        if taken < 800 {
+            digits.multiply(by: 10, adding: U64(digit))
+            taken += 1
+        } else {
+            more = more || digit != 0
+        }
+    }
+
+    // 'exponent' is the nineteenth digit's, or the last's of fewer.
+    exponent -= (taken - 19).max(other: 0)
+    if more {
+        digits.multiply(by: 10, adding: 1)
+        exponent -= 1
+    }
+
+    var bits = approximateFloat(number, target)
+    while bits < target.infinity {
+        let side = compare(digits, exponent, halfwayAbove: bits, target)
+        if side < 0 || side == 0 && (bits & 1) == 0 {
+            break
+        }
+
+        bits += 1
+    }
+
+    while bits > 0 {
+        let side = compare(digits, exponent, halfwayAbove: bits - 1, target)
+        if side > 0 || side == 0 && (bits & 1) == 0 {
+            break
+        }
+
+        bits -= 1
+    }
+
+    return bits
+}
+
+/// The bits of a float a few at most from the number.
+fn approximateFloat(_ number: DecimalText, _ target: DecimalTarget) -> U64 {
+    let first = nearestTo(number.digits, number.exponent, target)
+    if first != uncertainFloat {
+        return first
+    }
+
+    // Uncertain only of which side of a point halfway it is: one less in the
+    // last of nineteen digits, or of all of fewer shifted up to as many, is
+    // well on one side.
+    var digits = number.digits
+    var exponent = number.exponent
+    while digits < 1_000_000_000_000_000_000 {
+        digits = digits * 10
+        exponent -= 1
+    }
+
+    var less: U64 = 1
+    while nearestTo(digits - less, exponent, target) == uncertainFloat {
+        less += 1
+    }
+
+    return nearestTo(digits - less, exponent, target)
+}
+
+/// How digits × 10^exponent compares with the point halfway from a float to
+/// the one above it: -1, 0 or 1.
+fn compare(_ digits: WideNatural, _ exponent: Int, halfwayAbove bits: U64, _ target: DecimalTarget) -> Int {
+    // The point is (2m + 1) × 2^(q - 1), for the float m × 2^q.
+    let field = Int(bits >> U64(target.fractionBits))
+    let fraction = bits & (1 << U64(target.fractionBits)) - 1
+    let whole = field == 0 ? fraction : fraction | 1 << U64(target.fractionBits)
+    let q = field.max(other: 1) - target.bias - target.fractionBits
+    var number = digits
+    var point = WideNatural()
+    point.multiply(by: 0, adding: 2 * whole + 1)
+
+    // 10^e = 5^e × 2^e, the fives to the side they make a whole number, and
+    // then the twos.
+    var fives = exponent.abs()
+    while fives > 0 {
+        let step = fives.min(other: 27)
+        var power: U64 = 1
+        for _ in 0..<step {
+            power *= 5
+        }
+
+        if exponent > 0 {
+            number.multiply(by: power, adding: 0)
+        } else {
+            point.multiply(by: power, adding: 0)
+        }
+
+        fives -= step
+    }
+
+    let twos = exponent - (q - 1)
+    if twos > 0 {
+        number.shiftUp(by: twos)
+    } else {
+        point.shiftUp(by: -twos)
+    }
+
+    return number.compare(point)
+}
+
+/// A whole number of up to 4,096 bits, its low ones first: more than the
+/// 2,700 that 801 digits and the power of five beside them take.
+struct WideNatural {
+    var limbs: U64[64] = U64[64](repeating: 0)
+    var count: Int = 0
+
+    /// Times a factor, and a number added.
+    mutating fn multiply(by factor: U64, adding addend: U64) {
+        var carry = addend
+        for i in 0..<count {
+            let (high, low) = limbs[i].multipliedFullWidth(by: factor)
+            let sum = low &+ carry
+            limbs[i] = sum
+            carry = high &+ (sum < carry ? 1 : 0)
+        }
+
+        if carry != 0 {
+            limbs[count] = carry
+            count += 1
+        }
+    }
+
+    /// Times a power of two.
+    mutating fn shiftUp(by bits: Int) {
+        if count == 0 {
+            return
+        }
+
+        multiply(by: 1 << U64(bits % 64), adding: 0)
+        let whole = bits / 64
+        if whole == 0 {
+            return
+        }
+
+        var i = count - 1
+        while i >= 0 {
+            limbs[i + whole] = limbs[i]
+            i -= 1
+        }
+
+        for low in 0..<whole {
+            limbs[low] = 0
+        }
+
+        count += whole
+    }
+
+    /// -1, 0 or 1: how it compares with another.
+    fn compare(_ other: WideNatural) -> Int {
+        if count != other.count {
+            return count < other.count ? -1 : 1
+        }
+
+        var i = count - 1
+        while i >= 0 {
+            if limbs[i] != other.limbs[i] {
+                return limbs[i] < other.limbs[i] ? -1 : 1
+            }
+
+            i -= 1
+        }
+
+        return 0
+    }
+}

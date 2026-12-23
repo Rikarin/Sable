@@ -41,6 +41,10 @@ struct NumericTypes {
     @immortal
     static let frameText: LlvmType = .structure([RuntimeRecord.stringHeader, .array(32, .i8)])
 
+    /// The room for a number's text that a string on the heap is made of.
+    @immortal
+    static let heapText: LlvmType = .array(48, .i8)
+
     /// An inline array's count, and where its first element is.
     @immortal
     static let inlineHead: LlvmType = .structure([.i64, .pointer])
@@ -659,11 +663,6 @@ extension FunctionEmitter {
 
         let given = builtin.operands.map { self.value($0) }
         let made = builder.name()
-        if op == "print" {
-            printNumber(type, given[0])
-            return true
-        }
-
         guard let result = SilType.isFloat(type) ? floatArithmetic(op, type, given, builtin.reassociate, made) : integerArithmetic(op, type, given, builtin.inBounds, made) else {
             return false
         }
@@ -708,12 +707,6 @@ extension FunctionEmitter {
             return op == "neg"
                 ? builder.binary(.Xor, given[0], builder.integer(.i16, -32768), as: name)
                 : builder.binary(.And, given[0], builder.integer(.i16, 32767), as: name)
-        }
-
-        // The runtime takes an F16 as the float it widens to
-        // exactly, and writes the digits an F16 needs.
-        if op == "string_from" {
-            return builder.call("sable_string_from_\(type.description.lowercased())", .pointer, [widenToFloat(type, given[0])], as: name)
         }
 
         let operands = isBits ? given.map { self.widenToFloat(type, $0) } : given
@@ -812,11 +805,6 @@ extension FunctionEmitter {
                 return op == "min" ? builder.select(less, given[0], given[1], as: name) : builder.select(less, given[1], given[0], as: name)
             }
 
-            case "string_from" => {
-                let function = "sable_string_from_\(FunctionEmitter.printedAs(bits, signed))"
-                return builder.call(function, .pointer, printed(bits, signed, given[0]), as: name)
-            }
-
             default => { }
         }
 
@@ -825,29 +813,6 @@ extension FunctionEmitter {
         }
 
         return none
-    }
-
-    fn printNumber(_ type: SilType, _ value: LlvmValue) {
-        if let info = SilType.integerInfo(type) {
-            builder.call("sable_print_\(FunctionEmitter.printedAs(info.bits, info.signed))", .void, printed(info.bits, info.signed, value))
-        } else {
-            builder.call("sable_print_\(type.description.lowercased())", .void, [widenToFloat(type, value)])
-        }
-    }
-
-    /// What the runtime's functions that write an integer's digits call the
-    /// type they take: 64 bits but for an integer of 128.
-    static fn printedAs(_ bits: Int, _ signed: Bool) -> String => bits == 128 ? (signed ? "i128" : "u128") : signed || bits < 64 ? "int" : "uint"
-
-    /// The integer as they are given it: 128 bits as two halves, low first.
-    fn printed(_ bits: Int, _ signed: Bool, _ value: LlvmValue) -> LlvmValue[] {
-        if bits != 128 {
-            return [widen(bits, signed, value)]
-        }
-
-        let low = builder.convert(.Truncate, value, to: .i64)
-        let high = builder.binary(.ShiftRightLogical, value, builder.integer(.i128, 64))
-        return [low, builder.convert(.Truncate, high, to: .i64)]
     }
 
     /// A float comparison's predicate, by the relation in its builtin's name.
@@ -870,22 +835,29 @@ extension FunctionEmitter {
         default   => signed ? .SignedGreaterOrEqual : .UnsignedGreaterOrEqual
     }
 
-    /// A number's text written into the frame (PromoteToStack): a string's
-    /// header and the runtime's SABLE_FRAME_TEXT bytes, room for the text
-    /// of any integer of 64 bits or any float, as the heap's blocks are
-    /// aligned. A narrower float comes as the float it widens to exactly.
-    fn textInFrame(_ builtin: BuiltinInst) -> LlvmValue {
+    /// A number's text, which a function of Sable.Core writes
+    /// (SilBuiltins.textWriter): into the frame, after a string's header
+    /// (PromoteToStack), or else into room of its own there, which a string on
+    /// the heap is made of. The room is the runtime's SABLE_FRAME_TEXT bytes, or
+    /// 48 for an integer of 128 bits. A narrower float goes as the float it
+    /// widens to exactly.
+    fn numberText(_ builtin: BuiltinInst) -> LlvmValue {
         let builder = self.builder
         let name = builder.name()
-        let given = value(builtin.operands[0])
         let type = builtin.operands[0].type
-        let memory = scratch(NumericTypes.frameText, align: LlvmEmitter.heapAlign)
+        var given = value(builtin.operands[0])
         if let integer = SilType.integerInfo(type) {
-            let wide = widen(integer.bits, integer.signed, given)
-            return builder.call("sable_string_from_\(integer.signed ? "int" : "uint")_in", .pointer, [memory, wide], as: name)
+            given = integer.bits == 128 ? given : widen(integer.bits, integer.signed, given)
+        } else {
+            given = widenToFloat(type, given)
         }
 
-        return builder.call("sable_string_from_\(type.description.lowercased())_in", .pointer, [memory, widenToFloat(type, given)], as: name)
+        let writer = value(builtin.operands[1])
+        let inFrame = builtin.name.hasPrefix(SilBuiltins.textInFramePrefix)
+        let memory = inFrame ? scratch(NumericTypes.frameText, align: LlvmEmitter.heapAlign) : scratch(NumericTypes.heapText, align: LlvmEmitter.heapAlign)
+        let room = inFrame ? builder.partAddress(memory, NumericTypes.frameText, [1]) : memory
+        let length = builder.call(writer, .i64, [given, builder.convert(.PointerToInteger, room, to: .i64)])
+        return builder.call(inFrame ? "sable_string_in_frame" : "sable_string_from_ascii", .pointer, [memory, length], as: name)
     }
 
     fn widen(_ bits: Int, _ signed: Bool, _ value: LlvmValue) -> LlvmValue => bits == 64 ? value : builder.convert(signed ? .SignExtend : .ZeroExtend, value, to: .i64)

@@ -171,9 +171,9 @@ typedef struct {
 
 The elements are apart so that an array grows in place, with no reference to
 it changed, and so that a slice or a file's mapping can stand where they
-would. The header is made in blocks of its own size class, of just 40 bytes:
-the one class whose blocks are aligned to 8 and not to 16, as nothing in a
-header needs more (`array_alloc`, #1251). In the frame, with its elements
+would. The header is made in the size class of just its 40 bytes, whose
+blocks are aligned to 8 and not to 16, as nothing in a header needs more
+(`array_alloc`, #1251). In the frame, with its elements
 after it, it is given 48, so that they are 16-aligned. The elements have a
 block of a size class of the allocator too, so an array of 32 bytes is 40 + 32
 = 72 bytes, where .NET's, whose length and elements follow its header in one
@@ -364,8 +364,12 @@ The interpreter models the same records (compiler/src/SIL/TypeMetadata.sb), so
 a program interpreted answers as the native one does.
 
 The runtime's profiles are §6.1's. The allocator's size classes reach 1 KB:
-an object's are steps of at most half again, an array's elements have the
-classes between those too (from 16 bytes, steps of at most a quarter above
+an object's are each multiple of eight from 24 to 64 bytes and then steps of
+at most half again (the blocks of 24, 40 and 56 bytes are aligned to 8, the
+rest to 16: an object with a field aligned to 16 is a multiple of 16 bytes,
+and compiled code takes an object to be aligned as its fields need and no
+more, #1669), an array's elements have those that are multiples of 16 and the
+classes between them too (from 16 bytes, steps of at most a quarter above
 64), an array grown by appending starting at 32 bytes; each class has 64 KiB slabs of its own, mapped from the system aligned to
 their size, which count the blocks they have out and are unmapped when that
 reaches zero (but for one each class keeps): memory a program once held in

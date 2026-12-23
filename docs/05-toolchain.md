@@ -1395,12 +1395,16 @@ from taking a time that grows with the square of their size, or worse:
   they end alike (`ShareCleanups`, the first of the ARC passes). Each `try`
   has an error path that ends every local live there: a function of 200
   lines `let a = try f()` had 20,000 releases on them, and now has 200.
+  Lowering writes them so already once a function's ways out have ended
+  1,000 slots (`SilGenExits.sb`): each after ends what none before it did,
+  and joins the rest, so that no pass sees the square either.
 - A function whose values are live across more than 6,000,000 of its blocks,
   added up (`LlvmCompile.mostWork`), is compiled as at `-O0` whatever the
   level: LLVM's time grows with that sum. A thousand lines that each make a
   node and a closure and add one to the other took LLVM more than 80
-  seconds; they take 5. No function of the compiler or the standard library
-  is one.
+  seconds; they take 5. The build says which function it is (`note: 'M.f'
+  is too large to optimise, …`; not with `-q`). No function of the compiler
+  or the standard library is one.
 
 An optimised program compiled package by package (`lto = "thin"`, the
 default, or off) runs the opt-level's passes on each unit: the inliner

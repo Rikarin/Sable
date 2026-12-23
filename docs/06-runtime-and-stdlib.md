@@ -1024,7 +1024,11 @@ those whose unit was not told (#1031): it is compiled again when a unit names
 another instance of such a type, and of no other. An array's or optional's
 conformance that the one template of them all may not serve (`extension Int[]:
 P`, or through `extension P: Q where T: R`, #1012) the unit that names the
-array makes the table of. A cast to an instance of a generic protocol, below, has no registry to
+array makes the table of. No template serves an array in place, `T[N]` or
+`T[..N]`: a unit says which it boxes or gives the type of, and the one the
+program starts in makes their tables of the protocols any unit asks about
+(#1747), so that only a program with both reads the library's source for them.
+A cast to an instance of a generic protocol, below, has no registry to
 ask, and a library's has only the types its unit sees: a program with another
 is compiled whole. A unit of the program's own has every type there, and is
 compiled again when any unit declares something else.

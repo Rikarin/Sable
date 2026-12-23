@@ -209,6 +209,10 @@ public struct LlvmCompile {
                 return none
             }
 
+            if done.insert("fatal errors") {
+                LlvmFatal.install(c)
+            }
+
             if let problem = c.initializeTarget(arch) {
                 return problem
             }
@@ -230,7 +234,7 @@ public struct LlvmCompile {
         }
 
         return ready.withLock({ (done: inout Set<String>) in
-            if NativeBuild.alignsCode(options) && done.insert("-align-loops") {
+            if NativeBuild.alignsLoops(options) && done.insert("-align-loops") {
                 let arguments = ["sable", "-align-loops=\(NativeBuild.loopAlignment)"]
                 arguments.withCStrings { strings in
                     "".withCString { c.parseCommandLineOptions(CInt(arguments.count), strings, $0.pointer) }
@@ -733,7 +737,9 @@ public struct LlvmCompile {
                 c.contextSetDiagnosticHandler(n.context, .null, .null)
             }
         } else {
-            failed = passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+            failed = LlvmFatal.during(n, .null, unit: unit, path: "") {
+                passes.withCString { c.runPasses(n.llvmModule, $0.pointer, machine, given) }
+            }
         }
 
         c.disposePassBuilderOptions(given)
@@ -741,7 +747,7 @@ public struct LlvmCompile {
             return NativeBuildResult(false, "error: LLVM could not optimise unit '\(unit)': \(said)")
         }
 
-        if (settings.output == .Object || settings.output == .Assembly) && NativeBuild.alignsCode(options) {
+        if (settings.output == .Object || settings.output == .Assembly) && NativeBuild.alignsLoops(options) {
             LlvmCompile.alignLoops(n)
         }
 
@@ -769,10 +775,12 @@ public struct LlvmCompile {
                 case .ThinBitcode => temporary.withCString { t in
                     "".withCString { c.sableThinBitcode(n.llvmModule, machine, $0.pointer, t.pointer, said) }
                 }
-                case .Bitcode  => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
-                case .Object   => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 1, said) }
-                case .Assembly => temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, 0, said) }
-                case .Text     => CInt((try? File.write(temporary, n.print(heading: ""))) == none ? 1 : 0)
+                case .Bitcode => temporary.withCString { c.writeBitcodeToFile(n.llvmModule, $0.pointer) }
+                case .Object, .Assembly => LlvmFatal.during(n, machine, unit: unit, path: temporary + ".try") {
+                    // LLVMAssemblyFile (0), LLVMObjectFile (1).
+                    temporary.withCString { c.targetMachineEmitToFile(machine, n.llvmModule, $0.pointer, settings.output == .Object ? 1 : 0, said) }
+                }
+                case .Text => CInt((try? File.write(temporary, n.print(heading: ""))) == none ? 1 : 0)
             }
 
             let message = said.load(at: 0)

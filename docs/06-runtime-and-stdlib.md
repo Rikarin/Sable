@@ -107,7 +107,10 @@ runtime is compiled, and `-mllvm -align-loops=32` given to the linker
 neither its `-falign-loops` nor anything like it to the link. LLVM aligns
 every loop's header so, not only the innermost; its one option for those
 alone is x86's (`-x86-experimental-pref-innermost-loop-alignment`), and
-none reaches AArch64's. `-Os`, `-Oz`, `-O1` and `-O0` align nothing more
+none reaches AArch64's. No loop is aligned for Windows on ARM
+(`NativeBuild.alignsLoops`): LLVM writes a function's length in its unwind
+information before the padding in it is laid out, and ends the process where
+there is any (#1110). `-Os`, `-Oz`, `-O1` and `-O0` align nothing more
 than LLVM does. Measured on Windows x86-64 (`.text` of the linked
 harness): 32 bytes add 2.0–2.4% to `sequence-reader`, `time-zone`,
 `frozen-int`, `map-int`, `regex`, `json-read` and `sort`, and 1.0% to the

@@ -1704,12 +1704,17 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     NewReno or CUBIC; Retry, stateless reset, Version
                     Negotiation, key update, NEW_TOKEN (QuicTokenCache), a
                     client that moves to another address of its own and a
-                    peer that moves followed once its path answers, path
-                    MTU discovery (RFC 8899's DPLPMTUD, black holes found),
-                    ECN where the system marks datagrams, 0-RTT (early data
-                    of a resumed session; the server's TlsReplayCache takes
-                    none twice). QuicEngine is the same with no I/O, driven
-                    by hand with a clock of its own. Not yet: GSO
+                    peer that moves followed once its path answers, a
+                    server's preferred address used once it has answered,
+                    path MTU discovery (RFC 8899's DPLPMTUD, black holes
+                    found), ECN where the system marks datagrams, 0-RTT
+                    (early data of a resumed session, off unless asked for;
+                    the server's TlsReplayCache takes none twice, and
+                    Sable.Net.Http sends only requests of a safe method in it).
+                    Datagrams go and come in batches where the system
+                    can (Linux's GSO and GRO), and a connection can be
+                    traced in qlog. QuicEngine is the same with no I/O,
+                    driven by hand with a clock of its own
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime, Date, TimeOfDay,

@@ -4694,7 +4694,10 @@ the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
 (`--allow-untagged`), and failing tests (`--no-verify`). `search`,
 `install` (a package's binaries, built with the release profile, into
 `~/.sable/bin`), `uninstall`, `owner` and `cache list|prune|clean|warm` (§5.4,
-"The build cache") exist.
+"The build cache") exist. The package `install` unpacks is a workspace of its
+own, and nothing above the temporary directory it is unpacked in is read
+(#2942); an archive whose manifest is not of the name and version asked for is
+refused.
 
 `sable vendor` copies every registry package the lock file has into `vendor/`,
 beside whatever else is there. It removes only what it wrote itself, a folder

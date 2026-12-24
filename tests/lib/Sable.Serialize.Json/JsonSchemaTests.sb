@@ -197,3 +197,74 @@ fn referencesResolveAsRfc3986Says(_ base: String, _ reference: String, _ resolve
     expect(schema.isValid(integer(1)), "\(reference) against \(base) is \(resolved)")
     expect(!schema.isValid(integer(2)))
 }
+
+// Why the schema cannot be one, or "" where it can.
+fn refusal(_ schema: String, documents: [String: JsonValue] = [:]) -> String {
+    do {
+        _ = try JsonSchema(try! parse(schema), documents: documents)
+        return ""
+    } catch {
+        return error.description()
+    }
+}
+
+// No pattern is passed over: one that is no regular expression is refused
+// where it is, wherever a schema can apply it (#2960).
+@test(arguments: [
+    (#"{"pattern": "^[a-z"}"#, "the pattern '^[a-z' at /pattern: regex error at 1: unclosed character class"),
+    (#"{"allOf": [{}, {"items": {"pattern": "a**"}}]}"#, "the pattern 'a**' at /allOf/1/items/pattern: "),
+    (#"{"patternProperties": {"(a/b": {}}}"#, "the pattern '(a/b' at /patternProperties/(a~1b: "),
+    (##"{"properties": {"a": {"$ref": "#/definitions/b"}}, "definitions": {"b": {"not": {"pattern": "("}}}}"##, "the pattern '(' at /definitions/b/not/pattern: "),
+    (##"{"$id": "http://x/a", "$ref": "#/b/0", "b": [{"pattern": "("}]}"##, "the pattern '(' at http://x/a#/b/0/pattern: "),
+])
+fn aPatternThatIsNoRegexIsRefused(_ schema: String, _ why: String) {
+    expect(refusal(schema).hasPrefix(why), refusal(schema))
+}
+
+@test
+fn aPatternOfAnotherDocumentIsRefusedByItsUri() {
+    let other = ["http://x/names": try! parse(#"{"$defs": {"name": {"pattern": "["}}}"#)]
+    expect(refusal("{}", documents: other).hasPrefix("the pattern '[' at http://x/names#/$defs/name/pattern: "))
+}
+
+// What only looks like a pattern is none: a value, and a schema whose
+// vocabularies have no 'pattern'.
+@test
+fn whatIsNoPatternIsNotCompiled() {
+    assertEqual(refusal(#"{"const": {"pattern": "["}, "examples": [{"pattern": "["}], "properties": {"pattern": {"type": "string"}}, "x": {"pattern": "["}}"#), "")
+    let meta = ["http://x/meta": try! parse(#"{"$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": true}}"#)]
+    assertEqual(refusal(#"{"$schema": "http://x/meta", "pattern": "["}"#, documents: meta), "")
+}
+
+@test(arguments: [
+    (#"{"pattern": "^(?!admin$).*$"}"#, #""admin""#, #"/pattern "admin" does not match '^(?!admin$).*$'"#),
+    (#"{"pattern": "^(?!admin$).*$"}"#, #""ann""#, ""),
+    (#"{"pattern": "^(a)\\1$"}"#, #""b""#, #"/pattern "b" does not match '^(a)\1$'"#),
+    (#"{"pattern": "^(a)\\1$"}"#, #""aa""#, ""),
+    (#"{"pattern": "(?<=a)b"}"#, #""cb""#, #"/pattern "cb" does not match '(?<=a)b'"#),
+    (#"{"patternProperties": {"^(?!x)": {"type": "integer"}}, "additionalProperties": false}"#, #"{"a": 1}"#, ""),
+    (#"{"patternProperties": {"^(?!x)": {"type": "integer"}}, "additionalProperties": false}"#, #"{"a": "1"}"#, #"/patternProperties/^(?!x)/type string is not of the type "integer""#),
+    (#"{"patternProperties": {"^(?!x)": {"type": "integer"}}, "additionalProperties": false}"#, #"{"xa": 1}"#, "/additionalProperties no value is valid here"),
+    (#"{"patternProperties": {"^(.)\\1$": {"type": "integer"}}}"#, #"{"aa": "", "ab": ""}"#, #"/patternProperties/^(.)\1$/type string is not of the type "integer""#),
+])
+fn aPatternThatLooksAroundOrBackIsMatched(_ schema: String, _ document: String, _ expected: String) {
+    let compiled = schemaOf(schema)
+    let instance = try! parse(document)
+    let found = compiled.validate(instance)
+    expect(compiled.isValid(instance) == found.isEmpty)
+    assertEqual(found.map({ "\($0.keywordLocation) \($0.message)" }).joined(separator: "; "), expected)
+}
+
+// A text that takes too long is not valid, though a 'not' holds the pattern.
+@test(arguments: [
+    (#"{"pattern": "^(a+)+(?!x)b$"}"#, "\"\("a".repeated(40))\"", "/pattern"),
+    (#"{"not": {"pattern": "^(a+)+(?!x)b$"}}"#, "\"\("a".repeated(40))\"", "/not/pattern"),
+    (#"{"patternProperties": {"^(a+)+(?!x)b$": true}}"#, "{\"\("a".repeated(40))\": 1}", "/patternProperties/^(a+)+(?!x)b$"),
+])
+fn aPatternThatTakesTooLongIsNotPassedOver(_ schema: String, _ document: String, _ place: String) {
+    let compiled = schemaOf(schema)
+    let instance = try! parse(document)
+    expect(!compiled.isValid(instance))
+    let found = compiled.validate(instance)
+    expect(found.contains(where: { $0.keywordLocation == place && $0.message == "the pattern '^(a+)+(?!x)b$' takes too long to match" }))
+}

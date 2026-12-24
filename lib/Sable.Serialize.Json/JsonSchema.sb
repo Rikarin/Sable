@@ -35,7 +35,22 @@ public final class JsonSchema {
 
     /// The schema, with the other documents its `$ref`s may name, each
     /// under its URI. `JsonSchemaError` when the schema is neither an
-    /// object nor a boolean.
+    /// object nor a boolean, or a `pattern` or a name of
+    /// `patternProperties` in it is no regular expression (`Regex`).
+    ///
+    /// A pattern with a lookaround or a back reference is matched one path
+    /// after another, for a million steps at most: a text that takes more
+    /// is not valid, whatever the schema makes of it.
+    ///
+    /// ```sable
+    /// let names = try! JsonSchema(try! parse(#"{"pattern": "^(?!admin$)"}"#))
+    /// assert(names.isValid(text("ann")) && !names.isValid(text("admin")))
+    /// do {
+    ///     _ = try JsonSchema(try! parse(#"{"items": {"pattern": "^[a-z"}}"#))
+    /// } catch {
+    ///     assert(error.reason == "the pattern '^[a-z' at /items/pattern: regex error at 1: unclosed character class")
+    /// }
+    /// ```
     public init(_ schema: JsonValue, documents: [String: JsonValue] = [:]) throws(JsonSchemaError) {
         match schema {
             case .Object(_) => { }
@@ -60,6 +75,7 @@ public final class JsonSchema {
         }
 
         self.validates = validates
+        try registry.compilePatterns(schema, documents, validates: validates)
     }
 
     /// The schema of what the type writes as JSON, as `Json.encode` writes
@@ -88,7 +104,7 @@ public final class JsonSchema {
     /// Whether the document is valid against the schema.
     public fn isValid(_ instance: JsonValue) -> Bool {
         let evaluator = SchemaEvaluator(registry, collect: false, validates: validates)
-        return evaluator.evaluate(schema, schemaRootUri, instance, "", "").valid
+        return evaluator.evaluate(schema, schemaRootUri, instance, "", "").valid && !evaluator.undecided
     }
 
     /// Why the document is not valid against the schema, a violation each;
@@ -115,6 +131,72 @@ final class SchemaRegistry {
     var resources: [String: SchemaTarget] = [:]
     var anchors: [String: SchemaTarget] = [:]
     var dynamicAnchors: [String: Bool] = [:]
+
+    // The patterns of the schemas, compiled.
+    var regexes: [String: Regex] = [:]
+
+    // Every pattern a schema can apply, compiled: those of its subschemas, and
+    // of what a reference names, which may be where no keyword holds a schema.
+    fn compilePatterns(_ root: JsonValue, _ documents: [String: JsonValue], validates: Bool) throws(JsonSchemaError) {
+        var pending: SchemaPlace[] = [SchemaPlace { schema: root, base: schemaRootUri, pointer: "" }]
+        for (uri, document) in documents {
+            pending.append(SchemaPlace { schema: document, base: uri, pointer: uri + "#" })
+        }
+
+        var followed: [String: Bool] = [:]
+        while let place = pending.popLast() {
+            var base = place.base
+            if let id = field(place.schema, "$id").flatMap(asText) {
+                base = withoutFragment(resolveUri(base, id))
+            }
+
+            for m in membersOf(place.schema) {
+                let at = place.pointer + "/" + escapePointerToken(m.key)
+                if m.key == "$ref" || m.key == "$dynamicRef" {
+                    guard let reference = asText(m.value) else {
+                        continue
+                    }
+
+                    let absolute = resolveUri(base, reference)
+                    if followed[absolute] == none, let target = find(reference, base) {
+                        followed[absolute] = true
+                        pending.append(SchemaPlace { schema: target.schema, base: target.base, pointer: absolute.trimmingPrefix(schemaRootUri).trimmingPrefix("#") })
+                    }
+                } else if m.key == "pattern" && validates {
+                    if let pattern = asText(m.value) {
+                        try compile(pattern, at)
+                    }
+                } else if isSubschemaKeyword(m.key) {
+                    pending.append(SchemaPlace { schema: m.value, base: base, pointer: at })
+                } else if isSubschemaArrayKeyword(m.key) {
+                    for (i, item) in itemsOf(m.value).enumerated() {
+                        pending.append(SchemaPlace { schema: item, base: base, pointer: at + "/\(i)" })
+                    }
+                } else if isSubschemaMapKeyword(m.key) {
+                    for entry in membersOf(m.value) {
+                        let entryAt = at + "/" + escapePointerToken(entry.key)
+                        if m.key == "patternProperties" {
+                            try compile(entry.key, entryAt)
+                        }
+
+                        pending.append(SchemaPlace { schema: entry.value, base: base, pointer: entryAt })
+                    }
+                }
+            }
+        }
+    }
+
+    fn compile(_ pattern: String, _ at: String) throws(JsonSchemaError) {
+        if regexes[pattern] != none {
+            return
+        }
+
+        do {
+            regexes[pattern] = try schemaRegex(pattern)
+        } catch {
+            throw JsonSchemaError(reason: "the pattern '\(pattern)' at \(at): \(error.description())")
+        }
+    }
 
     // The document added, under its URI (or its own '$id'): the URI it is under.
     fn add(_ document: JsonValue, uri: String) -> String {
@@ -205,6 +287,29 @@ final class SchemaRegistry {
     }
 }
 
+// A schema to look for patterns in, the base it is in and where it is, as an
+// error says it: a pointer, after the document's URI where it is another's.
+struct SchemaPlace {
+    let schema: JsonValue
+    let base: String
+    let pointer: String
+}
+
+// The regex of a schema's pattern: by the automaton where that can match it,
+// in time linear in the text, and otherwise by the backtracker, held to a
+// number of steps.
+fn schemaRegex(_ pattern: String) throws(RegexError) -> Regex {
+    do {
+        return try Regex(pattern)
+    } catch {
+        if error.kind != .NeedsBacktracking {
+            throw error
+        }
+    }
+
+    return try Regex(pattern, options: .Backtracking, stepLimit: 1_000_000)
+}
+
 fn isValidationKeyword(_ key: String) -> Bool {
     return key == "type" || key == "enum" || key == "const" || key == "multipleOf" || key == "maximum" || key == "exclusiveMaximum"
         || key == "minimum" || key == "exclusiveMinimum" || key == "maxLength" || key == "minLength" || key == "pattern"
@@ -260,7 +365,10 @@ final class SchemaEvaluator {
 
     // The resources entered, outermost first: where '$dynamicRef' looks.
     var scope: String[] = []
-    var regexes: [String: Regex] = [:]
+
+    // Whether a pattern could not be tried to its end, so that the document
+    // is not valid, whatever a 'not' or an 'anyOf' around it makes of that.
+    var undecided = false
 
     init(_ registry: SchemaRegistry, collect: Bool, validates: Bool) {
         self.registry = registry
@@ -566,25 +674,38 @@ final class SchemaEvaluator {
                 return
             }
 
-            if let regex = regexOf(pattern) {
-                if !regex.isMatch(s) {
-                    fail(&outcome, instancePath, at, "\(shown(instance)) does not match '\(pattern)'")
-                }
+            if !matches(pattern, s, instancePath, at) {
+                fail(&outcome, instancePath, at, "\(shown(instance)) does not match '\(pattern)'")
             }
         }
     }
 
-    fn regexOf(_ pattern: String) -> Regex? {
-        if let made = regexes[pattern] {
-            return made
+    // Whether the pattern matches in the text: false, with the document not
+    // valid, where that takes more steps than it may.
+    fn matches(_ pattern: String, _ text: String, _ instancePath: String, _ at: String) -> Bool {
+        guard let regex = registry.regexes[pattern] else {
+            // Every one applied was compiled with the schema.
+            undecide(instancePath, at, "the pattern '\(pattern)' is no regular expression")
+            return false
         }
 
-        guard let made = try? Regex(pattern) else {
-            return none
+        if regex.isMatch(text) {
+            return true
         }
 
-        regexes[pattern] = made
-        return made
+        if regex.exceededStepLimit {
+            undecide(instancePath, at, "the pattern '\(pattern)' takes too long to match")
+        }
+
+        return false
+    }
+
+    fn undecide(_ instancePath: String, _ keywordPath: String, _ message: String) {
+        if collect && !violations.contains(where: { $0.instanceLocation == instancePath && $0.message == message }) {
+            violations.append(JsonSchemaViolation(instanceLocation: instancePath, keywordLocation: keywordPath, message: message))
+        }
+
+        undecided = true
     }
 
     fn arrayKeyword(_ key: String, _ value: JsonValue, _ schema: JsonValue, _ base: String, _ instance: JsonValue, _ instancePath: String, _ schemaPath: String, _ at: String, _ outcome: inout SchemaOutcome) {
@@ -761,13 +882,10 @@ final class SchemaEvaluator {
         } else if key == "patternProperties" {
             var evaluated = filled(false, count)
             for pattern in membersOf(value) {
-                guard let regex = regexOf(pattern.key) else {
-                    continue
-                }
-
+                let patternAt = at + "/" + escapePointerToken(pattern.key)
                 for i in 0..<count {
-                    if regex.isMatch(members[i].key) {
-                        let result = evaluate(pattern.value, base, members[i].value, instancePath + "/" + escapePointerToken(members[i].key), at + "/" + escapePointerToken(pattern.key))
+                    if matches(pattern.key, members[i].key, instancePath, patternAt) {
+                        let result = evaluate(pattern.value, base, members[i].value, instancePath + "/" + escapePointerToken(members[i].key), patternAt)
                         if !result.valid {
                             outcome.valid = false
                             if stopsEarly {
@@ -793,9 +911,7 @@ final class SchemaEvaluator {
 
                 var matched = false
                 for pattern in patterns {
-                    if let regex = regexOf(pattern.key) {
-                        matched = matched || regex.isMatch(name)
-                    }
+                    matched = matched || matches(pattern.key, name, instancePath, at)
                 }
 
                 if matched {

@@ -222,7 +222,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
 | `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `wasmBuiltins`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
-| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `compilerRecords`, `compilerRecordBytes`, `directory` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `brokenEntries`, `brokenBytes`, `compilerRecords`, `compilerRecordBytes`, `directory` |
 | `location` | `query` | `caller` (of `callers`: the function's qualified name), `file`, `line`, `column`, `endLine`, `endColumn`, `text` (the source line) |
 | `symbol` | `query symbols` | `kind` (`function`, `struct`…), `name` (qualified), the place as `location`'s, `text` (the declaration's head) |
 | `description` | `query type` | `file`, `line`, `column` (what was asked), `signature`, `in` (the type or module that has it), `documentation` |
@@ -3976,7 +3976,8 @@ record of the types it laid out, its `.asks` of a program's types (above),
 the library's interface `<unit>.sbi`
 (its symbols and SIL, `LibraryInterface`), for the standard library the
 declarations a program takes from it, `std.symbols`, and `entry.txt`, the key it was
-made for and the profile of the build that made it.
+made for, the profile of the build that made it, and the name and size of
+each of those files.
 
 A **dependency** from a registry or git — one whose own dependencies are too
 — is a library unit like the standard library (`UnitPlan.Package`): its
@@ -4026,7 +4027,12 @@ The key is a SHA-256 over:
 An entry is made in a temporary directory beside where it goes and renamed
 into place, so builds running at once and the language server see it whole
 or not at all; two builds that need the same entry at once each make it,
-and the first to rename keeps it. A unit whose archive does not link, or
+and the first to rename keeps it. A write that fails while one is made fails
+it, and one that cannot be renamed into place (Windows refuses while another
+program has a file of it open) is tried again for two seconds and then fails
+the build with the system's reason (#2314). An entry that has lost a file
+since, or has one of another size than `entry.txt` says, is moved away and
+made again by the build that needs it (#2312). A unit whose archive does not link, or
 whose `.abi` disagrees with the program's, makes the build compile the
 program whole, as with any unit: a note names the two units and the type, and
 with `-v` what each has of it. Only the units of the build are compared:
@@ -4043,10 +4049,10 @@ prune [--max-age <days>]` removes the entries another build of the compiler
 wrote, its records that a library checks cleanly and its library symbols
 (`library-checked/` and `library-symbols/`, below), the entries, packages
 and evaluated manifests no build has used in that many days (default 30),
-and what an interrupted build left
+entries that lost a file, and what an interrupted build left
 half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
 older than a day. A build removes those too as it starts, and `sable cache
-list` counts what is unfinished, being made or left in
+list` counts what is unfinished, being made or left, and what is broken in
 its last line (#1414), and the records kept for each compiler, those two and
 the identities (`compiler-identity/`, a file for each executable, which
 `prune` removes by age), which can be most of a cache where the compiler is

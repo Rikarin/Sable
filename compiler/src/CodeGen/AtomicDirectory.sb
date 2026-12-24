@@ -40,9 +40,22 @@ public struct AtomicDirectory {
     /// is kept and this one thrown away: what names the directory is
     /// everything it is made from, so theirs is as good. A failure where it
     /// was made and could not be put in place: nothing is there to use.
-    public static fn getOrCreate(_ directory: String, _ make: (String) -> NativeBuildResult) -> NativeBuildResult {
+    /// 'whole': whether what is there is all of it; where it is not (a file
+    /// of it was deleted, #2312), it is moved away and made again.
+    public static fn getOrCreate(_ directory: String, whole: (String) -> Bool = { _ in true }, _ make: (String) -> NativeBuildResult) -> NativeBuildResult {
         if Directory.exists(directory) {
-            return NativeBuildResult(true, "")
+            if whole(directory) {
+                return NativeBuildResult(true, "")
+            }
+
+            if let reason = AtomicDirectory.discard(directory, whole: whole) {
+                return NativeBuildResult(false, "'\(directory)' has lost some of its files, and could not be removed to be made again: \(reason)")
+            }
+
+            // Another build's, whole, put there meanwhile.
+            if Directory.exists(directory) {
+                return NativeBuildResult(true, "")
+            }
         }
 
         let temporary = AtomicDirectory.temporaryFor(directory)
@@ -53,8 +66,8 @@ public struct AtomicDirectory {
         }
 
         var made = make(temporary)
-        if made.succeeded, !AtomicDirectory.publish(temporary, directory), !Directory.exists(directory) {
-            made = NativeBuildResult(false, "could not put '\(directory)' in place: '\(temporary)' was made and could not be renamed to it")
+        if made.succeeded, let reason = AtomicDirectory.publish(temporary, directory) {
+            made = NativeBuildResult(false, "could not put '\(directory)' in place: '\(temporary)' was made and could not be renamed to it: \(reason)")
         }
 
         if Directory.exists(temporary) {
@@ -62,6 +75,26 @@ public struct AtomicDirectory {
         }
 
         return made
+    }
+
+    /// Removes a directory that is not whole: renamed out of the way, then
+    /// deleted. Why it could not be; none where it is gone, or where what is
+    /// there now is whole, another build having made it again since it was
+    /// looked at.
+    static fn discard(_ directory: String, whole: (String) -> Bool) -> String? {
+        let doomed = AtomicDirectory.temporaryFor(directory)
+        do {
+            try File.rename(from: directory, to: doomed, overwrite: false)
+        } catch {
+            return !Directory.exists(directory) || whole(directory) ? none : "\(error)"
+        }
+
+        if whole(doomed), (try? File.rename(from: doomed, to: directory, overwrite: false)) != none {
+            return none
+        }
+
+        _ = try? Directory.remove(doomed, recursive: true)
+        return none
     }
 
     /// A temporary directory's name beside 'directory': this process's, and
@@ -105,21 +138,26 @@ public struct AtomicDirectory {
 
     /// Renames 'temporary' to 'directory' — one step, which a reader sees
     /// before or after and never during — unless another build put it there
-    /// first. True when this one did. Windows refuses the rename while
-    /// anything has a file of it open, as a virus scanner has for a moment
-    /// after one is written: it is tried again for up to two seconds.
-    public static fn publish(_ temporary: String, _ directory: String) -> Bool {
+    /// first. Why it could not be; none where the directory is there, this
+    /// build's or the other's. Windows refuses the rename while anything has
+    /// a file of it open, as a virus scanner has for a moment after one is
+    /// written: it is tried again for up to two seconds.
+    public static fn publish(_ temporary: String, _ directory: String) -> String? {
         _ = try? Directory.create(Path.directory(NativeBuild.fullPath(directory)), recursive: true)
         var wait = 10
         while true {
             do {
                 try File.rename(from: temporary, to: directory, overwrite: false)
-                return true
+                return none
             } catch {
                 // Another build's got there first (on Windows, theirs may be
                 // in use); or there is nothing to rename; or it cannot be.
-                if Directory.exists(directory) || !Directory.exists(temporary) || wait > 640 {
-                    return false
+                if Directory.exists(directory) {
+                    return none
+                }
+
+                if !Directory.exists(temporary) || wait > 640 {
+                    return "\(error)"
                 }
             }
 

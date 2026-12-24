@@ -206,6 +206,8 @@ fn anEntryThatCannotBePutInPlaceIsAFailure() throws {
 
         expect(!result.succeeded)
         expect(result.output.contains("could not put '\(directory)' in place"), result.output)
+        // And why, as the system has it.
+        expect(result.output.contains("renamed to it: IoError"), result.output)
         expect(!Directory.exists(directory))
     })
 }
@@ -382,6 +384,65 @@ fn whatEntriesThatReadAlikeDifferByIsTold() {
     expect(CacheEntry.details([keyedEntry("dev", []), keyedEntry("dev", [], version: "2")]) == [["1"], ["2"]])
 }
 
+/// An entry that lost a file, or has one cut short, is no entry: it is
+/// moved away and made again, once, by whatever build needs it next
+/// (#2312). It was used for ever, and every build that linked it failed.
+@test(arguments: ["entry.txt", "libsable_std.a", ""])
+fn anEntryThatLostAFileIsMadeAgain(_ lost: String) throws {
+    try withTemporaryDirectory({ root in
+        let cache = BuildCache(root, identity: "a")
+        let key = cacheKeyFor(cache)
+        let (directory, made) = cache.getOrCreate(key, "dev", { madeEntry($0) })
+        expect(made.succeeded)
+        expect(cache.existing(key) == directory)
+        expect(cache.broken().isEmpty)
+
+        if lost.isEmpty {
+            try File.write(Path.join(directory, "libsable_std.a"), "arch")
+        } else {
+            try File.remove(Path.join(directory, lost))
+        }
+
+        expect(cache.existing(key) == none)
+        expect(cache.entries().isEmpty)
+        expect(cache.broken() == [directory])
+
+        let (again, remade) = cache.getOrCreate(key, "dev", { madeEntry($0) })
+        expect(again == directory && remade.succeeded, remade.output)
+        expect(try File.read(Path.join(directory, "libsable_std.a")) == "archive")
+        expect(cache.existing(key) == directory)
+        expect(directoriesIn(root) == [directory], "\(directoriesIn(root))")
+
+        // One no build comes for is pruned, however new; a fetched package,
+        // whose name is no entry's, is not.
+        try File.remove(Path.join(directory, "entry.txt"))
+        let fetched = Path.join(root, "numbers-1.0.0")
+        try Directory.create(fetched)
+        let pruned = cache.prune(30)
+        expect(pruned.removed == [directory])
+        expect(pruned.bytes == 7)
+        expect(directoriesIn(root) == [fetched])
+    })
+}
+
+/// What a build says it made and could not write whole is no entry.
+@test
+fn anEntryWhoseRecordCannotBeWrittenIsAFailure() throws {
+    try withTemporaryDirectory({ root in
+        let cache = BuildCache(root, identity: "a")
+        let (directory, result) = cache.getOrCreate(cacheKeyFor(cache), "dev", { temporary in
+            // Where 'entry.txt' goes, a directory is.
+            _ = try? Directory.create(Path.join(temporary, "entry.txt"))
+            return madeEntry(temporary)
+        })
+
+        expect(!result.succeeded)
+        expect(result.output.contains("could not write '"), result.output)
+        expect(!Directory.exists(directory))
+        expect(directoriesIn(root).isEmpty)
+    })
+}
+
 /// Windows deletes and renames nothing that has a file open: the entry then
 /// stays whole, is not counted, and is named with the reason (#2313).
 @test
@@ -399,10 +460,37 @@ fn anEntryInUseIsKeptWholeAndNamed() throws {
         expect(done.kept.map({ $0.path }) == [used])
         expect(done.kept.allSatisfy({ $0.reason.contains("IoError") }))
         expect(cache.entries().map({ $0.directory }) == [used])
-        expect(cache.unfinished().isEmpty)
+        expect(cache.broken().isEmpty && cache.unfinished().isEmpty)
 
         handle.close()
         expect(cache.clean().removed == [used])
         expect(directoriesIn(root).isEmpty)
+    })
+}
+
+/// One made whole whose directory Windows does not rename, a file of it
+/// being open, fails with the system's reason once it has been tried for a
+/// while; it was said to be made, and the build went on without it (#2314).
+@test
+fn anEntryHeldOpenWhileItIsPutInPlaceSaysWhy() throws {
+    try skip(if: NativeBuild.host != .Windows, "a directory with a file open is renamed on this system")
+    try withTemporaryDirectory({ root in
+        let directory = Path.join(root, "entry")
+        var held: FileHandle? = none
+        let result = AtomicDirectory.getOrCreate(directory, { temporary in
+            let made = madeEntry(temporary)
+            held = try? File.open(Path.join(temporary, "libsable_std.a"))
+            return made
+        })
+
+        expect(!result.succeeded)
+        expect(result.output.hasPrefix("could not put '\(directory)' in place"), result.output)
+        expect(result.output.contains("IoError"), result.output)
+        expect(!Directory.exists(directory))
+        held?.close()
+
+        // And with nothing holding it, it is made.
+        expect(AtomicDirectory.getOrCreate(directory, { madeEntry($0) }).succeeded)
+        expect(File.exists(Path.join(directory, "libsable_std.a")))
     })
 }

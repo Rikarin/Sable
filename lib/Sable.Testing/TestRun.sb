@@ -125,29 +125,12 @@ let tasksGrace = 30_000_000_000
 /// a wait for the tasks it left, which nothing stops.
 async fn runNamed(_ tests: TestCase[]) -> Int {
     leaksExitStatus(1)
-    var chosen: TestCase[] = []
-    var expanded = ""
-    var cases: TestCase[] = []
-    for name in NamedTests.names {
-        let function = functionName(name)
-        for test in tests {
-            if test.name != function {
-                continue
-            }
-
-            if expanded != function || cases.isEmpty {
-                cases = test.expanded()
-                expanded = function
-            }
-
-            for one in cases {
-                if one.name == name {
-                    chosen.append(one)
-                }
-            }
-        }
+    var byName = Dictionary<String, TestCase>()
+    for one in expandedAll(tests, where: { wantsTest($0.name) }) {
+        byName[one.name] = one
     }
 
+    let chosen = NamedTests.names.map { byName[$0] ?? missingTest($0) }
     var failed = false
     for (i, test) in chosen.enumerated() {
         let mark = "\(begunMark)\(test.name)\n"
@@ -180,6 +163,12 @@ async fn runNamed(_ tests: TestCase[]) -> Int {
     return 0
 }
 
+/// What stands for a name there is no test of, which fails: a test asked for
+/// that is not run is not one that passed.
+fn missingTest(_ name: String) -> TestCase => TestCase(name: name, location: "", run: { scope in
+    throw "no test named '\(name)' in the process started for it: are its arguments the same each time they are worked out?"
+})
+
 /// The process ended with where its tasks are, if they go on for too long
 /// once the last test is over. Called by the program's own task, which the
 /// limit is then of.
@@ -193,7 +182,6 @@ struct NamedTests {
     // Whether it was started for some alone.
     static let isSome: Bool = NamedTests.flag("--run-test") != none || NamedTests.flag("--run-tests") != none
     static let names: String[] = NamedTests.read()
-    static let functions: String[] = NamedTests.names.map({ functionName($0) })
 
     // Where the argument is.
     static fn flag(_ argument: String) -> Int? {
@@ -230,61 +218,35 @@ public fn wantsTest(_ name: String) -> Bool {
         return true
     }
 
-    for function in NamedTests.functions {
-        if function == name {
-            return true
-        }
-    }
-
-    return false
-}
-
-// A test's name without its case's arguments.
-fn functionName(_ name: String) -> String {
-    if let parenthesis = name.firstIndex(of: '(') {
-        return name[..<parenthesis].toString()
-    }
-
-    return name
+    return NamedTests.names.contains(where: { mayBeNamed($0, name) })
 }
 
 /// One test alone in this process, as a debugger is given it and a death
 /// test starts it: none when there is no test of the name.
-async fn runAlone(_ name: String, _ tests: TestCase[], _ options: TestOptions) -> Int {
+async fn runAlone(_ name: String, _ tests: TestCase[]) -> Int {
     leaksExitStatus(1)
-    let function = functionName(name)
-    for test in tests {
-        if test.name != function {
-            continue
-        }
+    guard let one = expandedAll(tests, where: { mayBeNamed(name, $0.name) }).first(where: { $0.name == name }) else {
+        Runtime.writeError("no test named '\(name)'\n")
+        return 2
+    }
 
-        for one in test.expanded() {
-            if one.name != name {
-                continue
-            }
-
-            if let skips = one.skips {
-                if let reason = skips() {
-                    Runtime.writeError("\(endedMark)skipped 0 \(nameable(reason))\n")
-                    return 0
-                }
-            }
-
-            expectLeaks(of: one)
-            match await runOne(one) {
-                case .Passed => { }
-                case .Failed => endFailedTest()
-                case .Skipped(let reason) => {
-                    leaksExitStatus(1)
-                    Runtime.writeError("\(endedMark)skipped 0 \(nameable(reason))\n")
-                }
-            }
-
-            limitTasks()
+    if let skips = one.skips {
+        if let reason = skips() {
+            Runtime.writeError("\(endedMark)skipped 0 \(nameable(reason))\n")
             return 0
         }
     }
 
-    Runtime.writeError("no test named '\(name)'\n")
-    return 2
+    expectLeaks(of: one)
+    match await runOne(one) {
+        case .Passed => { }
+        case .Failed => endFailedTest()
+        case .Skipped(let reason) => {
+            leaksExitStatus(1)
+            Runtime.writeError("\(endedMark)skipped 0 \(nameable(reason))\n")
+        }
+    }
+
+    limitTasks()
+    return 0
 }

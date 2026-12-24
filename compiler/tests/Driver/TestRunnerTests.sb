@@ -99,7 +99,7 @@ fn anOptimisedBenchmarkAloneIsBuiltUnverified() {
 /// What came of a test whose process ended so, without saying how the test
 /// did (#1784).
 fn cameTo(_ status: Int, _ errors: String = "", traps: String? = none) async -> String {
-    let test = TestEntry(index: 0, name: "Some.test", location: "some.sb:1", traps: traps, limit: none, tags: [], suite: "Some", skip: none, group: none, serial: none, retries: 0)
+    let test = TestEntry(index: 0, name: "Some.test", function: "Some.test", location: "some.sb:1", traps: traps, limit: none, tags: [], suite: "Some", skip: none, group: none, serial: none, retries: 0)
     let outcome = await TestRunner.settled(TestOutcome(test: test, started: true, status: status, output: "", errors: errors, took: 0, limit: none, stuck: false))
     return outcome.unfinished ?? (TestRunner.verdict(outcome) == none ? "passed" : "failed")
 }
@@ -136,4 +136,60 @@ fn aProcessEndedFromOutsideHasNotFinishedItsTest(_ status: Int) async {
     #else
     expect(await cameTo(status) == "failed")
     #endif
+}
+
+fn entry(_ name: String, traps: String? = none) -> TestEntry =>
+    TestEntry(index: 0, name: name, function: name, location: "some.sb:1", traps: traps, limit: none, tags: [], suite: "Some", skip: none, group: none, serial: none, retries: 0)
+
+/// What a process that said this of the tests it was started for makes of
+/// each of them, as far as it got.
+fn verdicts(_ tests: TestEntry[], _ errors: String, status: Int = 0) -> String?[] =>
+    TestRunner.read(tests, Captured(started: true, status: status, output: "", errors: errors), none, none, 0).map { TestRunner.verdict($0) }
+
+/// A process that ends with 0 and has not said that the test ran is no pass
+/// (#3017).
+@test
+fn aTestThatDidNotRunHasNotPassed() {
+    let begun = TestRunner.begunMark
+    let ended = TestRunner.endedMark
+    expect(verdicts([entry("S.a")], "\(begun)S.a\n\(ended)passed 5\n") == [none])
+    expect(verdicts([entry("S.a")], "") == ["the test was not run: its process ended before it began"])
+    expect(verdicts([entry("S.a")], "\(begun)S.a\nsome text\n") == ["the test did not come to its end: its process was ended in it, with status 0"])
+
+    // One that must trap has to have begun, too.
+    expect(verdicts([entry("S.a", traps: "")], "fatal error: before it\n", status: 134) == ["the test was not run: its process ended before it began"])
+    expect(verdicts([entry("S.a", traps: "")], "\(begun)S.a\nfatal error: in it\n", status: 134) == [none])
+}
+
+/// What is said is the test's whose name the mark has, wherever it comes
+/// (#3018); a mark of any other name is what the test wrote.
+@test
+fn whatIsSaidOfATestIsMatchedByItsName() {
+    let begun = TestRunner.begunMark
+    let ended = TestRunner.endedMark
+    let both = "before\(begun)S.a\nof a\n\(ended)passed 5\n\(begun)S.b\n\(ended)failed 6\n"
+    expect(verdicts([entry("S.a"), entry("S.b")], both) == [none, ""])
+
+    // The same test said twice stands for no other.
+    let twice = "\(begun)S.a\n\(ended)passed 5\n\(begun)S.a\n\(ended)passed 5\n"
+    let said = TestRunner.read([entry("S.a"), entry("S.b")], Captured(started: true, status: 0, output: "", errors: twice), none, none, 0)
+    require(said.count == 1, "\(said.count) outcomes")
+    expect(said[0].test.name == "S.a")
+
+    let (known, sections) = TestRunner.sections("lead\(begun)S.a\none\(begun)S.x\ntwo\(begun)S.b\n", ["S.a", "S.b"])
+    expect(known)
+    expect(sections == ["leadone\(begun)S.x\ntwo", ""])
+}
+
+/// A test that is lost from the list would not be run, and nothing would
+/// say so.
+@test
+fn aListingThatIsNotWholeIsRefused() {
+    let one = "{\"name\":\"S.a\",\"file\":\"s.sb\",\"line\":1}\n"
+    let last = "{\"filteredOut\":0,\"seed\":1,\"casesScale\":\"1\",\"tests\":1}\n"
+    let problem = { (listed: String) in TestRunner.unlisted(listed, TestRunner.parse(listed).0.count) }
+    expect(problem(one + last) == none)
+    expect(problem("printed" + one + last)?.contains("there are 1, and 0 could be read") == true)
+    expect(problem(one) == "the tests could not be listed: the program ended before it had listed them all")
+    expect(problem("") != none)
 }

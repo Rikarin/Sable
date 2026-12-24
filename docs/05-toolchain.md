@@ -486,7 +486,9 @@ those that share a fixture (docs/06 §6.4) and for the cases of a suite's
 functions, up to 64 of them, one after another. A test that traps ends its process; those after it
 in the process are run in another. A process one of whose tests failed ends with its last,
 whatever tasks they left; one whose tests passed waits for theirs for 30 s, and is then ended,
-the last failed for it, with where the tasks were. What `@test` may say of one:
+the last failed for it, with where the tasks were. A test that was to run passes only by having
+begun and come to its end: one whose process ended before it began, or in it with status 0
+(`Process.exit(0)`), fails. What `@test` may say of one:
 
 ```sable
 @test(arguments: [("1", 1), ("-7", -7)], tags: ["fast"], timeout: .seconds(5))
@@ -499,7 +501,9 @@ fn parses(_ text: String, _ value: Int) throws { expect(try Int.parse(text) == v
   Each case is a test: reported, timed, stopped and selected on its
   own, as `Module.parses("1", 1)`. (The arrays are worked out as the tests are
   listed; a case is named for its arguments as Debug writes them, a second one
-  of the same name with `#2` after it.)
+  of the same name, of this function or an overload, with `#2` after it.
+  They are worked out again in the process that runs the case, so they are to
+  be the same each time: one that is not there then fails.)
 - `tags:` are what `--filter` may ask for it by, and what the reports carry.
 - `timeout:` ends it when it runs longer, and fails it, whatever `--timeout`
   says of the rest: `.milliseconds`, `.seconds` or `.minutes` of a literal. Its

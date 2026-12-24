@@ -5591,6 +5591,12 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   a client that takes nothing at all of an HTTP/2 connection has it closed.
   A handler sets another rate, or none, for its own request
   (`minBodyDataRate`, `minResponseDataRate`).
+- **Closing over TLS.** A connection closed in order — after
+  `Connection: close`, as it is idle too long, at shutdown — sends TLS's
+  close_notify first, so that a client reading to the end finds it. It is
+  sent only if the socket takes it at once: a client that does not read
+  holds nothing. A connection closed in the middle of a response sends
+  none, so that what was cut short does not look whole.
 - **Shutdown.** As its host stops, the server stops listening, closes idle
   connections, lets those answering a request finish it (HTTP/1.1 with
   `Connection: close`, HTTP/2 after GOAWAY), and closes what is left once

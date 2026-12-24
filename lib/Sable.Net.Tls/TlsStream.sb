@@ -301,8 +301,7 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
         }
     }
 
-    /// close_notify sent: this end writes no more.
-    public fn close() async throws(IoError) {
+    fn queueCloseNotify() {
         connection.withLock { _ in
             if self.client != none {
                 self.client!.close()
@@ -310,7 +309,15 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
                 self.server!.close()
             }
         }
+    }
 
+    /// close_notify sent: this end writes no more, and the other end reads
+    /// to the end of what was written, where a stream cut short is
+    /// `UnexpectedEof`. The stream under it is left open, for the caller to
+    /// close. It waits as a write does, for one under way and for an end
+    /// that does not read: closing the stream under it ends the wait.
+    public fn close() async throws(IoError) {
+        queueCloseNotify()
         do {
             try await flush()
         } catch {
@@ -446,6 +453,21 @@ extension TlsStream {
     /// The room of records sent, emptied, kept for the next.
     package fn giveBack(_ room: U8[]) {
         reuseOutgoing(room)
+    }
+
+    /// This end's writing over, and the records that say so, close_notify
+    /// last, for the caller to send without waiting before it closes the
+    /// stream under it; none while a write is under way, whose records they
+    /// would cut into.
+    package fn closeNotify() -> U8[] {
+        if !sending.tryLock() {
+            return []
+        }
+
+        queueCloseNotify()
+        let last = takeOutgoing()
+        sending.unlock()
+        return last
     }
 
     /// Others may send, though records are left: a write failed.

@@ -9,6 +9,9 @@ module ConsoleTests
 import IoSupport
 import Sable.CommandLine
 import Sable.Concurrency
+#if os(linux)
+import Sable.Interop
+#endif
 import Sable.IO
 import Sable.Process
 import Sable.Testing
@@ -122,14 +125,14 @@ fn flushWritesWhatPrintHeldBackToAPipe() async throws {
 @test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
 fn linesAreReadAndWrittenThroughPipes() async throws {
     if Runtime.environment("SABLE_TEST_LINES") == "1" {
-        let first = Console.readLine() ?? "none"
-        let second = Console.readLine() ?? "none"
-        let rest = Console.readLines()
+        let first = try! Console.readLine() ?? "none"
+        let second = try! Console.readLine() ?? "none"
+        let rest = try! Console.readLines()
         Console.write("<\(first)>")
         Console.writeLine("<\(second)>")
         Console.writeError("rest \(rest.count): ")
         Console.writeErrorLine(rest.joined(separator: ","))
-        Console.writeLine("after \(Console.readLine() ?? "the end")")
+        Console.writeLine("after \(try! Console.readLine() ?? "the end")")
         return
     }
 
@@ -161,7 +164,7 @@ fn aReadOfStandardInputGivesWhatHasCome() async throws {
         let input = Console.standardInput
         var buffer = U8[](repeating: 0, count: 64)
         // What a line read ahead comes first, by itself.
-        Console.writeErrorLine("line \(Console.readLine() ?? "none")")
+        Console.writeErrorLine("line \(try! Console.readLine() ?? "none")")
         var got = try input.read(into: &buffer[0...])
         Console.writeErrorLine("ahead \(String.fromUtf8Lossy(buffer[..<got]))")
         got = try input.read(into: &buffer[0...])
@@ -172,7 +175,7 @@ fn aReadOfStandardInputGivesWhatHasCome() async throws {
         Console.writeErrorLine("two \(String.fromUtf8Lossy(buffer[..<got]))")
         Console.writeErrorLine("rest \(String.fromUtf8Lossy(try input.read(upTo: 64)))")
         got = try input.read(into: &buffer[0...])
-        Console.writeErrorLine("end \(got) \((try input.read(upTo: 64)).count) \(Console.readLine() ?? "none")")
+        Console.writeErrorLine("end \(got) \((try input.read(upTo: 64)).count) \(try! Console.readLine() ?? "none")")
         return
     }
 
@@ -205,7 +208,7 @@ fn aReadOfStandardInputGivesWhatHasCome() async throws {
 @test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
 fn aFileIsReadWholeAsStandardInput(temp: TemporaryFiles) async throws {
     if Runtime.environment("SABLE_TEST_READS") == "file" {
-        var count = (Console.readLine() ?? "").utf8Count
+        var count = (try! Console.readLine() ?? "").utf8Count
         var reads = 0
         while true {
             let more = try Console.standardInput.read(upTo: 20_000)
@@ -236,6 +239,82 @@ fn aFileIsReadWholeAsStandardInput(temp: TemporaryFiles) async throws {
     // What was read ahead, then as much as is asked for.
     expect(errors.contains("read 50005 in 4\n"), "\(errors:?)")
 }
+
+// A test of this file run again, by a shell that opens its standard input
+// (0) or output (1) the other way round: to write what is to be read (0>),
+// and to read what is to be written (1<).
+fn withStreamTheWrongWay(_ test: String, _ redirection: String, _ path: String) async throws -> Completed {
+    let me = "\"\(Runtime.executablePath())\" --run-test ConsoleTests.\(test) \(redirection)\"\(path)\""
+    #if os(windows)
+    let command = Command("cmd.exe").arguments(["/d", "/s", "/c"]).rawArgument("\"\(me)\"")
+    #else
+    let command = Command("sh").arguments(["-c", me])
+    #endif
+    return try await command.environment("SABLE_TEST_AGAIN", "1").output()
+}
+
+// A failure is no end of the input (#1822): the test is run again with a
+// standard input opened only to write.
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"))
+fn anInputThatCannotBeReadIsNotAtItsEnd(temp: TemporaryFiles) async throws {
+    if Runtime.environment("SABLE_TEST_AGAIN") != none {
+        for _i in 0..<2 {
+            let error = expectThrows(IoError.self) { _ = try Console.readLine() }
+            expect(error!.description().contains("<standard input>"), error!.description())
+        }
+
+        expectThrows(IoError.self) { _ = try Console.readLines() }
+        return
+    }
+
+    let done = try await withStreamTheWrongWay("anInputThatCannotBeReadIsNotAtItsEnd", "0>", "\(temp.path.appending("out"))")
+    expect(done.succeeded, done.errors)
+}
+
+#if os(linux)
+
+@extern("c", "fcntl")
+unsafe fn control(_ file: CInt, _ call: CInt, _ argument: Int) -> CInt
+
+// Nothing come yet to an input that another program made nonblocking is
+// waited for (#1822).
+@test(skip(if: Runtime.executablePath().isEmpty, "no program to run again: the interpreter"), timeout: .minutes(1))
+fn aNonblockingInputIsWaitedFor() async throws {
+    if Runtime.environment("SABLE_TEST_AGAIN") != none {
+        unsafe {
+            // F_SETFL, O_NONBLOCK.
+            require(control(0, 4, 0x800) == 0)
+        }
+
+        // Read ahead first, so that the pipe is empty as the next is read.
+        Console.writeErrorLine("first \(try Console.readLine() ?? "none")")
+        Console.writeErrorLine("second \(try Console.readLine() ?? "none")")
+        Console.writeErrorLine("bytes \(try Console.standardInput.read(upTo: 64).count)")
+        Console.writeErrorLine("end \(try Console.readLine() ?? "none")")
+        return
+    }
+
+    let child = try Command(Runtime.executablePath())
+        .arguments(["--run-test", "ConsoleTests.aNonblockingInputIsWaitedFor"])
+        .environment("SABLE_TEST_AGAIN", "1")
+        .stdin(.Piped)
+        .stdout(.Null)
+        .stderr(.Piped)
+        .spawn()
+    let input = child.stdin!
+    var said = child.stderr!.lines().makeAsyncIterator()
+    try await input.write("one\ntw")
+    expect(try await said.next() == "first one")
+    try await input.write("o\n")
+    expect(try await said.next() == "second two")
+    try await input.write("three")
+    expect(try await said.next() == "bytes 5")
+    input.close()
+    expect(try await said.next() == "end none")
+    expect((try await child.wait()).success)
+}
+
+#endif
 
 // ---- Lines of status ------------------------------------------------------------------
 
@@ -365,7 +444,7 @@ fn underATerminalEveryStreamIsOne() async throws {
 fn theSizeIsAskedEachTime() async throws {
     if isUnderTerminal() {
         Console.writeLine("first \(Console.size!.columns)")
-        _ = Console.readLine()
+        _ = try! Console.readLine()
         Console.writeLine("then \(Console.size!.columns)x\(Console.size!.rows)")
         return
     }
@@ -554,7 +633,7 @@ fn rawModeIsUndoneWhenTheBodyThrows() async throws {
             Console.writeLine("thrown \(Console.isRawMode)")
         }
 
-        _ = Console.readLine()
+        _ = try! Console.readLine()
         return
     }
 
@@ -580,7 +659,7 @@ fn rawModeNestsAndIsPutBackAsItWas() async throws {
         }
 
         Console.writeLine("after \(Console.isRawMode)")
-        _ = Console.readLine()
+        _ = try! Console.readLine()
         return
     }
 

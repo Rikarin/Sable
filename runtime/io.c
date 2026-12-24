@@ -55,6 +55,8 @@ void sable_io_write_error(const SableString *s) {
     fwrite(s->bytes, 1, (size_t)s->length, stderr);
 }
 
+static FileError *file_error_cleared(void);
+
 // ---- Standard input ----------------------------------------------------------
 
 // Standard input is read here, by the runtime, not through C's stdio: a
@@ -94,14 +96,13 @@ static void standard_output_start(void) {
 #endif
 }
 
-// The next byte of standard input, or -1 at its end or on a failure; the
+// The next byte of standard input, -1 at its end, or -2 on a failure; the
 // lock held.
-static int standard_input_byte(void) {
+static int standard_input_byte(FileError *error) {
     if (standard_input.at == standard_input.end) {
-        FileError error;
-        int64_t got = input_read(standard_input.bytes, (int64_t)sizeof standard_input.bytes, &error);
+        int64_t got = input_read(standard_input.bytes, (int64_t)sizeof standard_input.bytes, error);
         if (got <= 0) {
-            return -1;
+            return got == 0 ? -1 : -2;
         }
 
         standard_input.at = 0;
@@ -129,8 +130,11 @@ static int64_t standard_input_read(char *into, int64_t most, FileError *error) {
     return got;
 }
 
-// A line of standard input without its line ending; none at the end of input.
+// A line of standard input without its line ending; none at the end of input,
+// and none, sable_file_error saying why, where reading it failed: what came
+// of the line before that is no whole one, and is dropped.
 SableString *sable_io_read_line(void) {
+    FileError *error = file_error_cleared();
     fflush(stdout);
     size_t capacity = 128;
     size_t length = 0;
@@ -142,7 +146,7 @@ SableString *sable_io_read_line(void) {
     int c;
     bool any = false;
     mutex_lock(&standard_input.lock);
-    while ((c = standard_input_byte()) >= 0) {
+    while ((c = standard_input_byte(error)) >= 0) {
         any = true;
         if (c == '\n') {
             break;
@@ -163,6 +167,11 @@ SableString *sable_io_read_line(void) {
     }
 
     mutex_unlock(&standard_input.lock);
+    if (c == -2) {
+        any = false;
+        length = 0;
+    }
+
     if (length > 0 && line[length - 1] == '\r') {
         length--;
     }

@@ -270,7 +270,22 @@ static PlatformFile file_standard(int which) {
 }
 
 static int64_t input_read(void *into, int64_t most, FileError *error) {
-    return file_read(file_standard(0), into, most, -1, error);
+    while (true) {
+        int64_t got = file_read(file_standard(0), into, most, -1, error);
+#if !defined(__wasi__)
+        // Another program that has the same terminal or pipe may have made
+        // it nonblocking: nothing has come yet, and it is waited for.
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd input = { (int)file_standard(0), POLLIN, 0 };
+            poll(&input, 1, -1);
+            error->kind = FILE_ERROR_NONE;
+            error->code = 0;
+            continue;
+        }
+#endif
+
+        return got;
+    }
 }
 
 // What was there is kept as a descriptor of its own, one more than it, so

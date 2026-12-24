@@ -3294,6 +3294,9 @@ awaited as the scope ends.
   at once; a handler around it runs at once, one installed in it does not. A
   task's handle (`isCancellationRequested`) says it was cancelled all the
   same.
+- An actor has no superclass: its base list names protocols only (S3024). What a
+  class declares is isolated to no actor, and code that has the object as the
+  class would know of none. Keep an object of the class in a field instead.
 - An actor runs one call at a time. A call into it from outside, or a
   read of its state, awaits its turn; a call it makes to itself, or to a
   `nonisolated` member, does not. Actors are reentrant where they wait: a

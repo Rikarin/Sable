@@ -1209,3 +1209,146 @@ fn main() {
         print("odd")
     }
 }
+//=== a-local-function-that-captures-has-consuming-inout-and-out-parameters
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Its type says each as a function's own does (#2156, #2762).
+module Test
+
+import Sable.Concurrency
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit {
+        print("closed \(n)")
+    }
+}
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    deinit {
+        print("gone \(text)")
+    }
+}
+
+enum Bad: Error {
+    Value
+}
+
+fn outs() {
+    var calls = 0
+    fn split(_ n: Int, _ rest: out Int, _ text: out String) -> Int {
+        calls += 1
+        rest = n % 10
+        text = "\(n) in two"
+        return n / 10
+    }
+
+    var rest = 0
+    var text = "what was there before the call, on the heap"
+    let tens = split(57, &rest, &text)
+    print("\(tens) \(rest) \(text) \(calls)")
+}
+
+fn consumes() {
+    let q = 5
+    var last: Note? = none
+    fn eat(_ f: consuming File) -> Int {
+        let own = move f
+        return own.n + q
+    }
+
+    fn keep(_ note: consuming Note, _ n: inout Int) {
+        last = move note
+        n += q
+    }
+
+    fn leave(_ f: consuming File) => print("left \(q)")
+
+    print(eat(File(n: 1)))
+    let named = File(n: 2)
+    print(eat(move named))
+    leave(File(n: 3))
+    var n = 1
+    let note = Note("a note long enough to be on the heap")
+    keep(note, &n)
+    keep(Note("another note long enough to be on the heap"), &n)
+    print("\(n) \(note.text) \(last?.text ?? "none")")
+}
+
+fn recursive() -> Int {
+    var turns = 0
+    fn down(_ n: Int, _ note: consuming Note, _ at: out Int) {
+        turns += 1
+        at = n
+        if n > 0 {
+            down(n - 1, move note, &at)
+        }
+    }
+
+    var at = 9
+    down(3, Note("passed down"), &at)
+    return turns * 10 + at
+}
+
+fn throwing(_ fail: Bool) {
+    let q = 5
+    fn take(_ f: consuming File, _ into: inout Int) throws(Bad) {
+        if fail {
+            throw .Value
+        }
+
+        into = f.n + q
+    }
+
+    var n = 0
+    do {
+        try take(File(n: 4), &n)
+        print(n)
+    } catch {
+        print("failed \(n)")
+    }
+}
+
+fn waits() async {
+    let q = 5
+    fn take(_ f: consuming File, _ note: consuming Note) async -> Int {
+        await Task.yield()
+        return f.n + q + note.text.count
+    }
+
+    print(await take(File(n: 6), Note("seven")))
+}
+
+fn asValue() {
+    var kept: Note[] = []
+    fn keep(_ note: consuming Note) {
+        kept.append(note)
+    }
+
+    let f: (Note) -> Void = keep
+    f(Note("given to a value"))
+    [Note("mapped")].forEach(keep)
+    print(kept.count)
+}
+
+@main
+fn main() async {
+    outs()
+    consumes()
+    print(recursive())
+    throwing(false)
+    throwing(true)
+    await waits()
+    asValue()
+}
+//=== a-local-function-that-captures-has-consuming-inout-and-out-parameters-optimised
+//@ source: a-local-function-that-captures-has-consuming-inout-and-out-parameters
+//@ run: run -O2

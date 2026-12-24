@@ -1071,11 +1071,6 @@ extension FunctionLowering {
         // One that captures is a closure, kept in a slot of its own for
         // the rest of the scope; a call to it is a call through that.
         if generator.captures(callee) {
-            if let unlike = callee.parameters.first(where: { $0.modifier != .None && $0.modifier != .In && $0.modifier != .InOut }) {
-                fail(local.syntax, "the local function '\(callee.name)', which captures, with an '\(unlike.modifier)' parameter")
-                return
-            }
-
             let captures = generator.capturesOf(callee, localBody, [], selfLowered: { self.lowerType($0) })
             let name = generator.localFunctionName(function.name, callee.name)
             if let made = yielding {
@@ -1129,11 +1124,11 @@ extension FunctionLowering {
         localFunctions[callee] = holder
     }
 
-    /// The closure a local function that captures is. A function type has
-    /// no inout parameters, so one with them is typed from its own
-    /// signature, where such a parameter is an address.
+    /// The closure a local function that captures is. A function type says
+    /// no 'inout', 'out' or 'consuming', so one with such a parameter is
+    /// typed from its own signature, where it is an address or owned.
     fn localFunctionType(_ local: FunctionSymbol) -> ThickFunctionType? {
-        if local.parameters.contains(where: { $0.modifier == .InOut }) {
+        if local.parameters.contains(where: { $0.modifier != .None && $0.modifier != .In }) {
             if let declaration = local.declarations.first, let signature = generator.signatureOf(local, declaration, substitution) {
                 return ThickFunctionType(signature)
             }
@@ -1181,15 +1176,34 @@ extension FunctionLowering {
         _ = hold(callee)
         var arguments: SilValue[] = []
         var borrows = [callee]
+        var handed: SilValue[] = []
+        var outs: Int[] = []
         for i in 0..<callNode.arguments.count {
-            // An inout argument passes where it is, as to any function.
-            if i < callNode.function.parameters.count && callNode.function.parameters[i].modifier == .InOut {
-                checkKeptSlice(callNode.arguments[i])
+            // An inout or out argument passes where it is, as to any function.
+            let modifier = i < callNode.function.parameters.count ? callNode.function.parameters[i].modifier : .None
+            if modifier == .InOut || modifier == .Out {
+                if modifier == .InOut {
+                    checkKeptSlice(callNode.arguments[i])
+                } else {
+                    outs.append(i)
+                }
+
                 guard let argumentAddress = inoutArgument(callNode.arguments[i], &borrows) else {
                     return none
                 }
 
                 arguments.append(argumentAddress)
+                continue
+            }
+
+            // A consuming one is handed a value of its own, held until the call.
+            if thick.signature.isOwned(i) {
+                guard let given = expression(callNode.arguments[i]) else {
+                    return none
+                }
+
+                arguments.append(hold(owned(given)))
+                handed.append(arguments[i])
                 continue
             }
 
@@ -1200,7 +1214,11 @@ extension FunctionLowering {
             arguments.append(value)
         }
 
-        return invoke(callee, thick.signature, arguments, &borrows, callNode.syntax)
+        for given in handed {
+            _ = unhold(given)
+        }
+
+        return invoke(callee, thick.signature, arguments, &borrows, callNode.syntax, outs: outs)
     }
 
     fn missing(_ node: BoundNode, _ what: String) -> SilValue? {

@@ -139,6 +139,25 @@ feature, not an implementation detail — it is why `defer`-free RAII works and
 why file handles close when you expect. Release order within a deinit is
 field-declaration order, reversed.
 
+What holds a reference lets go of it at a place the source shows:
+
+- A **local** holds its value until its scope ends, the last declared first,
+  or until it is assigned another or moved out of. A name a pattern binds
+  (`if let`, `match`, `for`) is one of its block's.
+- A **parameter** is the caller's, which holds it until the call returns. A
+  `consuming` one is the function's: a local of its, moved out of by the last
+  use that takes the value.
+- A **temporary** — what a call gives that no variable takes — goes as the
+  call, the operator or the read of a field it is given to is done, the last
+  made first, and before the rest of the statement goes on.
+
+So `if let g = given { … }` does not end what `given` holds, whether `given` is
+an optional, a union or a struct. The optimiser removes counts, and moves the
+end of a value only where nothing can tell: a value whose destruction may run a
+`deinit` ends where these rules say at every `-O` level, and in the interpreter.
+One that runs none — a string, an array of numbers — may be freed as soon as it
+is no longer read.
+
 An object whose initialiser throws was never made. Its allocator marks it
 unmade (a flag bit, `sable_object_unmade`) before letting go of it, and its
 class's destroy function then runs no `deinit` and only destroys its fields:

@@ -43,7 +43,8 @@ import Sable.Text
 import Sable.Time
 
 /// A body of a unit's file as the last build lowered it (BodyPrint's key):
-/// the hash of its text as written, the line and column it starts at and
+/// the hash of its text as written and of what is written around it
+/// (BodySurroundings), the line and column it starts at and
 /// the line it ends at, and whether checking it said something.
 struct KeptBody {
     let key: String
@@ -66,7 +67,7 @@ struct KeptInstance {
 /// What a unit compiled in parts left for the next build to keep of it,
 /// 'cache/fronts/<unit>.kept', under the unit's name.
 final class KeptUnit {
-    static let header = "sable-kept 9"
+    static let header = "sable-kept 10"
 
     /// What the unit was compiled with: its key but for its own files and
     /// the declarations of other units it sees; and the hash of those.
@@ -121,6 +122,10 @@ final class KeptUnit {
     /// What the shared part registers with the runtime
     /// (LlvmEmitter.registered).
     var registered: String[] = []
+
+    /// What each global the unit's code is written with is laid out as
+    /// (KeptParts.globalsOf): the shared part has the memory of them all.
+    var globals: Dictionary<String, String> = [:]
 
     /// The program's types the code of each instance of a generic function
     /// names, by the instance, of each function no body has, and of the
@@ -189,6 +194,10 @@ final class KeptUnit {
 
         for line in registered {
             written.append("registers\t\(line)\n")
+        }
+
+        for name in KeptUnit.sorted(globals) {
+            written.append("global\t\(name)\t\(globals[name]!)\n")
         }
 
         for name in KeptUnit.sorted(mentions) {
@@ -287,6 +296,8 @@ final class KeptUnit {
                 kept.shared[fields[1]] = fields[2]
             } else if word == "registers" && fields.count == 2 {
                 kept.registered.append(fields[1])
+            } else if word == "global" && fields.count == 3 {
+                kept.globals[fields[1]] = fields[2]
             } else if word == "mentions" && fields.count == 3 {
                 kept.mentions[fields[1]] = KeptUnit.words(fields[2])
             } else if word == "type" && fields.count == 3 {
@@ -611,68 +622,43 @@ final class LayoutNames {
             return
         }
 
-        LayoutNames.parts(type, { part in add(part, &seen, &found) })
+        for part in type.componentTypes {
+            add(part, &seen, &found)
+        }
     }
 
-    /// A named type's words and those of what it holds by value; of a class,
-    /// only where the code has the object itself ('whole').
-    static fn hold(_ type: SilType, whole: Bool, _ seen: inout Set<Int>, _ words: inout Set<String>) {
-        guard let nominal = type as? NominalType else {
-            if seen.insert(type.serial) {
-                LayoutNames.parts(type, { part in LayoutNames.hold(part, whole: false, &seen, &words) })
-            }
-
-            return
-        }
-
-        if nominal is ClassType && !whole || !seen.insert(type.serial) {
-            return
-        }
-
-        words.formUnion(Set(LayoutNames.words(nominal.name)))
-        if let classType = nominal as? ClassType {
-            if let superclass = classType.superclass {
-                LayoutNames.hold(superclass, whole: true, &seen, &words)
-            }
-
-            for field in classType.fields {
-                LayoutNames.hold(field.type, whole: false, &seen, &words)
-            }
-        } else if let structType = nominal as? StructType {
-            for field in structType.fields {
-                LayoutNames.hold(field.type, whole: false, &seen, &words)
-            }
-        } else if let enumType = nominal as? EnumType {
-            for enumCase in enumType.cases {
-                if let payload = enumCase.payload {
-                    LayoutNames.hold(payload, whole: false, &seen, &words)
+    /// The names of the functions a function's code refers to, and of the
+    /// methods it calls through a class's vtable.
+    static fn calls(of function: SilFunction) -> String[] {
+        var found = Set<String>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let reference = instruction as? FunctionRefInst {
+                    found.insert(reference.function)
+                } else if let method = instruction as? ClassMethodInst {
+                    found.insert(method.method)
                 }
             }
         }
+
+        return found.sorted()
     }
 
-    /// What a type of no name is made of.
-    static fn parts(_ type: SilType, _ visit: (SilType) -> ()) {
-        if let tuple = type as? TupleType {
-            for element in tuple.elements {
-                visit(element)
-            }
-        } else if let array = type as? ArrayType {
-            visit(array.element)
-        } else if let slice = type as? SliceType {
-            visit(slice.element)
-        } else if let inline = type as? InlineArrayType {
-            visit(inline.element)
-        } else if let fixed = type as? FixedArrayType {
-            visit(fixed.element)
-        } else if let address = type as? AddressType {
-            visit(address.pointee)
-        } else if let pointer = type as? InlinePointerType {
-            visit(pointer.pointee)
-        } else if let weakStorage = type as? WeakStorageType {
-            visit(weakStorage.optional)
-        } else if let unownedStorage = type as? UnownedStorageType {
-            visit(unownedStorage.referent)
+    /// A type's words and those of what it holds by value: of a class, only
+    /// where the code has the object itself ('whole'), and of a function's
+    /// type nothing, as what it takes and gives is not in the closure.
+    static fn hold(_ type: SilType, whole: Bool, _ seen: inout Set<Int>, _ words: inout Set<String>) {
+        if type is ClassType && !whole || type is ThickFunctionType || type is FunctionType || !seen.insert(type.serial) {
+            return
+        }
+
+        if let nominal = type as? NominalType {
+            words.formUnion(Set(LayoutNames.words(nominal.name)))
+        }
+
+        let base = (type as? ClassType)?.superclass
+        for part in type.componentTypes {
+            LayoutNames.hold(part, whole: base.map({ $0 === part }) ?? false, &seen, &words)
         }
     }
 }
@@ -700,15 +686,15 @@ struct KeptParts {
         var seen: Dictionary<String, Int> = [:]
         var found: (body: KeptBody, node: SyntaxNode)[] = []
         var topLevel: SyntaxNode[] = []
-        KeptParts.walk(tree.root, [], tree, lines, &seen, &found, &topLevel)
+        KeptParts.walk(tree.root, [], BodySurroundings(), tree, lines, &seen, &found, &topLevel)
         if !topLevel.isEmpty {
-            found.append((body: KeptParts.body(tree, lines, "top-level code", topLevel, &seen), node: tree.root))
+            found.append((body: KeptParts.body(tree, lines, "top-level code", topLevel, BodySurroundings(), &seen), node: tree.root))
         }
 
         return found
     }
 
-    static fn walk(_ node: SyntaxNode, _ path: String[], _ tree: SourceFile, _ lines: SourceLines, _ seen: inout Dictionary<String, Int>, _ found: inout (body: KeptBody, node: SyntaxNode)[], _ topLevel: inout SyntaxNode[]) {
+    static fn walk(_ node: SyntaxNode, _ path: String[], _ around: BodySurroundings, _ tree: SourceFile, _ lines: SourceLines, _ seen: inout Dictionary<String, Int>, _ found: inout (body: KeptBody, node: SyntaxNode)[], _ topLevel: inout SyntaxNode[]) {
         for child in InterfaceFingerprint.children(node) {
             guard let inner = child.node else {
                 continue
@@ -722,7 +708,7 @@ struct KeptParts {
             if let name = DeclarationFingerprints.bodyName(inner) {
                 var shown = path
                 shown.append(name)
-                found.append((body: KeptParts.body(tree, lines, shown.joined(separator: "."), [inner], &seen), node: inner))
+                found.append((body: KeptParts.body(tree, lines, shown.joined(separator: "."), [inner], around, &seen), node: inner))
                 continue
             }
 
@@ -731,12 +717,13 @@ struct KeptParts {
                 inside.append(name)
             }
 
-            KeptParts.walk(inner, inside, tree, lines, &seen, &found, &topLevel)
+            KeptParts.walk(inner, inside, around.within(inner), tree, lines, &seen, &found, &topLevel)
         }
     }
 
-    static fn body(_ tree: SourceFile, _ lines: SourceLines, _ shown: String, _ nodes: SyntaxNode[], _ seen: inout Dictionary<String, Int>) -> KeptBody {
+    static fn body(_ tree: SourceFile, _ lines: SourceLines, _ shown: String, _ nodes: SyntaxNode[], _ around: BodySurroundings, _ seen: inout Dictionary<String, Int>) -> KeptBody {
         let text = TextBuilder()
+        text.append(around.text)
         for node in nodes {
             text.append(node.span.of(tree.text))
             text.append("\n")
@@ -765,13 +752,14 @@ struct KeptParts {
     /// it changed, or most of it was reached. A body is reached when its
     /// text changed, or where it starts on its line; when checking it said
     /// something; when it uses a name whose declarations are printed
-    /// otherwise now (DeclarationPrint, with the types its layout holds and
-    /// it inherits, NameFingerprints.related). A part is written again
+    /// otherwise now (DeclarationPrint, with all it is made of,
+    /// NameFingerprints.of). A part is written again
     /// when its file changed or a body of it is reached, or it copies in a
     /// function always inlined of a part written. 'last' is the unit's
-    /// front record, 'declared' a name's fingerprint now, without what
+    /// front record, 'members' the members there are now, by 'Type.member',
+    /// 'declared' a name's fingerprint now, without what
     /// lowering says of functions, 'layout' a type's.
-    static fn plan(_ record: KeptUnit?, around: String, sees: String, key: String, entry: Bool, files: (tree: SourceFile, text: String)[], last: FrontRecord?, declared: (String) -> String, layout: (String) -> String) -> (plan: KeptPlan?, why: String) {
+    static fn plan(_ record: KeptUnit?, around: String, sees: String, key: String, entry: Bool, files: (tree: SourceFile, text: String)[], last: FrontRecord?, members: String[], declared: (String) -> String, layout: (String) -> String) -> (plan: KeptPlan?, why: String) {
         guard let kept = record else {
             return (plan: none, why: "nothing kept")
         }
@@ -814,12 +802,10 @@ struct KeptParts {
         }
 
         // A body that uses a name declared otherwise now.
+        let otherNames = ChangedNames(front.bodies, members, { front.names[$0] ?? "" }, declared)
         for body in front.bodies {
-            for name in body.names {
-                if declared(name) != (front.names[name] ?? "") {
-                    plan.reachedBodies[body.key] = "uses \(name)"
-                    break
-                }
+            if let name = otherNames.first(of: body) {
+                plan.reachedBodies[body.key] = "uses \(name)"
             }
         }
 
@@ -1097,7 +1083,7 @@ struct KeptParts {
         let walk = LayoutNames()
         var found: FunctionLayout[] = []
         for function in silModule.functions where !function.blocks.isEmpty {
-            found.append(FunctionLayout(function.name, KeptParts.partOf(function), function.line, walk.names(of: function)))
+            found.append(FunctionLayout(function.name, KeptParts.partOf(function), function.line, walk.names(of: function), calls: LayoutNames.calls(of: function)))
         }
 
         return found
@@ -1171,6 +1157,32 @@ struct KeptParts {
             if !function.blocks.isEmpty, let file = function.sourceFile, let origin = origins[function.name] ?? last?.record.instances[function.name]?.origin {
                 found[function.name] = KeptInstance(file: file, line: function.line, origin: origin)
             }
+        }
+
+        return found
+    }
+
+    /// What each global of a module is laid out as: the hash of its type
+    /// and of those that holds by value, all the way down.
+    static fn globalsOf(_ silModule: SilModule) -> Dictionary<String, String> {
+        fn lay(_ type: SilType, _ seen: inout Set<Int>, _ text: TextBuilder) {
+            text.append(type.description)
+            text.append("\n")
+            if type is ClassType || type is ThickFunctionType || type is FunctionType || !seen.insert(type.serial) {
+                return
+            }
+
+            for part in type.componentTypes {
+                lay(part, &seen, text)
+            }
+        }
+
+        var found: Dictionary<String, String> = [:]
+        for (name, type) in silModule.globals {
+            let text = TextBuilder()
+            var seen = Set<Int>()
+            lay(type, &seen, text)
+            found[name] = CacheKey.checksum(text.build())
         }
 
         return found
@@ -1336,6 +1348,16 @@ struct KeptParts {
                 if (name.hasPrefix(SilGen.globalInitPrefix) || name.hasPrefix(SilGen.globalDeinitPrefix)) && !lowered.contains(name) {
                     return "the shared part has \(name), whose global is gone"
                 }
+            }
+        }
+
+        // The shared part has the memory of each global, of which the linker
+        // keeps one unit's: as large as its type is now. One it lacks is had
+        // by the unit that sets it up.
+        let globals = KeptParts.globalsOf(silModule)
+        for name in KeptUnit.sorted(globals) {
+            if let was = kept.globals[name], was != globals[name]! {
+                return "the global \(name) is laid out otherwise now"
             }
         }
 
@@ -2962,7 +2984,7 @@ extension IncrementalBuild {
         IncrementalBuild.readRoots(KeptParts.reliedOf(base), into: &relied)
         let summaries = FrontRecords.summaries(KeptParts.sortedOf(roots), KeptParts.sortedOf(relied))
         let fingerprints = fronts.namesNow()
-        let (plan, why) = KeptParts.plan(record, around: unit.around, sees: unit.sees, key: unit.key, entry: entry, files: files, last: last, declared: { name in fingerprints.of(name, summaries) }, layout: { name in fingerprints.of(name, [:]) })
+        let (plan, why) = KeptParts.plan(record, around: unit.around, sees: unit.sees, key: unit.key, entry: entry, files: files, last: last, members: KeptUnit.sorted(fingerprints.within), declared: { name in fingerprints.of(name, summaries) }, layout: { name in fingerprints.of(name, [:]) })
         guard let made = plan else {
             return (plan: none, why: why)
         }
@@ -3063,6 +3085,7 @@ extension IncrementalBuild {
         record.shared = lowered.shared
         record.within = lowered.within
         record.registered = lowered.registered
+        record.globals = lowered.globals
         if let info = lowered.unit {
             for (asker, instances) in info.requests {
                 var sorted: String[] = []

@@ -308,3 +308,146 @@ fn main() {
         print("unexpected \(error.description())")
     }
 }
+//=== a-value-a-plugin-boxed-casts-by-its-types-name
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// A value type a plugin boxed is in a box of the plugin's own record of its
+// type; the host's casts, patterns and catches know it by its name (#1776):
+// a struct, instances of a generic one, a union, an enum, a tuple, an
+// optional, an array, an error, and the library's own; the plugin's 'Own' is not the
+// host's, which is of another module. Unoptimised, the test is the
+// runtime's; optimised, a class with no subclass is compared in place in any
+// other program, but not in one that loads plugins.
+sable build maker.sb --emit plugin --shared api.sb -o maker.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public struct Token: Equatable {
+    public var n: Int
+
+    public init(_ n: Int) { self.n = n }
+
+    public static operator == (a: Token, b: Token) -> Bool => a.n == b.n
+}
+
+public struct Pair<A, B> {
+    public var a: A
+    public var b: B
+
+    public init(_ a: A, _ b: B) {
+        self.a = a
+        self.b = b
+    }
+}
+
+public union Shape {
+    Circle(Int)
+    Named(String)
+}
+
+public enum Colour {
+    Red
+    Green
+}
+
+public class Animal {
+    public var name: String
+
+    public init(_ name: String) { self.name = name }
+}
+
+public final class Dog: Animal {
+    public init() { super.init("dog") }
+}
+
+public struct Refused: Error {
+    public var code: Int
+
+    public init(_ code: Int) { self.code = code }
+}
+
+public protocol Source {
+    fn values() -> (any Any)[]
+    fn fail() throws -> Int
+}
+//--- maker.sb
+module Maker
+
+import Api
+
+struct Own {
+    var x: Int
+}
+
+@reflectable(callable)
+public final class Maker: Source {
+    public init() { }
+
+    public fn values() -> (any Any)[] {
+        let named: Token? = Token(2)
+        return [Token(7), Pair(1, "one"), Pair("two", 2), Shape.Circle(3), Shape.Named("four"), Colour.Green, (5, "five"), named, Dog(), Animal("cat"), 6, "text", [Token(8)], Own(x: 9)]
+    }
+
+    public fn fail() throws -> Int {
+        throw Refused(12)
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+struct Own {
+    var x: Int
+}
+
+fn named(_ value: any Any) -> String {
+    return match value {
+        case let t as Token              => "Token \(t.n)"
+        case let p as Pair<Int, String>  => "Pair<Int, String> \(p.a) \(p.b)"
+        case let p as Pair<String, Int>  => "Pair<String, Int> \(p.a) \(p.b)"
+        case let s as Shape              => match s {
+            case .Circle(let r)   => "Circle \(r)"
+            case .Named(let name) => "Named \(name)"
+            default               => "another shape"
+        }
+        case let c as Colour             => "Colour \(c == .Green)"
+        case let t as (Int, String)      => "tuple \(t.0) \(t.1)"
+        case let d as Dog                => "Dog \(d.name)"
+        case let a as Animal             => "Animal \(a.name)"
+        case let i as Int                => "Int \(i)"
+        case let s as String             => "String \(s)"
+        case let l as Token[]            => "Token[] \(l[0].n)"
+        case is Own                      => "Own"
+        default                          => "other"
+    }
+}
+
+@main
+fn main() throws {
+    let plugin = try PluginContext.load("./maker.plugin")
+    for found in plugin.subtypes(of: (any Source).self) {
+        let source = try found.callable("init")!.call() as! any Source
+        for value in source.values() {
+            print("\(type(of: value).name): \(named(value))")
+        }
+
+        let first = source.values()
+        print("\(first[0] is Token) \((first[0] as! Token).n) \(first[0] is Shape) \((first[7] as? Token?) != none)")
+        print("\(first[0] is Pair<Int, String>) \(first[1] is Pair<Int, String>) \(first[1] is Pair<Int, Int>)")
+        print("\(Token.self.isInstance(first[0])) \(type(of: first[1]).isSubtype(of: (Pair<Int, String>).self)) \(Animal.self.isInstance(first[8]))")
+        do {
+            print(try source.fail())
+        } catch let refused as Refused {
+            print("Refused \(refused.code)")
+        } catch {
+            print("not known: \(error)")
+        }
+    }
+}

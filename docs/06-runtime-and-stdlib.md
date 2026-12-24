@@ -360,6 +360,12 @@ against a type known only at run time (`sable_metadata_is_subtype`): the
 same type, a superclass by the chain `superclass_of` walks, or each protocol
 an existential's metadata names — read from its name, `any M.A & M.B`, as
 protocols are known by name across images — by `sable_type_conformance`.
+`x is T`, `as? T` and a pattern of a type compare the class of the object,
+or of the box a value type is in, by address (the builtin `class_is:M.T`),
+which within one image is the type. Only once another image has been loaded
+(a plugin, a patch, a session's entry) does a test that no address answered
+go on to ask by name (`sable_class_is`): the class of that name, the value in
+the box laid out alike, is the type (#1776).
 The interpreter models the same records (compiler/src/SIL/TypeMetadata.sb), so
 a program interpreted answers as the native one does.
 

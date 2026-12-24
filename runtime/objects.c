@@ -9,6 +9,11 @@
 // the image starting, so that a plugin's are forgotten as it is unloaded.
 static int64_t registering_image;
 
+// Whether the program has had another image than itself: a plugin, a patch, a
+// session's entry (host_symbol). Each image has its own record of a type both
+// have, so from then on a type is asked for by its name too.
+static bool several_images;
+
 // A registry of records tagged by image, without the image's.
 #define FORGET_IMAGE(records, count, image)                        do {                                                               int64_t kept_ = 0;                                             for (int64_t at_ = 0; at_ < (count); at_++) {                      if ((records)[at_].image != (image)) {                             (records)[kept_++] = (records)[at_];                       }                                                          }                                                              (count) = kept_;                                           } while (0)
 

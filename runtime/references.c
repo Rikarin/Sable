@@ -3,16 +3,70 @@
 
 // ---- Classes ---------------------------------------------------------------
 
-// 'x is Dog': whether the metadata is the class's, or a subclass's. A class's
-// metadata keeps its superclass's where an array's keeps its element copier.
-bool sable_class_is(const SableMetadata *type, const SableMetadata *target) {
+// Whether two records of one name and kind describe values laid out alike: a
+// module that two images do not share may be two versions of itself (a plugin
+// built again, a struct an entry of a session writes once more), whose types
+// of one name are not one type.
+static bool laid_out_alike(const SableTypeMetadata *a, const SableTypeMetadata *b) {
+    if (a->size != b->size || a->alignment != b->alignment || a->argument_count != b->argument_count
+        || ((a->flags ^ b->flags) & (SABLE_TYPE_TRIVIAL | SABLE_TYPE_NONCOPYABLE | SABLE_TYPE_HAS_DEINIT)) != 0) {
+        return false;
+    }
+
+    // An image whose code reads no fields may have left them out.
+    if ((a->flags & b->flags & SABLE_TYPE_FIELDS) == 0) {
+        return true;
+    }
+
+    if (a->field_count != b->field_count) {
+        return false;
+    }
+
+    for (int64_t i = 0; i < a->field_count; i++) {
+        const SableField *x = &type_fields(a)[i], *y = &type_fields(b)[i];
+        if (x->offset != y->offset || x->kind != y->kind
+            || (field_type_name(x) != NULL && field_type_name(y) != NULL && strcmp(field_type_name(x), field_type_name(y)) != 0)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Whether a class's metadata, or a superclass's, is another image's record of
+// the target: a class of its name. A value type is one by the class of the
+// box that holds it, whose record's argument is the value's own type.
+SABLE_SLOW static bool class_is_named(const SableMetadata *type, const SableMetadata *target) {
     for (; type != NULL; type = (const SableMetadata *)(const void *)type->copy_element) {
-        if (type == target) {
+        const SableTypeMetadata *a = type->type, *b = target->type;
+        if (type->size != target->size || type->name == NULL || target->name == NULL || strcmp(type->name, target->name) != 0 || a == NULL || b == NULL
+            || !laid_out_alike(a, b)) {
+            continue;
+        }
+
+        const SableTypeMetadata *held = a->argument_count == 1 ? type_argument(a, 0) : NULL;
+        const SableTypeMetadata *wanted = b->argument_count == 1 ? type_argument(b, 0) : NULL;
+        if (held == wanted || (held != NULL && wanted != NULL && held->kind == wanted->kind && laid_out_alike(held, wanted))) {
             return true;
         }
     }
 
     return false;
+}
+
+// 'x is Dog': whether the metadata is the class's, or a subclass's. A class's
+// metadata keeps its superclass's where an array's keeps its element copier.
+// Within an image the address is the class; a program of one image asks no
+// more. The compiler compares in place, with no call, where the class has no
+// subclass and the program can have no other image.
+bool sable_class_is(const SableMetadata *type, const SableMetadata *target) {
+    for (const SableMetadata *at = type; at != NULL; at = (const SableMetadata *)(const void *)at->copy_element) {
+        if (at == target) {
+            return true;
+        }
+    }
+
+    return __builtin_expect(__atomic_load_n(&several_images, __ATOMIC_RELAXED), 0) && class_is_named(type, target);
 }
 
 // ---- Regions -------------------------------------------------------------

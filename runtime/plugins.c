@@ -48,8 +48,10 @@ void sable_plugin_host(const SablePluginSymbol *symbols, int64_t count, const ch
     host_manifest = manifest;
 }
 
-// What the program's table has of a name, or null.
+// What the program's table has of a name, or null. Only code of another image
+// asks, for all it calls of the runtime, before it can make an object.
 static void *host_symbol(const char *name) {
+    __atomic_store_n(&several_images, true, __ATOMIC_RELAXED);
     int64_t low = 0, high = host_symbol_count - 1;
     while (low <= high) {
         int64_t middle = low + (high - low) / 2;
@@ -201,6 +203,30 @@ static SablePlugin *plugin_of(int64_t image) {
     return NULL;
 }
 
+// Opens the library at a path, as a file's path is read: one that names no
+// directory is of the current one. dlopen alone would look for that name
+// where the system keeps its libraries, as Windows does only after it looked
+// here.
+static void *plugin_open(const char *path, char **message) {
+#ifndef _WIN32
+    if (strchr(path, '/') == NULL) {
+        size_t length = strlen(path);
+        char *here = malloc(length + 3);
+        if (here == NULL) {
+            *message = strdup("there is no memory for its path");
+            return NULL;
+        }
+
+        memcpy(here, "./", 2);
+        memcpy(here + 2, path, length + 1);
+        void *library = library_open(here, 0, message);
+        free(here);
+        return library;
+    }
+#endif
+    return library_open(path, 0, message);
+}
+
 // Loads and starts the plugin at a path: its image, above 0, or one of the
 // PLUGIN_ failures below 0, with why in sable_plugin_error.
 int64_t sable_plugin_load(const char *path) {
@@ -220,7 +246,7 @@ int64_t sable_plugin_load(const char *path) {
     }
 
     char *message = NULL;
-    void *library = library_open(path, 0, &message);
+    void *library = plugin_open(path, &message);
     if (library == NULL) {
         plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
         free(message);
@@ -453,7 +479,7 @@ int64_t sable_hot_apply(const char *path) {
     }
 
     char *message = NULL;
-    void *library = library_open(path, 0, &message);
+    void *library = plugin_open(path, &message);
     if (library == NULL) {
         plugin_failed("'%s' could not be loaded: %s%s", path, message != NULL ? message : "", "");
         free(message);

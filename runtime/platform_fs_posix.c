@@ -966,10 +966,28 @@ static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
 }
 
 static char *fs_drives(size_t *length, FileError *error) {
+    // Into memory of its own: getmntinfo's is the C library's, one for all
+    // threads. Asked again with more where a drive came meanwhile.
     struct statfs *mounts = NULL;
-    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    int count = getfsstat(NULL, 0, MNT_NOWAIT);
+    for (int space = 0; count > space;) {
+        space = count + 8;
+        free(mounts);
+        mounts = malloc((size_t)space * sizeof *mounts);
+        if (mounts == NULL) {
+            sable_trap("out of memory");
+        }
+
+        count = getfsstat(mounts, (int)((size_t)space * sizeof *mounts), MNT_NOWAIT);
+        // As many as there was room for: there may be more.
+        if (count == space) {
+            count = space + 1;
+        }
+    }
+
     if (count <= 0) {
         file_failed(error);
+        free(mounts);
         return NULL;
     }
 
@@ -980,6 +998,7 @@ static char *fs_drives(size_t *length, FileError *error) {
         drives_add(&roots, length, &room, mounts[i].f_mntonname);
     }
 
+    free(mounts);
     return roots;
 }
 #else

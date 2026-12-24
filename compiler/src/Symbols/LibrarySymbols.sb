@@ -125,7 +125,7 @@ final class Utf16Offsets {
 public final class LibrarySymbols {
     /// The format's version: bump when what is written, or what it means,
     /// changes.
-    static let version: Int = 6
+    static let version: Int = 7
 
     let symbols: U8[]
     let facts: U8[]
@@ -180,7 +180,7 @@ public final class LibrarySymbols {
     /// 'constants': the values of its computed constants, by
     /// LibrarySymbols.constantKey, as the compilation it was lowered in
     /// computed them.
-    public static fn of(_ library: SourceFile[], _ options: ParseOptions, constants: Dictionary<String, U8[]> = [:]) -> LibrarySymbols? {
+    public static fn of(_ library: SourceFile[], _ options: ParseOptions, constants: Dictionary<String, U8[]>? = none) -> LibrarySymbols? {
         let compilation = Compilation(library, options)
         return LibrarySymbols.of(compilation, compilation.syntaxTrees, standard: true, constants: constants)
     }
@@ -211,9 +211,9 @@ public final class LibrarySymbols {
     /// program compiled with it, whose declarations it never names. What a
     /// build writes for a dependency it compiles, from the compilation it
     /// compiles the program with.
-    public static fn of(_ compilation: Compilation, _ library: SourceFile[], constants: Dictionary<String, U8[]> = [:]) -> LibrarySymbols? => LibrarySymbols.of(compilation, library, standard: false, constants: constants)
+    public static fn of(_ compilation: Compilation, _ library: SourceFile[], constants: Dictionary<String, U8[]>? = none) -> LibrarySymbols? => LibrarySymbols.of(compilation, library, standard: false, constants: constants)
 
-    static fn of(_ compilation: Compilation, _ trees: SourceFile[], standard: Bool, constants: Dictionary<String, U8[]>) -> LibrarySymbols? {
+    static fn of(_ compilation: Compilation, _ trees: SourceFile[], standard: Bool, constants: Dictionary<String, U8[]>?) -> LibrarySymbols? {
         var files = Set<SourceFile>()
         for tree in trees {
             files.insert(tree)
@@ -338,7 +338,11 @@ public final class LibrarySymbols {
         return "\(tree.path)	\(field.declarations[0].span.start)"
     }
 
-    static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[], _ table: Symbol[], _ constants: Dictionary<String, U8[]>) throws(NotHeld) -> U8[] {
+    /// Whether a field is a global 'let' with an initial value.
+    static fn mayHaveValue(_ field: FieldSymbol) -> Bool =>
+        !field.isMutable && !field.isComputed && field.hasInitializer && (field.isStatic || field.containingSymbol is ModuleSymbol)
+
+    static fn writeFacts(_ compilation: Compilation, _ files: SourceFile[], _ table: Symbol[], _ constants: Dictionary<String, U8[]>?) throws(NotHeld) -> U8[] {
         let output = BinaryOutput()
         var trees: Dictionary<SourceFile, Int> = [:]
         for i in 0..<files.count {
@@ -394,7 +398,7 @@ public final class LibrarySymbols {
                     output.bool(literal)
                     // A computed one's value, where it can be said, so a
                     // program reads it rather than computing it again.
-                    if !literal, let key = LibrarySymbols.constantKey(compilation, field), let value = constants[key] {
+                    if !literal, let key = LibrarySymbols.constantKey(compilation, field), let value = constants?[key] {
                         output.bool(true)
                         output.compact(value.count)
                         output.append(value)
@@ -403,6 +407,18 @@ public final class LibrarySymbols {
                     }
                 } else {
                     try LibrarySymbols.writeAccessors(output, compilation, field)
+                    // Of a global that may be a constant as it is written,
+                    // the value, or 0 for one that is not, or 2 where
+                    // nothing lowered it to say.
+                    if LibrarySymbols.mayHaveValue(field) {
+                        if let key = LibrarySymbols.constantKey(compilation, field), let value = constants?[key] {
+                            output.byte(1)
+                            output.compact(value.count)
+                            output.append(value)
+                        } else {
+                            output.byte(constants == none ? 2 : 0)
+                        }
+                    }
                 }
             } else if let aliasDeclared = symbol as? AliasSymbol, aliasDeclared.type is RecursiveUnionTypeSymbol {
                 throw NotHeld("the recursive union '\(aliasDeclared.name)'")
@@ -843,6 +859,15 @@ public final class LibrarySymbols {
                 constant.valueResolver = { binder.valueOf(constant) }
             } else if let field = symbol as? FieldSymbol {
                 field.interfaceAccessors = try readAccessors(input, compilation, field, file, into, place)
+                if LibrarySymbols.mayHaveValue(field) {
+                    let said = try input.byte()
+                    if said == 1 {
+                        field.computedValue = try input.take(try input.compact())
+                    }
+
+                    field.isUndecidedLiteral = said == 2
+                    field.isDecidedLiteral = said != 2
+                }
             }
         }
 

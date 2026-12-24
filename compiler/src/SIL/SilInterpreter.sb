@@ -1811,6 +1811,71 @@ extension SilInterpreter {
         return SilInterpreter.plain(held)
     }
 
+    /// The value of a global's constant (SilModule.constantTables).
+    static fn constant(_ value: ComputedValue, _ type: SilType) -> AnyValue {
+        match value {
+            case .Signed(let number)   => return SilInterpreter.integer(IntegerLiteralInst(type, number))
+            case .Unsigned(let number) => return SilInterpreter.integer(IntegerLiteralInst(type, .truncating(number)))
+            case .Flag(let flag)       => return flag
+            case .Scalar(let scalar)   => return scalar
+            case .Real(let number)     => return SilInterpreter.real(FloatLiteralInst(number, type))
+            case .Text(let text) => {
+                let immortal = HeapString(text)
+                immortal.makeImmortal()
+                return immortal
+            }
+            case .Parts(let parts) => {
+                var made: AnyValue[] = []
+                for (i, part) in parts.enumerated() {
+                    if let fixed = type as? FixedArrayType {
+                        made.append(SilInterpreter.constant(part, fixed.element))
+                    } else if let structType = type as? StructType {
+                        made.append(SilInterpreter.constant(part, structType.fields[i].type))
+                    } else {
+                        made.append(SilInterpreter.constant(part, (type as! TupleType).elements[i]))
+                    }
+                }
+
+                return made
+            }
+            default => return none
+        }
+    }
+
+    static fn integer(_ literal: IntegerLiteralInst) -> AnyValue {
+        let type = literal.type
+        if type == .bool {
+            return literal.value != 0
+        }
+
+        if type == .char {
+            return Char.fromCodePoint(value: literal.value)!
+        }
+
+        if type == .u64 || type == .uInt {
+            return U64.truncating(literal.value)
+        }
+
+        if type == .i128 {
+            return literal.wideValue
+        }
+
+        return type == .u128 ? U128.truncating(literal.wideValue) as AnyValue : literal.value
+    }
+
+    static fn real(_ literal: FloatLiteralInst) -> AnyValue {
+        let type = literal.type
+        if type == .f32 {
+            return F32(literal.value)
+        }
+
+        if type == .f16 {
+            return F16(literal.value)
+        }
+
+        return type == .bf16 ? BF16(literal.value) as AnyValue : literal.value
+    }
+
     static fn plain(_ value: AnyValue) -> ComputedValue {
         guard let value = value else {
             return .Nothing
@@ -2265,31 +2330,9 @@ extension SilInterpreter {
     /// the interpreter's stack.
     fn execute(_ instruction: SilInstruction, _ frame: InterpretedFrame, _ depth: Int) throws(SilTrap) {
         if let literal = instruction as? IntegerLiteralInst {
-            let type = literal.type
-            if type == .bool {
-                frame.values[literal] = literal.value != 0
-            } else if type == .char {
-                frame.values[literal] = Char.fromCodePoint(value: literal.value)!
-            } else if type == .u64 || type == .uInt {
-                frame.values[literal] = U64.truncating(literal.value)
-            } else if type == .i128 {
-                frame.values[literal] = literal.wideValue
-            } else if type == .u128 {
-                frame.values[literal] = U128.truncating(literal.wideValue)
-            } else {
-                frame.values[literal] = literal.value
-            }
+            frame.values[literal] = SilInterpreter.integer(literal)
         } else if let literal = instruction as? FloatLiteralInst {
-            let type = literal.type
-            if type == .f32 {
-                frame.values[literal] = F32(literal.value)
-            } else if type == .f16 {
-                frame.values[literal] = F16(literal.value)
-            } else if type == .bf16 {
-                frame.values[literal] = BF16(literal.value)
-            } else {
-                frame.values[literal] = literal.value
-            }
+            frame.values[literal] = SilInterpreter.real(literal)
         } else if let metadata = instruction as? MetadataInst {
             frame.values[metadata] = try metadataOf(SilType.mentionsOpaque(metadata.described) ? try concrete(metadata.described) : metadata.described)
         } else if let literal = instruction as? StringLiteralInst {
@@ -2526,6 +2569,11 @@ extension SilInterpreter {
                 globalSlot = made
             } else {
                 globalSlot = Slot()
+                // A constant as it is written, which nothing sets up.
+                if let value = silModule.constantTables[global.global] {
+                    globalSlot.held = SilInterpreter.constant(value, (global.type as! AddressType).pointee)
+                }
+
                 state.globals[global.global] = globalSlot
             }
 

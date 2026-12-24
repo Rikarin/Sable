@@ -2562,7 +2562,12 @@ initialiser nothing calls. A global of the program's own with an `#embed` in
 its initial value is set up so too; its others are written by the program's
 start, and read with no check, so they are there whatever reads them. The
 unit holding the entry point is compiled again when a file it read such a
-body in changes (`<key>.reads`, below). The rest of a package's
+body in changes (`<key>.reads`, below). A `let` whose initial value is
+literals alone, of whatever package, is set up by no unit (#1774,
+`SilGenLiteralLets.sb`): a number, a string, or a tuple or a struct of them is
+written where it is read, as a `const` is, and one with an inline array in it,
+or that is referred to, is constant data in each unit that names it. A
+library's symbols carry its value. The rest of a package's
 are all reached as the program starts, by the unit holding the entry point,
 a package's after those of the packages whose modules it imports and before
 the program's own, in the order each package declares them, as the whole

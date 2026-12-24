@@ -817,9 +817,18 @@ extension SilGen {
     /// What a read of the constant is lowered to, in the program: its
     /// value, as computed; or its initialiser, when that is a literal; or
     /// none, when it is read from its global. In compile-time evaluation,
-    /// it is computed first, and read from its global.
+    /// it is computed first, and read from its global. A 'let' of literals
+    /// alone is a constant too (SilGenLiteralLets.sb).
     public fn constantRead(_ field: FieldSymbol) -> ConstantReading? {
-        if !field.isConstant || dependsOnType(field) {
+        if !field.isConstant {
+            guard let value = literalLet(field), let type = lower(field.type) else {
+                return none
+            }
+
+            return SilGen.isLiteral(value, type) ? .Computed(value) : none
+        }
+
+        if dependsOnType(field) {
             return none
         }
 
@@ -880,15 +889,33 @@ extension SilGen {
 
     /// The values of the compilation's computed constants that lowering
     /// can write, each as bytes, by LibrarySymbols.constantKey: what the
-    /// symbols of a library compiled in it carry. Empty when its constants
-    /// have not been computed.
+    /// symbols of a library compiled in it carry. The computed ones are left
+    /// out where they have not been computed.
     public static fn constantValues(_ compilation: Compilation) -> Dictionary<String, U8[]> {
-        var values: Dictionary<String, U8[]> = [:]
-        guard let table = ConstantTables.known(compilation) else {
-            return values
+        // The globals that are constants as they are written.
+        let generator = SilGen(compilation)
+        generator.onDemand = { _ in true }
+        var known: (field: FieldSymbol, value: ComputedValue)[] = []
+        for tree in compilation.syntaxTrees {
+            if compilation.isFromInterface(tree) {
+                continue
+            }
+
+            for declaration in generator.declarations(tree) {
+                if FieldDeclarationSyntax.cast(declaration) != none, let field = compilation.getDeclaredSymbol(declaration) as? FieldSymbol, let value = generator.literalLet(field) {
+                    known.append((field: field, value: value))
+                }
+            }
         }
 
-        for (field, value) in table.values {
+        if let table = ConstantTables.known(compilation) {
+            for (field, value) in table.values {
+                known.append((field: field, value: value))
+            }
+        }
+
+        var values: Dictionary<String, U8[]> = [:]
+        for (field, value) in known {
             if let key = LibrarySymbols.constantKey(compilation, field), let bytes = SilGen.encodeConstant(value) {
                 values[key] = bytes
             }

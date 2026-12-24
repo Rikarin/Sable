@@ -1,0 +1,325 @@
+module Compiler.SIL
+
+// A global 'let' whose initial value is literals alone is a constant, as a
+// 'const' is (docs/02 §2.3): its value is read off its initialiser, with no
+// code run to compute it. A number, a Bool, a Char, a string, or a tuple or
+// a struct of them is written where it is read; one with an inline array in
+// it, and any whose place is wanted, for a reference to it, is constant data
+// (SilModule.constantTables), in each unit that names it, the linker keeping
+// one; the unit that declares it makes it whether named or not, for a
+// debugger to show, unless optimising drops it. None is set up as the
+// program starts, nor on first use, so a read tests nothing.
+//
+// Every unit must decide the same of a global: one that takes it for a
+// constant has no initialiser of it for the others. So it is
+// decided from the declaration alone, and a library's symbols carry the
+// value (LibrarySymbols.writeFacts), as they do a computed constant's.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What is known of a global: its value, or that it is no such constant.
+struct LiteralLet {
+    let value: ComputedValue?
+}
+
+extension SilGen {
+    /// The value of a global 'let' whose initial value is literals alone;
+    /// none for any other field.
+    fn literalLet(_ field: FieldSymbol) -> ComputedValue? {
+        // Quick answers first: most fields asked about are not globals.
+        if evaluation != none || field.isConstant || field.isMutable || !SilGen.isGlobal(field) {
+            return none
+        }
+
+        if let known = literalLets[field] {
+            return known.value
+        }
+
+        let value = findLiteralLet(field)
+        literalLets[field] = LiteralLet(value: value)
+        return value
+    }
+
+    fn findLiteralLet(_ field: FieldSymbol) -> ComputedValue? {
+        if !SilGen.mayBeLiteralLet(field) || SilGen.isSessions(field) || !SilGen.parametersAround(field).isEmpty {
+            return none
+        }
+
+        if let bytes = field.computedValue {
+            return SilGen.decodeConstant(bytes)
+        }
+
+        if compilation.isTakenFromInterface(field) && !field.isUndecidedLiteral {
+            return none
+        }
+
+        guard field.declarations.count == 1, let declaration = FieldDeclarationSyntax.cast(field.declarations[0]), let written = declaration.declarator.initializer?.value,
+            SilGen.isWrittenOfLiterals(written), !SilGen.insideBody(declaration.node) else {
+            return none
+        }
+
+        guard let type = lower(field.type), SilGen.mayBeLiteral(type), let initial = fieldInitializer(field), !initial.hasError,
+            let value = literalValue(initial, type) else {
+            return none
+        }
+
+        return SilGen.isConstantData(value, type) ? value : none
+    }
+
+    /// Whether nothing but its initial value keeps a global from being a
+    /// constant: a 'let' that C does not name, that keeps its object, and
+    /// that is not marked to live for ever, which says it is an object.
+    static fn mayBeLiteralLet(_ field: FieldSymbol) -> Bool =>
+        SilGen.isGlobal(field) && !field.isConstant && !field.isMutable && !field.isLazy && !field.isImmortal && field.hasInitializer
+        && field.exportName == none && field.referenceKind == .Strong
+
+    /// Whether an initialiser is written with literals alone, before it is
+    /// bound: another file's is bound only where it is.
+    static fn isWrittenOfLiterals(_ expression: ExpressionSyntax) -> Bool {
+        let node = expression.node
+        if LiteralExpressionSyntax.cast(node) != none {
+            return true
+        }
+
+        if let prefix = PrefixUnaryExpressionSyntax.cast(node) {
+            return (prefix.operatorToken.text == "-" || prefix.operatorToken.text == "+") && SilGen.isWrittenOfLiterals(prefix.operand)
+        }
+
+        if let inner = ParenthesizedExpressionSyntax.cast(node) {
+            return SilGen.isWrittenOfLiterals(inner.expression)
+        }
+
+        if let array = ArrayExpressionSyntax.cast(node) {
+            for element in array.elements {
+                if !SilGen.isWrittenOfLiterals(element) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            for element in tuple.elements {
+                if !SilGen.isWrittenOfLiterals(element.expression) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let call = InvocationExpressionSyntax.cast(node) {
+            guard let arguments = call.argumentList, call.questionToken == none, call.trailingClosure == none, call.labeledClosures.isEmpty else {
+                return false
+            }
+
+            for argument in arguments.arguments {
+                if argument.modifierToken != none || !SilGen.isWrittenOfLiterals(argument.expression) {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        if let record = RecordExpressionSyntax.cast(node) {
+            for entry in record.fields {
+                guard let value = entry.expression, SilGen.isWrittenOfLiterals(value) else {
+                    return false
+                }
+            }
+
+            return true
+        }
+
+        return false
+    }
+
+    /// Whether a value of the type may be literals: a number, a Bool, a
+    /// Char, a string, or a struct, a tuple or an inline array of such.
+    static fn mayBeLiteral(_ type: SilType) -> Bool {
+        if let structType = type as? StructType {
+            return structType.deinitFunction == none && !structType.isNoncopyable && !structType.isInline && !structType.fields.isEmpty
+                && structType.fields.allSatisfy({ SilGen.mayBeLiteral($0.type) })
+        }
+
+        if let tuple = type as? TupleType {
+            return !tuple.elements.isEmpty && tuple.elements.allSatisfy({ SilGen.mayBeLiteral($0) })
+        }
+
+        if let fixed = type as? FixedArrayType {
+            return !fixed.isBounded && fixed.count > 0 && SilGen.mayBeLiteral(fixed.element)
+        }
+
+        return type == .int || type == .bool || type == .char || type == .string || SilType.integerInfo(type) != none || SilType.isFloat(type)
+    }
+
+    /// Whether the value, of the type, is constant data: numbers, strings,
+    /// and inline arrays, structs and tuples of them that LLVM lays out as
+    /// their parts one after another (StaticObjects.constant).
+    static fn isConstantData(_ value: ComputedValue, _ type: SilType) -> Bool {
+        guard case .Parts(let parts) = value else {
+            return SilGen.isLiteral(value, type)
+        }
+
+        if let fixed = type as? FixedArrayType {
+            return !fixed.isBounded && parts.count == fixed.count && parts.allSatisfy({ SilGen.isConstantData($0, fixed.element) })
+        }
+
+        var types: SilType[] = []
+        if let structType = type as? StructType, !TypeLayout.of(structType).isExplicit {
+            types = structType.fields.map { $0.type }
+        } else if let tuple = type as? TupleType, !TypeLayout.of(tuple).isExplicit {
+            types = tuple.elements
+        }
+
+        if types.count != parts.count {
+            return false
+        }
+
+        for i in 0..<parts.count {
+            if !SilGen.isConstantData(parts[i], types[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The value an expression of literals alone comes to, as the type;
+    /// none for any other. A literal that does not fit is none too, for the
+    /// ordinary lowering to report.
+    fn literalValue(_ expression: BoundExpression, _ type: SilType) -> ComputedValue? {
+        if let literal = expression as? BoundLiteral {
+            return SilGen.scalarValue(literal.value, type)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return conversion.conversionKind == .Identity || conversion.conversionKind == .LiteralTyping ? literalValue(conversion.operand, type) : none
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            return unary.operatorKind == .Plus && unary.method == none ? literalValue(unary.operand, type) : none
+        }
+
+        if let tuple = expression as? BoundTuple {
+            return (type as? TupleType).flatMap { self.literalParts(tuple.elements, $0.elements) }
+        }
+
+        if let array = expression as? BoundArray {
+            guard let fixed = type as? FixedArrayType, !fixed.isBounded, array.elements.count == fixed.count else {
+                return none
+            }
+
+            return literalParts(array.elements, SilType[](repeating: fixed.element, count: fixed.count))
+        }
+
+        if let repeated = expression as? BoundRepeatedArray {
+            guard let fixed = type as? FixedArrayType, !fixed.isBounded, let value = literalValue(repeated.value, fixed.element) else {
+                return none
+            }
+
+            return .Parts(ComputedValue[](repeating: value, count: fixed.count))
+        }
+
+        guard let structType = type as? StructType, !structType.isInline else {
+            return none
+        }
+
+        // The initialiser the compiler wrote stores each argument in its field.
+        if let call = expression as? BoundCall {
+            guard call.receiver == none, call.function.functionKind == .Initializer, call.function.isSynthesized else {
+                return none
+            }
+
+            return literalParts(call.arguments, structType.fields.map { $0.type })
+        }
+
+        if let record = expression as? BoundRecordExpression, record.fields.count == structType.fields.count {
+            var parts = ComputedValue[](repeating: .Nothing, count: structType.fields.count)
+            for entry in record.fields {
+                let index = structType.fieldIndex(entry.field.name)
+                guard index >= 0, let value = literalValue(entry.value, structType.fields[index].type) else {
+                    return none
+                }
+
+                parts[index] = value
+            }
+
+            return .Parts(parts)
+        }
+
+        return none
+    }
+
+    fn literalParts(_ expressions: BoundExpression[], _ types: SilType[]) -> ComputedValue? {
+        if expressions.count != types.count {
+            return none
+        }
+
+        var parts: ComputedValue[] = []
+        parts.reserveCapacity(types.count)
+        for i in 0..<types.count {
+            guard let part = literalValue(expressions[i], types[i]) else {
+                return none
+            }
+
+            parts.append(part)
+        }
+
+        return .Parts(parts)
+    }
+
+    /// A literal's value as the type, as FunctionLowering.literalValue
+    /// writes it.
+    static fn scalarValue(_ value: LiteralValue?, _ type: SilType) -> ComputedValue? {
+        if let given = value, case .Token(let token) = given {
+            match token {
+                case .Text(let text)        => return type == .string ? .Text(text) : none
+                case .Boolean(let flag)     => return type == .bool ? .Flag(flag) : none
+                case .Character(let scalar) => return type == .char ? .Scalar(scalar) : none
+                case .Float(let real)       => return SilType.isFloat(type) ? .Real(real) : none
+                case .Integer(_)            => { }
+            }
+        }
+
+        guard let number = FunctionLowering.integerOf(value) else {
+            return none
+        }
+
+        if SilType.isFloat(type) {
+            return .Real(number.negative ? -F64(number.magnitude) : F64(number.magnitude))
+        }
+
+        guard let info = SilType.integerInfo(type) else {
+            return none
+        }
+
+        // A wider integer's are read where they fit in an Int.
+        let bits = info.bits
+        let most = (U128(1) << (info.signed ? bits - 1 : bits).min(other: 64)) - 1
+        if number.negative {
+            let least = most.min(other: U128(Int.max)) + 1
+            if !info.signed || number.magnitude > least {
+                return none
+            }
+
+            return .Signed(number.magnitude > U128(Int.max) ? .min : -Int(number.magnitude))
+        }
+
+        if number.magnitude > most {
+            return none
+        }
+
+        if number.magnitude <= U128(Int.max) {
+            return .Signed(Int(number.magnitude))
+        }
+
+        // Past Int, only a U64's: a wider one's bits are not kept so.
+        return bits == 64 ? .Unsigned(U64(number.magnitude)) : none
+    }
+}

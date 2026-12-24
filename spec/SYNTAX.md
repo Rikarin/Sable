@@ -205,7 +205,10 @@ is first reached, and is not in a program that does not reach it (#1764).
 Two that need each other have
 no order, which is an error (S3411). A call through a protocol, of a method
 subclasses override or of a closure counts for what it is known to reach: by
-the type of the value, or of what a global `let` holds. Where it is not known,
+the type of the value, or of what a global `let` holds. So does code run with
+no call written: a setter or an observer, the `format` of a value put in a text,
+the `==` of an array's elements, a `deinit`, and what a type meets the protocols
+with that the standard library asks of it. Where it is not known,
 it may go to any of the program's types: what their own members read comes
 first too, where that leaves an order; where it does not, the global is set up
 when it is first reached, and reading it while its own initial value is being

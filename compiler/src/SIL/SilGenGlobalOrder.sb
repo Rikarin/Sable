@@ -131,6 +131,23 @@ extension SilGen {
             ordering.declared[globalFields[i].field] = i
         }
 
+        // A type declared in a body that is followed may be what a call goes
+        // to that was looked at before: until no more are found.
+        while turn == none {
+            orderedTypes.foundLocal = false
+            for global in globalFields {
+                _ = globalNeeds(global.field, ordering)
+            }
+
+            if !orderedTypes.foundLocal {
+                break
+            }
+
+            referencesForOrder = [:]
+            ordering.needs = [:]
+            ordering.callingUnknown = Set()
+        }
+
         // The standard library's first, then each package's after those of
         // the packages it imports, the program's own last (packageRank),
         // each package's in the order they are declared in.
@@ -432,8 +449,9 @@ extension SilGen {
     }
 
     /// The functions a call of this one may run in its place: the members
-    /// types meet a requirement with, or override a method with.
-    fn mayRun(_ member: Symbol, _ name: String, _ parameters: Int) -> FunctionSymbol[] {
+    /// types meet a requirement with, or override a method with, and what a
+    /// protocol's extension gives those that have none. 'key': orderKey's.
+    fn mayRun(_ member: Symbol, _ key: String, _ parameters: Int) -> FunctionSymbol[] {
         var requirement: NamedTypeSymbol? = none
         if let called = member as? FunctionSymbol {
             requirement = SilGen.requirementProtocol(called)
@@ -453,40 +471,23 @@ extension SilGen {
             }
         }
 
-        if typeMembers == none {
-            var gathered: Dictionary<String, FunctionSymbol[]> = [:]
-            for moduleSymbol in compilation.modules {
-                gatherTypeMembers(moduleSymbol.members, &gathered)
-            }
-
-            typeMembers = gathered
+        let types = orderedTypes
+        if let known = types.standingIn[member] {
+            return known
         }
 
-        var named = name
-        if let field = member.containingSymbol as? FieldSymbol {
-            named = field.name
-        }
-
-        guard let candidates = typeMembers![named] else {
+        guard let candidates = types.members[key] else {
             return []
         }
 
         var found: FunctionSymbol[] = []
         for candidate in candidates {
-            guard candidate.parameters.count == parameters, let owner = SilGen.owner(candidate)?.originalDefinition else {
+            guard candidate !== member, candidate.parameters.count == parameters || candidate.functionKind == .Initializer, let owner = SilGen.owner(candidate)?.originalDefinition else {
                 continue
             }
 
             if let wanted = requirement {
-                let conforms = Conversions.supertypes(owner).contains(where: { s in
-                    if let supertype = s as? NamedTypeSymbol {
-                        return supertype.originalDefinition === wanted.originalDefinition
-                    }
-
-                    return false
-                })
-
-                if conforms || Conversions.satisfies(owner, wanted) {
+                if SilGen.isA(owner, wanted) {
                     found.append(candidate)
                 }
             } else if let base = overridden, owner !== base, SilGen.supertypeOf(owner, base) != none {
@@ -494,31 +495,8 @@ extension SilGen {
             }
         }
 
+        types.standingIn[member] = found
         return found
-    }
-
-    fn gatherTypeMembers(_ members: Symbol[], _ gathered: inout Dictionary<String, FunctionSymbol[]>) {
-        for symbol in members {
-            guard let type = symbol as? NamedTypeSymbol else {
-                continue
-            }
-
-            gatherTypeMembers(type.members, &gathered)
-            if type.typeKind == .Protocol {
-                continue
-            }
-
-            for member in type.members {
-                var made: FunctionSymbol? = member as? FunctionSymbol
-                if let property = member as? FieldSymbol, property.isComputed {
-                    made = getterOf(property)
-                }
-
-                if let function = made {
-                    gathered[member.name, default: []].append(function)
-                }
-            }
-        }
     }
 
     /// What running a function reads and calls: what its body does, and for
@@ -530,13 +508,23 @@ extension SilGen {
             return known
         }
 
+        // What of the program's a library's function runs is told by its call.
+        if SilGen.isStandardLibraryMember(function) {
+            return GlobalReferences()
+        }
+
         var bodies: BoundNode[] = []
         if let found = bodyRun(by: function) {
             bodies.append(found)
         }
 
         if function.functionKind == .Initializer, let owner = SilGen.owner(function) {
-            bodies.append(contentsOf: initialValuesRun(owner))
+            // A superclass with no initialiser of its own has none to call.
+            var at: NamedTypeSymbol? = owner
+            while let type = at, !SilGen.isStandardLibraryMember(type) {
+                bodies.append(contentsOf: initialValuesRun(type))
+                at = SilGen.superclassOf(type)
+            }
         }
 
         let references = referencesOf(bodies)
@@ -572,15 +560,16 @@ extension SilGen {
             body = asWritten.model.getBoundNode(asWritten.syntax)
         }
 
+        noteLocalTypes(function)
         return body
     }
 
     /// The initial values of a type's stored instance fields, which its
     /// initialisers store first.
-    fn initialValuesRun(_ owner: NamedTypeSymbol) -> BoundNode[] {
+    fn initialValuesRun(_ owner: NamedTypeSymbol, without given: FieldSymbol[] = []) -> BoundNode[] {
         var values: BoundNode[] = []
         for member in owner.originalDefinition.members {
-            guard let instanceField = member as? FieldSymbol, !instanceField.isStatic, !instanceField.isComputed, !instanceField.declarations.isEmpty else {
+            guard let instanceField = member as? FieldSymbol, !instanceField.isStatic, !instanceField.isComputed, !instanceField.declarations.isEmpty, !given.contains(instanceField) else {
                 continue
             }
 
@@ -668,14 +657,21 @@ extension SilGen {
     /// itself; and, of a requirement or a method subclasses override, the
     /// member of the receiver's type, where that is known or only one type
     /// has one, else each that may be.
-    fn dispatch(_ member: Symbol, _ function: FunctionSymbol?, _ name: String, _ parameters: Int, _ receiver: BoundExpression?, _ found: inout GlobalReferences) {
-        let candidates = mayRun(member, name, parameters)
+    fn dispatch(_ member: Symbol, _ function: FunctionSymbol?, _ key: String, _ parameters: Int, _ receiver: BoundExpression?, _ found: inout GlobalReferences) {
+        let candidates = mayRun(member, key, parameters)
         if let known = receiver.flatMap({ exactType($0, 0) }), !candidates.isEmpty {
             // A class's own, or the nearest superclass's.
             var at: NamedTypeSymbol? = known
             while let type = at {
-                if let own = candidates.first(where: { SilGen.owner($0)?.originalDefinition === type }) {
-                    found.functions.append(own)
+                let own = candidates.filter({ SilGen.owner($0)?.originalDefinition === type })
+                if own.count == 1 {
+                    found.functions.append(own[0])
+                    return
+                }
+
+                // Overloads: which it is, their parameters say.
+                if !own.isEmpty {
+                    found.maybe.append(contentsOf: own)
                     return
                 }
 
@@ -685,6 +681,18 @@ extension SilGen {
                 }
 
                 at = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol)?.typeKind == .Class }).flatMap({ ($0 as? NamedTypeSymbol)?.originalDefinition })
+            }
+
+            // What a protocol's extension gives those that have none.
+            let given = candidates.filter({ SilGen.owner($0)?.typeKind == .Protocol && SilGen.isA(known, SilGen.owner($0)!) })
+            if given.count == 1 {
+                found.functions.append(given[0])
+                return
+            }
+
+            if !given.isEmpty {
+                found.maybe.append(contentsOf: given)
+                return
             }
 
             // A protocol's default.
@@ -785,6 +793,12 @@ extension SilGen {
 
         while !walk.isEmpty {
             let node = walk.removeLast()
+            if let made = node as? BoundClosure {
+                noteLocalTypes(made.symbol)
+            } else if let local = node as? BoundLocalFunction {
+                noteLocalTypes(local.symbol)
+            }
+
             if let made = node as? BoundClosure, !made.isAutoclosure, !calledInPlace.contains(made) {
                 found.closures.append(made)
                 for capture in made.captures {
@@ -827,44 +841,90 @@ extension SilGen {
                 c -= 1
             }
 
+            runsUnwritten(node, &found)
+            if let record = node as? BoundRecordExpression, let type = record.type as? NamedTypeSymbol, !SilGen.isStandardLibraryMember(type) {
+                walk.append(contentsOf: initialValuesRun(type, without: record.fields.map { $0.field }))
+            }
+
             if let access = node as? BoundFieldAccess {
                 if isGlobal(access.field) {
                     if isOrdered(access.field) {
                         found.globals.append(access.field)
                     }
-                } else if access.field.isComputed {
+                } else if access.field.isComputed && SilGen.isStandardLibraryMember(access.field) && !SilGen.isRequirement(access.field) {
+                    if let getter = getterOf(access.field) {
+                        calls(library: getter, access.substitution, access.receiver, [], access.type, &found)
+                    }
+                } else if access.field.isComputed || getterOf(access.field) != none {
                     // A computed property's getter runs where it is read.
                     let getter = getterOf(access.field)
                     if let declaring = access.field.containingSymbol as? NamedTypeSymbol, declaring.typeKind == .Protocol {
                         dispatch(access.field, getter, access.field.name, 0, access.receiver, &found)
                     } else if let function = getter {
-                        dispatch(function, function, function.name, function.parameters.count, access.receiver, &found)
+                        dispatch(function, function, SilGen.orderKey(function), function.parameters.count, access.receiver, &found)
                     }
                 }
             } else if let call = node as? BoundCall {
+                drops(call.type, &found)
                 if call.receiver is BoundSuperAccess {
                     found.functions.append(call.function)
                 } else {
-                    dispatch(call.function, call.function, call.function.name, call.function.parameters.count, call.receiver, &found)
+                    calls(call.function, call.substitution, call.receiver, call.arguments, call.type, &found)
+                }
+
+                // What it changes: what it is called on, and what it is given
+                // to change.
+                if call.function.isMutating, let on = call.receiver {
+                    writes(place: on, &found)
+                }
+
+                for i in 0..<call.arguments.count where i < call.function.parameters.count && call.function.parameters[i].modifier != .None {
+                    writes(place: call.arguments[i], &found)
                 }
             } else if let reference = node as? BoundFunctionReference {
-                dispatch(reference.function, reference.function, reference.function.name, reference.function.parameters.count, reference.receiver, &found)
+                calls(reference.function, reference.substitution, reference.receiver, [], reference.function.returnType, &found)
             } else if let binary = node as? BoundBinaryOperator {
                 if let method = binary.method {
-                    dispatch(method, method, method.name, method.parameters.count, none, &found)
+                    calls(method, binary.owners, none, [binary.left, binary.right], binary.type, &found)
                 }
             } else if let unary = node as? BoundUnaryOperator {
                 if let method = unary.method {
-                    dispatch(method, method, method.name, method.parameters.count, none, &found)
+                    calls(method, .empty, none, [unary.operand], unary.type, &found)
+                    if method.isMutating || method.parameters.contains(where: { $0.modifier != .None }) {
+                        writes(place: unary.operand, &found)
+                    }
                 }
-            } else if let index = node as? BoundIndexAccess, let subscriptFunction = index.subscriptFunction {
-                let getter = subscriptGetter(subscriptFunction) ?? subscriptFunction
-                dispatch(getter, getter, getter.name, getter.parameters.count, index.receiver, &found)
+            } else if let index = node as? BoundIndexAccess {
+                if let subscriptFunction = index.subscriptFunction {
+                    let getter = subscriptGetter(subscriptFunction) ?? subscriptFunction
+                    calls(getter, index.substitution, index.receiver, index.indices, index.type, &found)
+                } else {
+                    // A dictionary's, which asks its keys for their hashes.
+                    asksOfArguments(index.receiver.type, &found)
+                }
             }
         }
 
+        // One may be found many times over.
+        var seen = Set<FunctionSymbol>()
+        found.maybe = found.maybe.filter({ seen.insert($0) })
         return found
     }
+
+    /// Adds what a call of a function runs: itself, or what may stand for it,
+    /// or what a function of the standard library runs of the program's.
+    fn calls(_ function: FunctionSymbol, _ substitution: TypeSubstitution, _ receiver: BoundExpression?, _ arguments: BoundExpression[], _ result: TypeSymbol, _ found: inout GlobalReferences) {
+        if SilGen.isStandardLibraryMember(function) && !(SilGen.requirementProtocol(function) != none && !function.hasBody) {
+            calls(library: function, substitution, receiver, arguments, result, &found)
+        }
+
+        // An operator's operand says which type's it is.
+        dispatch(function, function, SilGen.orderKey(function), function.parameters.count, receiver ?? (function.functionKind == .Operator ? arguments.first : none), &found)
+    }
+
+    /// Whether a property is one a protocol asks for, which each type that
+    /// conforms has its own of.
+    static fn isRequirement(_ field: FieldSymbol) -> Bool => (field.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol
 
     /// Adds what a call of a function value runs.
     fn runs(_ value: CalledValue, _ found: inout GlobalReferences) {

@@ -842,7 +842,10 @@ elements on the heap once it grows past the room it was given. Not one
 joined or made a string of where nothing may have been appended yet (room
 given is not enough, as it may be none): an empty array of the heap is no buffer, which costs
 nothing to retain, and one of the frame a header retained, released and
-let go of for nothing. A number's
+let go of for nothing. An array literal given where a slice is wanted,
+`SIMD([a, b, c, d])`, is one viewed whole: it is in the frame where the
+view goes nowhere, and lasts until the view's end with neither retained
+(`BorrowViews`). A number's
 text (`string_from_Int` and the like, an integer of up to 64 bits or any
 float) is written into the frame as `string_from_frame_Int`: a string's header
 and 32 bytes, more than any of them needs. Either is given the number and the

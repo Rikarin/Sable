@@ -1468,7 +1468,13 @@ public final class PromoteToStack: SilPass {
                 return false
             }
 
-            if user is ApplyInst || user is TryApplyInst || user is BuiltinInst || user is PartialApplyInst {
+            // A closure whose code only reads what the object holds: it goes
+            // where the closure does, which only its code looks into.
+            if let closure = user as? PartialApplyInst, closure.context === value {
+                if !PromoteToStack.readsCaptures(closure) {
+                    return true
+                }
+            } else if (user is ApplyInst || user is TryApplyInst || user is BuiltinInst || user is PartialApplyInst) && !(value.type is ThickFunctionType) {
                 return true
             }
         }
@@ -1898,6 +1904,62 @@ public final class PromoteToStack: SilPass {
 
                         return false
                     }) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a closure's code only reads what its context's fields hold,
+    /// strings and arrays of plain data, which hold no object that could be
+    /// taken out of them: what is loaded from one goes to no call, and nowhere
+    /// past the code.
+    /// Asked with no summaries, as an answer that leant on one would have to
+    /// be asked again when that changed.
+    static fn readsCaptures(_ closure: PartialApplyInst) -> Bool {
+        guard let code = closure.function as? FunctionRefInst, let body = closure.block?.function.owningModule?.find(code.function), !body.blocks.isEmpty,
+            let given = body.entry.arguments.last else {
+            return false
+        }
+
+        let uses = Uses(body)
+        for cast in uses.of(given) {
+            if cast is DestroyValueInst {
+                continue
+            }
+
+            guard cast is UncheckedRefCastInst else {
+                return false
+            }
+
+            for user in uses.of(cast) {
+                guard let address = user as? RefElementAddrInst else {
+                    return false
+                }
+
+                let held = (address.type as! AddressType).pointee
+                if held.isTrivial {
+                    continue
+                }
+
+                if held != .string && !(ArrayType.elementOf(held)?.isTrivial ?? false) {
+                    return false
+                }
+
+                for read in uses.of(address) {
+                    if let check = read as? BuiltinInst, check.name == "access_check_read" {
+                        continue
+                    }
+
+                    guard read is LoadBorrowInst || ((read as? LoadInst)?.kind == .Copy) else {
+                        return false
+                    }
+
+                    var holders = Set<SilValue>()
+                    if PromoteToStack.escapes(read, uses, [:], &holders, false, followViews: true) {
                         return false
                     }
                 }

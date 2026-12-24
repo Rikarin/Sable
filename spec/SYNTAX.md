@@ -2897,6 +2897,10 @@ Three constructs open with `{`, and the rule between them is:
    condition, a `for` sequence, a `match` subject — a brace is **always** the
    body. Parentheses and brackets lift that suppression, so
    `if f(Point { x: 1 }) { }` reads as intended.
+   A closure after a call there is written in parentheses, the call's or ones
+   around it: `if (items.contains { $0 > 1 }) { }`. One written without them is
+   an error that says so (S1020), where what follows its `}` on the line shows
+   that it was meant for a closure.
 2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
    `{ ident: ...` is a **record literal**, anything else is a **trailing
    closure**.

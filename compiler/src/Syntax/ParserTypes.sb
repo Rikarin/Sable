@@ -554,7 +554,81 @@ extension Parser {
 
     /// A brace on a new line is never a trailing closure.
     fn canTakeTrailingClosure() -> Bool {
-        return !noBrace && at(.OpenBraceToken) && !atStatementStart && !isAccessorBlockAhead()
+        return at(.OpenBraceToken) && !atStatementStart && !isAccessorBlockAhead() && (!noBrace || isClosureBeforeBody())
+    }
+
+    /// Whether the brace here, where one opens a statement's body
+    /// (SYNTAX.md §17, "Braces"), can only be a closure: another body, or
+    /// more of the condition, comes after it on its line. It is read as the
+    /// closure and reported (reportClosureBeforeBody). A body is not told by
+    /// a line's end within it, but for a 'guard', whose own comes after an
+    /// 'else'.
+    fn isClosureBeforeBody() -> Bool {
+        // '{ }' and '{ x: ...' after a name are no closures.
+        if bodyOf == none || peekKind(1) == .CloseBraceToken || SyntaxFacts.canName(peekKind(1)) && peekKind(2) == .ColonToken {
+            return false
+        }
+
+        var depth = 0
+        for offset in 0..<256 {
+            let kind = peekKind(offset)
+            if kind == .OpenBraceToken {
+                depth += 1
+            } else if kind == .CloseBraceToken {
+                depth -= 1
+            }
+
+            if depth == 0 {
+                return !peek(offset).terminatesStatement && continues(after: peekKind(offset + 1))
+            }
+
+            if kind == .EndOfFile || peek(offset).terminatesStatement && bodyOf != .GuardKeyword {
+                return false
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a token after a '}' on its line is one no body has after it.
+    fn continues(after kind: SableKind) -> Bool {
+        return match kind {
+            case .OpenBraceToken => true
+            case .ElseKeyword    => bodyOf == .GuardKeyword
+            // A 'match' is a value, which these go on from.
+            case .CommaToken, .DotToken, .AmpersandAmpersandToken, .PipePipeToken => bodyOf != .MatchKeyword
+            case .EqualsEqualsToken, .BangEqualsToken, .QuestionQuestionToken     => bodyOf != .MatchKeyword
+            default                                                               => false
+        }
+    }
+
+    /// Reports a closure read after a call where a brace opens a body, with
+    /// the fix that puts the call in parentheses, where it is a closure.
+    fn reportClosureBeforeBody(_ call: GreenNode, _ closure: GreenNode?) {
+        guard noBrace, let braces = closure else {
+            return
+        }
+
+        let brace = tokenPosition - braces.width + braces.leadingWidth
+        let start = tokenPosition - call.width + call.leadingWidth
+        let end = tokenPosition - call.trailingWidth
+        let word = bodyOf?.text ?? ""
+        var diagnostic = SableDiagnostic.error(
+            .ERR_ClosureOpensBody, TextSpan(start: brace, length: 1),
+            "a '{' after '\(word)' opens its body, so a call there takes no closure after it: put the call in parentheses, '\(word) (\(calledText(call, braces)) { ... })'")
+        if end > brace + 1 {
+            diagnostic.fixes = [DiagnosticFix("Put the call in parentheses", [TextChange(TextSpan(start: start, length: 0), "("), TextChange(TextSpan(start: end, length: 0), ")")])]
+        }
+
+        diagnostics.add(diagnostic)
+    }
+
+    /// The text of a call before the closure after it, or '...' where it is
+    /// no short name on one line.
+    fn calledText(_ call: GreenNode, _ closure: GreenNode) -> String {
+        let text = Parser.textOf(call)
+        let called = Lexer.slice(text, 0, text.utf8Count - (closure.width - closure.leadingWidth - closure.trailingWidth)).trimmed()
+        return called.utf8Count > 40 || called.contains("\n") ? "..." : called
     }
 
     /// A subscript's 'modify': the identifier, in its accessor list.
@@ -908,7 +982,7 @@ extension Parser {
 
     fn parseMatchExpression() -> GreenNode {
         let matchKeyword = eatToken(.MatchKeyword)
-        let subject = withBracesSuppressed({ self.parseExpression() })
+        let subject = withBracesSuppressed(bodyOf: .MatchKeyword, { self.parseExpression() })
         let openToken = eatToken(.OpenBraceToken)
         var arms: GreenNode[] = []
         while !at(.CloseBraceToken) && !at(.EndOfFile) {

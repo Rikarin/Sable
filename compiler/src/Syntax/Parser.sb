@@ -28,6 +28,7 @@ struct LookaheadKey {
     let index: Int
     let noBrace: Bool
     let noArrow: Bool
+    let bodyOf: SableKind?
 }
 
 /// A question's answer, and what it depends on.
@@ -116,6 +117,11 @@ public final class Parser {
     /// Whether a '{' ends the expression being parsed: an 'if' condition, a
     /// 'for' sequence, a 'match' subject.
     var noBrace: Bool = false
+
+    /// The keyword of the statement whose body the '{' that ends the
+    /// expression opens, where a closure written there can be told from it
+    /// (isClosureBeforeBody).
+    var bodyOf: SableKind? = none
 
     /// Whether '=>' ends the expression being parsed: a match arm's 'where'.
     var noArrow: Bool = false
@@ -238,36 +244,29 @@ public final class Parser {
 
     /// Inside brackets both suppressions lift again.
     fn withBracesAllowed(_ parse: () -> GreenNode) -> GreenNode {
-        let savedBrace = noBrace
-        let savedArrow = noArrow
-        noBrace = false
-        noArrow = false
-        defer {
-            noBrace = savedBrace
-            noArrow = savedArrow
-        }
-
-        return parse()
+        return with(noBrace: false, noArrow: false, none, parse)
     }
 
     fn withArrowSuppressed(_ parse: () -> GreenNode) -> GreenNode {
-        let savedBrace = noBrace
-        let savedArrow = noArrow
-        noBrace = true
-        noArrow = true
-        defer {
-            noBrace = savedBrace
-            noArrow = savedArrow
-        }
-
-        return parse()
+        return with(noBrace: true, noArrow: true, none, parse)
     }
 
-    fn withBracesSuppressed(_ parse: () -> GreenNode) -> GreenNode {
-        let saved = noBrace
-        noBrace = true
+    /// 'bodyOf' is the keyword of the statement whose body comes after.
+    fn withBracesSuppressed(bodyOf: SableKind? = none, _ parse: () -> GreenNode) -> GreenNode {
+        return with(noBrace: true, noArrow: noArrow, bodyOf, parse)
+    }
+
+    fn with(noBrace: Bool, noArrow: Bool, _ bodyOf: SableKind?, _ parse: () -> GreenNode) -> GreenNode {
+        let savedBrace = self.noBrace
+        let savedArrow = self.noArrow
+        let savedBody = self.bodyOf
+        self.noBrace = noBrace
+        self.noArrow = noArrow
+        self.bodyOf = bodyOf
         defer {
-            noBrace = saved
+            self.noBrace = savedBrace
+            self.noArrow = savedArrow
+            self.bodyOf = savedBody
         }
 
         return parse()
@@ -445,7 +444,7 @@ public final class Parser {
     fn lookahead(_ kind: LookaheadKind, _ parse: (Parser) -> Bool) -> Bool {
         // The second half of a split token is not what the stream says is here.
         let remembered = !gaveUp && split[index] == none
-        let key = LookaheadKey(kind: kind, index: index, noBrace: noBrace, noArrow: noArrow)
+        let key = LookaheadKey(kind: kind, index: index, noBrace: noBrace, noArrow: noArrow, bodyOf: bodyOf)
         if remembered {
             if let known = answers[key] {
                 if known.holdsAt(nesting, member) {
@@ -891,6 +890,7 @@ public final class Parser {
                 let arguments = parseArgumentList(.OpenParenToken, .CloseParenToken)
                 let trailing = tryParseTrailingClosure()
                 expression = InvocationExpressionSyntax.make(expression: expression, questionToken: none, argumentList: arguments, trailingClosure: trailing, labeledClosures: parseLabeledClosures(trailing))
+                reportClosureBeforeBody(expression, trailing)
                 continue
             }
 
@@ -898,6 +898,7 @@ public final class Parser {
             if kind == .OpenBraceToken && canTakeTrailingClosure() {
                 let closure = parseBraceClosure(none, trailing: true, callee: expression, calleeEnd: tokenPosition - tokenAt(index - 1).trailingWidth)
                 expression = InvocationExpressionSyntax.make(expression: expression, questionToken: none, argumentList: none, trailingClosure: closure, labeledClosures: parseLabeledClosures(closure))
+                reportClosureBeforeBody(expression, closure)
                 continue
             }
 
@@ -915,6 +916,7 @@ public final class Parser {
                 let arguments = parseArgumentList(.OpenParenToken, .CloseParenToken)
                 let trailing = tryParseTrailingClosure()
                 expression = InvocationExpressionSyntax.make(expression: expression, questionToken: question, argumentList: arguments, trailingClosure: trailing, labeledClosures: parseLabeledClosures(trailing))
+                reportClosureBeforeBody(expression, trailing)
                 continue
             }
 

@@ -44,6 +44,10 @@ struct PlannedFile {
     var workspace: String? = none
     var packageName: String? = none
 
+    /// The fingerprint of what its '#embed's read (EmbeddedFiles), which
+    /// its tree has.
+    var embedded: String = ""
+
     init(_ path: String, _ name: String, _ features: String[], workspace: String? = none, packageName: String? = none) {
         self.path = path
         self.name = name
@@ -70,7 +74,7 @@ struct PlannedFile {
 /// build adds.
 struct UnitPlan {
     let name: String
-    let files: PlannedFile[]
+    var files: PlannedFile[]
 
     /// For a registry or git package's library, what its entry in the
     /// shared build cache is keyed by; none for a unit of the workspace's
@@ -424,7 +428,7 @@ final class ProgramSources {
     }
 
     static fn treeOf(_ file: PlannedFile, _ parsed: ParsedFile, bodiesBlanked: Bool = false) -> SourceFile {
-        return SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace, directory: file.directory, bodiesBlanked: bodiesBlanked)
+        return SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace, directory: file.directory, bodiesBlanked: bodiesBlanked, embedded: file.embedded)
     }
 
     /// Files parsed several at once, as the C#'s Parallel.ForEach parses
@@ -947,24 +951,22 @@ struct IncrementalBuild {
         started = BuildTimings.start(timings)
         var texts: String[][] = []
         var fileHashes: String[][] = []
-        var embeds: String[][] = []
-        for unit in units {
+        for i in 0..<units.count {
             var unitTexts: String[] = []
             var unitHashes: String[] = []
-            var unitEmbeds: String[] = []
-            for file in unit.files {
+            for j in 0..<units[i].files.count {
+                let file = units[i].files[j]
                 let text = Library.source(file.path)
                 var features = file.features
                 features.sort()
                 let embedded = EmbeddedFiles.fingerprint(file.directory, text)
                 unitTexts.append(text)
                 unitHashes.append(IncrementalBuild.hash("\(file.name)\n\(features.joined(separator: ","))\n\(file.generators)\n\(embedded)\n\(text)"))
-                unitEmbeds.append(embedded)
+                units[i].files[j].embedded = embedded
             }
 
             texts.append(unitTexts)
             fileHashes.append(unitHashes)
-            embeds.append(unitEmbeds)
         }
 
         BuildTimings.end(timings, "fingerprint", started)
@@ -1063,7 +1065,7 @@ struct IncrementalBuild {
         BuildTimings.end(timings, "library source", started)
 
         let outcome = settings.separate
-            ? IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
+            ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
             : IncrementalBuild.whole(sources.program, settings, executable, cache, timings, progress)
 
         if outcome.succeeded {
@@ -1241,7 +1243,7 @@ struct IncrementalBuild {
     // =========================================================================
 
     static fn separately(
-        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
+        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ library: SourceFile[], _ given: BuildSettings,
         _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan,
         again: Set<String> = Set()
     ) -> BuildOutcome {
@@ -1251,7 +1253,7 @@ struct IncrementalBuild {
         }
 
         while true {
-            let outcome = IncrementalBuild.pass(sources, known, fileHashes, embeds, library, given, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, made, again)
+            let outcome = IncrementalBuild.pass(sources, known, fileHashes, library, given, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, made, again)
             if outcome.kind != "libraries" {
                 return outcome
             }
@@ -1264,7 +1266,7 @@ struct IncrementalBuild {
     /// the units, by name, that are compiled though they are kept, for what
     /// another's functions say now ('misled').
     static fn pass(
-        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
+        _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ library: SourceFile[], _ given: BuildSettings,
         _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan,
         _ made: LibrariesMade, _ anew: Set<String>
     ) -> BuildOutcome {
@@ -1374,7 +1376,7 @@ struct IncrementalBuild {
             var named: (file: String, face: FileInterface)[] = []
             for j in 0..<unit.trees.count {
                 let tree = unit.trees[j]
-                let face = InterfaceFingerprint.of(tree, concrete, embedded: embeds[i][j])
+                let face = InterfaceFingerprint.of(tree, concrete)
                 unitFaces.append(face)
                 named.append((file: tree.path, face: face))
             }
@@ -2402,7 +2404,7 @@ struct IncrementalBuild {
             }
 
             if !misled.isEmpty {
-                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, again: misled)
+                let again = IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, again: misled)
                 if !again.succeeded || again.kind != "incremental" {
                     return again
                 }
@@ -2417,7 +2419,7 @@ struct IncrementalBuild {
             // compiled too, the rest as they now are.
             if entryUnit.cached && !entryUnit.isLibrary && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
                 _ = try? File.remove(entryUnit.askedPath)
-                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
+                let again = IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
                 if !again.succeeded || again.kind != "incremental" {
                     return again
                 }

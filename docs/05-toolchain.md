@@ -2784,7 +2784,8 @@ finds it whatever changed. It holds:
   and what is written around it (`BodySurroundings`, #2415: the type,
   parameters and attributes of the property or subscript an accessor is of,
   and all but the members of the types and extensions it is in), without
-  places: a body moved by a line is the same body) and the names it
+  places: a body moved by a line is the same body; with an `#embed` in it,
+  what the file's read, #2807) and the names it
   uses: those it writes and that are written around it, those of every type
   its expressions have, whatever it is made of (`TypeSymbol.componentTypes`,
   which each kind of type says, #2416), which it may use without writing
@@ -2869,8 +2870,10 @@ own files and without what it sees of other units: the settings, the
 toolchain, the standard library), the hash of what it sees (the other
 units' declarations it sees, and the program's extensions as its key
 takes them), its key (where its `.roots`, `.relied`, `.asks` and `.abi`
-are), each file's text hash, each body's place and text hash and whether
-it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
+are), the hash of the `.front` written with it (#2940: a build that fails
+writes neither, and two that are not of one build keep nothing), each
+file's text hash, each body's place and the hash of its text and of what it
+embeds (#2807), whether it was warned of, the hash of each file's imports, each part with its key, its functions and the functions
 always inlined it copies, the print hash of each function of the shared
 part, the functions each part that calls one has its own copy of (those
 always inlined: a part written takes their SIL from the part kept that has

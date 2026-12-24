@@ -3915,6 +3915,14 @@ with them, and needed by nothing at run time:
   one another may each give a type a member of one name (spec/SYNTAX.md §11).
   The module comes last, after the parameters an overload is told by. The type's
   own module's extensions name a member as its body does.
+- **No two types have one name** (`TypeSymbol.path`, `SymbolPaths`), and the
+  names of all that is made for a type begin with its own. One a body declares
+  is named through the body, which says what tells it from its siblings, only
+  where it has some: `App.f.S`, and of two `f`, `App.f$Int.S` and
+  `App.f$String.S`, `App.f$Int$by$x.S` where the labels differ, and last a
+  number. A closure is `$0`, `$1` in what it is written in, and a type an
+  extension nests in another module's type is `App.$Theirs.Outer.S`. Two that
+  had one name all the same are an error of the build.
 - **Shortened by substitutions** (`SymbolNames`), as Swift's mangling is:
   a name is written chain by chain — a qualified name such as
   `Sable.Core.Collection` — and a run of a chain's parts is `~` and a letter

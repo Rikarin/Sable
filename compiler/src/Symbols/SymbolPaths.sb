@@ -1,0 +1,182 @@
+module Compiler.Symbols
+
+// Where a type is, as the text its names are made of (SilGen.qualifiedName,
+// TypeSymbol.toWholeString): one place, so that two types never have one.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// A function's step in the path of a type declared in its body, and the
+/// texts such a step and a name are written with.
+public struct SymbolPaths {
+    /// The text of a type, or another, as a name can have it: every
+    /// character that is not a letter, a digit, '_' or '.' is '$'.
+    ///
+    /// But a reference's mark is '_', and a slice's '.': '$' for them too
+    /// made one name of '[*[Int]]' and '[[*Int]]', or '[[Int]:]' and
+    /// '[[Int:]]', and the instance of 'print' for one was called for the
+    /// other (#1073). Each mark is its own whatever is next to it, as the
+    /// specialiser puts a type's name where another's has a type parameter
+    /// (replaceOpaqueInName).
+    ///
+    /// All that is not ASCII is of an identifier, whose combining marks and
+    /// letters past U+FFFF tell it from another as any letter does (#2118):
+    /// it is kept.
+    public static fn sanitise(_ text: String) -> String {
+        // Most have nothing to replace.
+        var plain = true
+        for c in text.utf8Slice() {
+            if !(c >= 0x61 && c <= 0x7A || c >= 0x41 && c <= 0x5A || c >= 0x30 && c <= 0x39 || c == 0x5F || c == 0x2E || c == 0x24 || c >= 0x80) {
+                plain = false
+                break
+            }
+        }
+
+        if plain {
+            return text
+        }
+
+        let builder = TextBuilder()
+        for c in text.scalars {
+            if c.codePoint >= 0x80 || c.isLetter || c.isDigit || c == '_' || c == '.' {
+                builder.append(c)
+            } else {
+                builder.append(c == '*' || c == '&' ? '_' : c == ':' ? '.' : '$')
+            }
+        }
+
+        return builder.build()
+    }
+
+    /// A type as source writes it, each type in it by its whole name, as a
+    /// name can have it. There a mark's
+    /// place tells one type from another, 'Int?[]' from 'Int[]?' and
+    /// 'Box<Int>[]' from 'Box<Int[]>', so a mark next to another type's is
+    /// '.', not '$', and so is a parenthesis that opens a function's result.
+    public static fn signatureName(_ type: TypeSymbol) -> String {
+        let text = type.toWholeString()
+        if !text.contains(where: { $0 == '?' || $0 == '[' || $0 == '(' }) {
+            return SymbolPaths.sanitise(text)
+        }
+
+        let chars = text.toArray()
+        let marked = TextBuilder()
+        for (i, c) in chars.enumerated() {
+            let before = i > 0 ? chars[i - 1] : ' '
+            let after = i + 1 < chars.count ? chars[i + 1] : ' '
+            let apart = match c {
+                case '?' => "]>?&)".contains(before) || "[?>&".contains(after)
+                case '[' => before == '>' || before == ')'
+                case '(' => i > 1 && before == ' ' && chars[i - 2] == '>' && after != ')'
+                default  => false
+            }
+
+            marked.append(apart ? '.' : c)
+        }
+
+        return SymbolPaths.sanitise(marked.build())
+    }
+
+    /// A function's step in the path of what its body declares: 'f'; 'f$Int'
+    /// for one of several 'f's, 'f$Int$by$x' where another takes the same
+    /// under other labels, and a number last where they differ in neither,
+    /// but in their constraints, say (#2142). One in a body is told from the
+    /// others there by a number, and a closure has only that, '$0'.
+    static fn step(_ function: FunctionSymbol) -> String {
+        if function.functionKind == .Accessor {
+            return function.name
+        }
+
+        guard let container = function.containingSymbol else {
+            return function.name
+        }
+
+        if container is FunctionSymbol || container is FieldSymbol {
+            return SymbolPaths.innerStep(function, container)
+        }
+
+        var named: Symbol[] = []
+        if let declaring = container as? ModuleSymbol {
+            named = declaring.members(named: function.name)
+        } else if let type = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol {
+            // The type's own and its extensions', but for those of another
+            // module, whose path starts with that module's name.
+            let home = Visibility.moduleOf(function)
+            named = type.originalDefinition.members(named: function.name).filter { Visibility.moduleOf($0) === home }
+        }
+
+        if named.count < 2 {
+            return function.name
+        }
+
+        let typed = SymbolPaths.typed(function)
+        named = named.filter { $0 === function || SymbolPaths.hasBody($0) && SymbolPaths.typed($0) == typed }
+        if named.count < 2 {
+            return typed
+        }
+
+        let labelled = SymbolPaths.labelled(function)
+        named = named.filter { $0 === function || SymbolPaths.labelled($0) == labelled }
+        return named.count < 2 ? labelled : "\(labelled)$\(named.firstIndex(where: { $0 === function }) ?? 0)"
+    }
+
+    /// Whether a member may declare a type: a protocol's requirement does
+    /// not, whatever else has its name.
+    private static fn hasBody(_ symbol: Symbol) -> Bool => !((symbol as? FunctionSymbol)?.isAbstract ?? false)
+
+    private static fn typed(_ symbol: Symbol) -> String {
+        guard let function = symbol as? FunctionSymbol else {
+            return symbol.name
+        }
+
+        return function.parameters.reduce(function.name) { "\($0)$\(SymbolPaths.signatureName($1.type))" }
+    }
+
+    private static fn labelled(_ symbol: Symbol) -> String {
+        guard let function = symbol as? FunctionSymbol, !function.parameters.isEmpty else {
+            return SymbolPaths.typed(symbol)
+        }
+
+        return "\(SymbolPaths.typed(function))$by$\(function.parameters.map({ $0.label ?? $0.name }).joined(separator: "$"))"
+    }
+
+    /// The step of a local function or a closure: how many of its kind, or
+    /// of its name, start before it in what it is written in.
+    private static fn innerStep(_ function: FunctionSymbol, _ container: Symbol) -> String {
+        let name = function.name
+        guard let node = function.declarations.first else {
+            return name.isEmpty ? "$" : name
+        }
+
+        // A type beside it may have its name.
+        var before = 0
+        if !name.isEmpty, let outer = container as? FunctionSymbol, outer.localTypes.contains(where: { $0.name == name }) {
+            before = 1
+        }
+
+        var isInside = false
+        if let around = container.declarations.first {
+            for other in around.descendantNodes() {
+                if other == node {
+                    isInside = true
+                    break
+                }
+
+                if name.isEmpty ? ClosureExpressionSyntax.cast(other) != none || BraceClosureExpressionSyntax.cast(other) != none
+                    : FunctionDeclarationSyntax.cast(other)?.identifier.name == name {
+                    before += 1
+                }
+            }
+        }
+
+        // A parameter's default value, bound where a call leaves the
+        // argument out, is written elsewhere: its place in its file.
+        if !isInside {
+            return "\(name)$at$\(node.span.start)"
+        }
+
+        return !name.isEmpty && before == 0 ? name : "\(name)$\(before)"
+    }
+}

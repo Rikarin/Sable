@@ -2062,88 +2062,23 @@ extension SilGen {
     /// A declaration's name after the module's and every type's it is
     /// nested in: 'App.Outer.Inner', 'Sable.Core.String.Index'. Two modules
     /// may each nest a type of one name in a type of one name, which the
-    /// container alone would give one name. A type nested in an extension
-    /// is of the module the extension is written in, which may not be the
-    /// extended type's.
+    /// container alone would give one name. A type's, or an alias's, is
+    /// the text TypeSymbol.path makes, which no other type has.
     public static fn qualifiedName(_ given: Symbol) -> String {
-        var symbol = given
         if let type = given as? NamedTypeSymbol {
-            symbol = type.originalDefinition
+            return TypeSymbol.path(type.originalDefinition)
         }
 
-        let container = symbol.containingSymbol
-        if let type = container as? NamedTypeSymbol {
-            return "\(SilGen.qualifiedName(type)).\(symbol.name)"
+        if given is AliasSymbol {
+            return TypeSymbol.path(given)
         }
 
-        if let extended = container as? ExtensionSymbol {
-            if let declaring = extended.declaringModule {
-                return "\(declaring.name).\(SilGen.nestedName(extended.extendedType)).\(symbol.name)"
-            }
-
-            return "\(SilGen.qualifiedName(extended.extendedType)).\(symbol.name)"
+        let container = given.containingSymbol
+        if let type = (container as? ExtensionSymbol)?.extendedType ?? container as? NamedTypeSymbol {
+            return "\(SilGen.qualifiedName(type)).\(given.name)"
         }
 
-        // A type declared in a body is named after the whole path to it,
-        // module first: two test modules may each have a 'Shallow' in an
-        // 'aVisitorThatSaysNo()' of their own (#406).
-        if let function = container as? FunctionSymbol, symbol is NamedTypeSymbol {
-            return "\(SilGen.pathOf(function)).\(symbol.name)"
-        }
-
-        return "\(container?.name ?? "").\(symbol.name)"
-    }
-
-    /// Where a function is: 'M.f', 'M.Box.inner', 'M.f.g' for one local to
-    /// another, and 'M.f$Int' for one of several 'f's.
-    static fn pathOf(_ symbol: Symbol) -> String {
-        var name = symbol.name
-        var siblings: Symbol[] = []
-        if let declaring = symbol.containingSymbol as? ModuleSymbol {
-            siblings = declaring.members(named: name)
-        } else if let type = symbol.containingSymbol as? NamedTypeSymbol {
-            siblings = type.members(named: name)
-        }
-
-        if let function = symbol as? FunctionSymbol, siblings.count > 1 {
-            for parameter in function.parameters {
-                name += "$" + SilGen.signatureName(parameter.type)
-            }
-        }
-
-        let container = symbol.containingSymbol
-        if let type = container as? NamedTypeSymbol {
-            return "\(SilGen.qualifiedName(type)).\(name)"
-        }
-
-        if let extended = container as? ExtensionSymbol {
-            if let declaring = extended.declaringModule {
-                return "\(declaring.name).\(SilGen.nestedName(extended.extendedType)).\(name)"
-            }
-
-            return "\(SilGen.qualifiedName(extended.extendedType)).\(name)"
-        }
-
-        if let outer = container, outer is FunctionSymbol || outer is FieldSymbol {
-            return "\(SilGen.pathOf(outer)).\(name)"
-        }
-
-        return "\(container?.name ?? "").\(name)"
-    }
-
-    /// The type's name after those of the types it is nested in, with no
-    /// module.
-    static fn nestedName(_ given: NamedTypeSymbol) -> String {
-        let type = given.originalDefinition
-        if let container = type.containingSymbol as? NamedTypeSymbol {
-            return "\(SilGen.nestedName(container)).\(type.name)"
-        }
-
-        if let extended = type.containingSymbol as? ExtensionSymbol {
-            return "\(SilGen.nestedName(extended.extendedType)).\(type.name)"
-        }
-
-        return type.name
+        return "\(container?.name ?? "").\(given.name)"
     }
 
     /// 'Module.name', 'Module.Type.name' for a member, and the parameter
@@ -2243,72 +2178,13 @@ extension SilGen {
         return SilGen.slotName(callee)
     }
 
-    /// The text of a type, or another, as a name can have it: every UTF-16
-    /// unit that is not a letter, a digit, '_' or '.' is '$' (a scalar past
-    /// U+FFFF is two units, each a surrogate, and so two '$').
-    ///
-    /// But a reference's mark is '_', and a slice's '.': '$' for them too
-    /// made one name of '[*[Int]]' and '[[*Int]]', or '[[Int]:]' and
-    /// '[[Int:]]', and the instance of 'print' for one was called for the
-    /// other (#1073). Each mark is its own whatever is next to it, as the
-    /// specialiser puts a type's name where another's has a type parameter
-    /// (replaceOpaqueInName).
-    public static fn sanitise(_ text: String) -> String {
-        // Most have nothing to replace.
-        var plain = true
-        for c in text.utf8Slice() {
-            if !(c >= 0x61 && c <= 0x7A || c >= 0x41 && c <= 0x5A || c >= 0x30 && c <= 0x39 || c == 0x5F || c == 0x2E || c == 0x24) {
-                plain = false
-                break
-            }
-        }
-
-        if plain {
-            return text
-        }
-
-        let builder = TextBuilder()
-        for c in text {
-            if c.codePoint > 0xFFFF {
-                builder.append("$$")
-            } else if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' || c == '.' {
-                builder.append(c)
-            } else {
-                builder.append(c == '*' || c == '&' ? '_' : c == ':' ? '.' : '$')
-            }
-        }
-
-        return builder.build()
-    }
+    /// The text of a type, or another, as a name can have it
+    /// (SymbolPaths.sanitise).
+    public static fn sanitise(_ text: String) -> String => SymbolPaths.sanitise(text)
 
     /// A type as source writes it, each type in it by its whole name, as a
-    /// name can have it. There a mark's
-    /// place tells one type from another, 'Int?[]' from 'Int[]?' and
-    /// 'Box<Int>[]' from 'Box<Int[]>', so a mark next to another type's is
-    /// '.', not '$', and so is a parenthesis that opens a function's result.
-    static fn signatureName(_ type: TypeSymbol) -> String {
-        let text = type.toWholeString()
-        if !text.contains(where: { $0 == '?' || $0 == '[' || $0 == '(' }) {
-            return SilGen.sanitise(text)
-        }
-
-        let chars = text.toArray()
-        let marked = TextBuilder()
-        for (i, c) in chars.enumerated() {
-            let before = i > 0 ? chars[i - 1] : ' '
-            let after = i + 1 < chars.count ? chars[i + 1] : ' '
-            let apart = match c {
-                case '?' => "]>?&)".contains(before) || "[?>&".contains(after)
-                case '[' => before == '>' || before == ')'
-                case '(' => i > 1 && before == ' ' && chars[i - 2] == '>' && after != ')'
-                default  => false
-            }
-
-            marked.append(apart ? '.' : c)
-        }
-
-        return SilGen.sanitise(marked.build())
-    }
+    /// name can have it (SymbolPaths.signatureName).
+    static fn signatureName(_ type: TypeSymbol) -> String => SymbolPaths.signatureName(type)
 
     /// True for a method that takes 'self', as opposed to a static one or an
     /// initialiser. An operator is a static function of its type: both

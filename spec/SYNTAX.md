@@ -55,7 +55,9 @@ import Sable.Text.{ * }             // wildcard; discouraged outside prelude
 A module may span many files. There is no file/type name correspondence
 requirement. The modules of one package may import one another, in a cycle too,
 as the files of a module may name one another: they are compiled together.
-Packages may not depend on one another in a cycle (docs/05 §5.2).
+A type has no module's name: beside a module `App.Color`, `App` declares no type
+`Color`, nor a function `color` with types in its body beside an `App.color`,
+as what each declares would have one name (S2011). Packages may not depend on one another in a cycle (docs/05 §5.2).
 
 Re-export:
 

@@ -3377,7 +3377,8 @@ as good as `zstd --train`'s.
   that are a thousand times their size are made so), and bytes that are more,
   fewer or others than said. Names are UTF-8 where they say so, or are so on
   Unix, else code page 437. A time is the extended field's, in UTC, or
-  MS-DOS's, as if it were.
+  MS-DOS's, as if it were. An entry is stored, or by deflate, bzip2, LZMA, xz
+  or Zstandard (`ZipMethod`), read and written, or by Deflate64, read only.
 - **Tar** refuses sparse files, and a header's records of more than a
   megabyte. What ustar has no room for is written as pax's records, or as GNU
   tar's, as the format asks. Nothing is said of owners as files are made.
@@ -3385,11 +3386,11 @@ as good as `zstd --train`'s.
   written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
   authentication code is checked over all of an entry's encrypted bytes, those
   its decompressor ends before too; AE-1's CRC is checked, AE-2's is none.
-- **7z** is read: LZMA, LZMA2, PPMd, deflate, bzip2 and stored, after the
+- **7z** is read: LZMA, LZMA2, PPMd, deflate, Deflate64, bzip2 and stored, after the
   branch filters (x86's BCJ and BCJ2, ARM's, ARM64's, PowerPC's, SPARC's) and
   delta, headers so too. An archive encrypted with a password is refused
   (`IoError.Unsupported`), and 7z is not written.
-- Not there: archives in parts, other methods of zip's, and zlib-wrapped or
+- Not there: archives in parts, zip's PPMd and older methods, and zlib-wrapped or
   brotli tars known by their bytes.
 
 ### Syntax trees

@@ -1,0 +1,68 @@
+module Sable.IO.Archives
+
+import Sable.IO.Compression
+
+/// What the bytes of a zip's entry are compressed by as they are written, a
+/// part at a time.
+union ZipPacking {
+    Stored
+    Deflate(DeflateEncoder)
+    Bzip2(Bzip2Encoder)
+    Lzma(LzmaEncoder)
+    Zstd(ZstdEncoder)
+    Xz(XzEncoder)
+
+    /// As the options say.
+    static fn of(_ options: ZipOptions) -> ZipPacking {
+        return match options.method {
+            case .Deflate => .Deflate(DeflateEncoder(level: options.level ?? 6))
+            case .Bzip2   => .Bzip2(Bzip2Encoder(level: options.level ?? 9))
+            case .Lzma    => .Lzma(LzmaEncoder(format: .Alone, level: options.level ?? 6))
+            case .Zstd    => .Zstd(ZstdEncoder(level: options.level ?? 3))
+            case .Xz      => .Xz(XzEncoder(level: options.level ?? 6))
+            case _        => .Stored
+        }
+    }
+
+    fn compress(_ bytes: U8[:], into output: inout ByteBuffer) {
+        match self {
+            case .Stored               => { output.write(bytes: bytes) }
+            case .Deflate(let encoder) => { encoder.compress(bytes, into: &output) }
+            case .Bzip2(let encoder)   => { encoder.compress(bytes, into: &output) }
+            case .Zstd(let encoder)    => { encoder.compress(bytes, into: &output) }
+            case .Xz(let encoder)      => { encoder.compress(bytes, into: &output) }
+            case .Lzma(let encoder) => {
+                let hadBegun = encoder.hasBegun
+                var made = ByteBuffer()
+                encoder.compress(bytes, into: &made)
+                output.write(bytes: encoder.hasBegun && !hadBegun ? ZipPacking.lzma(made.bytes) : made.takeBytes())
+            }
+        }
+    }
+
+    fn finish(into output: inout ByteBuffer) {
+        match self {
+            case .Stored               => { }
+            case .Deflate(let encoder) => { encoder.finish(into: &output) }
+            case .Bzip2(let encoder)   => { encoder.finish(into: &output) }
+            case .Zstd(let encoder)    => { encoder.finish(into: &output) }
+            case .Xz(let encoder)      => { encoder.finish(into: &output) }
+            case .Lzma(let encoder) => {
+                let hadBegun = encoder.hasBegun
+                var made = ByteBuffer()
+                encoder.finish(into: &made)
+                output.write(bytes: hadBegun ? made.takeBytes() : ZipPacking.lzma(made.bytes))
+            }
+        }
+    }
+
+    /// The start of an `.lzma` file, or all of it, as zip has LZMA (APPNOTE
+    /// 5.8.8): in place of its header the version of the LZMA SDK, how many
+    /// bytes its properties are, and those.
+    static fn lzma(_ alone: U8[]) -> U8[] {
+        var made: U8[] = [9, 20, 5, 0]
+        made.append(contentsOf: alone[..<5])
+        made.append(contentsOf: alone[13...])
+        return made
+    }
+}

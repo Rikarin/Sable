@@ -17,11 +17,17 @@ method, are opened and extracted. Snappy, framed and raw, and snzip read what
 each other write, of sizes about its blocks and the corpus files (on Windows,
 snzip in WSL). Zips 7-Zip encrypts, by AES and ZipCrypto, of the samples and
 the corpus files, are read with the password, and refused with another and
-where what is encrypted is changed; 7z archives encrypted are refused."""
+where what is encrypted is changed; 7z archives encrypted are refused. Zips
+7-Zip writes by each method are read, and 7-Zip reads those written here; and
+zips encrypted as WinZip's description of its AES says (AE-1, which 7-Zip does
+not write), made by this script, are read, and refused with another password."""
 
+import hashlib
+import hmac
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,11 +56,15 @@ WRITERS = {
     "bzip2": lambda level: ["bzip2", "-c", f"-{level}"],
 }
 # 7-Zip's methods, and filters before them.
-SEVEN_ZIP = [["-m0=LZMA"], ["-m0=LZMA2", "-mmt=4"], ["-m0=PPMd"], ["-m0=Deflate"], ["-m0=BZip2"], ["-m0=Copy"],
+SEVEN_ZIP = [["-m0=LZMA"], ["-m0=LZMA2", "-mmt=4"], ["-m0=PPMd"], ["-m0=Deflate"], ["-m0=Deflate64"], ["-m0=BZip2"], ["-m0=Copy"],
              ["-m0=BCJ2", "-m1=LZMA", "-m2=LZMA", "-m3=LZMA", "-mb0s0:1", "-mb0s1:2", "-mb0s2:3"],
              ["-m0=Delta:4", "-m1=LZMA2"], ["-m0=ARM64", "-m1=LZMA2"], ["-m0=ARMT", "-m1=LZMA2"],
              ["-m0=PPC", "-m1=LZMA2"], ["-m0=SPARC", "-m1=LZMA2"], ["-ms=off"], ["-mhc=off"]]
 XZ_FILES = {".xz": "xz", ".lzma": "lzma", ".lz": "lzip"}
+# The methods 7-Zip writes in a zip that are read here (LZMA with its end
+# marker and without), and those written here, each of which 7-Zip reads.
+ZIP_READ = ["Copy", "Deflate", "Deflate64", "BZip2", "LZMA", "LZMA:eos=off"]
+ZIP_WRITTEN = ["store", "deflate", "bzip2", "lzma", "zstd", "xz"]
 # Good to xz, which reads lzip as lzip 1.17 did; refused by lzip since 1.18
 # (version 0) and 1.20 (trailing bytes that begin as a member), as by Sable.
 LZIP_REFUSED = {"good-1-v0.lz", "good-1-v0-trailing-1.lz", "good-2-v0-v1.lz", "good-2-v1-v0.lz", "good-1-v1-trailing-2.lz"}
@@ -227,6 +237,88 @@ def check_encrypted_zips(question, scratch, tally, corpus):
     shutil.rmtree(out, ignore_errors=True)
 
 
+def check_zip_methods(question, scratch, tally, corpus):
+    """Zips 7-Zip writes by each method, read here; and those written here,
+    whole and in parts, plain and encrypted, which 7-Zip finds right."""
+    if shutil.which("7z") is None:
+        tally.skip("zip methods", "no 7z command")
+        return
+    listed = subprocess.run(["7z", "i"], stdout=subprocess.PIPE).stdout.decode("utf-8", "replace")
+    plain = scratch / "plain.bin"
+    archive = scratch / "plain.zip"
+    out = scratch / "unzipped"
+    for name, content in [*samples().items(), *((path, pathlib.Path(path).read_bytes()) for path in corpus)]:
+        plain.write_bytes(content)
+        for method in ZIP_READ:
+            archive.unlink(missing_ok=True)
+            subprocess.run(["7z", "a", "-bd", "-y", "-tzip", f"-mm={method}", str(archive), str(plain)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+            shutil.rmtree(out, ignore_errors=True)
+            reply = question("archive", archive, out)
+            tally.check("zips by each method read", reply == "1" and (out / "plain.bin").read_bytes() == content, f"{name} by {method}: {reply}")
+        for method in ZIP_WRITTEN:
+            if method == "zstd" and "ZSTD" not in listed:
+                tally.skip("zips by each method written", "this 7z has no Zstandard")
+                continue
+            # 7-Zip takes the end of an xz stream of nothing, which xz writes
+            # the same, for bytes too many.
+            if method == "xz" and not content:
+                tally.skip("zips by each method written", "nothing by xz")
+                continue
+            for password in ("", "sable"):
+                reply = question("zip", method, plain, archive, password)
+                shutil.rmtree(out, ignore_errors=True)
+                theirs = subprocess.run(["7z", "x", "-bd", "-y", f"-p{password}", f"-o{out}", str(archive)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                right = reply == "2" and theirs.returncode == 0 and all((out / part).read_bytes() == content for part in ("whole", "parts"))
+                tally.check("zips by each method written", right, f"{name} by {method}{', encrypted' if password else ''}: {reply}")
+    shutil.rmtree(out, ignore_errors=True)
+
+
+def winzip(name, content, password, strength, method, version=1):
+    """A zip of one entry encrypted as WinZip's "AES Encryption Information"
+    says: strength 1 to 3 for AES of 128, 192 and 256 bits, method 0 or 8,
+    AE-1 (which keeps the CRC) or AE-2. OpenSSL is asked for AES alone."""
+    size = 8 + 8 * strength
+    salt = hashlib.sha256(content).digest()[:size // 2]
+    keys = hashlib.pbkdf2_hmac("sha1", password, salt, 1000, 2 * size + 2)
+    body = content
+    if method == 8:
+        packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+        body = packer.compress(content) + packer.flush()
+    # Counter mode, the counter from one with its lowest byte first.
+    counters = b"".join((i + 1).to_bytes(16, "little") for i in range((len(body) + 15) // 16))
+    stream = subprocess.run(["openssl", "enc", f"-aes-{8 * size}-ecb", "-nopad", "-K", keys[:size].hex()], input=counters, stdout=subprocess.PIPE, check=True).stdout
+    secret = bytes(a ^ b for a, b in zip(body, stream))
+    data = salt + keys[2 * size:] + secret + hmac.new(keys[size:2 * size], secret, "sha1").digest()[:10]
+    extra = struct.pack("<HHH2sBH", 0x9901, 7, version, b"AE", strength, method)
+    header = struct.pack("<HHHIIIIHH", 51, 1, 99, 0x58A63905, zlib.crc32(content) if version == 1 else 0, len(data), len(content), len(name), len(extra))
+    local = b"PK\3\4" + header + name + extra + data
+    central = b"PK\1\2" + struct.pack("<H", 51) + header + struct.pack("<HHHII", 0, 0, 0, 0x20, 0) + name + extra
+    return local + central + b"PK\5\6" + struct.pack("<HHHHIIH", 0, 0, 1, 1, len(central), len(local), 0)
+
+
+def check_winzip(question, scratch, tally):
+    if shutil.which("openssl") is None:
+        tally.skip("WinZip's AES", "no openssl command")
+        return
+    archive = scratch / "winzip.zip"
+    out = scratch / "winzip"
+    for name, content in samples().items():
+        if len(content) > 1 << 20:
+            continue
+        for strength in (1, 2, 3):
+            for method in (0, 8):
+                for version in (1, 2):
+                    archive.write_bytes(winzip(b"a.bin", content, b"sable", strength, method, version))
+                    what = f"{name}, strength {strength}, method {method}, AE-{version}"
+                    shutil.rmtree(out, ignore_errors=True)
+                    reply = question("unzip", archive, out, "sable")
+                    tally.check("WinZip's AES read", reply == "1" and (out / "a.bin").read_bytes() == content, f"{what}: {reply}")
+                    shutil.rmtree(out, ignore_errors=True)
+                    reply = question("unzip", archive, out, "Sable")
+                    tally.check("WinZip's AES, another password", reply.startswith("error"), f"{what}: {reply}")
+    shutil.rmtree(out, ignore_errors=True)
+
+
 def main():
     data = pathlib.Path(sys.argv[1])
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
@@ -329,6 +421,8 @@ def main():
 
         check_snzip(question, scratch, tally, sys.argv[2:])
         check_encrypted_zips(question, scratch, tally, sys.argv[2:])
+        check_zip_methods(question, scratch, tally, sys.argv[2:])
+        check_winzip(question, scratch, tally)
 
         # The commands.
         for path in sys.argv[2:]:

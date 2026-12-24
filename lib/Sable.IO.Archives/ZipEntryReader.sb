@@ -30,29 +30,53 @@ public final class ZipEntryReader: Reader {
     var count: Int
     var ended: Bool
 
-    init(_ entry: ZipEntry, _ data: ZipData) {
+    init(_ entry: ZipEntry, _ data: ZipData) throws(IoError) {
         self.entry = entry
         // No more than there should be is decompressed.
         let limits = DecompressionLimits(maximumLength: entry.size)
         // The compressed bytes read 8 KiB at a time, as a stream reads them,
         // or all at once.
         let room = data.left.max(other: 1).min(other: 8192)
-        if entry.method == .Deflate {
-            var reader = DeflateReader(data, decoder: DeflateDecoder(limits: limits))
-            reader.input = U8[](repeating: 0, count: room)
-            bytes = reader
-        } else if entry.method == .Zstd {
-            var reader = ZstdReader(data, decoder: ZstdDecoder(limits: limits))
-            reader.input = U8[](repeating: 0, count: room)
-            bytes = reader
-        } else {
-            bytes = data
+        bytes = match entry.method {
+            case .Deflate   => ZipEntryReader.reader(data, DeflateDecoder(limits: limits), room)
+            case .Deflate64 => ZipEntryReader.reader(data, DeflateDecoder(isDeflate64: true, limits: limits), room)
+            case .Bzip2     => ZipEntryReader.reader(data, Bzip2Decoder(limits: limits), room)
+            case .Lzma      => try ZipEntryReader.lzma(entry, data, limits, room)
+            case .Zstd      => ZipEntryReader.reader(data, ZstdDecoder(limits: limits), room)
+            case .Xz        => ZipEntryReader.reader(data, XzDecoder(limits: limits), room)
+            // Stored: another method's is refused before (ZipArchive.reader).
+            case _ => data
         }
 
         encrypted = data.aes == none ? none : data
         crc = Crc32()
         count = 0
         ended = false
+    }
+
+    static fn reader<D: Decompressor>(_ data: ZipData, _ decoder: D, _ room: Int) -> any Reader {
+        var reader = DecompressingReader(data, decoder: decoder)
+        reader.input = U8[](repeating: 0, count: room)
+        return reader
+    }
+
+    /// Of LZMA, whose bytes have before them the version of the program that
+    /// made them, how many its properties are, and those (APPNOTE 5.8.8). The
+    /// stream ends with a marker where the entry's flags say so, and where
+    /// the entry's size is otherwise.
+    static fn lzma(_ entry: ZipEntry, _ stored: ZipData, _ limits: DecompressionLimits, _ room: Int) throws(IoError) -> any Reader {
+        var data = stored
+        if data.left < 9 {
+            throw ZipArchive.corrupt("'\(entry.name)' is shorter than LZMA's properties")
+        }
+
+        let before = try data.readExactly(9)
+        if before.readU16(at: 2, endian: .Little) != 5 {
+            throw ZipArchive.corrupt("the LZMA properties of '\(entry.name)' are not five bytes")
+        }
+
+        let length = (entry.flags & 2) != 0 ? none : entry.size
+        return ZipEntryReader.reader(data, LzmaDecoder(properties: before[4...], length: length, limits: limits), room)
     }
 
     public fn read(into into: inout U8[:]) throws(IoError) -> Int {

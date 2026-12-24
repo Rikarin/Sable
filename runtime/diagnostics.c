@@ -59,27 +59,28 @@ static void json_text(Buffer *out, const char *bytes, size_t length) {
     buffer_add(out, "\"", 1);
 }
 
-// The next field of an event as EventSource writes it: up to the next
-// unit separator (U+001F), or the end.
+// The next field of an event as EventSource writes it: how many bytes it is
+// of, a ':' and the bytes, so that no text is taken for the end of one.
 static bool event_field(const char **at, const char *end, const char **field, size_t *length) {
-    if (*at > end) {
+    size_t count = 0;
+    const char *from = *at;
+    while (from < end && *from >= '0' && *from <= '9') {
+        count = count * 10 + (size_t)(*from++ - '0');
+    }
+
+    if (from == *at || from == end || *from != ':' || count > (size_t)(end - from - 1)) {
         return false;
     }
 
-    const char *stop = memchr(*at, 0x1f, (size_t)(end - *at));
-    if (stop == NULL) {
-        stop = end;
-    }
-
-    *field = *at;
-    *length = (size_t)(stop - *at);
-    *at = stop + 1;
+    *field = from + 1;
+    *length = count;
+    *at = from + 1 + count;
     return true;
 }
 
 // An event: its source, its name and its attributes, each a key and a
 // value whose first letter says its kind ('s' text, 'i' an integer, 'f' a
-// number, 'b' true or false), all separated by U+001F. Kept as an instant
+// number, 'b' true or false), each a field (event_field). Kept as an instant
 // event of the thread that wrote it, in microseconds of the monotonic clock.
 void sable_diagnostics_event(const SableString *fields) {
     if (!__atomic_load_n(&events_on, __ATOMIC_ACQUIRE)) {

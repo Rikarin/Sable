@@ -74,3 +74,50 @@ fn main() async throws {
     print(written.hasPrefix("{\"displayTimeUnit\":\"ms\",\"traceEvents\":[") && written.hasSuffix("]}"))
     print(try File.read("stacks.json").hasPrefix("{\"$schema\":\"https://www.speedscope.app/"))
 }
+
+//=== an-events-text-may-hold-any-character
+//@ run: run
+//@ env: SABLE_DIAG_TOOL={sable}
+//@ timeout: 600
+// #1871: U+001F once separated an event's fields. The traced program (this
+// one again) writes its event over and over until its input ends, which is
+// after the trace: one is written during it.
+module P
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+@main
+fn main() async throws {
+    if Environment.arguments() == ["traced"] {
+        print("listening")
+        Console.flush()
+        let stop = Atomic<Bool>(false)
+        let reader = Thread.spawn {
+            while Console.readLine() != none {}
+            stop.store(true)
+        }
+
+        while !stop.load() {
+            EventSource("Tests").write("na\u{1f}me", [KeyValue("k\u{1f}ey", "val\u{1f}ue"), KeyValue("count", 3), KeyValue("ü:", "2:é"), KeyValue("empty", "")])
+            Runtime.sleep(nanoseconds: 1_000_000)
+        }
+
+        reader.join()
+        return
+    }
+
+    let traced = try Command("\(Environment.executablePath!)").argument("traced").environment("SABLE_DIAGNOSTICS", "1").stdin(.Piped).stdout(.Piped).spawn()
+    var said = traced.stdout!.lines().makeAsyncIterator()
+    print(try await said.next()!)
+
+    let tool = Environment.variable("SABLE_DIAG_TOOL")!
+    print(try await Command(tool).arguments(["diag", "trace", "\(traced.id)", "--duration", "0.2", "-o", "trace.json"]).output().succeeded)
+    traced.stdin!.close()
+    print(try await traced.wait().success)
+    let written = try File.read("trace.json")
+    let rest = written[written.firstIndex(of: "\"cat\":\"Tests\"")!...]
+    print(rest[..<rest.firstIndex(of: "}}")!])
+}

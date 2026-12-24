@@ -969,7 +969,10 @@ Q` makes them. The registry finds only the
 tables a program makes, so a call that opens a Type makes, for every type
 of the program that conforms to `T`'s protocols, its table with its generic
 entries, its boxer when the result is erased, and its describer when the
-callee writes a value out; an instance of a generic type made at run time
+callee writes a value out (a value of a type made at run time, a struct, a
+class, a union, an array or a tuple, the runtime writes itself, as where its
+type is known, from its fields' names and their types' describers); an
+instance of a generic type made at run time
 has its declaration's **template** tables (compiler/src/SIL/SilGenTemplates.sb),
 one per conformance for every instance, registered by the generic type's name
 as the image starts (`sable_register_template`): each entry reads the type arguments from `Self`'s metadata

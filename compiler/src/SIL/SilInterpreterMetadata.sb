@@ -575,25 +575,73 @@ extension SilInterpreter {
             return try call(describe, arguments, depth + 1)
         }
 
+        // 'A | B': the value it holds, as its description is.
+        if TypeMetadata.isStructuralUnion(silType), let unionType = silType as? EnumType, let held = value as? EnumValue {
+            return try describedOpaque(held.payload, metadataOf(unionType.cases[held.caseIndex].payload!), debug: debug, depth)
+        }
+
         // A struct as Reflect.describe writes one: 'Box<Int>(item: 1)'.
+        let name = SilInterpreter.withoutModules(type.described.name)
         if let structType = silType as? StructType, let fields = value as? AnyValue[], fields.count == structType.fields.count {
-            let joined = TextBuilder()
-            joined.append(SilInterpreter.withoutModules(type.described.name))
-            joined.append("(")
-            for i in 0..<fields.count {
-                joined.append(i == 0 ? "" : ", ")
-                joined.append(structType.fields[i].name)
-                joined.append(": ")
-                let described = try describedOpaque(fields[i], metadataOf(structType.fields[i].type), debug: true, depth)
-                joined.append((try text(described)).value)
-                try release(.string, described, depth)
+            return try fieldsDescribed(name, structType.fields.map({ $0.name }), fields, structType.fields.map({ $0.type }), depth)
+        }
+
+        // An object of a generic class, as one (#1862): '...' for its fields
+        // where a description writes each object once.
+        if let classType = silType as? ClassType, !classType.typeArguments.isEmpty, let object = value as? HeapObject, object.fields.count == classType.fields.count {
+            if describingOnce > 0 && !describedOnce.insert(object) {
+                return allocate(HeapString(name + "(...)"))
             }
 
-            joined.append(")")
-            return allocate(HeapString(joined.build()))
+            return try fieldsDescribed(name, classType.fields.map({ $0.name }), object.fields, classType.fields.map({ $0.type }), depth)
+        }
+
+        // A union's value: 'Tree<Int>.Node(1)'.
+        if let unionType = silType as? EnumType, let held = value as? EnumValue, type.described.kind == .Union || type.described.kind == .Enum {
+            let chosen = unionType.cases[held.caseIndex]
+            guard var payloadType = chosen.payload else {
+                return allocate(HeapString("\(name).\(chosen.name)"))
+            }
+
+            // One that would hold the union itself is in a box.
+            var payload = held.payload
+            if let box = payloadType as? ClassType, box.name.hasPrefix(ClassType.boxPrefix), let object = payload as? HeapObject {
+                payloadType = box.fields[0].type
+                payload = object.fields[0]
+            }
+
+            let labels = unionType.payloadLabels[chosen.name]
+            let tuple = payloadType as? TupleType
+            if let elements = tuple?.elements, let parts = payload as? AnyValue[], (labels?.count ?? elements.count) > 1 {
+                return try fieldsDescribed("\(name).\(chosen.name)", labels ?? elements.map({ _ in "0" }), parts, elements, depth)
+            }
+
+            return try fieldsDescribed("\(name).\(chosen.name)", labels ?? ["0"], [payload], [payloadType], depth)
         }
 
         return none
+    }
+
+    /// 'Box<Int>(item: 1)': each part as Debug writes it, after its name,
+    /// where that is not its position.
+    fn fieldsDescribed(_ name: String, _ names: String[], _ parts: AnyValue[], _ types: SilType[], _ depth: Int) throws(SilTrap) -> AnyValue {
+        let joined = TextBuilder()
+        joined.append(name)
+        joined.append("(")
+        for i in 0..<parts.count {
+            joined.append(i == 0 ? "" : ", ")
+            if !SilGen.isPosition(names[i]) {
+                joined.append(names[i])
+                joined.append(": ")
+            }
+
+            let described = try describedOpaque(parts[i], metadataOf(types[i]), debug: true, depth)
+            joined.append((try text(described)).value)
+            try release(.string, described, depth)
+        }
+
+        joined.append(")")
+        return allocate(HeapString(joined.build()))
     }
 
     /// A closure's type as written, its parts as the function running now

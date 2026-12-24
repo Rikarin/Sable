@@ -641,7 +641,9 @@ static SableString *described_by(const SableRegistry *registry, void *value, con
     SableString *text = describe != NULL ? describe(value, type) : described_as_made(value, type, debug);
     function_done(entered);
     if (text == NULL) {
-        sable_trap("a value with no description");
+        char message[512];
+        snprintf(message, sizeof message, "a '%s' with no description", type_name_of(type) == NULL ? "?" : type_name_of(type));
+        trap_here(message);
     }
 
     return text;
@@ -1669,12 +1671,27 @@ static const char *name_of(const SableTypeMetadata *type) {
     return type == NULL || type_name_of(type) == NULL ? "" : type_name_of(type);
 }
 
+// Whether a label is a field's position, '0', which has none.
+static bool is_position(const char *label) {
+    return *label >= '0' && *label <= '9';
+}
+
 // What a case's payload is, its labels written: '(width: Int, height: M.Label)'
-// for 'width, height' and what they label: a tuple of them, or the one.
+// for 'width, height' and what they label: a tuple of them, or the one. None
+// where a field has no label.
 static char *labelled_name(const char *labels, const SableTypeMetadata *payload) {
     int64_t count = 1;
+    if (is_position(labels)) {
+        return NULL;
+    }
+
     for (const char *at = labels; *at != 0; at++) {
-        count += *at == ',';
+        if (*at == ',') {
+            count++;
+            if (is_position(at + 2)) {
+                return NULL;
+            }
+        }
     }
 
     if (count > 1 && payload->argument_count != count) {
@@ -2233,7 +2250,8 @@ const SableTypeMetadata *sable_function_type(void **cache, const SableTypeMetada
 // its parts as Debug writes them, in brackets or parentheses; an optional
 // as what it holds, or 'none'; a type that is Debug, by its table's
 // 'debugDescription' — the first requirement, in a describer's convention —
-// where a plain description is not Formattable's. Each part is found by
+// where a plain description is not Formattable's; a struct, an object and a
+// union by its name and its fields (#1862). Each part is found by
 // its own describer, so the types it is made of are the compiler's to
 // register (SilGen.partDescribers). Null for any other.
 
@@ -2282,13 +2300,12 @@ static SableString *parts_described(void *first, const SableTypeMetadata *const 
     return joined;
 }
 
-// A struct as Reflect.describe writes one: its name as source writes it,
-// without the modules ('Box<Box<Int>>'), and each field named and as Debug
-// writes it: 'Box<Int>(item: 1)'.
-static SableString *struct_described(void *value, const SableTypeMetadata *type) {
+// A type's name as source writes it, without the modules: 'Box<Box<Int>>',
+// for the caller to free.
+static char *bare_name(const SableTypeMetadata *type) {
     const char *name = name_of(type);
     size_t length = strlen(name);
-    char *bare = malloc(length + 2);
+    char *bare = malloc(length + 1);
     if (bare == NULL) {
         sable_trap("out of memory");
     }
@@ -2313,45 +2330,114 @@ static SableString *struct_described(void *value, const SableTypeMetadata *type)
         bare[written++] = c;
     }
 
-    bare[written++] = '(';
     bare[written] = 0;
+    return bare;
+}
 
-    int64_t count = type->field_count;
-    int64_t piece_count = 2 * count + 1;
-    SableString **pieces = calloc((size_t)piece_count, sizeof *pieces);
-    if (pieces == NULL) {
-        sable_trap("out of memory");
+// Texts written one after another; a value's description is one of its own.
+static void text_described(Buffer *text, void *value, const SableTypeMetadata *type) {
+    SableString *described = sable_opaque_debug_describe(value, type);
+    buffer_add(text, described->bytes, (size_t)described->length);
+    sable_release(&described->header);
+}
+
+static SableString *text_made(Buffer *text) {
+    SableString *made = make_string(text->bytes, (int64_t)text->length);
+    free(text->bytes);
+    return made;
+}
+
+static const SableField *class_fields(const SableTypeMetadata *type);
+
+// A struct or an object as Reflect.describe writes one: its name, and each
+// field named and as Debug writes it: 'Box<Int>(item: 1)'. 'first' is where
+// the fields' offsets are from.
+static SableString *fields_described(void *first, const SableTypeMetadata *type, const SableField *fields) {
+    Buffer text = { 0 };
+    char *bare = bare_name(type);
+    buffer_text(&text, bare);
+    buffer_text(&text, "(");
+    free(bare);
+    for (int64_t i = 0; i < type->field_count; i++) {
+        const SableField *field = &fields[i];
+        buffer_text(&text, i == 0 ? "" : ", ");
+        buffer_text(&text, field_name(field) == NULL ? "" : field_name(field));
+        buffer_text(&text, ": ");
+        text_described(&text, (char *)first + field->offset, field_type(field));
     }
 
-    pieces[0] = make_cstring(bare);
+    buffer_text(&text, ")");
+    return text_made(&text);
+}
+
+// An object of a class made at run time, which was written out already
+// where a description writes each once ('sable_describe_again').
+static SableString *object_described(void *object, const SableTypeMetadata *type, const SableField *fields) {
+    if (!sable_describe_again(object)) {
+        return fields_described(object, type, fields);
+    }
+
+    Buffer text = { 0 };
+    char *bare = bare_name(type);
+    buffer_text(&text, bare);
+    buffer_text(&text, "(...)");
     free(bare);
-    for (int64_t i = 0; i < count; i++) {
-        const SableField *field = &type_fields(type)[i];
-        const char *field_label = field_name(field) == NULL ? "" : field_name(field);
-        size_t label_length = strlen(field_label);
-        char *label = malloc(label_length + 5);
-        if (label == NULL) {
-            sable_trap("out of memory");
+    return text_made(&text);
+}
+
+// A union's or an enum's value: 'Tree<Int>.Leaf', 'Tree<Int>.Node(1)',
+// 'Shape<Int>.Rect(width: 2, height: 3)'. A case's fields are its payload,
+// or, of several, the elements of the tuple that is; its labels say which,
+// where any has one or the one field is a tuple itself, a field with none
+// by its position. A payload that would hold the union itself is in a box.
+static SableString *case_described(void *value, const SableTypeMetadata *type) {
+    int64_t tag = sable_enum_tag(value, type);
+    const SableAggregateInstance *instance = aggregate_of(type);
+    const SableTypeMetadata *payload = instance->parts[tag];
+    Buffer text = { 0 };
+    char *bare = bare_name(type);
+    buffer_text(&text, bare);
+    buffer_text(&text, ".");
+    buffer_text(&text, shape_part_name(instance->shape, tag));
+    free(bare);
+    if (payload == NULL) {
+        return text_made(&text);
+    }
+
+    char *held = sable_enum_payload(value, type);
+    if (payload->kind == SABLE_KIND_CLASS && strncmp(name_of(payload), "$box<", 5) == 0) {
+        const SableField *boxed = class_fields(payload);
+        if (boxed == NULL) {
+            free(text.bytes);
+            return NULL;
         }
 
-        snprintf(label, label_length + 5, "%s%s: ", i == 0 ? "" : ", ", field_label);
-        pieces[2 * i + 1] = make_cstring(label);
-        free(label);
-        pieces[2 * i + 2] = sable_opaque_debug_describe((char *)value + field->offset, field_type(field));
+        held = *(char **)held + boxed->offset;
+        payload = field_type(boxed);
     }
 
-    SableString *closing = make_cstring(")");
-    SableString *opened = sable_string_concat_many(piece_count, pieces);
-    SableString *both[2] = {opened, closing};
-    SableString *joined = sable_string_concat_many(2, both);
-    for (int64_t i = 0; i < piece_count; i++) {
-        sable_release(&pieces[i]->header);
+    const char *label = shape_part_labels(instance->shape, tag);
+    bool several = label != NULL ? strchr(label, ',') != NULL : payload->kind == SABLE_KIND_TUPLE && payload->field_count > 1;
+    int64_t count = several ? payload->field_count : 1;
+    buffer_text(&text, "(");
+    for (int64_t i = 0; i < count; i++) {
+        buffer_text(&text, i == 0 ? "" : ", ");
+        if (label != NULL) {
+            size_t length = strcspn(label, ",");
+            if (!is_position(label)) {
+                buffer_add(&text, label, length);
+                buffer_text(&text, ": ");
+            }
+
+            label += length + (label[length] == ',' ? 2 : 0);
+        }
+
+        const SableField *field = several ? &type_fields(payload)[i] : NULL;
+        text_described(&text, held + (several ? field->offset : 0), several ? field_type(field) : payload);
     }
 
-    sable_release(&opened->header);
-    sable_release(&closing->header);
-    free(pieces);
-    return joined;
+    buffer_text(&text, ")");
+    return text_made(&text);
 }
 
 static SableString *described_as_made(void *value, const SableTypeMetadata *type, bool debug) {
@@ -2431,8 +2517,24 @@ static SableString *described_as_made(void *value, const SableTypeMetadata *type
         return ((SableDescriber)table->requirements[0])(value, type);
     }
 
+    const SableField *fields = class_fields(type);
+    if (fields != NULL) {
+        return object_described(*(void **)value, type, fields);
+    }
+
+    // 'A | B': the value it holds, as its description is.
+    if ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
+        void *held = sable_union_case_payload(value, type);
+        const SableTypeMetadata *of = sable_union_case_metadata(value, type);
+        return debug ? sable_opaque_debug_describe(held, of) : sable_opaque_describe(held, of);
+    }
+
     if (is_made_aggregate(type) && type->kind == SABLE_KIND_STRUCT) {
-        return struct_described(value, type);
+        return fields_described(value, type, type_fields(type));
+    }
+
+    if (is_made_aggregate(type) && (type->kind == SABLE_KIND_UNION || type->kind == SABLE_KIND_ENUM)) {
+        return case_described(value, type);
     }
 
     return NULL;
@@ -2479,16 +2581,29 @@ void sable_register_generic_deinit(const char *name, void (*deinit)(void *object
     registry_add(&generic_deinits, &(SableDeinitRecord){ .name = name, .deinit = deinit });
 }
 
+// Its fields with their types, which an image's own record does not say
+// (SABLE_TYPE_FIELD_TYPES): of the parts it was first asked for with, for a
+// description of an object of it (#1862).
+typedef struct SableClassFields {
+    const SableField *fields; // null: not asked for yet
+} SableClassFields;
+
 typedef struct SableClassRecord {
     int64_t image;
     const SableAggregateShape *shape;
     const SableTypeMetadata *type;
+    SableClassFields *described; // of its own: a record is copied as the registry grows
 } SableClassRecord;
 
 static SableRegistry registered_classes = { NULL, sizeof(SableClassRecord) };
 
 void sable_register_generic_class(const SableAggregateShape *shape, const SableTypeMetadata *type) {
-    registry_add(&registered_classes, &(SableClassRecord){ .shape = shape, .type = type });
+    SableClassFields *described = calloc(1, sizeof *described);
+    if (described == NULL) {
+        sable_trap("out of memory");
+    }
+
+    registry_add(&registered_classes, &(SableClassRecord){ .shape = shape, .type = type, .described = described });
 }
 
 static bool same_shape(const SableAggregateShape *a, const SableAggregateShape *b) {
@@ -2537,16 +2652,68 @@ static void class_visit(void *object) {
     }
 }
 
+// An object's fields laid out one after another, after its header: its type,
+// its strong count, its weak count and flags. What it ends at is 'end'.
+static SableField *class_layout(const SableAggregateShape *shape, const SableTypeMetadata *const *parts, int64_t *end, int64_t *align) {
+    SableField *fields = calloc((size_t)(shape->part_count > 0 ? shape->part_count : 1), sizeof *fields);
+    if (fields == NULL) {
+        sable_trap("out of memory");
+    }
+
+    *end = (int64_t)(sizeof(void *) + 2 * sizeof(uint32_t));
+    *align = (int64_t)sizeof(void *);
+    for (int64_t i = 0; i < shape->part_count; i++) {
+        const SableTypeMetadata *part = parts[i];
+        int64_t part_align = part->alignment < 1 ? 1 : part->alignment;
+        int64_t at = round_up(*end, part_align);
+        sable_set_ref(&fields[i].name, shape_part_name(shape, i));
+        sable_set_ref(&fields[i].type_name, name_of(part));
+        fields[i].offset = at;
+        fields[i].kind = (part->flags & SABLE_TYPE_TRIVIAL) != 0 ? SABLE_FIELD_DATA
+                         : part->kind == SABLE_KIND_CLASS ? SABLE_FIELD_STRONG
+                         : SABLE_FIELD_AGGREGATE;
+        sable_set_ref(&fields[i].type, part);
+        *end = at + part->size;
+        *align = part_align > *align ? part_align : *align;
+    }
+
+    return fields;
+}
+
+// The fields of an object of a generic class with their types: of one made
+// here, or of an image's asked for here; null where they are not known. On a
+// thread that is in the registries (registry_enter).
+static const SableField *class_fields(const SableTypeMetadata *type) {
+    if (type->kind != SABLE_KIND_CLASS || type->argument_count <= 0) {
+        return NULL;
+    }
+
+    if (type_object(type) != NULL && type_object(type)->destroy == class_destroy) {
+        return type_fields(type);
+    }
+
+    int64_t count;
+    const SableClassRecord *registered = registry_read(&registered_classes, &count);
+    for (int64_t i = 0; i < count; i++) {
+        if (registered[i].type == type) {
+            return __atomic_load_n(&registered[i].described->fields, __ATOMIC_ACQUIRE);
+        }
+    }
+
+    return NULL;
+}
+
 static SableClassInstance *class_make(const SableAggregateShape *shape, const SableTypeMetadata *const *parts, const SableTypeMetadata *superclass) {
     int64_t field_count = shape->part_count, count = field_count + shape->argument_count;
     SableClassInstance *made = calloc(1, sizeof *made + (size_t)shape->vtable_count * sizeof(void *));
     const SableTypeMetadata **kept = calloc((size_t)(count > 0 ? count : 1), sizeof *kept);
-    SableField *fields = calloc((size_t)(field_count > 0 ? field_count : 1), sizeof *fields);
-    if (made == NULL || kept == NULL || fields == NULL) {
+    if (made == NULL || kept == NULL) {
         sable_trap("out of memory");
     }
 
     memcpy(kept, parts, (size_t)count * sizeof *kept);
+    int64_t end, align;
+    SableField *fields = class_layout(shape, kept, &end, &align);
     made->shape = shape;
     made->parts = kept;
     made->fields = fields;
@@ -2560,23 +2727,6 @@ static SableClassInstance *class_make(const SableAggregateShape *shape, const Sa
         if (strcmp(deinits[i].name, shape_name(shape)) == 0) {
             made->deinit = deinits[i].deinit;
         }
-    }
-
-    // The header — its type, its strong count, its weak count and flags — then the fields.
-    int64_t end = (int64_t)(sizeof(void *) + 2 * sizeof(uint32_t)), align = (int64_t)sizeof(void *);
-    for (int64_t i = 0; i < field_count; i++) {
-        const SableTypeMetadata *part = kept[i];
-        int64_t part_align = part->alignment < 1 ? 1 : part->alignment;
-        int64_t at = round_up(end, part_align);
-        sable_set_ref(&fields[i].name, shape_part_name(shape, i));
-        sable_set_ref(&fields[i].type_name, name_of(part));
-        fields[i].offset = at;
-        fields[i].kind = (part->flags & SABLE_TYPE_TRIVIAL) != 0 ? SABLE_FIELD_DATA
-                         : part->kind == SABLE_KIND_CLASS ? SABLE_FIELD_STRONG
-                         : SABLE_FIELD_AGGREGATE;
-        sable_set_ref(&fields[i].type, part);
-        end = at + part->size;
-        align = part_align > align ? part_align : align;
     }
 
     SableTypeMetadata *type = &made->type;
@@ -2650,6 +2800,10 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
         if (same_shape(registered[i].shape, shape) && class_arguments_are(registered[i].type, shape->argument_count, arguments, false)
             && (registered[i].shape == shape || !image_leaves(registered[i].image))) {
             found = registered[i].type;
+            if (registered[i].described->fields == NULL) {
+                int64_t end, align;
+                __atomic_store_n(&registered[i].described->fields, class_layout(shape, parts, &end, &align), __ATOMIC_RELEASE);
+            }
         }
     }
 
@@ -2800,6 +2954,28 @@ static bool forget_made_types(int64_t image) {
     return any;
 }
 
+// The fields kept of other images' classes whose types are the image's own
+// copies, or made of them: asked for again, they are kept anew.
+static void forget_class_fields(int64_t image) {
+    int64_t count;
+    const SableClassRecord *registered = registry_read(&registered_classes, &count);
+    spin_lock(&class_lock);
+    for (int64_t i = 0; i < count; i++) {
+        const SableField *fields = registered[i].described->fields;
+        bool gone = false;
+        for (int64_t j = 0; fields != NULL && j < registered[i].shape->part_count && !gone; j++) {
+            const SableTypeMetadata *part = field_type(&fields[j]);
+            gone = image_owns(image, field_name(&fields[j])) || parts_owned(image, &part, 1);
+        }
+
+        if (gone) {
+            __atomic_store_n(&registered[i].described->fields, NULL, __ATOMIC_RELEASE);
+        }
+    }
+
+    spin_unlock(&class_lock);
+}
+
 static void forget_image_metadata(int64_t image) {
     registry_forget(&describers, image);
     registry_forget(&debug_describers, image);
@@ -2810,12 +2986,15 @@ static void forget_image_metadata(int64_t image) {
     registry_forget(&casters, image);
     registry_forget(&generic_deinits, image);
     registry_forget(&registered_classes, image);
+    forget_class_fields(image);
 }
 
 static void forget_image_types(int64_t image) {
     // Until what is made of the last forgotten is: a list is its latest first.
     while (forget_made_types(image)) {
     }
+
+    forget_class_fields(image);
 
     for (SableWitnessCacheEntry *at = __atomic_load_n(&witness_cache_entries, __ATOMIC_ACQUIRE); at != NULL; at = at->made_before) {
         if (image_owns(image, at->type) || image_owns(image, at->table)) {

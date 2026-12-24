@@ -333,7 +333,13 @@ int32_t sable_fd_duplicate(int32_t fd) {
 
 #ifdef _WIN32
 bool sable_handle_close(void *handle) {
-    return CloseHandle(handle) != 0;
+    FileError *error = file_error_cleared();
+    if (!CloseHandle(handle)) {
+        file_failed(error);
+        return false;
+    }
+
+    return true;
 }
 
 void *sable_handle_duplicate(void *handle) {

@@ -388,7 +388,9 @@ such a build does with it is limited as follows:
 
 The move is no copy and no retain, and is made only where the call may reach the
 place: one that calls nothing unknown, runs no unknown `deinit` and writes no
-such field has its place lent as it is, at no cost.
+such field has its place lent as it is, at no cost. What the callee does with a
+closure it is given is what that closure's own code does, so an `assert` in it,
+whose condition and message are closures, reaches no more than they do.
 
 ---
 

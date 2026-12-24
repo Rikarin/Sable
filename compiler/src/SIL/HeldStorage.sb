@@ -566,23 +566,60 @@ struct HeldStorage {
     }
 }
 
-/// What a function may write that other code can name: the fields of objects
-/// and the globals it stores to, takes from or hands a builtin, with those
-/// of all it calls. What it writes through an address it was given is its
-/// caller's to answer for.
+/// What code may write that other code can name: the fields of objects and
+/// the globals it stores to, takes from or hands a builtin, what it calls,
+/// and what it does with the closures it is given.
+struct PlaceEffects {
+    /// Whether it may do what is not said here: call code that is not known,
+    /// or run a deinit.
+    var unknown: Bool = false
+
+    var fields: Set<ObjectField> = Set()
+    var calls: Set<String> = Set()
+
+    /// The code of the closures it makes and passes to what it calls, which
+    /// runs where something calls a closure it was given.
+    var closures: Set<String> = Set()
+
+    /// Whether it passes on a closure whose code is not known: neither made
+    /// there nor given to it.
+    var passesUnknown: Bool = false
+
+    /// Whether what a closure it passes holds may run a deinit when it goes.
+    var passesDeinit: Bool = false
+
+    /// Whether it calls a closure it was given, and whether it drops one.
+    var callsGiven: Bool = false
+    var dropsGiven: Bool = false
+
+    mutating fn add(_ other: PlaceEffects) {
+        unknown = unknown || other.unknown
+        fields.formUnion(other.fields)
+        calls.formUnion(other.calls)
+        closures.formUnion(other.closures)
+        passesUnknown = passesUnknown || other.passesUnknown
+        passesDeinit = passesDeinit || other.passesDeinit
+        callsGiven = callsGiven || other.callsGiven
+        dropsGiven = dropsGiven || other.dropsGiven
+    }
+}
+
+/// What functions may write (PlaceEffects), each with all it calls. What one
+/// writes through an address it was given is its caller's to answer for, and
+/// so is what a closure it was given does: 'assert(n > 0, "\(n)")' reaches no
+/// more than those two closures do.
 final class PlaceWrites {
     let silModule: SilModule
 
-    /// What each function writes itself, and what it calls; none for
-    /// anything: a deinit run, a call of what is not known.
-    var own: Dictionary<String, (fields: Set<ObjectField>, calls: Set<String>)?> = [:]
+    /// What each function does itself.
+    var own: Dictionary<String, PlaceEffects> = [:]
 
     /// Whether the place asked of is lent whole, and not an array for what
     /// is in it.
     var wholeLent: Bool = false
 
     /// The same with all it calls.
-    var whole: Dictionary<String, Set<ObjectField>?> = [:]
+    var whole: Dictionary<String, PlaceEffects> = [:]
 
     init(_ silModule: SilModule) {
         self.silModule = silModule
@@ -592,22 +629,35 @@ final class PlaceWrites {
     /// put another in that place, or change it there; with 'whole', where
     /// the place itself is lent.
     fn may(_ instruction: SilInstruction, reach place: SilValue, whole: Bool = false) -> Bool {
-        var fields = Set<ObjectField>()
-        var calls = Set<String>()
         wholeLent = whole
-        if !add(instruction, lent: place, &fields, &calls) {
+        var effects = PlaceEffects()
+        add(instruction, lent: place, &effects)
+        // A closure this function was given is its caller's, which is not asked.
+        if effects.unknown || effects.callsGiven || effects.dropsGiven {
             return true
         }
 
-        for call in calls {
-            guard let written = everything(call) else {
+        var asked = Set<String>()
+        var pending = effects.calls.toArray()
+        while !pending.isEmpty {
+            while let call = pending.popLast() {
+                if asked.insert(call) {
+                    effects.add(everything(call))
+                }
+            }
+
+            if effects.unknown || effects.passesUnknown && (effects.callsGiven || effects.dropsGiven) || effects.passesDeinit && effects.dropsGiven {
                 return true
             }
 
-            fields.formUnion(written)
+            if effects.callsGiven {
+                for code in effects.closures where !asked.contains(code) {
+                    pending.append(code)
+                }
+            }
         }
 
-        if fields.isEmpty {
+        if effects.fields.isEmpty {
             return false
         }
 
@@ -616,26 +666,22 @@ final class PlaceWrites {
             return true
         }
 
-        return fields.contains(field)
+        return effects.fields.contains(field)
     }
 
-    /// The fields and globals a function and all it calls write; none for anything.
-    fn everything(_ name: String) -> Set<ObjectField>? {
+    /// What a function and all it calls may do.
+    fn everything(_ name: String) -> PlaceEffects {
         if let known = whole[name] {
             return known
         }
 
-        var fields = Set<ObjectField>()
+        var effects = PlaceEffects()
         var seen = Set<String>()
         seen.insert(name)
         var pending = [name]
-        while !pending.isEmpty {
-            guard let written = ownOf(pending.removeLast()) else {
-                whole[name] = .Some(none)
-                return none
-            }
-
-            fields.formUnion(written.fields)
+        while !effects.unknown, let next = pending.popLast() {
+            let written = ownOf(next)
+            effects.add(written)
             for call in written.calls {
                 if seen.insert(call) {
                     pending.append(call)
@@ -643,11 +689,13 @@ final class PlaceWrites {
             }
         }
 
-        whole[name] = fields
-        return fields
+        // What it calls is in it.
+        effects.calls = Set()
+        whole[name] = effects
+        return effects
     }
 
-    fn ownOf(_ name: String) -> (fields: Set<ObjectField>, calls: Set<String>)? {
+    fn ownOf(_ name: String) -> PlaceEffects {
         if let known = own[name] {
             return known
         }
@@ -657,101 +705,164 @@ final class PlaceWrites {
         return found
     }
 
-    fn written(by name: String) -> (fields: Set<ObjectField>, calls: Set<String>)? {
+    fn written(by name: String) -> PlaceEffects {
+        var effects = PlaceEffects()
         guard let function = silModule.find(name), !function.blocks.isEmpty else {
-            return none
+            effects.unknown = true
+            return effects
         }
 
-        var fields = Set<ObjectField>()
-        var calls = Set<String>()
         for block in function.blocks {
             for instruction in block.instructions {
-                if !add(instruction, lent: none, &fields, &calls) {
-                    return none
+                add(instruction, lent: none, &effects)
+                if effects.unknown {
+                    return effects
                 }
             }
         }
 
-        return (fields: fields, calls: calls)
+        return effects
     }
 
-    /// Adds what an instruction writes and calls; false where that is not
-    /// known. What it writes in the elements of the array at 'lent' is the
-    /// use the array is lent for.
-    fn add(_ instruction: SilInstruction, lent: SilValue?, _ fields: inout Set<ObjectField>, _ calls: inout Set<String>) -> Bool {
+    /// Where a closure comes from: what makes it, or the function's own
+    /// parameter; none where that is not known.
+    static fn closure(_ value: SilValue) -> SilValue? {
+        var at = value
+        while let copy = at as? CopyValueInst {
+            at = copy.value
+        }
+
+        if let argument = at as? SilArgument {
+            return argument.block === argument.block.function.entry ? argument : none
+        }
+
+        return at is PartialApplyInst ? at : none
+    }
+
+    /// Notes that a value goes: a closure's, made here or given, or any other's.
+    fn drop(_ value: SilValue, _ effects: inout PlaceEffects) {
+        if !silModule.mayRunDeinit(value.type) {
+            return
+        }
+
+        guard value.type is ThickFunctionType, let from = PlaceWrites.closure(value) else {
+            effects.unknown = true
+            return
+        }
+
+        if let made = from as? PartialApplyInst {
+            effects.unknown = effects.unknown || (made.context.map({ silModule.mayRunDeinit($0.type) }) ?? false)
+        } else {
+            effects.dropsGiven = true
+        }
+    }
+
+    /// Adds what an instruction does. What it writes in the elements of the
+    /// array at 'lent' is the use the array is lent for.
+    fn add(_ instruction: SilInstruction, lent: SilValue?, _ effects: inout PlaceEffects) {
         if let load = instruction as? LoadInst {
-            return load.kind != .Take || write(load.address, lent, &fields)
-        }
-
-        if let store = instruction as? StoreInst {
-            return !(store.kind == .Assign && silModule.mayRunDeinit(store.value.type)) && write(store.address, lent, &fields)
-        }
-
-        if let destroy = instruction as? DestroyValueInst {
-            return !silModule.mayRunDeinit(destroy.value.type)
-        }
-
-        if let destroy = instruction as? DestroyAddrInst {
-            return !silModule.mayRunDeinit((destroy.address.type as! AddressType).pointee)
-        }
-
-        if let builtin = instruction as? BuiltinInst {
-            if SharedStorage.isMarker(builtin.name) {
-                return true
+            if load.kind == .Take {
+                write(load.address, lent, &effects)
+            }
+        } else if let store = instruction as? StoreInst {
+            if store.kind == .Assign && silModule.mayRunDeinit(store.value.type) {
+                effects.unknown = true
             }
 
-            if SilBuiltins.runsWork(builtin.name) || SilVerifier.consumed(builtin).contains(where: { silModule.mayRunDeinit(builtin.operands[$0].type) }) {
-                return false
+            write(store.address, lent, &effects)
+        } else if let destroy = instruction as? DestroyValueInst {
+            drop(destroy.value, &effects)
+        } else if let destroy = instruction as? DestroyAddrInst {
+            if silModule.mayRunDeinit((destroy.address.type as! AddressType).pointee) {
+                effects.unknown = true
+            }
+        } else if let builtin = instruction as? BuiltinInst {
+            if SharedStorage.isMarker(builtin.name) {
+                return
+            }
+
+            if SilBuiltins.runsWork(builtin.name) {
+                effects.unknown = true
+            }
+
+            for at in SilVerifier.consumed(builtin) {
+                drop(builtin.operands[at], &effects)
             }
 
             for operand in builtin.operands where operand.type is AddressType {
-                if !write(operand, lent, &fields) {
-                    return false
-                }
+                write(operand, lent, &effects)
             }
-
-            return true
-        }
-
-        var callee: SilValue? = none
-        if let apply = instruction as? ApplyInst {
-            callee = apply.callee
+        } else if let apply = instruction as? ApplyInst {
+            call(apply.callee, instruction, lent, &effects)
         } else if let tryApply = instruction as? TryApplyInst {
-            callee = tryApply.callee
-        } else {
-            return true
+            call(tryApply.callee, instruction, lent, &effects)
         }
-
-        guard let called = callee as? FunctionRefInst else {
-            return false
-        }
-
-        // What moves addresses writes only those.
-        if LentAddresses.isMade(called.function) {
-            return true
-        }
-
-        // A place it is given it may write.
-        for operand in instruction.operands where operand.type is AddressType {
-            if !write(operand, lent, &fields) {
-                return false
-            }
-        }
-
-        calls.insert(called.function)
-        return true
     }
 
-    fn write(_ address: SilValue, _ lent: SilValue?, _ fields: inout Set<ObjectField>) -> Bool {
+    fn call(_ callee: SilValue, _ instruction: SilInstruction, _ lent: SilValue?, _ effects: inout PlaceEffects) {
+        if let called = callee as? FunctionRefInst {
+            // What moves addresses writes only those.
+            if LentAddresses.isMade(called.function) {
+                return
+            }
+
+            effects.calls.insert(called.function)
+        } else if callee.type is ThickFunctionType, let from = PlaceWrites.closure(callee) {
+            if let made = (from as? PartialApplyInst)?.function as? FunctionRefInst {
+                effects.calls.insert(made.function)
+            } else if from is SilArgument {
+                effects.callsGiven = true
+            } else {
+                effects.unknown = true
+            }
+        } else {
+            effects.unknown = true
+        }
+
+        for (i, operand) in instruction.operands.enumerated() {
+            if operand.type is AddressType {
+                // A place it is given it may write.
+                write(operand, lent, &effects)
+            } else if i > 0 && operand.type is ThickFunctionType {
+                pass(operand, lent, &effects)
+            }
+        }
+    }
+
+    /// Notes a closure given to a call. One the function asked about was itself
+    /// given is not known; any other's is its caller's to note.
+    fn pass(_ value: SilValue, _ lent: SilValue?, _ effects: inout PlaceEffects) {
+        guard let from = PlaceWrites.closure(value) else {
+            effects.passesUnknown = true
+            return
+        }
+
+        guard let made = from as? PartialApplyInst else {
+            effects.passesUnknown = effects.passesUnknown || lent != none
+            return
+        }
+
+        if let code = made.function as? FunctionRefInst {
+            effects.closures.insert(code.function)
+        } else {
+            effects.passesUnknown = true
+        }
+
+        if let context = made.context, silModule.mayRunDeinit(context.type) {
+            effects.passesDeinit = true
+        }
+    }
+
+    fn write(_ address: SilValue, _ lent: SilValue?, _ effects: inout PlaceEffects) {
         if let place = lent, let from = HeldStorage.lender(address), from === place {
-            return true
+            return
         }
 
         if let place = lent, wholeLent {
             var at = address
             while true {
                 if at === place {
-                    return true
+                    return
                 }
 
                 guard let around = HeldStorage.around(at) else {
@@ -764,10 +875,10 @@ final class PlaceWrites {
 
         let (known, field) = PlaceWrites.root(address)
         if let written = field {
-            fields.insert(written)
+            effects.fields.insert(written)
+        } else if !known {
+            effects.unknown = true
         }
-
-        return known
     }
 
     /// The object's field, or the global, an address is in; known and none

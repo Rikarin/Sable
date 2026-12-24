@@ -458,7 +458,7 @@ extension FunctionLowering {
     /// Whether a SIMD builtin, which is checked where it is used, gives what
     /// its declaration says — reported where not. Every other builtin was
     /// checked where it was declared.
-    fn agrees(_ name: String, _ signature: SilBuiltins.Signature?, _ declared: SilType?, _ at: BoundNode) -> Bool {
+    fn agrees(_ name: String, _ operands: SilType[], _ signature: SilBuiltins.Signature?, _ declared: SilType?, _ at: BoundNode) -> Bool {
         if !SimdBuiltins.isSimd(name) {
             return true
         }
@@ -474,6 +474,31 @@ extension FunctionLowering {
         }
 
         failed = true
+        // The declaration is right, and the lanes it is called with are not:
+        // said of the program's own call, which a function of the library's
+        // may have made it from ('zip').
+        if let wrong = SimdBuiltins.laneProblem(name, operands, declared) {
+            var place = at.syntax
+            var other: SourceFile? = none
+            if let tree = generator.compilation.treeOf(place), SilGen.isStandardLibrary(tree), let used = generator.usedByProgram() {
+                place = used.at
+                other = used.tree
+            }
+
+            let bag = generator.diagnosticBag
+            if generator.reportedBefore("\(generator.compilation.treeOf(place)?.path ?? ""):\(place.span.start):\(place.span.length):lanes") {
+                return false
+            }
+
+            let before = bag.items.count
+            generator.addAnchored(.error(.ERR_LaneCountMismatch, place.span, wrong), place)
+            if let tree = other, bag.items.count > before && generator.files[before] == none {
+                generator.files[before] = tree
+            }
+
+            return false
+        }
+
         if let found = signature {
             generator.report(.ERR_BuiltinSignatureMismatch, at.syntax.span, "the SIMD builtin '\(name)' gives \(found.result.description) here, where its declaration says \(declared?.description ?? "")")
         } else {
@@ -666,7 +691,7 @@ extension FunctionLowering {
         }
 
         let resolved = fixed ?? SilBuiltins.resolve(name, operandTypes, simd ? declared : none)
-        guard agrees(name, resolved, declared, at), let signature = resolved else {
+        guard agrees(name, operandTypes, resolved, declared, at), let signature = resolved else {
             failQuietly(at.syntax, "the builtin '\(name)' on what it is given here")
             endAll(views)
             endAll(borrowed)
@@ -757,7 +782,7 @@ extension FunctionLowering {
         }
 
         let resolved = SilBuiltins.resolve(name, valueTypes, SimdBuiltins.isSimd(name) ? declared : none)
-        guard agrees(name, resolved, declared, at), let signature = resolved else {
+        guard agrees(name, valueTypes, resolved, declared, at), let signature = resolved else {
             failQuietly(at.syntax, "the builtin '\(name)' on what it is given here")
             endAll(held)
             endAll(viewing)

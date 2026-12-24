@@ -15,12 +15,10 @@ import Sable.Concurrency
 import Sable.Math
 import Sable.Text
 
-/// Writes a SIL module as LLVM IR text (docs/04 §2.3).
+/// Writes a SIL module as LLVM IR (docs/04 §2.3).
 ///
-/// The plan's backend emits object files through LLVM's C API; text is
-/// where it starts, because it needs nothing but a 'clang' to turn into a
-/// binary and it is what '--emit=llvm-ir' shows anyway. Moving to LLVMSharp
-/// later changes how the module is built, not what is in it.
+/// The module is built through LLVM's C API, in process ('LlvmBuilder',
+/// 'LlvmModule'; docs/05 §5.8); '--emit llvm-ir' prints it.
 ///
 /// The mapping: 'Int' is 'i64', 'Bool' 'i1', 'F64' 'double', 'Char' 'i32';
 /// a string, an object and an array are each a 'ptr' to a counted object
@@ -580,6 +578,25 @@ extension LlvmEmitter {
         return names
     }
 
+    /// Where 'check' is, what traps for a count already zero (an object
+    /// whose deinit has run), the count read as 'strong', then goes on.
+    static fn dead(_ body: LlvmBuilder, _ check: Bool, _ object: LlvmValue, _ strong: LlvmValue, _ operation: Int, _ stem: String) {
+        if !check {
+            return
+        }
+
+        let isDead = body.compare(.Equal, strong, body.integer(.i32, 0), as: .Given(stem == "" ? "dead" : stem + "Dead"))
+        let deinited = body.block(named: stem == "" ? "deinited" : stem + "Deinited")
+        let plain = body.block(named: stem == "" ? "plain" : stem + "Live")
+        body.branch(if: isDead, deinited, plain, facts: [.Weights(1, 1000)])
+        body.start(deinited)
+        body.call("sable_arc_dead", .void, [object, body.integer(.i32, operation)])
+        body.unreachable()
+        body.start(plain)
+    }
+
+    /// The counting functions, and what they use of the runtime's.
+    ///
     /// Retain and release, inline: the runtime's 'sable_retain' and
     /// 'sable_release', which only a link-time optimised build could
     /// otherwise inline — a call for every count, on Linux and Windows
@@ -599,25 +616,6 @@ extension LlvmEmitter {
     ///
     /// Type-based alias information (docs/04 §3.8) is made with them, which
     /// every module has as it is first used (LlvmNative.storageTag).
-
-    /// Where 'check' is, what traps for a count already zero (an object
-    /// whose deinit has run), the count read as 'strong', then goes on.
-    static fn dead(_ body: LlvmBuilder, _ check: Bool, _ object: LlvmValue, _ strong: LlvmValue, _ operation: Int, _ stem: String) {
-        if !check {
-            return
-        }
-
-        let isDead = body.compare(.Equal, strong, body.integer(.i32, 0), as: .Given(stem == "" ? "dead" : stem + "Dead"))
-        let deinited = body.block(named: stem == "" ? "deinited" : stem + "Deinited")
-        let plain = body.block(named: stem == "" ? "plain" : stem + "Live")
-        body.branch(if: isDead, deinited, plain, facts: [.Weights(1, 1000)])
-        body.start(deinited)
-        body.call("sable_arc_dead", .void, [object, body.integer(.i32, operation)])
-        body.unreachable()
-        body.start(plain)
-    }
-
-    /// The counting functions, and what they use of the runtime's.
     static fn buildCounting(_ llvm: LlvmModule, _ check: Bool) {
         let header = LlvmType.structure([.pointer, .i32, .i32])
         for name in ["sable_retains", "sable_releases"] {

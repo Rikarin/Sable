@@ -1836,7 +1836,7 @@ left, adds the key, or removes it.
 
 ```sable
 subscript(key: Key) -> Value? {
-    get { value(at: place(key)) }
+    get { return value(at: place(key)) }
     set { store(newValue, for: key) }
     modify {
         let found = place(key)

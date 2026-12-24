@@ -278,7 +278,13 @@ static void mutex_init(PlatformMutex *mutex) {
     mutex->held = 0;
 }
 
+// So one found held is held by whoever asks for it, further up its own calls,
+// and would never be let go of: what other systems wait for for ever.
 static void mutex_lock(PlatformMutex *mutex) {
+    if (mutex->held) {
+        sable_trap("a lock is taken that is held already: with one thread running every task, it would never be released");
+    }
+
     mutex->held = 1;
 }
 

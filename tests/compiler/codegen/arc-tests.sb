@@ -6344,3 +6344,214 @@ fn main() {
 
     print("\(wrong) wrong")
 }
+//=== a-binding-of-a-binding-outlives-the-variable-both-came-from
+// 'if let shape = current, case .Round(let circle) = shape': the first
+// binding holds the object without a retain, borrowed from 'current', and so
+// did the second, borrowed from the first, which keeps nothing alive: read
+// after 'current = none', it was another object (#1937).
+module Test
+
+final class Circle {
+    var name: String
+    init(_ n: String) { name = n }
+}
+final class Square { let side = 1 }
+union Shape { Round(Circle), Flat(Square) }
+
+@inline(never)
+fn show(_ k: Int) {
+    var current: Shape? = .Round(Circle("circle \(k)"))
+    if let shape = current, case .Round(let circle) = shape {
+        current = none
+        let other = Circle("other \(k)")
+        print("\(circle.name), \(other.name)")
+    }
+}
+
+@main
+fn main() {
+    show(1)
+}
+//=== a-binding-of-a-binding-outlives-the-variable-both-came-from-unoptimised
+//@ source: a-binding-of-a-binding-outlives-the-variable-both-came-from
+//@ run: run -O0
+//=== a-payload-of-a-borrowed-payload-outlives-the-variable-both-came-from
+// The same through an optional of an optional: its deinit ran too early.
+module Test
+
+final class Node {
+    let value: Int
+    var name: String
+    init(_ v: Int) { value = v; name = "node \(v)" }
+    deinit { print("deinit \(value)") }
+}
+@inline(never)
+fn use(_ n: Node) -> String => n.name
+@inline(never)
+fn make(_ k: Int) -> Node => Node(k)
+
+@inline(never)
+fn a(_ k: Int) {
+    var p: Node?? = make(k)
+    if let q = p {
+        if let n = q {
+            print(use(n))
+            p = none
+            print("a after")
+            let other = make(k + 100)
+            print(use(n))
+            print(use(other))
+        }
+    }
+}
+
+@main
+fn main() {
+    a(1)
+}
+//=== a-payload-of-a-borrowed-payload-outlives-the-variable-both-came-from-unoptimised
+//@ source: a-payload-of-a-borrowed-payload-outlives-the-variable-both-came-from
+//@ run: run -O0
+//=== what-is-borrowed-from-a-binding-that-owns-nothing-is-kept-by-the-variable
+// The ways a value goes from one binding to the next, the variable they
+// came from assigned before the last is read: a 'while let' that moves it
+// on, a 'match', a 'let' of one, a loop's element. In 'spans' the binding is
+// lent to the call whose other argument assigns the variable.
+module Test
+
+final class Node {
+    let value: Int
+    var name: String
+    var next: Node? = none
+    init(_ v: Int) { value = v; name = "node \(v)" }
+    deinit { print("deinit \(value)") }
+}
+@inline(never)
+fn use(_ n: Node) -> String => n.name
+@inline(never)
+fn use2(_ n: Node, _ k: Int) -> String => "\(n.name) \(k)"
+@inline(never)
+fn make(_ k: Int) -> Node => Node(k)
+
+@inline(never)
+fn outlives(_ k: Int) {
+    var p: Node? = make(k)
+    let y: Node
+    if let x = p { y = x } else { return }
+    p = none
+    print("outlives after")
+    let other = make(k + 100)
+    print(use(y))
+    print(use(other))
+}
+@inline(never)
+fn outlives2(_ k: Int) {
+    var p: Node? = make(k)
+    var y: Node? = none
+    if let x = p { 
+        let z = x
+        y = z }
+    p = none
+    print("outlives2 after")
+    let other = make(k + 100)
+    print(use(y!))
+    print(use(other))
+}
+@inline(never)
+fn spans(_ k: Int) {
+    var p: Node? = make(k)
+    if let n = p {
+        print(use2(n, if k > 0 { p = none; let o = make(k + 100); print(use(o)); 1 } else { 0 }))
+    }
+}
+@inline(never)
+fn spansLet(_ k: Int) {
+    var p: Node? = make(k)
+    if let n = p {
+        let m = n
+        print(use2(m, if k > 0 { p = none; let o = make(k + 100); print(use(o)); 1 } else { 0 }))
+    }
+}
+@inline(never)
+fn walks(_ k: Int) {
+    var p: Node?? = make(k)
+    (p!)!.next = make(k + 1)
+    while let q = p, let n = q {
+        p = if let m = n.next { .Some(m) } else { none }
+        print("moved")
+        let o = make(k + 100)
+        print(use(n))
+        print(use(o))
+    }
+}
+@inline(never)
+fn payload(_ k: Int) {
+    var p: Node?? = make(k)
+    if let q = p {
+        match q {
+            case .Some(let n) => {
+                p = none
+                print("gone")
+                let o = make(k + 100)
+                print(use(n))
+                print(use(o))
+            }
+            case .None => print("no")
+        }
+    }
+}
+@inline(never)
+fn lets(_ k: Int) {
+    var p: Node?? = make(k)
+    if let q = p {
+        let r = q
+        if let n = r {
+            let m = n
+            p = none
+            print("gone")
+            let o = make(k + 100)
+            print(use(m))
+            print(use(o))
+        }
+    }
+}
+@inline(never)
+fn loops(_ k: Int) {
+    var p: Node[]? = [make(k), make(k + 1)]
+    if let q = p {
+        for x in q {
+            let y = x
+            p = none
+            print("gone")
+            let o = make(k + 100)
+            print(use(y))
+            print(use(o))
+        }
+    }
+}
+@inline(never)
+fn chooses(_ k: Int) {
+    var p: Node? = make(k)
+    if let n = p {
+        let name = if k > 0 { p = none; n } else { n }
+        let o = make(k + 100)
+        print(use(name))
+        print(use(o))
+    }
+}
+
+@main
+fn main() {
+    outlives(1)
+    outlives2(2)
+    spans(3)
+    spansLet(4)
+    walks(5)
+    payload(7)
+    lets(8)
+    loops(9)
+    chooses(11)
+}
+//=== what-is-borrowed-from-a-binding-that-owns-nothing-is-kept-by-the-variable-unoptimised
+//@ source: what-is-borrowed-from-a-binding-that-owns-nothing-is-kept-by-the-variable
+//@ run: run -O0

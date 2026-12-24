@@ -231,3 +231,30 @@ fn aCollectorOnLoopbackIsSentEverySignal() async throws {
     expect(log.one(5).text(1) == "failed" && log.attributes(6) == ["order=s:9"])
     expect(exporter.exported == 3 && exporter.failed == 0)
 }
+
+fn records(_ count: Int) -> LogRecord[] => (0..<count).map { LogRecord(level: .Info, name: "l", message: "m\($0)", fields: []) }.toArray()
+
+// Three requests of two, two and one: the collector refuses one of the first
+// two, is down for the next, and calls the last wrong. What others give the
+// exporter meanwhile is not in the answer.
+@test
+fn sendSaysWhatCameOfItsRecords() async {
+    let fake = FakeHttpHandler()
+    var w = ProtoWriter()
+    w.beginLengthDelimited(1)
+    w.writeInt64(1, 1)
+    w.writeString(2, "too old")
+    w.endLengthDelimited()
+    fake.respond(.badRequest)
+    fake.respond(.ok, bytes: w.bytes)
+    fake.respond(.serviceUnavailable)
+    fake.respond(.badRequest)
+    let exporter = OtlpExporter(resource: resource, maxQueueSize: 1, maxLogBatchSize: 2, pipeline: fake, retry: { _, _, _ in .Stop }, clock: TestClock())
+    exporter.export([span("a")])
+    let sent = await exporter.send(records(5))
+    expect(sent.unsent == [2, 3] && sent.refused == 2 && sent.reason == "the collector rejected them", "\(sent)")
+    expect(exporter.exported == 1 && exporter.failed == 5 && exporter.dropped == 0)
+    let nothing = await exporter.send([])
+    expect(nothing.unsent.isEmpty && nothing.refused == 0 && nothing.reason == none)
+    await exporter.shutdown()
+}

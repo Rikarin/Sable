@@ -633,3 +633,71 @@ fn syslogToNobodyFails() async {
 
     expect(failed)
 }
+
+fn delivering(_ exporter: OtlpExporter, _ files: InMemoryFileSystem) -> LogPipeline {
+    var batching = LogBatching.size(10, every: .hours(1))
+    batching.retries = 0
+    return LoggerConfiguration().sleeping(on: TestClock()).writeTo(OtlpEventSink(exporter), batching: batching, durable: DurableLogBuffer("b", files: files)).create()
+}
+
+fn once(_ served: any HttpHandler, protocol exportProtocol: OtlpProtocol = .HttpProtobuf) -> OtlpExporter {
+    return OtlpExporter(exportProtocol: exportProtocol, pipeline: served, retry: { _, _, _ in .Stop }, clock: TestClock())
+}
+
+@test
+fn theBufferKeepsWhatACollectorThatIsDownWasSent() async throws {
+    let served = FakeHttpHandler()
+    served.respond(.serviceUnavailable)
+    served.respond(.ok, always: true)
+    let files = InMemoryFileSystem()
+    let exporter = once(served, protocol: .HttpJson)
+    let log = delivering(exporter, files)
+    log.info("Order {Id}", 7)
+    await log.flush()
+    let buffer = DurableLogBuffer("b", files: files)
+    expect(buffer.pending().count == 1 && log.deliveries[0].emitted == 0 && log.deliveries[0].failed == 0)
+    expect(exporter.failed == 1 && exporter.exported == 0)
+    // Back: what was kept goes first, once.
+    log.info("Order {Id}", 8)
+    await log.flush()
+    await log.close()
+    expect(served.requests.count == 3 && buffer.pending().isEmpty && log.deliveries[0].emitted == 2)
+    expect(try await served.requests[1].body!.text().contains("Order 7"))
+    expect(try await served.requests[2].body!.text().contains("Order 8"))
+}
+
+@test
+fn whatACollectorRefusesForGoodIsNotKept() async {
+    let served = FakeHttpHandler()
+    served.respond(.badRequest, always: true)
+    let files = InMemoryFileSystem()
+    let log = delivering(once(served), files)
+    log.info("Order {Id}", 7)
+    await log.flush()
+    await log.close()
+    expect(served.requests.count == 1 && DurableLogBuffer("b", files: files).pending().isEmpty)
+    expect(log.deliveries[0].emitted == 0 && log.deliveries[0].failed == 1)
+}
+
+// A key that is wrong, or a path, is mended by whoever runs it: the events
+// are not at fault.
+@test(arguments: [401, 403, 404, 429, 500])
+fn whatIsNotTheEventsFaultIsTriedAgain(_ status: Int) async throws {
+    let served = FakeHttpHandler()
+    served.respond(HttpStatus(code: status), always: true)
+    if (try? await OtlpEventSink(once(served)).emit([event("a", at: day1)])) != none {
+        expect(false, "taken")
+    }
+
+    let sent = await once(served).send([LogRecordSink.record(event("a", at: day1))])
+    expect(sent.unsent == [0] && sent.refused == 0)
+}
+
+@test
+fn anExporterShutDownOrUnreachableTakesNothing() async {
+    let served = fake()
+    let exporter = once(served)
+    await exporter.shutdown()
+    let sent = await exporter.send([LogRecordSink.record(event("a", at: day1)), LogRecordSink.record(event("b", at: day1))])
+    expect(sent.unsent == [0, 1] && sent.reason == "the OTLP exporter is shut down" && served.requests.isEmpty)
+}

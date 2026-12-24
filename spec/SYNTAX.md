@@ -164,7 +164,23 @@ keyword is not a name, except after `.` and as a function's name or a
 parameter's label.
 
 Definite-assignment analysis is enforced: reading `total` before assignment is
-an error, not a zero.
+an error, not a zero. The analysis goes by what may run. A call that throws has
+assigned none of its `out` arguments, so after a `try` that failed, in its
+`catch` or past a `try?`, only what came before the throw is assigned, and a
+call of a function that `throws -> Never` leads to the `catch` and nowhere else.
+What comes after a `?.` or a `?[`, its arguments and the right side of an
+assignment through it included, runs only where there is a value:
+
+```sable
+var name: String
+p?.read(out name)          // assigned only if there is a p
+if let n = p?.read(out name) { print(name) }        // and here there was
+if p?.read(out name) ?? false { print(name) }       // here too
+```
+
+It is known to have run where a value it gave is bound or matched (`if let`,
+`guard let`, `case x?`), compared with `none` or with a value, unwrapped with
+`!`, or, with `?? false`, found true.
 
 A `let` declared with a type and no value is given its value later, by a plain
 `=` in the body that declares it, exactly once on every path before it is

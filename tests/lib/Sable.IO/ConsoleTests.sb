@@ -773,3 +773,52 @@ fn rawModeIsUndoneWhileStoppedAndPutBackAfter() async throws {
     expect((await run.finish()).success)
     expect(run.isCooked)
 }
+
+// ---- Put back after a redirection, with files opened since ----------------------------
+
+// On Windows a stream put back took again the handle it had before, closed by
+// then, whose number the next file opened may have (#1905).
+@test(skip(if: Runtime.executablePath().isEmpty || Platform.os == "wasi", "no program to run again: the interpreter, or WASI"))
+fn aStreamPutBackIsNoFileOpenedSince(temp: TemporaryFiles) async throws {
+    let me = "ConsoleTests.aStreamPutBackIsNoFileOpenedSince"
+    if let directory = Runtime.environment("SABLE_TEST_PUT_BACK") {
+        if directory.isEmpty {
+            print("from the child")
+            Console.writeError("error of the child\n")
+            return
+        }
+
+        let path = FilePath(directory)
+        let output = try Console.redirectOutput(to: try File.open(path.appending("out.txt"), options: .writing))
+        let errors = try Console.redirectError(to: try File.open(path.appending("error.txt"), options: .writing))
+        output.restore()
+        errors.restore()
+        var files: FileHandle[] = []
+        for i in 0..<12 {
+            files.append(try File.open(path.appending("file\(i).txt"), options: .writing))
+        }
+
+        try Console.standardOutput.write("the handle's\n".utf8.toArray())
+        try Console.standardError.write("the error's handle's\n".utf8.toArray())
+        let status = try await Command(Runtime.executablePath())
+            .arguments(["--run-test", me])
+            .environment("SABLE_TEST_PUT_BACK", "")
+            .stdout(.Inherit)
+            .stderr(.Inherit)
+            .status()
+        require(status.success)
+        for file in files {
+            file.close()
+        }
+
+        return
+    }
+
+    let done = try await Command(Runtime.executablePath()).arguments(["--run-test", me]).environment("SABLE_TEST_PUT_BACK", temp.path.string!).output()
+    expect(done.succeeded, done.errors)
+    expect(done.output.contains("the handle's\n") && done.output.contains("from the child\n"), done.output)
+    expect(done.errors.contains("the error's handle's\n") && done.errors.contains("error of the child\n"), done.errors)
+    for i in 0..<12 {
+        assertEqual(try File.read(temp.path.appending("file\(i).txt")), "")
+    }
+}

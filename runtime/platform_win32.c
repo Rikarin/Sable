@@ -2545,26 +2545,19 @@ static PlatformFile file_standard(int which) {
     return (PlatformFile)(intptr_t)GetStdHandle(id);
 }
 
-// What a standard stream was: the C library's descriptor of it, kept, and
-// the system's handle.
-typedef struct SavedStream {
-    int descriptor;
-    HANDLE handle;
-} SavedStream;
+// The system's standard handle made the C descriptor's own: what a program
+// started from then on inherits, and Console.standardOutput writes to.
+static void stream_handle_set(int which) {
+    SetStdHandle(which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(which));
+}
 
-// The stream's C descriptor made one of the file's own handle, and the
-// system's standard handle that one, which a program started then inherits.
+// The stream's C descriptor made one of the file's own handle. What it was:
+// a copy of the descriptor, kept, and one more, so as not to be 0. (Its
+// handle is not kept: _dup2 closes it, and its number may be another
+// file's by the time the stream is put back, #1905.)
 static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
-    DWORD id = which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE;
-    SavedStream *saved = malloc(sizeof *saved);
-    if (saved == NULL) {
-        sable_trap("out of memory");
-    }
-
-    saved->handle = GetStdHandle(id);
-    saved->descriptor = descriptor_duplicate(which, error);
-    if (saved->descriptor < 0) {
-        free(saved);
+    int saved = descriptor_duplicate(which, error);
+    if (saved < 0) {
         return 0;
     }
 
@@ -2573,8 +2566,7 @@ static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
     if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)
         || (descriptor = _open_osfhandle((intptr_t)copy, _O_BINARY)) < 0) {
         file_failed(error);
-        _close(saved->descriptor);
-        free(saved);
+        _close(saved);
         return 0;
     }
 
@@ -2582,27 +2574,26 @@ static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
     _close(descriptor);
     if (!made) {
         descriptor_failed(error);
-        _close(saved->descriptor);
-        free(saved);
+        _close(saved);
         return 0;
     }
 
     _setmode(which, _O_BINARY);
-    SetStdHandle(id, (HANDLE)_get_osfhandle(which));
-    return (int64_t)(intptr_t)saved;
+    stream_handle_set(which);
+    return (int64_t)saved + 1;
 }
 
 static bool stream_restore(int which, int64_t saved, FileError *error) {
-    SavedStream *was = (SavedStream *)(intptr_t)saved;
-    bool made = _dup2(was->descriptor, which) == 0;
-    if (!made) {
+    int was = (int)(saved - 1);
+    bool made = _dup2(was, which) == 0;
+    if (made) {
+        _setmode(which, _O_BINARY);
+        stream_handle_set(which);
+    } else {
         descriptor_failed(error);
     }
 
-    _setmode(which, _O_BINARY);
-    SetStdHandle(which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, was->handle);
-    _close(was->descriptor);
-    free(was);
+    _close(was);
     return made;
 }
 

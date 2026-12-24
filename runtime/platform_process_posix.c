@@ -956,7 +956,7 @@ static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
 // What libproc and sysctl say of the process: false for one that is no more,
 // or has ended and is not yet reaped.
 static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, const mach_timebase_info_data_t *timebase) {
-    ProcessRecord record = { .id = pid, .parent = -1, .started = -1, .started_nanosecond = -1, .processor = -1,
+    ProcessRecord record = { .id = pid, .parent = -1, .started = -1, .started_nanosecond = -1, .mark = -1, .processor = -1,
         .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN };
     char name[2 * MAXCOMLEN + 1];
     uid_t user;
@@ -970,6 +970,7 @@ static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, 
         record.parent = bsd.pbi_ppid;
         record.started = (int64_t)bsd.pbi_start_tvsec;
         record.started_nanosecond = (int64_t)bsd.pbi_start_tvusec * 1000;
+        record.mark = record.started * 1000000000 + record.started_nanosecond;
         record.priority = bsd.pbi_nice;
         user = bsd.pbi_uid;
         snprintf(name, sizeof name, "%s", bsd.pbi_name[0] != '\0' ? bsd.pbi_name : bsd.pbi_comm);
@@ -1153,7 +1154,8 @@ static int64_t proc_status_number(const char *status, const char *key) {
 }
 
 // What /proc says of the process: false for one that is no more, or a
-// zombie. 'boot' is when the system started, in seconds since 1970.
+// zombie. 'boot' is when the system started, in seconds since 1970: the
+// clock now less the time since, so another after the clock is set.
 static bool process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot) {
     size_t length;
     char *fields = proc_file(id, "stat", &length);
@@ -1177,11 +1179,12 @@ static bool process_record_linux(int64_t id, ProcessFound *found, void *context,
     }
 
     *closing = '\0';
-    ProcessRecord record = { .id = id, .parent = parent, .started = -1, .started_nanosecond = -1, .processor = -1,
+    ProcessRecord record = { .id = id, .parent = parent, .started = -1, .started_nanosecond = -1, .mark = -1, .processor = -1,
         .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN, .name = opening + 1 };
     if (parsed == 8) {
         long hertz = sysconf(_SC_CLK_TCK);
         long page = sysconf(_SC_PAGESIZE);
+        record.mark = (int64_t)start_ticks;
         record.threads = threads;
         record.priority = nice;
         record.resident = page > 0 ? resident * page : -1;

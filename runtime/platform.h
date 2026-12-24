@@ -1050,6 +1050,11 @@ static bool process_open(const char *target, const char *verb, ProcessError *err
 typedef struct ProcessRecord {
     int64_t id, parent;
     int64_t started, started_nanosecond; // seconds since 1970, and into the second
+    // Its start as the system keeps it, which no setting of the clock moves:
+    // what tells it from another of its identifier. In ticks since the system
+    // booted on Linux, which works 'started' out from the clock; else in
+    // nanoseconds since 1970, as the clock was then.
+    int64_t mark;
     int64_t processor;                   // nanoseconds of processor time, the user's and the system's
     int64_t resident, private_bytes;     // its resident set (working set), and what is its own of it
     int64_t threads;

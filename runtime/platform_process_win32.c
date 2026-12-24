@@ -1189,7 +1189,7 @@ static char *process_user(HANDLE process, ProcessUsers *users) {
 // has ended, though something holds it still.
 static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *found, void *context, ProcessUsers *users) {
     ProcessRecord record = { .id = entry->th32ProcessID, .parent = entry->th32ParentProcessID, .started = -1,
-        .started_nanosecond = -1, .processor = -1, .resident = -1, .private_bytes = -1,
+        .started_nanosecond = -1, .mark = -1, .processor = -1, .resident = -1, .private_bytes = -1,
         .threads = entry->cntThreads, .priority = entry->pcPriClassBase };
     // Its name as .NET's ProcessName: its file's, without '.exe'.
     char *name = from_wide(entry->szExeFile);
@@ -1220,6 +1220,7 @@ static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *fou
             int64_t since = filetime_ticks(created) - 116444736000000000LL;
             record.started = since / 10000000;
             record.started_nanosecond = since % 10000000 * 100;
+            record.mark = since * 100;
             record.processor = (filetime_ticks(kernel) + filetime_ticks(used)) * 100;
         }
 

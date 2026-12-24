@@ -460,7 +460,7 @@ static void process_write_text(ProcessWriter *writer, const char *text, size_t l
 
 static void process_record_write(void *context, const ProcessRecord *record) {
     ProcessWriter *writer = context;
-    int64_t numbers[] = { record->id, record->parent, record->started, record->started_nanosecond, record->processor,
+    int64_t numbers[] = { record->id, record->parent, record->started, record->started_nanosecond, record->mark, record->processor,
         record->resident, record->private_bytes, record->threads, record->priority };
     for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; i++) {
         process_write_number(writer, numbers[i]);

@@ -97,6 +97,11 @@ extension Binder {
                 }
 
                 let combined = bindBinaryOperator(node, kind, target, value, syntax.operatorToken)
+                if !combined.hasError && !runsNothing(combined) {
+                    forgetWhatOthersWrite()
+                    reportStale(target)
+                }
+
                 return BoundAssignment(node, target, convert(combined, target.type, node))
             }
         }
@@ -193,30 +198,6 @@ extension Binder {
         }
 
         checkWriteAccess(target, left.node)
-
-        // Whatever a test established about this binding, the write ends it.
-        var written: Symbol? = none
-        if let local = target as? BoundLocalAccess {
-            written = local.local
-        } else if let parameter = target as? BoundParameterAccess {
-            written = parameter.parameter
-        }
-
-        if let symbol = written {
-            dropNarrowing(symbol)
-
-            // Written from inside a closure or local function: that body can
-            // run during any later call.
-            var isOwn = false
-            if let owner = symbol.containingSymbol {
-                isOwn = owner === containingSymbol
-            }
-
-            if !isOwn && !writtenByNestedBodies.contains(where: { $0 === symbol }) {
-                writtenByNestedBodies.append(symbol)
-            }
-        }
-
         return true
     }
 
@@ -672,6 +653,9 @@ extension Binder {
             return
         }
 
+        // Whatever a test established about its binding, the write may end.
+        noteWrite(place)
+
         // 'private(set) var count': readable here, but not writable.
         if let access = unseenSetter(place), let setter = access.field.setterAccessibility {
             error(.ERR_NotAssignable, at.span, "'\(access.field.name)' can be read here but not written: its setter is \(Binder.accessibilityWord(setter))")
@@ -968,15 +952,13 @@ extension Binder {
         if let binary = node as? BoundBinaryOperator {
             // 'a && b' establishes both when it holds, and neither when it
             // does not: either side could be the one that failed.
-            if binary.operatorKind == .LogicalAnd && whenTrue {
-                collectNarrowings(binary.left, true, &into)
-                collectNarrowings(binary.right, true, &into)
-                return
-            }
+            // What the left one says holds as far as the right one left it.
+            if binary.operatorKind == .LogicalAnd && whenTrue || binary.operatorKind == .LogicalOr && !whenTrue {
+                for (symbol, types) in binary.leftKnown ?? [:] {
+                    into[symbol, default: []].append(contentsOf: types)
+                }
 
-            if binary.operatorKind == .LogicalOr && !whenTrue {
-                collectNarrowings(binary.left, false, &into)
-                collectNarrowings(binary.right, false, &into)
+                collectNarrowings(binary.right, whenTrue, &into)
                 return
             }
         }
@@ -1359,6 +1341,10 @@ extension Binder {
 
         let result = BoundUnaryOperator(node, type, kind, operand)
         result.onlyReads = kind == .AddressOf && unseenSetter(operand) != none
+        if kind == .AddressOf {
+            noteReference(operand)
+        }
+
         return result
     }
 
@@ -1543,15 +1529,18 @@ extension Binder {
         }
 
         let right = bindExpression(syntax.right, expectedType: expected)
-        if shortCircuit != none {
-            popNarrowing()
-        }
+        let leftKnown = shortCircuit != none ? popNarrowing() : none
 
         guard let kind = Binder.binaryKindOf(operatorKind) else {
             return BoundError(node, [left, right])
         }
 
-        return bindBinaryOperator(node, kind, left, right, syntax.operatorToken, expectedType: expectedType)
+        let result = bindBinaryOperator(node, kind, left, right, syntax.operatorToken, expectedType: expectedType)
+        if let known = leftKnown, let both = result as? BoundBinaryOperator {
+            both.leftKnown = known
+        }
+
+        return result
     }
 
     /// An operator whose result has its left operand's type.

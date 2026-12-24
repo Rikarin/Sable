@@ -29,21 +29,23 @@ extension Binder {
 
         pushNarrowing(narrowingsWhen(condition, true))
         let consequence = bindStatement(StatementSyntax.cast(statement.body.node)!)
-        popNarrowing()
+        endConditionNames()
+        let leftByConsequence = popNarrowing()
 
         popScope()
 
         var alternative: BoundStatement? = none
+        pushNarrowing(narrowingsWhen(condition, false))
         if let elseClause = statement.elseClause {
-            pushNarrowing(narrowingsWhen(condition, false))
             alternative = bindStatement(elseClause.body)
-            popNarrowing()
         }
+
+        let leftByAlternative = popNarrowing()
 
         // 'if v is Int { return … }': the only way on is with the test
         // false, so what that establishes holds for the rest of the block,
         // as after a 'guard'. Likewise the other way round, past an 'else'
-        // that leaves.
+        // that leaves. What the side that goes on wrote is not kept (#2545).
         let consequenceExits = alwaysExits(consequence)
         var alternativeExits = false
         if let taken = alternative {
@@ -51,12 +53,23 @@ extension Binder {
         }
 
         if consequenceExits != alternativeExits {
-            keepNarrowings(narrowingsWhen(condition, !consequenceExits))
+            keepNarrowings(consequenceExits ? leftByAlternative : leftByConsequence)
         }
 
         let result = BoundIf(statement.node, condition, consequence, alternative)
         record(statement.node, result)
         return result
+    }
+
+    /// The names an 'if''s condition binds go as its body ends, and an object
+    /// that goes with one may have a 'deinit' to run.
+    fn endConditionNames() {
+        for symbol in locals[locals.count - 1].symbols {
+            if let local = symbol as? LocalSymbol, !holdsNoObject(local.type) {
+                forgetWhatOthersWrite()
+                return
+            }
+        }
     }
 
     /// Narrowings that hold from here to the end of the enclosing block.
@@ -271,8 +284,16 @@ extension Binder {
             }
 
             let bound = bindCondition(condition)
+
+            // A pattern may compare by an '==' of the program's own.
+            if !runsNothing(bound) {
+                forgetWhatOthersWrite()
+            }
+
             if let before = result {
-                result = BoundBinaryOperator(syntax, core.bool, .LogicalAnd, before, bound)
+                let both = BoundBinaryOperator(syntax, core.bool, .LogicalAnd, before, bound)
+                both.leftKnown = narrowed.last
+                result = both
             } else {
                 result = bound
             }
@@ -376,7 +397,7 @@ extension Binder {
     // -----------------------------------------------------------------------
 
     fn bindWhile(_ statement: WhileStatementSyntax) -> BoundStatement {
-        dropNarrowingsWrittenIn(statement.node)
+        enterLoop(statement.node)
         pushScope()
         let condition = bindConditionList(statement.conditions, statement.node)
 
@@ -388,6 +409,7 @@ extension Binder {
         let body = bindStatement(StatementSyntax.cast(statement.body.node)!)
         popNarrowing()
         loopDepth -= 1
+        exitLoop()
 
         popScope()
         let result = BoundWhile(statement.node, condition, body)
@@ -396,12 +418,13 @@ extension Binder {
     }
 
     fn bindRepeat(_ statement: RepeatStatementSyntax) -> BoundStatement {
-        dropNarrowingsWrittenIn(statement.node)
+        enterLoop(statement.node)
         loopDepth += 1
         let body = bindStatement(StatementSyntax.cast(statement.body.node)!)
         loopDepth -= 1
 
         let condition = convert(bindExpression(statement.condition, expectedType: core.bool), core.bool, statement.condition.node)
+        exitLoop()
 
         let result = BoundRepeat(statement.node, body, condition)
         record(statement.node, result)
@@ -409,8 +432,8 @@ extension Binder {
     }
 
     fn bindForEach(_ statement: ForStatementSyntax) -> BoundStatement {
-        dropNarrowingsWrittenIn(statement.node)
         let sequence = bindExpression(statement.sequence)
+        enterLoop(statement.node)
         let isAwait = statement.awaitKeyword != none
 
         pushScope()
@@ -459,6 +482,7 @@ extension Binder {
         loopDepth += 1
         var body = bindStatement(StatementSyntax.cast(statement.body.node)!)
         loopDepth -= 1
+        exitLoop()
         if filter != none {
             popNarrowing()
         }

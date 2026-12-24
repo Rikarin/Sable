@@ -357,6 +357,9 @@ fn render(v: Int | String | Vec3) -> String {
 ```
 
 Narrowing is flow-sensitive: `is`, `match`, `if let`, and `!= None` all narrow.
+What a test said of a `var` holds until it may have been written, by its name or
+by a closure that changes it, wherever that may be called from (docs/03 §3.5);
+`if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
 are lowered to a nominal tagged union.
 

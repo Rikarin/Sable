@@ -83,12 +83,21 @@ public final class Binder {
     var retriesOperator: Bool = false
 
     /// Mutable bindings that a closure or local function writes from
-    /// outside its own body. Such a body can run during any call, so a call
-    /// ends whatever a test established about them: after
+    /// outside its own body, or a reference that is kept may. Such a body
+    /// can run wherever unknown code does, a call, a getter, a 'deinit', so
+    /// that ends whatever a test established about them: after
     /// 'let clear = () => { p = none }', 'if p != none { clear(); p.x }' must
-    /// not read 'p' as narrowed. A list searched with '===' (the C#'s
-    /// HashSet).
+    /// not read 'p' as narrowed (BinderNarrowingWrites.sb). A list searched
+    /// with '===' (the C#'s HashSet).
     var writtenByNestedBodies: Symbol[] = []
+
+    /// The body being bound, the outermost, and every use in it that may
+    /// write a variable, once those were looked for.
+    var writesRoot: SyntaxNode? = none
+    var writesFound: PossibleWrite[]? = none
+
+    /// The loops around what is being bound, outermost first.
+    var loops: TextSpan[] = []
 
     /// Set when a member was not found only because the type does not meet
     /// the requirements of the extension that declares it: what the
@@ -422,6 +431,7 @@ public final class Binder {
         }
 
         hoistLocalTypes(body.node)
+        enterWrites(body.node)
         let block = bindBlock(body)
 
         checkAssigned(function, block, body.closeBraceToken.span)
@@ -494,6 +504,7 @@ public final class Binder {
         }
 
         // As bindBlock binds a block's statements.
+        enterWrites(unit.node)
         pushScope()
         pushNarrowing([:])
         var statements: BoundStatement[] = []
@@ -686,6 +697,7 @@ public final class Binder {
             declare(parameter.name, parameter)
         }
 
+        enterWrites(expression.node)
         var value = bindExpression(expression, expectedType: returnType)
         if !returnType.equals(core.void) {
             checkOpaqueReturn(value, expression.node)
@@ -710,6 +722,7 @@ public final class Binder {
     public fn bindInitializer(_ value: ExpressionSyntax, _ expected: TypeSymbol) -> BoundExpression {
         steps = 0
         budgetSpent = false
+        enterWrites(value.node)
         pushScope()
         var result = bindExpression(value, expectedType: expected.isError ? none : expected)
         if !expected.isError {
@@ -975,61 +988,15 @@ public final class Binder {
         narrowed.append(frame)
     }
 
-    fn popNarrowing() {
-        narrowed.removeLast()
-    }
+    /// Ends what the last frame says, and gives what of it still holds.
+    @discardable
+    fn popNarrowing() -> Narrowings => narrowed.removeLast()
 
     /// Forgets what was known about a binding that has been written.
     fn dropNarrowing(_ symbol: Symbol) {
         for i in 0..<narrowed.count {
             narrowed[i].remove(symbol)
         }
-    }
-
-    /// What a test before a loop established about a binding the loop
-    /// writes, 'x = …' or '&x', no longer holds once a turn has written it
-    /// and the next reads it: forgotten before the loop is bound. By name,
-    /// so a shadowing binding's write forgets it too.
-    fn dropNarrowingsWrittenIn(_ loop: SyntaxNode) {
-        if narrowed.isEmpty {
-            return
-        }
-
-        var names: String[] = []
-        for node in loop.descendantNodes() {
-            var target: SyntaxNode? = none
-            if let assignment = AssignmentExpressionSyntax.cast(node) {
-                target = assignment.left.node
-            } else if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AmpersandToken.raw {
-                target = unary.operand.node
-            }
-
-            if let written = target, let name = IdentifierNameSyntax.cast(written) {
-                names.append(name.identifier.name)
-            }
-        }
-
-        var stale: Symbol[] = []
-        for frame in narrowed {
-            for (symbol, _) in frame {
-                if names.contains(symbol.name) {
-                    stale.append(symbol)
-                }
-            }
-        }
-
-        for symbol in stale {
-            dropNarrowing(symbol)
-        }
-    }
-
-    /// A call may run a nested body that writes these, so forget them.
-    fn afterCall(_ call: BoundExpression) -> BoundExpression {
-        for symbol in writtenByNestedBodies {
-            dropNarrowing(symbol)
-        }
-
-        return call
     }
 
     /// Enters a closure or local function body, which keeps only the
@@ -1665,6 +1632,11 @@ public final class Binder {
             result = materialize(group, expectedType)
         }
 
+        // What it ran may have written what a closure writes.
+        if narrowed.contains(where: { !$0.isEmpty }) && !runsNothing(result) {
+            forgetWhatOthersWrite()
+        }
+
         bound[expression.node] = result
         return result
     }
@@ -1740,7 +1712,7 @@ public final class Binder {
         }
 
         if let invocation = InvocationExpressionSyntax.cast(node) {
-            return afterCall(bindInvocation(invocation, expectedType))
+            return bindInvocation(invocation, expectedType)
         }
 
         if let element = ElementAccessExpressionSyntax.cast(node) {

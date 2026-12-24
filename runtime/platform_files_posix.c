@@ -471,11 +471,37 @@ static char *host_name(void) {
 #endif
 }
 
+#if !defined(__wasi__)
+// The name of the user of the identifier, or their home, as the user
+// database has it, in memory the caller frees; NULL where it has none. By
+// getpwuid_r, as what getpwuid gives is overwritten by another thread's.
+static char *user_record(uid_t user, bool home) {
+    for (size_t size = 1024;; size *= 2) {
+        char *text = malloc(size);
+        if (text == NULL) {
+            sable_trap("out of memory");
+        }
+
+        struct passwd entry, *found = NULL;
+        int failed;
+        do {
+            failed = getpwuid_r(user, &entry, text, size, &found);
+        } while (failed == EINTR);
+        const char *wanted = failed != 0 || found == NULL ? NULL : home ? found->pw_dir : found->pw_name;
+        char *result = wanted == NULL ? NULL : strdup(wanted);
+        free(text);
+        if (failed != ERANGE || size >= (size_t)1 << 20) {
+            return result;
+        }
+    }
+}
+#endif
+
 static char *user_name(void) {
 #if !defined(__wasi__)
-    struct passwd *entry = getpwuid(geteuid());
-    if (entry != NULL && entry->pw_name != NULL) {
-        return strdup(entry->pw_name);
+    char *name = user_record(geteuid(), false);
+    if (name != NULL) {
+        return name;
     }
 #endif
     char *user = environment_variable("USER");
@@ -495,8 +521,7 @@ static char *home_directory(void) {
 #if !defined(__wasi__)
     if (home == NULL || home[0] == '\0') {
         free(home);
-        struct passwd *entry = getpwuid(geteuid());
-        home = entry != NULL && entry->pw_dir != NULL ? strdup(entry->pw_dir) : NULL;
+        home = user_record(geteuid(), true);
     }
 #endif
     return home;

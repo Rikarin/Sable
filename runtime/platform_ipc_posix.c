@@ -936,14 +936,18 @@ static int connections_list(int protocol, PlatformConnection **rows) {
     *rows = NULL;
     int count = 0, capacity = 0, known = 0;
     ConnectionInode *inodes = NULL;
+    bool any = false;
+    int failure = 0;
     for (int six = 0; six < 2; six++) {
         char path[32];
         snprintf(path, sizeof path, "/proc/net/%s%s", protocol == 6 ? "tcp" : "udp", six ? "6" : "");
         FILE *file = fopen(path, "rb");
         if (file == NULL) {
+            failure = failure != 0 ? failure : errno;
             continue;
         }
 
+        any = true;
         // sl, local, remote, state, queues, timer, retransmits, uid,
         // timeout, inode.
         char line[512];
@@ -987,6 +991,12 @@ static int connections_list(int protocol, PlatformConnection **rows) {
         fclose(file);
     }
 
+    // One family may be missing; with neither, /proc is not to be read
+    // (Android's apps, a sandbox), and nothing is known.
+    if (!any) {
+        return ipc_fail_with(failure);
+    }
+
     // NetworkStatistics says the process of TCP's alone.
     if (known > 0 && protocol == 6) {
         connections_owners(*rows, inodes, known);
@@ -994,6 +1004,32 @@ static int connections_list(int protocol, PlatformConnection **rows) {
 
     free(inodes);
     return count;
+}
+
+// UDP's counters of IPv6, which the kernel keeps apart in /proc/net/snmp6, a
+// name and its value a line, added to IPv4's. (TCP's are of both already.)
+static void protocol_counters_six(int64_t counters[8]) {
+    static const char *const wanted[] = { "Udp6InDatagrams", "Udp6OutDatagrams", "Udp6NoPorts", "Udp6InErrors" };
+    FILE *file = fopen("/proc/net/snmp6", "r");
+    if (file == NULL) {
+        return;
+    }
+
+    char line[256], name[64];
+    long long value;
+    while (fgets(line, sizeof line, file) != NULL) {
+        if (sscanf(line, "%63s %lld", name, &value) != 2) {
+            continue;
+        }
+
+        for (int i = 0; i < 4; i++) {
+            if (strcmp(wanted[i], name) == 0) {
+                counters[i] = (counters[i] < 0 ? 0 : counters[i]) + value;
+            }
+        }
+    }
+
+    fclose(file);
 }
 
 // The value under the name in /proc/net/snmp's lines of the protocol: a
@@ -1039,6 +1075,10 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
 
         name = strtok_r(NULL, " \n", &name_state);
         value = strtok_r(NULL, " \n", &value_state);
+    }
+
+    if (protocol != 6) {
+        protocol_counters_six(counters);
     }
 
     return true;
@@ -1242,7 +1282,8 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
         counters[4] = stats.tcps_rcvtotal;
         counters[5] = stats.tcps_sndtotal;
         counters[6] = stats.tcps_sndrexmitpack;
-        counters[7] = stats.tcps_sndctrl;
+        // Resets have no count of their own: tcps_sndctrl is of every SYN,
+        // FIN and RST.
         return true;
     }
 

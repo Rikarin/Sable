@@ -6094,8 +6094,9 @@ other libraries, differ:
 - *NetworkStatistics* reads /proc/net (Linux), the pcblist_n sysctl (macOS,
   whose records' layout is the kernel's, not the SDK's; without an
   entitlement it lists only this process's sockets, and TCP's counters read
-  as zeros) and GetExtendedTcpTable, GetExtendedUdpTable, GetTcpStatisticsEx
-  (Windows, IPv4's and IPv6's added). A TCP connection's process is
+  as zeros) and GetExtendedTcpTable, GetExtendedUdpTable, GetTcpStatisticsEx2
+  and GetUdpStatisticsEx2 (Windows), IPv4's and IPv6's counters added (UDP's
+  over IPv6 are Linux's /proc/net/snmp6). A TCP connection's process is
   Windows' own; on Linux the process with a /proc/<pid>/fd link to the
   row's socket inode, on macOS the one libproc (PROC_PIDFDSOCKETINFO) gives
   a socket of the row's addresses — of the processes this one may look

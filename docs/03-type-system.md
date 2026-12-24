@@ -132,6 +132,9 @@ conformance is of. The checker and the code generator ask one rule
 - it does nothing the requirement does not say: it is not `mutating`, `async`
   or `throws` for one that is none of these. The other way round is fine: a
   member that does not change the value meets a `mutating` requirement;
+- it is not `unsafe`, unless the requirement is: a call through the protocol
+  vouches for nothing. A safe one meets an `unsafe` requirement. An override is
+  held to the same (S3065);
 - it asks no more of its type parameters than the requirement does of its
   own: `fn f<T: Equatable>(_ x: T)` does not meet `fn f<T>(_ x: T)`, which may
   be called with a `T` that is not `Equatable`, and nor does one with a `where`

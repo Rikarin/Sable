@@ -8051,3 +8051,74 @@ fn main() {
     }
     for x in [frames.beginFrame().alloc(Pt(x: i)).x] { _ = frames.beginFrame(); print(x) }
 }
+//=== a-region-reset-by-a-deinit-of-what-is-in-it-is-caught
+//@ run: run -O0
+//@ agree: interpret
+module Test
+
+// #3129: a region emptied again by the 'deinit' of what is in it.
+unsafe var scratch: Region = FrameAllocator(framesInFlight: 1).beginFrame()
+
+final class Again {
+    let name: String
+    let work: () -> Void
+    init(_ name: String, _ work: @escaping () -> Void) { self.name = name; self.work = work }
+    deinit { print("\(name) ends"); work() }
+}
+
+struct Entry { var list: Int[]; var again: Again }
+
+@main
+fn main() {
+    unsafe {
+        _ = scratch.alloc(Entry { list: [1, 2, 3], again: Again("first") { } })
+        _ = scratch.alloc(Entry { list: [4, 5], again: Again("second") { print("allocates \(scratch.alloc([7]).count)") } })
+        scratch.reset()
+        print("reset")
+        _ = scratch.alloc(Entry { list: [6], again: Again("third") { scratch.reset() } })
+        scratch.reset()
+    }
+}
+//=== a-region-reset-by-a-deinit-of-what-is-in-it-is-caught-optimised
+//@ source: a-region-reset-by-a-deinit-of-what-is-in-it-is-caught
+//@ run: run -O2
+//=== a-frame-begun-by-a-deinit-of-what-a-frame-held-is-caught
+//@ run: run
+//@ agree: interpret
+// #3129: the names were let go of twice.
+final class Names {
+    var list: Int[]
+    init(_ list: Int[]) { self.list = list }
+}
+final class Holder {
+    let frames: FrameAllocator
+    let names: Names
+    init(_ frames: FrameAllocator, _ names: Names) {
+        self.frames = frames
+        self.names = names
+    }
+    deinit {
+        if frames.frameNumber == 1 {
+            print("before: \(names.list)")
+            _ = frames.beginFrame()
+            let other = [7, 7, 7, 7].map { $0 + 1 }
+            print("after:  \(names.list), other: \(other)")
+        }
+    }
+}
+struct Entry {
+    var list: Int[]
+    var holder: Holder
+}
+fn fill(_ frames: FrameAllocator, _ names: Names) {
+    let r = frames.beginFrame()
+    _ = r.alloc(Entry { list: names.list, holder: Holder(frames, names) })
+}
+fn run(_ start: Int) {
+    let frames = FrameAllocator(framesInFlight: 1)
+    let names = Names([1, 2, 3, 4].map { $0 * start })
+    fill(frames, names)
+    _ = frames.beginFrame()
+}
+run(1)
+print("end")

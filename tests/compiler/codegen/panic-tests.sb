@@ -1011,3 +1011,275 @@ const fn checked(_ n: Int, _ most: Int) -> Int {
 public let most: Int = checked(MemoryLayout<Int>.size.max(other: 7), 8)
 public let limit: Int = checked(MemoryLayout<Int>.size.max(other: 9), 8)
 public let twice: Int = most + limit * 2
+//=== a-place-lent-to-a-call-that-panicked-is-whole
+//@ run: run -O0
+//@ agree: interpret
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+// (#3402) What was lent was out of its place, which read as all zeros.
+module App
+
+import Sable.Diagnostics
+
+final class Name {
+    var text: String
+    init(_ text: String) { self.text = text.uppercased() }
+}
+
+struct Pair {
+    var name: Name
+    var n: Int
+    @inline(never)
+    mutating fn change(_ body: () -> Void) { body(); n += 1 }
+}
+
+final class Holder {
+    var pair: Pair = Pair { name: Name("a"), n: 1 }
+}
+
+@inline(never)
+fn run(_ holder: Holder, _ also: @escaping () -> Void) {
+    do { try Task.catchingPanic { holder.pair.change { also(); fatalError("in the body") } } } catch { print("caught: \(error.message)") }
+    print("pair \(holder.pair.n)")
+    print(holder.pair.name.text)
+}
+
+fn main() {
+    let holder = Holder()
+    var asked = 0
+    run(holder) { asked += 1; if asked > 5 { holder.pair = Pair { name: Name("b"), n: 2 } } }
+}
+//=== a-place-lent-to-a-call-that-panicked-is-whole-optimised
+//@ source: a-place-lent-to-a-call-that-panicked-is-whole
+//@ run: run -O2
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+//=== a-place-lent-to-a-call-that-panicked-holds-what-the-call-left
+//@ run: run -O0
+//@ agree: interpret
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+// Each value goes once: what the calls' own frames held does not go at all.
+module App
+import Sable.Diagnostics
+
+final class Name {
+    var text: String
+
+    init(_ text: String) {
+        self.text = text.uppercased()
+    }
+
+    deinit {
+        print("  \(text) ends")
+    }
+}
+
+struct Pair {
+    var name: Name
+    var n: Int
+
+    @inline(never)
+    mutating fn change(_ to: String, _ body: () -> Void) {
+        name = Name(to)
+        body()
+        name = Name("not reached")
+        n += 1
+    }
+}
+
+struct Nested {
+    var pair: Pair
+    var names: Name[]
+
+    @inline(never)
+    mutating fn deeper(_ body: () -> Void) {
+        names.append(Name("appended"))
+        pair.change("nested", body)
+        names.removeAll()
+    }
+}
+
+final class Holder {
+    var pair: Pair = Pair { name: Name("field"), n: 1 }
+    var pairs: Pair[] = [Pair { name: Name("element"), n: 2 }, Pair { name: Name("other"), n: 3 }]
+    var nested: Nested = Nested { pair: Pair { name: Name("inner"), n: 4 }, names: [Name("listed")] }
+    var asked: Int = 0
+}
+
+@inline(never)
+fn grow(_ names: inout Name[], _ body: () -> Void) {
+    names.append(Name("grown"))
+    body()
+    names.removeAll()
+}
+
+fn caught(_ body: () -> Void) {
+    do {
+        try Task.catchingPanic { body() }
+    } catch {
+        print("caught: \(error.message)")
+    }
+}
+
+@inline(never)
+fn run(_ holder: Holder, _ other: Holder, _ stop: @escaping () -> Void) {
+    caught { holder.pair.change("changed", stop) }
+    print("\(holder.pair.name.text) \(holder.pair.n)")
+    caught { holder.pairs[0].change("put", stop) }
+    print("\(holder.pairs.map { $0.name.text })")
+    caught { holder.nested.deeper(stop) }
+    print("\(holder.nested.pair.name.text) \(holder.nested.names.map { $0.text })")
+    caught { grow(&holder.nested.names, stop) }
+    print("\(holder.nested.names.map { $0.text })")
+    // Caught inside a call that goes on: only what was lent since is back.
+    holder.pair.change("around") {
+        caught { other.pairs[1].change("within", stop) }
+        print("\(other.pairs.map { $0.name.text })")
+    }
+
+    print("\(holder.pair.name.text) \(holder.pair.n)")
+}
+
+@inline(never)
+fn local(_ stop: @escaping () -> Void) {
+    var pair = Pair { name: Name("local"), n: 1 }
+    caught { pair.change("captured", stop) }
+    print("\(pair.name.text) \(pair.n)")
+}
+
+fn main() {
+    let holder = Holder()
+    var asked = 0
+    let stop = {
+        asked += 1
+        fatalError("stop \(asked)")
+    }
+
+    run(holder, Holder(), stop)
+    local(stop)
+    holder.pair.name = Name("last")
+    print("done")
+}
+//=== a-place-lent-to-a-call-that-panicked-holds-what-the-call-left-optimised
+//@ source: a-place-lent-to-a-call-that-panicked-holds-what-the-call-left
+//@ run: run -O2
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+//=== an-element-or-a-part-of-an-array-lent-to-a-call-that-panicked-is-whole
+//@ run: run -O0
+//@ agree: interpret
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+module App
+
+import Sable.Diagnostics
+
+final class Box {
+    var numbers: Int[] = [3, 1, 2]
+    var names: String[] = ["c".uppercased(), "a".uppercased()]
+    var text: String? = "text".uppercased()
+}
+
+@inline(never)
+fn part(_ numbers: inout Int[:], _ stop: () -> Void) {
+    numbers[0] = 9
+    stop()
+    numbers[1] = 9
+}
+
+@inline(never)
+fn element(_ name: inout String, _ stop: () -> Void) {
+    name += "!"
+    stop()
+    name = ""
+}
+
+@inline(never)
+fn optional(_ text: inout String?, _ stop: () -> Void) {
+    text = "new ".uppercased() + (text ?? "")
+    stop()
+    text = none
+}
+
+fn caught(_ body: () -> Void) {
+    do {
+        try Task.catchingPanic { body() }
+    } catch {
+        print("caught: \(error.message)")
+    }
+}
+
+@inline(never)
+fn run(_ box: Box, _ stop: @escaping () -> Void) {
+    caught { element(&box.names[1], stop) }
+    print(box.names)
+    caught { optional(&box.text, stop) }
+    print(box.text ?? "none")
+    caught { part(&box.numbers[1...], stop) }
+    print(box.numbers)
+    box.numbers.append(4)
+    print(box.numbers)
+}
+
+fn main() {
+    run(Box()) { fatalError("stop") }
+}
+//=== an-element-or-a-part-of-an-array-lent-to-a-call-that-panicked-is-whole-optimised
+//@ source: an-element-or-a-part-of-an-array-lent-to-a-call-that-panicked-is-whole
+//@ run: run -O2
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+//=== what-refers-to-itself-is-in-its-place-after-a-panic
+//@ run: run -O0
+//@ agree: interpret
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0
+// The reference is into where the value is, not where it was for the call.
+module App
+
+import Sable.Diagnostics
+
+struct Refers {
+    var name: String
+    var to: String&?
+
+    @inline(never)
+    mutating fn turn(_ stop: () -> Void) {
+        to = name
+        stop()
+        to = none
+    }
+}
+
+final class Owner {
+    var refers: Refers = Refers(name: "refers to itself", to: none)
+}
+
+@inline(never)
+fn run(_ owner: Owner, _ stop: @escaping () -> Void) {
+    do {
+        try Task.catchingPanic { owner.refers.turn(stop) }
+    } catch {
+        print("caught: \(error.message)")
+    }
+}
+
+@inline(never)
+fn over(_ n: Int) -> Int {
+    return n < 2 ? n : over(n - 1) + over(n - 2)
+}
+
+fn main() {
+    let owner = Owner()
+    run(owner) { fatalError("stop") }
+    print(over(20))
+    if let to = owner.refers.to {
+        print("\(owner.refers.name), \(to)")
+    }
+}
+//=== what-refers-to-itself-is-in-its-place-after-a-panic-optimised
+//@ source: what-refers-to-itself-is-in-its-place-after-a-panic
+//@ run: run -O2
+//@ stderr: none
+//@ env: SABLE_CHECK_LEAKS=0

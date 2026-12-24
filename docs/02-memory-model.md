@@ -509,6 +509,13 @@ such a build does with it is limited as follows:
   is written and read where it is. A reference into the value that the callee
   gives back, or leaves in the value itself or in another `inout` argument,
   refers to the place once the value is back in it.
+- **After a panic** that `Task.catchingPanic` catches, a place that was lent to
+  a call which did not return holds what the call had there as it stopped, moved
+  back as if it had returned: whole, whatever it is, and let go of once (#3402).
+  A field of the value that the call had assigned and that is counted is the one
+  assigned; one that holds nothing counted may still be the one before it. What
+  something else stored in the place meanwhile is leaked, as is what the calls
+  held: a `deinit` of those may never run.
 - **A closure** that has captured a reference into the value (`let name =
   &item.name`, then `{ name }`) does not leave the call, whoever the callee is:
   that is refused where the callee is compiled (§2.4, rule 6), so no caller has

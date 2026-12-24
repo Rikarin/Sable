@@ -3821,8 +3821,11 @@ declared (S3211), and is read and written only where an `unsafe fn` may be
 called (S3470). Nothing else can be `unsafe` (S3471).
 
 `sable build --deny-unsafe` fails the build on any `unsafe` block, `unsafe
-fn` or `unsafe var` in the program's own code (S3472); the standard library and the
-package's dependencies may use them behind safe APIs. An allow-list of the
+fn`, `unsafe init` or `unsafe var` in the program's own code, and on any
+`unowned(unsafe)` property, which is read in no `unsafe` block though nothing
+checks that its object is still there (S3472); the standard library and the
+package's dependencies may use them behind safe APIs. `sable check
+--deny-unsafe` says the same without building. An allow-list of the
 packages that may is not built yet.
 
 ---

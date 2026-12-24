@@ -1859,7 +1859,10 @@ mutating member whose value is not used goes through it as well
 value changed where the `modify` keeps it: its arguments are evaluated after
 the indices and before the access begins (`d[key(x)]!.append(f(x))`), but
 for a closure, which would run inside it, and what throws or waits, and the
-call neither throws nor waits; one the program declares,
+call neither throws nor waits; through `?.` they are evaluated only where
+there is a value, which `get` is asked first, unless they are literals,
+variables or stored fields (`d[k]?.append(f())` does not call `f` for a key
+that is not there); one the program declares,
 rather than the standard library's builtin, only where the receiver is a
 local or an `inout` parameter. Anything else, and an `inout` argument, reads
 with `get` and stores with `set`. A call through it is a call given a

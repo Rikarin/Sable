@@ -160,6 +160,11 @@ protocol, and any it refines, says of it: `associatedtype T: Equatable` and
 `associatedtype T: Sequence where T.Element == Int` are checked where the
 conformance is declared (S3023).
 
+A subclass conforms by what its superclass said, with the same associated types
+and another `Self`. So a class conforms to a protocol that ties an associated
+type to `Self`, with `associatedtype T where T == Self` (or `T == Self?`) or
+`associatedtype T: Source<Self>`, only if it is `final` (S3023).
+
 ### Representation
 
 A **witness table** is a static, read-only record:

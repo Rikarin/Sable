@@ -1621,6 +1621,11 @@ public struct ConformanceChecker {
         let given = site.route.pinned.apply(bound)
         let equivalence = TypeEquivalence.forSymbol(site.route.within)
         for written in associated.constraints {
+            if ConformanceChecker.asksOfSubclasses(type, proto, written) {
+                ConformanceChecker.reportNotForSubclasses(proto, site, "\(associated.name): \(written.toDisplayString())", diagnostics)
+                continue
+            }
+
             let read = AssociatedTypes.throughBase(proto, type.extendedSelf, written).apply(arguments.apply(written))
             for constraint in CompositionTypeSymbol.partsOf(site.route.pinned.apply(read)) {
                 if constraint.isError || Conversions.conforms(given, constraint, equivalence) {
@@ -1667,6 +1672,11 @@ public struct ConformanceChecker {
         let equivalence = TypeEquivalence.forSymbol(site.route.within)
 
         for requirement in proto.sameTypeRequirements {
+            if ConformanceChecker.asksOfSubclasses(type, proto, requirement.left) || ConformanceChecker.asksOfSubclasses(type, proto, requirement.right) {
+                ConformanceChecker.reportNotForSubclasses(proto, site, "\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())", diagnostics)
+                continue
+            }
+
             let leftType = throughConformer.apply(arguments.apply(requirement.left))
             let rightType = throughConformer.apply(arguments.apply(requirement.right))
             if leftType.isError || rightType.isError || equivalence.areSame(leftType, rightType) {
@@ -1684,6 +1694,11 @@ public struct ConformanceChecker {
         }
 
         for requirement in proto.conformanceRequirements {
+            if !(requirement.subject === proto.selfTypeParameter) && ConformanceChecker.asksOfSubclasses(type, proto, requirement.constraint) {
+                ConformanceChecker.reportNotForSubclasses(proto, site, "\(requirement.subject.toDisplayString()): \(requirement.constraint.toDisplayString())", diagnostics)
+                continue
+            }
+
             let subjectType = throughConformer.apply(arguments.apply(requirement.subject))
             if Conversions.satisfies(subjectType, throughConformer.apply(arguments.apply(requirement.constraint)), equivalence) {
                 continue
@@ -1698,6 +1713,28 @@ public struct ConformanceChecker {
                 + "'\(subjectType.toDisplayString())' does not conform to '\(requirement.constraint.toDisplayString())'"
             )
         }
+    }
+
+    /// Whether a type a requirement of a protocol names is another for each
+    /// subclass of the class that conforms: one with Self in it. A subclass
+    /// conforms by what the class said, whose associated types stay as they
+    /// are, so nothing about them and such a type holds for both (#2637).
+    static fn asksOfSubclasses(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ named: TypeSymbol) -> Bool {
+        guard type.typeKind == .Class, !type.isFinal, let conforming = proto.selfTypeParameter else {
+            return false
+        }
+
+        return TypeSubstitution.mentions(named, conforming)
+    }
+
+    static fn reportNotForSubclasses(_ proto: NamedTypeSymbol, _ site: ConformanceSite, _ requirement: String, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_DoesNotConform,
+            site.at,
+            "'\(site.name)' does not conform to '\(proto.name)', which requires '\(requirement)': '\(site.name)' is not 'final', and for a subclass 'Self' is the subclass, "
+            + "where the associated types stay those of '\(site.name)'; make '\(site.name)' 'final'"
+        )
     }
 
     static fn checkFunction(

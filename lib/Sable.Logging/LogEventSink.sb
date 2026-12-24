@@ -145,8 +145,8 @@ final class LogDeliveryCounts: Sendable {
 }
 
 /// A sink and the task that gives it its batches: what each `writeTo`
-/// makes. Its counts are of the events emitted, dropped (the queue full)
-/// and failed (every try of their batch failed, and no buffer kept them, or
+/// makes. Its counts are of the events emitted, dropped (the queue full, or
+/// the buffer) and failed (every try of their batch failed, and no buffer kept them, or
 /// the sink's server refused them).
 @immutable
 public final class LogDelivery: Sendable {
@@ -341,7 +341,10 @@ public final class LogDelivery: Sendable {
             return
         }
 
-        if !buffer.store(batch) {
+        var dropped = 0
+        let isKept = buffer.keep(batch, &dropped)
+        counts.dropped.add(dropped)
+        if !isKept {
             // Where the buffer cannot keep it, it is sent as it would be
             // with none.
             if let left = await LogDelivery.send(batch, sink, batching, counts, sleep) {
@@ -458,7 +461,13 @@ public final class LogDelivery: Sendable {
 /// up again: a file a batch, of CLEF lines, numbered in order. The next
 /// pipeline given the directory sends what is left first. A file that
 /// cannot be read for now stays, and is tried again with the next batch or
-/// at the next period.
+/// at the next period. A batch the sink refuses for good (`LogSinkError`'s
+/// `refused`) is taken out, and does not hold up those after it.
+///
+/// It holds so many bytes at most, 1 GiB unless told: past that its oldest
+/// batches are dropped, said to `SelfLog` and counted by the delivery
+/// (`dropped`). A batch that is more than all of it is not kept, but sent as
+/// with no buffer.
 ///
 /// ```sable
 /// let files = InMemoryFileSystem()
@@ -471,12 +480,20 @@ public final class LogDelivery: Sendable {
 @immutable
 public final class DurableLogBuffer: Sendable {
     public let directory: String
+
+    /// The most bytes it holds; none for no limit.
+    public let sizeLimit: Int?
     let files: any FileSystem
     let next: Atomic<Int>
 
-    public init(_ directory: String, files: any FileSystem = DiskFileSystem()) {
+    // The bytes held, were nothing taken out since they were counted: what
+    // says when to count them again. Not counted yet, -1.
+    let held: Atomic<Int> = Atomic(-1)
+
+    public init(_ directory: String, files: any FileSystem = DiskFileSystem(), sizeLimit: Int? = 1_073_741_824) {
         self.directory = directory
         self.files = files
+        self.sizeLimit = sizeLimit
         var last = 0
         if let names = try? files.list(directory) {
             for name in names {
@@ -524,20 +541,68 @@ public final class DurableLogBuffer: Sendable {
         return FilePath(directory).appending(digits + ".clef").string ?? ""
     }
 
-    /// Keeps the batch: whether it could.
+    /// Keeps the batch, the oldest ones dropped where there is no room:
+    /// whether it could.
     @discardable
     public fn store(_ batch: LogEvent[]) -> Bool {
+        var dropped = 0
+        return keep(batch, &dropped)
+    }
+
+    // `store`, and how many events were dropped to make room added.
+    fn keep(_ batch: LogEvent[], _ dropped: inout Int) -> Bool {
         do {
             if !files.directoryExists(directory) {
                 try files.createDirectory(directory, recursive: true)
             }
 
-            try files.writeBytes(path(next.add(1)), DurableLogBuffer.lines(batch))
+            let bytes = DurableLogBuffer.lines(batch)
+            if !makeRoom(bytes.count, &dropped) {
+                SelfLog.write("the buffer at \(directory) cannot keep a batch: its \(bytes.count) bytes are more than all it holds, \(sizeLimit ?? 0)")
+                return false
+            }
+
+            try files.writeBytes(path(next.add(1)), bytes)
             return true
         } catch {
             SelfLog.write("the buffer at \(directory) cannot keep a batch: \(error.description())")
             return false
         }
+    }
+
+    // The oldest batches dropped until so many bytes more are within the
+    // limit; false where they never are. The files are counted only once
+    // what was written since might be past it.
+    fn makeRoom(_ count: Int, _ dropped: inout Int) -> Bool {
+        guard let limit = sizeLimit else {
+            return true
+        }
+
+        if count > limit {
+            return false
+        }
+
+        let before = held.load()
+        if before >= 0 && before + count <= limit {
+            held.store(before + count)
+            return true
+        }
+
+        let kept = pending()
+        let sizes = kept.map { (try? files.metadata($0).size) ?? 0 }
+        var total = sizes.reduce(0) { $0 + $1 }
+        var at = 0
+        while total + count > limit && at < kept.count {
+            let events = (try? read(kept[at]).count) ?? 0
+            SelfLog.write("the buffer at \(directory) is full (\(limit) bytes): its oldest \(events) events are dropped")
+            remove(kept[at])
+            dropped += events
+            total -= sizes[at]
+            at += 1
+        }
+
+        held.store(total + count)
+        return true
     }
 
     // The batch as a file has it.

@@ -8,6 +8,7 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Logging
+import Sable.Net.Http
 import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
@@ -969,4 +970,98 @@ fn whatIsPushedHasThePolicyOfEachPipeline() async {
     expect(sink.events[1].property("Card") == sink.events[0].property("Card"))
     expect(sink.events[2].property("Card") == sink.events[0].property("Card"))
     expect(open.events[0].property("Card") == DestructuringPolicy().destructure(card))
+}
+
+// A log of a Seq server that answers with the statuses in turn, and 201
+// after them, through a buffer in the files; tried once each.
+fn toSeq(_ statuses: HttpStatus[], _ buffer: DurableLogBuffer?) -> (LogPipeline, FakeHttpHandler) {
+    let served = FakeHttpHandler()
+    for status in statuses {
+        served.respond(status)
+    }
+
+    served.respond(.created, always: true)
+    var batching = LogBatching()
+    batching.retries = 0
+    let sink = SeqSink("http://seq", client: HttpClient(served))
+    return (LoggerConfiguration().sleeping(on: TestClock()).writeTo(sink, batching: batching, durable: buffer).create(), served)
+}
+
+// What is wrong with a batch stays wrong: it is refused, counted and said,
+// and the next is sent.
+@test(arguments: [HttpStatus.badRequest, .contentTooLarge, .unsupportedMediaType, .unprocessableContent])
+fn aBatchTheServerRefusesDoesNotHoldUpTheNext(_ status: HttpStatus) async {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
+    let (log, served) = toSeq([status], buffer)
+    log.info("poison")
+    await log.flush()
+    expect(buffer.pending().isEmpty)
+    log.info("good")
+    await log.flush()
+    await log.close()
+    SelfLog.disable()
+    expect(served.requests.count == 2 && buffer.pending().isEmpty)
+    expect(log.deliveries[0].failed == 1 && log.deliveries[0].emitted == 1)
+    let lines = said.withLock { $0 }
+    expect(lines.count == 1 && lines[0].contains("refused 1 of 1 events") && lines[0].contains("\(status.code)"), "\(lines)")
+}
+
+// What is wrong with the server, or the way to it, may be put right: the
+// batch stays, and is sent before the next.
+@test(arguments: [HttpStatus.unauthorized, .forbidden, .notFound, .requestTimeout, .tooManyRequests, .internalServerError, .serviceUnavailable])
+fn aBatchTheServerCannotTakeYetIsKept(_ status: HttpStatus) async {
+    let buffer = DurableLogBuffer("p", files: InMemoryFileSystem())
+    let (log, served) = toSeq([status], buffer)
+    log.info("one")
+    await log.flush()
+    expect(buffer.pending().count == 1 && log.deliveries[0].failed == 0)
+    log.info("two")
+    await log.flush()
+    await log.close()
+    expect(served.requests.count == 3 && buffer.pending().isEmpty)
+    expect(log.deliveries[0].failed == 0 && log.deliveries[0].emitted == 2)
+}
+
+// A buffer has a limit: past it the oldest batches go, counted and said.
+@test
+fn aFullBufferDropsItsOldestBatches() async {
+    let said = Mutex<String[]>([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let files = InMemoryFileSystem()
+    let sample = DurableLogBuffer("sample", files: files)
+    sample.store([LogEvent(level: .Info, template: "m0", timestamp: .fromUnix(0))])
+    let size = try! files.readBytes(sample.pending()[0]).count
+
+    var batching = LogBatching()
+    batching.retries = 0
+    let sink = Flaky(failing: 5)
+    let buffer = DurableLogBuffer("b", files: files, sizeLimit: 3 * size + size / 2)
+    let log = LoggerConfiguration().sleeping(on: TestClock()).writeTo(sink, batching: batching, durable: buffer).create()
+    for i in 0..<5 {
+        log.write(LogEvent(level: .Info, template: "m\(i)", timestamp: .fromUnix(0)))
+        await log.flush()
+    }
+
+    expect(buffer.pending().count == 3 && log.deliveries[0].dropped == 2)
+    log.write(LogEvent(level: .Info, template: "m5", timestamp: .fromUnix(0)))
+    await log.flush()
+    await log.close()
+    SelfLog.disable()
+    expect(sink.events.map { $0.message } == ["m3", "m4", "m5"], "\(sink.events.map { $0.message })")
+    expect(log.deliveries[0].dropped == 3 && log.deliveries[0].emitted == 3)
+    expect(said.withLock { $0 }.filter { $0.contains("is full") && $0.contains("1 events are dropped") }.count == 3, "\(said.withLock { $0 })")
+
+    // One that is more than the whole of it is not kept, and drops nothing.
+    let small = DurableLogBuffer("b2", files: files, sizeLimit: size + size / 2)
+    expect(small.store([LogEvent(level: .Info, template: "m0", timestamp: .fromUnix(0))]))
+    expect(!small.store([LogEvent(level: .Info, template: "m1", timestamp: .fromUnix(0)), LogEvent(level: .Info, template: "m2", timestamp: .fromUnix(0))]))
+    expect(small.pending().count == 1)
 }

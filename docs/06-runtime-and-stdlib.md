@@ -4364,7 +4364,10 @@ $row
   what it emitted, dropped and failed (`deliveries`). A `DurableLogBuffer`
   keeps batches in files until the sink takes them, so a restart while the
   sink is down loses nothing (a test ends a process with its sink down
-  and sends what it left from another). `flush()` and `close()` wait for the sinks.
+  and sends what it left from another). It holds 1 GiB unless told
+  (`sizeLimit`), its oldest batches dropped and counted past that, and lets
+  go of a batch the sink refuses for good, as the HTTP sinks say of one
+  answered 400, 413, 415 or 422. `flush()` and `close()` wait for the sinks.
 - **An event cannot look like two.** A text formatter or sink (an output
   template's, syslog's, and `Sable.Diagnostics`' `SimpleLogFormatter` and
   `SystemdLogFormatter`) escapes each control character of a message as it

@@ -55,10 +55,23 @@ static wchar_t *to_wide(const char *bytes) {
 
 // A path as the system's functions take it. One of more than 260 units, or of
 // a directory of more than 248, they take only as written ('\\\\?\\'), where '/',
-// '.' and '..' are names like any others: so it is made whole first.
+// '.' and '..' are names like any others: so it is made whole first. It is
+// the whole path that counts: a relative one is as long as the current
+// directory's and its own.
 static wchar_t *to_wide_path(const char *bytes) {
+    enum { LONG = 240 };
     wchar_t *wide = to_wide(bytes);
-    if (wcslen(wide) < 240 || wcsncmp(wide, L"\\\\?\\", 4) == 0 || wcsncmp(wide, L"\\\\.\\", 4) == 0) {
+    size_t given = wcslen(wide);
+    if (given < LONG) {
+        bool drive = given >= 2 && wide[1] == L':';
+        bool rooted = given == 0 || wide[0] == L'\\' || wide[0] == L'/' || (drive && given >= 3 && (wide[2] == L'\\' || wide[2] == L'/'));
+        // ("C:x" is from a directory of C:'s own, which only the system knows.)
+        if (rooted || (!drive && given + GetCurrentDirectoryW(0, NULL) < LONG)) {
+            return wide;
+        }
+    }
+
+    if (wcsncmp(wide, L"\\\\?\\", 4) == 0 || wcsncmp(wide, L"\\\\.\\", 4) == 0) {
         return wide;
     }
 
@@ -71,7 +84,8 @@ static wchar_t *to_wide_path(const char *bytes) {
     // Room for the longer of the two prefixes before it.
     wchar_t *full = whole + 8;
     DWORD length = GetFullPathNameW(wide, room, full, NULL);
-    if (length == 0 || length >= room) {
+    // (A device's name, "NUL", is made '\\.\NUL', and is short.)
+    if (length == 0 || length >= room || length < LONG) {
         free(whole);
         return wide;
     }

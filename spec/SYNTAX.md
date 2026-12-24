@@ -885,7 +885,10 @@ public open class Document: Serializable, Equatable {
   one it inherits.
 - A subclass's own initialiser calls `super.init(…)` on every path that
   returns, or delegates with `self.init(…)` (S3143), once: not again on the
-  same path, nor in a loop. Only a superclass made with the implicit `init()`
+  same path, nor in a loop. Either is called in the initialiser's own body
+  alone, of any type (S3019): not in a method, an accessor, a `deinit` or a
+  static member, nor in a closure or a local function, which may run later or
+  twice; and neither is a value (S3020). Only a superclass made with the implicit `init()`
   may be left to it: one that never calls `super.init` has that `init()`
   called for it, before the body begins.
 - The order is the fields, then `super.init(…)`, then the rest. Each of the

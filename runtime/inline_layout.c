@@ -264,6 +264,17 @@ typedef struct InlineLinks {
     int64_t count, capacity;
 } InlineLinks;
 
+// Room of the runtime's own for as long as a change takes: C's memory, the
+// old block kept in it where one is given, or the program ends.
+static void *working_memory(void *old, int64_t size) {
+    void *room = realloc(old, size == 0 ? 1 : memory_size(size));
+    if (room == NULL) {
+        no_memory();
+    }
+
+    return room;
+}
+
 static void collect_value(const SableInlineLayout *layout, const uint8_t *base, const uint8_t *p, InlineLinks *links);
 
 static void collect_element(const SableInlineSlot *slot, const uint8_t *base, const uint8_t *p, InlineLinks *links) {
@@ -282,7 +293,7 @@ static void collect_value(const SableInlineLayout *layout, const uint8_t *base, 
             if (offset != 0) {
                 if (links->count == links->capacity) {
                     links->capacity = links->capacity < 8 ? 8 : links->capacity * 2;
-                    links->links = realloc(links->links, (size_t)links->capacity * sizeof(InlineLink));
+                    links->links = working_memory(links->links, elements_size(links->capacity, (int64_t)sizeof(InlineLink)));
                 }
 
                 links->links[links->count++] = (InlineLink){ field - base, field - base + offset, slot->width, slot->layout };
@@ -444,7 +455,7 @@ void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, co
     SableBlock *block = *slot;
     uint8_t *copy = NULL;
     if (element >= block->bytes && element < block->bytes + block->length) {
-        copy = malloc((size_t)(size > 0 ? size : 1));
+        copy = working_memory(NULL, size);
         memcpy(copy, element, (size_t)size);
         element = copy;
     }
@@ -496,7 +507,7 @@ void sable_inline_assign_bytes(SableBlock **slot, const SableInlineLayout *root,
 
     // Short text, the usual case, is encoded on the stack.
     uint8_t small[256];
-    uint8_t *encoded = width + count <= (int64_t)sizeof small ? small : malloc((size_t)(width + count));
+    uint8_t *encoded = width + count <= (int64_t)sizeof small ? small : working_memory(NULL, width + count);
     if (s->kind == INLINE_BOUNDED) {
         write_unsigned(encoded, width, (uint32_t)count);
     } else {
@@ -524,7 +535,7 @@ void sable_inline_assign(SableBlock **slot, const SableInlineLayout *root, const
     SableBlock *block = *slot;
     uint8_t *copy = NULL;
     if (value >= block->bytes && value < block->bytes + block->length) {
-        copy = malloc((size_t)(size > 0 ? size : 1));
+        copy = working_memory(NULL, size);
         memcpy(copy, value, (size_t)size);
         value = copy;
     }

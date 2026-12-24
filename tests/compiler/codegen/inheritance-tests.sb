@@ -900,3 +900,138 @@ async fn main() {
     let pair = Pairs(("x", 4))
     print("\(pair.first()) \(pair.second())")
 }
+//=== super-in-a-closure-is-the-objects-it-captured
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1783: refused, "SIL lowering does not handle the expression 'super'".
+// '[weak self]' holds the object no more by 'super' than by 'self'.
+module Test
+
+open class Base<T: Hashable> {
+    var stored: Int = 3
+    var items: Int[] = [1, 2, 3]
+    let given: T
+
+    init(given: T) { self.given = given }
+
+    open fn name() -> String => "base \(given)"
+    open fn twice(_ n: Int) -> Int => n * 2
+    open fn later(_ n: Int) async -> Int {
+        await Task.yield()
+        return n + 1
+    }
+    open var size: Int {
+        get => stored
+        set { stored = newValue }
+    }
+    open subscript(i: Int) -> Int {
+        get => items[i]
+        set { items[i] = newValue }
+    }
+}
+
+open class Middle: Base<String> {
+    override fn twice(_ n: Int) -> Int => super.twice(n) + 1
+}
+
+final class Derived: Middle {
+    let own: Int = 7
+
+    override fn name() -> String => "derived"
+    override fn twice(_ n: Int) -> Int => 0
+    override fn later(_ n: Int) async -> Int => 0
+    override var size: Int {
+        get => -1
+        set { }
+    }
+    override subscript(i: Int) -> Int {
+        get => -1
+        set { }
+    }
+
+    fn method() -> String {
+        let ask = { "\(super.name()) \(self.name()) \(own)" }
+        return ask()
+    }
+
+    fn property() -> String {
+        let ask = { () in
+            super.size += 4
+            super.size = super.size + 1
+            return super.size
+        }
+        return "\(ask()) \(size) \({ super.stored }())"
+    }
+
+    fn element() -> Int {
+        let ask = { () in
+            super[1] = 20
+            super[1] += 1
+            return super[1] + super[0]
+        }
+        return ask()
+    }
+
+    fn nested() -> Int {
+        let outer = { () in
+            let inner = { super.twice(4) }
+            return inner() + super.twice(1)
+        }
+        return outer()
+    }
+
+    fn local(_ n: Int) -> Int {
+        fn below(_ n: Int) -> Int => n == 0 ? 0 : super.twice(n) + below(n - 1)
+        return below(n)
+    }
+
+    fn reference() -> Int {
+        let ask = { () in
+            let f = super.twice
+            return f(10)
+        }
+        return ask()
+    }
+
+    fn escaping() -> () -> String => { super.name() }
+
+    fn waits() async -> Int {
+        let ask = { () async in await super.later(5) }
+        return await ask()
+    }
+
+    fn weakly() -> () -> String {
+        return [weak self] {
+            guard let self else { return "gone" }
+            return super.name()
+        }
+    }
+
+    fn unownedly() -> () -> Int => [unowned self] { super.twice(3) + own }
+    fn strongly() -> () -> Int => [self] { super.twice(3) + own }
+
+    var lazily: String { get { return [1, 2].map { "\(super.twice($0))" }.joined(separator: ",") } }
+
+    deinit { print("gone \({ super.twice(2) }())") }
+}
+
+fn main() async {
+    var kept: () -> String = { "" }
+    do {
+        let it = Derived(given: "x")
+        print(it.method())
+        print(it.property())
+        print(it.element())
+        print(it.nested())
+        print(it.local(3))
+        print(it.reference())
+        print(it.escaping()())
+        print(await it.waits())
+        kept = it.weakly()
+        print(kept())
+        print("\(it.unownedly()()) \(it.strongly()())")
+        print(it.lazily)
+    }
+
+    print(kept())
+}

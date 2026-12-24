@@ -400,6 +400,11 @@ loan is an access, a read, that lasts until the call or the `for` it is lent
 to is done: `log.file.read(log.rotate())`, where `rotate` stores another file,
 traps with "overlapping accesses to the same storage".
 
+An access covers a path: a variable, then the fields, tuple elements and
+optionals inside it, an array's elements being one. `two(&t.0, &t.1)` is two
+places; `grow(&t.0, &t.0)`, `take(&t, &t.0)` and `o?.absorb(&o!.xs)` are
+refused (S3062), generic code given an `any P` as any other.
+
 **When a place is evaluated.** What is written is evaluated from left to right,
 each part once, and an access begins after all of it:
 

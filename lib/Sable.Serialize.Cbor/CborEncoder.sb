@@ -1,6 +1,9 @@
 module Sable.Serialize.Cbor
 
+import Sable.Math
 import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Text
 
 /// The Encoder that writes CBOR (RFC 8949) in its preferred serialization:
 /// each length and integer in as few bytes as hold it, a float in 16, 32 or
@@ -138,6 +141,87 @@ public final class CborEncoder: Encoder {
     public fn encodeFloat(_ value: F64) throws(SerializeError) {
         try beginItem()
         appendCborFloat(&written, value)
+    }
+
+    /// The number with every digit: an integer of 64 bits or a float where
+    /// one is it, and otherwise a bignum (tag 2 or 3) or a decimal fraction
+    /// (tag 4, RFC 8949 §3.4.4).
+    ///
+    /// ```sable
+    /// let encoder = CborEncoder()
+    /// try! encoder.encodeNumber(text: "184467440737095516.17")
+    /// let bytes = try! encoder.bytes()
+    /// assert(bytes[0..<4] == [0xC4, 0x82, 0x21, 0xC2])
+    /// assert(try! CborDecoder.parse(bytes).decodeNumberText() == "184467440737095516.17")
+    /// ```
+    public fn encodeNumber(text: String) throws(SerializeError) {
+        if let whole = try? Int.parse(text) {
+            try encodeInt(whole)
+            return
+        }
+
+        if let whole = try? U64.parse(text) {
+            try encodeUInt(whole)
+            return
+        }
+
+        if let value = exactF64(text) {
+            try encodeFloat(value)
+            return
+        }
+
+        let bytes = text.utf8Bytes()
+        let number = JsonDecimal(bytes, 0, bytes.count)
+        let power = number.exponent - number.digits.count
+        if number.isHuge {
+            throw fault("\(text) is past what a decimal fraction holds")
+        }
+
+        // An integer has its zeros written out, where they are few.
+        var digits = number.digits
+        let whole = power >= 0 && power <= 40
+        if whole {
+            for _ in 0..<power {
+                digits.append(0x30)
+            }
+        } else {
+            try encodeTag(4)
+            try beginSequence(count: 2)
+            try encodeInt(power)
+        }
+
+        guard let magnitude = try? BigInt.parse(String.fromUtf8Lossy(digits)) else {
+            throw fault("\(text) is not a number")
+        }
+
+        try encodeInteger(number.negative ? -magnitude : magnitude)
+        if !whole {
+            try endSequence()
+        }
+    }
+
+    // An integer of any size, a bignum only past 64 bits.
+    fn encodeInteger(_ value: BigInt) throws(SerializeError) {
+        // The argument of an integer's head: a negative one's is -1 - value.
+        let argument = value.isNegative ? -(value + BigInt(1)) : value
+        if let small = U64.exactly(argument) {
+            if value.isNegative {
+                try encodeNegative(small)
+            } else {
+                try encodeUInt(small)
+            }
+
+            return
+        }
+
+        var magnitude = argument.toBytes(.Big)
+        if magnitude[0] == 0 {
+            // The byte that keeps the sign.
+            magnitude.remove(at: 0)
+        }
+
+        try encodeTag(value.isNegative ? 3 : 2)
+        try encodeBytes(magnitude)
     }
 
     public fn encodeString(_ value: String) throws(SerializeError) {

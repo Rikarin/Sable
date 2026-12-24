@@ -1,6 +1,9 @@
 module Sable.Serialize.Cbor
 
+import Sable.Math
 import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Text
 import Sable.Time
 
 /// The Decoder that reads CBOR (RFC 8949), as CborEncoder writes it: a value
@@ -120,7 +123,8 @@ public final class CborDecoder: Decoder {
         return node >= 0 && document.kind(node) == kind
     }
 
-    /// What the value is, its tags aside; a simple value is a Number.
+    /// What the value is, its tags aside; a simple value is a Number, and so
+    /// are the integer that tagged bytes are and a decimal fraction (tag 4).
     public var kind: DecodedKind {
         get {
             if node < 0 {
@@ -132,7 +136,7 @@ public final class CborDecoder: Decoder {
                 case .Negative  => .Number
                 case .Bytes     => isBignum ? .Number : .Bytes
                 case .Text      => .String
-                case .Array     => .Sequence
+                case .Array     => isDecimalFraction ? .Number : .Sequence
                 case .Map       => .Map
                 case .Tag       => .Missing
                 case .Bool      => .Bool
@@ -157,7 +161,7 @@ public final class CborDecoder: Decoder {
                 case .Negative  => "an integer"
                 case .Bytes     => "bytes"
                 case .Text      => "a string"
-                case .Array     => "an array"
+                case .Array     => isDecimalFraction ? "a decimal fraction" : "an array"
                 case .Map       => "a map"
                 case .Tag       => "a tag"
                 case .Bool      => "a Bool"
@@ -212,6 +216,52 @@ public final class CborDecoder: Decoder {
         }
     }
 
+    // Whether the value is an array tagged 4, of an exponent and an integer.
+    var isDecimalFraction: Bool {
+        get {
+            if tag != 4 || !holds(.Array) || document.count(node) != 2 {
+                return false
+            }
+
+            let exponent = CborDecoder(document, node + 1, parent: self, key: none, index: 0)
+            let mantissa = CborDecoder(document, document.afters[node + 1], parent: self, key: none, index: 1)
+            return exponent.tag == none && exponent.isInteger && mantissa.isInteger
+        }
+    }
+
+    // Whether the value is an integer, a bignum among them.
+    var isInteger: Bool => holds(.Unsigned) || holds(.Negative) || isBignum
+
+    // The integer, of any size, in decimal.
+    fn integerDigits() -> String {
+        if isBignum {
+            let magnitude = BigInt(bytes: document.data(node), endian: .Big, signed: false)
+            return "\(tag == 3 ? BigInt(-1) - magnitude : magnitude)"
+        }
+
+        return integerText(holds(.Negative), document.head(node).argument)
+    }
+
+    // The decimal fraction's digits: with a point where that takes no more
+    // zeros than JsonDecimal's text has, and otherwise with an exponent.
+    fn fractionText() -> String {
+        let power = CborDecoder(document, node + 1, parent: self, key: none, index: 0).integerDigits()
+        let mantissa = CborDecoder(document, document.afters[node + 1], parent: self, key: none, index: 1).integerDigits()
+        let negative = mantissa.hasPrefix("-")
+        let digits = mantissa.utf8Count - (negative ? 1 : 0)
+        if let places = try? Int.parse(power), places < 0 && places > -digits {
+            // As it is, the zeros it ends with too.
+            let point = mantissa.utf8Count + places
+            let bytes = mantissa.utf8Bytes()
+            return .fromUtf8Lossy(bytes[0..<point]) + "." + .fromUtf8Lossy(bytes[point...])
+        }
+
+        let text = "\(mantissa)e\(power)"
+        let bytes = text.utf8Bytes()
+        let number = JsonDecimal(bytes, 0, bytes.count)
+        return number.isHuge ? text : number.text()
+    }
+
     // The integer: whether it is negative, and its value or n of -1 - n.
     fn integer(_ expected: String) throws(SerializeError) -> (negative: Bool, value: U64) {
         if isBignum {
@@ -259,8 +309,32 @@ public final class CborDecoder: Decoder {
         return value
     }
 
-    /// A float of any size, or an integer as the nearest one.
+    /// A number with every digit: an integer or a bignum, a decimal fraction,
+    /// or a float's shortest form.
+    public fn decodeNumberText() throws(SerializeError) -> String {
+        if isInteger {
+            return integerDigits()
+        }
+
+        if isDecimalFraction {
+            return fractionText()
+        }
+
+        return formatNumber(try decodeFloat())
+    }
+
+    /// A float of any size, or an integer or a decimal fraction as the
+    /// nearest one.
     public fn decodeFloat() throws(SerializeError) -> F64 {
+        if isDecimalFraction {
+            let text = fractionText()
+            guard let value = finiteF64(text) else {
+                throw invalid("\(text) is out of range")
+            }
+
+            return value
+        }
+
         if isBignum {
             var value = 0.0
             for byte in document.data(node) {

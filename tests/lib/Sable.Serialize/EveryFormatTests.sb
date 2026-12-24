@@ -1,5 +1,6 @@
 module EveryFormatTests
 
+import Sable.Math
 import Sable.Serialize
 import Sable.Serialize.Cbor
 import Sable.Serialize.Csv
@@ -524,4 +525,119 @@ fn aBinaryFormatNarrowsWhatAnF32Has() throws {
     let error = SerializeError.InvalidValue(path: "$", reason: "1e+40 is out of range")
     expectThrows(error) { _ = try Cbor.decode(F32.self, from: try Cbor.encode(1e40)) }
     expectThrows(error) { _ = try MessagePack.decode(F32.self, from: try MessagePack.encode(1e40)) }
+}
+
+// ---- Decimals (#2957, #2958) -----------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+struct Price {
+    var amount: Decimal
+}
+
+// The formats that are text, a price around its number in each.
+let priceFormats: (String, String, String)[] = [
+    ("JSON", "{\"amount\":", "}"),
+    ("TOML", "amount = ", "\n"),
+    ("YAML", "amount: ", "\n"),
+    ("XML", "<r><amount>", "</amount></r>"),
+    ("CSV", "amount\r\n", "\r\n"),
+]
+
+fn writtenPrice(_ value: Price, _ format: String) throws(SerializeError) -> String {
+    return match format {
+        case "JSON" => try Json.encode(value)
+        case "TOML" => try Toml.encode(value)
+        case "YAML" => try Yaml.encode(value)
+        case "XML"  => try Xml.encode(value, root: "r")
+        case _      => try Csv.encode([value])
+    }
+}
+
+// The greatest, the least, 21 digits, the least above zero, and others no
+// F64 or no integer of 64 bits is.
+let decimals: String[] = [
+    "79228162514264337593543950335", "-79228162514264337593543950335", "1234567890123456789.12", "-1234567890123456789.12", "184467440737095516160.01",
+    "0.0000000000000000000000000001", "-7.9228162514264337593543950335", "18446744073709551615", "18446744073709551616", "18446744073709551617",
+    "-9223372036854775809", "-18446744073709551616", "-18446744073709551617", "9007199254740993", "1.10", "1.0", "0", "-0.5", "100000000000000000000",
+]
+
+@test(arguments: priceFormats)
+fn aDecimalIsWrittenAndReadWithEveryDigitAsText(_ format: (String, String, String)) throws {
+    let (name, before, after) = format
+    for digits in decimals {
+        let price = Price { amount: try Decimal.parse(digits) }
+        let text = try writtenPrice(price, name)
+        if name != "TOML" {
+            assertEqual(text, before + digits + after)
+        }
+
+        assertEqual(try read(Price.self, text, name), price)
+        // TOML's integers have 64 bits.
+        if name != "TOML" || digits.contains(".") || (try? Int.parse(digits)) != none {
+            assertEqual("\(try read(Price.self, before + digits + after, name).amount)", digits)
+        }
+    }
+}
+
+@test
+fn tomlWritesADecimalItHasNoNumberForAsAString() throws {
+    for (digits, text) in [
+        ("1234567890123456789.12", "\"1234567890123456789.12\""), ("79228162514264337593543950335", "\"79228162514264337593543950335\""), ("19.99", "19.99"),
+        ("12", "12"),
+    ] {
+        assertEqual(try Toml.encode(Price { amount: try Decimal.parse(digits) }), "amount = \(text)\n")
+    }
+
+    assertEqual("\(try Toml.decode(Price.self, from: "amount = +1_234.50\n").amount)", "1234.50")
+    assertEqual("\(try Toml.decode(Price.self, from: "amount = 0xFF\n").amount)", "255")
+    expectThrows { _ = try Toml.decode(Price.self, from: "amount = \"a\"\n") }
+    expectThrows { _ = try Toml.decode(Price.self, from: "amount = inf\n") }
+}
+
+@test
+fn aDecimalGoesThroughTheBinaryFormatsWhole() throws {
+    for digits in decimals {
+        let price = Price { amount: try Decimal.parse(digits) }
+        assertEqual(try Cbor.decode(Price.self, from: try Cbor.encode(price)), price)
+        assertEqual(try MessagePack.decode(Price.self, from: try MessagePack.encode(price)), price)
+        let exact = CborEncoder(conformance: .Deterministic)
+        try price.encode(to: exact)
+        assertEqual(try Price.decode(from: try CborDecoder.parse(try exact.bytes(), conformance: .Deterministic)), price)
+    }
+
+    // A number still, where one is it; and otherwise its digits.
+    assertEqual(try MessagePack.encode(try Decimal.parse("0.5")), try MessagePack.encode(0.5))
+    assertEqual(try MessagePack.encode(try Decimal.parse("1234567890123456789.12")), try MessagePack.encode("1234567890123456789.12"))
+    expectThrows { _ = try MessagePack.decode(Decimal.self, from: try MessagePack.encode("a")) }
+}
+
+// Digits before a point and after it left out, a '+' and zeros before, and
+// an exponent, as each format that is lax about them takes them.
+@test(arguments: ["XML", "YAML", "CSV"])
+fn aDecimalIsReadHoweverItsFormatWritesNumbers(_ name: String) throws {
+    let format = priceFormats.first { $0.0 == name }!
+    for (written, digits) in [
+        (".5", "0.5"), ("5.", "5"), ("+1.50", "1.50"), ("-007.50", "-7.50"), ("000", "0"), ("1.2e3", "1200"), ("5.E-1", "0.5"),
+        ("+01234567890123456789.12", "1234567890123456789.12"),
+    ] {
+        assertEqual("\(try read(Price.self, format.1 + written + format.2, name).amount)", digits, "\(name) \(written)")
+    }
+
+    for written in [".", "1.2.3", "1e", "e5", "--1", "1x", "79228162514264337593543950336", "INF", ".inf", "NaN"] {
+        expect((try? read(Price.self, format.1 + written + format.2, name)) == none, "\(name) \(written)")
+    }
+}
+
+// Any number of any format is one, with all its digits, in the others.
+@test
+fn aLargeNumberOfADocumentKeepsItsDigits() throws {
+    for digits in ["12345678901234567890123", "-0.12345678901234567890123", "1e+400"] {
+        let value = try Json.decode(JsonValue.self, from: digits)
+        assertEqual(try Yaml.encode(value), digits + "\n")
+        assertEqual(try Csv.encode([[value]]), digits + "\r\n")
+        assertEqual(render(try Yaml.decode(JsonValue.self, from: digits)), digits)
+        assertEqual(render(try Cbor.decode(JsonValue.self, from: try Cbor.encode(value))), digits)
+        assertEqual(try Json.encode(try Yaml.decode(YamlNode.self, from: digits)), digits)
+        assertEqual(try Yaml.encode(try Json.decode(YamlNode.self, from: digits)), digits + "\n")
+    }
 }

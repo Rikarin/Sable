@@ -413,78 +413,6 @@ struct InterfaceFingerprint {
         return names
     }
 
-    /// Whether 'name' is in the text as a whole word: not part of a longer
-    /// identifier, as 'Point' is of 'CodePoint'.
-    static fn mentionsWord(_ text: String, _ name: String) -> Bool {
-        let haystack = text.utf8Bytes()
-        let needle = name.utf8Bytes()
-        if needle.isEmpty || needle.count > haystack.count {
-            return false
-        }
-
-        var at = 0
-        while at + needle.count <= haystack.count {
-            var same = true
-            for k in 0..<needle.count {
-                if haystack[at + k] != needle[k] {
-                    same = false
-                    break
-                }
-            }
-
-            if same {
-                let end = at + needle.count
-                if (at == 0 || !InterfaceFingerprint.identifierPartBefore(haystack, at)) && (end == haystack.count || !InterfaceFingerprint.identifierPartAt(haystack, end)) {
-                    return true
-                }
-            }
-
-            at += 1
-        }
-
-        return false
-    }
-
-    /// Whether the scalar ending just before byte 'at' is a letter, a
-    /// digit or '_' (.NET's 'char.IsLetterOrDigit', on one UTF-16 unit).
-    static fn identifierPartBefore(_ bytes: U8[], _ at: Int) -> Bool {
-        var start = at - 1
-        while start > 0 && (bytes[start] & 0xC0) == 0x80 {
-            start -= 1
-        }
-
-        return InterfaceFingerprint.isLetterOrDigit(InterfaceFingerprint.scalarAt(bytes, start))
-    }
-
-    static fn identifierPartAt(_ bytes: U8[], _ at: Int) -> Bool {
-        return InterfaceFingerprint.isLetterOrDigit(InterfaceFingerprint.scalarAt(bytes, at))
-    }
-
-    static fn isLetterOrDigit(_ c: Char) -> Bool {
-        if c.codePoint < 0x80 {
-            return c.isAsciiAlphanumeric || c == '_'
-        }
-
-        // A scalar past the Basic Multilingual Plane is two UTF-16 units to
-        // .NET, neither of them a letter.
-        return c.codePoint < 0x10000 && (c.isLetter || c.generalCategory == .DecimalNumber)
-    }
-
-    /// The scalar whose UTF-8 starts at byte 'at'.
-    static fn scalarAt(_ bytes: U8[], _ at: Int) -> Char {
-        var end = at + 1
-        while end < bytes.count && (bytes[end] & 0xC0) == 0x80 {
-            end += 1
-        }
-
-        let text = String.fromUtf8Lossy(bytes[at..<end])
-        for c in text {
-            return c
-        }
-
-        return ' '
-    }
-
     /// The names a text may declare a type by: each word after one that
     /// starts a type's declaration, in a comment too. The standard library's
     /// are found so, without parsing a file of it (#182).
@@ -509,8 +437,10 @@ struct InterfaceFingerprint {
                 continue
             }
 
-            // The shortest is 'enum', the longest 'typealias'.
-            if at - start >= 4 && at - start <= 9 {
+            // The shortest is 'enum', the longest 'typealias'; and each
+            // starts with one of 'a', 'c', 'e', 'p', 's', 't' and 'u'.
+            let first = bytes[start]
+            if at - start >= 4 && at - start <= 9 && (first == 0x61 || first == 0x63 || first == 0x65 || first == 0x70 || first >= 0x73 && first <= 0x75) {
                 declares = InterfaceFingerprint.typeStarters.contains(.fromUtf8Lossy(bytes[start..<at]))
             }
         }
@@ -703,8 +633,10 @@ struct InterfaceFingerprint {
 
     /// The simple names of the types a file's extensions extend: all that
     /// the program's 'concreteTypeNames' can change of its interface.
-    static fn extendedNames(_ tree: SourceFile) -> String[] {
-        var names: String[] = []
+    static fn extendedNames(_ tree: SourceFile) -> String[] => InterfaceFingerprint.extensionsIn(tree).compactMap({ InterfaceFingerprint.lastName($0) })
+
+    static fn extensionsIn(_ tree: SourceFile) -> ExtensionDeclarationSyntax[] {
+        var found: ExtensionDeclarationSyntax[] = []
         var pending = InterfaceFingerprint.members(tree.root)
         while !pending.isEmpty {
             let node = pending.removeLast()
@@ -712,8 +644,46 @@ struct InterfaceFingerprint {
                 pending.append(member)
             }
 
-            if let extended = ExtensionDeclarationSyntax.cast(node), let name = InterfaceFingerprint.lastName(extended) {
-                names.append(name)
+            if let extended = ExtensionDeclarationSyntax.cast(node) {
+                found.append(extended)
+            }
+        }
+
+        return found
+    }
+
+    /// The simple names of the types the files' extensions extend, but for
+    /// those written alone that their module declares a type by: that one is
+    /// meant, whatever another module or the standard library has.
+    static fn namesOfOthers(_ trees: SourceFile[]) -> Set<String> {
+        var modules: String[] = []
+        var declared: Dictionary<String, Set<String>> = [:]
+        for tree in trees {
+            let named = UnitFacts.of(tree).moduleName ?? ""
+            modules.append(named)
+            for member in InterfaceFingerprint.members(tree.root) {
+                guard InterfaceFingerprint.isType(member) else {
+                    continue
+                }
+
+                // One private to its file is no other's.
+                let name = InterfaceFingerprint.declaredName(member)
+                let header = member.descendantTokens().prefix(while: { $0.name != name })
+                if !header.contains(where: { $0.kind == SableKind.PrivateKeyword.raw }) {
+                    declared[named, default: Set<String>()].insert(name)
+                }
+            }
+        }
+
+        var names = Set<String>()
+        for (i, tree) in trees.enumerated() {
+            let own = declared[modules[i]] ?? Set()
+            for extended in InterfaceFingerprint.extensionsIn(tree) {
+                if let name = InterfaceFingerprint.lastName(extended) {
+                    if !own.contains(name) || extended.type.node.descendantTokens().count(where: { _ in true }) > 1 {
+                        names.insert(name)
+                    }
+                }
             }
         }
 

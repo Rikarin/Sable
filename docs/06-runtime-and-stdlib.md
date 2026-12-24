@@ -1309,7 +1309,11 @@ that opens a `Type` as a `T` of no protocol, of any type taken as a `Type`
 (#970). In a program compiled in units no unit knows whether another does (#928): each has the
 describers of all it boxes, and a function that registers them, which the
 build calls only where one of the units may write a value out by its
-describer (docs/05 §5.4). Eight
+describer (docs/05 §5.4). A type of the library that keeps an array with holes
+in it (`Deque`, `SlabPool`, the tree of `SortedDictionary` and `SortedSet`)
+has no parts to tell of: which places hold a value only its own code knows. A
+part of such a type is written as its `debugDescription()` says,
+`Holder(names: Deque(["a"]))`, or by its name where it has none (#2586). Eight
 objects inside one another are followed, through existentials as through
 fields, and the ninth is `...`, so that a cycle through existentials ends. It
 is only the description the compiler writes for a class that counts: a tree of

@@ -873,6 +873,69 @@ async fn main() {
     let read = { (c: Connection) async -> String in await named(c) }
     print(await read(Connection(4)))
 }
+//=== many-calls-wait-for-an-actor-in-order
+//@ agree:
+//@ env: SABLE_WORKERS=1
+//@ timeout: 120
+// (#1997) A hundred thousand calls come while the actor is held, by the main
+// thread, which the one worker is not: they run by priority, and in the order
+// they came. Each was put behind all that waited, one step at a time, which
+// took minutes; it is as many steps as there are bands now.
+import Sable.Concurrency
+
+private let calls = 100_000
+
+actor Desk {
+    var seen: (band: Int, place: Int)[] = []
+
+    fn call(_ band: Int, _ place: Int) {
+        seen.append((band: band, place: place))
+    }
+
+    fn hold() -> Task<Void>[] {
+        let came = Atomic(0)
+        let priorities: TaskPriority[] = [.high, .medium, .low, .background]
+        var tasks: Task<Void>[] = []
+        for i in 0..<calls {
+            let band = i * 7 % 4
+            tasks.append(Task.detached(priority: priorities[band]) {
+                let place = came.update { $0 + 1 }
+                await self.call(band, place)
+            })
+        }
+
+        while came.load() < calls {
+            Thread.yield()
+        }
+
+        // The worker runs this once the last of them waits.
+        let after = Atomic(false)
+        tasks.append(Task.detached { after.store(true) })
+        while !after.load() {
+            Thread.yield()
+        }
+
+        return tasks
+    }
+
+    fn inOrder() -> Bool {
+        for i in 1..<seen.count {
+            let (before, here) = (seen[i - 1], seen[i])
+            if before.band > here.band || before.band == here.band && before.place >= here.place {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+let desk = Desk()
+for task in await desk.hold() {
+    await task.value
+}
+
+print("\(await desk.seen.count) \(await desk.inOrder())")
 //=== a-cancellation-handler-has-run-as-the-call-returns
 //@ agree:
 // (#2005) It is run by the thread that cancels, here one held at a gate in

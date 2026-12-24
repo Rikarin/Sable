@@ -163,7 +163,10 @@ typedef struct SableTask {
     struct SableTask *next_mail;     // in an actor's inbox or queue
     struct SableTask *waiters;       // tasks waiting for this one, through 'next_waiter'; WAITERS_DONE once it has finished
     struct SableTask *next_waiter;   // there, or in a wait list, by when it parked
-    struct SableTask *previous_waiter; // in a wait list
+    union {
+        struct SableTask *previous_waiter; // in a wait list
+        struct SableTask *mail_tail;       // the first of its band in an actor's queue, and so in no list: the last of it there
+    };
     struct SableTask *waiting_on;    // the task it waits for, which its escalation reaches
     struct SableTask *parent;        // NULL for a detached task
     struct SableTask *children;      // children, some finished, through 'next_sibling': pushed to without a lock
@@ -204,6 +207,7 @@ typedef struct SableTask {
     struct TaskLocalValue *locals;   // the task-locals bound where it is, the innermost first (below)
     bool done;
     bool held_actor;                 // it has: an escalation may look at it
+    uint8_t mail_band;               // the band it is in an actor's queue in: its own as it came there
     uint8_t alive_list;              // the list of those alive it is on
     bool cancelled;                  // asked to stop, as its own code sees it: it asks Task.isCancelled, and sleeps end at once
     bool cancel_held;                // asked to stop, and in a shield, which keeps it from its code: 'cancelled' once it is out
@@ -2427,6 +2431,41 @@ static bool executor_take_or_wait(SableExecutor *executor, SableTask *task) {
     }
 }
 
+// A task that waits, put in an actor's queue: behind those of its band and of
+// the higher. The queue is a run of tasks for each band there is, the first
+// of which knows the last, so that however many wait it is found in as many
+// steps as there are bands (#1997).
+static void executor_enqueue(SableExecutor *executor, SableTask *task) {
+    int band = band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED));
+    task->mail_band = (uint8_t)band;
+    SableTask **at = &executor->queue;
+    while (*at != NULL && (*at)->mail_band < band) {
+        at = &(*at)->mail_tail->next_mail;
+    }
+
+    SableTask *first = *at;
+    if (first != NULL && first->mail_band == band) {
+        task->next_mail = first->mail_tail->next_mail;
+        first->mail_tail->next_mail = task;
+        first->mail_tail = task;
+    } else {
+        task->next_mail = first;
+        task->mail_tail = task;
+        *at = task;
+    }
+}
+
+// The first of an actor's queue, which has one, taken out of it.
+static SableTask *executor_dequeue(SableExecutor *executor) {
+    SableTask *task = executor->queue;
+    if (task->mail_tail != task) {
+        task->next_mail->mail_tail = task->mail_tail;
+    }
+
+    executor->queue = task->next_mail;
+    return task;
+}
+
 // The holder lets the actor go: to the next waiting, by band and then in
 // the order they came, who is queued holding it; or to no one.
 static void executor_release(void *actor) {
@@ -2447,14 +2486,7 @@ static void executor_release(void *actor) {
             while (in_order != NULL) {
                 SableTask *task = in_order;
                 in_order = task->next_mail;
-                int band = band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED));
-                SableTask **at = &executor->queue;
-                while (*at != NULL && band_of(__atomic_load_n(&(*at)->priority, __ATOMIC_RELAXED)) <= band) {
-                    at = &(*at)->next_mail;
-                }
-
-                task->next_mail = *at;
-                *at = task;
+                executor_enqueue(executor, task);
             }
         }
 
@@ -2469,8 +2501,7 @@ static void executor_release(void *actor) {
         }
     }
 
-    SableTask *next = executor->queue;
-    executor->queue = next->next_mail;
+    SableTask *next = executor_dequeue(executor);
     next->held = actor;
     executor_hold(executor, next);
     schedule(next);

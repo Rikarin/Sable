@@ -3541,7 +3541,9 @@ An archive holds nothing of the program it was first built for: what a
 library's code asks of every type that conforms to a protocol (a cast to
 `any Disposable`, a type opened as `Hashable`) it makes for the types it sees
 alone, and its entry's `.asks` says what it asked, which the program's units
-make for theirs (#953, docs/06 §6.2). A unit of the program's own keeps the
+make for theirs (#953, docs/06 §6.2), and no type of the program's is laid
+out in it: not that of a `const` or of a `let` made of literals, which every
+other unit asks after (`SilGen.mayName`, #1755). A unit of the program's own keeps the
 same beside its object, and the unit the program starts in, compiled after
 the others, makes it for their types: it is compiled again when they ask for
 something else (`.asked`). A unit's key has its dependencies' entries, since

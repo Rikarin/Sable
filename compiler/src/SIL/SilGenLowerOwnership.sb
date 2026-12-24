@@ -304,8 +304,8 @@ extension FunctionLowering {
             return part
         }
 
-        // So is one a closure captures, in its box. The box is held by the
-        // variable's slot, or by the closure's context, for longer than this.
+        // So is one a closure captures, in its box, which stays borrowed, or
+        // alive, until this borrow ends.
         if let captured = capturedMoveOnly(expression) {
             var boxes: SilValue[] = []
             guard let boxedAddress = address(captured, &boxes) else {
@@ -313,7 +313,12 @@ extension FunctionLowering {
             }
 
             let borrowedInBox = emit(LoadBorrowInst(boxedAddress))
-            endAll(boxes)
+            if boxes.count == 1 {
+                borrowedOutOf[borrowedInBox] = boxes[0]
+            } else {
+                endAll(boxes)
+            }
+
             return hold(borrowedInBox)
         }
 
@@ -498,7 +503,22 @@ extension FunctionLowering {
             // A weak or unowned field is read as the object, held as any owned value borrowed is.
             let extracted = emit(StructExtractInst(value, index))
             let read = outOfField(extracted, access)
-            return read === extracted ? read : hold(read)
+            if read !== extracted {
+                return hold(read)
+            }
+
+            // A @noncopy struct borrowed for the field is so for as long as
+            // the field is used, and no longer: a store after it is no
+            // change of what is lent (#2220).
+            if SilGen.isMoveOnly(value.type), !isParameter(value) {
+                if extracted.type.isTrivial {
+                    end(value)
+                } else {
+                    lentFrom[extracted] = value
+                }
+            }
+
+            return extracted
         }
 
         // A 'let' of an object's held in memory — a table of a library's

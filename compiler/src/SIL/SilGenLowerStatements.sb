@@ -1046,21 +1046,6 @@ extension FunctionLowering {
     /// lent to the loop's variable — held where the array holds it, read in
     /// place, moved by nothing.
     fn forArrayInPlace(_ loop: BoundForEach, _ place: SilValue, _ elementType: SilType) {
-        // The array: at an address, borrowed for each look; or a value lent already.
-        fn lend() -> SilValue {
-            if place.type is AddressType {
-                return emit(LoadBorrowInst(place))
-            }
-
-            return place
-        }
-
-        fn endLend(_ lentArray: SilValue) {
-            if place.type is AddressType {
-                _ = emit(EndBorrowInst(lentArray))
-            }
-        }
-
         if capturesElement(loop.element!, loop.syntax) {
             return
         }
@@ -1070,6 +1055,10 @@ extension FunctionLowering {
             return
         }
 
+        // The array: at an address, borrowed for as long as the loop goes on
+        // (LentValues.checkLoops); or a value lent already.
+        let isPlace = place.type is AddressType
+        let lentArray = isPlace ? hold(emit(LoadBorrowInst(place))) : place
         elementSlot.unmanaged = true
         let counter = newSlot(.int)
         _ = emit(StoreInst(emit(IntegerLiteralInst(.int, 0)), counter, .Init))
@@ -1081,15 +1070,11 @@ extension FunctionLowering {
 
         current = header
         let counted = emit(LoadInst(counter))
-        let countedArray = lend()
-        let count = emit(BuiltinInst("array_count", .int, [countedArray]))
-        endLend(countedArray)
+        let count = emit(BuiltinInst("array_count", .int, [lentArray]))
         jump(CondBranchInst(emit(BuiltinInst("cmp_lt_Int", .bool, [counted, count])), loopBody, [], after, []))
 
         current = loopBody
-        let lentArray = lend()
         _ = emit(StoreInst(emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, emit(LoadInst(counter))])), elementSlot, .Assign))
-        endLend(lentArray)
         if let filter = loop.filter {
             let filtered = function.addBlock()
             condition(filter, filtered, step)
@@ -1106,6 +1091,9 @@ extension FunctionLowering {
         _ = emit(StoreInst(emit(BuiltinInst("add_Int", .int, [emit(LoadInst(counter)), one])), counter, .Assign))
         branch(header)
         current = after
+        if isPlace {
+            end(lentArray)
+        }
     }
 
     /// True when the code moves the parameter's value out: 'move p'.

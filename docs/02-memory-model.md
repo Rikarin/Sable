@@ -297,6 +297,12 @@ is kept: a write to it, an `append` or a `removeLast()` then traps, "an array of
 @noncopy values changed while a slice of it is kept". Giving the variable
 another array, or `clear()`, leaves the elements to the slice.
 
+The array is lent to a `for` over it for as long as the loop goes on: what
+changes a local one in the body, or one in `self` or an `inout` parameter,
+while the loop or its element is used after, is an error (S3062), and one in an
+object is held as any place lent is ("Exclusivity" below). `hs.removeAll()`
+and then `break` is allowed.
+
 A function's value only borrows what it is given, whatever it is a value of, so
 a function that keeps a `@noncopy` value it is given, by a `consuming`
 parameter or as an initialiser, cannot be one: `let g: (File) -> Int = eat` is
@@ -373,9 +379,18 @@ programs that want it. A read of a class's `let` field is never checked: the
 initialiser wrote it before anything could read it, and nothing can change it
 after.
 
+A `@noncopy` value lent out of an object's field, a global or a captured
+variable is read where it is, as it cannot be retained for the call, so the
+loan is an access, a read, that lasts until the call or the `for` it is lent
+to is done: `log.file.read(log.rotate())`, where `rotate` stores another file,
+traps with "overlapping accesses to the same storage".
+
 A program that breaks the rule in a build without the checks is wrong, and what
 such a build does with it is limited as follows:
 
+- **A `@noncopy` value lent to be read** is not destroyed before the loan ends:
+  what would put another in its place traps in this build too. The build keeps
+  the check only for the loans during which something may write the place.
 - **An element or a range of an array lent** (`f(&o.xs[i])`, `f(&o.xs[a..<b])`,
   a part of an element, one of an array in an array) stays in memory for the
   whole call. The array is moved out of its place where the call may reach that

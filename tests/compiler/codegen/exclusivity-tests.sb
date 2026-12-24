@@ -2101,3 +2101,345 @@ fn main() {
 //@ source: a-place-lent-to-code-compiled-once-for-any-type-is-held
 //@ run: run -O0 --exclusivity=unchecked
 //@ env: SABLE_CHECK_LEAKS=1
+//=== an-array-of-noncopyable-values-is-not-changed-while-a-for-goes-over-it
+//@ run: check
+//@ view: claims
+// #2160: the array lends its elements to the loop where they are.
+module Test
+@noncopy struct Handle {
+    var n: Int
+}
+
+fn change(_ xs: inout Handle[]) { xs = [] }
+fn eat(_ xs: consuming Handle[]) { }
+
+fn assigned() {
+    var hs: Handle[] = [Handle(n: 1), Handle(n: 2)]
+    for h in hs {
+        hs = []                                 //! S3062 'hs' is changed while a 'for' goes over it
+        print(h.n)
+    }
+}
+
+fn next() {
+    var hs: Handle[] = [Handle(n: 1), Handle(n: 2)]
+    for h in hs {
+        if h.n == 1 { change(&hs) }             //! S3062 'hs' is changed while a 'for' goes over it
+    }
+}
+
+fn given(_ hs: inout Handle[]) {
+    for h in hs {
+        hs.append(Handle(n: 4))                 //! S3062 'hs' is changed while a 'for' goes over it
+        print(h.n)
+    }
+}
+
+fn inline() {
+    var hs: Handle[..4] = [Handle(n: 1), Handle(n: 2)]
+    for h in hs {
+        hs = []                                 //! S3062 'hs' is changed while a 'for' goes over it
+        print(h.n)
+    }
+}
+
+fn parts() {
+    var hs: (Handle, Int)[] = [(Handle(n: 1), 5)]
+    for (h, k) in hs {
+        hs = []                                 //! S3062 'hs' is changed while a 'for' goes over it
+        print(h.n + k)
+        break
+    }
+}
+
+fn moved() {
+    var hs: Handle[] = [Handle(n: 1), Handle(n: 2)]
+    for h in hs {
+        eat(move hs)                            //! S3062 'hs' is changed while a 'for' goes over it
+        print(h.n)
+        break
+    }
+}
+
+@noncopy struct Set {
+    var hs: Handle[]
+    var seen: Int = 0
+
+    mutating fn visit() {
+        for h in hs {
+            hs = []                             //! S3062 'self' is changed while a 'for' goes over it
+            print(h.n)
+        }
+    }
+
+    mutating fn count() {
+        for h in hs { seen += h.n }
+    }
+}
+
+fn after() {
+    var hs: Handle[] = [Handle(n: 1), Handle(n: 2)]
+    for h in hs {
+        if h.n == 2 {
+            hs.removeAll()
+            break
+        }
+    }
+
+    for h in hs { print(h.n) }
+    hs.append(Handle(n: 3))
+}
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run --exclusivity=checked
+//@ agree: interpret
+// #2220: 'read' is lent the file where the object holds it, and its argument
+// stores another one there.
+module Test
+import Sable.IO
+
+@noncopy struct File {
+    let name: String
+    init(_ n: Int) { name = "a file with a long name, number \(n)" }
+    deinit { print("closed \(name)") }
+    fn read(_ n: Int) -> String => "read \(n) of \(name)"
+    fn readWith(_ log: Log) -> String {
+        log.rotate()
+        return "read of \(name)"
+    }
+}
+
+class Log {
+    var file = File(1)
+    var spare: File? = File(5)
+    var hs: File[] = [File(7), File(8)]
+    var old: Int = 0
+
+    @discardable
+    fn rotate() -> Int {
+        file = File(2)
+        return 7
+    }
+
+    fn drop() -> Int {
+        spare = none
+        return 8
+    }
+
+    fn clear() { hs = [] }
+
+    fn visit() {
+        for h in hs {
+            clear()
+            print(h.name)
+        }
+    }
+
+    fn look() -> Int {
+        old += 1
+        return file.name.count + hs.count
+    }
+}
+
+@MainActor
+var shared: File = File(9)
+
+@MainActor
+fn replace() -> Int {
+    shared = File(10)
+    return 9
+}
+
+fn captured() {
+    var file = File(11)
+    let other = { () -> Int in
+        file = File(12)
+        return 11
+    }
+    print(file.read(10))
+    print(file.read(other()))
+}
+
+@MainActor
+fn main() {
+    let log = Log()
+    print(log.file.read(log.look()))
+    print(log.spare!.read(log.look()))
+    log.rotate()
+    match Environment.arguments().first ?? "" {
+        case "body"     => print(log.file.readWith(log))
+        case "optional" => print(log.spare!.read(log.drop()))
+        case "loop"     => log.visit()
+        case "captured" => captured()
+        case "global"   => print(shared.read(replace()))
+        default         => print(log.file.read(log.rotate()))
+    }
+}
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-body
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run --exclusivity=checked {file} -- body
+//@ agree: interpret {file} -- body
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-optional
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run --exclusivity=checked {file} -- optional
+//@ agree: interpret {file} -- optional
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-loop
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run --exclusivity=checked {file} -- loop
+//@ agree: interpret {file} -- loop
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-global
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run --exclusivity=checked {file} -- global
+//@ agree: interpret {file} -- global
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-unchecked
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O0 --exclusivity=unchecked {file}
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-optimised
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O3 {file}
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-body-unchecked
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O0 --exclusivity=unchecked {file} -- body
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-body-optimised
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O3 {file} -- body
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-optional-unchecked
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O0 --exclusivity=unchecked {file} -- optional
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-optional-optimised
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O3 {file} -- optional
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-loop-unchecked
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O0 --exclusivity=unchecked {file} -- loop
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-loop-optimised
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O3 {file} -- loop
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-global-unchecked
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O0 --exclusivity=unchecked {file} -- global
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-global-optimised
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O3 {file} -- global
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-captured
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run --exclusivity=checked {file} -- captured
+//@ agree: interpret {file} -- captured
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-captured-unchecked
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O0 --exclusivity=unchecked {file} -- captured
+//=== a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile-captured-optimised
+//@ source: a-noncopyable-value-lent-out-of-an-object-is-not-replaced-meanwhile
+//@ run: run -O3 {file} -- captured
+//=== a-loan-of-a-noncopyable-value-ends-with-its-use
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2220: what reads a @noncopy value where it is lends it for that use only:
+// the place may be given another value in the next statement.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+    let name: String
+
+    init(_ n: Int) {
+        self.n = n
+        self.name = "a file with a long name, number \(n)"
+    }
+
+    fn describe() -> String => "file \(n)"
+    fn same(_ other: File) -> Bool => n == other.n
+
+    deinit { print("closed \(n)") }
+}
+
+@noncopy
+struct Pair {
+    var file: File
+    var k: Int
+}
+
+fn reads(_ file: File, _ n: Int) -> Int => file.n + n
+fn fails(_ file: File) throws -> Int => file.n
+
+final class Log {
+    var file: File = File(1)
+    var pair: Pair = Pair(file: File(2), k: 3)
+    var spare: File? = File(4)
+    var tuple: (File, Int) = (File(5), 6)
+    var files: File[] = [File(7)]
+}
+
+unsafe var single = File(20)
+unsafe var pair = Pair(file: File(21), k: 22)
+
+fn objects(_ log: Log) {
+    print(log.file.n)
+    log.file = File(10)
+    print(log.file.name)
+    log.file = File(11)
+    let count = log.file.name.count + log.pair.file.n
+    log.file = File(12)
+    if log.pair.file.n == 2 && log.pair.k == 3 { log.pair = Pair(file: File(13), k: 14) }
+    print(reads(log.pair.file, log.file.n + log.pair.file.n))
+    log.pair.file = File(15)
+    print("\(log.pair.file.describe()) \(log.file.name) \(count)")
+    log.pair.k = 16
+    log.file = File(16)
+    print(log.spare!.name)
+    print(log.spare?.describe() ?? "none")
+    log.spare = none
+    print(log.tuple.0.n + log.tuple.1)
+    log.tuple = (File(17), 18)
+    print(log.files[0].name)
+    log.files.append(File(19))
+    for file in log.files where file.n > 7 { print(file.n) }
+    log.files.clear()
+    print((try? fails(log.file)) ?? 0)
+    log.file = File(30)
+    let same = log.file.same(log.pair.file)
+    log.file = File(31)
+    print("\(same) \(log.file.n > 3 ? log.file.name : log.pair.file.name)")
+    log.file = File(32)
+    while log.file.n > 30 { log.file = File(log.file.n - 1) }
+}
+
+unsafe fn globals() {
+    print(single.n)
+    single = File(23)
+    print(single.name)
+    single = File(24)
+    print(pair.file.n + pair.k)
+    pair.file = File(25)
+    print(reads(pair.file, pair.file.n))
+    pair = Pair(file: File(26), k: 27)
+    if pair.file.name.count > 3 { pair.k = 28 }
+    print(pair.k)
+}
+
+fn captured() {
+    var file = File(40)
+    var pair = Pair(file: File(41), k: 42)
+    let next = { () -> Int in
+        file = File(43)
+        pair = Pair(file: File(44), k: 45)
+        return file.n + pair.file.n
+    }
+    print(file.n)
+    print(next())
+    print(file.name)
+    print(pair.file.name)
+    print(next() + file.n + pair.file.n)
+    print(pair.file.n + pair.k)
+    print(next())
+}
+
+unsafe fn main() {
+    objects(Log())
+    globals()
+    captured()
+}
+//=== a-loan-of-a-noncopyable-value-ends-with-its-use-optimised
+//@ source: a-loan-of-a-noncopyable-value-ends-with-its-use
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1

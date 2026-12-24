@@ -1,0 +1,457 @@
+module Compiler.SIL
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// Keeps a @noncopy value where it is while it is lent (docs/02 §2.3,
+/// "Exclusivity"). One that can be copied is retained for a call that reads
+/// it; one that cannot is read in its place, so nothing may be put there
+/// until the call is done.
+///
+/// In a place other code can reach (SharedStorage: a field of an object, a
+/// global, a captured variable), the loan is an access of its own, a read
+/// from where it is lent to where that ends: 'insert' makes it so, and a
+/// store there meanwhile traps, in a build with the checks and in the
+/// interpreter (#2220, #2160). A build without them would read freed memory,
+/// so 'keep' leaves it the loans whose place something may be put in
+/// meanwhile, and the checks of what may put it there; 'prune' takes out,
+/// once the passes are done, those that nothing reaches any more.
+///
+/// A variable of the function's own is followed here: 'checkLoops' refuses
+/// the change of an array while a 'for' over it goes on (#2160).
+struct LentValues {
+    /// A loan begun and ended, and a change checked, in a build that checks
+    /// nothing else.
+    static let begin: String = "access_lend"
+    static let ending: String = "access_lend_end"
+    static let check: String = "access_check_lent"
+
+    static fn isMarker(_ name: String) -> Bool => name == LentValues.begin || name == LentValues.ending || name == LentValues.check
+
+    // ------------------------------------------------------------------
+    // As lowered
+    // ------------------------------------------------------------------
+
+    /// Makes an access of each loan of a move-only value in shared storage,
+    /// whose 'access_check_read' SharedStorage.insertChecks has put before
+    /// it, where anything runs before the loan ends.
+    static fn insert(_ silModule: SilModule) {
+        for function in silModule.functions {
+            var loans: (borrow: LoadBorrowInst, check: BuiltinInst)[] = []
+            for block in function.blocks {
+                for i in 0..<block.instructions.count {
+                    if i > 0, let borrow = block.instructions[i] as? LoadBorrowInst, SilGen.isMoveOnly(borrow.type), let check = block.instructions[i - 1] as? BuiltinInst,
+                        check.name == "access_check_read", check.operands[0] === borrow.address {
+                        loans.append((borrow: borrow, check: check))
+                    }
+                }
+            }
+
+            for (borrow, check) in loans {
+                guard let ends = LentValues.ends(from: borrow, { ($0 as? EndBorrowInst)?.operands[0] === borrow }), ends.runs.contains(where: { LentValues.runsCode($0) }) else {
+                    continue
+                }
+
+                check.rename("access_begin_read")
+                for end in ends.ends {
+                    let ended = BuiltinInst("access_end", .unit, [borrow.address])
+                    ended.location = end.location
+                    HeldStorage.insert([ended], before: end)
+                }
+            }
+        }
+    }
+
+    /// Whether an instruction may write what other code can name, or run
+    /// code that does: not one that only reads, or writes a variable of the
+    /// function's own that has no deinit to run.
+    static fn runsCode(_ instruction: SilInstruction) -> Bool {
+        if let store = instruction as? StoreInst {
+            return !HeldStorage.isOwn(store.address) || !store.value.type.isTrivial
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            return !SharedStorage.isMarker(builtin.name) && (SilBuiltins.runsWork(builtin.name) || SharedStorage.accessOf(builtin)?.modify == true)
+        }
+
+        return instruction is ApplyInst || instruction is TryApplyInst || instruction is DestroyValueInst || instruction is DestroyAddrInst || instruction is StoreWeakInst
+            || instruction is StoreUnownedInst
+    }
+
+    /// Where what begins at an instruction ends, on every path from it, and
+    /// what runs before; none where a path leaves the function first.
+    static fn ends(from start: SilInstruction, _ isEnd: (SilInstruction) -> Bool) -> (ends: SilInstruction[], runs: SilInstruction[])? {
+        var ends: SilInstruction[] = []
+        var runs: SilInstruction[] = []
+        var seen = Set<SilBlock>()
+        var pending = [start.block!]
+        var from = SilEdit.indexOf(start.block!.instructions, start) + 1
+        while !pending.isEmpty {
+            let block = pending.removeLast()
+            var ended = false
+            for i in from..<block.instructions.count {
+                let instruction = block.instructions[i]
+                if isEnd(instruction) {
+                    ends.append(instruction)
+                    ended = true
+                    break
+                }
+
+                if instruction is ReturnInst || instruction is ThrowInst {
+                    return none
+                }
+
+                runs.append(instruction)
+            }
+
+            from = 0
+            if ended {
+                continue
+            }
+
+            for successor in block.successors {
+                if seen.insert(successor) {
+                    pending.append(successor)
+                }
+            }
+        }
+
+        return (ends: ends, runs: runs)
+    }
+
+    // ------------------------------------------------------------------
+    // A build without the checks
+    // ------------------------------------------------------------------
+
+    /// The end of the access an instruction begins: the 'closing' of the same
+    /// address, past any begun and ended within.
+    static fn ends(of start: BuiltinInst, _ closing: String) -> (ends: SilInstruction[], runs: SilInstruction[])? {
+        let place = start.operands[0]
+        return LentValues.ends(from: start, { instruction in
+            if let end = instruction as? BuiltinInst {
+                return end.name == closing && end.operands[0] === place
+            }
+
+            return false
+        })
+    }
+
+    /// Before the checks are dropped (SharedStorage.dropChecks): the loans
+    /// whose place something may be put in before they end, and the checks of
+    /// what may be put in such a place, given the names that stay.
+    static fn keep(_ silModule: SilModule) {
+        var reach: PlaceWrites? = none
+        var lent = Set<ObjectField>()
+        for function in silModule.functions {
+            for begun in LentValues.markers(function, "access_begin_read") {
+                let place = begun.operands[0]
+                guard SilGen.isMoveOnly((place.type as! AddressType).pointee), let found = LentValues.ends(of: begun, "access_end") else {
+                    continue
+                }
+
+                let writes = reach ?? PlaceWrites(silModule)
+                reach = writes
+                if !found.runs.contains(where: { writes.may($0, reach: place) }) {
+                    continue
+                }
+
+                begun.rename(LentValues.begin)
+                for end in found.ends {
+                    (end as! BuiltinInst).rename(LentValues.ending)
+                }
+
+                if let field = PlaceWrites.root(place).field {
+                    lent.insert(field)
+                }
+            }
+        }
+
+        // What another unit lends, this one is not told.
+        let whole = silModule.unit == none && !silModule.isLibrary
+        if whole && lent.isEmpty {
+            return
+        }
+
+        for function in silModule.functions {
+            var changes = LentValues.markers(function, "access_check_modify")
+            changes.append(contentsOf: LentValues.markers(function, "access_begin_modify"))
+            for changed in changes {
+                let place = changed.operands[0]
+                if LentValues.mayEnd(place), !whole || (PlaceWrites.root(place).field.map({ lent.contains($0) }) ?? true) {
+                    // An access begun is one checked: its end is dropped.
+                    changed.rename(LentValues.check)
+                }
+            }
+        }
+    }
+
+    /// Whether a change of the place may end a move-only value, or part of
+    /// what one holds: it is one, holds one, or is in one.
+    static fn mayEnd(_ place: SilValue) -> Bool {
+        if (place.type as! AddressType).pointee.isTrivial {
+            return false
+        }
+
+        var at = place
+        while true {
+            if SilGen.isMoveOnly((at.type as! AddressType).pointee) {
+                return true
+            }
+
+            guard let around = HeldStorage.around(at) else {
+                return false
+            }
+
+            at = around
+        }
+    }
+
+    /// After the passes: a loan nothing reaches any more, its code inlined
+    /// and seen whole, needs nothing; nor does a check, where none is left.
+    static fn prune(_ silModule: SilModule) {
+        if silModule.checkExclusivity {
+            return
+        }
+
+        var reach: PlaceWrites? = none
+        var lent = Set<ObjectField>()
+        var unknown = false
+        for function in silModule.functions {
+            for begun in LentValues.markers(function, LentValues.begin) {
+                let place = begun.operands[0]
+                let writes = reach ?? PlaceWrites(silModule)
+                reach = writes
+                guard let found = LentValues.ends(of: begun, LentValues.ending), HeldStorage.isOwn(place) || !found.runs.contains(where: { writes.may($0, reach: place) }) else {
+                    if let field = PlaceWrites.root(place).field {
+                        lent.insert(field)
+                    } else {
+                        unknown = true
+                    }
+
+                    continue
+                }
+
+                LentValues.remove(begun)
+                for end in found.ends {
+                    LentValues.remove(end)
+                }
+            }
+        }
+
+        if silModule.unit != none || silModule.isLibrary || unknown {
+            return
+        }
+
+        for function in silModule.functions {
+            for changed in LentValues.markers(function, LentValues.check) {
+                if let field = PlaceWrites.root(changed.operands[0]).field, !lent.contains(field) {
+                    LentValues.remove(changed)
+                }
+            }
+        }
+    }
+
+    static fn markers(_ function: SilFunction, _ name: String) -> BuiltinInst[] {
+        var found: BuiltinInst[] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let marker = instruction as? BuiltinInst, marker.name == name {
+                    found.append(marker)
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn remove(_ instruction: SilInstruction) {
+        let block = instruction.block!
+        block.instructions.remove(at: SilEdit.indexOf(block.instructions, instruction))
+    }
+
+    // ------------------------------------------------------------------
+    // A 'for' over an array of the function's own
+    // ------------------------------------------------------------------
+
+    /// Refuses the change of a local array of @noncopy values, or of one in
+    /// 'self' or an 'inout' parameter, while a 'for' over it goes on and
+    /// reads the array, or the element it has, after.
+    static fn checkLoops(_ function: SilFunction, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        var uses: Uses? = none
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard let borrow = instruction as? LoadBorrowInst, borrow.type is ArrayType || borrow.type is FixedArrayType, SilGen.isMoveOnly(borrow.type),
+                    let path = LentValues.pathOf(borrow.address) else {
+                    continue
+                }
+
+                let used = uses ?? Uses(function)
+                uses = used
+                guard let walk = LentValues.walked(borrow, used), let element = ArrayType.elementOf(borrow.type),
+                    let found = LentValues.ends(from: borrow, { ($0 as? EndBorrowInst)?.operands[0] === borrow }) else {
+                    continue
+                }
+
+                for changing in found.runs {
+                    if !LentValues.changes(changing, path, element) || !LentValues.usedAfter(changing, walk, used) {
+                        continue
+                    }
+
+                    let name = LentValues.nameOf(path, function)
+                    var span = TextSpan(start: 0, length: 0)
+                    if let location = changing.location {
+                        span = TextSpan(start: source.position(location.line, location.column), length: 0)
+                    }
+
+                    diagnostics.error(
+                        .ERR_OverlappingAccess,
+                        span,
+                        "\(name) is changed while a 'for' goes over it, whose elements are @noncopy: they are lent to the loop where the array holds them, and one still in use would go. "
+                        + "To fix it: change \(name) after the loop, or leave the loop with 'break' right after this"
+                    )
+                    break
+                }
+            }
+        }
+    }
+
+    /// A place as the function names it: its variable or parameter, and the
+    /// fields from there.
+    static fn pathOf(_ address: SilValue) -> (root: SilValue, steps: Int[])? {
+        var steps: Int[] = []
+        var at = address
+        while let around = HeldStorage.around(at) {
+            if let field = at as? StructElementAddrInst {
+                steps.insert(field.fieldIndex, at: 0)
+            } else if let element = at as? TupleElementAddrInst {
+                steps.insert(element.element, at: 0)
+            } else {
+                steps.insert(-1, at: 0)
+            }
+
+            at = around
+        }
+
+        return at is AllocStackInst || at is SilArgument ? (root: at, steps: steps) : none
+    }
+
+    static fn nameOf(_ path: (root: SilValue, steps: Int[]), _ function: SilFunction) -> String {
+        if let slot = path.root as? AllocStackInst {
+            return slot.variableName.map({ "'\($0)'" }) ?? "the array"
+        }
+
+        if let argument = path.root as? SilArgument, argument.block === function.entry {
+            for (i, given) in function.entry.arguments.enumerated() where given === argument {
+                return "'\(RootChecker.parameterName(function, i))'"
+            }
+        }
+
+        return "the array"
+    }
+
+    /// What a loop over a borrowed array has of it: the values lent out of it
+    /// and the variables that hold them; none where the borrow is no loop's.
+    static fn walked(_ borrow: LoadBorrowInst, _ uses: Uses) -> SilValue[]? {
+        var values: SilValue[] = [borrow]
+        var held = false
+        var i = 0
+        while i < values.count {
+            let value = values[i]
+            i += 1
+            for user in uses.of(value) {
+                if let store = user as? StoreInst {
+                    if store.value === value, let slot = store.address as? AllocStackInst, slot.unmanaged, !values.contains(where: { $0 === slot }) {
+                        held = true
+                        values.append(slot)
+                    }
+
+                    continue
+                }
+
+                let lends = user is StructElementAddrInst || user is TupleElementAddrInst || user is EnumPayloadAddrInst || user is TupleExtractInst || user is StructExtractInst
+                    || user is LoadBorrowInst || (user as? BuiltinInst)?.name == "array_get_borrowed"
+                if lends && !values.contains(where: { $0 === user }) {
+                    values.append(user)
+                }
+            }
+        }
+
+        return held ? values : none
+    }
+
+    /// Whether an instruction changes what is at the path, or what holds it.
+    static fn changes(_ instruction: SilInstruction, _ path: (root: SilValue, steps: Int[]), _ element: SilType) -> Bool {
+        for (i, operand) in instruction.operands.enumerated() where operand.type is AddressType {
+            guard let given = LentValues.pathOf(operand), given.root === path.root else {
+                continue
+            }
+
+            let shorter = given.steps.count < path.steps.count ? given.steps.count : path.steps.count
+            if !(0..<shorter).allSatisfy({ given.steps[$0] == path.steps[$0] }) {
+                continue
+            }
+
+            if let load = instruction as? LoadInst {
+                return load.kind == .Take
+            }
+
+            if RootChecker.changes(instruction, i, [element]) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether one of the values is used on a path from the instruction
+    /// before it is made again, or one of the slots before it is written.
+    static fn usedAfter(_ instruction: SilInstruction, _ values: SilValue[], _ uses: Uses) -> Bool {
+        for value in values {
+            let slot = value as? AllocStackInst
+            var users = Set<SilInstruction>()
+            for user in uses.of(value) {
+                let ends = user is EndBorrowInst || user is DeallocStackInst || user is DestroyAddrInst || (user as? BuiltinInst).map({ SharedStorage.isMarker($0.name) }) == true
+                if !ends && !(slot != none && user is StoreInst) {
+                    users.insert(user)
+                }
+            }
+
+            if users.isEmpty {
+                continue
+            }
+
+            var seen = Set<SilBlock>()
+            var pending = [instruction.block!]
+            var from = SilEdit.indexOf(instruction.block!.instructions, instruction) + 1
+            while !pending.isEmpty {
+                let block = pending.removeLast()
+                var over = false
+                for i in from..<block.instructions.count {
+                    let next = block.instructions[i]
+                    if users.contains(next) {
+                        return true
+                    }
+
+                    if next === value || (slot != none && (next as? StoreInst)?.address === slot!) {
+                        over = true
+                        break
+                    }
+                }
+
+                from = 0
+                if over {
+                    continue
+                }
+
+                for successor in block.successors {
+                    if seen.insert(successor) {
+                        pending.append(successor)
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+}

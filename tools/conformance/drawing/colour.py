@@ -24,7 +24,8 @@ OpenType 1.9's chapters on COLR, CPAL, CBDT/CBLC and sbix:
     projection on p0 to p1 made perpendicular to p0 p2; of a radial one the
     largest t whose circle, between (c0, r0) and (c1, r1), passes through
     the point with a radius not negative; of a sweep (angle - start) / (end
-    - start), the angle counter-clockwise from 0 to 360 degrees, y up, and
+    - start), the angle counter-clockwise from 0 to 360 degrees, y up (stored
+    as half turns less one, so -1 is 0 degrees), and
     where the two angles are one, padded, the first colour before it and
     the last from it, repeated or reflected nothing (as Firefox draws a
     colour line of no length);
@@ -550,7 +551,7 @@ class Drawer:
             elif f in (6, 7):
                 p = radial(line, point(at + 4), u16(d, at + 8), point(at + 10), u16(d, at + 14))
             else:
-                p = sweep(line, extend, point(at + 4), 180 * f2(d, at + 8), 180 * f2(d, at + 10))
+                p = sweep(line, extend, point(at + 4), 180 * (f2(d, at + 8) + 1), 180 * (f2(d, at + 10) + 1))
             self.fill(p, m)
         elif f == 10:
             self.ops.append(("save", None, None))

@@ -1018,10 +1018,11 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
 // What is kept of a reaped process for process_signal_group, let go of: what
 // it started and left runs on.
 static void process_let_go(PlatformProcess *process);
-// A process not yet reaped sent a signal: whether it could be.
-static bool process_signal(const PlatformProcess *process, int signal);
-// A process not yet reaped killed, with every process it started and they did.
-static bool process_kill_tree(const PlatformProcess *process);
+// A process not yet reaped sent a signal: process_signal_id's answer.
+static int process_signal(const PlatformProcess *process, int signal);
+// A process not yet reaped killed, with every process it started and they
+// did: process_signal_id's answer for the process itself.
+static int process_kill_tree(const PlatformProcess *process);
 
 // The process that started this one, or did so by another, watched from now
 // on, and with 'tree' what this one starts gathered to be ended with it

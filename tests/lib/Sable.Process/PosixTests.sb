@@ -1,0 +1,66 @@
+module PosixTests
+
+// What Sable.Process does on Linux and macOS where the system refuses it
+// something, or makes it wait, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Process
+
+#if !os(windows) && !os(wasi)
+
+import ProcessSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Interop
+import Sable.Process
+import Sable.Testing
+import Sable.Time
+
+// The interpreter has no program to run again.
+fn interpreted() -> Bool {
+    return Runtime.executablePath().isEmpty
+}
+
+/// Whether this is the test run again as a program of its own.
+fn isTheProgram() -> Bool {
+    return Runtime.environment("SABLE_TEST_AGAIN") != none
+}
+
+// ---- Another user's child ------------------------------------------------------
+
+@extern("c", "setuid")
+unsafe fn setUser(_ id: U32) -> CInt
+
+// A child of root's, started by this program while it was root itself: no
+// other user may signal it (#1967).
+@test(timeout: .minutes(1), skip(if: interpreted(), "no program to run again: the interpreter"))
+fn aChildOfAnotherUsersIsNotSignalled() async throws {
+    if isTheProgram() {
+        let child = try Command("cat").stdin(.Piped).stdout(.Null).spawn()
+        unsafe {
+            require(setUser(65534) == 0)
+        }
+
+        let refused = ProcessError.PermissionDenied(program: "the process \(child.id)").description()
+        expectThrows(saying: refused) { _ = try child.signal(.Terminate) }
+        expectThrows(saying: refused) { _ = try child.signal(.Kill) }
+        expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signal(.Other(number: 999)) }
+        expect(!child.kill())
+        expect(!child.kill(tree: true))
+        expect(child.tryWait() == none)
+        child.stdin!.close()
+        expect(try await child.wait() == ExitStatus(code: 0))
+        return
+    }
+
+    let me = [Runtime.executablePath(), "--run-test", "PosixTests.aChildOfAnotherUsersIsNotSignalled"]
+    var command = Command("env").arguments(["SABLE_TEST_AGAIN=1"]).arguments(me)
+    if (try await Command("id").argument("-u").output()).output.trimmed() != "0" {
+        let may = try? await Command("sudo").arguments(["-n", "true"]).output()
+        try skip(if: !(may?.succeeded ?? false), "only root, or who may use sudo without a password, has a child of another user's")
+        command = Command("sudo").arguments(["-n", "env", "SABLE_TEST_AGAIN=1"]).arguments(me)
+    }
+
+    let done = try await command.output()
+    expect(done.succeeded, done.errors)
+}
+
+#endif

@@ -1479,15 +1479,15 @@ static void process_let_go(PlatformProcess *process) {
     (void)process;
 }
 
-static bool process_signal(const PlatformProcess *process, int signal) {
+static int process_signal(const PlatformProcess *process, int signal) {
     (void)process;
     (void)signal;
-    return false;
+    return 3;
 }
 
-static bool process_kill_tree(const PlatformProcess *process) {
+static int process_kill_tree(const PlatformProcess *process) {
     (void)process;
-    return false;
+    return 3;
 }
 
 static bool parent_watch(int64_t id, bool tree) {

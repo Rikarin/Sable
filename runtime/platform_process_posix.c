@@ -739,8 +739,13 @@ static void process_let_go(PlatformProcess *process) {
     (void)process;
 }
 
-static bool process_signal(const PlatformProcess *process, int signal) {
-    return kill((pid_t)process->id, signal) == 0;
+// kill's answer as process_signal_id gives it, of what it returned.
+static int signal_answer(int result) {
+    return result == 0 ? 0 : errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+}
+
+static int process_signal(const PlatformProcess *process, int signal) {
+    return signal_answer(kill((pid_t)process->id, signal));
 }
 
 // The process's children now; how many, in memory the caller frees.
@@ -828,10 +833,13 @@ static pid_t *children_of(pid_t parent, size_t *count) {
 }
 
 // Stopped first: a stopped process starts no more, and reaps none, so that
-// its children's identifiers stay theirs while they are killed.
-static void kill_tree(pid_t root) {
-    if (root <= 1 || kill(root, SIGSTOP) != 0) {
-        return;
+// its children's identifiers stay theirs while they are killed. Whether the
+// root was, as process_signal_id says it: one this program may not stop is
+// left, with what it started.
+static int kill_tree(pid_t root) {
+    int stopped = root <= 1 ? 1 : signal_answer(kill(root, SIGSTOP));
+    if (stopped != 0) {
+        return stopped;
     }
 
     size_t count;
@@ -841,12 +849,11 @@ static void kill_tree(pid_t root) {
     }
 
     free(children);
-    kill(root, SIGKILL);
+    return signal_answer(kill(root, SIGKILL));
 }
 
-static bool process_kill_tree(const PlatformProcess *process) {
-    kill_tree((pid_t)process->id);
-    return true;
+static int process_kill_tree(const PlatformProcess *process) {
+    return kill_tree((pid_t)process->id);
 }
 
 static bool parent_watch(int64_t id, bool tree) {
@@ -893,11 +900,7 @@ _Noreturn static void process_end_killed(bool tree) {
 }
 
 static int process_signal_group(const PlatformProcess *process, int signal) {
-    if (kill(-(pid_t)process->group, signal) == 0) {
-        return 0;
-    }
-
-    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+    return signal_answer(kill(-(pid_t)process->group, signal));
 }
 
 // The system has a program for it, which Sable.Process runs: xdg-open, open.
@@ -909,11 +912,7 @@ static bool process_open(const char *target, const char *verb, ProcessError *err
 // ---- Other processes -------------------------------------------------------
 
 static int process_signal_id(int64_t id, int signal) {
-    if (kill((pid_t)id, signal) == 0) {
-        return 0;
-    }
-
-    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+    return signal_answer(kill((pid_t)id, signal));
 }
 
 // The name of the user of the identifier, into 'name': NULL where the user

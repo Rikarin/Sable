@@ -383,13 +383,13 @@ int64_t sable_process_exit_event(int64_t handle) {
 }
 
 // The signal sent, or (-1) it and all it started killed: 0 done, 1 it has
-// ended already, 2 it could not be.
+// ended already, 2 this user may not, 3 the signal is not this system's.
 int64_t sable_process_signal(int64_t handle, int64_t signal) {
     ChildProcess *child = child_of(handle);
     mutex_lock(&child->lock);
     int64_t result = child->ended ? 1
-                     : (signal == -1 ? process_kill_tree(&child->process) : process_signal(&child->process, (int)signal)) ? 0
-                                                                                                                       : 2;
+                     : signal == -1 ? process_kill_tree(&child->process)
+                                    : process_signal(&child->process, (int)signal);
     mutex_unlock(&child->lock);
     return result;
 }

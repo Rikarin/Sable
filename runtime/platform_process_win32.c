@@ -845,18 +845,18 @@ static void process_let_go(PlatformProcess *process) {
 }
 
 // Windows has no signals: what SIGKILL and SIGTERM do, done as it can be.
-static bool process_signal(const PlatformProcess *process, int signal) {
+static int process_signal(const PlatformProcess *process, int signal) {
     if (signal != 9 && signal != 15) {
-        return false;
+        return 3;
     }
 
     // Refused for one that has ended, and is not yet reaped: as on POSIX, done.
-    return TerminateProcess(process->process, 1) || WaitForSingleObject(process->process, 0) == WAIT_OBJECT_0;
+    return TerminateProcess(process->process, 1) || WaitForSingleObject(process->process, 0) == WAIT_OBJECT_0 ? 0 : 2;
 }
 
-static bool process_kill_tree(const PlatformProcess *process) {
+static int process_kill_tree(const PlatformProcess *process) {
     if (process->job != NULL) {
-        return TerminateJobObject(process->job, 1) != FALSE;
+        return TerminateJobObject(process->job, 1) ? 0 : 2;
     }
 
     return process_signal(process, 9);
@@ -929,7 +929,7 @@ static int process_signal_group(const PlatformProcess *process, int signal) {
         }
     }
 
-    return process_kill_tree(process) ? 0 : 2;
+    return process_kill_tree(process);
 }
 
 // Whether an application opens the file, URL or directory by the verb (NULL

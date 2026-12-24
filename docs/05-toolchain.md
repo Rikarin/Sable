@@ -1746,6 +1746,12 @@ package of the graph declares in its own `platforms` (the package could call
 what the older system lacks). Linux and WASI have no versions, and a
 minimum for them is an error.
 
+Every command that compiles a package, `check`, `lint`, `fix`, `test`,
+`bench`, `fuzz`, `doc`, `repl`, `dump`, `publish` and the language server
+among them, compiles it for that minimum: what it is compiled for is the
+resolved graph's to say (`PackageGraph.builds`, which
+`PackageBuilder.resolve` sets), not each command's (#1775).
+
 The minimum reaches the compiler as part of the target. On macOS it is the
 triple's version — the program's IR says `target triple =
 "arm64-apple-macosx13.0.0"`, clang is given `--target=arm64-apple-macosx13.0`

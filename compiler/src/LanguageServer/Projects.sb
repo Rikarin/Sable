@@ -73,6 +73,10 @@ final class LanguageProject {
     /// as 'sable check' reports it.
     var lints: LintConfiguration = .`default`
 
+    /// The oldest version of a system, by its name and an architecture's,
+    /// that its manifest says it is built for, as a build is held to it.
+    var minimumOs: ((String, String) -> OsVersion?)? = none
+
     /// Runs the source generators (docs/08 §8.7) over the package's
     /// documents and its dependencies' files, as they are: what they
     /// write, and what they report about the documents. None for a package
@@ -135,6 +139,7 @@ final class LanguageProject {
     fn with(dependencies: LanguageProjectFile[]) -> LanguageProject {
         let project = LanguageProject(name, directory, features, dependencies)
         project.lints = lints
+        project.minimumOs = minimumOs
         project.generate = generate
         project.linted = linted
         project.apart = apart
@@ -216,7 +221,11 @@ final class ProjectLayout {
             let directory = LspWorkspace.trimmedSeparator(LspWorkspace.fullPath(project.directory))
             let package = project.package.map { LspWorkspace.trimmedSeparator(LspWorkspace.fullPath($0.directory)) }
             let target = targets[package ?? directory] ?? AnalysisTarget()
-            let options = target.applied(to: ProjectLayout.optionsWith(project.features, project.generatorAttributes, project.generatorMemberAttributes))
+            var options = target.applied(to: ProjectLayout.optionsWith(project.features, project.generatorAttributes, project.generatorMemberAttributes))
+            if let held = project.minimumOs {
+                options.minimumOs = held(options.targetOs, options.targetArch)
+            }
+
             let root = project.claims.map { LspWorkspace.trimmedSeparator(LspWorkspace.fullPath($0)) } ?? directory
             entries.append((root: root + LspWorkspace.separator, project: project, options: options))
         }
@@ -377,7 +386,7 @@ final class ProjectLayout {
     /// Whether two parses of a file would give the same tree, and the same
     /// compilation of it.
     static fn sameOptions(_ a: ParseOptions, _ b: ParseOptions) -> Bool {
-        return a.targetOs == b.targetOs && a.targetArch == b.targetArch && ProjectLayout.sameSet(a.symbols, b.symbols)
+        return a.targetOs == b.targetOs && a.targetArch == b.targetArch && a.minimumOsVersion == b.minimumOsVersion && ProjectLayout.sameSet(a.symbols, b.symbols)
             && ProjectLayout.sameSet(a.features, b.features) && ProjectLayout.sameSet(a.generatorAttributes, b.generatorAttributes)
             && ProjectLayout.sameSet(a.generatorMemberAttributes, b.generatorMemberAttributes)
     }
@@ -412,7 +421,7 @@ final class DependencyTrees {
     fn of(_ project: LanguageProject, _ snapshot: LspSnapshot, _ log: (String) -> Void) -> SourceFile[] {
         // Built for the system and architecture the package is analysed for.
         let target = snapshot.layout.optionsOf(key: project.directory)
-        let machine = ParseOptions(targetOs: target.targetOs, targetArch: target.targetArch)
+        let machine = ParseOptions(targetOs: target.targetOs, targetArch: target.targetArch, minimumOs: target.minimumOs)
         var found: SourceFile[] = []
         for file in project.dependencies {
             let options = ProjectLayout.optionsWith(file.features, file.generatorAttributes, file.generatorMemberAttributes, machine)
@@ -436,7 +445,7 @@ final class DependencyTrees {
 
             var features = file.features
             features.sort(by: { compareText($0, $1) < 0 })
-            let key = "\(file.path)\n\(machine.targetOs) \(machine.targetArch)\n\(features.joined(separator: ","));\(file.generatorAttributes.joined(separator: ","));\(file.generatorMemberAttributes.joined(separator: ","))"
+            let key = "\(file.path)\n\(machine.targetOs) \(machine.targetArch) \(machine.minimumOsVersion.map({ OsVersions.display($0) }) ?? "")\n\(features.joined(separator: ","));\(file.generatorAttributes.joined(separator: ","));\(file.generatorMemberAttributes.joined(separator: ","))"
             if let kept = trees[key], kept.parsed.text == text {
                 found.append(kept)
                 continue

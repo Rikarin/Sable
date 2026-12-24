@@ -1040,6 +1040,14 @@ the churn** — is the idiom the language is designed to make natural.
   a closure may give it out: it has ended by then, and says so when used.
   `pool.keep(move lease)` takes an object out of its pool for good, and
   gives any.
+- The `CStr` that `withCString` and `withNulTerminated` lend is a pointer to
+  text that is there for the call alone, and safe code may read one. So the
+  closure given it neither gives it out, itself or in what may hold it, nor
+  leaves it in what the code around has, nor throws it (S3227); what is made
+  of its text, `$0.string` or a length, goes where it likes. It is so of any
+  function with a parameter of a function type that takes a `CStr` and is not
+  `@escaping`. The pointers the other methods lend (`withPointer`,
+  `withCStrings`) are `RawPtr`s, whose every use is `unsafe` (#2587).
 - An `RwLock`, a `OnceCell`, a `Lazy` and an `AtomicReference` give one value
   to many tasks at once, so tasks may share one only of a Sendable value. They
   say so by a field of `Holds<Value>`, Sable.Core's `PhantomData`, as an address

@@ -6434,7 +6434,8 @@ What holds it together:
   `Memory.withPointer` give a closure where something is, for as long as it
   runs; what C keeps is a `CString`, in memory of its own, or the program's
   `RawPtr`. Making a pointer is safe and using it is `unsafe`, and giving one
-  to C is using it (S3225).
+  to C is using it (S3225). A `CStr` safe code may read, so the closure lent
+  one lets it go nowhere else (S3227, docs/02 §2.7).
 - **A function value is C's function and back.** `cFunction(f)` is the address
   of an entry of C's convention over `f`, which captures nothing (S3226): one
   in a program, whichever units and parts of units ask for it, as the linker

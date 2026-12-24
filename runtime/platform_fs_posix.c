@@ -594,6 +594,13 @@ static bool fs_rename(const char *from, const char *to, bool replace, FileError 
 
     if (result != 0) {
         file_failed(error);
+        // Of a directory and what is no directory it says what it says of a
+        // path through a file, which is not found: told apart here.
+        struct stat moved;
+        struct stat there;
+        if (error->code == ENOTDIR && lstat(from, &moved) == 0 && S_ISDIR(moved.st_mode) && lstat(to, &there) == 0 && !S_ISDIR(there.st_mode)) {
+            error->kind = FILE_ERROR_NOT_DIRECTORY;
+        }
         return false;
     }
 

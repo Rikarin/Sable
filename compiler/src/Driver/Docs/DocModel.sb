@@ -57,6 +57,13 @@ final class DocEntry {
         }
     }
 
+    /// Of a protocol's member: whether a conforming type has to have it, as
+    /// what the protocol's own body declares, rather than being given it by
+    /// an extension; and for one it has to have, what gives it one all the
+    /// same, none where nothing does.
+    var isRequirement: Bool = false
+    var given: DocDefault? = none
+
     /// Names in the signature that are type parameters here, which link
     /// nowhere.
     var typeParameters: Set<String> = Set()
@@ -108,6 +115,13 @@ final class DocEntry {
 
         return text.build()
     }
+}
+
+/// What a requirement is met by where a type does not meet it itself.
+struct DocDefault {
+    /// What the extension that has it asks, 'where Element: Equatable'; ""
+    /// where every type is given it.
+    let condition: String
 }
 
 /// A module's documentation: its own comment, types, functions, values,
@@ -387,19 +401,19 @@ final class DocBuilder {
 
         set.typesByName[type.name, default: []].append(entry)
         for associated in type.associatedTypes {
-            var constraints = ""
-            if !associated.constraints.isEmpty {
-                constraints = ": " + associated.constraints.map({ $0.toDisplayString() }).joined(separator: " & ")
-            }
-
-            let child = DocEntry(id: DocBuilder.id(entry.id, associated.name, set), kind: "associatedtype", name: associated.name, moduleName: moduleName, signature: "associatedtype \(associated.name)\(constraints)", doc: DocBuilder.docComment(associated), parent: entry, symbol: associated)
+            let child = DocEntry(id: DocBuilder.id(entry.id, associated.name, set), kind: "associatedtype", name: associated.name, moduleName: moduleName, signature: "associatedtype \(SignatureText.typeParameter(associated))", doc: DocBuilder.docComment(associated), parent: entry, symbol: associated)
+            child.isRequirement = true
+            child.given = associated.defaultType == none ? none : DocDefault(condition: "")
             entry.members.append(DocBuilder.add(set, child))
             entry.typeParameters.insert(associated.name)
         }
 
         let isProtocol = type.typeKind == .Protocol
         for member in type.members {
-            if member.isSynthesized || (!isProtocol && !DocBuilder.isPublic(member)) {
+            // A protocol's requirements are as public as it is; what its
+            // extensions add is what they say it is.
+            let isRequirement = isProtocol && member.containingSymbol is NamedTypeSymbol
+            if member.isSynthesized || (!isRequirement && !DocBuilder.isPublic(member)) {
                 continue
             }
 
@@ -412,6 +426,8 @@ final class DocBuilder {
             if let nested = member as? NamedTypeSymbol {
                 entry.members.append(self.type(nested, moduleName, entry, set))
             } else if let child = self.member(member, moduleName, entry, DocBuilder.id(entry.id, member.name, set)) {
+                child.isRequirement = isRequirement
+                child.given = isRequirement ? DocBuilder.given(member, type) : none
                 entry.members.append(DocBuilder.add(set, child))
             }
         }
@@ -432,7 +448,7 @@ final class DocBuilder {
         var signature = ""
         if let field = member as? FieldSymbol {
             kind = field.isMutable ? "var" : "let"
-            signature = DocBuilder.fieldSignature(field, DocBuilder.inProtocol(parent))
+            signature = DocBuilder.fieldSignature(field, DocBuilder.isRequirement(field))
         } else if let aliased = member as? AliasSymbol {
             kind = "alias"
             signature = "alias \(SyntaxFacts.written(aliased.name))\(SignatureText.typeParameters(aliased.typeParameters)) = \(aliased.aliasedType.toDisplayString())"
@@ -457,7 +473,7 @@ final class DocBuilder {
             default           => "fn"
         }
 
-        let entry = DocEntry(id: id, kind: kind, name: function.name, moduleName: moduleName, signature: functionSignature(function, DocBuilder.inProtocol(parent)), doc: DocBuilder.docComment(function), parent: parent, symbol: function)
+        let entry = DocEntry(id: id, kind: kind, name: function.name, moduleName: moduleName, signature: functionSignature(function, DocBuilder.isRequirement(function)), doc: DocBuilder.docComment(function), parent: parent, symbol: function)
         for parameter in function.typeParameters {
             entry.typeParameters.insert(parameter.name)
         }
@@ -502,14 +518,68 @@ final class DocBuilder {
         return text + SignatureText.whereClause(type)
     }
 
-    /// A protocol's requirements are as visible as it is, and say nothing
-    /// about it.
-    static fn inProtocol(_ parent: DocEntry?) -> Bool {
-        guard let entry = parent, let type = entry.symbol as? NamedTypeSymbol else {
+    /// Whether a member is one a protocol's own body declares, which is as
+    /// visible as the protocol is, and says nothing about it.
+    static fn isRequirement(_ member: Symbol) -> Bool {
+        return (member.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol
+    }
+
+    /// What gives a protocol's requirement to a type that does not have it:
+    /// its own body, or a member alike in an extension of the protocol. Of
+    /// several, one that every type is given.
+    static fn given(_ requirement: Symbol, _ proto: NamedTypeSymbol) -> DocDefault? {
+        if let function = requirement as? FunctionSymbol, !function.isAbstract {
+            return DocDefault(condition: "")
+        }
+
+        if let field = requirement as? FieldSymbol, !field.isAbstract {
+            return DocDefault(condition: "")
+        }
+
+        var found: DocDefault? = none
+        for member in proto.members(named: requirement.name) {
+            guard let ext = member.containingSymbol as? ExtensionSymbol, DocBuilder.meets(member, requirement) else {
+                continue
+            }
+
+            let condition = SignatureText.requirements(ext).joined(separator: ", ")
+            if condition.isEmpty {
+                return DocDefault(condition: "")
+            }
+
+            found = found ?? DocDefault(condition: condition)
+        }
+
+        return found
+    }
+
+    /// Whether a member of a protocol's extension is what one of its
+    /// requirements asks for: called alike, with the same types.
+    static fn meets(_ member: Symbol, _ requirement: Symbol) -> Bool {
+        if let field = member as? FieldSymbol, let asked = requirement as? FieldSymbol {
+            return field.isStatic == asked.isStatic && field.type.equals(asked.type)
+        }
+
+        guard let function = member as? FunctionSymbol, let asked = requirement as? FunctionSymbol,
+            function.functionKind == asked.functionKind && function.isStatic == asked.isStatic && function.fixity == asked.fixity,
+            let pairs = function.paired(with: asked) else {
             return false
         }
 
-        return type.typeKind == .Protocol
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for (mine, theirs) in pairs {
+            map[mine] = theirs
+        }
+
+        let substitution = TypeSubstitution(map)
+        for i in 0..<asked.parameters.count {
+            let (given, wanted) = (function.parameters[i], asked.parameters[i])
+            if given.passedLabel != wanted.passedLabel || !(wanted.type is OpaqueTypeSymbol) && !substitution.apply(given.type).equals(wanted.type) {
+                return false
+            }
+        }
+
+        return substitution.apply(function.returnType).equals(asked.returnType) || asked.returnType is OpaqueTypeSymbol
     }
 
     fn functionSignature(_ function: FunctionSymbol, _ requirement: Bool) -> String {

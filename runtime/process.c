@@ -487,8 +487,13 @@ int64_t sable_process_list(int64_t id, int64_t buffer, int64_t capacity) {
 
 // The process of the identifier sent the signal: process_signal_id, and
 // what it gives. An identifier of no one process (0 or less: a group, or
-// every process) is none.
+// every process) is none, and a number below 1 no signal: 0 would only ask
+// whether the process is there, and be said to be sent.
 int64_t sable_process_signal_id(int64_t id, int64_t signal) {
+    if (signal < 1 || signal > INT32_MAX) {
+        return 3;
+    }
+
     return id <= 0 || id > INT32_MAX ? 1 : process_signal_id(id, (int)signal);
 }
 

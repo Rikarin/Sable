@@ -833,9 +833,10 @@ public struct SilPassManager {
 /// holds nothing anyone else can see, so it can be a value instead. Each
 /// load becomes the value last stored on the way to it; where paths join
 /// and the slot is read afterwards, the value becomes a block argument —
-/// pruned SSA, so no argument is added where nothing reads it. Edges that
-/// cannot take new arguments, from a 'cond_br', 'switch_enum' or
-/// 'try_apply', are given a block of their own first.
+/// pruned SSA, so no argument is added where nothing reads it, nor where
+/// one value alone comes. Edges that cannot take new arguments, from a
+/// 'cond_br', 'switch_enum' or 'try_apply', are given a block of their own
+/// first.
 ///
 /// The lowering keeps every local in a slot, which is simple and
 /// obviously right; this is what makes it cheap. A slot that would need a
@@ -1077,14 +1078,17 @@ public final class PromoteSlots: SilFunctionPass {
             position[blocks[i]] = i
         }
 
-        // Where values meet: a block with several predecessors that the slot
-        // is live into needs an argument. (Iterating over the dominance
-        // frontier would place fewer; with pruning by liveness, this is
-        // correct and simple, and a later pass can drop arguments that only
-        // ever receive one value.) The blocks are in the order their slots
+        // Where values meet: a block the slot is live into needs an argument
+        // where two values of it come together, those stored or another such
+        // block's (the dominance frontier of its stores, and of what that
+        // adds). A value set once, before the paths part, needs none however
+        // many blocks it is read after: hundreds of them live across hundreds
+        // of joins were passed by each to the next, for the passes after to
+        // carry and drop one by one. The blocks are in the order their slots
         // first need them in, which is the order the edges given a block of
         // their own are added to the function in.
         let accesses = PromoteSlots.accesses(candidates, blocks)
+        let frontiers = PromoteSlots.frontiers(tree, predecessors)
         var slots: AllocStackInst[] = []
         var meets: SilBlock[][] = []
         var takingArguments: SilBlock[] = []
@@ -1097,13 +1101,7 @@ public final class PromoteSlots: SilFunctionPass {
                 continue
             }
 
-            var joins: Int[] = []
-            for block in live {
-                if predecessors[block]!.count > 1 {
-                    joins.append(position[block]!)
-                }
-            }
-
+            var joins = PromoteSlots.meeting(accesses[k].writes, live, frontiers).map { position[$0]! }
             joins.sort()
             let meeting = joins.map { blocks[$0] }
             slots.append(candidates[k])
@@ -1137,6 +1135,48 @@ public final class PromoteSlots: SilFunctionPass {
         }
 
         return predecessors
+    }
+
+    /// Each block's dominance frontier: the blocks it does not dominate, or
+    /// itself, that a block it dominates leads to.
+    static fn frontiers(_ tree: DominatorTree, _ predecessors: Dictionary<SilBlock, SilBlock[]>) -> Dictionary<SilBlock, SilBlock[]> {
+        var frontiers: Dictionary<SilBlock, SilBlock[]> = [:]
+        for join in tree.order {
+            guard let leading = predecessors[join], leading.count > 1 else {
+                continue
+            }
+
+            // Up from each, to what dominates the join; no further than one
+            // before it went, whose way up is the same.
+            let above = tree.immediateDominator(join)
+            var passed = Set<SilBlock>()
+            for predecessor in leading {
+                var at: SilBlock? = predecessor
+                while let block = at, block !== above, passed.insert(block) {
+                    frontiers[block, default: []].append(join)
+                    at = tree.immediateDominator(block)
+                }
+            }
+        }
+
+        return frontiers
+    }
+
+    /// The blocks a slot is live into where two values of it meet.
+    static fn meeting(_ writes: Set<SilBlock>, _ live: Set<SilBlock>, _ frontiers: Dictionary<SilBlock, SilBlock[]>) -> SilBlock[] {
+        var found: SilBlock[] = []
+        var seen = Set<SilBlock>()
+        var pending = writes.map { $0 }
+        while let block = pending.popLast() {
+            for join in frontiers[block] ?? [] {
+                if live.contains(join) && seen.insert(join) {
+                    found.append(join)
+                    pending.append(join)
+                }
+            }
+        }
+
+        return found
     }
 
     /// The blocks that read a slot before writing it, and those that write it.

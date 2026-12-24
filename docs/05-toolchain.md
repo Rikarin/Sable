@@ -2566,7 +2566,9 @@ functions, `const fn`s, defaults). Each unit's is written to a binary
 version, the payload and its SHA-256; one of another version, cut short or
 corrupt is worked out again): each file's fingerprint, its extensions'
 fingerprint, the dotted names it writes, which of the types its extensions
-extend it took to be concrete, and its source with every body other units
+extend it took to be concrete (no type of the name, the standard library's
+included, takes type parameters, is in one that does, or is a protocol),
+and its source with every body other units
 cannot see blanked — line breaks kept, so that every declaration and every
 body other units lower is where it is in the file, and their debug
 information and trap messages come out the same. The next build reads an

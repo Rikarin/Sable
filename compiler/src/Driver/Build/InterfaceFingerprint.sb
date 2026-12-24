@@ -341,7 +341,7 @@ struct ConformedTypes {
 }
 
 /// The simple names of the types the program declares: those that take no
-/// type parameters, the other structs, classes, unions and actors, and the
+/// type parameters and are in no type that does, the other structs, classes, unions and actors, and the
 /// protocols, aliases and associated types. A name may be in several.
 struct DeclaredTypes {
     var concrete: Set<String> = Set()
@@ -456,59 +456,91 @@ struct InterfaceFingerprint {
     static fn typeNames(_ trees: SourceFile[]) -> DeclaredTypes {
         var types = DeclaredTypes()
         // Types are declared at the top of a file or inside other types:
-        // their members are walked, not every node of every body.
-        var pending: SyntaxNode[] = []
+        // their members are walked, not every node of every body. Each with
+        // whether what it is in takes type parameters, which are its too
+        // (#2933), and the types whose extensions it is in, which may.
+        var pending: (node: SyntaxNode, generic: Bool, extended: String[])[] = []
+        var within: (name: String, extended: String[])[] = []
         for tree in trees {
             if let unit = CompilationUnitSyntax.cast(tree.root) {
                 for member in InterfaceFingerprint.members(unit.node) {
-                    pending.append(member)
+                    pending.append((node: member, generic: false, extended: []))
                 }
             }
 
-            while !pending.isEmpty {
-                let node = pending.removeLast()
-                for member in InterfaceFingerprint.membersOf(node) {
-                    pending.append(member)
+            while let (node, inGeneric, around) = pending.popLast() {
+                var generic = inGeneric || InterfaceFingerprint.takesTypes(node)
+                var extended = around
+                if let extending = ExtensionDeclarationSyntax.cast(node) {
+                    if let name = InterfaceFingerprint.extendedName(extending) {
+                        extended.append(name)
+                    } else {
+                        // 'T[]', 'T?', 'Box<Int>'.
+                        generic = true
+                    }
                 }
 
-                if let s = StructDeclarationSyntax.cast(node) {
-                    if s.typeParameters == none {
-                        types.concrete.insert(s.identifier.name)
-                    } else {
-                        types.generic.insert(s.identifier.name)
-                    }
-                } else if let c = ClassDeclarationSyntax.cast(node) {
-                    types.classes.insert(c.identifier.name)
-                    if c.typeParameters == none {
-                        types.concrete.insert(c.identifier.name)
-                    } else {
-                        types.generic.insert(c.identifier.name)
-                    }
-                } else if let u = UnionDeclarationSyntax.cast(node) {
-                    if u.typeParameters == none {
-                        types.concrete.insert(u.identifier.name)
-                    } else {
-                        types.generic.insert(u.identifier.name)
-                    }
-                } else if let a = ActorDeclarationSyntax.cast(node) {
-                    if a.typeParameters == none {
-                        types.concrete.insert(a.identifier.name)
-                    } else {
-                        types.generic.insert(a.identifier.name)
-                    }
-                } else if let e = EnumDeclarationSyntax.cast(node) {
-                    types.concrete.insert(e.identifier.name)
-                } else if let p = ProtocolDeclarationSyntax.cast(node) {
-                    types.abstracted.insert(p.identifier.name)
-                } else if let aliased = AliasDeclarationSyntax.cast(node) {
-                    types.abstracted.insert(aliased.identifier.name)
+                for member in InterfaceFingerprint.membersOf(node) {
+                    pending.append((node: member, generic: generic, extended: extended))
+                }
+
+                if ProtocolDeclarationSyntax.cast(node) != none || AliasDeclarationSyntax.cast(node) != none {
+                    types.abstracted.insert(InterfaceFingerprint.declaredName(node))
                 } else if let associated = AssociatedTypeDeclarationSyntax.cast(node) {
                     types.abstracted.insert(associated.identifier.name)
+                } else if InterfaceFingerprint.isType(node) {
+                    let name = InterfaceFingerprint.declaredName(node)
+                    if node.kind == SableKind.ClassDeclaration.raw {
+                        types.classes.insert(name)
+                    }
+
+                    if generic {
+                        types.generic.insert(name)
+                    } else {
+                        types.concrete.insert(name)
+                        if !extended.isEmpty {
+                            within.append((name: name, extended: extended))
+                        }
+                    }
+                }
+            }
+        }
+
+        // One declared in an extension of a generic type is generic too, and
+        // so on; so is one in an extension of what is not known here.
+        var more = true
+        while more {
+            more = false
+            for (name, extended) in within {
+                if !types.generic.contains(name) && !extended.allSatisfy({ types.concrete.contains($0) && !types.generic.contains($0) && !types.abstracted.contains($0) }) {
+                    types.generic.insert(name)
+                    more = true
                 }
             }
         }
 
         return types
+    }
+
+    /// Whether a type takes type parameters of its own.
+    static fn takesTypes(_ node: SyntaxNode) -> Bool {
+        if let s = StructDeclarationSyntax.cast(node) {
+            return s.typeParameters != none
+        }
+
+        if let c = ClassDeclarationSyntax.cast(node) {
+            return c.typeParameters != none
+        }
+
+        if let u = UnionDeclarationSyntax.cast(node) {
+            return u.typeParameters != none
+        }
+
+        if let a = ActorDeclarationSyntax.cast(node) {
+            return a.typeParameters != none
+        }
+
+        return false
     }
 
     /// A compilation unit's members.

@@ -794,7 +794,7 @@ void *sable_box_error(void *box) {
 typedef struct SableStructuralUnion {
     int64_t count;
     const SableTypeMetadata **cases;
-    const SableTypeMetadata *type; // an aggregate made at run time
+    SableTypeMetadata *type; // an aggregate made at run time
     struct SableStructuralUnion *next;
 } SableStructuralUnion;
 
@@ -2001,7 +2001,7 @@ static void lay_out_fields(SableAggregateInstance *made) {
 }
 
 static bool aggregate_matches(const SableAggregateInstance *at, const SableAggregateShape *shape, int64_t count, const SableTypeMetadata *const *parts) {
-    if (at->shape != shape || at->key_count != count) {
+    if (at->shape != shape || __atomic_load_n(&at->key_count, __ATOMIC_RELAXED) != count) {
         return false;
     }
 
@@ -2101,7 +2101,8 @@ static const SableTypeMetadata *aggregate_instance(void **cache, const SableAggr
         }
     }
 
-    if (known == NULL) {
+    // The first found is kept, until it is of an image let go.
+    if (known == NULL || __atomic_load_n(&known->key_count, __ATOMIC_RELAXED) < 0) {
         __atomic_store_n((SableAggregateInstance **)cache, found, __ATOMIC_RELEASE);
     }
 
@@ -2152,7 +2153,7 @@ static const SableTypeMetadata *optional_made(const SableTypeMetadata *wrapped, 
 
 static const SableTypeMetadata *structural_union_made(const SableTypeMetadata *const *cases, int64_t count) {
     for (SableStructuralUnion *at = __atomic_load_n(&structural_unions, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
-        if (at->count == count && memcmp(at->cases, cases, (size_t)count * sizeof *cases) == 0) {
+        if (__atomic_load_n(&at->count, __ATOMIC_RELAXED) == count && memcmp(at->cases, cases, (size_t)count * sizeof *cases) == 0) {
             return at->type;
         }
     }
@@ -2216,7 +2217,7 @@ typedef struct SableFunctionInstance {
     struct SableFunctionInstance *next;
     SableTypeMetadata type;
     const SableTypeMetadata *like;
-    int64_t count;
+    int64_t count;                   // -1: of an image let go, never found again
     const SableTypeMetadata **parts; // the parameters, the result, then the error, if it throws
     int64_t thrown;
     int64_t inouts; // bit i: parameter i is inout
@@ -2226,7 +2227,7 @@ static SableFunctionInstance *function_instances;
 
 static bool function_matches(const SableFunctionInstance *at, const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown,
                              int64_t inouts) {
-    if (at->like != like || at->count != count || at->thrown != thrown || at->inouts != inouts) {
+    if (at->like != like || __atomic_load_n(&at->count, __ATOMIC_RELAXED) != count || at->thrown != thrown || at->inouts != inouts) {
         return false;
     }
 
@@ -2327,7 +2328,7 @@ const SableTypeMetadata *sable_function_type(void **cache, const SableTypeMetada
         }
     }
 
-    if (known == NULL) {
+    if (known == NULL || __atomic_load_n(&known->count, __ATOMIC_RELAXED) < 0) {
         __atomic_store_n((SableFunctionInstance **)cache, found, __ATOMIC_RELEASE);
     }
 
@@ -2630,7 +2631,7 @@ static bool same_shape(const SableAggregateShape *a, const SableAggregateShape *
 // Whether the class's metadata has these type arguments: the same records,
 // or, for one made elsewhere, records of the same types.
 static bool class_arguments_are(const SableTypeMetadata *type, int64_t count, const SableTypeMetadata *const *arguments, bool exactly) {
-    if (type->argument_count != count) {
+    if (__atomic_load_n(&type->argument_count, __ATOMIC_RELAXED) != count) {
         return false;
     }
 
@@ -2747,7 +2748,9 @@ static SableClassInstance *class_make(const SableAggregateShape *shape, const Sa
 // A generic class's metadata for these fields' and type arguments' metadata
 // (the fields' first): the program's own, registered as it started, or one
 // made the first time it is asked for and kept for the program's life — and
-// at the call that asked, for the next time.
+// at the call that asked, for the next time, unless it is in a plugin's image
+// (cache_may_keep). One made of a plugin's types has -1 arguments once the
+// plugin is let go, so that no call that keeps it takes it for another's.
 const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShape *shape, const SableTypeMetadata *const *parts) {
     const SableTypeMetadata *const *arguments = parts + shape->part_count;
     const SableTypeMetadata *known = __atomic_load_n((const SableTypeMetadata **)cache, __ATOMIC_ACQUIRE);
@@ -2792,7 +2795,7 @@ const SableTypeMetadata *sable_class_type(void **cache, const SableAggregateShap
 
     spin_unlock(&class_lock);
 
-    if (known == NULL) {
+    if ((known == NULL || __atomic_load_n(&known->argument_count, __ATOMIC_RELAXED) < 0) && cache_may_keep(cache, found)) {
         __atomic_store_n((const SableTypeMetadata **)cache, found, __ATOMIC_RELEASE);
     }
 
@@ -2853,15 +2856,74 @@ static void *box_made(void *value, const SableTypeMetadata *type) {
 // point at a record made of them, so none is freed, but a type of another
 // image loaded at the same address must not find it.
 static const SableAggregateShape dead_shape;
+static const SableTypeMetadata dead_element = { .kind = SABLE_KIND_OPAQUE, .flags = SABLE_TYPE_TRIVIAL, .witnesses = &sable_bits_witnesses };
 
 static bool parts_owned(int64_t image, const SableTypeMetadata *const *parts, int64_t count) {
     for (int64_t i = 0; i < count; i++) {
-        if (parts[i] != NULL && image_owns(image, parts[i])) {
+        // Of the image, or made of what is: 'T[]' of its type.
+        if (parts[i] != NULL && (image_owns(image, parts[i]) || parts[i]->argument_count < 0)) {
             return true;
         }
     }
 
     return false;
+}
+
+// A record made as the program ran, of a type let go: known by its -1
+// arguments to what is made of it, and to a call that keeps it.
+static bool forget_type(SableTypeMetadata *type) {
+    __atomic_store_n(&type->argument_count, -1, __ATOMIC_RELAXED);
+    return true;
+}
+
+// What was made of the image's types forgotten, or of what is forgotten
+// already: whether there was any.
+static bool forget_made_types(int64_t image) {
+    bool any = false;
+    spin_lock(&class_lock);
+    for (SableClassInstance *at = class_instances; at != NULL; at = at->next) {
+        if (at->shape != &dead_shape
+            && (image_owns(image, at->shape) || image_owns(image, (const void *)at->deinit)
+                || parts_owned(image, at->parts, at->shape->part_count + at->shape->argument_count))) {
+            at->shape = &dead_shape;
+            at->deinit = NULL;
+            any = forget_type(&at->type);
+        }
+    }
+
+    spin_unlock(&class_lock);
+
+    for (SableAggregateInstance *at = __atomic_load_n(&aggregate_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (at->key_count >= 0 && (image_owns(image, at->shape) || parts_owned(image, at->parts, at->key_count))) {
+            __atomic_store_n(&at->key_count, -1, __ATOMIC_RELAXED);
+            any = forget_type(&at->type);
+        }
+    }
+
+    for (SableFunctionInstance *at = __atomic_load_n(&function_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (at->count >= 0 && (image_owns(image, at->like) || parts_owned(image, at->parts, at->count + 1 + at->thrown))) {
+            __atomic_store_n(&at->count, -1, __ATOMIC_RELAXED);
+            any = forget_type(&at->type);
+        }
+    }
+
+    // An array's, a slice's (arrays.c): its element's stride and name are in it.
+    for (SableArrayInstance *at = __atomic_load_n(&array_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        const SableTypeMetadata *element = at->element;
+        if (element != &dead_element && parts_owned(image, &element, 1)) {
+            __atomic_store_n(&at->element, &dead_element, __ATOMIC_RELAXED);
+            any = forget_type(&at->type) && forget_type(&at->slice);
+        }
+    }
+
+    for (SableStructuralUnion *at = __atomic_load_n(&structural_unions, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (at->count >= 0 && parts_owned(image, at->cases, at->count)) {
+            __atomic_store_n(&at->count, -1, __ATOMIC_RELAXED);
+            any = forget_type(at->type);
+        }
+    }
+
+    return any;
 }
 
 static void forget_image_metadata(int64_t image) {
@@ -2876,26 +2938,10 @@ static void forget_image_metadata(int64_t image) {
 
     spin_lock(&class_lock);
     FORGET_IMAGE(registered_classes, registered_class_count, image);
-    for (SableClassInstance *at = class_instances; at != NULL; at = at->next) {
-        if (at->shape != &dead_shape
-            && (image_owns(image, at->shape) || image_owns(image, (const void *)at->deinit)
-                || parts_owned(image, at->parts, at->shape->part_count + at->shape->argument_count))) {
-            at->shape = &dead_shape;
-        }
-    }
-
     spin_unlock(&class_lock);
 
-    for (SableAggregateInstance *at = __atomic_load_n(&aggregate_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
-        if (at->key_count >= 0 && (image_owns(image, at->shape) || parts_owned(image, at->parts, at->key_count))) {
-            at->key_count = -1;
-        }
-    }
-
-    for (SableStructuralUnion *at = __atomic_load_n(&structural_unions, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
-        if (at->count >= 0 && parts_owned(image, at->cases, at->count)) {
-            at->count = -1;
-        }
+    // Until what is made of the last forgotten is: a list is its latest first.
+    while (forget_made_types(image)) {
     }
 
     for (SableWitnessCacheEntry *at = __atomic_load_n(&witness_cache_entries, __ATOMIC_ACQUIRE); at != NULL; at = at->made_before) {

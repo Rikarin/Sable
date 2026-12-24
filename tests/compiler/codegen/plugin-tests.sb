@@ -451,3 +451,134 @@ fn main() throws {
         }
     }
 }
+//=== generic-code-goes-on-after-a-plugin-whose-types-it-was-given-is-gone
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1864) Code compiled once keeps at a call the record of the generic class
+// it made there: not one that lies in a plugin's image, which goes with the
+// plugin, nor one made of its types. The same call is given a plugin's type,
+// then the program's own and another plugin's, one loaded where the first
+// was, perhaps; and so for the type of a closure, a tuple, an optional, and a
+// class of an array of it.
+sable build one.sb --emit plugin --shared api.sb -o one.plugin | -
+sable build two.sb --emit plugin --shared api.sb -o two.plugin | -
+sable build host.sb -O0 --shared api.sb --plugin-host -o host | -
+$ ./host
+sable build host.sb -O2 --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    init()
+    fn number() -> Int
+}
+
+public class Cell<T> {
+    public var items: T[]
+
+    public init(_ v: T) { self.items = [v] }
+
+    deinit { print("a cell goes") }
+}
+//--- one.sb
+module Made
+
+import Api
+
+@reflectable(callable)
+public struct Upper1: Filter {
+    let kept: String
+
+    public init() { kept = "one" }
+
+    public fn number() -> Int => kept.count
+}
+
+public fn use() -> Int {
+    let c = Cell(Upper1())
+    return c.items.count + deep(Upper1(), 2)
+}
+
+fn deep<T>(_ x: T, _ n: Int) -> Int {
+    if n == 0 {
+        return Cell(x).items.count
+    }
+
+    return deep([x], n - 1)
+}
+
+fn main() {
+    print("start \(use())")
+}
+//--- two.sb
+module Made2
+
+import Api
+
+@reflectable(callable)
+public struct Upper2: Filter {
+    let kept: Int[]
+
+    public init() { kept = [1, 2] }
+
+    public fn number() -> Int => kept.count
+}
+
+public fn use() -> Int {
+    let c = Cell(Upper2())
+    return c.items.count
+}
+
+fn main() {
+    print("start \(use())")
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+struct Next<T> {
+    let run: () -> T
+}
+
+fn work<T: Filter>(_ type: T.Type) -> Int {
+    let c = Cell(T())
+    let next = Next(run: { T() })
+    let both = (T(), T())
+    let maybe: Cell<T>? = Cell(T())
+    let many = Cell([T(), T()])
+    return maybe!.items.count * 1000 + c.items.count * 100 + c.items[0].number() * 10 + both.1.number() + next.run().number() + many.items[0][1].number()
+}
+
+struct Own: Filter {
+    init() { }
+
+    fn number() -> Int => 7
+}
+
+fn round(_ path: String) throws {
+    let plugin = try PluginContext.load(path)
+    for type in plugin.subtypes(of: (any Filter).self) {
+        if let filter = type as? any Filter.Type {
+            print("\(type.name) \(work(filter))")
+            print("again \(work(filter))")
+        }
+    }
+
+    try plugin.unload()
+}
+
+@main
+fn main() throws {
+    for _ in 0..<2 {
+        try round("./one.plugin")
+        try round("./two.plugin")
+        let own: Type = Own.self
+        if let filter = own as? any Filter.Type {
+            print("opened \(work(filter))")
+        }
+    }
+}

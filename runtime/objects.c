@@ -49,6 +49,28 @@ static bool image_owns(int64_t image, const void *address) {
     return false;
 }
 
+// The plugin an address lies in, or 0 where it lies in none: the program's, or
+// made as it runs.
+static int64_t plugin_holding(const void *address) {
+    uintptr_t at = (uintptr_t)address;
+    for (int i = 0; i < PLUGIN_IMAGES; i++) {
+        int64_t image = __atomic_load_n(&plugin_ranges[i].image, __ATOMIC_ACQUIRE);
+        if (image != 0 && at >= plugin_ranges[i].low && at < plugin_ranges[i].high) {
+            return image;
+        }
+    }
+
+    return 0;
+}
+
+// Whether a call may keep the record found for it at 'cache' for the next
+// time: not one in a plugin's image, which goes with the plugin (#1864),
+// unless the call is in that plugin too.
+static bool cache_may_keep(const void *cache, const void *record) {
+    int64_t image = plugin_holding(record);
+    return image == 0 || image == plugin_holding(cache);
+}
+
 // ---- Objects -----------------------------------------------------------
 
 // What a type is to the runtime (docs/06 §6.2): its kind, its layout, how

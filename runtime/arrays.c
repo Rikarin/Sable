@@ -289,6 +289,17 @@ typedef struct ForeignArray {
     bool owned;
 } ForeignArray;
 
+// The release of memory lent for a call (withForeignArray), which stays C's:
+// 'context' is where the lend keeps the array it lent, and is told that none
+// has C's memory any more. It holds no reference, which would have every
+// write by the body copy the array first.
+static void foreign_lend_over(void *context) {
+    *(ForeignArray **)context = NULL;
+}
+
+// What sable_array_foreign is given as the release of memory only lent.
+enum { FOREIGN_LENT = -1 };
+
 static void foreign_array_destroy(void *pointer) {
     ForeignArray *foreign = pointer;
     if (foreign->owned) {
@@ -323,13 +334,15 @@ static void foreign_take_over(SableArray *array) {
 // destroyed as their bits) at 'elements', which C owns, written to '*cell'
 // (an uninitialised slot of the array's type, which the library then takes
 // the array from): 'release(context)' is called when its last reference
-// goes, if given. Its metadata is its own, in the object.
+// goes, if given. Its metadata is its own, in the object. For FOREIGN_LENT
+// the array is kept in the word after the cell too, for sable_array_foreign_end.
 // (The addresses are integers, as the library passes them.)
 void sable_array_foreign(int64_t at, int64_t start, int64_t count, int64_t size, int64_t alignment, int64_t releasing, int64_t context_at) {
     void **cell = (void **)(intptr_t)at;
     void *elements = (void *)(intptr_t)start;
-    void (*release)(void *) = (void (*)(void *))(intptr_t)releasing;
-    void *context = (void *)(intptr_t)context_at;
+    bool lent = releasing == FOREIGN_LENT;
+    void (*release)(void *) = lent ? foreign_lend_over : (void (*)(void *))(intptr_t)releasing;
+    void *context = lent ? cell + 1 : (void *)(intptr_t)context_at;
     if (count < 0 || size <= 0 || (count > 0 && elements == NULL)) {
         trap_here("a foreign array of no memory, a negative count or no size");
     }
@@ -352,6 +365,10 @@ void sable_array_foreign(int64_t at, int64_t start, int64_t count, int64_t size,
     foreign->release = release;
     foreign->context = context;
     foreign->owned = false;
+    if (lent) {
+        cell[1] = foreign;
+    }
+
     *cell = count == 0 ? NULL : &foreign->array;
     if (count == 0) {
         // The empty array is no buffer: C's memory is let go of at once.
@@ -360,23 +377,21 @@ void sable_array_foreign(int64_t at, int64_t start, int64_t count, int64_t size,
 }
 
 // The end of a lend of C's memory: the array moved out of '*cell', the
-// call's own reference, goes; and if anything else still holds it, the
-// elements are copied to the runtime's own memory first, so that what was
-// kept stays good once C has its memory back. (A copy of it kept by
-// another thread is not safe: lent memory is the thread's it was lent to.)
+// call's own reference, goes. If the one that was lent, in the word
+// after the cell, still has C's memory then, something the body kept holds it,
+// whatever the body left in the cell: its elements are moved to the
+// runtime's own, so that what was kept stays good once C has its memory
+// back. (A copy of it kept by another thread is not safe: lent memory is the
+// thread's it was lent to.)
 void sable_array_foreign_end(int64_t at) {
     void **cell = (void **)(intptr_t)at;
     SableArray *array = *cell;
     *cell = NULL;
-    if (array == NULL) {
-        return;
-    }
-
-    if (is_foreign(array) && !((ForeignArray *)array)->owned && strong_count(&array->header) > 1) {
-        foreign_take_over(array);
-    }
-
     sable_release(array);
+    ForeignArray *lent = cell[1];
+    if (lent != NULL) {
+        foreign_take_over(&lent->array);
+    }
 }
 
 // ---- Region arrays --------------------------------------------------------

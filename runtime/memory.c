@@ -255,19 +255,19 @@ static void slab_unlist(Slab *slab, unsigned class) {
 enum { SPARE_SLABS = 128 };
 static Slab *spare_slabs;
 static int64_t spare_count;
-static SpinLock spare_lock;
+static _Alignas(128) SpinLock spare_slabs_lock;
 
 // A slab carving from its start, owned by no thread and on no list: its
 // class's lock held.
 __attribute__((noinline)) static Slab *slab_new(void) {
-    spin_lock(&spare_lock);
+    spin_lock(&spare_slabs_lock);
     Slab *slab = spare_slabs;
     if (slab != NULL) {
         spare_slabs = slab->next;
         spare_count--;
     }
 
-    spin_unlock(&spare_lock);
+    spin_unlock(&spare_slabs_lock);
     if (slab == NULL) {
         slab = map_slab(SLAB_SIZE);
         if (slab == NULL) {
@@ -293,7 +293,7 @@ __attribute__((noinline)) static Slab *slab_new(void) {
 // An empty slab: kept as a spare, or back to the system when there are
 // spares enough. Seldom come to, so kept out of the loops that give back.
 __attribute__((noinline)) static void slab_retire(Slab *slab) {
-    spin_lock(&spare_lock);
+    spin_lock(&spare_slabs_lock);
     bool kept = spare_count < SPARE_SLABS;
     if (kept) {
         slab->next = spare_slabs;
@@ -301,7 +301,7 @@ __attribute__((noinline)) static void slab_retire(Slab *slab) {
         spare_count++;
     }
 
-    spin_unlock(&spare_lock);
+    spin_unlock(&spare_slabs_lock);
     if (!kept) {
         unmap_slab(slab, SLAB_SIZE);
         __atomic_fetch_sub(&slabs_held, 1, __ATOMIC_RELAXED);
@@ -563,24 +563,24 @@ static void cache_flush(SableThread *thread) {
 enum { LARGE_BUFFER = SABLE_ASAN ? 0x7fffffff : 1 << 20 };
 static void *large_spare;
 static int64_t large_spare_size;
-static SpinLock spare_lock;
+static _Alignas(128) SpinLock large_spare_lock;
 
 // The spare, if it holds 'size' bytes without wasting more than as much again.
 static void *take_spare(int64_t size) {
-    spin_lock(&spare_lock);
+    spin_lock(&large_spare_lock);
     void *buffer = NULL;
     if (large_spare != NULL && large_spare_size >= size && large_spare_size - size <= size) {
         buffer = large_spare;
         large_spare = NULL;
     }
 
-    spin_unlock(&spare_lock);
+    spin_unlock(&large_spare_lock);
     return buffer;
 }
 
 // A large buffer let go: kept as the spare if it is the larger, freed otherwise.
 static void keep_spare(void *buffer, int64_t size) {
-    spin_lock(&spare_lock);
+    spin_lock(&large_spare_lock);
     void *freed = buffer;
     if (large_spare == NULL || large_spare_size < size) {
         freed = large_spare;
@@ -588,7 +588,7 @@ static void keep_spare(void *buffer, int64_t size) {
         large_spare_size = size;
     }
 
-    spin_unlock(&spare_lock);
+    spin_unlock(&large_spare_lock);
     free(freed);
 }
 

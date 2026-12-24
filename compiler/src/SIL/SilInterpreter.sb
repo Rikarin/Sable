@@ -806,6 +806,12 @@ final class HeapObject: Counted {
     /// True once its last strong reference has gone and its deinit has run.
     var deinited: Bool = false
 
+    /// True from the start of its deinit: some of its fields may be gone.
+    var dying: Bool = false
+
+    /// Whether a weak or unowned reference to it finds it gone.
+    var isGoing: Bool => dying || deferred
+
     /// True when its initialiser threw: no deinit of it runs when it goes.
     var unmade: Bool = false
 
@@ -1313,6 +1319,8 @@ extension SilInterpreter {
     fn destroy(_ counted: Counted, _ depth: Int) throws(SilTrap) {
         counted.strong = 1
         if let instance = counted as? HeapObject {
+            instance.dying = true
+
             // Weak references read as none from the last release on, as
             // natively (sable_weak_object_died): in its deinit, and in those
             // of what it held.
@@ -2413,7 +2421,7 @@ extension SilInterpreter {
             }
         } else if let weakInst = instruction as? LoadWeakInst {
             let optional = weakInst.type as! EnumType
-            if let entry = try SilInterpreter.reference(frame.get(weakInst.address)).peek() as? WeakEntry, let target = entry.target {
+            if let entry = try SilInterpreter.reference(frame.get(weakInst.address)).peek() as? WeakEntry, let target = entry.target, !target.isGoing {
                 try retain(.object, target)
                 frame.values[weakInst] = EnumValue(optional.caseIndex("Some"), target)
             } else {
@@ -2456,7 +2464,7 @@ extension SilInterpreter {
             frame.values[unownedInst] = held
         } else if let weakInst = instruction as? StrongCopyWeakValueInst {
             let optional = weakInst.type as! EnumType
-            if let entry = frame.get(weakInst.value) as? WeakEntry, let target = entry.target {
+            if let entry = frame.get(weakInst.value) as? WeakEntry, let target = entry.target, !target.isGoing {
                 try retain(.object, target)
                 frame.values[weakInst] = EnumValue(optional.caseIndex("Some"), target)
             } else {
@@ -2464,7 +2472,7 @@ extension SilInterpreter {
             }
         } else if let unownedInst = instruction as? StrongCopyUnownedValueInst {
             let held = frame.get(unownedInst.value)! as! HeapObject
-            if held.deinited || held.deferred {
+            if held.isGoing {
                 throw SilTrap("read an unowned reference to an object that is gone")
             }
 
@@ -2472,7 +2480,7 @@ extension SilInterpreter {
             frame.values[unownedInst] = held
         } else if let unownedInst = instruction as? LoadUnownedInst {
             let held = try SilInterpreter.reference(frame.get(unownedInst.address)).get()! as! HeapObject
-            if held.deinited || held.deferred {
+            if held.isGoing {
                 throw SilTrap("read an unowned reference to an object that is gone")
             }
 

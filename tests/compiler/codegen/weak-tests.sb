@@ -444,7 +444,7 @@ fn main() {
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
 module Test
-// Beside one made before, which reads none during it already; and with an
+// Nor in it (#1981), as one made before does not; and with an
 // unowned reference that holds the memory on, and an object made after it.
 final class Watcher {
     weak var before: Node? = none
@@ -470,14 +470,14 @@ class Node {
     deinit {
         print("before: \(watcher.before == none)")
         watcher.during = self
-        print("during: \(watcher.during!.n)")
+        print("during: \(watcher.during == none) \(n)")
     }
 }
 
 class Leaf: Node {
     deinit {
         watcher.during = self
-        print("leaf: \(watcher.during!.n)")
+        print("leaf: \(watcher.during == none) \(n)")
     }
 }
 
@@ -515,13 +515,14 @@ fn main() {
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
 module Test
-// The field's deinit sees its owner alive, through an unowned reference.
+// Nor as they go (#1981): the field's deinit has its owner through an
+// unowned reference that is not checked.
 final class Watcher {
     weak var owner: Owner? = none
 }
 
 final class Part {
-    unowned let owner: Owner
+    unowned(unsafe) let owner: Owner
     let watcher: Watcher
     init(_ owner: Owner, _ watcher: Watcher) {
         self.owner = owner
@@ -529,8 +530,8 @@ final class Part {
     }
 
     deinit {
-        watcher.owner = owner
-        print("part of \(watcher.owner!.n)")
+        unsafe { watcher.owner = owner }
+        print("part of it: \(watcher.owner == none)")
     }
 }
 
@@ -1052,4 +1053,193 @@ fn main() {
     print(k.n)
     print("\(M(c: one)) \(U(c: one)) \(W(c: one))")
     print(one.n)
+}
+//=== an-unowned-parent-is-gone-as-its-fields-go-1
+//@ run: run -O0
+//@ run: run
+//@ run: run -O3
+//@ agree: interpret
+module Test
+
+// The child goes before what its deinit reads of the parent.
+final class Parent {
+    var child: Child? = none
+    let numbers: Int[]
+    let name: String
+
+    init(_ n: Int) {
+        numbers = [n, n, n]
+        name = "parent \(n)"
+    }
+}
+
+final class Child {
+    unowned let parent: Parent
+
+    init(_ parent: Parent) {
+        self.parent = parent
+    }
+
+    deinit {
+        print("child of \(parent.name) \(parent.numbers)")
+    }
+}
+
+fn make(_ n: Int) {
+    let parent = Parent(n)
+    parent.child = Child(parent)
+}
+
+@main
+fn main() {
+    print("start")
+    make(1)
+}
+//=== an-unowned-parent-is-gone-as-its-fields-go-2
+//@ run: run -O0
+//@ run: run
+//@ run: run -O3
+//@ agree: interpret
+module Test
+
+// And after it, where all it reads is still there: the same all the same.
+final class Parent {
+    let numbers: Int[]
+    let name: String
+    var child: Child? = none
+
+    init(_ n: Int) {
+        numbers = [n, n, n]
+        name = "parent \(n)"
+    }
+}
+
+final class Child {
+    unowned let parent: Parent
+
+    init(_ parent: Parent) {
+        self.parent = parent
+    }
+
+    deinit {
+        print("child of \(parent.name) \(parent.numbers)")
+    }
+}
+
+fn make(_ n: Int) {
+    let parent = Parent(n)
+    parent.child = Child(parent)
+}
+
+@main
+fn main() {
+    print("start")
+    make(1)
+}
+//=== an-object-is-gone-to-its-references-from-its-deinit-on
+//@ run: run -O0
+//@ run: run
+//@ run: run -O3
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+// A weak reference made in the deinit reads as none, there and after; the
+// deinit itself retains and releases self as it likes.
+final class Parent {
+    let child = Child()
+    let name: String
+
+    init(_ n: Int) {
+        name = "parent \(n)"
+    }
+
+    deinit {
+        child.parent = self
+        let me = self
+        print("\(me.name) goes: \(child.parent == none)")
+    }
+}
+
+final class Child {
+    weak var parent: Parent? = none
+
+    deinit {
+        let first = "in its place \(1)"
+        print("\(first): \(parent?.name ?? "none")")
+    }
+}
+
+fn make(_ n: Int) {
+    let parent = Parent(n)
+    print(parent.name)
+}
+
+@main
+fn main() {
+    make(1)
+    make(2)
+}
+//=== an-unowned-reference-is-read-as-another-task-lets-go
+//@ run: run
+//@ run: run -O0
+module Test
+import Sable.Concurrency
+import Sable.Diagnostics
+
+@immutable
+final class Target {
+    let numbers: Int[]
+
+    init(_ n: Int) {
+        numbers = [n, n, n]
+    }
+}
+
+struct Back {
+    unowned let target: Target
+}
+
+@inline(never)
+fn look(_ back: Back, _ begun: Atomic<Bool>) -> Int {
+    var sum = 0
+    for i in 0..<20_000 {
+        sum += back.target.numbers[0]
+        if i == 10 {
+            begun.store(true)
+        }
+    }
+
+    return sum
+}
+
+// Whether the reader comes to the end or finds the object gone is the
+// threads': either is right, and nothing else is.
+@main
+async fn main() {
+    var wrong = 0
+    for _ in 0..<1000 {
+        var target: Target? = Target(7)
+        let back = Back(target: target!)
+        let begun = Atomic(false)
+        let reader = Thread.spawn { () -> String in
+            do {
+                return "\(try Task.catchingPanic { look(back, begun) })"
+            } catch {
+                return error.message
+            }
+        }
+
+        while !begun.load() {
+            Thread.yield()
+        }
+
+        target = none
+        let said = reader.join()
+        if said != "140000" && said != "read an unowned reference to an object that is gone" {
+            wrong += 1
+        }
+    }
+
+    print("wrong: \(wrong)")
 }

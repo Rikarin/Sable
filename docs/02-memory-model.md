@@ -113,6 +113,12 @@ ARC follows Swift closely, because Swift's design is correct and well-trodden.
 - **Strong** references keep the object alive. Default.
 - **`weak`** references do not, and read as `T?` — zeroed on deinit via a side
   table.
+- An object is gone, to a `weak` or `unowned` reference, from the start of its
+  `deinit`: a `weak` one reads as none and an `unowned` one traps, in the
+  `deinit` itself, in those of what the object held, and on another thread that
+  reads it as the last strong reference goes. Its fields go one by one, and
+  what still finds the object would find some of them gone. In a `deinit`,
+  `self` is the way to the object.
 - **`unowned`** references do not and read as `T` — a dangling read traps in
   debug builds and is UB in release (`unowned(safe)` is the default, which keeps
   the trap in release too). `unowned(unsafe)` opts out of the count and the

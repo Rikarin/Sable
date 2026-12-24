@@ -473,17 +473,38 @@ void sable_unowned_release(void *pointer) {
     }
 }
 
+_Noreturn SABLE_SLOW static void unowned_gone(void) {
+    trap_here("read an unowned reference to an object that is gone");
+}
+
 // Reading an unowned reference: the object, retained — or a trap, if it is
-// gone: deinited, or waiting with its count zero to be (memory.c's
-// release_defer).
+// gone: deinited, waiting with its count zero to be (memory.c's
+// release_defer), or in its deinit, which nothing may keep it past. Another
+// thread may be letting go of a shared one meanwhile: the check and the
+// retain are one step (#1982).
 void sable_unowned_load(void *pointer) {
     SableObject *object = pointer;
     uint32_t flags = object_flags(object);
-    if ((flags & SABLE_DEINITED) || (!(flags & SABLE_IMMORTAL) && __atomic_load_n(&object->strong, __ATOMIC_RELAXED) == 0)) {
-        trap_here("read an unowned reference to an object that is gone");
+    if (flags & SABLE_IMMORTAL) {
+        return;
     }
 
-    sable_retain(object);
+    uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
+    if (__builtin_expect(!count_alive(strong), 0)) {
+        unowned_gone();
+    }
+
+    if (flags & SABLE_SHARED) {
+        while (!__atomic_compare_exchange_n(&object->strong, &strong, strong + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            if (!count_alive(strong)) {
+                unowned_gone();
+            }
+        }
+    } else {
+        object->strong = strong + 1;
+    }
+
+    count_retain();
 }
 
 // ---- Weak references -------------------------------------------------------
@@ -741,7 +762,8 @@ void sable_weak_release(void *pointer) {
 // Reading a weak reference: its object, retained, or null once it is gone.
 // Another thread may be releasing it at the same time: a count that has
 // reached zero is never raised again, and the dying object is taken out of
-// its entry, under the same lock, before its deinit runs.
+// its entry, under the same lock, before its deinit runs. An entry made in
+// the deinit reads as none too, by the count (SABLE_DYING_COUNT).
 void *sable_weak_load(void *pointer) {
     SableWeakEntry *entry = pointer;
     if (entry == NULL) {
@@ -756,7 +778,7 @@ void *sable_weak_load(void *pointer) {
     if (counted) {
         uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
         do {
-            if (strong == 0) {
+            if (!count_alive(strong)) {
                 object = NULL;
                 break;
             }

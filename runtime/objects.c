@@ -972,15 +972,23 @@ enum {
     // Compiled code's class destroy functions test this bit (1024).
     SABLE_UNMADE = 1u << 10,
 
-    // The unowned count, above the flags.
+    // The unowned count, above the flags: 20 bits of it, and in the last bit
+    // that there is more of it in a table (references.c), so that all of them
+    // are zero where the object has no unowned reference. An array's buffer
+    // counts its lenders in all 21 (arrays.c), with none in a table.
     SABLE_UNOWNED_SHIFT = 11,
     SABLE_UNOWNED_ONE = 1u << SABLE_UNOWNED_SHIFT,
+    SABLE_UNOWNED_MANY = 1u << 30, // half of what the 20 bits hold
 
     // The strong count an object is given as it is made immortal: so far
     // from one that no release another thread had begun by then takes it
     // there.
     SABLE_IMMORTAL_COUNT = 1u << 30,
 };
+
+// There is more of the unowned count in a table: bit 31, which no
+// enumerator has, an int.
+#define SABLE_UNOWNED_SPILLED (1u << 31)
 
 // The flags, read while another thread may change the unowned count.
 static inline uint32_t object_flags(const SableObject *object) {

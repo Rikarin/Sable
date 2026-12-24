@@ -348,17 +348,121 @@ void sable_region_pop(void *pointer) {
 
 // ---- Unowned references --------------------------------------------------
 
+// An object's flags have room for a million unowned references, near enough,
+// and a tree whose every node names its root has more (#1810). Where half of
+// that room is taken, UNOWNED_MOVED of the count is moved to a record in a
+// list, under a lock, and SABLE_UNOWNED_SPILLED says that there is one; where
+// little of what the flags have is left, as much is moved back. The flags
+// themselves are thus never near their end or zero while there is a record,
+// however many threads are between reading them and counting, and an object
+// of few references asks for neither the list nor the lock.
+enum { UNOWNED_MOVED = 1 << 18, UNOWNED_FEW = 1 << 17 };
+
+typedef struct UnownedSpill {
+    struct UnownedSpill *next;
+    SableObject *object;
+    uint64_t count; // of UNOWNED_MOVED each
+} UnownedSpill;
+
+static UnownedSpill *unowned_spills;
+static _Alignas(128) SpinLock unowned_spills_lock;
+
+// How much of the unowned count the flags have.
+static inline uint32_t unowned_here(uint32_t flags) {
+    return (flags & ~SABLE_UNOWNED_SPILLED) >> SABLE_UNOWNED_SHIFT;
+}
+
+static UnownedSpill **unowned_spill_of(const SableObject *object) {
+    UnownedSpill **at = &unowned_spills;
+    while (*at != NULL && (*at)->object != object) {
+        at = &(*at)->next;
+    }
+
+    return at;
+}
+
+// Before one more is counted: room made for it in the flags.
+SABLE_SLOW static void unowned_spill(SableObject *object) {
+    spin_lock(&unowned_spills_lock);
+    uint32_t flags = object_flags(object);
+    if (flags & SABLE_UNOWNED_MANY) {
+        UnownedSpill **at = unowned_spill_of(object);
+        if (*at == NULL) {
+            UnownedSpill *made = malloc(sizeof *made);
+            if (made == NULL) {
+                spin_unlock(&unowned_spills_lock);
+                no_memory();
+            }
+
+            *made = (UnownedSpill){ .object = object };
+            *at = made;
+        }
+
+        (*at)->count++;
+        while (!__atomic_compare_exchange_n(&object->flags, &flags, (flags - UNOWNED_MOVED * SABLE_UNOWNED_ONE) | SABLE_UNOWNED_SPILLED, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        }
+    }
+
+    spin_unlock(&unowned_spills_lock);
+}
+
+// Before one is let go of: some of those in the record moved back, where the
+// flags have few. The caller's own reference is among them all, so the object
+// is there.
+SABLE_SLOW static void unowned_unspill(SableObject *object) {
+    spin_lock(&unowned_spills_lock);
+    uint32_t flags = object_flags(object);
+    if ((flags & SABLE_UNOWNED_SPILLED) && unowned_here(flags) < UNOWNED_FEW) {
+        UnownedSpill **at = unowned_spill_of(object), *spill = *at;
+        uint32_t left = SABLE_UNOWNED_SPILLED;
+        if (--spill->count == 0) {
+            left = 0;
+            *at = spill->next;
+            free(spill);
+        }
+
+        while (!__atomic_compare_exchange_n(&object->flags, &flags, ((flags & ~SABLE_UNOWNED_SPILLED) + UNOWNED_MOVED * SABLE_UNOWNED_ONE) | left, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        }
+    }
+
+    spin_unlock(&unowned_spills_lock);
+}
+
 void sable_unowned_retain(void *pointer) {
     SableObject *object = pointer;
-    if (object != NULL && !(object_flags(object) & SABLE_IMMORTAL)) {
-        __atomic_fetch_add(&object->flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
+    if (object == NULL) {
+        return;
     }
+
+    uint32_t flags = object_flags(object);
+    if (__builtin_expect(flags & (SABLE_IMMORTAL | SABLE_UNOWNED_MANY), 0)) {
+        if (flags & SABLE_IMMORTAL) {
+            return;
+        }
+
+        unowned_spill(object);
+    }
+
+    __atomic_fetch_add(&object->flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
 }
 
 void sable_unowned_release(void *pointer) {
     SableObject *object = pointer;
-    if (object == NULL || (object_flags(object) & SABLE_IMMORTAL)) {
+    if (object == NULL) {
         return;
+    }
+
+    uint32_t before = object_flags(object);
+    if (__builtin_expect(before & (SABLE_IMMORTAL | SABLE_UNOWNED_SPILLED), 0)) {
+        if (before & SABLE_IMMORTAL) {
+            return;
+        }
+
+        if (unowned_here(before) < UNOWNED_FEW) {
+            unowned_unspill(object);
+        }
     }
 
     uint32_t flags = __atomic_sub_fetch(&object->flags, SABLE_UNOWNED_ONE, __ATOMIC_ACQ_REL);

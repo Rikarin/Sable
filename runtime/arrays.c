@@ -1450,6 +1450,9 @@ void sable_slice_lend_range(SableSlice *slice, const SableMetadata *type, int64_
 
     uint32_t before = __atomic_fetch_add(&slice->buffer->header.flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
     *lenders = (int64_t)(before >> SABLE_UNOWNED_SHIFT);
+    if (__builtin_expect(before + SABLE_UNOWNED_ONE < before, 0)) {
+        sable_trap("a range of one array is lent too many times at once");
+    }
 }
 
 // After the call: the slice that came back given back to the slice at

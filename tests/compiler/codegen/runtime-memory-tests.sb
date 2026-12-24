@@ -155,3 +155,90 @@ fn main() {
 
     print(parts.count)
 }
+//=== more-unowned-references-than-an-object-counts-in-place-trap-once-it-is-gone
+//@ run: run
+// 2^21 of them, and past it: the count wrapped to none, the object's memory
+// was another's, and a read through one gave that.
+module P
+
+class Root {
+    let tag: Int
+    init(_ tag: Int) { self.tag = tag }
+    deinit { print("root gone") }
+}
+
+class Holder {
+    unowned let root: Root
+    init(_ root: Root) { self.root = root }
+}
+
+fn fill(_ n: Int) -> Holder[] {
+    let root = Root(7)
+    var all: Holder[] = []
+    for _ in 0..<n { all.append(Holder(root)) }
+    print("alive: \(all[0].root.tag)")
+    return all
+}
+
+@main
+fn main() {
+    let many = fill(1 << 21)
+    var others: Root[] = []
+    for i in 0..<10 { others.append(Root(1000 + i)) }
+    print("read: \(many[0].root.tag)")
+}
+//=== more-unowned-references-than-an-object-counts-in-place-are-read-and-let-go
+//@ run: run -O3
+//@ env: SABLE_CHECK_LEAKS=1
+// While the object lives, as it goes before them, up and down past what is
+// moved out of its flags, from several threads at once.
+module P
+
+import Sable.Concurrency
+
+@immutable
+class Root {
+    let tag: Int
+    init(_ tag: Int) { self.tag = tag }
+    deinit { print("root \(tag) gone") }
+}
+
+struct Holder {
+    unowned let root: Root
+}
+
+fn fill(_ root: Root, _ n: Int) -> Holder[] {
+    var all: Holder[] = []
+    for _ in 0..<n { all.append(Holder(root: root)) }
+    return all
+}
+
+fn upAndDown(_ root: Root) -> Int {
+    var sum = 0
+    for _ in 0..<3 {
+        let all = fill(root, 700_000)
+        sum += all[all.count - 1].root.tag
+    }
+
+    return sum
+}
+
+fn outlived(_ n: Int) -> Holder[] {
+    let root = Root(2)
+    return fill(root, n)
+}
+
+@main
+fn main() {
+    let root = Root(1)
+    var all = fill(root, (1 << 21) + 5)
+    var sum = 0
+    for each in all { sum += each.root.tag }
+    print(sum)
+    let threads = [0, 1, 2, 3].map { _ in Thread.spawn { upAndDown(root) } }
+    print(threads.map { $0.join() })
+    all = []
+    print(root.tag)
+    let kept = outlived((1 << 21) + 5)
+    print(kept.count)
+}

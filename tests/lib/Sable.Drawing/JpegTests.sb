@@ -748,3 +748,45 @@ fn jpegColourIsGuessedAsLibjpegGuessesIt() throws(ImageError) {
     let info = try ImageInfo.read(two).jpeg!
     expect(info.components == 2 && info.colour == .YCbCr && !info.decodable)
 }
+
+@test
+fn differencesThatAddUpPastSixteenBitsNeverTrap() {
+    // A grey baseline image of 363 blocks each way, its steps all 65535 and
+    // its DC differences 32767 until their sum, times the step, is 2^48 - 1.
+    let zeros = U8[](repeating: 0, count: 16)
+    var steps: U8[] = [0x10]
+    steps.append(contentsOf: U8[](repeating: 0xFF, count: 128))
+    var dc: U8[] = [0x00, 1, 1, 1]
+    dc.append(contentsOf: zeros[0..<13])
+    dc.append(contentsOf: [15, 0, 3])
+    var ac: U8[] = [0x10, 1]
+    ac.append(contentsOf: zeros[0..<15])
+    ac.append(0)
+    var bytes: U8[] = [0xFF, 0xD8]
+    bytes.append(contentsOf: segment(0xDB, steps))
+    bytes.append(contentsOf: segment(0xC0, [8, 0x0B, 0x58, 0x0B, 0x58, 1, 1, 0x11, 0]))
+    bytes.append(contentsOf: segment(0xC4, dc))
+    bytes.append(contentsOf: segment(0xC4, ac))
+    bytes.append(contentsOf: segment(0xDA, [1, 1, 0x00, 0, 63, 0]))
+    var scan = BitWriter()
+    for i in 0..<363 * 363 {
+        if i < 131078 {
+            scan.put(0b0_111111111111111, 16)
+        } else if i == 131078 {
+            scan.put(0b110_111, 6)
+        } else {
+            scan.put(0b10, 2)
+        }
+
+        scan.put(0, 1)
+    }
+
+    scan.pad()
+    bytes.append(contentsOf: scan.bytes)
+    bytes.append(contentsOf: [0xFF, 0xD9])
+    let image = try! Image<L8>.decode(bytes)
+    expect(image.width == 2904 && image.height == 2904)
+    // The first block's coefficient is 32767, the second's 65534, which is
+    // -2 in 16 bits: white and black, as libjpeg has them.
+    expect(image[0, 0].value == 255 && image[8, 0].value == 0)
+}

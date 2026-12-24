@@ -520,11 +520,29 @@ void sable_register_describer(const SableTypeMetadata *type, SableDescriber desc
 // compiled once made at run time (below).
 static SableString *described_as_made(void *value, const SableTypeMetadata *type, bool debug);
 
-// How many values are being written out, one inside another, on this
-// thread: past as many levels as Reflect.describe follows objects, a value
-// is written '...', so a cycle through existentials ends (#824).
+// How many objects are being written out by the description the compiler
+// writes for a class, one inside another, on this thread. Past eight one is
+// '...', however the description came to it, so that a cycle through
+// existentials ends (#824). Nothing else is counted: a value leads back to
+// itself through an object alone, and what a type's own Debug or Formattable
+// writes is the program's to end (#1860).
 static _Thread_local int64_t describing_depth;
 #define SABLE_DESCRIBING_DEPTH 8
+
+// Around what a class's describer writes: whether it is to write the object,
+// and, where it was, that it has.
+bool sable_describe_enter(void) {
+    if (describing_depth >= SABLE_DESCRIBING_DEPTH) {
+        return false;
+    }
+
+    describing_depth++;
+    return true;
+}
+
+void sable_describe_leave(void) {
+    describing_depth--;
+}
 
 // The objects written out so far on this thread, while a description writes
 // each once ('sable_describe_once_begin'): a hash table by address, half
@@ -577,6 +595,16 @@ void sable_describe_once_end(void) {
     free(done.objects);
 }
 
+// What a caught panic is to put back of the descriptions it jumped out of
+// (sable_panic_catch, #1861): how deep they were, and how many wrote each
+// object once.
+static void describing_as_it_was(int64_t depth, int64_t scopes) {
+    describing_depth = depth;
+    while (described_once.scopes > scopes) {
+        sable_describe_once_end();
+    }
+}
+
 // Asked by a class's describer: whether the object has been written out in
 // this description, which it then has.
 bool sable_describe_again(void *object) {
@@ -610,31 +638,6 @@ bool sable_describe_again(void *object) {
     return once->count == before;
 }
 
-static SableString *registered_describe(void *value, const SableTypeMetadata *type);
-static SableString *registered_debug_describe(void *value, const SableTypeMetadata *type);
-
-SableString *sable_opaque_describe(void *value, const SableTypeMetadata *type) {
-    if (describing_depth >= SABLE_DESCRIBING_DEPTH) {
-        return make_cstring("...");
-    }
-
-    describing_depth++;
-    SableString *text = registered_describe(value, type);
-    describing_depth--;
-    return text;
-}
-
-SableString *sable_opaque_debug_describe(void *value, const SableTypeMetadata *type) {
-    if (describing_depth >= SABLE_DESCRIBING_DEPTH) {
-        return make_cstring("...");
-    }
-
-    describing_depth++;
-    SableString *text = registered_debug_describe(value, type);
-    describing_depth--;
-    return text;
-}
-
 static SableString *described_by(const SableRegistry *registry, void *value, const SableTypeMetadata *type, bool debug) {
     bool entered;
     SableDescriber describe = (SableDescriber)function_for(registry, type, &entered);
@@ -649,7 +652,7 @@ static SableString *described_by(const SableRegistry *registry, void *value, con
     return text;
 }
 
-static SableString *registered_describe(void *value, const SableTypeMetadata *type) {
+SableString *sable_opaque_describe(void *value, const SableTypeMetadata *type) {
     return described_by(&describers, value, type, false);
 }
 
@@ -660,7 +663,7 @@ void sable_register_debug_describer(const SableTypeMetadata *type, SableDescribe
     register_function(&debug_describers, type, (SableTypeFunction)describe);
 }
 
-static SableString *registered_debug_describe(void *value, const SableTypeMetadata *type) {
+SableString *sable_opaque_debug_describe(void *value, const SableTypeMetadata *type) {
     return described_by(&debug_describers, value, type, true);
 }
 

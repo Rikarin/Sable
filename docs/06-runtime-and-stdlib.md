@@ -1309,9 +1309,13 @@ that opens a `Type` as a `T` of no protocol, of any type taken as a `Type`
 (#970). In a program compiled in units no unit knows whether another does (#928): each has the
 describers of all it boxes, and a function that registers them, which the
 build calls only where one of the units may write a value out by its
-describer (docs/05 §5.4). Describers
-called inside one another stop at eight levels with `...`, as objects do, so
-that a cycle through existentials ends.
+describer (docs/05 §5.4). Eight
+objects inside one another are followed, through existentials as through
+fields, and the ninth is `...`, so that a cycle through existentials ends. It
+is only the description the compiler writes for a class that counts: a tree of
+values is written whole, however many existentials deep, and so is whatever a
+`Debug` or `Formattable` of the program's own writes, which must end by itself
+(#1860).
 
 *What it costs* (#75; Windows x64, `sable build`, a struct of two public
 `var`s, an initialiser and a method): 25,600 bytes as a plain type, as

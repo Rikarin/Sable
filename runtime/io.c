@@ -384,8 +384,8 @@ __attribute__((noinline)) SableArray *sable_backtrace_capture(void) {
 //
 // What the frames dropped held is leaked; what the runtime keeps of the
 // thread that they may have changed is put back: the accesses in progress,
-// how deep releases nest, the epoch pinned, the plugins it was loading, the
-// place a trap says. Under
+// how deep releases nest, the epoch pinned, the descriptions being written,
+// the plugins it was loading, the place a trap says. Under
 // WASI the closure is run and nothing caught (trap_report says so).
 SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     PanicCatch point;
@@ -395,6 +395,8 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     SableThread *thread = current_thread();
     point.release_nesting = thread->release_nesting;
     point.epoch_depth = thread->epoch_depth;
+    point.describing = describing_depth;
+    point.described_once = described_once.scopes;
     point.trap_site = sable_trap_site;
     point.images = images_held();
     point.registering_image = registering_image;
@@ -420,6 +422,8 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
             __atomic_store_n(&thread->epoch_local, 0, __ATOMIC_RELEASE);
         }
     }
+
+    describing_as_it_was(point.describing, point.described_once);
 
     // Out of a plugin's start, or its globals' deinit.
     if (images_held() > point.images) {

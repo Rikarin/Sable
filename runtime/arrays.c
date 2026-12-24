@@ -949,14 +949,16 @@ int64_t sable_array_capacity(const SableArray *array) {
 }
 
 // Room for at least 'minimum' elements in all, so that appends up to it do
-// not grow the buffer; the array made the only reference to its buffer.
-// Asking for less than it has changes nothing.
+// not grow the buffer. Asking for no more than it holds changes nothing. An
+// array that shares its buffer is copied for more, whatever room the buffer
+// has, which is as much the other references': into one of the size asked.
 void sable_array_reserve(SableArray **slot, const SableMetadata *type, int64_t minimum) {
-    if (minimum <= 0) {
+    int64_t held = sable_array_count(*slot);
+    if (minimum <= held) {
         return;
     }
 
-    SableArray *array = unique(slot, type, 0);
+    SableArray *array = unique(slot, type, minimum - held);
     if (array->capacity < minimum) {
         array_resize(array, minimum, type->element_size);
     }

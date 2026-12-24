@@ -6,22 +6,55 @@ import Sable.Net
 import Sable.Net.Tls
 import Sable.Time
 
-/// A connection to a server: TCP, and TLS over it for https.
+/// TLS to the server inside the TLS to a proxy.
+final class TunnelledTls {
+    /// The connection to the proxy.
+    let proxy: Transport
+    let tls: TlsStream<Transport>
+
+    init(_ proxy: Transport, _ tls: TlsStream<Transport>) {
+        self.proxy = proxy
+        self.tls = tls
+    }
+}
+
+/// A connection to a server: TCP, and TLS over it for https; or to a proxy
+/// of an https URL, with the server's TLS inside the proxy's for https.
 final class Transport: AsyncReader, AsyncWriter {
     let tcp: TcpStream
     let tls: TlsStream<TcpStream>?
+    let tunnelled: TunnelledTls?
 
     init(_ tcp: TcpStream, _ tls: TlsStream<TcpStream>?) {
         self.tcp = tcp
         self.tls = tls
+        tunnelled = none
+    }
+
+    init(_ inside: TunnelledTls) {
+        tcp = inside.proxy.tcp
+        tls = none
+        tunnelled = inside
     }
 
     /// The protocol TLS's ALPN chose; none over cleartext.
-    var applicationProtocol: String? => if let secure = tls { secure.applicationProtocol } else { none }
+    var applicationProtocol: String? {
+        get {
+            if let inside = tunnelled {
+                return inside.tls.applicationProtocol
+            }
+
+            return if let secure = tls { secure.applicationProtocol } else { none }
+        }
+    }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[] {
         if let secure = tls {
             return try await secure.read(upTo: count)
+        }
+
+        if let inside = tunnelled {
+            return try await inside.tls.read(upTo: count)
         }
 
         return try await tcp.read(upTo: count)
@@ -32,12 +65,18 @@ final class Transport: AsyncReader, AsyncWriter {
             return try await secure.read(into: &bytes)
         }
 
+        if let inside = tunnelled {
+            return try await inside.tls.read(into: &bytes)
+        }
+
         return try await tcp.read(into: &bytes)
     }
 
     fn write(_ bytes: U8[:]) async throws(IoError) {
         if let secure = tls {
             try await secure.write(bytes)
+        } else if let inside = tunnelled {
+            try await inside.tls.write(bytes)
         } else {
             try await tcp.write(bytes)
         }
@@ -63,6 +102,10 @@ final class Transport: AsyncReader, AsyncWriter {
                 }
             }
 
+            if let inside = tunnelled {
+                return inside.tls.isQuiet && inside.proxy.isQuiet
+            }
+
             return tcp.isQuiet()
         }
     }
@@ -71,21 +114,28 @@ final class Transport: AsyncReader, AsyncWriter {
     /// 'unsent', for `finish` to send.
     fn send(_ bytes: U8[:], unsent: inout U8[]) async throws(HttpError) {
         do {
-            guard let secure = tls else {
-                try await tcp.write(bytes, unsent: &unsent)
-                return
-            }
-
-            try await secure.beginSending(bytes)
-            try await sendSealed(secure, unsent: &unsent)
+            try await write(bytes, unsent: &unsent)
         } catch {
             throw .of(error)
         }
     }
 
-    /// TLS's records sent until there are none, or until a write throws: one
-    /// that is cancelled keeps others from sending, as `finish` will.
-    fn sendSealed(_ secure: TlsStream<TcpStream>, unsent: inout U8[]) async throws(IoError) {
+    fn write(_ bytes: U8[:], unsent: inout U8[]) async throws(IoError) {
+        if let secure = tls {
+            try await secure.beginSending(bytes)
+            try await sendSealed(secure, to: none, unsent: &unsent)
+        } else if let inside = tunnelled {
+            try await inside.tls.beginSending(bytes)
+            try await sendSealed(inside.tls, to: inside.proxy, unsent: &unsent)
+        } else {
+            try await tcp.write(bytes, unsent: &unsent)
+        }
+    }
+
+    /// TLS's records sent, to the proxy's connection or by TCP, until there
+    /// are none, or until a write throws: one that is cancelled keeps others
+    /// from sending, as `finish` will.
+    fn sendSealed<S: AsyncReader & AsyncWriter>(_ secure: TlsStream<S>, to proxy: Transport?, unsent: inout U8[]) async throws(IoError) {
         while true {
             var sealed = secure.nextSealed()
             if sealed.isEmpty {
@@ -93,7 +143,11 @@ final class Transport: AsyncReader, AsyncWriter {
             }
 
             do {
-                try await tcp.write(sealed, unsent: &unsent)
+                if let under = proxy {
+                    try await under.write(sealed, unsent: &unsent)
+                } else {
+                    try await tcp.write(sealed, unsent: &unsent)
+                }
             } catch {
                 if unsent.isEmpty {
                     secure.endSending()
@@ -110,13 +164,16 @@ final class Transport: AsyncReader, AsyncWriter {
     /// What a cancelled `send` left sent, before anything else is.
     fn finish(_ unsent: U8[]) async throws(HttpError) {
         do {
-            guard let secure = tls else {
-                try await tcp.write(unsent)
-                return
-            }
+            try await writeLeft(unsent)
+        } catch {
+            throw .of(error)
+        }
+    }
 
-            // Of a task that is not cancelled: nothing is left again.
-            var left: U8[] = []
+    fn writeLeft(_ unsent: U8[]) async throws(IoError) {
+        // Of a task that is not cancelled: nothing is left again.
+        var left: U8[] = []
+        if let secure = tls {
             do {
                 try await tcp.write(unsent)
             } catch {
@@ -124,9 +181,18 @@ final class Transport: AsyncReader, AsyncWriter {
                 throw error
             }
 
-            try await sendSealed(secure, unsent: &left)
-        } catch {
-            throw .of(error)
+            try await sendSealed(secure, to: none, unsent: &left)
+        } else if let inside = tunnelled {
+            do {
+                try await inside.proxy.writeLeft(unsent)
+            } catch {
+                inside.tls.endSending()
+                throw error
+            }
+
+            try await sendSealed(inside.tls, to: inside.proxy, unsent: &left)
+        } else {
+            try await tcp.write(unsent)
         }
     }
 
@@ -134,6 +200,8 @@ final class Transport: AsyncReader, AsyncWriter {
     fn close() {
         if let secure = tls {
             tcp.writeAtOnce(secure.closeNotify())
+        } else if let inside = tunnelled, let secure = inside.proxy.tls {
+            tcp.writeAtOnce(secure.closeNotify(after: inside.tls.closeNotify()))
         }
 
         tcp.close()

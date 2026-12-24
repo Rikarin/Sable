@@ -1724,7 +1724,7 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     gzip, deflate, Brotli and zstd, keeps cookies
                     (CookieJar) and goes through proxies (HttpProxy, the
                     environment's https_proxy and no_proxy, CONNECT
-                    tunnels); a request for a URL someone else wrote kept
+                    tunnels, an https proxy itself over TLS); a request for a URL someone else wrote kept
                     to global addresses (HttpRequest.onlyGlobalAddresses);
                     RetryHandler; HttpClientFactory (named
                     clients, their handler steps, handlers made again

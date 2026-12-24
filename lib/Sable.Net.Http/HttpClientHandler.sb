@@ -634,6 +634,10 @@ public final class HttpClientHandler: HttpHandler {
             throw .AddressRefused("\(url.hostname) is reached through a proxy, which asks for its address itself")
         }
 
+        if let through = proxy, !through.isKnown {
+            throw .Proxy("'\(through.url.scheme)' is not a scheme of a proxy")
+        }
+
         do {
             if onlyGlobal {
                 tcp = try await connectGlobally(host, port, timing)
@@ -655,11 +659,20 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         timing?.connected()
+        // The proxy's own TLS comes first: its user and password are sent
+        // it in that.
+        var reached = Transport(stream, none)
         if let through = proxy {
             if through.isSocks {
                 try await Socks.connect(stream, through, host: host, port: port)
-            } else if secure || tunnel {
-                try await HttpClientHandler.tunnel(stream, through, url.hostname + ":" + "\(port)")
+            } else {
+                if through.isSecure {
+                    reached = try await secureProxy(stream, HttpClientHandler.bare(through.url.hostname))
+                }
+
+                if secure || tunnel {
+                    try await HttpClientHandler.tunnel(reached, through, url.hostname + ":" + "\(port)")
+                }
             }
         }
 
@@ -667,6 +680,12 @@ public final class HttpClientHandler: HttpHandler {
             var tls = options.tls
             tls.applicationProtocols = protocols.toArray()
             do {
+                if reached.tls != none {
+                    let secured = try await TlsStream.connect(reached, host: host, options: tls)
+                    timing?.secured()
+                    return Transport(TunnelledTls(reached, secured))
+                }
+
                 let secured = try await TlsStream.connect(stream, host: host, options: tls)
                 timing?.secured()
                 return Transport(stream, secured)
@@ -676,7 +695,28 @@ public final class HttpClientHandler: HttpHandler {
             }
         }
 
-        return Transport(stream, none)
+        return reached
+    }
+
+    /// The connection to a proxy of an https URL under TLS, checked against
+    /// the proxy's own name.
+    fn secureProxy(_ tcp: TcpStream, _ host: String) async throws(HttpError) -> Transport {
+        var tls = options.tls
+        if let own = options.proxyTls {
+            tls = own
+        } else {
+            // What the client is known by to the servers is not the proxy's.
+            tls.certificateChain = []
+            tls.privateKey = none
+        }
+
+        tls.applicationProtocols = ["http/1.1"]
+        do {
+            return Transport(tcp, try await TlsStream.connect(tcp, host: host, options: tls))
+        } catch {
+            tcp.close()
+            throw .Proxy("TLS to it failed: \(error.description())")
+        }
     }
 
     /// A connection to the host at one of its addresses that are global; none
@@ -752,7 +792,7 @@ public final class HttpClientHandler: HttpHandler {
 
     /// A tunnel to the authority opened through the proxy: CONNECT, and a
     /// 2xx back.
-    static fn tunnel(_ tcp: TcpStream, _ proxy: HttpProxy, _ authority: String) async throws(HttpError) {
+    static fn tunnel(_ connection: Transport, _ proxy: HttpProxy, _ authority: String) async throws(HttpError) {
         var headers = HttpHeaders()
         headers.add("Host", authority)
         if let credentials = proxy.authorization {
@@ -761,16 +801,16 @@ public final class HttpClientHandler: HttpHandler {
 
         let bytes = try Http1.requestHead(Http1RequestHead(.connect, authority, headers: headers))
         do {
-            try await tcp.write(bytes)
+            try await connection.write(bytes)
         } catch {
-            tcp.close()
+            connection.close()
             throw .of(error)
         }
 
-        let reader = Http1Reader(tcp)
+        let reader = Http1Reader(connection)
         let head = try await reader.readResponseHead()
         if !head.status.isSuccess {
-            tcp.close()
+            connection.close()
             throw .InvalidResponse("the proxy answered CONNECT with \(head.status)")
         }
     }

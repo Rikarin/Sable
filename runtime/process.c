@@ -63,14 +63,21 @@ int64_t sable_process_status_signal(void) {
     return process_last_signal;
 }
 
+// Its bytes as they are, text or not, as sable_process_run's are; handed
+// over, so that none is kept once it has been asked for.
 SableString *sable_process_error_output(void) {
-    return make_text(process_last_errors == NULL ? "" : process_last_errors, (int64_t)process_last_errors_length);
+    SableString *result = make_string(process_last_errors == NULL ? "" : process_last_errors, (int64_t)process_last_errors_length);
+    free(process_last_errors);
+    process_last_errors = NULL;
+    process_last_errors_length = 0;
+    return result;
 }
 
 // Runs the program, found on PATH, to its end: the input written to it and
 // its output and errors read as they come, all three at once, so that
 // neither side waits on a full pipe. Gives what it wrote to standard
-// output; how it ended and its errors are kept for the calls above.
+// output, its bytes as they are, which need not be text (Runtime.runRaw);
+// how it ended and its errors are kept for the calls above.
 SableString *sable_process_run(const SableString *program, const SableArray *arguments, const SableString *input) {
     char **argv = c_strings(program, arguments);
     ProcessSpec spec = { .argv = argv, .stdio = { STDIO_PIPED, STDIO_PIPED, STDIO_PIPED } };
@@ -134,7 +141,7 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
     free(process_last_errors);
     process_last_errors = gathered[2].bytes;
     process_last_errors_length = gathered[2].length;
-    SableString *result = make_text(gathered[1].bytes == NULL ? "" : gathered[1].bytes, (int64_t)gathered[1].length);
+    SableString *result = make_string(gathered[1].bytes == NULL ? "" : gathered[1].bytes, (int64_t)gathered[1].length);
     free(gathered[1].bytes);
     io_last_failed = false;
     return result;

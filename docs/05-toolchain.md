@@ -1250,7 +1250,9 @@ let manifest = Package {
   executables: [...])`, where the dependency is written as any other
   (`.registry`, `.path` or `.git`) and `executables` names those of the
   package's `.executable(...)` targets that may be run (with none, every
-  one). They are resolved and locked with the other
+  one), each of letters, digits, `-`, `_` and `.` alone (`sable completions`
+  writes them into a script a shell runs, and leaves out a command of any
+  other name). They are resolved and locked with the other
   dependencies (the lock file lists a tool among its package's
   `dependencies`, at an exact version and checksum), `sable tree` shows them
   under `[tools]`, and they are not part of the package's program. A tool is

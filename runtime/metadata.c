@@ -986,6 +986,17 @@ const SableWitnessTable *sable_witness_table_required(const SableTypeMetadata *t
     return table;
 }
 
+// The code a type is opened for is compiled once, and copies the type's
+// values: one that is @noncopy has no copy to give.
+void sable_opened_copyable(const SableTypeMetadata *type) {
+    if ((type->flags & SABLE_TYPE_NONCOPYABLE) != 0) {
+        char message[512];
+        snprintf(message, sizeof message, "'%s' is @noncopy, so it cannot be opened: code compiled once for any type copies its values",
+                 type_name_of(type) == NULL ? "?" : type_name_of(type));
+        trap_here(message);
+    }
+}
+
 // Where such a call's result of the opened type is written: a buffer the
 // metadata sizes, all zeros, let go by sable_opaque_box or, when the call
 // throws, sable_opaque_free.

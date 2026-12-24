@@ -309,6 +309,11 @@ parameter or as an initialiser, cannot be one: `let g: (File) -> Int = eat` is
 an error (S3058). Call it where the value is, or give a closure what the value
 is made of.
 
+Code compiled once for a type known only as the program runs (`use(t)` for a
+`t: Type`) copies its values, so opening a `@noncopy` type traps:
+"'M.File' is @noncopy, so it cannot be opened: code compiled once for any type
+copies its values".
+
 An error may be `@noncopy` where a function says which it throws, `throws(E)`:
 a `catch` that names it has the error itself, which ends with the catch or is
 thrown on, and one whose `where` does not hold gives it back for the next.

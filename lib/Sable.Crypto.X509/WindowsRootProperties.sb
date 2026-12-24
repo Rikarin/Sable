@@ -1,0 +1,90 @@
+module Sable.Crypto.X509
+
+import Sable.Serialize.Asn1
+import Sable.Time
+
+/// What Windows keeps with a certificate of its ROOT store besides the
+/// certificate: whether it is distrusted, since when and for what, and until
+/// when what it issues counts. Microsoft's root program sets them, and
+/// Windows' own check of a chain goes by them.
+///
+/// `TrustStore.system()` reads them of every root. They can be made of the
+/// properties' bytes too, as a store's own reader has them.
+///
+/// ```sable
+/// // 16 April 2025, for servers.
+/// let properties = WindowsRootProperties(
+///     notBeforeTime: [0x00, 0x00, 0x1A, 0x7F, 0x62, 0xAE, 0xDB, 0x01],
+///     notBeforeUsages: [0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])
+/// assert("\(properties.lastIssue(for: .serverAuth)!)" == "2025-04-16T00:00:00Z")
+/// assert(properties.lastIssue(for: .codeSigning) == none)
+/// ```
+public struct WindowsRootProperties: Sendable {
+    // Since when it is distrusted for everything.
+    let disallowedSince: UtcDateTime?
+
+    // What it is distrusted for whenever.
+    let disallowedFor: KeyPurpose[]
+
+    // The last time of issue that counts, and for what; none is for
+    // everything.
+    let notBefore: UtcDateTime?
+    let notBeforeFor: KeyPurpose[]?
+
+    /// Of the bytes of the properties, each none where the certificate has
+    /// it not: CERT_DISALLOWED_FILETIME_PROP_ID,
+    /// CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, CERT_NOT_BEFORE_FILETIME_PROP_ID
+    /// and CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID. The times are FILETIMEs, the
+    /// usages in DER. One with no bytes says nothing, as Windows has it: a
+    /// root that was distrusted and no longer is keeps such a time. One that
+    /// cannot be read is taken for the strictest it could be.
+    public init(disallowedTime: U8[]? = none, disallowedUsages: U8[]? = none, notBeforeTime: U8[]? = none, notBeforeUsages: U8[]? = none) {
+        disallowedSince = disallowedTime.flatMap({ WindowsRootProperties.time($0) })
+        disallowedFor = disallowedUsages.map({ $0.isEmpty ? [] : WindowsRootProperties.purposes($0) ?? [.anyPurpose] }) ?? []
+        notBefore = notBeforeTime.flatMap({ WindowsRootProperties.time($0) })
+        notBeforeFor = notBeforeUsages.flatMap({ WindowsRootProperties.purposes($0) })
+    }
+
+    /// Whether Windows distrusts the certificate for the purpose at the time.
+    /// The time it is distrusted since is for every purpose, whatever the
+    /// usages say, as Windows has it.
+    public fn isDisallowed(for purpose: KeyPurpose, at time: UtcDateTime) -> Bool {
+        if let since = disallowedSince, since <= time {
+            return true
+        }
+
+        return disallowedFor.contains(purpose) || disallowedFor.contains(.anyPurpose)
+    }
+
+    /// The last time at which a certificate for the purpose may have been
+    /// issued under this one to count; none where any may.
+    public fn lastIssue(for purpose: KeyPurpose) -> UtcDateTime? {
+        if let limited = notBeforeFor, !limited.contains(purpose) && !limited.contains(.anyPurpose) {
+            return none
+        }
+
+        return notBefore
+    }
+
+    // A FILETIME: hundreds of nanoseconds since 1601, the low byte first. Of
+    // another length, or past what is one, that beginning; of none, none.
+    static fn time(_ bytes: U8[]) -> UtcDateTime? {
+        if bytes.isEmpty {
+            return none
+        }
+
+        var ticks = 0
+        if bytes.count == 8 && bytes[7] < 0x80 {
+            for i in 0..<8 {
+                ticks |= Int(bytes[i]) << (8 * i)
+            }
+        }
+
+        return .fromUnix(ticks / 10_000_000 - 11_644_473_600)
+    }
+
+    static fn purposes(_ der: U8[]) -> KeyPurpose[]? {
+        var reader = AsnReader(der, rules: .Der)
+        return try? CertificateContents.readPurposes(&reader)
+    }
+}

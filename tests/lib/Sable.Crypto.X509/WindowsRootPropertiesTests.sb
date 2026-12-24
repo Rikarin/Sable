@@ -1,0 +1,72 @@
+module WindowsRootPropertiesTests
+
+// WindowsRootProperties (Sable.Crypto.X509): what Windows keeps with a root,
+// from the bytes of properties made as its store has them.
+
+import Sable.Crypto.X509
+import Sable.Testing
+import Sable.Time
+
+// A FILETIME of so many seconds since 1970.
+fn fileTime(_ seconds: Int) -> U8[] => U64((seconds + 11_644_473_600) * 10_000_000).littleEndianBytes()
+
+fn day(_ year: Int, _ month: Int, _ day: Int) -> UtcDateTime => UtcDateTime.of(year: year, month: month, day: day, hour: 0, minute: 0, second: 0)!
+
+let forServers: U8[] = [0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+let forCode: U8[] = [0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03]
+
+@test
+fn aRootWithNoPropertyIsTrustedWithNoLimit() {
+    let plain = WindowsRootProperties()
+    expect(!plain.isDisallowed(for: .serverAuth, at: day(2026, 1, 1)))
+    assertEqual(plain.lastIssue(for: .serverAuth), none)
+}
+
+@test
+fn aRootIsDistrustedFromItsDateOnForEveryPurpose() {
+    // As Windows has VeriSign's Class 3 root: a date, and usages that are
+    // not servers'. Its own check of a chain for a server distrusts it.
+    let since = day(2020, 2, 2)
+    let properties = WindowsRootProperties(disallowedTime: fileTime(since.secondsSinceEpoch), disallowedUsages: forCode)
+    expect(properties.isDisallowed(for: .serverAuth, at: day(2026, 1, 1)))
+    expect(properties.isDisallowed(for: .serverAuth, at: since))
+    expect(!properties.isDisallowed(for: .serverAuth, at: day(2020, 2, 1)))
+    // A time of zero is of always.
+    expect(WindowsRootProperties(disallowedTime: U8[](repeating: 0, count: 8)).isDisallowed(for: .serverAuth, at: day(2020, 1, 1)))
+}
+
+@test
+fn usagesAloneDistrustForThemselves() {
+    let code = WindowsRootProperties(disallowedUsages: forCode)
+    expect(code.isDisallowed(for: .codeSigning, at: day(2026, 1, 1)) && !code.isDisallowed(for: .serverAuth, at: day(2026, 1, 1)))
+    expect(WindowsRootProperties(disallowedUsages: forServers).isDisallowed(for: .serverAuth, at: day(2026, 1, 1)))
+}
+
+@test
+fn theLastIssueIsForItsUsagesOrForAll() {
+    let last = day(2025, 4, 16)
+    let time = fileTime(last.secondsSinceEpoch)
+    assertEqual(WindowsRootProperties(notBeforeTime: time, notBeforeUsages: forServers).lastIssue(for: .serverAuth), last)
+    assertEqual(WindowsRootProperties(notBeforeTime: time, notBeforeUsages: forCode).lastIssue(for: .serverAuth), none)
+    assertEqual(WindowsRootProperties(notBeforeTime: time).lastIssue(for: .serverAuth), last)
+    expect(!WindowsRootProperties(notBeforeTime: time).isDisallowed(for: .serverAuth, at: day(2026, 1, 1)))
+}
+
+// As Windows has thawte's Primary Root CA, which its own check trusts.
+@test
+fn aPropertyWithNoBytesSaysNothing() {
+    let last = day(2021, 2, 1)
+    let properties = WindowsRootProperties(disallowedTime: [], disallowedUsages: [], notBeforeTime: fileTime(last.secondsSinceEpoch), notBeforeUsages: [])
+    expect(!properties.isDisallowed(for: .serverAuth, at: day(2026, 1, 1)))
+    assertEqual(properties.lastIssue(for: .serverAuth), last)
+    assertEqual(WindowsRootProperties(notBeforeTime: []).lastIssue(for: .serverAuth), none)
+}
+
+@test(arguments: [[1, 2, 3] as U8[], [0], [0x30, 0x00], [0x30, 0x7F, 1], [255, 255, 255, 255, 255, 255, 255, 255]])
+fn whatCannotBeReadIsTheStrictest(_ bytes: U8[]) {
+    let now = day(2026, 1, 1)
+    expect(WindowsRootProperties(disallowedTime: bytes).isDisallowed(for: .serverAuth, at: now))
+    expect(WindowsRootProperties(disallowedUsages: bytes).isDisallowed(for: .serverAuth, at: now))
+    assertEqual(WindowsRootProperties(notBeforeTime: bytes).lastIssue(for: .serverAuth), day(1601, 1, 1))
+    assertEqual(WindowsRootProperties(notBeforeTime: fileTime(0), notBeforeUsages: bytes).lastIssue(for: .serverAuth), UtcDateTime.unixEpoch)
+}

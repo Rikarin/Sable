@@ -472,3 +472,39 @@ fn anIssuerWithoutAnIdentifierIsNamedByItsKey() throws {
     let own = try CertificateBuilder(subject: DistinguishedName(commonName: "Own")).selfSigned(with: key.anyKey)
     expect(own.authorityKeyIdentifier?.keyIdentifier == own.subjectKeyIdentifier)
 }
+
+// #2020: as Windows has Entrust's roots, for servers.
+@test
+fn aRootWithALastTimeOfIssueCountsForWhatWasIssuedUntilIt() {
+    let last = UtcDateTime.of(year: 2025, month: 4, day: 16, hour: 0, minute: 0, second: 0)!
+    let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+    var rootBuilder = CertificateBuilder(subject: DistinguishedName(commonName: "Leaving"), isAuthority: true)
+    rootBuilder.notBefore = .fromUnix(0)
+    rootBuilder.notAfter = within.adding(.days(3650))
+    let root = try! rootBuilder.selfSigned(with: rootKey)
+    let interKey = EcdsaPrivateKey<P256>.generate().anyKey
+    var interBuilder = CertificateBuilder(subject: DistinguishedName(commonName: "Between"), isAuthority: true)
+    interBuilder.notBefore = .fromUnix(0)
+    interBuilder.notAfter = within.adding(.days(3650))
+    let inter = try! interBuilder.issued(to: interKey.publicKey, by: root, signingKey: rootKey)
+    let leaf = { (issued: UtcDateTime) in
+        var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Leaf"), host: "test.example")
+        builder.notBefore = issued
+        builder.notAfter = within.adding(.days(30))
+        return try! builder.issued(to: EcdsaPrivateKey<P256>.generate().anyKey.publicKey, by: inter, signingKey: interKey)
+    }
+
+    let plain = TrustStore([root])
+    let limited = CertificateVerifier(roots: plain.limiting(root, toIssuedUntil: last))
+    let before = leaf(last)
+    let after = leaf(last.adding(.seconds(1)))
+    expect(try! limited.verify(before, intermediates: [inter], host: "test.example", at: within) == [before, inter, root])
+    expect(try! CertificateVerifier(roots: plain).verify(after, intermediates: [inter], host: "test.example", at: within) == [after, inter, root])
+    expectThrows(CertificateError.Invalid(reason: "CN=Leaving is trusted for what was issued until 2025-04-16T00:00:00Z, and CN=Leaf was issued at 2025-04-16T00:00:01Z")) {
+        _ = try limited.verify(after, intermediates: [inter], host: "test.example", at: within)
+    }
+
+    // Another trusted certificate on the way leads to it all the same.
+    let both = CertificateVerifier(roots: plain.limiting(root, toIssuedUntil: last).adding([inter]))
+    expect(try! both.verify(after, host: "test.example", at: within) == [after, inter])
+}

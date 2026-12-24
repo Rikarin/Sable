@@ -6211,8 +6211,17 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   one before; a list of one distribution point, or of users' or
   authorities' certificates alone, is asked about those only.
 - **The system's roots.** macOS: the Security framework's anchors and the TLS
-  trust settings of the user and the administrator; Windows: the ROOT store,
-  for servers, without the Disallowed one. Both libraries are loaded when
+  trust settings of the user and the administrator, but for a setting that
+  trusts a certificate for one host, one application, some uses of its key or
+  in spite of one error only (`MacTrustSetting`); Windows: the ROOT store,
+  for servers, without the Disallowed one and without the roots Windows
+  itself distrusts, each with the last time of issue that counts under it
+  where Windows keeps one (`WindowsRootProperties`; `TrustStore.lastIssue`,
+  which `CertificateVerifier` holds the path's first certificate to). Windows
+  also has Microsoft's list of distrusted certificates, by their hashes
+  (`DisallowedCertEncodedCtl` in the registry): it is not read, nor is an
+  intermediate that is in the Disallowed store refused, as a `TrustStore` is
+  of roots. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system.

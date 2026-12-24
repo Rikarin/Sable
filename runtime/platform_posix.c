@@ -3417,8 +3417,24 @@ static char *environment_variable(const char *name) {
 // ---- Processes (Sable.Process's floor) ----------------------------------
 
 static char *current_directory(void) {
-    char path[4096];
-    return getcwd(path, sizeof path) == NULL ? NULL : strdup(path);
+    // Of any length: a path walked down to may be longer than one that a
+    // call takes.
+    for (size_t size = 4096;; size *= 2) {
+        char *path = malloc(size);
+        if (path == NULL) {
+            sable_trap("out of memory");
+        }
+
+        if (getcwd(path, size) != NULL) {
+            return path;
+        }
+
+        // ENOENT: the directory is there no more.
+        free(path);
+        if (errno != ERANGE) {
+            return NULL;
+        }
+    }
 }
 
 static bool change_directory(const char *name) {

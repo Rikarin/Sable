@@ -660,6 +660,58 @@ static void buffer_text(Buffer *out, const char *text) {
     buffer_add(out, text, strlen(text));
 }
 
+// Whether an object is what a closure captured, whose class the compiler
+// names for the function it is in ('Test.main$closure0$context').
+static bool is_closure_context(const SableObject *object) {
+    const char *name = type_name(object), *end = strstr(name, "$context");
+    return end != NULL && strcmp(end, "$context") == 0;
+}
+
+// The object's type as the program would say it: a closure's as the function
+// it is written in.
+static void buffer_type(Buffer *out, const SableObject *object) {
+    const char *name = type_name(object);
+    if (!is_closure_context(object)) {
+        buffer_text(out, name);
+        return;
+    }
+
+    size_t length = strcspn(name, "$");
+    buffer_text(out, length > 0 ? "a closure in " : "a closure");
+    buffer_add(out, name, length);
+}
+
+// An object on the way and the field that holds the next, or the variable a
+// closure captured it in.
+static void buffer_step(Buffer *out, const SableObject *object, const char *field) {
+    buffer_type(out, object);
+    if (field != NULL) {
+        buffer_text(out, is_closure_context(object) ? " capturing " : ".");
+        buffer_text(out, field);
+    }
+}
+
+// Whether the object is of a class of the program's: one the compiler made,
+// for an existential or a captured variable ('any$box$of$Int', 'Box$of$Int'),
+// has a name with no module's before its first '$'; a generic class's
+// instance ('Test.Pair$of$Int') has.
+static bool of_a_named_class(const SableObject *object) {
+    const char *name = type_name(object), *made = strchr(name, '$'), *module = strchr(name, '.');
+    return made == NULL || (module != NULL && module < made && strncmp(made, "$of$", 4) == 0);
+}
+
+// Whether the reference by which an object holds the next can be made weak
+// where the program names it: a field of a class that holds an object of
+// one, not an array, a closure or a box; or anything a closure captured but
+// an array.
+static bool step_can_be_weak(const SableObject *object, const SableObject *next) {
+    if (step_field(object, next) == NULL || next->type->destroy == sable_array_destroy) {
+        return false;
+    }
+
+    return is_closure_context(object) || (of_a_named_class(object) && of_a_named_class(next) && !is_closure_context(next));
+}
+
 static void buffer_number(Buffer *out, int64_t number) {
     char text[32];
     snprintf(text, sizeof text, "%lld", (long long)number);
@@ -714,14 +766,14 @@ static void write_birth(Buffer *out, const SableObject *object, const char *pref
 // One cycle written: for a person, the types along it, each step naming the
 // field that holds the next object where the metadata's field descriptors
 // say which (Test.Pet.toy -> Test.Toy.pet -> Test.Pet), then the reference
-// that could be weak; for Sable.Diagnostics, "cycle", the step suggested
+// that could be weak, or captured so; for Sable.Diagnostics, "cycle", the step suggested
 // (-1 for none), and each step's type and field, tab-separated.
 static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool human) {
     // The reference back to the first object made is most likely the one
     // from a child to its parent: of the named, the last.
     int64_t suggested = -1;
     for (int64_t i = length - 1; i >= 0 && suggested < 0; i--) {
-        if (step_field(leaked[path[i]], leaked[path[(i + 1) % length]]) != NULL) {
+        if (step_can_be_weak(leaked[path[i]], leaked[path[(i + 1) % length]])) {
             suggested = i;
         }
     }
@@ -732,7 +784,7 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
         for (int64_t i = 0; i < length; i++) {
             const char *field = step_field(leaked[path[i]], leaked[path[(i + 1) % length]]);
             buffer_text(out, "\t");
-            buffer_text(out, type_name(leaked[path[i]]));
+            buffer_type(out, leaked[path[i]]);
             buffer_text(out, "\t");
             buffer_text(out, field != NULL ? field : "");
         }
@@ -761,30 +813,34 @@ static void write_cycle(Buffer *out, const int64_t *path, int64_t length, bool h
         }
 
         const char *field = step_field(leaked[path[i]], leaked[path[(i + 1) % length]]);
-        buffer_text(out, type_name(leaked[path[i]]));
-        if (field != NULL) {
-            buffer_text(out, ".");
-            buffer_text(out, field);
-        }
+        buffer_step(out, leaked[path[i]], field);
     }
 
     buffer_text(out, " -> ");
-    buffer_text(out, type_name(leaked[path[0]]));
+    buffer_type(out, leaked[path[0]]);
     buffer_text(out, "\n");
     if (suggested >= 0) {
-        buffer_text(out, "    to break it, make ");
-        buffer_text(out, type_name(leaked[path[suggested]]));
-        buffer_text(out, ".");
-        buffer_text(out, step_field(leaked[path[suggested]], leaked[path[(suggested + 1) % length]]));
-        buffer_text(out, " weak or unowned\n");
+        const SableObject *holder = leaked[path[suggested]];
+        const char *field = step_field(holder, leaked[path[(suggested + 1) % length]]);
+        if (is_closure_context(holder)) {
+            buffer_text(out, "    to break it, capture ");
+            buffer_text(out, field);
+            buffer_text(out, " weakly in the closure's capture list: [weak ");
+            buffer_text(out, field);
+            buffer_text(out, "]\n");
+        } else {
+            buffer_text(out, "    to break it, make ");
+            buffer_step(out, holder, field);
+            buffer_text(out, " weak or unowned\n");
+        }
     }
 
     for (int64_t i = 0; i < length && i < CYCLE_LENGTH_SHOWN; i++) {
         Buffer made = { 0 };
         write_birth(&made, leaked[path[i]], "        ", "\n", 4);
         if (made.length > 0) {
-            buffer_text(out, "    a ");
-            buffer_text(out, type_name(leaked[path[i]]));
+            buffer_text(out, is_closure_context(leaked[path[i]]) ? "    " : "    a ");
+            buffer_type(out, leaked[path[i]]);
             buffer_text(out, " made at\n");
             buffer_add(out, made.bytes, made.length);
         }

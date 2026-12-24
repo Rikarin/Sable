@@ -424,6 +424,23 @@ public final class Binder {
         hoistLocalTypes(body.node)
         let block = bindBlock(body)
 
+        checkAssigned(function, block, body.closeBraceToken.span)
+        checkEscapes(block, function)
+        checkOpaqueResult(function)
+        popScope()
+        restoreEffects(savedEffects)
+        generator = savedGenerator.0
+        notGenerator = savedGenerator.1
+        deferDepth = savedGenerator.2
+        enter(savedSymbol)
+        returnType = savedReturn
+        return block
+    }
+
+    /// Checks that a body gives a value to what it reads, to its 'out'
+    /// parameters and, an initialiser's, to its fields; and, of a block,
+    /// which ends at 'end', that it returns.
+    fn checkAssigned(_ function: FunctionSymbol, _ block: BoundBlock, _ end: TextSpan?) {
         // One graph serves all three flow checks.
         // An 'out' parameter comes in with no value: the body gives it one.
         let initialized = initializedSelfOf(function)
@@ -436,9 +453,12 @@ public final class Binder {
 
         var timed = compilation.phaseStart()
         let graph = ControlFlowGraph.build(block, parameters: parameters, initialized: initialized)
-        checkFlow(function, body.closeBraceToken.span, graph)
+        if let closing = end {
+            checkFlow(function, closing, graph)
+        }
+
         compilation.phaseEnd("bind: flow", timed)
-        var initializer = body.node.span
+        var initializer = block.syntax.span
         if !function.declaringSyntax.isEmpty, let declaration = InitDeclarationSyntax.cast(function.declaringSyntax[0]) {
             initializer = declaration.initKeyword.span
         }
@@ -449,17 +469,6 @@ public final class Binder {
         if let object = initialized, object.type.typeKind == .Actor {
             checkActorInitializer(block, graph, object)
         }
-
-        checkEscapes(block, function)
-        checkOpaqueResult(function)
-        popScope()
-        restoreEffects(savedEffects)
-        generator = savedGenerator.0
-        notGenerator = savedGenerator.1
-        deferDepth = savedGenerator.2
-        enter(savedSymbol)
-        returnType = savedReturn
-        return block
     }
 
     /// The top-level statements of a program's entry file, in order, as the
@@ -691,6 +700,7 @@ public final class Binder {
         enter(savedSymbol)
         returnType = savedReturn
         let block = BoundBlock(expression.node, [], [BoundReturn(expression.node, value)])
+        checkAssigned(function, block, none)
         checkEscapes(block, function)
         checkOpaqueResult(function)
         return block
@@ -713,6 +723,13 @@ public final class Binder {
         // One written 'lazy' that cannot be (S3113) has said enough.
         if let field = containingSymbol as? FieldSymbol, !field.isStatic, !field.isLazy, !Binder.writtenLazy(field), let (use, what) = Binder.firstSelfUse(result) {
             error(.ERR_UseBeforeAssignment, use.syntax.span, "\(what) is used here before the instance exists: a field's initial value cannot use 'self'")
+        }
+
+        // The locals of the closures and blocks in it, which are its own: a
+        // local function's default may read one of the function around it.
+        if !(result is BoundLiteral) {
+            let block = BoundBlock(value.node, [], [BoundReturn(value.node, result)])
+            DefiniteAssignment.analyze(.build(block), diagnosticBag, within: value.node.span)
         }
 
         popScope()

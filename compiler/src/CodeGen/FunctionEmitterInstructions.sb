@@ -1939,6 +1939,7 @@ extension FunctionEmitter {
             passed.append(self.passed(argument))
         }
 
+        keepReferences(callee, arguments, passed, places.count)
         if let reference = callee as? FunctionRefInst {
             let target = emitter.buildCallee(reference.function, calls, called: true)
             if target != reference.function {
@@ -1954,6 +1955,110 @@ extension FunctionEmitter {
         let code = builder.part(closure, [0])
         passed.append(builder.part(closure, [1]))
         return (target: code, arguments: passed)
+    }
+
+    /// Marks the addresses a call is given and may keep past its end, as the
+    /// types say it may (docs/02 §2.4, rules 4 and 8): in what another
+    /// argument lends it, in an object it is given, or in a result or an
+    /// error it gives back but as one pointer, which the marking follows.
+    /// A closure or an existential given back holds none (rules 6 and 7).
+    fn keepReferences(_ callee: SilValue, _ arguments: SilValue[], _ passed: LlvmValue[], _ first: Int) {
+        if !arguments.contains(where: { $0.type is AddressType }) {
+            return
+        }
+
+        let signature = callee.type as? FunctionType ?? (callee.type as! ThickFunctionType).signature
+        var givesBack = holdsReference(signature.result) && (signature.thrown != none || SilType.isInMemory(signature.result) || !LlvmEmitter.isPointer(signature.result))
+        if let error = signature.thrown {
+            givesBack = givesBack || holdsReference(error)
+        }
+
+        var holders: Int[] = []
+        for (i, argument) in arguments.enumerated() {
+            if let lent = argument.type as? AddressType {
+                if holdsReference(lent.pointee) {
+                    holders.append(i)
+                }
+            } else if holdsReference(argument.type, inObject: true) {
+                holders.append(i)
+            }
+        }
+
+        if !givesBack && holders.isEmpty {
+            return
+        }
+
+        for (i, argument) in arguments.enumerated() {
+            if argument.type is AddressType, givesBack || holders.contains(where: { $0 != i }) {
+                builder.keep(passed[first + i])
+            }
+        }
+    }
+
+    /// Whether a value of the type may hold a reference to a variable: a
+    /// 'T&' in it, in an object it leads to, or among the type arguments of
+    /// what keeps its elements in memory of its own. 'inObject': one in an
+    /// object it leads to alone, as only that may be written of a value
+    /// passed.
+    fn holdsReference(_ type: SilType, inObject: Bool = false) -> Bool {
+        if type is ScalarType {
+            return false
+        }
+
+        let key = inObject ? "object \(type.description)" : type.description
+        if let known = referenceHolders[key] {
+            return known
+        }
+
+        var seen = Set<String>()
+        let holds = FunctionEmitter.leadsToReference(type, inObject, &seen)
+        referenceHolders[key] = holds
+        return holds
+    }
+
+    static fn leadsToReference(_ type: SilType, _ inObject: Bool, _ seen: inout Set<String>) -> Bool {
+        if type is AddressType || type is InlinePointerType {
+            return !inObject
+        }
+
+        if type is ScalarType || !seen.insert(inObject ? "object \(type.description)" : type.description) {
+            return false
+        }
+
+        var parts: SilType[] = []
+        // An object is written wherever it is reached from.
+        var within = inObject
+        if let array = type as? ArrayType {
+            parts = [array.element]
+        } else if let slice = type as? SliceType {
+            parts = [slice.element]
+        } else if let fixed = type as? FixedArrayType {
+            parts = [fixed.element]
+        } else if let tuple = type as? TupleType {
+            parts = tuple.elements
+        } else if let nominal = type as? NominalType {
+            parts = nominal.typeArguments
+            if let enumType = nominal as? EnumType {
+                for c in enumType.cases {
+                    if let payload = c.payload {
+                        parts.append(payload)
+                    }
+                }
+            } else if let structType = nominal as? StructType {
+                parts.append(contentsOf: structType.fields.map({ $0.type }))
+            } else if let classType = nominal as? ClassType {
+                parts.append(contentsOf: classType.fields.map({ $0.type }))
+                within = false
+            }
+        }
+
+        for part in parts {
+            if FunctionEmitter.leadsToReference(part, within, &seen) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// A mask a call returned, read back through a slot (#910). At -O0,

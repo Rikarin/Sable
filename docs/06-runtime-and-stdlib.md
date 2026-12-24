@@ -1269,7 +1269,8 @@ requirements the compiler writes as it writes a derived member
 type's public initialisers, methods and operators (`CallableMember`: name,
 signature, parameter and result `Type`s), one calls the member of an index,
 and one the members whose call waits — the async ones, an actor's and the
-main actor's, which hop as written code does. An argument is taken out of
+main actor's, its static methods, operators and initialisers too, which hop as
+written code does. An argument is taken out of
 its box as the parameter's type, the receiver as the type's; one that is not
 it is a `CallError` thrown, and what the member throws is thrown on. A
 mutating method called on an `any Any` in a variable changes it.

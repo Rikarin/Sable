@@ -178,6 +178,30 @@ final class SevenZipFilter: Reader {
 
 /// The coders of 7z's methods that are read here.
 struct SevenZipMethods {
+    /// The size of LZMA2's dictionary, by its properties; none where they
+    /// are not its.
+    static fn dictionary(lzma2 p: U8[]) -> Int? {
+        if p.count != 1 || p[0] > 40 {
+            return none
+        }
+
+        let byte = Int(p[0])
+        return byte == 40 ? 0xFFFF_FFFF : (2 | (byte & 1)) << (byte / 2 + 11)
+    }
+
+    /// How much memory a coder that makes 'size' bytes asks for, where that
+    /// is by its properties: PPMd all of it as it begins, LZMA and LZMA2 as
+    /// much of their dictionaries as they fill.
+    static fn memory(_ coder: SevenZipCoder, size: Int) -> Int {
+        let p = coder.properties
+        return match SevenZipMethods.id(coder.method) {
+            case 0x03_0401 => p.count == 5 ? Int(p.readU32(at: 1, endian: .Little)) : 0
+            case 0x03_0101 => p.count == 5 ? Int(p.readU32(at: 1, endian: .Little)).min(other: size) : 0
+            case 0x21      => (SevenZipMethods.dictionary(lzma2: p) ?? 0).min(other: size)
+            case _         => 0
+        }
+    }
+
     /// A coder's output, of its inputs.
     static fn reader(_ coder: SevenZipCoder, _ inputs: ArchiveInput[], size: Int) throws(IoError) -> any Reader {
         let id = SevenZipMethods.id(coder.method)
@@ -197,16 +221,14 @@ struct SevenZipMethods {
                     throw SevenZipParser.corrupt("LZMA's properties are not five bytes")
                 }
 
-                return DecompressingReader(input, decoder: LzmaDecoder(properties: p, length: size, limits: limits))
+                return DecompressingReader(input, decoder: LzmaDecoder(properties: p, length: size, limits: limits, maximumWindow: .max))
             }
             case 0x21 => {
-                if p.count != 1 || p[0] > 40 {
+                guard let dictionary = SevenZipMethods.dictionary(lzma2: p) else {
                     throw SevenZipParser.corrupt("LZMA2's properties are wrong")
                 }
 
-                let byte = Int(p[0])
-                let dictionary = byte == 40 ? 0xFFFF_FFFF : (2 | (byte & 1)) << (byte / 2 + 11)
-                return DecompressingReader(input, decoder: Lzma2Decoder(dictionarySize: dictionary, limits: limits))
+                return DecompressingReader(input, decoder: Lzma2Decoder(dictionarySize: dictionary, limits: limits, maximumWindow: .max))
             }
             case 0x04_0108 => {
                 return DecompressingReader(input, decoder: DeflateDecoder(limits: limits))
@@ -284,8 +306,20 @@ struct SevenZipMethods {
         return text
     }
 
-    /// A folder's bytes, its coders' streams bound as it says.
-    static fn folder(_ folder: SevenZipFolder, _ streams: SevenZipStreams, _ source: ArchiveSource) throws(IoError) -> ArchiveInput {
+    /// A folder's bytes, its coders' streams bound as it says. What its
+    /// coders ask for together is held to the limits before any is made.
+    static fn folder(_ folder: SevenZipFolder, _ streams: SevenZipStreams, _ source: ArchiveSource, _ limits: ArchiveLimits) throws(IoError) -> ArchiveInput {
+        var memory = 0
+        var output = 0
+        for coder in folder.coders {
+            memory += SevenZipMethods.memory(coder, size: folder.outputSizes[output])
+            output += coder.outputs
+        }
+
+        if memory > limits.maximumMemory {
+            throw .Unsupported(what: "a 7z folder that takes \(memory) bytes of memory to read, where \(limits.maximumMemory) are allowed")
+        }
+
         return ArchiveInput(try SevenZipMethods.output(folder, folder.mainOutput, streams, source, depth: 0))
     }
 

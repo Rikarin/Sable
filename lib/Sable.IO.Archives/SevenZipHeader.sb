@@ -114,11 +114,13 @@ struct SevenZipParser {
     /// How many bytes the archive has after its first 32, which its packed
     /// streams are among.
     let packed: Int
+    let limits: ArchiveLimits
     var at: Int
 
-    init(_ bytes: U8[], packed: Int) {
+    init(_ bytes: U8[], packed: Int, _ limits: ArchiveLimits) {
         self.bytes = bytes
         self.packed = packed
+        self.limits = limits
         at = 0
     }
 
@@ -163,11 +165,10 @@ struct SevenZipParser {
     }
 
     /// A number of things, each of which takes at least 'size' bytes of
-    /// what is left (or bits, where 'bits').
-    mutating fn count(each size: Int, bits: Bool = false) throws(IoError) -> Int {
+    /// what is left.
+    mutating fn count(each size: Int) throws(IoError) -> Int {
         let n = try self.number()
-        let room = bits ? self.left * 8 : self.left / size
-        if n > room {
+        if n > self.left / size {
             throw SevenZipParser.corrupt("more things than it has room for")
         }
 
@@ -340,9 +341,19 @@ struct SevenZipParser {
             throw .Unsupported(what: "a 7z archive whose folders are elsewhere")
         }
 
+        // No archive has more folders than entries, but one made to fill
+        // memory: a coder is a few bytes of the header, and many more here.
+        try limits.check(entries: count)
+        var coders = 0
         var i = 0
         while i < count {
-            streams.folders.append(try self.folder())
+            let folder = try self.folder()
+            coders += folder.coders.count
+            if coders / 4 > limits.maximumEntries {
+                throw SevenZipParser.corrupt("more coders than its entries may have")
+            }
+
+            streams.folders.append(folder)
             i += 1
         }
 
@@ -488,6 +499,8 @@ struct SevenZipParser {
                     throw SevenZipParser.corrupt("more streams than files")
                 }
 
+                try limits.check(entries: total)
+
                 streams.streamCounts[k] = n
                 k += 1
             }
@@ -575,7 +588,9 @@ struct SevenZipParser {
 
     /// The files' list.
     mutating fn files() throws(IoError) -> SevenZipItem[] {
-        let count = try self.count(each: 1, bits: true)
+        // Each has a name, whose end is two bytes.
+        let count = try self.count(each: 2)
+        try limits.check(entries: count)
         var items = SevenZipItem[](repeating: SevenZipItem(), count: count)
         var empty: Bool[] = []
         var emptyCount = 0

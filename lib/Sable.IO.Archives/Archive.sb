@@ -87,12 +87,13 @@ public final class Archive {
     let tar: TarEntry[]
 
     /// The archive in a file: `IoError.Unsupported` where it is in no format
-    /// known here.
-    public static fn open(_ path: some PathLike) throws(IoError) -> Archive {
-        return try Archive(path.filePath)
+    /// known here. One that lists more entries than the limits allow, or
+    /// takes more memory to list or read, is an error.
+    public static fn open(_ path: some PathLike, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) -> Archive {
+        return try Archive(path.filePath, limits)
     }
 
-    init(_ path: FilePath) throws(IoError) {
+    init(_ path: FilePath, _ limits: ArchiveLimits) throws(IoError) {
         self.path = path
         let file = try File.open(path)
         let start = try file.read(at: 0, upTo: 512)
@@ -103,7 +104,7 @@ public final class Archive {
         let isTar = TarHeader.begins(start)
         if !isTar && start.count >= 6 && start[..<6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
             format = .SevenZip
-            sevenZip = try SevenZipArchive(source: ArchiveSource(file))
+            sevenZip = try SevenZipArchive(source: ArchiveSource(file), limits)
             entries = Archive.list(sevenZip!)
             zip = none
             tar = []
@@ -111,6 +112,7 @@ public final class Archive {
         } else if !isTar && (start.count >= 2 && start[0] == 0x50 && start[1] == 0x4B || ending == "zip") {
             format = .Zip
             zip = try ZipArchive(source: ArchiveSource(file))
+            try limits.check(entries: zip!.entries.count)
             entries = Archive.list(zip!)
             sevenZip = none
             tar = []
@@ -122,18 +124,30 @@ public final class Archive {
                 throw .Unsupported(what: "an archive in no format known: not tar, zip or 7z")
             }
 
-            tar = try Archive.headers(file, compression)
+            tar = try Archive.headers(file, compression, limits)
             entries = Archive.list(tar)
             zip = none
             sevenZip = none
         }
     }
 
-    static fn headers(_ file: FileHandle, _ compression: CompressionFormat?) throws(IoError) -> TarEntry[] {
+    static fn headers(_ file: FileHandle, _ compression: CompressionFormat?, _ limits: ArchiveLimits) throws(IoError) -> TarEntry[] {
         var reader = TarReader(Archive.input(file, compression))
         var all: TarEntry[] = []
+        var kept = 0
         while let entry = try reader.next() {
+            // What is kept of an entry: a global record's too, which each has.
+            kept += entry.name.utf8Count + entry.linkTarget.utf8Count + entry.userName.utf8Count + entry.groupName.utf8Count
+            for (key, value) in entry.attributes {
+                kept += key.utf8Count + value.utf8Count
+            }
+
+            if kept > limits.maximumHeader {
+                throw .InvalidData(what: "the archive has more than \(limits.maximumHeader) bytes of names and records")
+            }
+
             all.append(entry)
+            try limits.check(entries: all.count)
         }
 
         return all

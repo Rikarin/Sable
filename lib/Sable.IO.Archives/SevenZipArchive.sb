@@ -26,6 +26,7 @@ import Sable.Text
 public final class SevenZipArchive {
     let source: ArchiveSource
     let streams: SevenZipStreams
+    let limits: ArchiveLimits
 
     /// Its files, directories and links, in the header's order.
     public let entries: SevenZipEntry[]
@@ -35,8 +36,8 @@ public final class SevenZipArchive {
 
     /// The archive in a file, which is open as long as this is: the file
     /// read as `init(_:)` reads any stream.
-    public static fn open(_ path: some PathLike) throws(IoError) -> SevenZipArchive {
-        return try SevenZipArchive(try File.open(path))
+    public static fn open(_ path: some PathLike, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) -> SevenZipArchive {
+        return try SevenZipArchive(try File.open(path), limits: limits)
     }
 
     /// The archive read from any reader that can seek: a file, a
@@ -46,23 +47,28 @@ public final class SevenZipArchive {
     /// each folder's packed streams), and nothing else should move it
     /// meanwhile. A `FileHandle` is read at each offset rather than sought.
     ///
+    /// The limits say how many entries it may list, how long its header may
+    /// be, and how much memory a folder may take to read, its header's too:
+    /// one of a hundred bytes may ask for gigabytes.
+    ///
     /// ```sable
     /// var bytes: U8[] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0x8D, 0x9B, 0xD5, 0x0F]
     /// bytes.append(contentsOf: U8[](repeating: 0, count: 20))
     /// let archive = try! SevenZipArchive(MemoryStream(bytes))
     /// assert(archive.entries.isEmpty)
     /// ```
-    public convenience init<Stream: Reader & Seekable>(_ reader: Stream) throws(IoError) {
-        try self.init(source: try ArchiveSource(reader))
+    public convenience init<Stream: Reader & Seekable>(_ reader: Stream, limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
+        try self.init(source: try ArchiveSource(reader), limits)
     }
 
     /// The archive in memory.
-    public convenience init(_ bytes: U8[]) throws(IoError) {
-        try self.init(source: ArchiveSource(bytes))
+    public convenience init(_ bytes: U8[], limits: ArchiveLimits = ArchiveLimits()) throws(IoError) {
+        try self.init(source: ArchiveSource(bytes), limits)
     }
 
-    init(source: ArchiveSource) throws(IoError) {
+    init(source: ArchiveSource, _ limits: ArchiveLimits) throws(IoError) {
         self.source = source
+        self.limits = limits
         cursor = none
         let start = try source.readExactly(at: 0, 32)
         if start[..<6] != [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
@@ -89,13 +95,15 @@ public final class SevenZipArchive {
             throw SevenZipParser.corrupt("it ends before its header")
         }
 
+        try SevenZipArchive.checkHeader(Int(size), limits)
+
         var header = try source.readExactly(at: 32 + Int(offset), Int(size))
         if Crc32.hash(header) != start.readU32(at: 28, endian: .Little) {
             throw SevenZipParser.corrupt("its header's CRC is wrong")
         }
 
         // A header coded as a folder is that folder's bytes.
-        var parser = SevenZipParser(header, packed: source.size - 32)
+        var parser = SevenZipParser(header, packed: source.size - 32, limits)
         var times = 0
         while try parser.byte() == 0x17 {
             times += 1
@@ -105,26 +113,15 @@ public final class SevenZipArchive {
             }
 
             let folder = coded.folders[0]
-            if folder.size > (1 << 30) {
-                throw .Unsupported(what: "a 7z header of more than 1 GiB")
-            }
-
-            let input = try SevenZipMethods.folder(folder, coded, source)
-            header = []
-            while header.count < folder.size {
-                let more = try input.read(upTo: folder.size - header.count)
-                if more.isEmpty {
-                    break
-                }
-
-                header.append(contentsOf: more)
-            }
+            try SevenZipArchive.checkHeader(folder.size, limits)
+            var input = try SevenZipMethods.folder(folder, coded, source, limits)
+            header = try input.readAll(expecting: folder.size)
 
             if let crc = folder.crc, Crc32.hash(header) != crc {
                 throw SevenZipParser.corrupt("its header's CRC is wrong")
             }
 
-            parser = SevenZipParser(header, packed: source.size - 32)
+            parser = SevenZipParser(header, packed: source.size - 32, limits)
         }
 
         parser.at -= 1
@@ -161,6 +158,13 @@ public final class SevenZipArchive {
 
         streams = main
         entries = try SevenZipArchive.list(items, main)
+    }
+
+    /// That a header is no longer than it may be.
+    static fn checkHeader(_ size: Int, _ limits: ArchiveLimits) throws(IoError) {
+        if size > limits.maximumHeader {
+            throw .Unsupported(what: "a 7z header of \(size) bytes, where \(limits.maximumHeader) are allowed")
+        }
     }
 
     /// The entries of the files listed, each in its folder.
@@ -224,7 +228,7 @@ public final class SevenZipArchive {
         }
 
         if use == none {
-            use = SevenZipCursor(entry.folder, try SevenZipMethods.folder(streams.folders[entry.folder], streams, source))
+            use = SevenZipCursor(entry.folder, try SevenZipMethods.folder(streams.folders[entry.folder], streams, source, limits))
         }
 
         let found = use!

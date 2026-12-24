@@ -552,3 +552,80 @@ fn aHeaderSaysNoMoreStreamsThanItHasRoomFor() {
     let header = hex("01040600020905050007" + "0b0200" + "010100".repeated(2) + "0c050500" + "080d" + largest + largest + "0000")
     expectThrows(saying: "the 7z archive is damaged: more streams than files") { _ = try SevenZipArchive(archive(U8[](repeating: 1, count: 10), header)) }
 }
+
+/// A coded header of so many coders of PPMd, one after another, each of a
+/// GiB of memory.
+fn ppmdChain(_ coders: Int) -> U8[] {
+    var header = "1706000109" + "05" + "00" + "070b0100" + "0\(coders)"
+    header += "23030401050600000040".repeated(coders)
+    for i in 1..<coders {
+        header += "0\(i)0\(i - 1)"
+    }
+
+    return archive("hello".utf8Bytes(), hex(header + "0c" + "05".repeated(coders) + "0000"))
+}
+
+@test
+fn aFoldersCodersAskForNoMoreMemoryThanAllowed() throws {
+    expectThrows(saying: "'a 7z folder that takes 4294967296 bytes of memory to read, where 1342177280 are allowed' is not supported here") { _ = try SevenZipArchive(ppmdChain(4)) }
+    var limits = ArchiveLimits()
+    limits.maximumMemory = (1 << 30) - 1
+    expectThrows(saying: "'a 7z folder that takes 1073741824 bytes of memory to read, where 1073741823 are allowed' is not supported here") { _ = try SevenZipArchive(ppmdChain(1), limits: limits) }
+
+    // Of an archive that is as it should be, by a stream and a file too:
+    // its header is LZMA's, of fewer bytes than its dictionary.
+    limits.maximumMemory = 1000
+    let archive = try SevenZipArchive(MemoryStream(hex(goldenPpmd)), limits: limits)
+    expectThrows { _ = try archive.read(archive.entry(named: "a.txt")!) }
+    let temp = try Temp.directory()
+    let path = temp.path.appending("a.7z")
+    try File.writeBytes(path, hex(goldenLzma2))
+    let lzma = try SevenZipArchive.open(path, limits: limits)
+    expect((try lzma.read(lzma.entry(named: "a.txt")!)) == goldenFiles()["a.txt"]!)
+    limits.maximumMemory = 100
+    expectThrows { _ = try Archive.open(path, limits: limits) }
+}
+
+@test
+fn aHeaderListsNoMoreThanItHasRoomForOrMayList() throws {
+    // 60 files, whose names would be 120 bytes, in 100.
+    let files = archive([], hex("01053c" + "1964" + "00".repeated(100) + "0000"))
+    expectThrows(saying: "the 7z archive is damaged: more things than it has room for") { _ = try SevenZipArchive(files) }
+
+    var limits = ArchiveLimits()
+    limits.maximumEntries = 4
+    expect(try SevenZipArchive(hex(goldenLzma), limits: limits).entries.count == 4)
+    limits.maximumEntries = 3
+    let many = "the archive has more than 3 entries"
+    expectThrows(saying: many) { _ = try SevenZipArchive(hex(goldenLzma), limits: limits) }
+}
+
+@test
+fn aHeadersFoldersAndCodersAreLimited() {
+    var limits = ArchiveLimits()
+    limits.maximumEntries = 3
+    let folders = hex("0104" + "060004090505050500" + "070b0400" + "010100".repeated(4) + "0c05050505" + "000000")
+    expectThrows(saying: "the archive has more than 3 entries") { _ = try SevenZipArchive(archive(U8[](repeating: 0, count: 20), folders), limits: limits) }
+    expect(problem { try SevenZipArchive(archive(U8[](repeating: 0, count: 20), folders)) } == "nothing")
+
+    // Two folders of eight coders each.
+    var coder = "08" + "0100".repeated(8)
+    for i in 1..<8 {
+        coder += "0\(i)0\(i - 1)"
+    }
+
+    let coders = hex("0104" + "06000209050500" + "070b0200" + coder + coder + "0c" + "05".repeated(16) + "000000")
+    expect(problem { try SevenZipArchive(archive(U8[](repeating: 0, count: 10), coders)) } == "nothing")
+    expectThrows(saying: "the 7z archive is damaged: more coders than its entries may have") { _ = try SevenZipArchive(archive(U8[](repeating: 0, count: 10), coders), limits: limits) }
+}
+
+@test
+fn aHeaderIsNoLongerThanAllowed() {
+    var limits = ArchiveLimits()
+    limits.maximumHeader = 40
+    let long = "'a 7z header of 45 bytes, where 40 are allowed' is not supported here"
+    expectThrows(saying: long) { _ = try SevenZipArchive(threeInAFolder("01", "03"), limits: limits) }
+    // Coded, by what it is decompressed.
+    limits.maximumHeader = 100
+    expect(problem { try SevenZipArchive(hex(goldenLzma), limits: limits) }.contains("a 7z header of "))
+}

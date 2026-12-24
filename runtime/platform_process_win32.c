@@ -503,21 +503,27 @@ static wchar_t *environment_block(char **environment) {
 }
 
 // The processors' ids, with ',' between, as the mask of the process's
-// processor group: 0 for an id that is none, or past the group's 64.
+// processor group, those the machine has of them, as sched_setaffinity takes
+// a set: the system refuses a mask with another (#1960). 0 for none, or an id
+// that is no number.
 static DWORD_PTR processor_mask(const char *ids) {
     DWORD_PTR mask = 0;
     while (*ids != '\0') {
         char *end;
         long id = strtol(ids, &end, 10);
-        if (end == ids || id < 0 || id >= (long)(8 * sizeof mask) || (*end != ',' && *end != '\0')) {
+        if (end == ids || id < 0 || (*end != ',' && *end != '\0')) {
             return 0;
         }
 
-        mask |= (DWORD_PTR)1 << id;
+        if (id < (long)(8 * sizeof mask)) {
+            mask |= (DWORD_PTR)1 << id;
+        }
+
         ids = *end == ',' ? end + 1 : end;
     }
 
-    return mask;
+    DWORD_PTR own, machine;
+    return GetProcessAffinityMask(GetCurrentProcess(), &own, &machine) && machine != 0 ? mask & machine : mask;
 }
 
 // Sable.Concurrency's ThreadPriority's classes, Lowest to Highest.

@@ -547,18 +547,21 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
 }
 
 #if defined(__linux__)
-// The processors' ids, with ',' between, as a set; false for an id that is
-// none.
+// The processors' ids, with ',' between, as a set, without those past any a
+// set can have; false for an id that is no number.
 static bool processor_set(const char *ids, cpu_set_t *set) {
     CPU_ZERO(set);
     while (*ids != '\0') {
         char *end;
         long id = strtol(ids, &end, 10);
-        if (end == ids || id < 0 || id >= CPU_SETSIZE || (*end != ',' && *end != '\0')) {
+        if (end == ids || id < 0 || (*end != ',' && *end != '\0')) {
             return false;
         }
 
-        CPU_SET((int)id, set);
+        if (id < CPU_SETSIZE) {
+            CPU_SET((int)id, set);
+        }
+
         ids = *end == ',' ? end + 1 : end;
     }
 

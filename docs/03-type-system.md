@@ -645,8 +645,11 @@ convert, such as `(T, Int)`, nor for one with static members, an
 initialiser, or `Self` in a parameter, and there the conversion is refused.
 
 A protocol's existential is all that varies: a `T: Producer<Animal>` is not met
-by a type that conforms to `Producer<Dog>`. Nor does `Type.isSubtype(of:)`
-follow variance, which asks which conformances the program declares.
+by a type that conforms to `Producer<Dog>`. Nor do `Type.isSubtype(of:)`, `is`,
+`as?`, `as!` and a type pattern follow variance, which ask which conformances
+the program declares: an `any Producer<Dog>` is converted to an `any
+Producer<Animal>` with `as`, and `is any Producer<Animal>` is false of it
+unless its value's type conforms to that one too.
 
 Declaration-site variance (Kotlin/C# style) is checked: an `out` parameter may
 not appear in an input position. Use-site variance is not supported — it

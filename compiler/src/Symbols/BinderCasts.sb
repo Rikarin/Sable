@@ -164,6 +164,11 @@ extension Binder {
         // existential, a type parameter, a union of types, an optional.
         if Binder.isDynamicallyTyped(source) || Binder.isDynamicallyTyped(target) {
             if !isPlain {
+                if let refused = Binder.noncopyableNeverHeld(source, target) {
+                    error(.ERR_CopyOfNoncopyable, syntax.node.span, refused)
+                    return BoundError(node)
+                }
+
                 checkCastOutcome(syntax.node, operand, syntax.type, target, written)
             }
 
@@ -446,7 +451,7 @@ extension Binder {
     /// on another target, as 'CLong' is, whose answer is only this target's.
     fn checkCastOutcome(_ syntax: SyntaxNode, _ operand: BoundExpression, _ asked: TypeSyntax, _ target: TypeSymbol, _ written: String) {
         let source = operand.type
-        let succeeds = !(source is OptionalTypeSymbol) && !(target is OptionalTypeSymbol) && Binder.isAlwaysA(conversions.classify(source, target, false))
+        let succeeds = !(source is OptionalTypeSymbol) && !(target is OptionalTypeSymbol) && Binder.isAlwaysA(conversions.classify(source, target, false)) && !isOnlyVariantly(source, target)
         if (succeeds || !canBeOneAnother(source, target)) && dependsOnTarget(syntax, operand, asked) {
             return
         }
@@ -483,6 +488,11 @@ extension Binder {
             return
         }
 
+        if !isTest, let refused = Binder.noncopyableNeverHeld(input, target) {
+            error(.ERR_CopyOfNoncopyable, syntax.span, refused)
+            return
+        }
+
         if canBeOneAnother(input, target) {
             let condition = unmetCondition(input, target)
             if !condition.isEmpty {
@@ -510,6 +520,19 @@ extension Binder {
         } else {
             error(.ERR_InvalidCast, syntax.span, "'\(source.toDisplayString())' cannot be cast to '\(target.toDisplayString())', so this pattern never matches")
         }
+    }
+
+    /// Why an existential is never of a @noncopy type, which no value is
+    /// made one of (S3058): asking it for one would take a copy out of it.
+    /// None for any other two.
+    static fn noncopyableNeverHeld(_ source: TypeSymbol, _ target: TypeSymbol) -> String? {
+        let held = Binder.unwrapped(source)
+        let asked = Binder.unwrapped(target)
+        guard held is ExistentialTypeSymbol, asked is NamedTypeSymbol, Copyability.isNoncopyable(asked) else {
+            return none
+        }
+
+        return "no '\(held.toDisplayString())' ever holds \("'\(asked.toDisplayString())'".withArticle()), which is @noncopy: a value kept as one is copied"
     }
 
     static fn unrelatedClasses(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
@@ -550,6 +573,17 @@ extension Binder {
         return kind == .Identity || kind == .Upcast || kind == .Existential || kind == .UnionInjection
     }
 
+    /// Whether a type converts to an existential by variance alone: a test
+    /// made as the program runs asks for a conformance the value's type
+    /// declares, and finds none (docs/03 §3.4).
+    fn isOnlyVariantly(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        guard let existential = target as? ExistentialTypeSymbol, existential.metatypeOf == none else {
+            return false
+        }
+
+        return !Conversions.satisfies(source, existential.constraint, conversions.equivalence) && conversions.conformsVariantly(source, existential.constraint, conversions.equivalence)
+    }
+
     fn castAlwaysSucceeds(_ syntax: SyntaxNode, _ source: TypeSymbol, _ target: TypeSymbol, _ written: String) {
         let outcome = written == "is" ? "is always true; drop the test" : "always succeeds; write 'as', which cannot fail"
         diagnosticBag.add(.warning(.WRN_CastAlwaysSucceeds, syntax.span, "\("'\(source.toDisplayString())'".withArticle()) is always \("'\(target.toDisplayString())'".withArticle()), so '\(written)' \(outcome)"))
@@ -579,6 +613,10 @@ extension Binder {
 
         if let cases = source as? StructuralUnionTypeSymbol {
             return cases.cases.contains(where: { canBeOneAnother($0, target) })
+        }
+
+        if Binder.noncopyableNeverHeld(source, target) != none {
+            return false
         }
 
         if Binder.mentionsDynamicType(source) || Binder.mentionsDynamicType(target) {

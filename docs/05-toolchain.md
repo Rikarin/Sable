@@ -5995,6 +5995,14 @@ against Debian's LLVM 23.1.8 in a container passed the debugger tests
 with LLDB 18 and GDB 15 (`gdb-tests.sb` 7 of 7) as well tuned for LLDB as
 for GDB.
 
+**The unit's language.** Sable has no code of DWARF's, and the unit says C's
+(`DW_LANG_C`). One of the range DWARF leaves to users (`0x8053`, Sable's for a
+day) is not taken by the debuggers in use: with it, measured on one program
+that differs in nothing else, Ubuntu 24.04's LLDB 18 says it has "no plugin
+for the language" and shows no local variable, and no global's value; GDB 15
+and LLDB 23 show them. What a debugger does not know of Sable from the
+language it learns from the types' names, by the formatters.
+
 **Files with their text.** `LLVMDIBuilderCreateFile` takes no source; a
 file whose text goes in the line table (the standard library's) is made by
 `LLVMDIBuilderCreateFileWithChecksum` with the text's MD5, as clang
@@ -6184,7 +6192,10 @@ is `LLVMDIBuilderCreateFunction` with a trampoline's target
 (`targetFuncName`, `DW_AT_trampoline`), which no C API sets and which
 cannot be set after: a subprogram without one is made without the
 operand, and a definition's is distinct. Each witness thunk's subprogram
-is made with it, and a debugger steps through the thunk into the method.
+is made with it, and lldb steps through the thunk into the method. Ubuntu
+24.04's LLDB 18 does not read the attribute, and steps through by the
+thunk's lines (docs/04, *Debugging*). GDB 15 steps over the call: `break
+Demo.Dog.name` stops in the method there.
 
 **Tried.** On Windows, a package made by `package.sh` built a program
 at every level, profile, `--plugin-host`, a static library and a DLL with

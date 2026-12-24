@@ -3559,9 +3559,11 @@ finds it (the plugin sets `target.language` to C, so that no lldb reads the
 dots as Swift's or C++'s scopes and looks up only `describe`). A compiler-made
 function (a protocol witness) is artificial, at line 0, and `step` goes
 through it: its subprogram names its target (`DW_AT_trampoline`), it is in a
-`<compiler-generated>` file, and with an LLVM before 20 — which writes a
-line-0 function as one row, out of which lldb 18 steps straight back — its
-prologue is given line 1 there, so the body's line 0 starts a row of its own.
+`<compiler-generated>` file. An lldb that knows no such trampoline (Ubuntu
+24.04's lldb 18) steps on through line 0 into the method too, but straight
+back out of a function that is line 0 throughout: so an unoptimised thunk has
+code at line 1 at its end, a trap that never runs. From CodeView, which has no
+trampoline, it is the thunk's prologue that has line 1.
 The DWARF is version 5. Each nested block, and each loop, `if`, `switch` and
 `do` (which bind names for their bodies), is a `DILexicalBlock`, so a local
 shows only where it can be named and a shadowing one hides what it shadows;

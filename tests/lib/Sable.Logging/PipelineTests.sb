@@ -8,6 +8,7 @@ import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Logging
+import Sable.Serialize
 import Sable.Serialize.Json
 import Sable.Testing
 import Sable.Time
@@ -836,4 +837,136 @@ fn aSubLoggerThatIsClosedDoesNotFlush() async {
     let log = LoggerConfiguration().writeTo(subLogger: { $0.writeTo(InMemoryEventSink()) }).create()
     await log.close()
     expect(!(await log.flush()))
+}
+
+fn masking(_ names: String[]) -> DestructuringPolicy {
+    var policy = DestructuringPolicy()
+    policy.masked = names
+    return policy
+}
+
+// Adds a password to each event.
+@immutable
+final class Leaky: LogEnricher {
+    init() { }
+
+    fn enrich(_ event: inout LogEvent) {
+        event.add(LogProperty("Password", .Text("hunter2")))
+        event.add(LogProperty("Login", .Structure(type: none, properties: [LogProperty("Password", .Text("hunter2")), LogProperty("User", .Text("ada"))])))
+    }
+}
+
+// Whichever way a property comes to an event, its name is looked at.
+@test
+fn aMaskedNameIsMaskedHoweverItCameToTheEvent() {
+    let policy = masking(["Password", "0"])
+    let sink = kept({ $0.destructure(policy).enrich([.FromContext]) }) { log in
+        log.info("Login {User} {Password}", "ada", "hunter2")
+        log.info("Login {@Password}", ["a": "hunter2"])
+        log.info("Login {$Password}", "hunter2")
+        log.info("Login {0}", "hunter2")
+        log.log(.Info, "Login {Password}", [.Text("hunter2")])
+        log.forContext("Password", "hunter2").info("for a context")
+        log.forContext("Password", "hunter2").write(LogEvent(level: .Info, template: "by hand"))
+        log.write(LogEvent(level: .Info, template: "by hand {Password}", properties: [LogProperty("Password", .Text("hunter2"))]))
+        log.write(LogEvent(level: .Info, template: "by hand {@L}", properties: [LogProperty("L", .Sequence([.Dictionary([LogEntry(.Text("Password"), .Text("hunter2"))])]))]))
+        LogContext.push("Password", "hunter2") {
+            log.info("pushed")
+        }
+        LogContext.push([LogProperty("Password", .Text("hunter2"))]) {
+            log.info("pushed as a property")
+        }
+    }
+
+    expect(sink.events.count == 11)
+    for event in sink.events {
+        let line = ClefFormatter().format(event) + event.message
+        expect(!line.contains("hunter2") && line.contains("***"), line)
+    }
+
+    expect(sink.messages[0] == "Login \"ada\" \"***\"" && sink.events[0].property("Password") == .Text("***"))
+}
+
+@test
+fn anEnrichersPropertyIsMasked() {
+    let policy = masking(["Password"])
+    let sink = kept({ $0.destructure(policy).enrich([.Custom(Leaky()), .Property("Token", .Text("t"))]) }) { $0.info("Login {Password}") }
+    expect(sink.events[0].property("Password") == .Text("***"))
+    let login = LogValue.Structure(type: none, properties: [LogProperty("Password", .Text("***")), LogProperty("User", .Text("ada"))])
+    expect(sink.events[0].property("Login") == login)
+    let fixed = masking(["Token"])
+    let other = kept({ $0.destructure(fixed).enrich([.Property("Token", .Text("t"))]) }) { $0.info("a") }
+    expect(other.events[0].property("Token") == .Text("***"))
+}
+
+@test
+fn aLoggersFieldIsMasked() {
+    let sink = InMemoryEventSink()
+    let pipeline = LoggerConfiguration().destructure(masking(["Password", "Token"])).writeTo(sink).create()
+    let factory = LoggerFactory(sinks: [pipeline.sink])
+    let logger = factory.logger("Shop")
+    Logger.withScope([field("Token", "hunter3")]) {
+        logger.info("login", [field("Password", "hunter2")])
+    }
+
+    pipeline.flushNow()
+    expect(sink.events[0].property("Password") == .Text("***") && sink.events[0].property("Token") == .Text("***"))
+}
+
+// A filter sees what the sinks do.
+@test
+fn aPipelineBelowMasksWhatTheOneAboveDoes() {
+    let below = InMemoryEventSink()
+    let own = InMemoryEventSink()
+    let log = LoggerConfiguration().destructure(masking(["Password"]))
+        .writeTo { $0.enrich([.Custom(Leaky())]).writeTo(below) }
+        .writeTo { $0.destructure(masking(["User"])).enrich([.Custom(Leaky())]).writeTo(own) }
+        .create()
+    log.info("Login {User}", "ada")
+    log.flushNow()
+    expect(below.events[0].property("Password") == .Text("***") && below.events[0].property("User") == .Text("ada"))
+    expect(own.events[0].property("Password") == .Text("***") && own.events[0].property("User") == .Text("***"))
+}
+
+@derive(Serializable)
+struct PaymentCard {
+    let holder: String
+    let number: String
+    let digits: Int[]
+}
+
+// What is pushed is made with no pipeline in sight: each has its own policy
+// for it.
+@test
+fn whatIsPushedHasThePolicyOfEachPipeline() async {
+    var policy = masking(["number"])
+    policy.maxStringLength = 5
+    policy.maxCollectionCount = 2
+    let sink = InMemoryEventSink()
+    let log = LoggerConfiguration().destructure(policy).enrich([.FromContext]).writeTo(sink).create()
+    let open = InMemoryEventSink()
+    let other = LoggerConfiguration().enrich([.FromContext]).writeTo(open).create()
+    let card = PaymentCard(holder: "Ada Lovelace", number: "4111", digits: [4, 1, 1])
+    log.info("{@Card}", card)
+    LogContext.push("Card", card) {
+        log.info("in a context")
+        other.info("in a context")
+    }
+
+    await LogContext.push("Card", card) {
+        await Task.yield()
+        log.info("after a wait")
+    }
+
+    log.flushNow()
+    other.flushNow()
+    guard case .Some(.Structure(_, let fields)) = sink.events[0].property("Card") else {
+        expect(false, sink.messages[0])
+        return
+    }
+
+    expect(fields.map { $0.value } == [.Text("Ada …"), .Text("***"), .Sequence([.Int(4), .Int(1)])], "\(fields)")
+    expect(sink.events[1].property("Card") == sink.events[0].property("Card"))
+    expect(sink.events[2].property("Card") == sink.events[0].property("Card"))
+    expect(open.events[0].property("Card") == DestructuringPolicy().destructure(card))
 }

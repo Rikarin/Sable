@@ -4349,7 +4349,11 @@ $row
   compare (`benchmarks/library/log-pipeline-disabled`: 2M calls in 1.3 ms
   on Windows, nothing allocated).
 - **Destructuring** is bounded (`maxDepth`, `maxStringLength`,
-  `maxCollectionCount`) and masks properties by name.
+  `maxCollectionCount`) and masks properties by name, at any depth and
+  whichever way they came to the event: a hole, `forContext`, `LogContext`,
+  a `Logger`'s field, an enricher, `RequestLogContext`. The masks are applied
+  after the enrichers and before the filters, and a `WriteTo.Logger` below
+  has them too. What a program puts in a message's own text is not masked.
 - **Enrichers and filters.** `FromContext` (`LogContext.push`, a
   task-local), machine, process, thread and the current span's trace
   context; `FilterExpression` is Serilog.Expressions' language

@@ -1322,6 +1322,14 @@ static bool existential_made(void *box, const SableTypeMetadata *held, const Sab
 
 static bool box_cast(void *box, const SableTypeMetadata *to, void *into);
 
+// Where a box holds a value of the type: the header's end, rounded up to the
+// type's alignment. The header is 16 bytes, but 12 on wasm32, where a value
+// aligned to 8 is at 16 (#1863).
+static inline int64_t box_offset(const SableTypeMetadata *type) {
+    int64_t alignment = type->alignment < 1 ? 1 : type->alignment;
+    return ((int64_t)sizeof(SableObject) + alignment - 1) & -alignment;
+}
+
 // Of a box, and where that is not one, of what an optional it holds does.
 bool sable_existential_cast(void *box, const SableTypeMetadata *to, void *into) {
     if (box_cast(box, to, into)) {
@@ -1411,8 +1419,7 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
         return false;
     }
 
-    int64_t offset = to->alignment > (int64_t)sizeof(SableObject) ? to->alignment : (int64_t)sizeof(SableObject);
-    to->witnesses->initialize_with_copy(into, (char *)box + offset, to);
+    to->witnesses->initialize_with_copy(into, (char *)box + box_offset(to), to);
     return true;
 }
 
@@ -1424,7 +1431,7 @@ static bool box_cast(void *box, const SableTypeMetadata *to, void *into) {
 // computes inline.
 void *sable_box_unique(void **slot, const SableTypeMetadata *type) {
     SableObject *box = *slot;
-    int64_t offset = type->alignment > (int64_t)sizeof(SableObject) ? type->alignment : (int64_t)sizeof(SableObject);
+    int64_t offset = box_offset(type);
     if (strong_count(box) == 1) {
         return (char *)box + offset;
     }

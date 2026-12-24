@@ -1386,6 +1386,9 @@ try plugin.unload()     // PluginError.InUse while any of its objects is alive
   (`PluginManifest`). One that differs is `PluginError.Incompatible`, naming
   the module. Version ranges of shared modules (#240) are not part of it:
   the interface must be the same.
+- *Loaded once at a time.* A library that is loaded is refused
+  (`NotLoaded`), by whatever path: the system would give the same image
+  again, and starting it again would reset the globals its code uses.
 - *Unloaded when nothing holds it.* What a plugin registers is tagged with
   its image, and from the first one loaded the runtime tracks the objects
   whose metadata lies in a plugin's image — which hold its code — as the leak

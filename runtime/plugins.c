@@ -253,6 +253,16 @@ int64_t sable_plugin_load(const char *path) {
         return PLUGIN_NOT_LOADED;
     }
 
+    // The system gives a library it has loaded again, by whatever path: its
+    // start would run over the globals the first load's code uses (#1913).
+    for (int i = 0; i < PLUGIN_IMAGES; i++) {
+        if (plugins[i].image != 0 && plugins[i].library == library) {
+            library_close(library);
+            plugin_failed("'%s' is loaded already%s%s", path, plugins[i].stopped ? ": it is stopped, and some of its objects are alive" : "", "");
+            return PLUGIN_NOT_LOADED;
+        }
+    }
+
     void *manifest = NULL, *start = NULL;
     if (!library_symbol(library, "sable_plugin_manifest", &manifest, &message) || manifest == NULL
         || !library_symbol(library, "sable_plugin_start", &start, &message) || start == NULL) {

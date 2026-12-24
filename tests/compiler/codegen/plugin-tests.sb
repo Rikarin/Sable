@@ -582,3 +582,83 @@ fn main() throws {
         }
     }
 }
+//=== a-plugin-is-loaded-once-at-a-time
+//@ steps
+//@ view: stdout
+//@ timeout: 600
+// (#1913) The system gives a library that is loaded again: a second load,
+// by its path or another way to write it, is refused, and does not start
+// the first over, whose globals keep what they have. It is refused while
+// the first is stopped but in use, too, and done once it is unloaded.
+sable build plugin.sb --emit plugin --shared api.sb -o made.plugin | -
+sable build host.sb --shared api.sb --plugin-host -o host | -
+$ ./host
+//--- api.sb
+module Api
+
+public protocol Filter {
+    fn apply(_ value: String) -> any Any
+}
+//--- plugin.sb
+module Made
+
+import Api
+import Sable.Concurrency
+
+let store: Mutex<String[]> = Mutex(["first", "second"])
+
+@reflectable(callable)
+public final class Upper: Filter {
+    public init() { }
+
+    public fn apply(_ value: String) -> any Any {
+        store.withLock { $0.append(value) }
+        let n = store.withLock { $0.count }
+        return "\(n)"
+    }
+}
+//--- host.sb
+module Host
+
+import Api
+import Sable.Interop
+
+fn filter(_ plugin: PluginContext) throws -> any Filter {
+    let type = plugin.subtypes(of: (any Filter).self)[0]
+    return try type.callable("init")!.call() as! any Filter
+}
+
+fn tryAgain(_ path: String) {
+    do {
+        _ = try PluginContext.load(path)
+        print("loaded twice")
+    } catch {
+        print(error.description())
+    }
+}
+
+@main
+fn main() throws {
+    let a = try PluginContext.load("./made.plugin")
+    print("a: \(try filter(a).apply("x"))")
+    print("a: \(try filter(a).apply("y"))")
+    tryAgain("./made.plugin")
+    tryAgain("././made.plugin")
+    print("a: \(try filter(a).apply("z"))")
+
+    var kept: (any Filter)? = try filter(a)
+    do {
+        try a.unload()
+    } catch .InUse(_, let types) {
+        print("in use: \(types)")
+    }
+
+    tryAgain("./made.plugin")
+    print("kept: \(kept != none)")
+    kept = none
+    try a.unload()
+
+    let b = try PluginContext.load("./made.plugin")
+    print("b: \(try filter(b).apply("x"))")
+    try b.unload()
+}

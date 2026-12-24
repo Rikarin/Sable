@@ -793,12 +793,45 @@ static bool is_error_object(const SableTypeMetadata *type) {
     return false;
 }
 
-enum { UNION_CASES = 64 };
+// The cases of a union being made: as many as it has, the first few with no
+// allocation.
+enum { UNION_FEW = 64 };
 
-static void union_add(const SableTypeMetadata *type, const SableTypeMetadata **cases, int64_t *count) {
+typedef struct UnionCases {
+    int64_t count, capacity;
+    const SableTypeMetadata **more; // null: they are in 'few'
+    const SableTypeMetadata *few[UNION_FEW];
+} UnionCases;
+
+static const SableTypeMetadata **union_cases(UnionCases *cases) {
+    return cases->more != NULL ? cases->more : cases->few;
+}
+
+static void union_insert(UnionCases *cases, int64_t at, const SableTypeMetadata *type) {
+    if (cases->count == (cases->more != NULL ? cases->capacity : UNION_FEW)) {
+        cases->capacity = cases->count * 2;
+        const SableTypeMetadata **more = realloc(cases->more, (size_t)cases->capacity * sizeof *more);
+        if (more == NULL) {
+            sable_trap("out of memory");
+        }
+
+        if (cases->more == NULL) {
+            memcpy(more, cases->few, sizeof cases->few);
+        }
+
+        cases->more = more;
+    }
+
+    const SableTypeMetadata **all = union_cases(cases);
+    memmove(all + at + 1, all + at, (size_t)(cases->count - at) * sizeof *all);
+    all[at] = type;
+    cases->count++;
+}
+
+static void union_add(const SableTypeMetadata *type, UnionCases *cases) {
     if ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
         for (int64_t i = 0; i < type->argument_count; i++) {
-            union_add(type_argument(type, i), cases, count);
+            union_add(type_argument(type, i), cases);
         }
 
         return;
@@ -808,57 +841,60 @@ static void union_add(const SableTypeMetadata *type, const SableTypeMetadata **c
         return;
     }
 
+    const SableTypeMetadata **all = union_cases(cases);
     int64_t at = 0;
-    for (; at < *count; at++) {
-        if (sable_metadata_equal(cases[at], type)) {
+    for (; at < cases->count; at++) {
+        if (sable_metadata_equal(all[at], type)) {
             return;
         }
 
-        if (strcmp(type_name_of(cases[at]), type_name_of(type)) > 0) {
+        if (strcmp(type_name_of(all[at]), type_name_of(type)) > 0) {
             break;
         }
     }
 
-    for (int64_t i = at; i < *count; i++) {
-        if (sable_metadata_equal(cases[i], type)) {
+    for (int64_t i = at; i < cases->count; i++) {
+        if (sable_metadata_equal(all[i], type)) {
             return;
         }
     }
 
-    if (*count == UNION_CASES) {
-        sable_trap("a union of too many types");
-    }
-
-    memmove(cases + at + 1, cases + at, (size_t)(*count - at) * sizeof *cases);
-    cases[at] = type;
-    (*count)++;
+    union_insert(cases, at, type);
 }
 
 const SableTypeMetadata *sable_structural_union_type(int64_t count, const SableTypeMetadata *const *members) {
-    const SableTypeMetadata *cases[UNION_CASES];
-    int64_t found = 0;
+    UnionCases cases;
+    cases.count = 0;
+    cases.more = NULL;
     for (int64_t i = 0; i < count; i++) {
-        union_add(members[i], cases, &found);
+        union_add(members[i], &cases);
     }
 
-    for (int64_t i = 0; i < found; i++) {
-        if (is_any_error(cases[i])) {
-            return cases[i];
-        }
+    const SableTypeMetadata **all = union_cases(&cases), *found = NULL;
+    for (int64_t i = 0; i < cases.count && found == NULL; i++) {
+        found = is_any_error(all[i]) ? all[i] : NULL;
     }
 
-    return found == 0 ? members[0] : found == 1 ? cases[0] : structural_union_made(cases, found);
+    if (found == NULL) {
+        found = cases.count == 0 ? members[0] : cases.count == 1 ? all[0] : structural_union_made(all, cases.count);
+    }
+
+    free(cases.more);
+    return found;
 }
 
 // A structural union as one made at run time, whoever made its metadata.
 static const SableTypeMetadata *union_instance(const SableTypeMetadata *type) {
-    const SableTypeMetadata *cases[UNION_CASES];
-    int64_t count = type->argument_count < UNION_CASES ? type->argument_count : UNION_CASES;
-    for (int64_t i = 0; i < count; i++) {
-        cases[i] = type_argument(type, i);
+    UnionCases cases;
+    cases.count = 0;
+    cases.more = NULL;
+    for (int64_t i = 0; i < type->argument_count; i++) {
+        union_insert(&cases, i, type_argument(type, i));
     }
 
-    return structural_union_made(cases, count);
+    const SableTypeMetadata *made = structural_union_made(union_cases(&cases), cases.count);
+    free(cases.more);
+    return made;
 }
 
 const SableTypeMetadata *sable_union_case_metadata(const void *value, const SableTypeMetadata *type) {

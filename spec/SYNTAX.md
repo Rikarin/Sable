@@ -808,6 +808,8 @@ enum cases.
 
 - `mutating` is required on methods that modify `self`.
 - Structs get a memberwise initialiser unless they declare their own `init`.
+  One whose fields all have initial values, or that has none, is made with
+  `S()`, and so meets a protocol's `init()`.
 - An initialiser may be generic, `async`, and throw as a function does:
   `init(_ text: String) throws(ParseError)`, bare `throws`, or `rethrows`. A
   call to one is written with `try`, and a protocol's `init` requirement may

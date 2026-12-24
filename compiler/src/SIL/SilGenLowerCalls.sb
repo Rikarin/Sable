@@ -370,6 +370,16 @@ extension FunctionLowering {
                 return fromBytes(call)
             }
 
+            // 'T()' where the T declares no initialiser: the one the compiler
+            // gives it has no code of its own to call, and makes the value
+            // here (#1867).
+            if witnessFunction.functionKind == .Initializer && witnessFunction.isSynthesized, let written = call.receiver as? BoundTypeExpression {
+                let made = sub(written.referencedType)
+                let rebuilt = BoundCall(call.syntax, none, witnessFunction, call.arguments, type: made)
+                rebuilt.substitution = .forType(made)
+                return expression(rebuilt)
+            }
+
             callee = witnessFunction
         }
 
@@ -966,6 +976,11 @@ extension FunctionLowering {
             return missing(call, "initialising '\(sub(call.type).toDisplayString())'")
         }
 
+        // Made through 'init()', which says none of them.
+        if call.arguments.isEmpty && !structType.fields.isEmpty {
+            return madeOfInitialValues(call, structType)
+        }
+
         guard let fields = evaluate(call.arguments) else {
             return none
         }
@@ -982,6 +997,34 @@ extension FunctionLowering {
         for i in 0..<fields.count {
             let fieldType = structType.fields[i].type
             stored.append(intoField(fieldType, asFunction(fields[i], fieldType)))
+        }
+
+        return emit(StructInst(structType, stored))
+    }
+
+    /// A struct each of whose fields has an initial value, made of those.
+    fn madeOfInitialValues(_ call: BoundCall, _ structType: StructType) -> SilValue? {
+        guard let owner = sub(call.type) as? NamedTypeSymbol else {
+            return missing(call, "initialising '\(sub(call.type).toDisplayString())'")
+        }
+
+        var stored: SilValue[] = []
+        for member in owner.originalDefinition.members {
+            guard let field = member as? FieldSymbol, !field.isStatic && !field.isComputed else {
+                continue
+            }
+
+            guard stored.count < structType.fields.count, let initial = generator.fieldInitializer(field),
+                let value = asOwner(owner, { evaluate([initial])?.first }) else {
+                for each in stored {
+                    destroy(each)
+                }
+
+                return missing(call, "a memberwise initialiser that leaves a field to its default")
+            }
+
+            let fieldType = structType.fields[stored.count].type
+            stored.append(intoField(fieldType, asFunction(value, fieldType)))
         }
 
         return emit(StructInst(structType, stored))

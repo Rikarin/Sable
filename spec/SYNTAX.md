@@ -2217,7 +2217,7 @@ switch exitCode {                  // an Int?
 
 ```
   1  a.b   a?.b   a!   a[i]   f(x)   a as T   a is T
-  2  prefix:  -a  !a  ~a  &a  ^a  await a  try a  move a
+  2  prefix:  -a  !a  ~a  &a  ^a  await a  move a
   3  a * b   a / b   a % b   a &* b
   4  a + b   a - b   a &+ b   a &- b
   5  a << b  a >> b
@@ -2231,8 +2231,15 @@ switch exitCode {                  // an Int?
  13  a || b
  14  a ?? b
  15  a ? b : c
- 16  a = b   a += b   (and all compound assignments)   — right associative
+ 16  try a   try? a   try! a
+ 17  a = b   a += b   (and all compound assignments)   — right associative
 ```
+
+`try` covers the whole expression after it, short of an assignment: one `try`
+is enough for `try f() + g()`, for `try f() == 0 ? a : b` and for
+`try f() ?? d`, and a `catch` after it takes an error from any call it covers.
+`await` binds tighter: in `await f() + g()`, an `async` `g` needs an `await` of
+its own (S3034).
 
 `&&`, `||` and `??` short-circuit. `===` is reference identity (Tier 2 only); either side may be an optional reference, and `none` is identical only to `none`.
 
@@ -3022,6 +3029,7 @@ fn read(_ path: String) throws(IoError) -> String { }
 fn caller() throws(AppError) {
     let text = try read("a.txt")                       // propagates, converted
     let maybe = try? read("b.txt")                     // -> String?
+    let both = try read("e.txt") + read("f.txt")       // one 'try' covers both
     let text2 = try read("c.txt") catch { "" }         // inline default
 
     do {

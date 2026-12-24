@@ -3160,6 +3160,9 @@ unwind tables), so a caught panic leaves this behind:
 - The runtime's own per-thread state is put back as it was where the catch
   began: the exclusive accesses in progress, the nesting of releases, the
   epoch pinned.
+- A global whose initial value panicked is not set up: the next read, on any
+  thread, makes the value again, and panics again if that does, which can be
+  caught again. What the initial value did before it panicked is done twice.
 - Only a panic in the closure's own calls, on its own thread, is caught: one
   with a place in the source (`fatalError`, `precondition`, `assert`, an
   index out of range, overflow, a none unwrapped). A panic in a task or a

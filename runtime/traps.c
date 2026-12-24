@@ -114,6 +114,7 @@ typedef struct PanicCatch {
     int32_t images; // images_held, objects.c
     int64_t registering_image;
     int64_t describing, described_once; // metadata.c's
+    GlobalMaking *globals; // globals_making, threads.c
     const char *trap_site;
     // The trap, once caught: its message and place copied (they may be in
     // the frames dropped), and the frames of the calls that led to it.
@@ -172,6 +173,8 @@ __attribute__((noinline)) static void catch_trap(const char *message, int messag
     point->first_frame = own < point->frame_count ? own : point->frame_count;
     panic_catches = point->previous;
     __atomic_fetch_add(&panics_caught, 1, __ATOMIC_RELAXED);
+    // While the frames that say what the thread was in are there still.
+    globals_unmake(point->globals);
     platform_jump_back(point->place);
 #else
     (void)message, (void)message_length, (void)site, (void)own;

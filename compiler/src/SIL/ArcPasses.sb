@@ -1579,22 +1579,37 @@ public final class BorrowLoads: SilFunctionPass {
 
         // An exclusivity marker or check reads where an access is; it writes nothing the program sees.
         if let builtin = instruction as? BuiltinInst {
-            return !SharedStorage.isMarker(builtin.name) && (SilBuiltins.runsWork(builtin.name) || builtin.operands.contains(where: { $0.type is AddressType }))
+            if SharedStorage.isMarker(builtin.name) {
+                return false
+            }
+
+            return builtin.operands.contains(where: { $0.type is AddressType }) || SilBuiltins.runsWork(builtin.name) && !BorrowLoads.staysPut(borrowed)
         }
 
         // A call of a function that writes no field and runs no deinit, nor calls one that may: a class's
         // array lent to it, as 'same(pool, ...)', stays in its field while it runs (BorrowFields.summarise).
         if let apply = instruction as? ApplyInst, let reference = apply.callee as? FunctionRefInst {
             return BorrowLoads.writesOf(silModule, instruction, reference.function) && BorrowLoads.writesBorrowed(silModule, instruction, reference.function, borrowed, uses)
-                && !BorrowLoads.spares(silModule, instruction, borrowed)
+                && !BorrowLoads.spares(silModule, instruction, borrowed) && !BorrowLoads.staysPut(borrowed)
         }
 
         if let tryApply = instruction as? TryApplyInst, let reference = tryApply.callee as? FunctionRefInst {
             return BorrowLoads.writesOf(silModule, instruction, reference.function) && BorrowLoads.writesBorrowed(silModule, instruction, reference.function, borrowed, uses)
-                && !BorrowLoads.spares(silModule, instruction, borrowed)
+                && !BorrowLoads.spares(silModule, instruction, borrowed) && !BorrowLoads.staysPut(borrowed)
         }
 
         return true
+    }
+
+    /// Whether what was read is held whatever runs meanwhile, for the whole
+    /// call: in a 'let' field of an object the caller lends, as the list of
+    /// those waiting for a channel is, which nothing writes again.
+    static fn staysPut(_ borrowed: SilValue?) -> Bool {
+        guard let load = borrowed as? LoadInst, let field = BorrowHeld.letField(load.address), let block = load.block else {
+            return false
+        }
+
+        return BorrowLets.lent(field.reference, block.function)
     }
 
     /// The instructions given a slot's address that only read it.

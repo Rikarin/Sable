@@ -1,0 +1,251 @@
+//@ run: run
+//=== a-field-is-the-calls-own-while-an-argument-waits
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module X
+
+import Sable.Concurrency
+
+private let started: Channel<Int> = Channel<Int>(capacity: 1)
+private let gate: Channel<Int> = Channel<Int>()
+
+@inline(never)
+fn show(_ s: String, _ n: Int) { print("\(s): \(n)") }
+
+@inline(never)
+fn pause() async -> Int => (await gate.receive()) ?? 0
+
+struct Tag { var text: String }
+
+actor Holder {
+    var name = "the first name, number \([1].count)"
+    var tag = Tag(text: "the first tag, number \([1].count)")
+    var names: String[] = ["one".uppercased(), "two".uppercased(), "three".uppercased()]
+
+    fn change() {
+        name = "the other name, number \([1, 2].count)"
+        tag.text = "the other tag, number \([1, 2].count)"
+        names = ["fourteen".uppercased(), "fifteen".uppercased(), "sixteen".uppercased()]
+        let others = (0..<50).map({ "overwritten by number \($0)" })
+        print("changed, \(others.count)")
+    }
+
+    fn argument() async {
+        _ = started.trySend(1)
+        show(name, await pause())
+    }
+
+    fn field() async {
+        _ = started.trySend(1)
+        show(tag.text, await pause())
+    }
+
+    fn piece() async {
+        _ = started.trySend(1)
+        print("\(name), \(await pause())")
+    }
+
+    fn binding() async {
+        let kept = name
+        _ = started.trySend(1)
+        _ = await pause()
+        print(kept)
+    }
+
+    fn loop() async {
+        _ = started.trySend(1)
+        var total = 0
+        for name in names {
+            total += await pause()
+            total += name.count
+        }
+
+        print(total)
+    }
+}
+
+fn during(_ waits: Int, _ body: @escaping @Sendable async (Holder) -> ()) async {
+    let holder = Holder()
+    let task = Task.spawn { await body(holder) }
+    _ = await started.receive()
+    await holder.change()
+    for i in 0..<waits {
+        await gate.send(i)
+    }
+
+    await task.value
+}
+
+@main
+fn main() async {
+    await during(1, { await $0.argument() })
+    await during(1, { await $0.field() })
+    await during(1, { await $0.piece() })
+    await during(1, { await $0.binding() })
+    await during(3, { await $0.loop() })
+}
+//=== a-field-is-the-calls-own-while-an-argument-waits-unoptimised
+//@ source: a-field-is-the-calls-own-while-an-argument-waits
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-field-is-the-functions-own-while-another-thread-has-its-turn
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+module X
+
+import Sable.Concurrency
+
+final class Node { let name: String; init(_ s: String) { name = s } }
+final class Store { var many: Node; init(_ n: Node) { many = n } }
+
+private unsafe let shared: Store = Store(Node("the first node, number \([1].count)"))
+private let ready: Semaphore = Semaphore(permits: 0)
+private let done: Semaphore = Semaphore(permits: 0)
+
+@inline(never)
+fn read(_ s: Store) -> Int {
+    let n = s.many
+    ready.release()
+    done.acquire()
+    return show(n)
+}
+
+@inline(never)
+fn show(_ n: Node) -> Int { print(n.name); return 1 }
+
+@inline(never)
+fn change() {
+    unsafe { shared.many = Node("another node, number \([1, 2].count)") }
+    let others = (0..<50).map({ "overwritten by number \($0)" })
+    print("changed, \(others.count)")
+}
+
+fn main() {
+    let a = Thread.spawn { ready.acquire(); change(); done.release() }
+    _ = unsafe { read(shared) }
+    a.join()
+}
+//=== a-field-is-the-functions-own-while-code-of-the-programs-runs
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module E
+
+final class Node { let name: String; init(_ s: String) { name = s } }
+final class Store { var node: Node; init(_ n: Node) { node = n } }
+
+struct Changer: Debug {
+    let s: Store
+    fn debugDescription() -> String {
+        change(s)
+        return "changer"
+    }
+}
+
+@inline(never)
+fn change(_ s: Store) {
+    s.node = Node("another node, number \([1, 2].count)")
+    let others = (0..<50).map({ "overwritten by number \($0)" })
+    print("changed, \(others.count)")
+}
+
+final class Leaver {
+    let s: Store
+    init(_ s: Store) { self.s = s }
+    deinit { change(s) }
+}
+
+@inline(never)
+fn described(_ s: Store, _ what: any Any) {
+    let n = s.node
+    print("\(what)")
+    print(n.name)
+}
+
+@inline(never)
+fn letGo(_ s: Store, in r: region) {
+    let n = s.node
+    r.reset()
+    print(n.name)
+}
+
+fn main() {
+    let s = Store(Node("the first node, number \([1].count)"))
+    described(s, Changer(s: s))
+    s.node = Node("the third node, number \([1].count)")
+    region r {
+        _ = r.alloc(Leaver(s))
+        letGo(s, in: r)
+    }
+}
+//=== a-field-is-the-functions-own-while-code-of-the-programs-runs-unoptimised
+//@ source: a-field-is-the-functions-own-while-code-of-the-programs-runs
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-let-field-of-an-object-lent-is-read-where-it-is-across-a-wait
+//@ run: run -O2
+// 'waiting' is the gate's for good, and the gate its caller's for the whole
+// call: no retain for the two waits. 'name' may change meanwhile, and is kept.
+module Test
+
+import Sable.Concurrency
+
+@immutable
+final class Gate {
+    let waiting: WaitList
+
+    init() {
+        waiting = WaitList()
+    }
+
+    @inline(never)
+    fn pass() async {
+        await waiting.parkForGrant()
+        await waiting.parkForGrant()
+    }
+}
+
+final class Named {
+    var name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    @inline(never)
+    fn counted() async -> Int => count(name, await size())
+
+    @inline(never)
+    fn size() async -> Int {
+        await Task.yield()
+        name = "another"
+        return 1
+    }
+}
+
+@inline(never)
+fn count(_ name: String, _ more: Int) -> Int => name.count + more
+
+@main
+fn main() async {
+    print(await Named("a name").counted())
+    let gate = Gate()
+    gate.waiting.grant()
+    gate.waiting.grant()
+    let through = Task.spawn { await gate.pass() }
+    for _ in 0..<3 {
+        await Task.yield()
+        gate.waiting.grant()
+    }
+    await through.value
+    print("through")
+}
+//=== a-let-field-of-an-object-lent-is-read-where-it-is-across-a-wait-in-sil
+//@ source: a-let-field-of-an-object-lent-is-read-where-it-is-across-a-wait
+//@ run: dump sil -O2 --function Test.Gate.pass$resume
+//@ view: grep load .copy.|load_borrow
+//=== a-var-field-is-kept-across-a-wait-in-sil
+//@ source: a-let-field-of-an-object-lent-is-read-where-it-is-across-a-wait
+//@ run: dump sil -O2 --function Test.Named.counted$resume
+//@ view: grep load .copy.|load_borrow

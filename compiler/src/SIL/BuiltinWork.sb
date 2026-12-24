@@ -1,0 +1,101 @@
+module Compiler.SIL
+
+// Which builtins run code of the program's, or let another thread or task
+// run some: what that code changes is anything it could reach, so a value
+// read out of a field before one is not borrowed across it (docs/02 §2.2).
+//
+// The answer is given for every builtin, by its name or by its family, the
+// word its name starts with. One that has none is taken to run code: a
+// builtin added and forgotten here costs a retain, and frees nothing that is
+// in use (#2045). BuiltinWorkTests.sb asks it of every name there is.
+
+import Sable.Collections
+
+extension SilBuiltins {
+    /// True of a builtin that runs code of the program's — a loop's work, a
+    /// deinit, a description, a closure — or takes or lets go of what
+    /// threads and tasks take turns by, or waits: what other code changes
+    /// meanwhile is anything it could reach.
+    public static fn runsWork(_ name: String) -> Bool => SilBuiltins.answeredWork(name) ?? true
+
+    /// The answer given for a builtin; none for one no list here has.
+    public static fn answeredWork(_ name: String) -> Bool? {
+        // One no table has, called by the name the runtime gives it.
+        let own = name.hasPrefix(SilBuiltins.runtimePrefix) ? name.slice(from: SilBuiltins.runtimePrefix.count, to: name.count) : name
+        if let answer = BuiltinWork.byName[own] {
+            return answer
+        }
+
+        var end = 0
+        for c in own {
+            if c == '_' || c == ':' {
+                break
+            }
+
+            end += 1
+        }
+
+        return BuiltinWork.byFamily[own.slice(from: 0, to: end)]
+    }
+}
+
+/// The answers SilBuiltins.answeredWork gives.
+struct BuiltinWork {
+    /// Those whose family says otherwise, or is not one.
+    static let byName: Dictionary<String, Bool> = BuiltinWork.answers(
+        running: [
+            // Threads: one is waited for, woken, or runs what it is given.
+            "thread_start", "thread_loop", "thread_join", "thread_ended", "thread_park", "thread_unpark", "thread_block_wait", "thread_block_done", "thread_local_set", "thread_local_free",
+            // What threads take turns by. (A lock made or freed is no turn.)
+            "condition_wait", "file_lock", "ipc_lock", "ipc_semaphore_try", "ipc_semaphore_release",
+            // A deinit, a description, a closure, a value's own copy.
+            "generic_describe", "generic_debug_describe", "region_reset", "region_pop", "panic_catch", "trap_hook_set", "trap_hook_take", "array_foreign_end", "async_frame_free",
+            // Code of a library loaded, or C's.
+            "library_open", "library_close", "callback_end", "dlpack_delete", "hot_apply",
+        ],
+        quiet: [
+            "lock_new", "lock_free", "rwlock_new", "rwlock_free", "plugin_error",
+            // What a task asks of itself.
+            "task_is_cancelled", "task_priority", "task_actor_current", "task_local_key", "task_local_find", "task_waitlist_new", "task_waitlist_ticket", "task_group_new", "task_statistic",
+            "task_timed_begin", "task_timed_woken", "task_timed_end", "task_shield_enter", "task_shield_leave", "task_handle_cancelled",
+            "local_group_new", "local_executor_new", "local_executor_has_ready", "local_executor_unfinished", "local_group_unfinished",
+            // Values.
+            "make_immortal", "no_context", "will_throw", "value_barrier", "vector_bytes", "existential_cast", "address_to_int", "measurement", "unlikely", "watchdog", "forget",
+            SilBuiltins.blackBox, SilBuiltins.globalAtExit, SilBuiltins.globalSetUp, Coverage.builtin,
+        ]
+    )
+
+    /// The families, by the word the names start with.
+    static let byFamily: Dictionary<String, Bool> = BuiltinWork.answers(
+        running: ["task", "local", "lock", "rwlock", "plugin", "value"],
+        quiet: [
+            // Atomics count and mark in the loops that run the most. One a program makes a lock of lets another
+            // thread change what it guards all the same: that is not seen here.
+            "atomic",
+            // Arithmetic, comparison and conversion.
+            "add", "sub", "mul", "div", "rem", "and", "or", "xor", "shl", "shr", "min", "max", "neg", "not", "abs", "wrapping", "count", "byte", "bit", "rotate", "sqrt", "floor", "ceil", "trunc",
+            "next", "round", "copysign", "minimum", "maximum", "remainder", "fma", "scale", "exponent", "overflow", "overflowed", "cmp", "convert", "wrap", "select", "math", "simd", "bitcast",
+            // Text, arrays and memory: what an element or a value given up runs, its own operand says.
+            "string", "char", "utf8", "hash", "print", "array", "slice", "fixed", "bytes", "raw", "inline", "address", "share", "object", "ref", "enum", "kept", "lent", "c", "trust", "random",
+            "region", "access", "held", "global",
+            // Types, boxes and tables.
+            "metadata", "box", "opaque", "class", "witness", "union", "reconvene", "callable", "describe", "generic", "closure", "function", "profile",
+            // The system's: files, sockets, processes, the clock.
+            "io", "file", "fs", "env", "system", "memory", "heap", "leaks", "diagnostics", "debugger", "backtrace", "trap", "time", "net", "process", "processor", "signal", "terminal", "pty", "ipc",
+            "audio", "bus", "crypto", "keystore", "page", "os", "fd", "handle", "library", "callback", "dlpack", "thread", "condition", "epoch",
+        ]
+    )
+
+    static fn answers(running: String[], quiet: String[]) -> Dictionary<String, Bool> {
+        var all: Dictionary<String, Bool> = [:]
+        for name in running {
+            all[name] = true
+        }
+
+        for name in quiet {
+            all[name] = false
+        }
+
+        return all
+    }
+}

@@ -18,6 +18,16 @@ public struct ProtoJsonOptions {
     /// Whether a field without presence is written when it is its default,
     /// and a repeated or map field when it is empty.
     public var emitDefaults: Bool = false
+
+    /// How deep JSON's arrays and objects may nest when read, and messages
+    /// when written, those an Any holds counted with the ones around it.
+    ///
+    /// ```sable
+    /// let any = ProtoAny(packing: ProtoAny(packing: ProtoEmpty()))
+    /// assert((try? any.jsonString(options: ProtoJsonOptions(maximumDepth: 2))) != none)
+    /// assert((try? any.jsonString(options: ProtoJsonOptions(maximumDepth: 1))) == none)
+    /// ```
+    public var maximumDepth: Int = 128
 }
 
 /// Protobuf's JSON mapping (protobuf.dev, "ProtoJSON Format"), for a
@@ -50,7 +60,7 @@ public struct ProtoJson {
 
     /// The message of the type the JSON is.
     public static fn read(_ text: String, as descriptor: ProtoMessageDescriptor, registry: ProtoRegistry = ProtoRegistry(), options: ProtoJsonOptions = ProtoJsonOptions()) throws(ProtoError) -> ProtoMessage {
-        let node = try protoJsonTree(text)
+        let node = try protoJsonTree(text, options.maximumDepth)
         let message = ProtoMessage(descriptor, registry: registry)
         let reading = ProtoJsonParser(options: options, registry: registry)
         try reading.merge(message, node, "$")
@@ -64,12 +74,27 @@ struct ProtoJsonPrinter {
     var writer: JsonWriter = JsonWriter()
     let options: ProtoJsonOptions
 
+    // The messages open that are written as an object or an array. An
+    // Any's bytes are read only as they are written, so that no other
+    // limit counts them.
+    var depth: Int = 0
+
     init(options: ProtoJsonOptions) {
         self.options = options
     }
 
     fn fault(_ path: String, _ reason: String) -> ProtoError {
         return .Json(path: path, reason: reason)
+    }
+
+    // A message written as an object or an array begins; it ends as
+    // 'depth' is counted down.
+    mutating fn deeper(_ path: String) throws(ProtoError) {
+        if depth >= options.maximumDepth {
+            throw fault(path, "messages nest deeper than \(options.maximumDepth)")
+        }
+
+        depth += 1
     }
 
     mutating fn message(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
@@ -108,6 +133,7 @@ struct ProtoJsonPrinter {
             }
             case "google.protobuf.Struct" => try structure(message, path)
             case "google.protobuf.ListValue" => {
+                try deeper(path)
                 writer.writeBeginArray()
                 var i = 0
                 for item in message.value("values").items {
@@ -116,13 +142,16 @@ struct ProtoJsonPrinter {
                 }
 
                 writer.writeEndArray()
+                depth -= 1
             }
             case "google.protobuf.Value" => try jsonValue(message, path)
             case "google.protobuf.Any"   => try any(message, path)
             case _ => {
+                try deeper(path)
                 writer.writeBeginObject()
                 try fields(message, path)
                 writer.writeEndObject()
+                depth -= 1
             }
         }
     }
@@ -222,6 +251,7 @@ struct ProtoJsonPrinter {
     }
 
     mutating fn structure(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
+        try deeper(path)
         writer.writeBeginObject()
         for entry in message.value("fields").entries {
             let key = entry.key.text
@@ -230,6 +260,7 @@ struct ProtoJsonPrinter {
         }
 
         writer.writeEndObject()
+        depth -= 1
     }
 
     mutating fn jsonValue(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
@@ -254,10 +285,12 @@ struct ProtoJsonPrinter {
     }
 
     mutating fn any(_ message: ProtoMessage, _ path: String) throws(ProtoError) {
+        try deeper(path)
         let url = message.value("type_url").text
         if url.isEmpty && message.value("value").bytes.isEmpty {
             writer.writeBeginObject()
             writer.writeEndObject()
+            depth -= 1
             return
         }
 
@@ -265,7 +298,7 @@ struct ProtoJsonPrinter {
             throw fault(path, "the Any's type '\(url)' is not in the registry")
         }
 
-        let inner = try ProtoMessage.parse(message.value("value").bytes, as: type, registry: message.registry)
+        let inner = try ProtoMessage.parse(message.value("value").bytes, as: type, registry: message.registry, maximumDepth: options.maximumDepth)
         writer.writeBeginObject()
         writer.writeKey("@type")
         writer.writeString(url)
@@ -277,6 +310,7 @@ struct ProtoJsonPrinter {
         }
 
         writer.writeEndObject()
+        depth -= 1
     }
 }
 
@@ -311,8 +345,8 @@ struct ProtoJsonMember {
     var value: ProtoJsonNode
 }
 
-fn protoJsonTree(_ text: String) throws(ProtoError) -> ProtoJsonNode {
-    var reader = JsonReader(text, options: ParseOptions(maxDepth: 128))
+fn protoJsonTree(_ text: String, _ maximumDepth: Int) throws(ProtoError) -> ProtoJsonNode {
+    var reader = JsonReader(text, options: ParseOptions(maxDepth: maximumDepth))
     do {
         guard let first = try reader.next() else {
             throw JsonError.UnexpectedEnd(at: Position(offset: 0, line: 1, column: 1), expected: "a value")

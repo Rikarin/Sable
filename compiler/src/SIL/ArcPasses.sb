@@ -2789,6 +2789,8 @@ public final class ForwardCopies: SilFunctionPass {
             return false
         }
 
+        // A struct, a list or a closure may hold a reference to it (#1953).
+        let referred = ForwardCopies.isReferredTo(slot, uses)
         var k = index + 1
         while k < block.instructions.count {
             let instruction = block.instructions[k]
@@ -2814,7 +2816,7 @@ public final class ForwardCopies: SilFunctionPass {
 
             if instruction.operands.contains(where: { o in
                 if !(o.type is AddressType) {
-                    return false
+                    return referred && RootChecker.holdsReference(o.type)
                 }
 
                 return ForwardCopies.mayBeIn(o, slot)
@@ -2825,7 +2827,29 @@ public final class ForwardCopies: SilFunctionPass {
             k += 1
         }
 
-        return ForwardCopies.tryMoveLeavingEmpty(function, block, index, load, slot, uses)
+        return !referred && ForwardCopies.tryMoveLeavingEmpty(function, block, index, load, slot, uses)
+    }
+
+    /// Whether a reference to the variable, or to a part of it, is put
+    /// somewhere: anything takes its address but what reads, writes or ends it.
+    static fn isReferredTo(_ address: SilValue, _ uses: KeptUses) -> Bool {
+        for user in uses.of(address) {
+            if user is LoadInst || user is LoadBorrowInst || user is DestroyAddrInst || user is DeallocStackInst {
+                continue
+            }
+
+            if let store = user as? StoreInst, store.value !== address {
+                continue
+            }
+
+            if user is StructElementAddrInst || user is TupleElementAddrInst || user is EnumPayloadAddrInst, !ForwardCopies.isReferredTo(user, uses) {
+                continue
+            }
+
+            return true
+        }
+
+        return false
     }
 
     /// A move into a consuming call, as 'tryMoveToConsumer' makes, of a

@@ -7679,3 +7679,299 @@ fn main() {
 
     print("end")
 }
+//=== a-region-is-followed-wherever-it-is-put
+//@ run: check
+//@ view: claims
+// #1947: what is allocated through a struct, a tuple, an optional or an array
+// that holds a region is into the region, and so is what holds it.
+module Test
+
+struct Node {
+    var v: Int
+}
+
+struct Holder {
+    let r: Region
+}
+
+struct Box<T> {
+    var item: T
+}
+
+union Place {
+    In(Region)
+    Out
+}
+
+final class Kept {
+    var r: Region? = none
+}
+
+fn field() -> Node& {
+    region a {
+        let h = Holder(r: a)
+        return h.r.alloc(Node(v: 41))  //! S3061 cannot return a reference rooted in region 'a'
+    }
+}
+
+fn made(_ h: Holder) -> Node& => h.r.alloc(Node(v: 7))
+
+fn lent(_ h: Holder&) -> Node& => h.r.alloc(Node(v: 7))
+
+fn passed() -> Node& {
+    region a {
+        return made(Holder(r: a))  //! S3061 cannot return a reference rooted in region 'a'
+    }
+}
+
+fn passedByReference() -> Node& {
+    region a {
+        let h = Holder(r: a)
+        return lent(h)  //! S3061 cannot return a reference rooted in
+    }
+}
+
+fn tuple() -> Node& {
+    region a {
+        let t = (a, 1)
+        return t.0.alloc(Node(v: 42))  //! S3061 cannot return a reference rooted in region 'a'
+    }
+}
+
+fn optional() -> Node& {
+    region a {
+        let t: Region? = a
+        return t!.alloc(Node(v: 43))  //! S3061 cannot return a reference rooted in region 'a'
+    }
+}
+
+fn list() -> Node& {
+    region a {
+        let t: Region[] = [a]
+        return t[0].alloc(Node(v: 44))  //! S3061 cannot return a reference rooted in region 'a'
+    }
+}
+
+fn generic() -> Node& {
+    region a {
+        let b = Box(item: a)
+        return b.item.alloc(Node(v: 44))  //! S3061 cannot return a reference rooted in region 'a'
+    }
+}
+
+fn inAUnion() -> Node& {
+    region a {
+        let p = Place.In(a)
+        if case .In(let r) = p {
+            return r.alloc(Node(v: 44))  //! S3061 cannot return a reference rooted in
+        }
+    }
+
+    fatalError("none")
+}
+
+fn back() -> Holder {
+    region a {
+        return Holder(r: a)  //! S3061 cannot return a reference rooted in region 'a'
+    }
+}
+
+fn kept(_ k: Kept) {
+    region a {
+        k.r = a  //! S3061 cannot store a reference rooted in region 'a' into an object's field
+    }
+}
+
+fn keptOfAParameter(_ k: Kept, in r: Region) {
+    k.r = r  //! S3061 cannot store a reference rooted in parameter 'r' into an object's field
+}
+
+fn outlives() {
+    var h = Holder(r: FrameAllocator(framesInFlight: 1).beginFrame())
+    region a {
+        h = Holder(r: a)
+    }
+
+    print(h.r.alloc(Node(v: 1)).v)  //! S3061 this reference refers to region 'a', which is gone
+}
+
+fn afterAReset() {
+    region a {
+        let h = Holder(r: a)
+        let n = h.r.alloc(Node(v: 1))
+        h.r.reset()
+        print(n.v)  //! S3061 this reference refers to region 'a', which is gone — the region was reset
+    }
+}
+
+// One that an object has goes with what holds it.
+fn ofItsOwn() -> Node& {
+    let h = Holder(r: FrameAllocator(framesInFlight: 1).beginFrame())
+    return made(h)  //! S3061 cannot return a reference rooted in local 'h'
+}
+//=== a-region-in-a-value-is-used-while-it-lives
+//@ agree: interpret
+module Test
+
+struct Node {
+    var v: Int
+    var next: Node&? = none
+}
+
+struct Holder {
+    let r: Region
+}
+
+final class Scene {
+    let frames: FrameAllocator = FrameAllocator(framesInFlight: 1)
+    var frame: Region? = none
+
+    fn begin() {
+        frame = none
+        frame = frames.beginFrame()
+    }
+}
+
+fn made(_ h: Holder, _ v: Int) -> Node& => h.r.alloc(Node(v: v))
+
+fn chain(_ h: Holder) -> Node& {
+    let second = made(h, 2)
+    return h.r.alloc(Node(v: 1, next: second))
+}
+
+fn own(_ frames: FrameAllocator) -> Holder => Holder(r: frames.beginFrame())
+
+@main
+fn main() {
+    region a {
+        let h = Holder(r: a)
+        let n = made(h, 41)
+        let c = chain(h)
+        print("\(n.v) \(c.v) \(c.next!.v)")
+        let t = (a, 1)
+        print(t.0.alloc(Node(v: 42)).v)
+        let o: Region? = a
+        print(o!.alloc(Node(v: 43)).v)
+        let l = [a]
+        print(l[0].alloc(Node(v: 44)).v)
+    }
+
+    let h = own(FrameAllocator(framesInFlight: 1))
+    print(made(h, 45).v)
+    let scene = Scene()
+    scene.begin()
+    print(scene.frame!.alloc(Node(v: 46)).v)
+    scene.begin()
+    print(scene.frame!.alloc(Node(v: 47)).v)
+}
+//=== a-variable-of-a-region-ends-with-the-region-it-was-given
+//@ run: check
+//@ view: claims
+module Test
+
+struct Node {
+    var v: Int
+}
+
+struct Name {
+    var n: Node&
+}
+
+fn made(in r: Region) -> Node& => r.alloc(Node(v: 5))
+
+fn used() {
+    region outer {
+        var b: Region = outer
+        region a {
+            b = a
+            print(b.alloc(Node(v: 1)).v)
+        }
+
+        let x = b.alloc(Node(v: 2))  //! S3061 this reference refers to region 'a', which is gone
+        print(x.v)
+    }
+}
+
+fn kept() {
+    region outer {
+        var x = outer.alloc(Node(v: 0))
+        var b: Region = outer
+        region a {
+            b = a
+            x = b.alloc(Node(v: 1))
+        }
+
+        print(x.v)  //! S3061 this reference refers to region 'a', which is gone
+    }
+}
+
+fn given() {
+    region outer {
+        var b: Region = outer
+        region a {
+            b = a
+        }
+
+        print(made(in: b).v)  //! S3061 this reference refers to region 'a', which is gone
+    }
+}
+
+fn eitherOf(_ c: Bool) {
+    region outer {
+        region inner {
+            let r = c ? outer : inner
+            let n = inner.alloc(Node(v: 1))
+            let name = r.alloc(Name(n: n))  //! S3061 cannot store a reference rooted in region 'inner'
+            print(name.n.v)
+        }
+    }
+}
+//=== a-variable-of-a-region-is-used-while-the-region-it-was-given-lives
+//@ agree: interpret
+module Test
+
+struct Node {
+    var v: Int
+}
+
+struct Name {
+    var n: Node&
+}
+
+fn made(in r: Region) -> Node& => r.alloc(Node(v: 5))
+
+fn again(in r: Region) -> Int {
+    var b: Region = r
+    let n = b.alloc(Node(v: 6))
+    let name = b.alloc(Name(n: n))
+    b = r
+    return name.n.v + made(in: b).v
+}
+
+fn eitherOf(_ c: Bool) -> Int {
+    region outer {
+        region inner {
+            let r = c ? outer : inner
+            let name = r.alloc(Name(n: r.alloc(Node(v: 7))))
+            return name.n.v
+        }
+    }
+}
+
+@main
+fn main() {
+    region outer {
+        var b: Region = outer
+        region a {
+            b = a
+            print(b.alloc(Node(v: 1)).v)
+        }
+
+        b = outer
+        let x = b.alloc(Node(v: 2))
+        print(x.v)
+        print(made(in: b).v)
+        print(again(in: outer))
+        print(eitherOf(true) + eitherOf(false))
+    }
+}

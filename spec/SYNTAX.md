@@ -528,6 +528,12 @@ only reads, and so may anything else meanwhile; changing the variable it is
 rooted in before its last use is S3062. An element of a `T[k]` is where the
 array is, as a field is, and holds nothing.
 
+A reference put in a struct, a tuple, a list or a dictionary, or in a field or
+an element of a variable that holds one (`p.r = &n`, `rs.append(&xs[0])`), is
+held to the same wherever that goes: the array is in use until the last use of
+what the reference was put in, and what it was put in is not used, whole or in
+part, once what it refers to is gone.
+
 ```sable
 let r = chunk.at(0)
 chunk.items.append(Node(v: 9))      // error[S3062]: 'chunk' is used while a reference into it is in use
@@ -3395,6 +3401,11 @@ rebound along a list, to references that read, would be refused. `r.toOwned()`
 of any reference is what it refers to, copied into a value of its own; a
 value that holds references holds them still, rooted where they were, so
 returning one out of its region is refused as the reference would be.
+
+A region is a value of the type `Region`, passed on (`in: arena`) and put in a
+struct, a tuple, an optional or an array as any other; what holds one, and what
+is allocated through it, is held to the region as a reference into it is
+(S3061), and an object holds only one no block ends, a `FrameAllocator`'s.
 
 Every property of an `@immutable` class is a `let` of a Sendable type, looked
 into through structs, unions, tuples, optionals and collections; one that

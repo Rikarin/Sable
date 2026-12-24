@@ -55,6 +55,15 @@ inferred** — see §2.4. A region reference may not outlive its region, and the
 compiler proves that statically with no annotations in the signature. `toOwned()`
 copies out of the region into Tier 0/Tier 2 storage.
 
+A region is a value of the type `Region`, which may be passed on and put in a
+struct, a tuple, an optional or an array. What holds one is rooted where the
+region is, as a reference into it is: `Holder(r: arena).r.alloc(node)` ends
+with `arena`, and neither it nor the `Holder` leaves the block. So a block's
+region, or one a function is given, is not kept in an object (S3061). An
+object keeps one that no block ends: a `FrameAllocator` has those it makes, and
+what `beginFrame()` gives lives as long as what holds it, and so does what is
+allocated in it.
+
 What the compiler cannot see — a raw address kept into a region, a write
 past a value through one — `SABLE_CHECK_REGIONS=1` catches at run time:
 what a reset, a nested block's end or the region's end gives back is
@@ -460,6 +469,39 @@ compiler and displayed by `sable doc`, but not written by hand.
    changes until the last use of what may hold it (S3062). As in rule 4, the
    types say what a call may keep.
 
+**How a value holds a reference is nothing to the rules.** A struct, a tuple,
+a union, an optional or an array with a reference, a closure or a region in it
+has the roots of each, through every way it is made, kept, read, passed and
+given back:
+
+- One given to a call, or a member's receiver, is used there, whichever part
+  of it the callee reads: it is refused once a root is gone (S3061), its scope
+  ended, its value moved out or its region reset.
+- What a variable holds is what it was last given, whole. What is put in a
+  part of it, in its list, or by a call it was lent to, is there beside what
+  was.
+- A variable declared in a loop's body is another in each turn. A reference to
+  one turn's is gone in the next, though the new one has the same storage;
+  so is one into a region of the body.
+- A closure given in a struct or an array ends with the call as a bare one
+  does (rule 6), unless the caller's roots outlive what keeps it.
+- What a call of a closure gives back of what the closure captured is rooted
+  where the closure is held as it is called, in a variable, a field or an
+  element of one alike. One no variable holds, a call's result or
+  what an object's field has at the time, is kept as long as a
+  variable declared there where what it gives back may refer into it, and that
+  is not returned.
+
+```sable
+struct Getter { let get: () -> Note& }
+
+fn latest() -> Note& {
+    let n = Note("a")
+    let g = Getter(get: { n })
+    return g.get()             // error[S3061]: rooted in local 'g', whose closure keeps 'n'
+}
+```
+
 ### What this rejects that Rust accepts
 
 Signatures that need lifetimes *unrelated* to parameters — self-referential
@@ -505,8 +547,9 @@ roots `(0)`, into its receiver), are such references. Each holds an
 **access** to the variable or parameter it is rooted in, as an `inout`
 argument does for the length of a call (§2.3, "Exclusivity"): from where it
 is made to its last use — through every copy of it, every variable it is
-kept in, the addresses of its parts and what a call that may return it
-gives — no other use of that variable may happen, reading included (S3062).
+kept in, whole or in a part, every list, dictionary and closure it is put in,
+the addresses of its parts, what a call that may return it gives and what a
+call may leave it in — no other use of that variable may happen, reading included (S3062).
 Reading is included because a copy of the array shares its buffer: a write
 through the reference after it would be seen by the copy. The array is made
 the only reference to its buffer as the reference is made, so the address is
@@ -527,8 +570,8 @@ parameter, of a `let` — is referred to where it is as well, and the buffer is
 left as it is: shared or not, it is neither copied nor changed, and the
 reference only reads. So reading the variable meanwhile is nothing to the
 reference, which holds it only to *not being changed*. That matters to who
-calls: what a function that is not `mutating` returns may be such a
-reference, so a call's result holds each variable its arguments lend, of a
+calls: what a function given the array as a `T&` returns may be such a
+reference, itself or in a list or a struct, so a call's result holds each variable its arguments lend, of a
 type with an array whose elements could be, or hold, what the result refers
 to, until its last use. That is read off the types alone, the same for a
 closure, a requirement and a function of another package.
@@ -1001,8 +1044,9 @@ runs every test with it set, `--release` too.
 
 1. **Is `region` a type or a declaration?** Treating it as a value (`in r: region`)
    is more flexible and composes with root inference; treating it as a lexical
-   form is simpler to check. *Leaning: a value with a `region` type that cannot
-   be stored in Tier 2 storage.*
+   form is simpler to check. *Settled: a value of the type `Region`, tracked
+   wherever it is put as a reference into it is; Tier 2 storage holds only one
+   no block ends, a `FrameAllocator`'s (§2.1).*
 2. **COW containers vs inline arrays.** Two growable-array stories is one too
    many. Can `List<T>` just be `T[]` in a Tier 2 box? *Settled: there is
    no `List<T>`; `T[]` has its members, and is a value, not a box

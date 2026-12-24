@@ -2,7 +2,11 @@
 // the operating system. platform_posix.c gives it for macOS and Linux,
 // platform_win32.c for Windows, platform_wasi.c for WebAssembly under WASI;
 // sable_runtime.c includes the one for the system it is compiled for,
-// before the parts that use it.
+// before the parts that use it. Each includes in turn the files its larger
+// parts are in, named for them: platform_<part>_posix.c for files, the file
+// system, watching it, processes, the terminal and IPC (WASI's layer has the
+// first two of these too), and platform_<part>_win32.c for the file system,
+// processes, the terminal and IPC.
 //
 // Every name and string crosses as UTF-8, NUL-terminated; a string the
 // layer gives back is in memory the caller frees, and NULL where there is
@@ -387,7 +391,8 @@ static uintptr_t stack_floor(void);
 // Where the executor's parked thread waits (tasks.c): for a socket to be
 // ready, for a timer, or to be woken. kqueue on macOS and the BSDs, epoll
 // on Linux, an I/O completion port on Windows, told of sockets' readiness
-// by ProcessSocketNotifications, and none on WASI, where reactor_open
+// by ProcessSocketNotifications, poll on WASI's preview 2, and none on its
+// preview 1, which has no sockets and where reactor_open
 // fails — the same shape on every system: a socket is added once, with a
 // key, and is reported, edge-triggered, as it becomes readable or
 // writable, until it is removed — and as it is added, for what it is ready
@@ -430,8 +435,9 @@ static void reactor_arm(PlatformSocket socket, void *key, int events);
 // IO_FAILED, net_last_failure saying why.
 enum { IO_WOULD_BLOCK = -1, IO_FAILED = -2 };
 
-// How a call failed, as IoError tells failures apart
-// (lib/Sable.IO/OsCalls.sb has the same numbers), and the system's own code.
+// How a call failed, as IoError tells failures apart (Sable.Net's
+// SocketCalls.sb and Sable.IO's OsCalls.sb have the same numbers), and the
+// system's own code.
 enum {
     NET_ERROR_OTHER = 0,
     NET_ERROR_DISCONNECTED = 1,
@@ -941,9 +947,9 @@ static void file_map_advise(void *base, int64_t length, int advice);
 // no processes.
 
 // What each of a child's standard streams is: this program's own, nothing,
-// a pipe to this program, or a file.
-// a handle of this program's (ipc.c's child end of a pipe), given as it is.
-// Or the terminal it is started in (ProcessSpec's).
+// a pipe to this program, a file, a handle of this program's (ipc.c's child
+// end of a pipe), given as it is, or the terminal it is started in
+// (ProcessSpec's).
 enum { STDIO_INHERIT = 0, STDIO_NULL = 1, STDIO_PIPED = 2, STDIO_FILE = 3, STDIO_HANDLE = 4, STDIO_TERMINAL = 5 };
 
 // Why a program could not be started, by number: Sable.Process's

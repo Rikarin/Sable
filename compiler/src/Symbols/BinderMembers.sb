@@ -130,14 +130,32 @@ extension Binder {
                 ofSuper = Binder.combine(ofSuper, enclosing.dynamicSelves(ownSelf(enclosing)))
             }
 
-            let baseMembers = reached(superAccess.baseType.members(named: name))
+            // Of an object, its instance members and the initialiser that is
+            // to finish it; in a static member, the static ones.
+            let ofType = superAccess.object == none
+            let ofKind: (Symbol) -> Bool = { name == "init" ? !ofType : Binder.isStaticMember($0) == ofType }
+            let baseMembers = reached(superAccess.baseType.members(named: name)).filter(ofKind)
             if !baseMembers.isEmpty {
                 return bindMemberGroup(node, receiver, baseMembers, superAccess.baseType, ofSuper)
             }
 
             // A member the superclass inherits rather than declares.
-            if name != "init", let inherited = lookupMember(superAccess.baseType, name), !inherited.members.isEmpty {
+            if name != "init", let inherited = lookupMember(superAccess.baseType, name, ofKind), !inherited.members.isEmpty {
                 return bindMemberGroup(node, receiver, inherited.members, inherited.owner, Binder.combine(ofSuper, inherited.substitution))
+            }
+
+            if ofType && name == "init" {
+                error(.ERR_SelfOutsideType, node.span, "'super.init(…)' finishes the object an initialiser makes, and a static member has none: '\(superAccess.baseType.name)(…)' makes one")
+                return BoundError(node, [receiver])
+            }
+
+            if let other = lookupMember(superAccess.baseType, name), !other.members.isEmpty {
+                if ofType {
+                    return noObjectFor(syntax.name.node, "'\(name)' is a member", superAccess)
+                }
+
+                error(.ERR_MemberAccessMismatch, syntax.name.node.span, "'\(name)' is a static member of '\(other.owner.toDisplayString())', so it is reached through the type rather than a value")
+                return BoundError(node, [receiver])
             }
 
             if reportUnseen(superAccess.baseType, name, syntax.name.node) {

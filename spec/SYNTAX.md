@@ -909,6 +909,17 @@ public open class Document: Serializable, Equatable {
   in the closures and local functions in it, `f()` is `self.f()`, and the
   static one is `Self.f()`; in a static member, where there is no `self`, it
   is the static one.
+- `super` is the object `self` is, as its superclass: `super.f()` is the
+  superclass's own `f()`, in a closure and a local function too, and so are
+  `super.name` and `super[i]`. In a static member, a static property's initial
+  value too, there is no `self` (S3019), and `super` reaches the superclass's
+  static members alone: an instance member through it is an error (S3019). A
+  static member that gives `Self` gives this class through `super`, and the
+  superclass through the superclass's name. In an instance member a static one
+  is not reached through `super`, nor through `self` (S3039): it is `A.f()`, or
+  `Self.f()`. `super` alone is no value (S3020), and the default value of a
+  member's parameter has none (S3019), nor has a field's initial value (S6008),
+  unless it is `lazy`.
 - In a class that is not `final`, a method, a property only read or a
   subscript only read that gives `Self` (or `Self?`, `Self[]`, a tuple of
   them) gives an object of the class it is called on, a subclass's where that

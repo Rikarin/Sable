@@ -839,6 +839,9 @@ would). An index or a range is checked
 against the slice's own count and traps outside it, whatever lies beyond in
 the buffer. An array field of an `@inline_layout` struct is bytes in its block,
 laid out for the block, so passing one as a slice copies its elements out once.
+It is iterated, asked for its `count`, `isEmpty` and `toString()`, indexed where
+its elements are of one size, appended to, and set to an array, `[]` to empty
+it; for anything else it is no array (S3519).
 
 ### Inline arrays
 

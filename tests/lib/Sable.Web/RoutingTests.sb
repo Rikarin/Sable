@@ -191,3 +191,51 @@ fn aUrlIsAPathOfThisSite() {
     expect(template("/a/{b?}").url(["b": ""]) == "/a")
     expect(template("/č b/{a}").url(["a": "ž"]) == "/%C4%8D%20b/%C5%BE")
 }
+
+// A value is under the name its endpoint's own template gives it, whatever
+// routes share its place in the path, and in whichever order they were added.
+@test(arguments: [false, true])
+fn aValueHasTheNameOfItsOwnTemplate(_ backwards: Bool) throws {
+    let templates = [
+        "/users/{id}", "/users/{userId}/orders", "/users/{who}/orders/{order?}", "/users/{owner}/files/{*path}",
+        "/users/{name}/pages/{page=1}", "/users/{n:int}/{m:int}", "/users/{x:int}/{y:int}/z",
+    ]
+    let router = Router()
+    for text in backwards ? templates.reversed().toArray() : templates {
+        // The one of the optional parameter answers another method, as
+        // without it it has the path of the second.
+        let method = text.contains("?") ? HttpMethod.post : .get
+        try router.add(Endpoint(template(text), methods: [method]) { _ in HttpResponse(.ok) })
+    }
+
+    fn found(_ path: String, _ method: HttpMethod = .get) -> String {
+        guard let (endpoint, values) = router.match(method, path) else {
+            return "none"
+        }
+
+        let named = values.map { "\($0.0)=\($0.1)" }.sorted()
+        return "\(endpoint.template.text) \(named.joined(separator: " "))"
+    }
+
+    assertEqual(found("/users/7"), "/users/{id} id=7")
+    assertEqual(found("/users/7/orders"), "/users/{userId}/orders userId=7")
+    assertEqual(found("/users/7/orders", .post), "/users/{who}/orders/{order?} who=7")
+    assertEqual(found("/users/7/orders/8", .post), "/users/{who}/orders/{order?} order=8 who=7")
+    assertEqual(found("/users/7/files/a/b"), "/users/{owner}/files/{*path} owner=7 path=a/b")
+    assertEqual(found("/users/7/files"), "/users/{owner}/files/{*path} owner=7 path=")
+    assertEqual(found("/users/7/pages"), "/users/{name}/pages/{page=1} name=7 page=1")
+    assertEqual(found("/users/7/pages/2"), "/users/{name}/pages/{page=1} name=7 page=2")
+    assertEqual(found("/users/7/8"), "/users/{n:int}/{m:int} m=8 n=7")
+    assertEqual(found("/users/7/8/z"), "/users/{x:int}/{y:int}/z x=7 y=8")
+}
+
+@test
+fn aHandlerIsGivenItsOwnParametersValue() async throws {
+    let app = WebApplication()
+    app.get("/users/{id}") { (c: RequestContext) in "user \(c.route("id") ?? "none")" }
+    app.get("/users/{userId}/orders") { (c: RequestContext) in "orders of \(c.route("userId") ?? "none") \(c.route("id") ?? "none")" }
+    app.get("/users/{number}/total") { (number: RouteValue<Int>) in "total \(number.value)" }
+    for (path, answer) in [("/users/7", "user 7"), ("/users/7/orders", "orders of 7 none"), ("/users/7/total", "total 7")] {
+        assertEqual(try await (await app.handle(HttpServerRequest(.get, path))).body.text(), answer)
+    }
+}

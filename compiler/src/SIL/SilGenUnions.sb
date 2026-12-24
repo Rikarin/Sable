@@ -458,6 +458,89 @@ extension FunctionLowering {
         return answer
     }
 
+    /// Whether a binding is read as a type a test gave it, which its storage
+    /// is not of: an 'Int?' known to hold an Int, a class's as a subclass.
+    /// Not lowering's own locals, which have no type but the one they are
+    /// read as.
+    fn isStoredOtherwise(_ expression: BoundExpression) -> Bool {
+        guard let binding = narrowedBinding(expression), let kept = lowerType(sub(binding.declared)), let seen = lowerType(sub(expression.type)) else {
+            return false
+        }
+
+        return kept != seen && kept != .unit
+    }
+
+    /// Where a binding a test narrowed is changed as what it is known to be
+    /// (#2561): the value where it is, in the case of the optional or the
+    /// union that holds it. One kept in another form, an existential's, a
+    /// smaller union's, an object seen as a subclass, is read into a slot of
+    /// its own, changed there, and stored back as the type it is declared
+    /// once the caller ends 'borrows'. None for any other place.
+    fn narrowedPlace(_ place: BoundExpression, _ borrows: inout SilValue[]) -> SilValue? {
+        guard isStoredOtherwise(place), let binding = narrowedBinding(place), let whole = address(binding.whole, &borrows) else {
+            return none
+        }
+
+        let narrowed = sub(place.type)
+        let (at, held) = heldWithin(whole, sub(binding.declared), narrowed)
+        if held.equals(narrowed) {
+            return at
+        }
+
+        guard let pointer = at.type as? AddressType, let kind = Conversions(core).classify(narrowed, held, false) else {
+            return missing(place, "changing a '\(held.toDisplayString())' as the '\(narrowed.toDisplayString())' it is known to be")
+        }
+
+        guard let value = narrowedConverted(place, emit(LoadInst(at, pointer.pointee.isTrivial ? .Trivial : .Copy)), held) else {
+            return none
+        }
+
+        let slot = newSlot(value.type, "$narrowed")
+        _ = emit(StoreInst(owned(value), slot, .Init))
+        let temporary = LocalSymbol("$narrowed", core.unit, none, true)
+        slots[temporary] = slot
+
+        let changed = BoundUnaryOperator(place.syntax, place.type, .Move, BoundLocalAccess(place.syntax, temporary, narrowed: place.type))
+        let stored = BoundConversion(place.syntax, held, changed, kind)
+        borrows.append(WriteBack({
+            if let made = self.expression(stored) {
+                _ = self.emit(StoreInst(self.owned(made), at, .Assign))
+            }
+        }))
+
+        return slot
+    }
+
+    /// The address, within what is kept at 'whole', of what a test found it
+    /// to hold: past each optional it is not the whole of, in the case of a
+    /// union it is all of; and the type of what is there.
+    fn heldWithin(_ whole: SilValue, _ declared: TypeSymbol, _ narrowed: TypeSymbol) -> (at: SilValue, held: TypeSymbol) {
+        var at = whole
+        var held = declared
+        while !held.equals(narrowed), let optional = held as? OptionalTypeSymbol, let kept = (at.type as? AddressType)?.pointee as? EnumType {
+            at = heldCaseAddress(at, kept.caseIndex("Some"))
+            held = sub(optional.underlyingType)
+        }
+
+        if !held.equals(narrowed), let unionType = StructuralUnionTypeSymbol.of(held), StructuralUnionTypeSymbol.of(narrowed) == none, !asksCases(unionType, narrowed) {
+            let index = unionCase(held, unionType, narrowed)
+            if index >= 0 {
+                return (at: heldCaseAddress(at, index), held: narrowed)
+            }
+        }
+
+        return (at: at, held: held)
+    }
+
+    /// The payload, where it is, of the case a test has said the value at an
+    /// address holds.
+    fn heldCaseAddress(_ address: SilValue, _ index: Int) -> SilValue {
+        let value = looked(address)
+        _ = heldCase(value, (address.type as! AddressType).pointee as! EnumType, index)
+        end(value)
+        return emit(EnumPayloadAddrInst(address, index))
+    }
+
     /// Whether an expression's value, as this instance has it, is @noncopy.
     fn isMoveOnly(_ expression: BoundExpression) -> Bool {
         return lowerType(expression.type).map({ SilGen.isMoveOnly($0) }) ?? false

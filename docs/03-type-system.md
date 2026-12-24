@@ -744,6 +744,10 @@ where the other writes it, or an arm of a `match` for those after it, whose `whe
 A place reached through a narrowed binding is found again once the value is made, so
 `x.n = replaced(&x)` is refused (S3010).
 
+A change made in place through a narrowed binding is made to the value where it is, in
+the optional or the union. Of an existential, or of an object known to be a subclass, the
+value is taken out, changed and stored back.
+
 A condition says the same of a binding wherever it is written: that it held, in the
 body of an `if` or a `while`, after a `guard`, in the first branch of `c ? a : b`,
 after a `where` (of a case, a `catch` or a `for`) and to the right of `&&`; that it did

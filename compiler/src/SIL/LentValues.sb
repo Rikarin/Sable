@@ -20,14 +20,25 @@ import Sable.Syntax
 ///
 /// A variable of the function's own is followed here: 'checkLoops' refuses
 /// the change of an array while a 'for' over it goes on (#2160).
-struct LentValues {
+public struct LentValues {
     /// A loan begun and ended, and a change checked, in a build that checks
     /// nothing else.
     static let begin: String = "access_lend"
     static let ending: String = "access_lend_end"
     static let check: String = "access_check_lent"
 
-    static fn isMarker(_ name: String) -> Bool => name == LentValues.begin || name == LentValues.ending || name == LentValues.check
+    /// A loan over a wait of its task, begun and ended, in any build: what
+    /// other tasks put in the place meanwhile traps too, where the accesses
+    /// of a task are else its own (runtime/exclusivity.c, #2760). And one to
+    /// be changed.
+    public static let waiting: String = "access_lend_waiting"
+    public static let waitingModify: String = "access_lend_waiting_modify"
+    public static let waitingEnd: String = "access_lend_waiting_end"
+
+    public static fn isWaiting(_ name: String) -> Bool => name == LentValues.waiting || name == LentValues.waitingModify
+
+    static fn isMarker(_ name: String) -> Bool =>
+        name == LentValues.begin || name == LentValues.ending || name == LentValues.check || LentValues.isWaiting(name) || name == LentValues.waitingEnd
 
     // ------------------------------------------------------------------
     // As lowered
@@ -49,15 +60,32 @@ struct LentValues {
             }
 
             for (borrow, check) in loans {
-                guard let ends = LentValues.ends(from: borrow, { ($0 as? EndBorrowInst)?.operands[0] === borrow }), ends.runs.contains(where: { LentValues.runsCode($0) }) else {
+                guard let ends = LentValues.ends(from: borrow, { ($0 as? EndBorrowInst)?.operands[0] === borrow }) else {
                     continue
                 }
 
-                check.rename("access_begin_read")
+                let waits = ends.runs.contains(where: { AsyncLowering.isSuspension($0) })
+                if !waits && !ends.runs.contains(where: { LentValues.runsCode($0) }) {
+                    continue
+                }
+
+                check.rename(waits ? LentValues.waiting : "access_begin_read")
                 for end in ends.ends {
-                    let ended = BuiltinInst("access_end", .unit, [borrow.address])
+                    let ended = BuiltinInst(waits ? LentValues.waitingEnd : "access_end", .unit, [borrow.address])
                     ended.location = end.location
                     HeldStorage.insert([ended], before: end)
+                }
+            }
+
+            // One lent to be changed, over a wait: 'await log.file.fill()'.
+            for begun in LentValues.markers(function, "access_begin_modify") {
+                guard LentValues.mayEnd(begun.operands[0]), let found = LentValues.ends(of: begun, "access_end"), found.runs.contains(where: { AsyncLowering.isSuspension($0) }) else {
+                    continue
+                }
+
+                begun.rename(LentValues.waitingModify)
+                for end in found.ends {
+                    (end as! BuiltinInst).rename(LentValues.waitingEnd)
                 }
             }
         }
@@ -144,6 +172,14 @@ struct LentValues {
         var reach: PlaceWrites? = none
         var lent = Set<ObjectField>()
         for function in silModule.functions {
+            for name in [LentValues.waiting, LentValues.waitingModify] {
+                for begun in LentValues.markers(function, name) {
+                    if let field = PlaceWrites.root(begun.operands[0]).field {
+                        lent.insert(field)
+                    }
+                }
+            }
+
             for begun in LentValues.markers(function, "access_begin_read") {
                 let place = begun.operands[0]
                 guard SilGen.isMoveOnly((place.type as! AddressType).pointee), let found = LentValues.ends(of: begun, "access_end") else {
@@ -188,7 +224,7 @@ struct LentValues {
 
     /// Whether a change of the place may end a move-only value, or part of
     /// what one holds: it is one, holds one, or is in one.
-    static fn mayEnd(_ place: SilValue) -> Bool {
+    public static fn mayEnd(_ place: SilValue) -> Bool {
         if (place.type as! AddressType).pointee.isTrivial {
             return false
         }
@@ -218,11 +254,16 @@ struct LentValues {
         var lent = Set<ObjectField>()
         var unknown = false
         for function in silModule.functions {
-            for begun in LentValues.markers(function, LentValues.begin) {
+            var loans = LentValues.markers(function, LentValues.begin)
+            loans.append(contentsOf: LentValues.markers(function, LentValues.waiting))
+            loans.append(contentsOf: LentValues.markers(function, LentValues.waitingModify))
+            for begun in loans {
                 let place = begun.operands[0]
                 let writes = reach ?? PlaceWrites(silModule)
                 reach = writes
-                guard let found = LentValues.ends(of: begun, LentValues.ending), HeldStorage.isOwn(place) || !found.runs.contains(where: { writes.may($0, reach: place) }) else {
+                let waits = LentValues.isWaiting(begun.name)
+                guard let found = LentValues.ends(of: begun, waits ? LentValues.waitingEnd : LentValues.ending),
+                    HeldStorage.isOwn(place) || !found.runs.contains(where: { waits && AsyncLowering.isSuspension($0) || writes.may($0, reach: place) }) else {
                     if let field = PlaceWrites.root(place).field {
                         lent.insert(field)
                     } else {

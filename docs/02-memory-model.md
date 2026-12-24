@@ -400,6 +400,15 @@ loan is an access, a read, that lasts until the call or the `for` it is lent
 to is done: `log.file.read(log.rotate())`, where `rotate` stores another file,
 traps with "overlapping accesses to the same storage".
 
+Accesses are a task's own: what another task does while this one waits
+overlaps nothing of it. Not so such a loan, for a `@noncopy` value is ended
+where it is by whoever puts another in its place. One that is open as its task
+waits (`await file.slow()` in an actor whose other calls may run meanwhile) is
+known to every task: a store there traps until the call that is lent the value
+is over, in every build (#2760). An `await` in a call that is lent nothing
+holds nothing, and a place that cannot hold a `@noncopy` value is never asked
+about.
+
 An access covers a path: a variable, then the fields, tuple elements and
 optionals inside it, an array's elements being one. `two(&t.0, &t.1)` is two
 places; `grow(&t.0, &t.0)`, `take(&t, &t.0)` and `o?.absorb(&o!.xs)` are

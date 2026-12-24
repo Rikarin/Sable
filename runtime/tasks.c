@@ -2695,6 +2695,7 @@ static void free_task(SableTask *task) {
 
     spin_unlock(&list->lock);
     slab_destroy(&task->frames);
+    loans_drop(&task->accesses, 0);
     free(task->accesses.list);
     task_free(task);
     if (sable_counting) {

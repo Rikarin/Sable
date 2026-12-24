@@ -412,6 +412,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     }
 
     // Gone back to: catch_trap has taken the point off the list.
+    loans_drop(&sable_access_state, point.accesses);
     if (sable_access_state.count > point.accesses) {
         sable_access_state.count = point.accesses;
     }

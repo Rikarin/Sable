@@ -3174,33 +3174,37 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 
 // ---- Names and interfaces ------------------------------------------------------
 
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+static NetFailure resolver_failure(int error, int number) {
+    switch (error) {
+        case EAI_NONAME:
+#ifdef EAI_NODATA
+#if EAI_NODATA != EAI_NONAME
+        case EAI_NODATA:
+#endif
+#endif
+        case EAI_FAMILY:
+            return (NetFailure) { NET_ERROR_NOT_FOUND, error };
+        case EAI_AGAIN:
+            return (NetFailure) { NET_ERROR_TRY_LATER, error };
+        case EAI_SYSTEM: {
+            // Out of descriptors is no lookup that ran out of time.
+            int kind = socket_error_kind(number);
+            return (NetFailure) { kind == NET_ERROR_TRY_LATER ? NET_ERROR_OTHER : kind, number };
+        }
+        default:
+            return (NetFailure) { NET_ERROR_RESOLVER, error };
+    }
+}
+
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
     *addresses = NULL;
-    *code = 0;
     struct addrinfo hints = { 0 };
     hints.ai_family = family == NET_IPV4 ? AF_INET : family == NET_IPV6 ? AF_INET6 : AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *found = NULL;
     int error = getaddrinfo(host, NULL, &hints, &found);
     if (error != 0) {
-        *code = error == EAI_SYSTEM ? errno : error;
-        switch (error) {
-            case EAI_NONAME:
-#ifdef EAI_NODATA
-#if EAI_NODATA != EAI_NONAME
-            case EAI_NODATA:
-#endif
-#endif
-            case EAI_FAMILY:
-                *code = NET_ERROR_NOT_FOUND;
-                break;
-            case EAI_AGAIN:
-                *code = NET_ERROR_TRY_LATER;
-                break;
-            default:
-                *code = NET_ERROR_OTHER;
-        }
-
+        *failure = resolver_failure(error, errno);
         return -1;
     }
 
@@ -3230,9 +3234,9 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     return n;
 }
 
-static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure) {
     *name = NULL;
-    *code = NET_ERROR_OTHER;
+    *failure = (NetFailure) { NET_ERROR_INVALID, 0 };
     struct sockaddr_storage to;
     socklen_t length = address->family == NET_IPV4 || address->family == NET_IPV6 ? socket_address(address, &to) : 0;
     if (length == 0) {
@@ -3242,7 +3246,7 @@ static int host_name_of(const PlatformAddress *address, char **name, int *code) 
     char host[1025];
     int error = getnameinfo((struct sockaddr *)&to, length, host, sizeof host, NULL, 0, NI_NAMEREQD);
     if (error != 0) {
-        *code = error == EAI_NONAME ? NET_ERROR_NOT_FOUND : error == EAI_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        *failure = resolver_failure(error, errno);
         return -1;
     }
 
@@ -3253,7 +3257,6 @@ static int host_name_of(const PlatformAddress *address, char **name, int *code) 
     }
 
     memcpy(*name, host, count + 1);
-    *code = 0;
     return (int)count;
 }
 

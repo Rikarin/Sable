@@ -1057,16 +1057,37 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 
 // wasi:sockets' ip-name-lookup, which the engine may refuse
 // ('wasmtime run -S allow-ip-name-lookup=y' allows it).
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+static NetFailure resolver_failure(int error, int number) {
+    switch (error) {
+        case EAI_NONAME:
+#ifdef EAI_NODATA
+#if EAI_NODATA != EAI_NONAME
+        case EAI_NODATA:
+#endif
+#endif
+        case EAI_FAMILY:
+            return (NetFailure) { NET_ERROR_NOT_FOUND, error };
+        case EAI_AGAIN:
+            return (NetFailure) { NET_ERROR_TRY_LATER, error };
+        case EAI_SYSTEM: {
+            // Out of descriptors is no lookup that ran out of time.
+            int kind = socket_error_kind(number);
+            return (NetFailure) { kind == NET_ERROR_TRY_LATER ? NET_ERROR_OTHER : kind, number };
+        }
+        default:
+            return (NetFailure) { NET_ERROR_RESOLVER, error };
+    }
+}
+
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
     *addresses = NULL;
-    *code = 0;
     struct addrinfo hints = { 0 };
     hints.ai_family = family == NET_IPV4 ? AF_INET : family == NET_IPV6 ? AF_INET6 : AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *found = NULL;
     int error = getaddrinfo(host, NULL, &hints, &found);
     if (error != 0) {
-        *code = error == EAI_NONAME || error == EAI_FAMILY ? NET_ERROR_NOT_FOUND : error == EAI_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        *failure = resolver_failure(error, errno);
         return -1;
     }
 
@@ -1265,20 +1286,25 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
     return 1;
 }
 
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+static NetFailure resolver_failure(int error, int number) {
+    (void)number;
+    return (NetFailure) { NET_ERROR_RESOLVER, error };
+}
+
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
     (void)host;
     (void)family;
     *addresses = NULL;
-    *code = NET_ERROR_UNSUPPORTED;
+    *failure = (NetFailure) { NET_ERROR_UNSUPPORTED, 0 };
     return -1;
 }
 #endif
 
 // wasi:sockets' ip-name-lookup finds addresses, and no names.
-static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure) {
     (void)address;
     *name = NULL;
-    *code = NET_ERROR_UNSUPPORTED;
+    *failure = (NetFailure) { NET_ERROR_UNSUPPORTED, 0 };
     return -1;
 }
 

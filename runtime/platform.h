@@ -434,6 +434,7 @@ enum {
     NET_ERROR_NOT_FOUND = 11,
     NET_ERROR_CLOSED = 12,
     NET_ERROR_EXISTS = 13, // a name made new is another's already
+    NET_ERROR_RESOLVER = 14, // the code is getaddrinfo's (EAI_FAIL), and no errno
 };
 
 typedef struct NetFailure {
@@ -552,15 +553,18 @@ static void socket_close(PlatformSocket socket);
 static int unix_datagram_send(const char *name, size_t name_length, const void *bytes, size_t length);
 
 // The host's addresses, in the order the system would try them, of one
-// family or (NET_NONE) any, in memory the caller frees: how many, or -1 with
-// a NET_ERROR_ in 'code'. It may wait, for as long as the system does.
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code);
+// family or (NET_NONE) any, in memory the caller frees: how many, or -1 and
+// why in 'failure'. It may wait, for as long as the system does.
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure);
+// Why the resolver failed with 'error', errno (where it has one) being
+// 'number'.
+static NetFailure resolver_failure(int error, int number);
 
 // The name the system has for an IP address (reverse DNS, its hosts file
 // first), in memory the caller frees, with no zero byte after it: its
-// length, or -1 with a NET_ERROR_ in 'code', NET_ERROR_NOT_FOUND where the
-// address has no name. It may wait, for as long as the system does.
-static int host_name_of(const PlatformAddress *address, char **name, int *code);
+// length, or -1 and why in 'failure', NET_ERROR_NOT_FOUND where the address
+// has no name. It may wait, for as long as the system does.
+static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure);
 
 enum {
     NET_INTERFACE_UP = 1,

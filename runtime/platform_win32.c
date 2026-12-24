@@ -1841,10 +1841,20 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 
 // ---- Names and interfaces ------------------------------------------------------
 
-static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code) {
+// The resolver's errors are Winsock's.
+static NetFailure resolver_failure(int error, int number) {
+    (void)number;
+    int kind = error == WSAHOST_NOT_FOUND || error == WSANO_DATA || error == WSAEAFNOSUPPORT ? NET_ERROR_NOT_FOUND
+               : error == WSATRY_AGAIN ? NET_ERROR_TRY_LATER
+               : error == WSANO_RECOVERY ? NET_ERROR_RESOLVER
+                                         : socket_error_kind(error);
+    return (NetFailure) { kind == NET_ERROR_TRY_LATER && error != WSATRY_AGAIN ? NET_ERROR_OTHER : kind, error };
+}
+
+static int host_resolve(const char *host, int family, PlatformAddress **addresses, NetFailure *failure) {
     *addresses = NULL;
-    *code = NET_ERROR_OTHER;
     if (!sockets_start()) {
+        *failure = (NetFailure) { NET_ERROR_OTHER, WSANOTINITIALISED };
         return -1;
     }
 
@@ -1856,9 +1866,7 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     int error = GetAddrInfoW(wide, NULL, &hints, &found);
     free(wide);
     if (error != 0) {
-        *code = error == WSAHOST_NOT_FOUND || error == WSANO_DATA || error == WSAEAFNOSUPPORT ? NET_ERROR_NOT_FOUND
-                : error == WSATRY_AGAIN ? NET_ERROR_TRY_LATER
-                                        : NET_ERROR_OTHER;
+        *failure = resolver_failure(error, 0);
         return -1;
     }
 
@@ -1888,9 +1896,9 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     return n;
 }
 
-static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+static int host_name_of(const PlatformAddress *address, char **name, NetFailure *failure) {
     *name = NULL;
-    *code = NET_ERROR_OTHER;
+    *failure = (NetFailure) { NET_ERROR_INVALID, 0 };
     if (!sockets_start()) {
         return -1;
     }
@@ -1904,13 +1912,11 @@ static int host_name_of(const PlatformAddress *address, char **name, int *code) 
     wchar_t host[1025];
     int error = GetNameInfoW((const struct sockaddr *)&to, length, host, 1025, NULL, 0, NI_NAMEREQD);
     if (error != 0) {
-        error = WSAGetLastError();
-        *code = error == WSAHOST_NOT_FOUND || error == WSANO_DATA ? NET_ERROR_NOT_FOUND : error == WSATRY_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        *failure = resolver_failure(WSAGetLastError(), 0);
         return -1;
     }
 
     *name = from_wide(host);
-    *code = 0;
     return (int)strlen(*name);
 }
 

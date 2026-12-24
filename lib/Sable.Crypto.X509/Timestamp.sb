@@ -300,6 +300,41 @@ public struct TimestampToken: Sendable {
         return try .parse(der: token!)
     }
 
+    // An Accuracy's seconds, millis and micros (RFC 3161 §2.4.2): the first
+    // no fewer than none and as many as a duration holds, the others 1 to
+    // 999.
+    static fn readAccuracy(_ parts: inout AsnReader) throws(AsnError) -> Duration {
+        var seconds = 0
+        if parts.isNext(.integer) {
+            seconds = try parts.readInt()
+        }
+
+        var millis = 0
+        if parts.isNext(.context(0)) {
+            millis = try parts.readInt(tag: .context(0))
+            if millis < 1 || millis > 999 {
+                throw .OutOfRange(at: parts.position, reason: "an accuracy of \(millis) milliseconds")
+            }
+        }
+
+        var micros = 0
+        if parts.isNext(.context(1)) {
+            micros = try parts.readInt(tag: .context(1))
+            if micros < 1 || micros > 999 {
+                throw .OutOfRange(at: parts.position, reason: "an accuracy of \(micros) microseconds")
+            }
+        }
+
+        // Of the greatest number of seconds with millis and micros the
+        // nanoseconds are still an Int.
+        if seconds < 0 || seconds >= Int.max / 1_000_000_000 {
+            throw .OutOfRange(at: parts.position, reason: "an accuracy of \(seconds) seconds")
+        }
+
+        try parts.finish()
+        return .nanoseconds((seconds * 1_000_000 + millis * 1000 + micros) * 1000)
+    }
+
     init(_ signed: CmsSignedData, _ content: U8[:]) throws(AsnError) {
         var reader = AsnReader(content, rules: .Der)
         var info = try reader.readSequence()
@@ -316,21 +351,7 @@ public struct TimestampToken: Sendable {
         var accuracy: Duration? = none
         if info.isNext(.sequence) {
             var parts = try info.readSequence()
-            var nanoseconds = 0
-            if parts.isNext(.integer) {
-                nanoseconds += try parts.readInt() * 1_000_000_000
-            }
-
-            if parts.isNext(.context(0)) {
-                nanoseconds += try parts.readInt(tag: .context(0)) * 1_000_000
-            }
-
-            if parts.isNext(.context(1)) {
-                nanoseconds += try parts.readInt(tag: .context(1)) * 1_000
-            }
-
-            try parts.finish()
-            accuracy = .nanoseconds(nanoseconds)
+            accuracy = try TimestampToken.readAccuracy(&parts)
         }
 
         self.accuracy = accuracy

@@ -210,3 +210,95 @@ fn openSslAnswersAndVerifiesTheLibrarys() throws {
     try File.writeBytes(requestFile, other.der)
     expect(!(try openSsl(["-verify", "-queryfile", requestFile, "-in", ownFile, "-CAfile", roots], scratch)).succeeded)
 }
+
+/// A token no one signed, whose accuracy has the parts given.
+fn tokenOfAccuracy(_ seconds: Int?, _ millis: Int?, _ micros: Int?) -> U8[] {
+    let info = AsnWriter(rules: .Der)
+    try! info.beginSequence()
+    try! info.writeInt(1)
+    try! info.writeObjectIdentifier(ObjectIdentifier([1, 2]))
+    try! info.beginSequence()
+    try! info.beginSequence()
+    try! info.writeObjectIdentifier(ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 2, 1]))
+    try! info.endSequence()
+    try! info.writeOctetString(U8[](repeating: 1, count: 32))
+    try! info.endSequence()
+    try! info.writeInt(7)
+    try! info.writeGeneralizedTime(UtcDateTime.fromUnix(1_900_000_000).withOffset(.utc))
+    try! info.beginSequence()
+    if let seconds {
+        try! info.writeInt(seconds)
+    }
+
+    if let millis {
+        try! info.writeInt(millis, tag: .context(0))
+    }
+
+    if let micros {
+        try! info.writeInt(micros, tag: .context(1))
+    }
+
+    try! info.endSequence()
+    try! info.endSequence()
+
+    let writer = AsnWriter(rules: .Der)
+    try! writer.beginSequence()
+    try! writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 7, 2]))
+    try! writer.beginExplicit(.context(0))
+    try! writer.beginSequence()
+    try! writer.writeInt(3)
+    try! writer.beginSetOf()
+    try! writer.endSetOf()
+    try! writer.beginSequence()
+    try! writer.writeObjectIdentifier(ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 1, 4]))
+    try! writer.beginExplicit(.context(0))
+    try! writer.writeOctetString(try! info.bytes())
+    try! writer.endExplicit()
+    try! writer.endSequence()
+    try! writer.beginSetOf()
+    try! writer.endSetOf()
+    try! writer.endSequence()
+    try! writer.endExplicit()
+    try! writer.endSequence()
+    return try! writer.bytes()
+}
+
+@test
+fn anAccuracyIsReadToItsBounds() throws {
+    let cases: (Int?, Int?, Int?, Duration)[] = [
+        (none, none, none, .nanoseconds(0)),
+        (0, none, none, .nanoseconds(0)),
+        (1, 1, 1, .microseconds(1_001_001)),
+        (none, 999, 999, .microseconds(999_999)),
+        (9_223_372_035, 999, 999, .nanoseconds(9_223_372_035_999_999_000)),
+    ]
+    for (seconds, millis, micros, wanted) in cases {
+        expect(try TimestampToken.parse(der: tokenOfAccuracy(seconds, millis, micros)).accuracy == wanted)
+    }
+}
+
+/// Each part was multiplied as it was read, and one too great ended the
+/// program.
+@test
+fn anAccuracyOutOfItsBoundsIsRefused() {
+    var cases: (Int?, Int?, Int?)[] = []
+    for seconds in [Int.max, Int.min, -1, -5, 9_223_372_036, 10_000_000_000] {
+        cases.append((seconds, none, none))
+        cases.append((seconds, 999, 999))
+    }
+
+    for part in [Int.max, Int.min, -1, 0, 1000, 5000] {
+        cases.append((1, part, none))
+        cases.append((none, none, part))
+    }
+
+    for (seconds, millis, micros) in cases {
+        let error = expectThrows(CertificateError.self) { _ = try TimestampToken.parse(der: tokenOfAccuracy(seconds, millis, micros)) }
+        guard case .Malformed(let reason)? = error else {
+            expect(false, "\(error:?)")
+            continue
+        }
+
+        expect(reason.contains("an accuracy of "), reason)
+    }
+}

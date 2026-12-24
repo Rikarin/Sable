@@ -3502,7 +3502,8 @@ to name their accessors. It names those of a file it does not check from their
 declarations, as lowering a unit does.
 
 **Dependents only.** A unit depends on the units declaring a module it
-imports or names in full (`Shapes.Square` needs no import), on the units
+imports or names in full (`Shapes.Square` needs no import; read off the
+file's tokens, so however it is written, #2934), on the units
 that share one of its modules (what one declares there, the other sees as
 its own), and on what those depend on; the unit holding the entry point
 depends on every unit, since it sets up every global, and every unit on the

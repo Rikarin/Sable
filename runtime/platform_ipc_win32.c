@@ -811,10 +811,13 @@ static char *serial_names(void) {
             wchar_t value[256], data[256];
             DWORD value_length = sizeof value / sizeof *value, data_size = sizeof data - sizeof *data, type = 0;
             LONG result = RegEnumValueW(key, index, value, &value_length, NULL, &type, (BYTE *)data, &data_size);
-            if (result == ERROR_NO_MORE_ITEMS) {
+            // The end, or an error that the next one would give again, as of a
+            // key deleted meanwhile.
+            if (result != ERROR_SUCCESS && result != ERROR_MORE_DATA) {
                 break;
             }
 
+            // One too long to be a port's, or no text.
             if (result != ERROR_SUCCESS || type != REG_SZ) {
                 continue;
             }

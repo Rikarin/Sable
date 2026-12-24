@@ -486,6 +486,11 @@ static bool serial_open(const char *name, const SerialSettings *settings, Platfo
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         ipc_fail();
+        // Another program has it (TIOCEXCL, below): refused, as Windows says.
+        if (errno == EBUSY) {
+            net_last_failure.kind = NET_ERROR_PERMISSION;
+        }
+
         return false;
     }
 

@@ -4775,6 +4775,18 @@ the declaration is enforced, not trusted:
   `SABLE_PACKAGE_NAME`, `SABLE_PACKAGE_VERSION`, `SABLE_PROFILE`,
   `SABLE_FEATURES`, `SABLE_TARGET_OS`, `SABLE_TARGET_ARCH`; and its working
   directory is its own.
+- It has files, pipes and the standard streams by handles of the
+  interpreter's, never by the system's descriptors or handles. The script runs
+  in the compiler's process, so a number it names (`OwnedFd`, `OwnedHandle`, in
+  `unsafe` code) would be the compiler's: closing or duplicating one is
+  refused.
+- A bare name is looked up in the `PATH` the build began with, and the program
+  started with that `PATH`, or with none where the script gives it an
+  environment (`Command.environment`). A variable the script sets reaches the programs it
+  runs, but it may not set `PATH`, nor what the system loads libraries into
+  every program by: `LD_*` and `DYLD_*` on Linux and macOS, nor `PATHEXT` on
+  Windows. What else a program reads from its environment or its arguments is
+  for who lists it in `allowExec` to know.
 - A refusal stops the build, naming the path or program and the list to add it
   to; so does a trap or a type error in the script, with what it wrote to
   standard error.

@@ -7209,9 +7209,9 @@ actor or the task that started them may start or run any.
   each at their own places, is Rust's `split_at_mut` and `rayon::join`: the
   two halves, uneven and decided as the program runs, changed in two tasks
   and split again, for a recursive build (a BVH's) that writes disjoint
-  ranges of the same arrays without copying them; with `SABLE_CHECK_SHARED`
-  set, two chunks of one array whose halves overlap across the tasks stop
-  the program (#641). `parallelForEach` is the loop of an async body, with so
+  ranges of the same arrays without copying them; one chunk given as both of
+  the two, at two places, whose halves would overlap across the tasks,
+  always stops the program (#641, #2976). `parallelForEach` is the loop of an async body, with so
   many children of a task group at once.
 - **The interpreter** has one thread: a spawned one runs to its end as it is
   spawned, and a wait that another thread would have to end is a trap.

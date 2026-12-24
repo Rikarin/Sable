@@ -92,7 +92,15 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     return fd;
 }
 
+// The most read or written by one call, as on Windows: macOS refuses
+// (EINVAL) a count of more than INT_MAX. Callers go on from a part.
+enum { FILE_CHUNK = 0x40000000 };
+
 static int64_t file_read(PlatformFile file, void *into, int64_t most, int64_t offset, FileError *error) {
+    if (most > FILE_CHUNK) {
+        most = FILE_CHUNK;
+    }
+
     ssize_t got;
     do {
         got = offset < 0 ? read((int)file, into, (size_t)most) : pread((int)file, into, (size_t)most, (off_t)offset);
@@ -105,6 +113,10 @@ static int64_t file_read(PlatformFile file, void *into, int64_t most, int64_t of
 }
 
 static int64_t file_write(PlatformFile file, const void *from, int64_t count, int64_t offset, FileError *error) {
+    if (count > FILE_CHUNK) {
+        count = FILE_CHUNK;
+    }
+
     ssize_t put;
     do {
         put = offset < 0 ? write((int)file, from, (size_t)count) : pwrite((int)file, from, (size_t)count, (off_t)offset);
@@ -126,6 +138,18 @@ static int64_t file_seek(PlatformFile file, int64_t offset, int whence, FileErro
 }
 
 static bool file_sync(PlatformFile file, FileError *error) {
+#if defined(__APPLE__)
+    // fsync leaves what it writes in the drive's own cache there. A file
+    // system that has no F_FULLFSYNC refuses it, and is asked for fsync.
+    int full;
+    do {
+        full = fcntl((int)file, F_FULLFSYNC);
+    } while (full != 0 && errno == EINTR);
+    if (full == 0) {
+        return true;
+    }
+#endif
+
     if (fsync((int)file) != 0) {
         file_failed(error);
         return false;

@@ -923,7 +923,9 @@ never changed. A `mutating` member of `T[:]` — `sort()`, `reverse()`,
 changes the elements where they are, and a range passed inout,
 `f(&xs[1..<3])`, is lent the same way, that range alone; whatever the callee
 leaves in the view's place is stored back over them after (of the same count,
-or a trap). Where
+or a trap). A growable array lends a range passed inout too: its buffer is made
+unshared first, the callee writes the elements where they are, and only a slice
+left in the view's place is stored over the range. Where
 the proof fails — a slice stored, returned, captured, given to a callee that
 keeps it — the view is the elements copied into a buffer of their own, as
 `toArray()` always is: correct, and one allocation. (Within a build compiled

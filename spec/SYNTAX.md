@@ -559,16 +559,15 @@ A range of an array's elements is a place of type `T[:]`, by any range of
 integers or one counted from the end, of every kind of array and of a slice:
 `sortAll(&xs[1..<4])`, `sortAll(&xs[^3...])`, `sortAll(&model.items[..<2])`,
 `sortAll(&xs[1..<5][1..<3])`, and the receiver of a `mutating` member of
-`T[:]`, `xs[2...].sort()`. No slice is stored in the array to change where it
-is, so the range is read out and written back, as a property with accessors
-is: the callee is given a view of the range sharing the array's buffer, its
-first write copies the run (the array still holds the buffer), and when the
-call returns the slice's elements are stored over the range, writing the
-array's own buffer in place — and nothing is stored if the callee wrote
-nothing. The array is accessed for the length of the call, so
-`swapRuns(&xs[0..<2], &xs[1..<3])` is an error (S3062), as two elements of
-one array passed inout are, and through two references to one object it
-traps.
+`T[:]`, `xs[2...].sort()`. The range is lent in place: the callee is given a
+view of it in the array's own buffer, which is made unshared first (an array
+that shares its buffer with another value is copied), so what the callee writes
+is written to the array, with nothing copied back. Only a slice the callee puts
+in the parameter's place (`s = other`) is stored over the range, element by
+element, when the call returns. An inline array lends the range as it lends
+itself (docs/02 §2.5). The array is accessed for the length of the call, so
+`swapRuns(&xs[0..<2], &xs[1..<3])` is an error (S3062), as two elements of one
+array passed inout are, and through two references to one object it traps.
 
 The whole of an array passes as an `inout T[:]` too, `sortAll(&xs)`, with
 nothing copied: the callee's slice is the array's buffer, as it is for a

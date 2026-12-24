@@ -100,10 +100,20 @@ public struct SilPassManager {
     /// every frame.
     public static var optimisingPasses: (any SilPass)[] {
         get {
-            var passes: (any SilPass)[] = [GuessWitnesses(), Specialise(), Devirtualise(), SpeculativeDevirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify(), SpecialiseClosures(), SplitSlots(), TakeAppended(), BorrowParameters()]
-            passes.append(contentsOf: SilPassManager.defaultPasses)
-            passes.append(contentsOf: [DropParameters(), ExplodeArguments(), CanonicalLoops(), VersionLoops(), ProveNoOverflow(), Simplify(), LendChoices(), ReuseAcrossBranches(), ReuseMemory()] as (any SilPass)[])
-            return passes
+            return SilPassManager.optimisingPasses(for: { [$0] })
+        }
+    }
+
+    /// Those of them before the ARC passes ('defaultPasses'), and after.
+    static var passesBefore: (any SilPass)[] {
+        get {
+            return [GuessWitnesses(), Specialise(), Devirtualise(), SpeculativeDevirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify(), SpecialiseClosures(), SplitSlots(), TakeAppended(), BorrowParameters()]
+        }
+    }
+
+    static var passesAfter: (any SilPass)[] {
+        get {
+            return [DropParameters(), ExplodeArguments(), CanonicalLoops(), VersionLoops(), ProveNoOverflow(), Simplify(), LendChoices(), ReuseAcrossBranches(), ReuseMemory()]
         }
     }
 
@@ -115,14 +125,10 @@ public struct SilPassManager {
     ///   inlined, so a backtrace still names every frame SIL wrote, and
     ///   nothing is duplicated.
     /// - '2' and '3': 'optimisingPasses'. What '3' adds is LLVM's.
-    /// - 's': 'optimisingPasses' without loop versioning, which copies a
-    ///   loop for its fast path, or speculative devirtualisation, which
-    ///   copies a call for each guess; generic code is specialised only
-    ///   where it is small or called in a loop, and copies of it that differ
-    ///   only in the classes they hold references to share one body
-    ///   (ShareLayouts).
-    /// - 'z': without the inliner too, which copies callees into every
-    ///   caller; copies shared as at 's'.
+    /// - 's': 'optimisingPasses' but for those that make code larger, or
+    ///   gain nothing there ('forSize' names each, and why).
+    /// - 'z': those of 's' but for the inliner and what serves it
+    ///   ('forLeastSize').
     ///
     /// The same, with a profile's pass (CallProfile) — one that counts the
     /// calls, or one that guesses from the counts — where the static
@@ -167,20 +173,61 @@ public struct SilPassManager {
                 return passes
             }
             case "2", "3" => return SilPassManager.optimisingPasses
-            case "s" => {
-                var passes: (any SilPass)[] = [Specialise(forSize: true), ShareLayouts(inlining: true), Devirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify()]
-                passes.append(contentsOf: SilPassManager.defaultPasses)
-                passes.append(contentsOf: [ProveNoOverflow(), Simplify(), LendChoices(), ReuseAcrossBranches(), ReuseMemory()] as (any SilPass)[])
-                return passes
-            }
-            case "z" => {
-                var passes: (any SilPass)[] = [ShareLayouts(), Devirtualise(), Simplify(), ExpandViews()]
-                passes.append(contentsOf: SilPassManager.defaultPasses)
-                passes.append(contentsOf: [Simplify(), ReuseAcrossBranches(), ReuseMemory()] as (any SilPass)[])
-                return passes
-            }
-            default => fatalError("an opt-level is 0, 1, 2, 3, s or z (Parameter 'optLevel')\nActual value was \(optLevel).")
+            case "s"      => return SilPassManager.optimisingPasses(for: SilPassManager.forSize)
+            case "z"      => return SilPassManager.optimisingPasses(for: SilPassManager.forLeastSize)
+            default       => fatalError("an opt-level is 0, 1, 2, 3, s or z (Parameter 'optLevel')\nActual value was \(optLevel).")
         }
+    }
+
+    /// 'optimisingPasses' with those before and after the ARC passes each
+    /// as 'level' has it: as it is, another in its place, or none.
+    static fn optimisingPasses(for level: (any SilPass) -> (any SilPass)[]) -> (any SilPass)[] {
+        var passes = SilPassManager.passesBefore.flatMap(level)
+        passes.append(contentsOf: SilPassManager.defaultPasses)
+        passes.append(contentsOf: SilPassManager.passesAfter.flatMap(level))
+        return passes
+    }
+
+    /// What '-Os' has of a pass of 'optimisingPasses'.
+    static fn forSize(_ pass: any SilPass) -> (any SilPass)[] {
+        // Generic code is specialised only where it is small or called in a
+        // loop, and copies of it that differ only in the classes they hold
+        // references to share one body.
+        if pass is Specialise {
+            return [Specialise(forSize: true), ShareLayouts(inlining: true)]
+        }
+
+        // Each copies code: a call for each guess at what it reaches, a
+        // function for a closure it is given, a loop for its fast path and,
+        // with it, for the counted shape that is made for.
+        let copies = pass is GuessWitnesses || pass is SpeculativeDevirtualise || pass is SpecialiseClosures || pass is VersionLoops || pass is CanonicalLoops
+        // Each takes a value apart: a slot or an argument for every field, a
+        // way to move an array's elements beside the way to copy them. (The
+        // ARC passes still have TakeAppended, once less is left for it.)
+        let takesApart = pass is SplitSlots || pass is ExplodeArguments || pass is TakeAppended
+        // Neither copies anything, and neither gains anything here (#2310):
+        // over four whole programs the code was as large with them but for
+        // 94 bytes less of 5.4 MB in one at '-Os' and some 40 more in two at
+        // '-Oz', and nine benchmarks allocated and retained the same.
+        let gainsNothing = pass is BorrowParameters || pass is DropParameters
+        return copies || takesApart || gainsNothing ? [] : [pass]
+    }
+
+    /// What '-Oz' has of one: what '-Os' has, but for the inliner, which
+    /// copies callees into every caller, and the passes that serve it or are
+    /// of use once it ran. Small views, which it would inline, are made
+    /// where they are called.
+    static fn forLeastSize(_ pass: any SilPass) -> (any SilPass)[] {
+        if pass is Specialise {
+            return [ShareLayouts()]
+        }
+
+        if pass is SpecialiseClosures {
+            return [ExpandViews()]
+        }
+
+        let inlines = pass is Inliner || pass is InlineClosures || pass is BorrowLoads || pass is ProveNoOverflow || pass is LendChoices
+        return inlines ? [] : SilPassManager.forSize(pass)
     }
 
     /// Drops every function the entry point cannot reach: through calls

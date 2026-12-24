@@ -4745,9 +4745,12 @@ the declaration is enforced, not trusted:
 - It reads under `allowRead` and `allowWrite`, writes under `allowWrite`, and
   always reads and writes its own `$OUT_DIR`
   (`target/<profile>/build/<package>-<version>/out`). Paths are taken from
-  the package's directory with links followed, so a link cannot lead out.
+  the package's directory with links followed, so a link cannot lead out, one
+  to what does not exist yet neither: what is done is done where it leads.
+- It opens no native library, whose code nothing would confine.
 - It runs only the programs `allowExec` names. Such a program is a process of
   its own, which the interpreter cannot confine: `allowExec` is the line.
+  One named by a path is the package's, whatever directory it is started in.
   A name in `allowExec` that is an executable of one of the package's
   `tools:` (§5.2.2) runs that tool, built for this machine at the version the
   lock file holds, before the script starts — exactly that executable, never

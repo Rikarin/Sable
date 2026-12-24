@@ -592,9 +592,8 @@ final class BuildSandbox: SilSandbox {
     }
 
     public override fn check(_ path: String, _ access: SilAccess) throws(SilTrap) -> String {
-        let full = BuildSandbox.realPath(BuildScripts.fullPath(path, directory))
         let roots = access == .Write ? writable : readable
-        if !roots.contains(where: { BuildScripts.isUnder(full, $0) }) {
+        guard let full = BuildSandbox.followed(BuildScripts.fullPath(path, directory)), roots.contains(where: { BuildScripts.isUnder(full, $0) }) else {
             let verb = access == .Write ? "write" : "read"
             var list = spec.allowWrite
             var field = "allowWrite"
@@ -622,8 +621,12 @@ final class BuildSandbox: SilSandbox {
 
     public override fn checkProgram(_ program: String) throws(SilTrap) -> String {
         var allowed = false
+        // A path as it was taken here, which the system would take from the
+        // build's directory, or the one the program is started in.
+        var started = program
         if program.contains("/") || program.contains(Workspace.separator) {
             let wanted = BuildScripts.fullPath(program, directory)
+            started = wanted
             allowed = spec.allowExec.contains(where: { ($0.contains("/") || $0.contains(Workspace.separator)) && BuildScripts.fullPath($0, packageDirectory) == wanted })
         } else {
             allowed = spec.allowExec.contains(program)
@@ -643,18 +646,38 @@ final class BuildSandbox: SilSandbox {
             throw SilTrap("\(script) may not run '\(program)': it runs only \(runs); if it needs to, add it to allowExec in its manifest's build script (docs/05 §5.6)")
         }
 
-        return program
+        return started
     }
 
     /// 'path' with every link in it followed: where it really is, so that
     /// a link inside an allowed directory cannot lead out of it. The part
-    /// that does not exist yet is kept as written.
-    static fn realPath(_ path: String) -> String {
+    /// that does not exist yet is kept as written, and a link that leads
+    /// nowhere is followed to where it would, as the system does when it
+    /// makes a file through one. None when it cannot be told: the links lead
+    /// round, or to one another without an end.
+    ///
+    /// What a program is let do is done at the path given here, which has no
+    /// link left in it, and not at the one asked for.
+    static fn followed(_ path: String, links: Int = 40) -> String? {
         let full = BuildScripts.systemSeparators(Path.normalized(path))
         var existing = full
         var rest: String[] = []
-        while !existing.isEmpty && !File.exists(existing) && !Directory.exists(existing) {
+        while true {
+            if let resolved = try? FilePath(existing).canonical(), let real = resolved.string {
+                return BuildSandbox.path(BuildSandbox.withoutPrefix(real), rest)
+            }
+
             let parent = Path.directory(existing)
+            let there = Runtime.pathMetadata(existing, false)
+            if there.count > 1 && there[1] == 2 {
+                let target = String.fromUtf8Lossy(Runtime.readLink(existing))
+                if links == 0 || target.isEmpty {
+                    return none
+                }
+
+                return followed(BuildSandbox.path(BuildScripts.fullPath(BuildSandbox.withoutPrefix(target), parent), rest), links: links - 1)
+            }
+
             if parent == existing || parent.isEmpty {
                 return full
             }
@@ -662,20 +685,20 @@ final class BuildSandbox: SilSandbox {
             rest.insert(Path.fileName(existing), at: 0)
             existing = parent
         }
-
-        guard let resolved = try? FilePath(existing).canonical(), var real = resolved.string else {
-            return full
-        }
-
-        // Windows gives a handle's final path as '\\?\C:\...'.
-        if real.hasPrefix("\\\\?\\") && !real.hasPrefix("\\\\?\\UNC\\") {
-            real = Lexer.slice(real, 4, real.utf8Count)
-        }
-
-        for part in rest {
-            real = BuildScripts.systemSeparators(Path.join(real, part))
-        }
-
-        return real
     }
+
+    static fn realPath(_ path: String) -> String => BuildSandbox.followed(path) ?? BuildScripts.systemSeparators(Path.normalized(path))
+
+    static fn path(_ directory: String, _ parts: String[]) -> String {
+        var whole = directory
+        for part in parts {
+            whole = BuildScripts.systemSeparators(Path.join(whole, part))
+        }
+
+        return whole
+    }
+
+    /// Windows gives a handle's final path as '\\?\C:\...'.
+    static fn withoutPrefix(_ path: String) -> String =>
+        path.hasPrefix("\\\\?\\") && !path.hasPrefix("\\\\?\\UNC\\") ? Lexer.slice(path, 4, path.utf8Count) : path
 }

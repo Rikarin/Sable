@@ -217,7 +217,7 @@ void *sable_region_create(void) {
     SableRegion *region = sable_alloc(&region_metadata, (int64_t)sizeof(SableRegion));
     int checking = __atomic_load_n(&region_checking, __ATOMIC_RELAXED);
     if (checking < 0) {
-        checking = getenv("SABLE_CHECK_REGIONS") != NULL;
+        checking = check_asked("SABLE_CHECK_REGIONS");
         __atomic_store_n(&region_checking, checking, __ATOMIC_RELAXED);
     }
 

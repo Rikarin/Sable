@@ -1042,7 +1042,9 @@ array is the runtime's to look at.
 
 `SABLE_CHECK_SHARED=1` holds a program to the invariant: a shared object that
 goes while it holds one counted by one thread stops the program. `sable test`
-runs every test with it set, `--release` too.
+runs every test with it set, `--release` too. Of this variable,
+`SABLE_CHECK_LEAKS` and `SABLE_CHECK_REGIONS` alike, `0` and nothing are as
+unset.
 
 ---
 

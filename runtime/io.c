@@ -1057,6 +1057,10 @@ bool sable_os_version_at_least(int64_t major, int64_t minor, int64_t patch) {
 // physical memory in bytes, 3 the size of the vector registers its
 // '@vectorised' functions' builds run with (processor.c).
 int64_t sable_system_number(int64_t which) {
+    if (which == 4 || which == 5) {
+        return check_asked(which == 4 ? "SABLE_CHECK_SHARED" : "SABLE_CHECK_LEAKS");
+    }
+
     return which == 0 ? processor_count() : which == 1 ? page_size() : which == 2 ? physical_memory() : which == 3 ? processor_vector_bytes() : 0;
 }
 

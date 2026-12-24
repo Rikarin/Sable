@@ -166,11 +166,11 @@ static void set_clear(ObjectSet *set) {
 
 static void leaks_start(void) {
     const char *leaks = getenv("SABLE_CHECK_LEAKS");
-    tracking_all = leaks != NULL && strcmp(leaks, "0") != 0;
+    tracking_all = check_asked("SABLE_CHECK_LEAKS");
     sable_heap_tracked = tracking_all;
     births_checked = leaks != NULL && strcmp(leaks, "backtraces") == 0;
     tracking = tracking_all;
-    checking_shared = getenv("SABLE_CHECK_SHARED") != NULL;
+    checking_shared = check_asked("SABLE_CHECK_SHARED");
 }
 
 // Whether a plugin is loaded, whose objects are kept (plugins.c).

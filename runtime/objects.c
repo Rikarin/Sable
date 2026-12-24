@@ -1026,6 +1026,14 @@ static void report_tasks(void);
 static void report_epochs(void);
 static void forget_immortal_reach(void);
 static void trap_hook_forget(void);
+// Whether the environment asks for a check: its variable set, and neither
+// empty nor '0'. The library asks through Runtime.checksShared (io.c's
+// sable_system_number).
+static bool check_asked(const char *variable) {
+    const char *value = getenv(variable);
+    return value != NULL && *value != 0 && strcmp(value, "0") != 0;
+}
+
 // Whether objects are kept in a set: for SABLE_CHECK_LEAKS, a plugin's, or a
 // watch of the heap (leaks.c).
 static bool tracking, checking_shared;

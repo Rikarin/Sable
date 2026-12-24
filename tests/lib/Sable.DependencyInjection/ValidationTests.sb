@@ -177,3 +177,77 @@ fn optionalListedAndDefaultedDependenciesMayBeMissing() {
     let given = try! (try! services.build()).resolve(Optionally.self)
     expect(given.clock != none && given.clocks.count == 2 && given.retries == 8)
 }
+
+@injectable
+final class Room {
+    init() { }
+}
+
+@injectable
+final class Guest {
+    init(_room: Room) { }
+}
+
+@injectable
+final class ReadsLater {
+    let room: LazyService<Room>
+    let guest: () -> Guest
+    let clock: Lazy<any Clock>
+    let clocks: @Sendable () -> any Clock
+
+    init(room: LazyService<Room>, guest: @escaping () -> Guest, clock: Lazy<any Clock>, clocks: @escaping @Sendable () -> any Clock) {
+        self.room = room
+        self.guest = guest
+        self.clock = clock
+        self.clocks = clocks
+    }
+}
+
+@injectable
+final class ReadsAnywhere {
+    init(_room: Lazy<Room>) { }
+}
+
+@injectable
+final class MakesAnywhere {
+    init(_guest: @escaping @Sendable () -> Guest) { }
+}
+
+// What any thread may read holds no scope, which one task uses at a time
+// (#2989).
+@test
+fn whatAnyThreadMayAskGivesNothingScoped() {
+    var services = ServiceCollection()
+    services.addScoped(Room.self)
+    services.addTransient(Guest.self)
+    services.addSingleton((any Clock).self, FixedClock.self)
+    services.addScoped(ReadsLater.self)
+    (try! services.build()).withScope { scope in
+        let later = try! scope.resolve(ReadsLater.self)
+        expect(!later.room.isMade)
+        expect(later.room.value === (try! scope.resolve(Room.self)))
+        expect(later.room.isMade)
+        expect(later.guest() !== later.guest())
+        assertEqual(later.clock.value.now(), 12)
+        assertEqual(later.clocks().now(), 12)
+    }
+
+    services.addScoped(ReadsAnywhere.self)
+    expect(problems(services).contains("a Lazy or a '@Sendable' closure, which any thread may ask, would give a scoped service: ValidationTests.ReadsAnywhere -> ValidationTests.Room"))
+    services.remove(ReadsAnywhere.self)
+    services.addTransient(MakesAnywhere.self)
+    expect(problems(services).contains("would give a scoped service: ValidationTests.MakesAnywhere -> ValidationTests.Room"))
+}
+
+@test
+fn aLazyServiceReadAsItIsMadeTraps() {
+    expectPanic("a LazyService was read by what makes its service") {
+        final class Ring {
+            var next: LazyService<Int>? = none
+        }
+
+        let ring = Ring()
+        ring.next = LazyService({ ring.next!.value + 1 })
+        _ = ring.next!.value
+    }
+}

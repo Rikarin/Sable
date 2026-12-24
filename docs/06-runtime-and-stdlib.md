@@ -4845,9 +4845,14 @@ provider.withScope { scope in
   also registered: as itself or `as:` what it conforms to, under `key:`. A
   generic type is registered for every type it is asked for as. Nothing is
   called through reflection.
-- **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` (every
-  registration), `T?`, `@keyed(key)`, and a default value for what is not
-  registered. Anything else is an error where the parameter is (S3232).
+- **Parameters.** `T`, `LazyService<T>`, `() -> T`, `Lazy<T>`,
+  `@Sendable () -> T`, `T[]` (every registration), `T?`, `@keyed(key)`, and a
+  default value for what is not registered. Anything else is an error where
+  the parameter is (S3232). The first two that ask later ask the scope, and
+  as it are not Sendable: one task at a time uses them. A `Lazy` and a
+  `@Sendable` closure may be handed to any thread, so they hold no scope and
+  give what the provider does: that one would give something scoped is an
+  error of `@container` and of `build` (#2989).
 - **`@container`** (the same) is a Sendable struct or class. It has the
   package's `@injectable` types, the fragments it includes, and its own
   functions marked `@singleton`, `@scoped` or `@transient`. Files compiled
@@ -4865,9 +4870,9 @@ provider.withScope { scope in
 - **Checked at compile time**, each error with the way to it and where it
   starts (`OrderService → OrderRepository → Database: nothing provides
   Database`): what is missing, a scoped service in a singleton, a service that
-  needs itself with no `Lazy` or factory on the way, several registrations
-  where one is asked for, a singleton that is not Sendable, and a throwing or
-  async maker of anything but a singleton.
+  needs itself with no `Lazy`, `LazyService` or factory on the way, several
+  registrations where one is asked for, a singleton that is not Sendable, and a
+  throwing or async maker of anything but a singleton.
 - **Effects.** A singleton whose making throws or waits is made by `build`,
   after what it is made from; `build` is `async` and `throws` just as they
   are. So `resolve` does neither. Any other singleton is made the first time
@@ -4944,7 +4949,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
 | `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
-| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[]`, as above |
+| `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `LazyService<T>`, `() -> T`, `T[]`, as above |
 | `Named`, `Keyed` | `key:` |
 | `BeginLifetimeScope()` in a scope | `scope.withScope { inner in … }`; `inner.parent` is the scope |
 | `BeginLifetimeScope(b => b.Register…)` | `withScope(adding: { $0.addScoped(…) }) { scope in … }`: its own are checked with the provider's and given after them where all are asked for, the last otherwise; its singletons are its own, disposed as it ends. What the provider registered is made of the provider's registrations |

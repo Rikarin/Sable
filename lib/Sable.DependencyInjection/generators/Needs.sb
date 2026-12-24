@@ -16,8 +16,14 @@ enum NeedKind {
     // A closure that gives it.
     Factory
 
-    // A Lazy of it.
+    // A '@Sendable' one, which gives what the provider does.
+    SharedFactory
+
+    // A LazyService of it.
     Lazy
+
+    // A Lazy, which any thread may read, of what the provider gives.
+    SharedLazy
 
     // A ServiceCollection's scope itself.
     Scope
@@ -29,7 +35,8 @@ struct Need {
     let name: String
     let kind: NeedKind
 
-    // The service; for a `T?`, a `T[]`, a `() -> T` or a `Lazy<T>`, the `T`.
+    // The service; for a `T?`, a `T[]`, a `() -> T`, a `Lazy<T>` or a
+    // `LazyService<T>`, the `T`.
     let service: TypeRef
 
     // The service's key as written (a string literal with its quotes), or "".
@@ -45,7 +52,10 @@ struct Need {
     var targets: Int[] = []
 
     // Whether it is asked for after its owner has been made.
-    var isDeferred: Bool => kind == .Factory || kind == .Lazy
+    var isDeferred: Bool => kind == .Factory || kind == .Lazy || isShared
+
+    // Whether any thread may ask for it, and so only what the provider gives.
+    var isShared: Bool => kind == .SharedFactory || kind == .SharedLazy
 }
 
 // What the parameter needs, and, when no container gives it, why not.
@@ -64,12 +74,15 @@ fn need(of parameter: Parameter) -> (Need, String?) {
             why = "is \("'\(type.text)'".withArticle()), which refers into what somebody else holds, or is of a size of its own"
         }
     } else if type.kind == "function" {
-        kind = .Factory
+        kind = parameter.type.contains("@Sendable") || parameter.attribute(named: "Sendable") != none ? .SharedFactory : .Factory
         service = type.arguments.isEmpty ? type : type.arguments[type.arguments.count - 1]
         if type.arguments.count != 1 || !type.suffix.isEmpty {
             why = "is \("'\(type.text)'".withArticle()); a container gives a function that takes nothing, and neither throws nor waits"
         }
     } else if type.moduleName == "Sable.Concurrency" && type.name == "Lazy" && type.arguments.count == 1 {
+        kind = .SharedLazy
+        service = type.arguments[0]
+    } else if type.moduleName == "Sable.DependencyInjection" && type.name == "LazyService" && type.arguments.count == 1 {
         kind = .Lazy
         service = type.arguments[0]
     } else if type.moduleName == "Sable.DependencyInjection" && type.name == "ServiceScope" {
@@ -145,13 +158,18 @@ fn asked(_ need: Need, _ scope: String, _ types: inout TypeWriter) -> (String, B
             return ("\(scope).resolveAll(\(type))" + (need.type.suffix == "[]" || need.type.suffix == "[]" ? "" : " as \(types.source(need.type))"), true)
         }
         case .Factory => {
-            // One that is asked for as '@Sendable' is vouched for: a root's
-            // holds its provider weakly, and a scope's is used, as the scope
-            // is, by one task at a time.
-            return ("unsafe { \(scope).factory(\(type)) }", false)
+            return ("\(scope).factory(\(type))", false)
+        }
+        case .SharedFactory => {
+            // It holds the provider alone, weakly, which the type of what a
+            // function returns cannot say.
+            return ("unsafe { \(scope).sharedFactory(\(type)) }", false)
         }
         case .Lazy => {
             return ("\(scope).lazily(\(type))", false)
+        }
+        case .SharedLazy => {
+            return ("\(scope).sharedLazy(\(type))", false)
         }
     }
 }
@@ -178,7 +196,7 @@ fn dependencyList(_ needs: Need[], _ types: inout TypeWriter) -> String {
         }
 
         let optional = need.kind == .Optional || need.kind == .One && need.hasDefault
-        let kind = need.kind == .All ? ".All" : need.isDeferred ? ".Deferred" : optional ? ".Optional" : ".Required"
+        let kind = need.kind == .All ? ".All" : need.isShared ? ".Shared" : need.isDeferred ? ".Deferred" : optional ? ".Optional" : ".Required"
         all.append("ServiceDependency(\(types.name(need.service)).self\(keyArgument(need.key)), kind: \(kind))")
     }
 

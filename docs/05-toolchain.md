@@ -4279,6 +4279,15 @@ unit *d* it depends on (`UnitGraph`, as before):
   class a subclass names, a generic body's callees — across all of *u*'s
   dependencies, until nothing new is named.
 
+The language calls some members with no name written: `for` calls
+`makeIterator` and `next`, a set `hash(into:)`, `"\(x)"` `format`, and a
+generic function what its constraints require. They all meet a protocol's
+requirement. A protocol of the program mentions its requirements, and a
+type's print its generic members; so a member of an extension of a type
+that conforms to something, or that such a type inherits or conforms to, is
+reached by the type's name as well as its own (`ConformedTypes`, #2937),
+and by every dependent where the program does not declare the type.
+
 Names are compared as written, without modules: a name *u* writes that is
 some other declaration's too only costs a compilation that was not needed.
 A declaration added, removed or changed in *d* changes *u*'s key exactly

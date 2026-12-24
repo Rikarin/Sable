@@ -1,6 +1,7 @@
 module Sable.Web.Grpc
 
 import Sable.Concurrency
+import Sable.Net.Grpc
 import Sable.Net.Http
 import Sable.Time
 import Sable.Web
@@ -8,44 +9,172 @@ import Sable.Web
 /// A call as its method sees it: the method, the client's metadata and
 /// deadline, the header fields and trailers sent back, and the request's
 /// context (its services, its connection).
-public final class GrpcContext {
+///
+/// A method whose deadline passed, or whose client went away, may still run
+/// as its call is answered, and one of a stream runs on after its first
+/// response. So what of this is sent back is behind a lock, and taken as it
+/// is sent; what the method sets later is dropped.
+@immutable
+public final class GrpcContext: Sendable {
     /// The method called: "/helloworld.Greeter/SayHello".
     public let method: String
-
-    /// The request's context.
-    public let request: RequestContext
 
     /// How long the client gave the call (`grpc-timeout`); past it, the
     /// call ends `deadlineExceeded` and the method is cancelled.
     public let timeout: Duration?
 
-    /// The header fields sent before the first response; set before it.
-    public var responseHeaders: HttpHeaders = HttpHeaders()
+    let state: Mutex<GrpcCallState>
 
-    /// The trailer fields sent with the status.
-    public var responseTrailers: HttpHeaders = HttpHeaders()
+    init(_ request: RequestContext, _ method: String, _ timeout: Duration?, compressResponses: Bool) {
+        self.method = method
+        self.timeout = timeout
+        // The request's context is not Sendable. What has it beside the lock
+        // are the middlewares, who wait for the response: till then it is
+        // changed for the method's own.
+        state = unsafe { Mutex(GrpcCallState(request, compressResponses: compressResponses)) }
+    }
+
+    /// The request's context, a copy of the call's own: what the
+    /// application's middleware left in it is there, and what the method
+    /// sets in it no middleware sees. Response fields added to it before the
+    /// first response are sent, as `responseHeaders` are.
+    public var request: RequestContext {
+        get {
+            // The method's alone from now on: the call's end takes nothing
+            // of it but by the method's own task.
+            return unsafe {
+                state.withLock { $0.ownRequest() }
+            }
+        }
+    }
+
+    /// The header fields sent before the first response; set before it.
+    public var responseHeaders: HttpHeaders {
+        get {
+            return state.withLock { $0.headers }
+        }
+        set {
+            state.withLock { all in
+                if !all.started && !all.finished {
+                    all.headers = newValue
+                }
+            }
+        }
+    }
+
+    /// The trailer fields sent with the status, as they are when the call
+    /// ends.
+    public var responseTrailers: HttpHeaders {
+        get {
+            return state.withLock { $0.trailers }
+        }
+        set {
+            state.withLock { all in
+                if !all.finished {
+                    all.trailers = newValue
+                }
+            }
+        }
+    }
 
     /// Whether the responses sent from now on are compressed with gzip: at
     /// first what the service's options say. Only for a client that takes
     /// gzip (`grpc-accept-encoding`), and only if it was set when the first
     /// response was sent: that one's head names the encoding.
-    public var compressResponses: Bool = false
+    public var compressResponses: Bool {
+        get {
+            return state.withLock { $0.compressResponses }
+        }
+        set {
+            state.withLock { $0.compressResponses = newValue }
+        }
+    }
+
+    /// The client's metadata: the request's header fields.
+    public var metadata: HttpHeaders => state.withLock { $0.request.request.headers }
+
+    /// Whether the request message read last came compressed.
+    public var lastMessageCompressed: Bool => state.withLock { $0.receivedCompressed }
+
+    /// What ends when the client goes away.
+    public var cancellation: CancellationToken => state.withLock { $0.request.cancellation }
+
+    /// The method has ended of itself, in its own task.
+    fn methodEnded() {
+        state.withLock { all in
+            all.takeOwnFields()
+            all.isMethodOver = true
+        }
+    }
+}
+
+/// What a call's method and its answering share, behind the context's lock.
+struct GrpcCallState {
+    var started: Bool = false
+    var finished: Bool = false
+    var status: GrpcStatus? = none
+
+    /// Whether the response's head names gzip: decided by the first
+    /// message, which sends it.
+    var gzip: Bool = false
+
+    /// The frames of a call of one response, held to be sent with its
+    /// trailers once the method ends.
+    var held: U8[] = []
+
+    /// The fields sent back: the head's up to its first message, the
+    /// trailers up to the call's end.
+    var headers: HttpHeaders = HttpHeaders()
+    var trailers: HttpHeaders = HttpHeaders()
+
+    var compressResponses: Bool
 
     /// Whether the request message read last came compressed.
     var receivedCompressed: Bool = false
 
-    init(_ request: RequestContext, _ method: String, _ timeout: Duration?) {
+    /// The request's context: the middlewares', till the method asks for it
+    /// or may run on without them, and then the method's own.
+    var request: RequestContext
+    var isOwn: Bool = false
+
+    /// Whether the method has ended.
+    var isMethodOver: Bool = false
+
+    init(_ request: RequestContext, compressResponses: Bool) {
         self.request = request
-        self.method = method
-        self.timeout = timeout
+        self.compressResponses = compressResponses
     }
 
-    /// The client's metadata: the request's header fields.
-    public var metadata: HttpHeaders => request.request.headers
+    /// The context the method may use whatever becomes of the call. The
+    /// middlewares wait for the response while this is not yet their own.
+    mutating fn ownRequest() -> RequestContext {
+        if !isOwn {
+            request = request.copied()
+            isOwn = true
+        }
 
-    /// Whether the request message read last came compressed.
-    public var lastMessageCompressed: Bool => receivedCompressed
+        return request
+    }
 
-    /// What ends when the client goes away.
-    public var cancellation: CancellationToken => request.cancellation
+    /// The fields the method added to its request's context, joined to the
+    /// head if it is not sent yet: in the method's task alone.
+    mutating fn takeOwnFields() {
+        if !isOwn || started || finished {
+            return
+        }
+
+        for field in request.responseHeaders {
+            headers.add(field.name, field.value)
+        }
+    }
+
+    /// The call ended with the status: from here on nothing the method sets
+    /// is taken.
+    mutating fn finish(_ status: GrpcStatus) {
+        finished = true
+        self.status = status
+        if !isMethodOver {
+            _ = ownRequest()
+        }
+    }
 }

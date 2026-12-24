@@ -802,3 +802,158 @@ fn gRPCWebCallsAreAnsweredInTheirMode(_ mode: GrpcWebMode) async throws {
     channel.close()
     await served.stop()
 }
+
+// ---- A method that runs on once its call has ended -------------------------------
+
+/// The method given, as a service.
+struct Given: GrpcService {
+    let method: GrpcMethod
+
+    fn grpcMethods() -> GrpcMethod[] {
+        return [method]
+    }
+}
+
+/// An application of the method at "/demo.Given/Run", whose requests' client
+/// goes away as the token is cancelled, and which leaves "who" in them.
+fn application(_ method: GrpcMethod, _ gone: CancellationToken = .never) -> WebApplication {
+    let app = WebApplication()
+    app.use { (context, next) in
+        context.cancellation = gone
+        context.setItem("who", "the middleware")
+        let response = try await next.run(context)
+        expect(context.item("method's", as: Int.self) == none)
+        return response
+    }
+
+    app.mapGrpcService(Given(method: method))
+    return app
+}
+
+/// A call of it whose one request is the number 1.
+fn asked(timeout: String? = none) -> HttpServerRequest {
+    var headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+    if let timeout {
+        headers.add("grpc-timeout", timeout)
+    }
+
+    return HttpServerRequest(.post, "/demo.Given/Run", headers: headers, body: HttpBody(bytes: GrpcFrame.encode(message: number(1)), contentType: "application/grpc"))
+}
+
+/// Header fields and trailers changed over and over, till the call's task is
+/// cancelled: by then its response is being made of them. It gives its
+/// thread up between two rounds, as the deadline that cancels it needs one
+/// and there may be no more threads than calls.
+fn keepChanging(_ context: GrpcContext) async {
+    var i = 0
+    while !Task.isCancelled {
+        context.responseTrailers = HttpHeaders()
+        context.responseHeaders = HttpHeaders()
+        context.request.responseHeaders = HttpHeaders()
+        for n in 0..<10 {
+            context.responseTrailers.add("x-step-\(n)", "value number \(i)")
+            context.responseHeaders.add("x-step-\(n)", "value number \(i)")
+            context.request.responseHeaders.add("x-step-\(n)", "value number \(i)")
+        }
+
+        i += 1
+        await Task.yield()
+    }
+}
+
+/// The deadline's answer was made of the trailers while the method changed
+/// them, which freed them as they were read. The method ends only once it is
+/// cancelled, so each call ends by its deadline.
+@test(arguments: ["unary", "stream", "a stream begun"])
+fn trailersChangedPastTheDeadlineAreNotRead(_ kind: String) async throws {
+    let method: GrpcMethod = kind == "unary"
+        ? .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+            await keepChanging(context)
+            return request
+        })
+        : .serverStreaming("/demo.Given/Run", { (request: Demo.Number, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            if kind == "a stream begun" {
+                try await responses.send(request)
+            }
+
+            await keepChanging(context)
+        })
+
+    let app = application(method)
+    let callers = (0..<4).map { _ in
+        Task.detached {
+            var ended = 0
+            for _ in 0..<100 {
+                let response = await app.handle(asked(timeout: "200u"))
+                _ = try? await response.body.bytes()
+                let status = response.headers["grpc-status"] ?? response.body.trailers["grpc-status"]
+                ended += status == "4" ? 1 : 0
+            }
+
+            return ended
+        }
+    }
+
+    for caller in callers {
+        expect(await caller.value == 100)
+    }
+}
+
+/// What a method that takes no notice of its cancelling sets once its call
+/// has ended goes nowhere; what it set before is sent.
+@test
+fn whatAMethodSetsOnceItsCallEndedIsDropped() async throws {
+    let gone = CancellationTokenSource()
+    let reached = Oneshot<Bool>()
+    let answered = Oneshot<Bool>()
+    let after = Oneshot<String>()
+    let method = GrpcMethod.unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+        context.responseHeaders.add("x-head", "before")
+        context.responseTrailers.add("x-trailer", "before")
+        reached.send(true)
+        // On a task of its own, which nothing cancels.
+        _ = await Task.detached { await answered.receive() }.value
+        context.responseHeaders.add("x-head", "after")
+        context.responseTrailers.add("x-trailer", "after")
+        context.request.responseHeaders.add("x-late", "after")
+        context.request.setItem("method's", 1)
+        after.send("\(context.responseHeaders["x-head"]!) \(context.responseTrailers["x-trailer"]!) \(context.responseTrailers.count) \(context.metadata["content-type"]!) \(context.request.item("who", as: String.self)!)")
+        return request
+    })
+
+    let app = application(method, gone.token)
+    let call = Task.detached { (await app.handle(asked())).headers }
+    _ = await reached.receive()
+    gone.cancel()
+    let headers = await call.value
+    answered.send(true)
+    expect(await after.receive() == "before before 1 application/grpc the middleware")
+    expect(headers["grpc-status"] == "1" && headers["x-late"] == none)
+    expect(headers["x-head"] == "before" && headers["x-trailer"] == "before")
+}
+
+/// The request's context a method is given is a copy: what the middleware
+/// left is there, its response fields are sent, and what it leaves is its own.
+@test(arguments: [false, true])
+fn aMethodsRequestContextIsItsOwn(_ streams: Bool) async throws {
+    let method: GrpcMethod = streams
+        ? .serverStreaming("/demo.Given/Run", { (request: Demo.Number, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+            context.request.responseHeaders.add("x-who", context.request.item("who", as: String.self) ?? "")
+            context.request.setItem("method's", 1)
+            try await responses.send(request)
+            // Too late for the head.
+            context.responseHeaders.add("x-late", "1")
+            context.responseTrailers.add("x-own", "\(context.request.item("method's", as: Int.self) ?? 0)")
+        })
+        : .unary("/demo.Given/Run", { (request: Demo.Number, context: GrpcContext) throws in
+            context.request.responseHeaders.add("x-who", context.request.item("who", as: String.self) ?? "")
+            context.request.setItem("method's", 1)
+            context.responseTrailers.add("x-own", "\(context.request.item("method's", as: Int.self) ?? 0)")
+            return request
+        })
+
+    let response = await application(method).handle(asked())
+    expect(response.headers["x-who"] == "the middleware" && response.headers["x-late"] == none)
+    _ = try await response.body.bytes()
+    expect(response.body.trailers["grpc-status"] == "0" && response.body.trailers["x-own"] == "1")
+}

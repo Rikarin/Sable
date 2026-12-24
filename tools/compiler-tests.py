@@ -2152,7 +2152,7 @@ class LspSession:
                 status = self.process.wait()
             if self.edited is not None:
                 shutil.rmtree(self.edited, ignore_errors=True)
-        if problems and self.log:
+        if (problems or status) and self.log:
             problems.append("the server logged:\n" + "\n".join(self.log[-30:]))
         return "".join(line + "\n" for line in out), problems, status
 

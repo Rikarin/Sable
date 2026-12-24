@@ -921,9 +921,13 @@ static void coverage_write(void);
 // says how many: tests run every program this way. With SABLE_STATS set, it
 // says what ARC did. Run as the program exits (platform.h).
 SABLE_AT_EXIT(sable_report) {
-    run_global_deinits();
-    while (exit_hook_count > 0) {
-        exit_hooks[--exit_hook_count].hook();
+    // Not as 'Process.exit' ends it: no deinit runs then, and the threads that
+    // are running still, which a return of main waits for, use the globals.
+    if (!__atomic_load_n(&process_exiting, __ATOMIC_ACQUIRE)) {
+        run_global_deinits();
+        while (exit_hook_count > 0) {
+            exit_hooks[--exit_hook_count].hook();
+        }
     }
 
     // After the globals' deinits, which run measured code too (#776).

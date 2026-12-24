@@ -691,6 +691,9 @@ extension Sequence {                     // for every sequence, each its own
   any other does. The body runs a step at a time, as `next()` asks for each
   element; each `makeIterator()` starts it afresh. An `inout` or `out`
   parameter is an error (S3483) — the call has returned before the body runs.
+  So is a parameter of a `@noncopy` type, or a method of such a type (S3058):
+  each iterator has a copy of what the generator was given. Give it what it
+  reads of the value.
 - **Throwing.** A generator declared `throws(E)` (bare `throws`: `any
   Error`) gives a sequence whose `Failure` is E: an error its body throws
   comes out of `next()`, so going through it is `for try`. Its call only

@@ -36,10 +36,19 @@ final class GrpcServerStream {
     }
 
     fn receive() async throws(GrpcStatus) -> U8[]? {
+        let call = context
+        if let status = call.beginRead() {
+            throw status
+        }
+
+        defer {
+            call.endRead()
+        }
+
         let message = try await frames.next()
         if message != none {
             let compressed = frames.lastMessageCompressed
-            context.state.withLock { $0.receivedCompressed = compressed }
+            call.state.withLock { $0.receivedCompressed = compressed }
         }
 
         return message
@@ -56,7 +65,8 @@ final class GrpcServerStream {
     fn begin() throws(GrpcStatus) -> Bool {
         let accepts = acceptsGzip
         let runsOn = writer != none
-        let (first, compressed) = try context.state.withLock { (all: inout GrpcCallState) throws(GrpcStatus) in
+        let call = context
+        let (first, compressed) = try call.state.withLock { (all: inout GrpcCallState) throws(GrpcStatus) in
             if all.finished {
                 throw all.status ?? GrpcStatus(.cancelled, "the call has ended")
             }
@@ -64,10 +74,6 @@ final class GrpcServerStream {
             let first = !all.started
             if first {
                 all.takeOwnFields()
-                if runsOn {
-                    _ = all.ownRequest()
-                }
-
                 all.started = true
                 all.gzip = accepts && all.compressResponses
             }
@@ -76,6 +82,10 @@ final class GrpcServerStream {
         }
 
         if first {
+            if runsOn {
+                call.ownRequest()
+            }
+
             ready.send(true)
         }
 
@@ -113,6 +123,7 @@ final class GrpcServerStream {
             return (all.started, all.trailers)
         }
 
+        await context.takeBack()
         if !started {
             ready.send(false)
             return
@@ -149,8 +160,9 @@ final class GrpcServerStream {
 
     /// The call of one response ended with the status: the frames it
     /// sent, none if it sent none.
-    fn end(_ status: GrpcStatus) -> U8[]? {
-        return context.state.withLock { (all: inout GrpcCallState) in
+    fn end(_ status: GrpcStatus) async -> U8[]? {
+        let call = context
+        let frames = call.state.withLock { (all: inout GrpcCallState) -> U8[]? in
             all.finish(status)
             if !all.started {
                 return none
@@ -160,5 +172,8 @@ final class GrpcServerStream {
             Memory.swap(&frames, &all.held)
             return frames
         }
+
+        await call.takeBack()
+        return frames
     }
 }

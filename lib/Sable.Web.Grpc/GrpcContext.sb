@@ -1,10 +1,12 @@
 module Sable.Web.Grpc
 
 import Sable.Concurrency
+import Sable.IO
 import Sable.Net.Grpc
 import Sable.Net.Http
 import Sable.Time
 import Sable.Web
+import Sable.Web.Server
 
 /// A call as its method sees it: the method, the client's metadata and
 /// deadline, the header fields and trailers sent back, and the request's
@@ -13,7 +15,9 @@ import Sable.Web
 /// A method whose deadline passed, or whose client went away, may still run
 /// as its call is answered, and one of a stream runs on after its first
 /// response. So what of this is sent back is behind a lock, and taken as it
-/// is sent; what the method sets later is dropped.
+/// is sent; what the method sets later is dropped. The request's body is the
+/// method's to read until the call ends, and the server's from then on: a
+/// read under way is waited for, and one begun later throws.
 @immutable
 public final class GrpcContext: Sendable {
     /// The method called: "/helloworld.Greeter/SayHello".
@@ -37,13 +41,16 @@ public final class GrpcContext: Sendable {
     /// The request's context, a copy of the call's own: what the
     /// application's middleware left in it is there, and what the method
     /// sets in it no middleware sees. Response fields added to it before the
-    /// first response are sent, as `responseHeaders` are.
+    /// first response are sent, as `responseHeaders` are. Its `request` is a
+    /// copy too: the limit and the rates the method sets in it are the
+    /// server's to keep to, the response's until the first response and the
+    /// body's until the call ends.
     public var request: RequestContext {
         get {
             // The method's alone from now on: the call's end takes nothing
             // of it but by the method's own task.
             return unsafe {
-                state.withLock { $0.ownRequest() }
+                state.withLock { $0.ownRequest(of: self) }
             }
         }
     }
@@ -99,6 +106,73 @@ public final class GrpcContext: Sendable {
     /// What ends when the client goes away.
     public var cancellation: CancellationToken => state.withLock { $0.request.cancellation }
 
+    /// A read of the request's body begun by the method: none, or the status
+    /// of the call that has ended, whose body is no more the method's.
+    fn beginRead() -> GrpcStatus? {
+        return state.withLock { (all: inout GrpcCallState) in
+            if all.finished {
+                return GrpcStatus(.cancelled, "the call has ended")
+            }
+
+            if let original = all.original {
+                original.maxBodySize = all.request.request.maxBodySize
+                original.minBodyDataRate = all.request.request.minBodyDataRate
+            }
+
+            all.isReading = true
+            return none
+        }
+    }
+
+    /// The method's read is over.
+    fn endRead() {
+        let waiter = state.withLock { (all: inout GrpcCallState) in
+            if let original = all.original {
+                all.request.request.takeFindings(of: original)
+            }
+
+            all.isReading = false
+            let waiting = all.readOver
+            all.readOver = none
+            return waiting
+        }
+
+        waiter?.send(true)
+    }
+
+    /// The method may run on without the middlewares: the request's context
+    /// is its own from here on.
+    fn ownRequest() {
+        state.withLock { all in _ = all.ownRequest(of: self) }
+    }
+
+    /// The request taken back for the middlewares and the server, its call
+    /// ended: a method that still runs has one of its own, and its read
+    /// under way, which its cancelling ends, is waited for.
+    fn takeBack() async {
+        if state.withLock({ $0.isMethodOver && !$0.isReading }) {
+            return
+        }
+
+        let waiter = state.withLock { (all: inout GrpcCallState) -> Oneshot<Bool>? in
+            if !all.isMethodOver {
+                _ = all.ownRequest(of: self)
+            }
+
+            if !all.isReading {
+                return none
+            }
+
+            let made = Oneshot<Bool>()
+            all.readOver = made
+            return made
+        }
+
+        if let over = waiter {
+            _ = await over.receive()
+        }
+    }
+
     /// The method has ended of itself, in its own task.
     fn methodEnded() {
         state.withLock { all in
@@ -137,6 +211,15 @@ struct GrpcCallState {
     var request: RequestContext
     var isOwn: Bool = false
 
+    /// The request the method's is a copy of, once it has its own: the
+    /// middlewares' and the server's.
+    var original: HttpServerRequest? = none
+
+    /// Whether the method reads the request's body, and what waits for it
+    /// to have read, as the call has ended.
+    var isReading: Bool = false
+    var readOver: Oneshot<Bool>? = none
+
     /// Whether the method has ended.
     var isMethodOver: Bool = false
 
@@ -147,9 +230,12 @@ struct GrpcCallState {
 
     /// The context the method may use whatever becomes of the call. The
     /// middlewares wait for the response while this is not yet their own.
-    mutating fn ownRequest() -> RequestContext {
+    mutating fn ownRequest(of call: GrpcContext) -> RequestContext {
         if !isOwn {
-            request = request.copied()
+            let shared = request.request
+            original = shared
+            let body = HttpBody(stream: GrpcMethodBody(shared.body, call), contentType: shared.body.contentType)
+            request = request.copied(shared.copied(body: body))
             isOwn = true
         }
 
@@ -163,6 +249,7 @@ struct GrpcCallState {
             return
         }
 
+        original?.minResponseDataRate = request.request.minResponseDataRate
         for field in request.responseHeaders {
             headers.add(field.name, field.value)
         }
@@ -173,8 +260,44 @@ struct GrpcCallState {
     mutating fn finish(_ status: GrpcStatus) {
         finished = true
         self.status = status
-        if !isMethodOver {
-            _ = ownRequest()
+    }
+}
+
+/// The request's body as the method's own request has it: the same bytes, for
+/// as long as the call goes on. A read once it has ended is `Disconnected`.
+final class GrpcMethodBody: AsyncReader {
+    let source: HttpBody
+
+    /// The method's call, which has this in its state, so not held: the
+    /// method holds it for as long as it runs.
+    weak var call: GrpcContext?
+
+    init(_ source: HttpBody, _ call: GrpcContext) {
+        self.source = source
+        self.call = call
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        guard let context = call, context.beginRead() == none else {
+            throw .Disconnected
         }
+
+        defer {
+            context.endRead()
+        }
+
+        return try await source.read(upTo: count)
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        guard let context = call, context.beginRead() == none else {
+            throw .Disconnected
+        }
+
+        defer {
+            context.endRead()
+        }
+
+        return try await source.read(into: &bytes)
     }
 }

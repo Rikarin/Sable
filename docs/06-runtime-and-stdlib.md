@@ -5705,9 +5705,14 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   response, a stream's reads `GrpcRequests` and writes to a
   `GrpcResponseWriter`. A `GrpcStatus` thrown is the call's status (any
   other error is `unknown`); the deadline the client sends, or the client
-  going away, cancels the method's task. The response's head is sent with
-  the first message, or with the status alone if there is none
-  (trailers-only). A request body of a stream has no minimum data rate
+  going away, cancels the method's task. A method that runs on after that
+  can still use its `GrpcContext`, which is its own: its `request`, the
+  route and rates in it, the metadata and the services are there, but what
+  it sets goes nowhere, a message it sends throws the call's status, and a
+  read of the request's body throws. The call is answered once a read under
+  way has seen its cancelling, not once the method ends. The response's
+  head is sent with the first message, or with the status alone if there is
+  none (trailers-only). A request body of a stream has no minimum data rate
   (`HttpServerRequest.minBodyDataRate`). The client is Sable.Net.Grpc's,
   and the generated `<Service>Client` calls it. A call whose content type
   is `application/grpc-web` or `-web-text` is answered as gRPC-Web, its

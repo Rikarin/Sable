@@ -278,6 +278,21 @@ fn aDeadlineEndsTheCallAtBothEnds() async throws {
     await served.stop()
 }
 
+/// The method waits for a message that never comes, and only the server
+/// knows of the deadline: the read it waits in ends with the call.
+@test(timeout: .seconds(60))
+fn aDeadlineEndsAReadOfTheClientsStream() async throws {
+    let served = await serve()
+    let channel = channel(served)
+    var options = GrpcCallOptions()
+    options.metadata.add("grpc-timeout", "20m")
+    let call = try await Demo.CalculatorClient(channel).running(options: options)
+    let thrown = await expectThrows(GrpcStatus.self) { _ = try await call.receive() }
+    expect(thrown?.code == .deadlineExceeded)
+    channel.close()
+    await served.stop()
+}
+
 @test
 fn aTimeoutPastADurationIsAnswered() async throws {
     let served = await serve()
@@ -956,4 +971,109 @@ fn aMethodsRequestContextIsItsOwn(_ streams: Bool) async throws {
     expect(response.headers["x-who"] == "the middleware" && response.headers["x-late"] == none)
     _ = try await response.body.bytes()
     expect(response.body.trailers["grpc-status"] == "0" && response.body.trailers["x-own"] == "1")
+}
+
+/// What a request's body gives a read, once the test lets it: it says when
+/// one is waited for, and whether two were at once.
+@immutable
+final class SlowBody: AsyncReader {
+    let reading: Oneshot<Bool> = Oneshot()
+    let cancelled: Oneshot<Bool> = Oneshot()
+    let letGo: Oneshot<Bool> = Oneshot()
+    let underWay: Atomic<Int> = Atomic(0)
+    let reads: Atomic<Int> = Atomic(0)
+
+    init() { }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[] {
+        reads.add(1)
+        underWay.add(1)
+        reading.send(true)
+        // Until the call's end cancels it, and then until the test says.
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+
+        cancelled.send(true)
+        _ = await Task.detached { await self.letGo.receive() }.value
+        underWay.add(-1)
+        throw .Cancelled
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        return (try await read(upTo: bytes.count)).count
+    }
+}
+
+/// The body is one reader's at a time: the call that has ended is answered
+/// once the method's read is over, and the method reads no more.
+@test
+fn aBodyIsNotReadByAMethodWhoseCallHasEnded() async throws {
+    let gone = CancellationTokenSource()
+    let answered = Oneshot<Bool>()
+    let after = Oneshot<String>()
+    let method = GrpcMethod.duplex("/demo.Given/Run", { (requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+        let request = context.request.request
+        var asked = requests
+        var seen = ""
+        do {
+            _ = try await asked.next()
+        } catch {
+            seen = "ended"
+        }
+
+        _ = await Task.detached { await answered.receive() }.value
+        let more = (try? await asked.next()) == none
+        let bytes = (try? await request.body.read(upTo: 1)) == none
+        request.route = "/the/method's"
+        request.minBodyDataRate = 1
+        request.minResponseDataRate = 2
+        request.maxBodySize = 3
+        after.send("\(seen) \(more) \(bytes) \(request.route ?? "")")
+    })
+
+    let body = SlowBody()
+    let app = application(method, gone.token)
+    let ended = Oneshot<String>()
+    let call = Task.detached {
+        let request = HttpServerRequest(.post, "/demo.Given/Run", headers: HttpHeaders([HttpField("content-type", "application/grpc")]), body: HttpBody(stream: body))
+        let response = await app.handle(request)
+        // The server's again: nothing reads its body, now or later.
+        let reads = "\(body.underWay.load())"
+        answered.send(true)
+        let method = await after.receive() ?? ""
+        ended.send("\(reads) \(body.reads.load()) \(request.route ?? "none") \(request.minBodyDataRate ?? 0) \(request.minResponseDataRate ?? 0) \(request.maxBodySize ?? 0) \(response.headers["grpc-status"] ?? "")|\(method)")
+    }
+
+    _ = await body.reading.receive()
+    gone.cancel()
+    _ = await body.cancelled.receive()
+    // The call is not answered while the read goes on, however long the test
+    // lets everything else run.
+    for _ in 0..<200 {
+        await Task.yield()
+    }
+
+    body.letGo.send(true)
+    expect(await ended.receive() == "0 1 /demo.Given/Run 0 0 0 1|ended true true /the/method's")
+    await call.value
+}
+
+/// What a method sets of its request while its call goes on is kept to, and
+/// its request reads the body the messages come from.
+@test
+fn aMethodsRequestIsTheServersWhileItsCallGoesOn() async throws {
+    let method = GrpcMethod.duplex("/demo.Given/Run", { (requests: GrpcRequests<Demo.Number>, responses: GrpcResponseWriter<Demo.Number>, context: GrpcContext) throws in
+        context.request.request.minResponseDataRate = 7
+        context.request.request.maxBodySize = 9
+        context.request.request.route = "/the/method's"
+        let frame = try await context.request.request.body.bytes()
+        try await responses.send(number(frame.count))
+    })
+
+    let request = asked()
+    let response = await application(method).handle(request)
+    let frames = try await response.body.bytes()
+    expect(frames == GrpcFrame.encode(message: number(GrpcFrame.encode(message: number(1)).count)))
+    expect(request.minResponseDataRate == 7 && request.maxBodySize == 9 && request.route != "/the/method's")
 }

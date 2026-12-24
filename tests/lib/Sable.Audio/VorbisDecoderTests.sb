@@ -124,9 +124,12 @@ struct Setup {
     var floorType = 1
     var floor0Order = 4
     var floor0Amplitude = 40
+    var floor0Bits = 6
     var floor0Offset = 100
     var floor0Map = 64
-    var floor0Entries: Int[] = [4, 2]
+
+    // (which make no curve that is infinite anywhere).
+    var floor0Entries: Int[] = [3, 3]
 
     // A submap a channel; and what a mapping must not have.
     var submaps = false
@@ -134,6 +137,9 @@ struct Setup {
     var couplingSame = false
     var mappingReserved = 0
     var submapFloor = 0
+
+    // How many partitions' classes a word of the classes' book says.
+    var classDimensions = 1
 }
 
 // Book 2: thirteen entries of one value, codewords of 1 to 12 bits.
@@ -183,7 +189,7 @@ fn setupHeader(_ setup: Setup) -> U8[] {
     // Three books: 0 the classes' (one entry), 1 the lattice, 2 the long.
     bits.write(2, 8)
     bits.write(0x564342, 24)
-    bits.write(1, 16)
+    bits.write(setup.classDimensions, 16)
     bits.write(1, 24)
     bits.write(0, 1)
     bits.write(0, 1)
@@ -236,7 +242,7 @@ fn setupHeader(_ setup: Setup) -> U8[] {
         bits.write(setup.floor0Order, 8)
         bits.write(44100, 16)
         bits.write(setup.floor0Map, 16)
-        bits.write(6, 6)
+        bits.write(setup.floor0Bits, 6)
         bits.write(setup.floor0Offset, 8)
         bits.write(0, 4)
         bits.write(1, 8)
@@ -344,7 +350,7 @@ fn audioPacket(_ setup: Setup, _ block: Block) -> U8[] {
 
     for c in 0..<setup.channels {
         if setup.floorType == 0 {
-            bits.write(block.floors[c] != none ? setup.floor0Amplitude : 0, 6)
+            bits.write(block.floors[c] != none ? setup.floor0Amplitude : 0, setup.floor0Bits)
             if block.floors[c] != none {
                 bits.write(0, 1)
                 for e in setup.floor0Entries {
@@ -431,9 +437,11 @@ fn residuePart(_ setup: Setup, _ block: Block, _ group: Int[], _ decoded: Bool[]
     let end = setup.end.min(other: size)
     let partitions = (end - begin) / setup.partitionSize
     for p in 0..<partitions {
-        for _ in vectors {
-            // The class, of a book of one entry: a bit.
-            bits.write(0, 1)
+        if p % setup.classDimensions == 0 {
+            for _ in vectors {
+                // The classes, of a book of one entry: a bit.
+                bits.write(0, 1)
+            }
         }
 
         for v in vectors {
@@ -597,6 +605,7 @@ fn floor0Curve(_ setup: Setup, _ n: Int) -> F64[] {
         last = b
     }
 
+    let most = F64.pow(2, F64(setup.floor0Bits)) - 1
     let order = setup.floor0Order
     let mapSize = setup.floor0Map
     var values = F64[](repeating: 0, count: n)
@@ -626,7 +635,7 @@ fn floor0Curve(_ setup: Setup, _ n: Int) -> F64[] {
             q *= (1 + cosine) / 2
         }
 
-        values[i] = .exp(0.11512925 * (F64(setup.floor0Amplitude) * F64(setup.floor0Offset) / (63 * (p + q).squareRoot()) - F64(setup.floor0Offset)))
+        values[i] = .exp(0.11512925 * (F64(setup.floor0Amplitude) * F64(setup.floor0Offset) / (most * (p + q).squareRoot()) - F64(setup.floor0Offset)))
     }
 
     return values
@@ -809,7 +818,8 @@ fn close(_ got: F32[], _ want: F64[]) -> Bool {
     }
 
     for i in 0..<got.count {
-        if (F64(got[i]) - want[i]).abs() > 0.0005 * (1 + want[i].abs()) {
+        // Not so of a NaN, either.
+        if !((F64(got[i]) - want[i]).abs() <= 0.0005 * (1 + want[i].abs())) {
             return false
         }
     }
@@ -1261,4 +1271,41 @@ fn filesWithoutTheirHeadersAreRefused() {
     let headerOnly = oggPage([identification(setup)], type: 6, granule: 0, serial: 1, sequence: 0)
     expectThrows(AudioError.Truncated) { _ = try OggVorbisFile(parsing: headerOnly) }
     expectThrows(AudioError.Corrupt("no Ogg page where one should start")) { _ = try OggVorbisFile(parsing: U8[](repeating: 1, count: 30)) }
+}
+
+// ---- Numbers as large as a header may have them -----------------------------------
+
+@test(arguments: [1, 31, 32, 33, 62, 63])
+fn floorZerosAmplitudeIsOfAnyNumberOfBits(_ width: Int) throws(AudioError) {
+    var setup = smallSetup()
+    setup.floorType = 0
+    setup.floor0Bits = width
+    // A curve not far below 1, so that another amplitude's is not close.
+    setup.floor0Offset = 10
+    // The most there is, and one whose bits past the first 32 matter.
+    for amplitude in [Int.max >> (63 - width), (Int.max >> (63 - width)) / 3 * 2 + 1] {
+        setup.floor0Amplitude = amplitude
+        let all = fourShort(setup, floors: [(0, 0), none])
+        let got = try decoded(setup, all)
+        expect(got.contains { $0 != 0 })
+        expect(close(got, expected(setup, all)), "\(amplitude) of \(width) bits")
+    }
+}
+
+@test
+fn aFloorZeroOfNoAmplitudeIsUnused() throws(AudioError) {
+    var setup = smallSetup()
+    setup.floorType = 0
+    setup.floor0Bits = 0
+    let all = fourShort(setup, floors: [(0, 0)])
+    expect(!(try decoded(setup, all)).contains { $0 != 0 })
+}
+
+@test(arguments: [(0, 3), (1, 65535), (2, 65535)])
+fn aWordMaySayTheClassesOfMorePartitionsThanThereAre(_ type: Int, _ dimensions: Int) throws(AudioError) {
+    var setup = smallSetup()
+    setup.residueType = type
+    setup.classDimensions = dimensions
+    let all = fourShort(setup, floors: [])
+    expect(close(try decoded(setup, all), expected(setup, all)))
 }

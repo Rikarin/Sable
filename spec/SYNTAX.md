@@ -409,7 +409,12 @@ written, so the names it uses are the declaration's; its generic parameters
 are what that call gives them. `fn count<E>(_ q: Deque<E> = Deque<E>())`
 called as `count()` on F64s makes a `Deque<F64>`, as does a stored field's
 initial value, `var q: Deque<E> = Deque<E>()`, left off an `S<F64>`'s
-memberwise initialiser.
+memberwise initialiser. It is worked out by the caller, before the member has
+its `self`, so a member's, an initialiser's and a subscript's name neither
+`self` nor an instance member, in a closure in it either (S3019); a type's
+static members and the module's names they do. One that depends on the instance
+is an optional parameter the body fills in, or an overload without it. A local
+function's default may name the `self` around the function.
 
 ### Ownership modifiers
 

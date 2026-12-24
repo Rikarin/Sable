@@ -55,7 +55,7 @@
 // waits no longer than until the earliest.
 //
 // Actors. Each actor has a serial executor in two words after its fields
-// (SilGen.Actors.cs), whose address names the actor here: an inbox, which a task that finds the actor busy
+// (compiler/src/SIL/SilGenActors.sb), whose address names the actor here: an inbox, which a task that finds the actor busy
 // pushes itself onto without a lock, with a bit for 'held'; and a queue,
 // which only the task holding the actor touches. A call into an actor from
 // outside it hops (sable_actor_hop): the task takes the actor if no one

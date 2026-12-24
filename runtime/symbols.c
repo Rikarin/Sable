@@ -4,7 +4,7 @@
 // Part of sable_runtime.c, which includes every part in order (see there).
 //
 // The compiler shortens a symbol by substitutions, as Swift's mangling does
-// (src/Sable.CodeGen/SymbolNames.cs, docs/05 §5.4 "Symbols"): a chain of
+// (compiler/src/CodeGen/SymbolNames.sb, docs/05 §5.4 "Symbols"): a chain of
 // dotted names is written part by part, where a run of parts may be '~' and
 // a letter for a module of the standard library or a word names are full of
 // (the tables below, which a test holds to the compiler's), or '~', a number

@@ -4,7 +4,7 @@
 // ---- Coverage --------------------------------------------------------------
 
 // A program built for coverage starts each block of the measured code with
-// a call here, with the block's counter (the compiler's Coverage.cs). The
+// a call here, with the block's counter (compiler/src/SIL/Coverage.sb). The
 // counts go to the file SABLE_COVERAGE names when the program ends —
 // normally (sable_report, after the globals' deinits, which run measured
 // code too) or by a trap, since a test that traps ran code too — one line

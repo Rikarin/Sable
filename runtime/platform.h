@@ -417,8 +417,8 @@ static void reactor_arm(PlatformSocket socket, void *key, int events);
 // IO_FAILED, net_last_failure saying why.
 enum { IO_WOULD_BLOCK = -1, IO_FAILED = -2 };
 
-// How a call failed, as IoError tells failures apart (Sable.Net's
-// SocketError.sb has the same numbers), and the system's own code.
+// How a call failed, as IoError tells failures apart
+// (lib/Sable.IO/OsCalls.sb has the same numbers), and the system's own code.
 enum {
     NET_ERROR_OTHER = 0,
     NET_ERROR_DISCONNECTED = 1,

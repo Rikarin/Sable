@@ -8,8 +8,8 @@
 // trust.c, whose TrustBlock and trust_append it uses.
 //
 // What crosses is integers: addresses and lengths of UTF-8 names and of
-// bytes, so that the library calls these by name (@extern) until the
-// release that builds compiler/ has table entries for them (#751).
+// bytes, so that the library calls these by name, as '@builtin's that need
+// no entry in the compiler's table.
 
 // What the secrets' functions give where they do not give a length.
 #define KEYSTORE_UNSUPPORTED (-1)

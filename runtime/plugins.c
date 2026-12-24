@@ -368,7 +368,7 @@ int64_t sable_plugin_unload(int64_t image) {
 }
 
 // A runtime variable each thread has its own of, for the plugin code on this
-// thread that reads it (LlvmEmitter.Plugins.cs): where this thread's is.
+// thread that reads it (compiler/src/CodeGen/LlvmEmitterPlugins.sb): where this thread's is.
 void *sable_plugin_thread_local(const char *name) {
     if (strcmp(name, "sable_trap_site") == 0) {
         return (void *)&sable_trap_site;
@@ -381,8 +381,8 @@ void *sable_plugin_thread_local(const char *name) {
 
 // ---- Hot reload (#324) ---------------------------------------------------------
 
-// A program built for hot reload ('sable build --hot', LlvmEmitter.Hot.cs)
-// calls each function of its own units through a slot, and each such unit
+// A program built for hot reload ('sable build --hot',
+// compiler/src/CodeGen/LlvmEmitterHot.sb) calls each function of its own units through a slot, and each such unit
 // registers, as it starts, a table of its slots, of the globals, and of the
 // functions of other units it calls, by name, with its manifest. A patch is
 // the unit compiled again, as a plugin is but bound to the program: what it

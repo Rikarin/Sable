@@ -771,7 +771,10 @@ Consequences, all of them inherited from Goose:
   order.lines` walks; `order.lines[3]` is a compile error unless `Line` is
   fixed-size. Build a side index of references if you need random access.
 - **In-place construction.** Values are built at their final destination;
-  there is no "construct then copy".
+  there is no "construct then copy". A call makes one as braces do:
+  `Order(id: 1, lines: [])` builds the same bytes as
+  `Order { id: 1, lines: [] }`, with the defaults of the fields not given. An
+  `init` of its own starts with every field empty and sets them in place.
 - **Position independence.** No absolute pointers means the block can be
   `memcpy`'d, written to disk, or sent over a socket as-is. For the same
   reason it is never `@noncopy`, nor holds a `@noncopy` value (S3058): its

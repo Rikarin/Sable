@@ -554,6 +554,24 @@ int64_t sable_time_wall_clock(void) {
     return (ticks - 116444736000000000LL) * 100;
 }
 
+// So many nanoseconds in the milliseconds the system waits in, rounded up,
+// for a caller that looks at the clock after: a day at most, as a wait is of
+// 32 bits and the greatest number is for ever.
+static DWORD wait_milliseconds(int64_t nanoseconds) {
+    if (nanoseconds <= 0) {
+        return 0;
+    }
+
+    const int64_t day = 86400000;
+    int64_t milliseconds = nanoseconds / 1000000 + (nanoseconds % 1000000 != 0);
+    return (DWORD)(milliseconds < day ? milliseconds : day);
+}
+
+// The same, for the tests.
+int64_t sable_time_wait_for_tests(int64_t nanoseconds) {
+    return wait_milliseconds(nanoseconds);
+}
+
 // At least as long as asked: Sleep counts in milliseconds and may wake a
 // little early, so it sleeps again until the clock says the time is up.
 void sable_time_sleep(int64_t nanoseconds) {
@@ -561,9 +579,10 @@ void sable_time_sleep(int64_t nanoseconds) {
         return;
     }
 
-    int64_t until = sable_time_monotonic() + nanoseconds;
+    int64_t now = sable_time_monotonic();
+    int64_t until = nanoseconds > INT64_MAX - now ? INT64_MAX : now + nanoseconds;
     for (int64_t left = nanoseconds; left > 0; left = until - sable_time_monotonic()) {
-        Sleep((DWORD)((left + 999999) / 1000000));
+        Sleep(wait_milliseconds(left));
     }
 }
 
@@ -599,8 +618,7 @@ static void condition_init(PlatformCondition *condition) {
 static void condition_wait(PlatformCondition *condition, PlatformMutex *mutex, int64_t until) {
     DWORD milliseconds = INFINITE;
     if (until >= 0) {
-        int64_t left = until - sable_time_monotonic();
-        milliseconds = left <= 0 ? 0 : (DWORD)((left + 999999) / 1000000);
+        milliseconds = wait_milliseconds(until - sable_time_monotonic());
     }
 
     SleepConditionVariableSRW(condition, mutex, milliseconds, 0);
@@ -885,7 +903,7 @@ static void thread_yield(void) {
 }
 
 static void word_wait(int32_t *word, int32_t expected, int64_t nanoseconds) {
-    WaitOnAddress(word, &expected, sizeof expected, nanoseconds < 0 ? INFINITE : (DWORD)((nanoseconds + 999999) / 1000000));
+    WaitOnAddress(word, &expected, sizeof expected, nanoseconds < 0 ? INFINITE : wait_milliseconds(nanoseconds));
 }
 
 static void word_wake(int32_t *word) {
@@ -1111,8 +1129,7 @@ static int reactor_wait(ReactorEvent *events, int capacity, int64_t until) {
 
     DWORD milliseconds = INFINITE;
     if (until >= 0) {
-        int64_t left = until - sable_time_monotonic();
-        milliseconds = left <= 0 ? 0 : (DWORD)((left + 999999) / 1000000);
+        milliseconds = wait_milliseconds(until - sable_time_monotonic());
     }
 
     ULONG count = 0;

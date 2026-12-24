@@ -2769,7 +2769,7 @@ are bound, checked and lowered, the rest taken from the last build
 (**Parts kept**, below); every other unit compiled again is bound,
 checked and lowered whole. What a change reached is said by a record each
 unit of the program's own (a dependency's too, not the standard
-library's) writes once it is compiled, `cache/fronts/<unit>.front`
+library's) writes once the build compiling it has succeeded, `cache/fronts/<unit>.front`
 (`DeclarationFingerprints.sb`, the one place the representation is), under
 the unit's name rather than its key, so that the next build of the unit
 finds it whatever changed. It holds:

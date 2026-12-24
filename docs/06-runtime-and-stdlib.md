@@ -4538,8 +4538,10 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   sources over duplicated handles, one to read and one to write. Messages
   are Windows' alone; a named pipe has no half-close.
 - **SharedMemory, NamedSemaphore.** `shm_open` and `sem_open` with "/name"
-  (macOS takes 31 bytes), mode 0600; on Windows `Local\name`, a paging file's
-  mapping and a semaphore. The mapping is a U8 array as MappedFile's is
+  (macOS takes 31 bytes), mode 0600; on Windows `Local\sable.shm.name`, a
+  paging file's mapping, and `Local\sable.sem.name`, a semaphore. Memory made
+  on Linux is reserved (`posix_fallocate`), so that a full /dev/shm is an error
+  of `create` and no SIGBUS of a write. The mapping is a U8 array as MappedFile's is
   (FILE_MAP_SHARED), written through `write(_:at:)`. The maker removes the
   name as it closes (POSIX); on Windows a name lives while any handle does.
   A wait polls `sem_trywait` / `WaitForSingleObject(0)`, from 50 µs to 10 ms

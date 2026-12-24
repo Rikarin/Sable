@@ -234,6 +234,29 @@ static void ipc_object_name(const char *name, char path[64]) {
     snprintf(path, 64, "/%s", name);
 }
 
+// The memory's size set, and on Linux its pages had: what makes a file of
+// /dev/shm longer reserves nothing, and a page the file system has no room for
+// (a container's has 64 MB) is a SIGBUS when it is first written.
+static bool shared_resize(int fd, int64_t size) {
+    if (ftruncate(fd, (off_t)size) != 0) {
+        return false;
+    }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    int code;
+    do {
+        code = posix_fallocate(fd, 0, (off_t)size);
+    } while (code == EINTR);
+    // A kernel, or a sandbox's, that reserves none for a file of the kind
+    // leaves it as it was before.
+    if (code != 0 && code != EOPNOTSUPP && code != ENOSYS) {
+        errno = code;
+        return false;
+    }
+#endif
+    return true;
+}
+
 static PlatformHandle shared_open(const char *name, int64_t size, bool create, int64_t *actual) {
     char path[64];
     ipc_object_name(name, path);
@@ -247,7 +270,7 @@ static PlatformHandle shared_open(const char *name, int64_t size, bool create, i
 
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     struct stat info;
-    if ((create && ftruncate(fd, (off_t)size) != 0) || fstat(fd, &info) != 0) {
+    if ((create && !shared_resize(fd, size)) || fstat(fd, &info) != 0) {
         int code = errno;
         close(fd);
         if (create) {

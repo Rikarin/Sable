@@ -810,10 +810,16 @@ static char *thread_stack_low(void) {
 static void on_fault(int signal_number, siginfo_t *info, void *context) {
     (void)context;
     char *address = info->si_addr;
+    // Sent, by kill or raise, and no fault of an instruction's.
+#if defined(__linux__)
+    bool sent = info->si_code <= 0;
+#else
+    bool sent = info->si_code == SI_USER || info->si_code == SI_QUEUE || info->si_code == 0;
+#endif
 
     // Just below the stack — a frame larger than the guard page reaches
     // further — or in its last few pages.
-    if (stack_low != NULL && address >= stack_low - FRAME_SLACK && address < stack_low + GUARD_SLACK) {
+    if (!sent && stack_low != NULL && address >= stack_low - FRAME_SLACK && address < stack_low + GUARD_SLACK) {
         // What the program printed before is its output, as before any trap.
         fflush(stdout);
         terminal_restore();
@@ -828,6 +834,10 @@ static void on_fault(int signal_number, siginfo_t *info, void *context) {
     // faulting instruction runs again.
     terminal_restore();
     signal(signal_number, SIG_DFL);
+    // One that was sent comes again as this returns, by itself.
+    if (sent) {
+        raise(signal_number);
+    }
 }
 
 // The main thread's stack for the handler, for as long as the program runs.

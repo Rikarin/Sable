@@ -4694,6 +4694,12 @@ the version — `v1.2.0`, `1.2.0`, or a member's `name-v1.2.0` —
 `~/.sable/bin`), `uninstall`, `owner` and `cache list|prune|clean|warm` (§5.4,
 "The build cache") exist.
 
+`sable vendor` copies every registry package the lock file has into `vendor/`,
+beside whatever else is there. It removes only what it wrote itself, a folder
+with a `.sable-checksum`: a package copied before that no dependency needs any
+more, naming it. A folder of the user's own where a package is to go is an
+error, and is left as it is (#2943).
+
 `sable install --path <dir>` installs the package in that directory as it is
 there (#1422), whether or not its manifest lets it be published: it is built
 where `sable build --release` builds it, in its own workspace with that

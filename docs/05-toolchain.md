@@ -1655,10 +1655,18 @@ error.
 | `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
 | `rpath` | `false` | the executable looks for shared libraries beside itself (`$ORIGIN`, `@executable_path`); a warning on Windows, which does already |
 | `exclusivity` | `"checked"` / `"unchecked"` | keeps or drops the dynamic exclusivity checks (docs/02 §2.3) |
-| `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap |
+| `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap, in the standard library's code too, but for the `Int` arithmetic its memory safety rests on (below) |
 | `arc-checks` | `true` / `false` | compiled code's retain and release trap on an object whose count is already zero — whose deinit has run — rather than count freed memory |
 | `debug-assertions` | unoptimised | `DEBUG` rather than `RELEASE` for `#if` (SYNTAX.md §21) in every package's files |
 | `leak-check` | `false` | `sable run` reports what the program leaves alive |
+
+With `overflow-checks = false` safe code is memory safe all the same. A size
+or an index that wraps would have the standard library read and write memory
+that is not its own, so in those of its files that handle memory (the ones
+with `unsafe` code) arithmetic on `Int`, and a conversion to or from it, traps
+on overflow whatever the profile says. The rest of the library, other integer
+types there, and every package's own code wrap: a package that does `unsafe`
+work on sizes it computed has to check them itself (`checkedMul`).
 
 The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
 

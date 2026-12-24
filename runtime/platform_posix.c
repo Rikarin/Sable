@@ -3020,7 +3020,8 @@ static bool socket_peer(int fd, bool user, int64_t *value) {
         return false;
     }
 
-    *value = user ? (int64_t)credentials.uid : (int64_t)credentials.pid;
+    // 0 where this process sees no such process, one of another container.
+    *value = user ? (int64_t)credentials.uid : credentials.pid > 0 ? (int64_t)credentials.pid : -1;
     return true;
 #else
     if (user) {

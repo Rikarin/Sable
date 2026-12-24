@@ -1778,6 +1778,24 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
 
 static bool socket_get_option(PlatformSocket socket, int option, int64_t *value) {
     SOCKET handle = (SOCKET)socket;
+    if (option == NET_OPTION_PEER_PROCESS) {
+        ULONG process = 0;
+        DWORD got = 0;
+        if (WSAIoctl(handle, SIO_AF_UNIX_GETPEERPID, NULL, 0, &process, sizeof process, &got, NULL, NULL) != 0) {
+            socket_fail();
+            return false;
+        }
+
+        *value = process > 0 ? (int64_t)process : -1;
+        return true;
+    }
+
+    // Windows' users have no number.
+    if (option == NET_OPTION_PEER_USER) {
+        *value = -1;
+        return true;
+    }
+
     if (option == NET_OPTION_LINGER) {
         struct linger linger = { 0 };
         int size = sizeof linger;

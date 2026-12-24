@@ -4743,7 +4743,8 @@ the query layer, `sable-db`, which no driver is part of.
   it asks the driver to stop that statement (`cancel()`) and sends its
   ROLLBACK once the statement has ended; rows being read are closed first.
   The scope throws once every resource has been told. A `DataSource` lends the
-  connection that came back enlisted again within the same transaction, so
+  connection that came back enlisted again within the same transaction, to
+  one closure at a time (another meanwhile has a second connection), so
   pooled work in one scope stays one connection and one phase, as .NET's
   pools keep a transaction's connection aside.
 - **Pooling** is `DataSource` over `AsyncPool`: at most so many

@@ -492,8 +492,9 @@ static void process_record_write(void *context, const ProcessRecord *record) {
 // bytes each, and its name, path, user and arguments, each its length (-1 for
 // none) and its bytes. How many bytes all of them take, for this thread to
 // take with sable_process_list_take before it lists again; or -1 where the
-// system lists none. (Integers alone, so that the library's '@builtin' of it
-// needs no entry in the compiler's table.)
+// system lists none. (A runtime call the compiler knows by name alone takes
+// integers, so the library's '@builtin' of it needs no entry in the compiler's
+// table.)
 int64_t sable_process_list(int64_t id) {
     free(process_listed.bytes);
     process_listed = (ProcessWriter){ 0 };

@@ -54,8 +54,8 @@
 // whichever worker looks for work first once one is due; a parked worker
 // waits no longer than until the earliest.
 //
-// Actors. Each actor has a serial executor in two words after its fields
-// (compiler/src/SIL/SilGenActors.sb), whose address names the actor here: an inbox, which a task that finds the actor busy
+// Actors. Each actor has a serial executor in three words after its fields
+// (SableExecutor, below; compiler/src/SIL/SilGenActors.sb), whose address names the actor here: an inbox, which a task that finds the actor busy
 // pushes itself onto without a lock, with a bit for 'held'; and a queue,
 // which only the task holding the actor touches. A call into an actor from
 // outside it hops (sable_actor_hop): the task takes the actor if no one
@@ -336,7 +336,12 @@ static struct {
     int32_t main_waiting;
 
     // The workers parked, the latest first, and how many; the workers
-    // looking for work (below); who waits in the reactor (POLLING_*).
+    // looking for work ('searching'); who waits in the reactor (POLLING_*).
+    // A worker searches while it spins before it parks, or once woken to
+    // look. While one does, a task queued will be found without waking
+    // another; and one that finds work, and more queued, wakes the next. So
+    // a burst of tasks wakes the workers one after another, for as long as
+    // there is work for them, rather than each task one.
     _Alignas(128) SpinLock idle_lock;
     struct Worker *idle_head;
     int32_t parked, searching, polling, watched;
@@ -943,11 +948,6 @@ static bool spin_for_main(void) {
     return __atomic_load_n(&hot.main_head, __ATOMIC_RELAXED) != NULL;
 }
 
-// Workers looking for work ('searching'): spinning before they park, or woken to look.
-// While one is, a task queued will be found without waking another; and one
-// that finds work, and more queued, wakes the next. So a burst of tasks
-// wakes the workers one after another, for as long as there is work for
-// them, rather than each task one.
 // A parked worker, taken off the idle list, or NULL. It is searching from
 // now on.
 static Worker *idle_pop(void) {
@@ -1296,8 +1296,6 @@ static void task_release(SableTask *task) {
     }
 }
 
-// Its entry is the one it had in the injection queue already, which an
-// escalation left there: no longer one beside another.
 static void active_begin(void);
 static void active_done(void);
 
@@ -1308,6 +1306,8 @@ static void inject(SableTask *task, bool counted) {
     }
 
     if (!inject_push(task)) {
+        // Its entry is the one it had in the injection queue already, which an
+        // escalation left there: no longer one beside another.
         active_done();
         task_release(task);
     }

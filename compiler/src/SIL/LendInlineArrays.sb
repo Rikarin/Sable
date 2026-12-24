@@ -92,7 +92,7 @@ public final class LendInlineArrays: SilFunctionPass {
 
                 if change {
                     view.rename("fixed_lend_mut")
-                    LendInlineArrays.uniqueWrites(view, uses)
+                    LendInlineArrays.uniqueWrites(view, used, uses)
                     i += 1
                     continue
                 }
@@ -353,8 +353,10 @@ public final class LendInlineArrays: SilFunctionPass {
     /// nothing copies it: written through its slot in place, inline, as a
     /// slice made unique is ('array_set_unique'), with no call, and its
     /// elements' address taken with no check ('array_address_unique', as an
-    /// inline array's 'rotate' takes it).
-    static fn uniqueWrites(_ view: BuiltinInst, _ uses: Uses) {
+    /// inline array's 'rotate' takes it). A write made while anything else
+    /// refers to the header — a range of the view, 'let old = self[0..<2]',
+    /// or a copy — looks at the count, and copies the run first (#2077).
+    static fn uniqueWrites(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ uses: Uses) {
         let viewUses = uses.of(view)
         guard viewUses.count == 1, let store = viewUses[0] as? StoreInst, let slot = store.address as? AllocStackInst else {
             return
@@ -370,11 +372,73 @@ public final class LendInlineArrays: SilFunctionPass {
             return
         }
 
+        let sharers = used.filter({ LendInlineArrays.sharesHeader($0) })
         for user in uses.of(slot) {
-            if let write = user as? BuiltinInst, write.name == "array_set" || write.name == "array_element_addr" || write.name == "array_address", write.operands[0] === slot {
+            if let write = user as? BuiltinInst, write.name == "array_set" || write.name == "array_element_addr" || write.name == "array_address", write.operands[0] === slot,
+                !sharers.contains(where: { LendInlineArrays.isHeld($0, at: write, uses) }) {
                 write.rename(write.name + "_unique")
             }
         }
+    }
+
+    /// Whether what an instruction gives refers to the header its operand
+    /// does, counted: a range of a slice, another view of it, or a copy.
+    static fn sharesHeader(_ instruction: SilInstruction) -> Bool {
+        if let builtin = instruction as? BuiltinInst {
+            return builtin.type is SliceType
+        }
+
+        if let load = instruction as? LoadInst {
+            return load.kind == .Copy
+        }
+
+        return instruction is CopyValueInst
+    }
+
+    /// Whether a value made may still be held where 'write' is: some path
+    /// from where it is made reaches that without letting go of the value,
+    /// or of the slot it is moved into.
+    static fn isHeld(_ made: SilInstruction, at write: SilInstruction, _ uses: Uses) -> Bool {
+        var slot: SilValue? = none
+        for user in uses.of(made) {
+            if let store = user as? StoreInst, store.value === made {
+                slot = store.address
+            }
+        }
+
+        var seen = Set<SilBlock>()
+        var pending = [(block: made.block!, start: SilEdit.indexOf(made.block!.instructions, made) + 1)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            var gone = false
+            var i = next.start
+            while i < next.block.instructions.count && !gone {
+                let instruction = next.block.instructions[i]
+                if instruction === write {
+                    return true
+                }
+
+                if let destroy = instruction as? DestroyValueInst {
+                    gone = destroy.value === made
+                } else if let destroy = instruction as? DestroyAddrInst, let held = slot {
+                    gone = destroy.address === held
+                }
+
+                i += 1
+            }
+
+            if gone {
+                continue
+            }
+
+            for successor in next.block.successors {
+                if seen.insert(successor) {
+                    pending.append((block: successor, start: 0))
+                }
+            }
+        }
+
+        return false
     }
 
     /// What keeps what a read views alive (BorrowHeld.keepers). A field's

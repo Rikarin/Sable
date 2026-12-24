@@ -2109,6 +2109,9 @@ An alternative that leaves out a name another binds, or binds it as another
 type or the other of `let` and `var`, is an error (S6010): bind the name the
 same way in each, or give the alternatives arms of their own.
 
+An array pattern has one `...` at most, wherever it stands in it: with two,
+nothing says which elements each is (S6000).
+
 ### Names in a case
 
 In a case's pattern (a `match` arm, `if case`, `guard case`, `while case`,

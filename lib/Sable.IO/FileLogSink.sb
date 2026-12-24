@@ -6,6 +6,11 @@ import Sable.Diagnostics
 /// The sink that appends each record, a line, to a file, and rolls it over
 /// once it would grow past a size: the file renamed with ".1" after it, an
 /// older ".1" to ".2", and so on, the oldest past the number kept removed.
+/// Where one of them cannot be renamed, as on Windows while another program
+/// holds it open, all stay as they are, the file is written on past its size,
+/// and the next record tries again. (".rolling" and ".dropped" after the
+/// file's name are the names two of them have in between.)
+///
 /// Into the disk's file system, or another's (`InMemoryFileSystem`, for a
 /// test). What it cannot write it counts, and the program goes on. Here,
 /// not in Sable.Diagnostics, so that what logs need not take in files.
@@ -75,8 +80,13 @@ public final class FileLogSink: LogSink {
 
             if let limit = maxBytes {
                 if state.size > 0 && state.size + line.utf8Count > limit {
-                    try roll()
-                    state.size = 0
+                    do {
+                        try roll()
+                        state.size = 0
+                    } catch {
+                        // Written on, and rolled once it can be.
+                        state.size = try openedSize()
+                    }
                 }
             }
 
@@ -106,29 +116,68 @@ public final class FileLogSink: LogSink {
     }
 
     // Renames the file and those rolled over before it one further on,
-    // the oldest kept removed.
+    // the oldest kept removed. The file goes first, to a name between: where
+    // it cannot be renamed, nothing else has been. Where another cannot, all
+    // that was done is undone.
     fn roll() throws(IoError) {
         if keep == 0 {
             try files.removeFile(path)
             return
         }
 
-        let oldest = path + ".\(keep)"
-        if files.exists(oldest) {
-            try files.removeFile(oldest)
+        let between = path + ".rolling"
+        if files.exists(between) {
+            // Left by a program that ended in here.
+            try moveOn(between)
         }
 
-        var n = keep - 1
-        while n >= 1 {
-            let from = path + ".\(n)"
-            if files.exists(from) {
-                try files.rename(from: from, to: path + ".\(n + 1)")
+        try files.rename(from: path, to: between)
+        do {
+            try moveOn(between)
+        } catch {
+            _ = try? files.rename(from: between, to: path, overwrite: false)
+            throw error
+        }
+    }
+
+    // Makes the file the first of those rolled over: each moves one on, up
+    // to the first name that is free, or, with none, the oldest is removed.
+    fn moveOn(_ file: String) throws(IoError) {
+        var free = 1
+        while free <= keep && files.exists(path + ".\(free)") {
+            free += 1
+        }
+
+        let dropped = path + ".dropped"
+        var done: (from: String, to: String)[] = []
+        do {
+            if free > keep {
+                free = keep
+                try move(path + ".\(keep)", dropped, &done)
             }
 
-            n -= 1
+            while free > 1 {
+                try move(path + ".\(free - 1)", path + ".\(free)", &done)
+                free -= 1
+            }
+
+            try move(file, path + ".1", &done)
+        } catch {
+            for (from, to) in done.reversed() {
+                _ = try? files.rename(from: to, to: from, overwrite: false)
+            }
+
+            throw error
         }
 
-        try files.rename(from: path, to: path + ".1")
+        if files.exists(dropped) {
+            _ = try? files.removeFile(dropped)
+        }
+    }
+
+    fn move(_ from: String, _ to: String, _ done: inout (from: String, to: String)[]) throws(IoError) {
+        try files.rename(from: from, to: to)
+        done.append((from: from, to: to))
     }
 }
 

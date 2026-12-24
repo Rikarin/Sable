@@ -7,6 +7,7 @@ module FileLogSinkTests
 
 import Sable.Diagnostics
 import Sable.Testing
+import Sable.Concurrency
 import Sable.IO
 import Sable.Serialize.Json
 
@@ -71,12 +72,14 @@ fn aFileThatCannotBeWrittenIsCountedAndTheProgramGoesOn() {
 }
 
 @test
-fn aRollThatFailsIsCounted() {
+fn aRecordIsWrittenWhereTheFileCannotBeRolled() {
     let files = InMemoryFileSystem(["app.log": "full\n"])
     try! files.createDirectory("app.log.1/inside", recursive: true)
     let sink = FileLogSink("app.log", files: files, maxBytes: 3, keep: 1)
     sink.write(LogRecord(level: .Info, name: "a", message: "m", fields: []))
-    expect(sink.failures == 1)
+    expect(sink.failures == 0)
+    expect(try! files.read("app.log") == "full\nINFO a: m\n")
+    expect(files.paths == ["/app.log", "/app.log.1", "/app.log.1/inside"])
 }
 
 @test
@@ -86,4 +89,139 @@ fn itWritesToTheDisk() {
     let sink = FileLogSink(path)
     Logger("disk", sinks: [sink]).warning("written")
     expect(try! File.read(path) == "WARN disk: written\n")
+}
+
+// A file system in memory that refuses to rename or remove some of its
+// files, as Windows does those another program holds open.
+@immutable
+final class HeldFiles: FileSystem {
+    let files: InMemoryFileSystem
+    let held: Mutex<String[]>
+
+    init(_ files: InMemoryFileSystem, held: String[]) {
+        self.files = files
+        self.held = Mutex(held)
+    }
+
+    fn hold(_ names: String[]) {
+        held.withLock { $0 = names }
+    }
+
+    fn check(_ path: FilePath) throws(IoError) {
+        let name = path.string ?? ""
+        if held.withLock({ $0.contains(name) }) {
+            throw .PermissionDenied(path: name)
+        }
+    }
+
+    fn readBytes(_ path: some PathLike) throws(IoError) -> U8[] {
+        return try files.readBytes(path)
+    }
+
+    fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.writeBytes(path, bytes)
+    }
+
+    fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try files.appendBytes(path, bytes)
+    }
+
+    fn metadata(_ path: some PathLike, followLinks: Bool) throws(IoError) -> FileMetadata {
+        return try files.metadata(path, followLinks: followLinks)
+    }
+
+    fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.createDirectory(path, recursive: recursive)
+    }
+
+    fn list(_ path: some PathLike) throws(IoError) -> String[] {
+        return try files.list(path)
+    }
+
+    fn removeFile(_ path: some PathLike) throws(IoError) {
+        try check(path.filePath)
+        try files.removeFile(path)
+    }
+
+    fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try files.removeDirectory(path, recursive: recursive)
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try check(source.filePath)
+        try check(target.filePath)
+        try files.rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try files.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        return try files.watch(filter)
+    }
+}
+
+// Whichever of the files is held, none is lost or moved while it is, every
+// record is written, and the first after it is let go rolls (#2951).
+@test(arguments: ["app.log", "app.log.1", "app.log.2", "app.log.3"])
+fn aRollThatCannotBeDoneMovesNothingAndIsTriedAgain(_ held: String) {
+    let memory = InMemoryFileSystem(["app.log": "zero\n", "app.log.1": "one", "app.log.2": "two", "app.log.3": "three"])
+    let files = HeldFiles(memory, held: [held])
+    let sink = FileLogSink("app.log", files: files, maxBytes: 4, keep: 3)
+    let log = Logger("a", sinks: [sink])
+    for i in 0..<3 {
+        log.info("\(i)")
+    }
+
+    let all = ["/app.log", "/app.log.1", "/app.log.2", "/app.log.3"]
+    expect(memory.paths == all && sink.failures == 0)
+    expect(try! memory.read("app.log") == "zero\nINFO a: 0\nINFO a: 1\nINFO a: 2\n")
+    expect(try! memory.read("app.log.1") == "one")
+    expect(try! memory.read("app.log.2") == "two")
+    expect(try! memory.read("app.log.3") == "three")
+
+    files.hold([])
+    log.info("3")
+    expect(memory.paths == all && sink.failures == 0)
+    expect(try! memory.read("app.log") == "INFO a: 3\n")
+    expect(try! memory.read("app.log.1") == "zero\nINFO a: 0\nINFO a: 1\nINFO a: 2\n")
+    expect(try! memory.read("app.log.2") == "one")
+    expect(try! memory.read("app.log.3") == "two")
+}
+
+@test
+fn aFileThatCannotBeRemovedIsWrittenOn() {
+    let memory = InMemoryFileSystem(["app.log": "zero\n"])
+    let files = HeldFiles(memory, held: ["app.log"])
+    let sink = FileLogSink("app.log", files: files, maxBytes: 4, keep: 0)
+    let log = Logger("a", sinks: [sink])
+    log.info("1")
+    expect(try! memory.read("app.log") == "zero\nINFO a: 1\n")
+    files.hold([])
+    log.info("2")
+    expect(try! memory.read("app.log") == "INFO a: 2\n" && sink.failures == 0)
+}
+
+// A name none has is filled, and what is past it stays.
+@test
+fn theFilesMoveOnOnlyAsFarAsTheFirstNameThatIsFree() {
+    let files = InMemoryFileSystem(["app.log": "zero\n", "app.log.1": "one", "app.log.3": "three"])
+    Logger("a", sinks: [FileLogSink("app.log", files: files, maxBytes: 4, keep: 3)]).info("1")
+    expect(try! files.read("app.log.1") == "zero\n")
+    expect(try! files.read("app.log.2") == "one")
+    expect(try! files.read("app.log.3") == "three")
+}
+
+// A program that ended between the renames leaves the file under the name
+// it has meanwhile: the next roll puts it where it was going.
+@test
+fn aRollCutShortIsFinishedByTheNext() {
+    let files = InMemoryFileSystem(["app.log": "zero\n", "app.log.rolling": "left", "app.log.1": "one"])
+    Logger("a", sinks: [FileLogSink("app.log", files: files, maxBytes: 4, keep: 3)]).info("1")
+    expect(try! files.read("app.log") == "INFO a: 1\n")
+    expect(try! files.read("app.log.1") == "zero\n")
+    expect(try! files.read("app.log.2") == "left")
+    expect(try! files.read("app.log.3") == "one")
+    expect(files.paths.count == 4)
 }

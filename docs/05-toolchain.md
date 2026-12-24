@@ -2630,9 +2630,13 @@ so one is lowered before another it calls: one refused so is lowered once
 more after the others, before the unit the program starts in, and the
 program is compiled whole only if it is refused again. A unit notes the
 summaries it took of others' (`<key>.relied`); when a unit it took them
-from is compiled again and says otherwise of one, it is compiled again too,
-though no interface has changed, and a body changed with its summary as it
-was compiles no other unit. What the `.sbi` does not hold yet, of what is
+from says otherwise of one, it is compiled again too, though no interface
+has changed, and a body changed with its summary as it was compiles no
+other unit. Its key does not say what it took, so every build asks it, of
+the units it finds by their keys and again of those it compiles: undo a
+change, and each unit is found, one of them as it was compiled against the
+change (#2938). Its object goes before its records are written again, so
+that no build finds it beside records that are not its own. What the `.sbi` does not hold yet, of what is
 planned above: declarations as symbols rather than source — binding them is
 still the front end's work on each build, over the interfaces' shorter
 text.

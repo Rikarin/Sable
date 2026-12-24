@@ -626,6 +626,23 @@ final class BuildUnit {
     /// What it asked, once it is lowered or read.
     var lines: String[]? = none
 
+    /// What its '.roots' says, once read.
+    var rootsRead: Dictionary<String, String>? = none
+
+    /// What root inference said of the functions of a unit kept.
+    var promises: Dictionary<String, String> {
+        get {
+            if let known = rootsRead {
+                return known
+            }
+
+            var read: Dictionary<String, String> = [:]
+            IncrementalBuild.readRoots(rootsPath, into: &read)
+            rootsRead = read
+            return read
+        }
+    }
+
     var asks: String[] {
         get {
             if let known = lines {
@@ -661,12 +678,44 @@ final class BuildUnit {
 
     /// For a unit of the program's own, beside its object: what its checks
     /// took of other units' functions (SilUnitInfo.relied), in the same
-    /// lines. It is compiled again when one of them says otherwise.
+    /// lines. Its key does not say it, so every build asks whether they
+    /// still say so, and compiles it again where one says otherwise
+    /// (IncrementalBuild.misled).
     var reliedPath: String => Path.withoutExtension(objectPath) + ".relied"
 
     /// For a unit of the program's own, beside its object: the warnings
     /// about its files, as a JSON array.
     var warningsPath: String => Path.withoutExtension(objectPath) + ".warnings"
+
+    /// Removes the object of a unit being compiled again, or the list of its
+    /// parts', before anything kept beside it is written: one compiled
+    /// before is never found beside records that are not its own, whatever
+    /// stops the build. The problem, where it cannot be.
+    fn removeObject() -> String? {
+        for old in [objectPath, partsPath] where File.exists(old) {
+            do {
+                try File.remove(old)
+            } catch {
+                return "could not replace '\(old)': \(error)"
+            }
+        }
+
+        return none
+    }
+
+    /// Writes what is kept beside a unit's object. The problem, where one
+    /// cannot be written.
+    static fn writeRecords(_ records: (path: String, text: String)[]) -> String? {
+        for (path, text) in records {
+            do {
+                try File.write(path, text)
+            } catch {
+                return "could not write '\(path)': \(error)"
+            }
+        }
+
+        return none
+    }
 
     /// The package it is of; what its key is made of, a field each; and why
     /// it is compiled again, where its key says nothing of it
@@ -1193,7 +1242,8 @@ struct IncrementalBuild {
 
     static fn separately(
         _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
-        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan
+        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan,
+        again: Set<String> = Set()
     ) -> BuildOutcome {
         let made = LibrariesMade(CodegenPool(timings, progress), Path.join(cacheDirectory, "libraries"))
         defer {
@@ -1201,7 +1251,7 @@ struct IncrementalBuild {
         }
 
         while true {
-            let outcome = IncrementalBuild.pass(sources, known, fileHashes, embeds, library, given, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, made)
+            let outcome = IncrementalBuild.pass(sources, known, fileHashes, embeds, library, given, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, made, again)
             if outcome.kind != "libraries" {
                 return outcome
             }
@@ -1210,11 +1260,13 @@ struct IncrementalBuild {
 
     /// One pass of a build compiled separately: the libraries that are not
     /// kept and have everything they are compiled against ('libraries', and
-    /// another pass follows), or the program, once there are none.
+    /// another pass follows), or the program, once there are none. 'anew':
+    /// the units, by name, that are compiled though they are kept, for what
+    /// another's functions say now ('misled').
     static fn pass(
         _ sources: ProgramSources, _ known: InterfaceFile?[], _ fileHashes: String[][], _ embeds: String[][], _ library: SourceFile[], _ given: BuildSettings,
         _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?, _ progress: ProgramPlan,
-        _ made: LibrariesMade
+        _ made: LibrariesMade, _ anew: Set<String>
     ) -> BuildOutcome {
         var settings = given
         let objects = Path.join(cacheDirectory, "objects")
@@ -1652,10 +1704,16 @@ struct IncrementalBuild {
                 // Its warnings too, which a build that reuses it says again.
                 unit.cached = (File.exists(unit.objectPath) || unit.partObjects != none) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
                     && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
-                if !unit.cached && File.exists(unit.reliedPath + ".stale") {
-                    unit.missed = "a function it calls keeps or gives something else of what it is lent"
-                }
             }
+        }
+
+        // One compiled against what other units' functions said then, which
+        // its key does not say (#1057): undo a change, and each unit is
+        // found by its key, one of them as it was compiled against the
+        // change (#2938).
+        for unit in IncrementalBuild.misled(own, units, anew) {
+            unit.cached = false
+            unit.missed = "a function it calls keeps or gives something else of what it is lent"
         }
 
         // The unit that sets up the globals orders them by what the bodies of
@@ -2016,7 +2074,7 @@ struct IncrementalBuild {
             // to check their calls against (#1057).
             for unit in units {
                 if unit.cached {
-                    IncrementalBuild.readRoots(unit.rootsPath, into: &promised)
+                    promised.merge(unit.promises, uniquingKeysWith: { _, later in later })
                 }
             }
 
@@ -2195,6 +2253,11 @@ struct IncrementalBuild {
                     return printed
                 }
 
+                if !unit.isLibrary, let problem = unit.removeObject() {
+                    _ = pool.finish()
+                    return .failed([problem], warnings: warnings)
+                }
+
                 if entry && !unit.isLibrary {
                     var owner: Dictionary<SourceFile, String> = [:]
                     for other in own {
@@ -2252,15 +2315,17 @@ struct IncrementalBuild {
 
                     kept.compile(lowered.libraryParts.isEmpty ? [ir!] : lowered.libraryParts, native, abi, asks, roots, target, files, unit: name, records, pool)
                 } else {
-                    _ = try? File.write(unit.abiPath, lowered.abi)
-                    _ = try? File.write(unit.asksPath, lowered.asks.map({ $0 + "\n" }).joined())
-                    _ = try? File.write(unit.rootsPath, roots)
-                    _ = try? File.write(unit.reliedPath, IncrementalBuild.rootLines(lowered.unit?.relied))
+                    let (asks, relied) = (lowered.asks.map({ $0 + "\n" }).joined(), IncrementalBuild.rootLines(lowered.unit?.relied))
+                    let unwritten = BuildUnit.writeRecords([(path: unit.abiPath, text: lowered.abi), (path: unit.asksPath, text: asks), (path: unit.rootsPath, text: roots), (path: unit.reliedPath, text: relied)])
+                    if let problem = unwritten {
+                        _ = pool.finish()
+                        return .failed([problem], warnings: warnings)
+                    }
+
                     if !lowered.raw.isEmpty || settings.inParts && settings.keepsBodies && !lowered.parts.isEmpty {
                         IncrementalBuild.writeKept(KeptParts.path(frontsDirectory, unit.name), unit, fileHash, lowered.keptParts ? keeping[unit.name] : none, fileWarnings[unit.name] ?? [:], warningStarts[unit.name] ?? [:], lowered, types.concrete.union(types.generic).union(types.abstracted), fronts)
                     }
 
-                    _ = try? File.remove(unit.reliedPath + ".stale")
                     IncrementalBuild.writeFields(IncrementalBuild.fieldsPath(cacheDirectory, unit.name), unit.key, unit.fields)
                     if entry {
                         _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own, plans, standard))
@@ -2279,11 +2344,9 @@ struct IncrementalBuild {
                         // Each part written now compiled to its object, beside
                         // those kept; the unit's list of them after.
                         let (keys, paths) = UnitParts.compile(lowered.parts, context, describers: lowered.unit?.describers, native, unit.packageName, name, pool)
-                        _ = try? File.remove(path)
                         _ = try? File.write(unit.partsPath, keys.map({ $0 + "\n" }).joined())
                         unit.partObjects = paths
                     } else {
-                        _ = try? File.remove(unit.partsPath)
                         unit.partObjects = none
                         let making = pool.unit(unit.packageName, name, objects: 1)
                         pool.start(name, making, library: false) { LlvmCompile.compile(ir!, path, native, unit: name) }
@@ -2310,18 +2373,16 @@ struct IncrementalBuild {
 
             // A unit kept was checked against what another's functions said
             // then (#1057): where one of them says otherwise now, the unit is
-            // compiled again, the rest as they now are. Its '.relied' is set
-            // aside, not removed: its parts are kept (KeptParts.reliedOf).
-            var misled = false
+            // compiled again, the rest as they now are.
+            var misled = Set<String>()
             for unit in own {
                 if !unit.isLibrary && unit.cached && !IncrementalBuild.stillPromised(unit.reliedPath, promised) {
-                    _ = try? File.rename(from: unit.reliedPath, to: unit.reliedPath + ".stale")
-                    misled = true
+                    misled.insert(unit.name)
                 }
             }
 
-            if misled {
-                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress)
+            if !misled.isEmpty {
+                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned, progress, again: misled)
                 if !again.succeeded || again.kind != "incremental" {
                     return again
                 }
@@ -2570,15 +2631,39 @@ struct IncrementalBuild {
         }
     }
 
+    /// The units of the program's own that are kept, and were compiled
+    /// against what another unit's functions do not say now, of those kept;
+    /// and those of 'again'. What a unit about to be compiled says is asked
+    /// once it is.
+    static fn misled(_ own: BuildUnit[], _ units: BuildUnit[], _ again: Set<String>) -> BuildUnit[] {
+        let kept = own.filter({ !$0.isLibrary && $0.cached })
+        if kept.isEmpty {
+            return []
+        }
+
+        var promised: Dictionary<String, String> = [:]
+        var allKept = true
+        for unit in units {
+            if unit.cached && !again.contains(unit.name) {
+                promised.merge(unit.promises, uniquingKeysWith: { _, later in later })
+            } else {
+                allKept = false
+            }
+        }
+
+        return kept.filter({ again.contains($0.name) || !IncrementalBuild.stillPromised($0.reliedPath, promised, unknown: !allKept) })
+    }
+
     /// Whether every function a kept unit's checks took the word of
-    /// (its '.relied') says the same now.
-    static fn stillPromised(_ path: String, _ promised: Dictionary<String, String>) -> Bool {
+    /// (its '.relied') says the same now; with 'unknown', one that says
+    /// nothing is of a unit about to be compiled.
+    static fn stillPromised(_ path: String, _ promised: Dictionary<String, String>, unknown: Bool = false) -> Bool {
         guard let lines = try? File.readLines(path) else {
             return false
         }
 
         for line in lines {
-            if let pair = IncrementalBuild.splitAtTab(line, last: true), promised[pair.0] != pair.1 {
+            if let pair = IncrementalBuild.splitAtTab(line, last: true), promised[pair.0] != pair.1 && !(unknown && promised[pair.0] == none) {
                 return false
             }
         }
@@ -3648,7 +3733,6 @@ struct IncrementalBuild {
             _ = try? File.remove(stem + ".tried")
             _ = try? File.remove(stem + ".roots")
             _ = try? File.remove(stem + ".relied")
-            _ = try? File.remove(stem + ".relied.stale")
             _ = try? File.remove(stem + ".parts")
             _ = try? File.remove(marker)
         })

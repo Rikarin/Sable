@@ -110,10 +110,15 @@ struct SevenZipItem {
 /// `IoError.InvalidData`, and what is not read here `.Unsupported`.
 struct SevenZipParser {
     let bytes: U8[]
+
+    /// How many bytes the archive has after its first 32, which its packed
+    /// streams are among.
+    let packed: Int
     var at: Int
 
-    init(_ bytes: U8[]) {
+    init(_ bytes: U8[], packed: Int) {
         self.bytes = bytes
+        self.packed = packed
         at = 0
     }
 
@@ -291,14 +296,27 @@ struct SevenZipParser {
     }
 
     mutating fn packInfo(_ streams: inout SevenZipStreams) throws(IoError) {
+        // What is said of where the streams are is held to the archive's
+        // length here, so that no sum of it is larger.
         streams.packPosition = try self.number()
+        var room = packed - streams.packPosition
+        if room < 0 {
+            throw SevenZipParser.corrupt("its packed streams are past its end")
+        }
+
         let count = try self.count(each: 1)
         var id = try self.byte()
         while id != 0 {
             if id == 0x09 {
                 var i = 0
                 while i < count {
-                    streams.packSizes.append(try self.number())
+                    let size = try self.number()
+                    if size > room {
+                        throw SevenZipParser.corrupt("its packed streams are past its end")
+                    }
+
+                    room -= size
+                    streams.packSizes.append(size)
                     i += 1
                 }
             } else if id == 0x0A {
@@ -462,9 +480,11 @@ struct SevenZipParser {
             var total = 0
             var k = 0
             while k < streams.folders.count {
+                // Each number is held to it first, so that no sum is larger
+                // than an Int.
                 let n = try self.number()
                 total += n
-                if total > bytes.count * 8 + streams.folders.count {
+                if n > bytes.count * 8 || total > bytes.count * 8 + streams.folders.count {
                     throw SevenZipParser.corrupt("more streams than files")
                 }
 
@@ -484,7 +504,7 @@ struct SevenZipParser {
                 continue
             }
 
-            var sum = 0
+            var left = streams.folders[k].size
             var i = 0
             while i < n - 1 {
                 if !hasSizes {
@@ -492,16 +512,16 @@ struct SevenZipParser {
                 }
 
                 let size = try self.number()
-                sum += size
+                if size > left {
+                    throw SevenZipParser.corrupt("a folder's streams are larger than it")
+                }
+
+                left -= size
                 streams.streamSizes.append(size)
                 i += 1
             }
 
-            if sum > streams.folders[k].size {
-                throw SevenZipParser.corrupt("a folder's streams are larger than it")
-            }
-
-            streams.streamSizes.append(streams.folders[k].size - sum)
+            streams.streamSizes.append(left)
             k += 1
         }
 

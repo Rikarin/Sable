@@ -495,3 +495,60 @@ fn aMemoryStreamOrAFileIsReadAsAnyStream(temp: TemporaryFiles) throws {
         _ = try SevenZipArchive(Trickle(golden[..<(golden.count - 10)].toArray(), most: 64))
     }
 }
+
+// ---- Headers made to do harm ------------------------------------------------------
+
+/// A 7z archive of the packed bytes and the header, its CRCs right.
+fn archive(_ packed: U8[], _ header: U8[]) -> U8[] {
+    var all: U8[] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 4]
+    all.append(repeating: 0, count: 24)
+    all.writeU64(U64(packed.count), at: 12, endian: .Little)
+    all.writeU64(U64(header.count), at: 20, endian: .Little)
+    all.writeU32(Crc32.hash(header), at: 28, endian: .Little)
+    all.writeU32(Crc32.hash(all[12..<32]), at: 8, endian: .Little)
+    all.append(contentsOf: packed)
+    all.append(contentsOf: header)
+    return all
+}
+
+/// 2^62 and 2^62 - 1, as a 7z header has them: the largest it may.
+let largest = "ff0000000000000040"
+let nearLargest = "ffffffffffffffff3f"
+
+/// Three files of a folder of five bytes stored, the first two of the sizes.
+fn threeInAFolder(_ first: String, _ second: String) -> U8[] {
+    return archive("hello".utf8Bytes(), hex("0104060001090500070b01000101000c0500080d0309" + first + second + "000005" + "03110d00" + "610000006200000063000000" + "0000"))
+}
+
+/// Three files, each a folder of five bytes stored, whose packed streams
+/// are where the first number says, and of the sizes.
+fn threeFolders(_ position: String, _ sizes: String) -> U8[] {
+    return archive("hello".utf8Bytes(), hex("010406" + position + "0309" + sizes + "00070b0300" + "010100".repeated(3) + "0c050505" + "000005" + "03110d00" + "610000006200000063000000" + "0000"))
+}
+
+@test
+fn sizesInAHeaderAreHeldToWhatThereIs() throws {
+    // As they are where they are right.
+    let right = try SevenZipArchive(threeInAFolder("01", "03"))
+    expect(right.entries.map { $0.size } == [1, 3, 1] && (try right.read(right.entries[1])) == "ell".utf8Bytes())
+
+    let folder = "the 7z archive is damaged: a folder's streams are larger than it"
+    for (first, second) in [(largest, largest), (nearLargest, largest), ("05", "01"), ("06", "00"), ("00", largest)] {
+        expectThrows(saying: folder) { _ = try SevenZipArchive(threeInAFolder(first, second)) }
+    }
+
+    let packed = "the 7z archive is damaged: its packed streams are past its end"
+    for (position, sizes) in [(largest, largest + largest + "05"), ("00", largest + largest + "05"), (largest, "000005"), ("00", nearLargest + "0505")] {
+        expectThrows(saying: packed) { _ = try SevenZipArchive(threeFolders(position, sizes)) }
+    }
+
+    // A header that is itself coded, its packed stream as far away.
+    expectThrows(saying: packed) { _ = try SevenZipArchive(archive([], hex("1706" + largest + "010905" + "00070b01000101000c050000"))) }
+}
+
+@test
+fn aHeaderSaysNoMoreStreamsThanItHasRoomFor() {
+    // Two folders of 2^62 streams each.
+    let header = hex("01040600020905050007" + "0b0200" + "010100".repeated(2) + "0c050500" + "080d" + largest + largest + "0000")
+    expectThrows(saying: "the 7z archive is damaged: more streams than files") { _ = try SevenZipArchive(archive(U8[](repeating: 1, count: 10), header)) }
+}

@@ -5,12 +5,50 @@ module Main
 // refuses of the program's own files before it compiles them.
 
 import Compiler.CodeGen
+import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
+/// What a build is told to accept of a program: the options that 'build',
+/// 'run' and 'check' take alike (ArgumentParser.accepting), from one list,
+/// so that none of them takes one and ignores it.
+struct AcceptedCode {
+    static let options: String[] = ["runtime"]
+    static let flags: String[] = ["deny-reflection", "deny-unsafe"]
+
+    static var names: String[] => [AcceptedCode.options, AcceptedCode.flags].flatMap { $0 }
+}
+
 extension Pipeline {
+    /// What a build refuses of the program's own files before it compiles
+    /// them: 'unsafe' code under '--deny-unsafe', and what the runtime
+    /// profile leaves out.
+    static fn denied(_ own: SourceFile[], unsafely: Bool, _ profile: RuntimeProfile) -> String[] {
+        var errors = unsafely ? Pipeline.unsafeDenied(own) : []
+        errors.append(contentsOf: Pipeline.runtimeProfileDenied(own, profile))
+        return errors
+    }
+
+    /// What a build with '--deny-reflection' refuses of a program that
+    /// checks: each use of reflection it reaches, the library's for it among
+    /// them (S3450), found as the program is lowered. For 'sable check',
+    /// which lowers nothing else for it.
+    static fn reflectionDenied(_ given: SourceFile[]) -> String[] {
+        let (program, reported, _) = LibraryGenerators.expand(given)
+        if program.isEmpty || !reported.isEmpty {
+            return []
+        }
+
+        let compilation = Pipeline.compilationOf(program)
+        compilation.typeBinder.forceAll()
+        // The library's own uses are not the program's (checkAndLower).
+        let standard = LibraryCheck.checkFor(compilation, program)?.files
+        let (_, diagnostics) = SilGen.lowerByFile(compilation, denyReflection: true, onDemand: standard)
+        return Pipeline.formatted(diagnostics.filter { $0.diagnostic.code == .ERR_ReflectionDenied }, program, among: compilation.syntaxTrees)
+    }
+
     /// '--deny-unsafe' (SYNTAX.md §23): each 'unsafe' block, 'unsafe fn' and
     /// 'unsafe var' in the files given — the program's own; the standard
     /// library and the dependencies may use 'unsafe' behind safe APIs — as

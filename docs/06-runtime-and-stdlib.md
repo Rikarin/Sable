@@ -335,7 +335,7 @@ accessors.
   code asks it for `animal is Named` (and `is A & B`, each part) on any
   object: the builtin `class_conforms:M.Named`, a call of `sable_conforms`
   with the descriptor.
-- **`--deny-reflection`** (`sable build`/`run`, for a file or a package; or
+- **`--deny-reflection`** (`sable build`/`run`/`check`, for a file or a package; or
   `[targets.<triple>] reflection = false` in a manifest): the field descriptors carry
   no names, and `Mirror`, `TypeInfo` and the `Reflect` questions are refused
   (S3450). Printing values is not reflection and still works. A type's

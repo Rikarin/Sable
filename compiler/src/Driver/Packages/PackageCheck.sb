@@ -125,8 +125,19 @@ extension PackageBuilder {
         // Each member is one step of the progress.
         let selected = try PackageBuilder.selected(workspace, request.packageNames)
         steps.expect(selected.count)
+        let runtime = PackageBuilder.runtimeProfileOf(workspace, request)
+        let deniesReflection = PackageBuilder.deniesReflection(workspace, request)
+        if let wanted = request.bin, !selected.contains(where: { $0.bins.contains(where: { $0.name == wanted }) }) {
+            throw PackageError("no binary called '\(wanted)'")
+        }
+
         for member in selected {
             steps.of(member.name)
+            let bins = member.bins.filter { request.bin == none || $0.name == request.bin }
+            if request.bin != none && bins.isEmpty {
+                continue
+            }
+
             let plan = steps.program()
             defer {
                 plan.close()
@@ -146,7 +157,17 @@ extension PackageBuilder {
                 }
             }
 
-            let (errors, warnings) = try PackageBuilder.checkMember(workspace, graph, member, generated, timings)
+            // What a build with these options refuses, and then what is
+            // wrong with the code.
+            var errors = try PackageBuilder.denied(graph, member, bins, request, runtime, optimise: false)
+            let (found, warnings) = request.bin == none
+                ? try PackageBuilder.checkMember(workspace, graph, member, generated, timings)
+                : try PackageBuilder.checkBinaries(graph, member, bins, generated, timings)
+            errors.append(contentsOf: found)
+            if found.isEmpty && deniesReflection {
+                errors.append(contentsOf: try PackageBuilder.reflectionDenied(graph, member, bins, generated, isLibraryBuilt: request.bin == none))
+            }
+
             let output = BuildTimings.start(timings)
             PackageBuilder.writeOnce(errors, warnings, &reported)
             BuildTimings.end(timings, "output", output)
@@ -163,6 +184,45 @@ extension PackageBuilder {
         GlobalOptions.status("    Finished checking in \(PackageBuilder.twoPlaces(clock.elapsed.totalMilliseconds))s")
         timings?.write()
         return 0
+    }
+
+    /// What checking the binaries '--bin' names says, each as it is built,
+    /// with the library; the binary's own files are linted.
+    static fn checkBinaries(_ graph: PackageGraph, _ member: LocalPackage, _ bins: BinTarget[], _ generated: GeneratedSources, _ timings: BuildTimings?) throws(PackageError) -> (errors: String[], warnings: String[]) {
+        var said: (errors: String[], warnings: String[]) = (errors: [], warnings: [])
+        for bin in bins {
+            let files = try PackageBuilder.program(graph, member.name, bin, generated)
+            let mine = PackageLints.names(graph, member, bin.sources)
+            let program = LintProgram(files: files, linted: files.filter { mine.contains($0.path) })
+            let checked = Pipeline.checkAndLint(program.unread(), member.manifest.lints.configuration, timings: timings)
+            said.errors.append(contentsOf: checked.errors)
+            said.errors.append(contentsOf: checked.lints?.errors ?? [])
+            said.warnings.append(contentsOf: checked.warnings)
+            said.warnings.append(contentsOf: checked.lints?.warnings ?? [])
+        }
+
+        return said
+    }
+
+    /// What a build of the member that carries no reflection refuses of
+    /// each program it makes: its binaries, and its library where that is
+    /// built for C ('isLibraryBuilt') and not only checked.
+    static fn reflectionDenied(_ graph: PackageGraph, _ member: LocalPackage, _ bins: BinTarget[], _ generated: GeneratedSources, isLibraryBuilt: Bool) throws(PackageError) -> String[] {
+        var programs: BinTarget?[] = bins.map { $0 }
+        if isLibraryBuilt && member.manifest.libKind != none && member.libraryFile != none {
+            programs.append(none)
+        }
+
+        var errors: String[] = []
+        for bin in programs {
+            for error in Pipeline.reflectionDenied(try PackageBuilder.program(graph, member.name, bin, generated)) {
+                if !errors.contains(error) {
+                    errors.append(error)
+                }
+            }
+        }
+
+        return errors
     }
 
     /// What checking and linting a member says: its library, its binaries,

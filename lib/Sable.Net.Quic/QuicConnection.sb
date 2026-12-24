@@ -117,11 +117,16 @@ public final class QuicConnection {
 
     var socket: UdpSocket => sockets.withLock { $0 }
 
+    /// Held while the socket is read and what came is handed over: the
+    /// listener's, for a server's.
+    let reading: AsyncMutex
+
     init(_ engine: QuicEngine, socket: UdpSocket, ownsSocket: Bool, listener: QuicListener?, options: QuicConnectionOptions, ecnMark: Mutex<Int>) {
         shared = Mutex(QuicShared(engine))
         sockets = Mutex(socket)
         self.ownsSocket = ownsSocket
         self.listener = listener
+        reading = listener?.reading ?? AsyncMutex()
         self.options = options
         self.ecnMark = ecnMark
     }
@@ -629,18 +634,57 @@ public final class QuicConnection {
         }
 
         while true {
-            var got: ReceivedDatagram? = none
-            do {
-                got = try await socket.receive(into: &buffer)
-            } catch {
-                return
+            // Read and handed over in one, so that who looks in the socket
+            // and then in the inbox misses none.
+            await reading.lock()
+            guard let got = socket.receiveAtOnce(into: &buffer) else {
+                reading.unlock()
+                do {
+                    try await socket.waitToReceive()
+                } catch {
+                    return
+                }
+
+                continue
             }
 
-            let count = got!.count
-            if !deliver(QuicConnection.handed(buffer[0..<count]), count: count, from: got!.source, ecn: got!.ecn, segmentSize: got!.segmentSize) {
+            let isTaken = handOver(buffer[0..<got.count], got)
+            reading.unlock()
+            if !isTaken {
                 return
             }
         }
+    }
+
+    /// The bytes received handed to the inbox: whether that took them.
+    fn handOver(_ bytes: U8[:], _ got: ReceivedDatagram) -> Bool {
+        return deliver(QuicConnection.handed(bytes), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize)
+    }
+
+    /// What waits unread in the socket handed to the inbox, as the idle time
+    /// is up: on a machine slow for a moment, or that slept, the timer's
+    /// task may run before the one that reads the socket, and the peer is
+    /// not gone if something of its has come.
+    fn receiveWaiting() async {
+        let most = 1024
+        if let shared = listener {
+            await shared.receiveWaiting(for: self, most: most)
+            return
+        }
+
+        var buffer = QuicConnection.receiveBuffer()
+        defer {
+            QuicConnection.receiveBuffers.trySend(buffer)
+        }
+
+        await reading.lock()
+        var left = most
+        while left > 0, let got = socket.receiveAtOnce(into: &buffer) {
+            _ = handOver(buffer[0..<got.count], got)
+            left -= 1
+        }
+
+        reading.unlock()
     }
 
     /// Whether a connection that is draining keeps its ids for a while, so
@@ -754,6 +798,10 @@ public final class QuicConnection {
             }
 
             let later = self.now
+            if item == none && inbox.isEmpty && shared.withLock({ $0.engine.isIdleOver(at: later) }) {
+                await receiveWaiting()
+            }
+
             shared.withLock { state in
                 if let first = item {
                     QuicConnection.take(first, &state.engine, later, &spent)

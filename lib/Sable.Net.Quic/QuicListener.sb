@@ -56,6 +56,9 @@ public final class QuicListener {
     let socket: UdpSocket
     let options: QuicListenerOptions
     let routes: Mutex<QuicRoutes> = Mutex(QuicRoutes())
+
+    /// Held while a socket is read and what came is handed over.
+    let reading: AsyncMutex = AsyncMutex()
     let accepted: ThrowingChannel<QuicConnection, QuicError> = ThrowingChannel()
 
     /// The ECN codepoint its socket marks what it sends with, as its
@@ -167,29 +170,86 @@ public final class QuicListener {
 
         var id = U8[](repeating: 0, count: QuicEngine.idLength)
         while true {
-            var received: ReceivedDatagram? = none
-            do {
-                received = try await socket.receive(into: &buffer)
-            } catch {
+            // Read and handed over in one, so that a connection that looks
+            // in the socket and then in its inbox misses none of its own.
+            await reading.lock()
+            guard let got = socket.receiveAtOnce(into: &buffer) else {
+                reading.unlock()
+                do {
+                    try await socket.waitToReceive()
+                } catch {
+                    return
+                }
+
+                continue
+            }
+
+            let isHanded = handOver(buffer[0..<got.count], got, &id, preferred: preferred)
+            reading.unlock()
+            if !isHanded {
+                await routeEach(buffer[0..<got.count], got, via: socket, preferred: preferred)
+            }
+        }
+    }
+
+    /// The bytes received handed to their connection as they came, if it is
+    /// one connection's all of them: 'id' is room for its id.
+    fn handOver(_ bytes: U8[:], _ got: ReceivedDatagram, _ id: inout U8[], preferred: Bool) -> Bool {
+        if got.count <= QuicEngine.idLength {
+            return false
+        }
+
+        id.copy(from: bytes[1..<1 + QuicEngine.idLength])
+        let found = routes.withLock { $0.connections[id] }
+        guard let connection = QuicListener.sameConnection(bytes, got.segmentSize ?? got.count, found) else {
+            return false
+        }
+
+        _ = connection.deliver(QuicConnection.handed(bytes), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize, preferred: preferred)
+        return true
+    }
+
+    /// The datagrams that came together in the bytes routed, each by itself.
+    fn routeEach(_ bytes: U8[:], _ got: ReceivedDatagram, via socket: UdpSocket, preferred: Bool) async {
+        let size = got.segmentSize ?? got.count
+        var at = 0
+        while at < got.count {
+            let end = got.count - at < size ? got.count : at + size
+            await route(bytes[at..<end].toArray(), from: got.source, ecn: got.ecn, via: socket, preferred: preferred)
+            at = end
+        }
+    }
+
+    /// What waits unread in the listener's sockets, up to so many datagrams,
+    /// handed to its connections, until the connection has one: for one that
+    /// is about to give up its peer.
+    fn receiveWaiting(for connection: QuicConnection, most: Int) async {
+        var buffer = QuicConnection.receiveBuffer()
+        defer {
+            QuicConnection.receiveBuffers.trySend(buffer)
+        }
+
+        var id = U8[](repeating: 0, count: QuicEngine.idLength)
+        for other in [false, true] {
+            guard let from = other ? preferredSocket : socket else {
                 return
             }
 
-            let got = received!
-            let size = got.segmentSize ?? got.count
-            if got.count > QuicEngine.idLength {
-                id.copy(from: buffer[1..<1 + QuicEngine.idLength])
-                let found = routes.withLock { $0.connections[id] }
-                if let connection = QuicListener.sameConnection(buffer[0..<got.count], size, found) {
-                    _ = connection.deliver(QuicConnection.handed(buffer[0..<got.count]), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize, preferred: preferred)
-                    continue
+            var left = most
+            while left > 0 && connection.inbox.isEmpty {
+                await reading.lock()
+                guard let got = from.receiveAtOnce(into: &buffer) else {
+                    reading.unlock()
+                    break
                 }
-            }
 
-            var at = 0
-            while at < got.count {
-                let end = got.count - at < size ? got.count : at + size
-                await route(buffer[at..<end].toArray(), from: got.source, ecn: got.ecn, via: socket, preferred: preferred)
-                at = end
+                let isHanded = handOver(buffer[0..<got.count], got, &id, preferred: other)
+                reading.unlock()
+                if !isHanded {
+                    await routeEach(buffer[0..<got.count], got, via: from, preferred: other)
+                }
+
+                left -= 1
             }
         }
     }

@@ -691,7 +691,7 @@ fn xsdCompare(_ a: String, _ b: String, _ primitive: Int) -> Int? {
             return none
         }
 
-        return x < y ? -1 : x > y ? 1 : 0
+        return x.day != y.day ? x.day < y.day ? -1 : 1 : x.seconds < y.seconds ? -1 : x.seconds > y.seconds ? 1 : 0
     }
 
     if primitive == xsdBoolean {
@@ -812,17 +812,21 @@ fn xsdDuration(_ text: String) -> F64? {
     return negative ? -total : total
 }
 
-// Reads exactly 'count' digits (at least, where 'least'), or none.
-fn xsdDigitsAt(_ bytes: U8[], _ at: inout Int, _ count: Int, least: Bool = false) -> Int? {
+// The digits a year may have, at most: with more, its days would not be
+// an Int. XML Schema asks for no more than four.
+let xsdYearDigits = 16
+
+// Reads 'count' digits, or up to 'most' where it is more, or none.
+fn xsdDigitsAt(_ bytes: U8[], _ at: inout Int, _ count: Int, most: Int = 0) -> Int? {
     var value = 0
     var read = 0
-    while at < bytes.count && xsdIsDigit(bytes[at]) && (least || read < count) {
+    while at < bytes.count && xsdIsDigit(bytes[at]) && read < count.max(other: most) {
         value = value * 10 + Int(bytes[at]) - 0x30
         read += 1
         at += 1
     }
 
-    return read == count || least && read >= count ? value : none
+    return read >= count ? value : none
 }
 
 fn xsdExpect(_ bytes: U8[], _ at: inout Int, _ byte: U8) -> Bool {
@@ -854,10 +858,17 @@ fn xsdDays(_ year: Int, _ month: Int, _ day: Int) -> Int {
     return era * 146097 + dayOfEra - 719468
 }
 
-// A date, time or part of one as the primitive has it, in seconds from
-// 1970 at UTC (a time zone taken off, where it has one); none if the text
-// is not of the form.
-fn xsdMoment(_ text: String, _ primitive: Int) -> F64? {
+// A moment at UTC: the days from 1970-01-01, and the seconds of its day.
+// Apart, so that a year of any size keeps its seconds.
+struct XsdMoment {
+    let day: Int
+    let seconds: F64
+}
+
+// A date, time or part of one as the primitive has it (a time zone taken
+// off, where it has one); none if the text is not of the form, or its year
+// has more than 'xsdYearDigits' digits.
+fn xsdMoment(_ text: String, _ primitive: Int) -> XsdMoment? {
     var bytes: U8[] = []
     bytes.append(utf8: text)
     var at = 0
@@ -871,7 +882,7 @@ fn xsdMoment(_ text: String, _ primitive: Int) -> F64? {
     if hasYear {
         let negative = xsdExpect(bytes, &at, 0x2D)
         let start = at
-        guard let read = xsdDigitsAt(bytes, &at, 4, least: true) else {
+        guard let read = xsdDigitsAt(bytes, &at, 4, most: xsdYearDigits) else {
             return none
         }
 
@@ -970,7 +981,13 @@ fn xsdMoment(_ text: String, _ primitive: Int) -> F64? {
         }
 
         if xsdExpect(bytes, &at, 0x2E) {
-            if xsdDigitsAt(bytes, &at, 1, least: true) == none {
+            // Of the fraction there may be any number of digits.
+            let fraction = at
+            while at < bytes.count && xsdIsDigit(bytes[at]) {
+                at += 1
+            }
+
+            if at == fraction {
                 return none
             }
         }
@@ -1012,8 +1029,18 @@ fn xsdMoment(_ text: String, _ primitive: Int) -> F64? {
         return none
     }
 
-    let days = xsdDays(year, month, day)
-    return F64(days) * 86400.0 + F64(hour * 3600 + minute * 60 - offset * 60) + second
+    // The minutes at UTC, which may be of the day before or after.
+    var minutes = hour * 60 + minute - offset
+    var days = xsdDays(year, month, day)
+    if minutes < 0 {
+        minutes += 1440
+        days -= 1
+    } else if minutes >= 1440 {
+        minutes -= 1440
+        days += 1
+    }
+
+    return XsdMoment(day: days, seconds: F64(minutes * 60) + second)
 }
 
 // ---- Patterns ----------------------------------------------------------------

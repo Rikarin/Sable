@@ -93,6 +93,9 @@ struct LentChecker {
     /// then what may hold one is followed, not what is not Sendable.
     let isString: Bool
 
+    /// Where 'self' is: around, but where a whole function is looked through.
+    var ownSelf: Int = LentGroups.around
+
     init(_ context: TypeEquivalence?, _ body: BoundNode, isString: Bool = false) {
         self.context = context
         self.isString = isString
@@ -113,6 +116,21 @@ struct LentChecker {
 
         noteWithin(body)
         check(function, body)
+    }
+
+    /// A function given C strings, whose own caller is asked where it leaves
+    /// them but in a global, which only the function's code says.
+    mutating fn check(given function: FunctionSymbol, _ body: BoundBlock) {
+        for parameter in function.parameters {
+            inner.insert(parameter)
+            if Binder.isGivenString(parameter) {
+                _ = groups.join(groups.place(parameter), LentGroups.lent)
+            }
+        }
+
+        ownSelf = groups.place(function)
+        noteWithin(body)
+        walk(body)
     }
 
     mutating fn check(_ function: FunctionSymbol, _ body: BoundBlock) {
@@ -267,7 +285,7 @@ struct LentChecker {
         } else if let access = node as? BoundParameterAccess {
             into.append(place(of: access.parameter))
         } else if node is BoundSelfAccess || node is BoundSuperAccess {
-            into.append(LentGroups.around)
+            into.append(ownSelf)
         } else if let access = node as? BoundFieldAccess {
             if let receiver = access.receiver, !(receiver is BoundTypeExpression) {
                 reached(receiver, &into)
@@ -330,7 +348,7 @@ struct LentChecker {
                 asking.remove(function)
             }
         } else if SoleHolder.hasSelf(function), let type = Binder.initializedType(function), !isSendable(type) {
-            into.append(LentGroups.around)
+            into.append(ownSelf)
         }
     }
 
@@ -371,7 +389,7 @@ struct LentChecker {
                 }
             } else if let access = node as? BoundSelfAccess {
                 if !isSendable(access.type) || access.isMutable && !access.type.isReferenceType && !isString {
-                    into.append(LentGroups.around)
+                    into.append(ownSelf)
                 }
             } else if let call = node as? BoundCall, call.receiver == none, call.function !== function {
                 called(call.function, &into)
@@ -493,8 +511,11 @@ struct LentChecker {
             stored(access.children[0] as! BoundExpression, &into)
         } else if let converted = target as? BoundConversion {
             stored(converted.operand, &into)
-        } else if target is BoundSelfAccess || target is BoundSuperAccess || target is BoundFieldAccess {
-            into.append(LentGroups.around)
+        } else if target is BoundSelfAccess || target is BoundSuperAccess {
+            into.append(ownSelf)
+        } else if let access = target as? BoundFieldAccess {
+            // Of the type itself: a global's, or 'self''s.
+            into.append(access.field.isStatic || access.field.containingSymbol is ModuleSymbol ? LentGroups.around : ownSelf)
         } else {
             reached(target, &into)
         }
@@ -851,23 +872,35 @@ extension Binder {
             }
         }
 
-        guard let named = type as? NamedTypeSymbol, named.typeKind != .Protocol, !seen.contains(where: { $0.equals(named) }) else {
+        // What it is made of is looked at: the rest is its definition's, whose
+        // fields may hold it at a larger type, without end (S7003).
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, named.typeKind != .Protocol, !seen.contains(where: { $0 === named }) else {
             return false
         }
 
         seen.append(named)
-        let substitution = named.isConstructed ? .forType(named) : TypeSubstitution.empty
-        for member in named.originalDefinition.members {
+        for member in named.members {
             if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
-                if Binder.hasString(substitution.apply(field.type), &seen) {
+                if Binder.hasString(field.type, &seen) {
                     return true
                 }
-            } else if let unionCase = member as? UnionCaseSymbol, unionCase.payload.contains(where: { Binder.hasString(substitution.apply($0.type), &seen) }) {
+            } else if let unionCase = member as? UnionCaseSymbol, unionCase.payload.contains(where: { Binder.hasString($0.type, &seen) }) {
                 return true
             }
         }
 
         return false
+    }
+
+    /// Whether a parameter is a C string, or a value made of one: not an
+    /// object that has one, which its maker answers for.
+    static fn isGivenString(_ parameter: ParameterSymbol) -> Bool {
+        if parameter.type.isReferenceType || parameter.type is FunctionTypeSymbol {
+            return false
+        }
+
+        var seen: NamedTypeSymbol[] = []
+        return Binder.hasString(parameter.type, &seen)
     }
 
     /// Whether a parameter is a closure that is lent a C string: one that
@@ -899,6 +932,24 @@ extension Binder {
             for i in Binder.lendsString(call.function) where i < call.arguments.count {
                 checkLentString(call.arguments[i], call.function.name, body)
             }
+        }
+    }
+
+    /// A function given a C string leaves it in no global: the text may go
+    /// once the call returns, and the caller does not see that (S3227).
+    fn checkGivenStrings(_ body: BoundBlock, _ function: FunctionSymbol) {
+        if diagnosticBag.isSuppressed || !function.parameters.contains(where: { Binder.isGivenString($0) }) {
+            return
+        }
+
+        var checker = LentChecker(conversions.equivalence, body, isString: true)
+        checker.check(given: function, body)
+        if let (at, _, _) = checker.found {
+            error(
+                .ERR_LentCStringKept,
+                at.span,
+                "this may leave a 'CStr' that '\(function.name)' is given in a global, and its text may be gone once the call returns; keep a copy, its 'string' or its 'bytes', or, where the text stays, do it in an 'unsafe' block"
+            )
         }
     }
 

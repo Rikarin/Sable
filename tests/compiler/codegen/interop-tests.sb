@@ -1520,3 +1520,56 @@ fn accepted() -> Int {
     let vouched = "a".withCString { text in unsafe { text.count } }
     return text.count + bytes + both.count + kept.count + total + named + vouched + lengths("a", "b")
 }
+//=== the-text-of-a-cstring-does-not-outlive-it
+//@ run: check
+//@ view: claims
+module Test
+
+import Sable.Concurrency
+import Sable.Interop
+
+// #3164: a CString lends its pointer under the rule withCString of a text has.
+fn made(_ text: String) -> CStr => try! CString(text).withCString { $0 }  //! S3227 this gives out the 'CStr'
+
+fn reassigned() {
+    var name = try! CString("one")
+    var kept: CStr? = none
+    name.withCString { kept = $0 }  //! S3227 leave the 'CStr'
+    name = try! CString("two")
+    print("\(kept?.count ?? 0) \(name.count)")
+}
+
+final class Keeper { var text: CStr? = none }
+
+@MainActor var last: CStr? = none
+@MainActor let keeper: Keeper = Keeper()
+@MainActor var all: CStr[] = []
+let locked: Mutex<CStr?> = Mutex(none)
+
+// What a function is given it leaves in no global: its caller sees no more
+// of it than that it was called.
+@MainActor fn keep(_ text: CStr) { last = text }  //! S3227 'keep' is given in a global
+@MainActor fn keepIn(_ text: CStr) { keeper.text = text }  //! S3227 'keepIn' is given in a global
+@MainActor fn keepAll(_ text: CStr?) { if let t = text { all.append(t) } }  //! S3227 'keepAll' is given in a global
+fn keepLocked(_ text: CStr) { locked.withLock { $0 = text } }  //! S3227 'keepLocked' is given in a global
+
+struct Own {
+    @MainActor static var text: CStr? = none
+
+    @MainActor static fn keep(_ given: CStr) { text = given }  //! S3227 'keep' is given in a global
+}
+
+@MainActor fn vouched(_ text: CStr) { unsafe { last = text } }
+fn used(_ text: CStr) -> Int => text.count + text.string.count
+fn put(_ text: CStr, in keeper: Keeper) { keeper.text = text }
+
+@MainActor
+fn right() {
+    "abc".withCString { vouched($0) }
+    print("abc".withCString { used($0) })
+    "abc".withCString { text in
+        let own = Keeper()
+        put(text, in: own)
+        print(own.text?.count ?? 0)
+    }
+}

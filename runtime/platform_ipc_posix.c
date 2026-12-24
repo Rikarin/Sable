@@ -328,10 +328,36 @@ static int semaphore_try(PlatformHandle semaphore) {
     }
 }
 
+// All of them or none: what would be too many is refused before any is given
+// back, where the system says how many there are (macOS does not), and else,
+// or where another process gave some back meanwhile, those given are taken
+// again.
 static bool semaphore_release(PlatformHandle semaphore, int64_t count) {
+    sem_t *given = (sem_t *)semaphore;
+    int64_t there = 0;
+#if !defined(__APPLE__)
+    int value;
+    if (sem_getvalue(given, &value) == 0 && value > 0) {
+        there = value;
+    }
+#endif
+    if (count > (int64_t)SEM_VALUE_MAX - there) {
+        ipc_fail_with(EOVERFLOW);
+        return false;
+    }
+
     for (int64_t i = 0; i < count; i++) {
-        if (sem_post((sem_t *)semaphore) != 0) {
-            ipc_fail();
+        if (sem_post(given) != 0) {
+            int code = errno;
+            while (i > 0) {
+                if (sem_trywait(given) == 0) {
+                    i--;
+                } else if (errno != EINTR) {
+                    break;
+                }
+            }
+
+            ipc_fail_with(code);
             return false;
         }
     }

@@ -1178,6 +1178,7 @@ static bool shared_remove(const char *name);
 // waiting (1, or 0 when there is none to take, -1 failing), and given back.
 static PlatformHandle semaphore_open(const char *name, int64_t count, bool create);
 static int semaphore_try(PlatformHandle semaphore);
+// So many given back, or, failing, none.
 static bool semaphore_release(PlatformHandle semaphore, int64_t count);
 static void semaphore_close(PlatformHandle semaphore);
 static bool semaphore_remove(const char *name);

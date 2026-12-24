@@ -179,6 +179,10 @@ void sable_tasks_drain(void) {}
 
 static void tasks_start(void) {}
 
+static void handlers_leave(SableHandler *outer) {
+    (void)outer;
+}
+
 static void print_task_backtrace(void) {}
 
 static void report_tasks(void) {}

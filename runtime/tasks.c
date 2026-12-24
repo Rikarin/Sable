@@ -107,12 +107,22 @@
 // waiting — on something no task will ever give — is dropped, its frames
 // destroyed by their drop functions, so what they held is given back.
 
-typedef struct SableHandler {
+struct SableHandler {
     void (*run)(void *context);   // a cancellation handler: run as the task is cancelled
     void *context;
     struct SableHandler *next;    // the one installed before it
     bool shielded;                // installed in a cancellation shield: a cancellation does not run it
-} SableHandler;
+    int32_t references;           // its task's list, and a cancellation that is to run it
+    int32_t state;                // HANDLER_*
+    bool waited;                  // a thread waits until it has run
+    struct SableThread *runner;   // HANDLER_RUNS: where
+    struct SableHandler *outer;   // the one the thread ran that this one is run from
+};
+
+// A handler: installed; found by a cancellation, which is to run it; being
+// run, by the cancellation or by its own task, whichever comes to it first;
+// and run.
+enum { HANDLER_WAITS, HANDLER_TAKEN, HANDLER_RUNS, HANDLER_RAN };
 
 typedef struct SableGroup SableGroup;
 
@@ -796,6 +806,10 @@ static bool main_away;
 static PlatformMutex blocking_lock;
 static PlatformCondition blocking_condition;
 
+// Where a thread waits until another has run a cancellation handler.
+static PlatformMutex handler_lock;
+static PlatformCondition handler_ran;
+
 static void tasks_start(void) {
     slab_init(&main_task.frames, main_task.first_frames, sizeof main_task.first_frames);
     main_task.sleeper = -1;
@@ -809,6 +823,8 @@ static void tasks_start(void) {
     condition_init(&main_condition);
     mutex_init(&blocking_lock);
     condition_init(&blocking_condition);
+    mutex_init(&handler_lock);
+    condition_init(&handler_ran);
 }
 
 static void switch_to(SableTask *task) {
@@ -3544,9 +3560,63 @@ void *sable_actor_current(void) {
 // Under tree_lock: the handlers to run are collected, each context retained,
 // and run once the lock is let go.
 typedef struct HandlerList {
-    SableHandler *items;
+    SableHandler **items;
     int64_t count, capacity;
 } HandlerList;
+
+static void handler_release(SableHandler *handler) {
+    if (__atomic_sub_fetch(&handler->references, 1, __ATOMIC_ACQ_REL) == 0) {
+        sable_release(handler->context);
+        free(handler);
+    }
+}
+
+static void handler_ended(SableHandler *handler) {
+    __atomic_store_n(&handler->state, HANDLER_RAN, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&handler->waited, __ATOMIC_SEQ_CST)) {
+        mutex_lock(&handler_lock);
+        condition_broadcast(&handler_ran);
+        mutex_unlock(&handler_lock);
+    }
+}
+
+// The handlers the thread was in, down to 'outer', left by a panic that was
+// caught (traps.c's catch_trap): they run no more, and no one waits for them.
+static void handlers_leave(SableHandler *outer) {
+    while (handlers_running != outer) {
+        SableHandler *handler = handlers_running;
+        handlers_running = handler->outer;
+        handler_ended(handler);
+    }
+}
+
+// A handler a cancellation has taken, run if no other thread has begun to;
+// else waited for, unless this thread is in it. The caller has a reference.
+static void handler_finish(SableHandler *handler) {
+    int32_t taken = HANDLER_TAKEN;
+    SableThread *self = current_thread();
+    if (__atomic_compare_exchange_n(&handler->state, &taken, HANDLER_RUNS, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&handler->runner, self, __ATOMIC_SEQ_CST);
+        handler->outer = handlers_running;
+        handlers_running = handler;
+        handler->run(handler->context);
+        handlers_running = handler->outer;
+        handler_ended(handler);
+        return;
+    }
+
+    if (taken == HANDLER_RAN || __atomic_load_n(&handler->runner, __ATOMIC_SEQ_CST) == self) {
+        return;
+    }
+
+    mutex_lock(&handler_lock);
+    __atomic_store_n(&handler->waited, true, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&handler->state, __ATOMIC_SEQ_CST) != HANDLER_RAN) {
+        condition_wait(&handler_ran, &handler_lock, -1);
+    }
+
+    mutex_unlock(&handler_lock);
+}
 
 static void cancel(SableTask *task, HandlerList *handlers) {
     if (__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) || __atomic_load_n(&task->cancelled, __ATOMIC_RELAXED)
@@ -3563,14 +3633,15 @@ static void cancel(SableTask *task, HandlerList *handlers) {
 
         if (handlers->count == handlers->capacity) {
             handlers->capacity = handlers->capacity < 8 ? 8 : handlers->capacity * 2;
-            handlers->items = realloc(handlers->items, (size_t)handlers->capacity * sizeof(SableHandler));
+            handlers->items = realloc(handlers->items, (size_t)handlers->capacity * sizeof(SableHandler *));
             if (handlers->items == NULL) {
                 sable_trap("out of memory");
             }
         }
 
-        sable_retain(handler->context);
-        handlers->items[handlers->count++] = *handler;
+        __atomic_fetch_add(&handler->references, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&handler->state, HANDLER_TAKEN, __ATOMIC_SEQ_CST);
+        handlers->items[handlers->count++] = handler;
     }
 
     if (!shielded) {
@@ -3599,11 +3670,12 @@ static void cancel(SableTask *task, HandlerList *handlers) {
     }
 }
 
-// The handlers a cancellation found, run now that tree_lock is let go.
+// The handlers a cancellation found, run now that tree_lock is let go: each
+// has run as this returns, on this thread or its task's.
 static void run_handlers(HandlerList *handlers) {
     for (int64_t i = 0; i < handlers->count; i++) {
-        handlers->items[i].run(handlers->items[i].context);
-        sable_release(handlers->items[i].context);
+        handler_finish(handlers->items[i]);
+        handler_release(handlers->items[i]);
     }
 
     free(handlers->items);
@@ -3699,8 +3771,7 @@ void sable_task_handler_push(void (*run)(void *), void *context) {
     }
 
     sable_share(context);
-    handler->run = run;
-    handler->context = context;
+    *handler = (SableHandler){ .run = run, .context = context, .references = 1 };
     spin_lock(&hot.tree_lock);
     handler->shielded = current_task->shields > 0;
     handler->next = current_task->handlers;
@@ -3712,14 +3783,21 @@ void sable_task_handler_push(void (*run)(void *), void *context) {
     }
 }
 
-// The latest handler removed, and the object it was given, which it held, released.
+// The latest handler removed, and the object it was given, which it held,
+// released. One that a cancellation has taken has run as this returns, so
+// that none runs after what it was installed for (#2005): if the thread that
+// cancels has not come to it, it is run here.
 void sable_task_handler_pop(void) {
     spin_lock(&hot.tree_lock);
     SableHandler *handler = current_task->handlers;
     current_task->handlers = handler->next;
+    bool taken = __atomic_load_n(&handler->state, __ATOMIC_RELAXED) != HANDLER_WAITS;
     spin_unlock(&hot.tree_lock);
-    sable_release(handler->context);
-    free(handler);
+    if (taken) {
+        handler_finish(handler);
+    }
+
+    handler_release(handler);
 }
 
 void sable_task_release(void *handle) {
@@ -4139,8 +4217,7 @@ static void drop_task(SableTask *task) {
     spin_unlock(&hot.tree_lock);
     while (handler != NULL) {
         SableHandler *next = handler->next;
-        sable_release(handler->context);
-        free(handler);
+        handler_release(handler);
         handler = next;
     }
 

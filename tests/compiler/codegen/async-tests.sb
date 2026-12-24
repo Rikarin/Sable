@@ -873,3 +873,96 @@ async fn main() {
     let read = { (c: Connection) async -> String in await named(c) }
     print(await read(Connection(4)))
 }
+//=== a-cancellation-handler-has-run-as-the-call-returns
+//@ agree:
+// (#2005) It is run by the thread that cancels, here one held at a gate in
+// it: the call it was given to returned meanwhile.
+import Sable.Concurrency
+
+let gate = ManualResetEvent()
+let begun = ManualResetEvent()
+let leaves = Atomic(false)
+let returned = Atomic(false)
+let events = Mutex<String[]>([])
+let task = Task.detached {
+    await withTaskCancellationHandler(operation: {
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+
+        leaves.store(true)
+    }, onCancel: {
+        begun.set()
+        gate.wait()
+        events.withLock { $0.append("the handler ends") }
+    })
+    returned.store(true)
+    events.withLock { $0.append("the call returned") }
+}
+
+let canceller = Thread.spawn { task.cancel() }
+begun.wait()
+while !leaves.load() {
+    Thread.yield()
+}
+
+// It has every chance to return, were it to.
+for _ in 0..<20_000 where !returned.load() {
+    Thread.yield()
+}
+
+print("returned before the gate opens: \(returned.load())")
+gate.set()
+canceller.join()
+await task.value
+print(events.withLock { $0 })
+//=== a-cancellation-handler-that-panics-is-waited-for-no-more
+//@ env: SABLE_CHECK_LEAKS=0
+// (#2005) A panic in the handler, caught where the task is cancelled, ends
+// the handler; and one the task cancels itself in is no wait for itself.
+import Sable.Concurrency
+import Sable.Diagnostics
+
+let begun = Atomic(false)
+let task = Task.detached {
+    await withTaskCancellationHandler(operation: {
+        begun.store(true)
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+    }, onCancel: {
+        fatalError("in the handler")
+    })
+    return "returned"
+}
+
+while !begun.load() {
+    await Task.yield()
+}
+
+do {
+    try Task.catchingPanic { task.cancel() }
+    print("no panic")
+} catch {
+    print(error.message)
+}
+
+print(await task.value)
+
+let held = Mutex<Task<String>?>(none)
+let own = Task.detached { () async -> String in
+    while held.withLock({ $0 == none }) {
+        await Task.yield()
+    }
+
+    return await withTaskCancellationHandler(operation: {
+        held.withLock { $0 }!.cancel()
+        return "its own \(Task.isCancelled)"
+    }, onCancel: {
+        print("cancelled")
+    })
+}
+
+held.withLock { $0 = own }
+print(await own.value)
+held.withLock { $0 = none }

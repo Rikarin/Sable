@@ -398,6 +398,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     point.describing = describing_depth;
     point.described_once = described_once.scopes;
     point.globals = globals_making;
+    point.handlers = handlers_running;
     point.trap_site = sable_trap_site;
     point.images = images_held();
     point.registering_image = registering_image;

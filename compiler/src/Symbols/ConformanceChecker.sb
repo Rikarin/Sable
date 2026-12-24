@@ -1839,7 +1839,7 @@ public struct ConformanceChecker {
                 "'\(site.name)' does not conform to '\(proto.name)': "
                 + "it is missing '\(ConformanceChecker.describe(requirement))'\(ConformanceChecker.partialHint(partial?.condition))\(ConformanceChecker.unseenHint(type, requirement.name))",
                 requiredHere(),
-                requirement
+                RequirementStub(requirement, type, proto, arguments)
             )
             return
         }
@@ -1870,8 +1870,7 @@ public struct ConformanceChecker {
             // everywhere, so an array's conformance is as visible as the
             // protocol it names, and a public type's to an internal protocol
             // is internal.
-            let typeSeen = type.extendedArray == none ? type.declaredAccessibility : .Public
-            let conformedWhere = Int(typeSeen as U8) < Int(proto.declaredAccessibility as U8) ? typeSeen : proto.declaredAccessibility
+            let conformedWhere = ConformanceChecker.conformedWhere(type, proto)
             if Int(candidate.declaredAccessibility as U8) < Int(conformedWhere as U8) {
                 ConformanceChecker.report(
                     diagnostics,
@@ -1929,10 +1928,11 @@ public struct ConformanceChecker {
             return
         }
 
-        // Of several, the one nearest it: what keeps it is said.
+        // Of several, the one nearest it: what keeps it is said. Of one
+        // alone, also which of its types differs.
         var why = ""
         for candidate in candidates {
-            if let reason = ConformanceChecker.mismatch(requirement, candidate, proto, arguments, site.route), !reason.isEmpty {
+            if let reason = ConformanceChecker.mismatch(requirement, candidate, proto, arguments, site.route, sayingTypes: candidates.count == 1), !reason.isEmpty {
                 why = "; \(reason)"
                 break
             }
@@ -1952,6 +1952,13 @@ public struct ConformanceChecker {
     static fn isDefault(_ member: Symbol) -> Bool {
         let owner = (member.containingSymbol as? ExtensionSymbol)?.extendedType ?? member.containingSymbol as? NamedTypeSymbol
         return owner?.typeKind == .Protocol
+    }
+
+    /// Where a type's conformance to a protocol is seen, as far as a witness
+    /// of it must be: where both are.
+    static fn conformedWhere(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol) -> Accessibility {
+        let typeSeen = type.extendedArray == none ? type.declaredAccessibility : .Public
+        return Int(typeSeen as U8) < Int(proto.declaredAccessibility as U8) ? typeSeen : proto.declaredAccessibility
     }
 
     /// Said of a missing member that only some of the types a conformance
@@ -2023,10 +2030,9 @@ public struct ConformanceChecker {
                 .ERR_DoesNotConform,
                 site.at,
                 "'\(site.name)' does not conform to '\(proto.name)': "
-                + "it is missing '\(requirement.name): "
-                + "\(requirement.type.toDisplayString())'\(ConformanceChecker.partialHint(partial))\(ConformanceChecker.unseenHint(type, requirement.name))",
+                + "it is missing '\(DeclarationText().of(requirement))'\(ConformanceChecker.partialHint(partial))\(ConformanceChecker.unseenHint(type, requirement.name))",
                 requiredHere(),
-                requirement
+                RequirementStub(requirement, type, proto, arguments)
             )
             return
         }
@@ -2428,13 +2434,15 @@ public struct ConformanceChecker {
 
     /// Why a function does not meet a requirement, said of it where the
     /// signature the requirement asks does not say it alone, empty where it
-    /// does; none where it meets it.
+    /// does; none where it meets it. A type that differs is said only when
+    /// asked for, as this is asked of every overload.
     static fn mismatch(
         _ requirement: FunctionSymbol,
         _ candidate: FunctionSymbol,
         _ proto: NamedTypeSymbol,
         _ arguments: TypeSubstitution,
-        _ route: ConformanceRoute
+        _ route: ConformanceRoute,
+        sayingTypes: Bool = false
     ) -> String? {
         let conformer = route.giver
         let pinned = route.pinned
@@ -2480,7 +2488,7 @@ public struct ConformanceChecker {
             let expected = pinned.apply(ConformanceChecker.expectedType(requirement.parameters[i].type, rename, arguments, proto, conformer))
             let actual = pinned.apply(ConformanceChecker.actualType(candidate.parameters[i].type, candidate, view, conformer))
             if !expected.equals(actual) && !expected.isError && !actual.isError {
-                return ""
+                return sayingTypes ? "its parameter '\(candidate.parameters[i].name)' is '\(actual.toDisplayString())', and the requirement's is '\(expected.toDisplayString())'" : ""
             }
         }
 
@@ -2488,12 +2496,13 @@ public struct ConformanceChecker {
         // more: a requirement that cannot throw is not met by one that can.
         if let thrown = candidate.thrownType {
             guard let allowed = requirement.thrownType else {
-                return ""
+                return sayingTypes ? "it \(DeclarationText.throwing(thrown)), and the requirement throws nothing" : ""
             }
 
-            if !pinned.apply(ConformanceChecker.expectedType(allowed, rename, arguments, proto, conformer)).equals(pinned.apply(ConformanceChecker.actualType(thrown, candidate, view, conformer)))
-                && !thrown.isError {
-                return ""
+            let expectedError = pinned.apply(ConformanceChecker.expectedType(allowed, rename, arguments, proto, conformer))
+            let actualError = pinned.apply(ConformanceChecker.actualType(thrown, candidate, view, conformer))
+            if !expectedError.equals(actualError) && !thrown.isError {
+                return sayingTypes ? "it throws '\(actualError.toDisplayString())', and the requirement throws '\(expectedError.toDisplayString())'" : ""
             }
         }
 
@@ -2502,10 +2511,9 @@ public struct ConformanceChecker {
         // A class's Self is held to more by 'givesSelf', which says so.
         if requirement.functionKind != .Initializer {
             let expectedReturn = pinned.apply(ConformanceChecker.expectedType(requirement.returnType, rename, arguments, proto, conformer))
-            if !expectedReturn.equals(pinned.apply(ConformanceChecker.actualType(candidate.returnType, candidate, view, conformer)))
-                && !expectedReturn.isError
-                && !candidate.returnType.isError {
-                return ""
+            let actualReturn = pinned.apply(ConformanceChecker.actualType(candidate.returnType, candidate, view, conformer))
+            if !expectedReturn.equals(actualReturn) && !expectedReturn.isError && !candidate.returnType.isError {
+                return sayingTypes ? "it gives '\(actualReturn.toDisplayString())', and the requirement gives '\(expectedReturn.toDisplayString())'" : ""
             }
         }
 
@@ -2518,10 +2526,11 @@ public struct ConformanceChecker {
             }
 
             if (given.modifier == .InOut) != (wanted.modifier == .InOut) || (given.modifier == .Out) != (wanted.modifier == .Out) {
-                let named = given.modifier == .Out || wanted.modifier == .Out ? "out" : "inout"
-                return given.modifier == .InOut || given.modifier == .Out
-                    ? "its parameter '\(given.name)' is '\(named)', and the requirement's is not"
-                    : "its parameter '\(given.name)' is not '\(named)', and the requirement's is"
+                let itsOwn = given.modifier == .InOut ? "inout" : given.modifier == .Out ? "out" : ""
+                let asked = wanted.modifier == .InOut ? "inout" : wanted.modifier == .Out ? "out" : ""
+                return itsOwn.isEmpty ? "its parameter '\(given.name)' is not '\(asked)', and the requirement's is"
+                    : asked.isEmpty ? "its parameter '\(given.name)' is '\(itsOwn)', and the requirement's is not"
+                    : "its parameter '\(given.name)' is '\(itsOwn)', and the requirement's is '\(asked)'"
             }
         }
 
@@ -2951,19 +2960,8 @@ public struct ConformanceChecker {
         })
     }
 
-    static fn describe(_ function: FunctionSymbol) -> String {
-        var written: String[] = []
-        for parameter in function.parameters {
-            written.append("\(parameter.name): \(parameter.type.toDisplayString())")
-        }
-
-        let parameters = written.joined(separator: ", ")
-        return match function.functionKind {
-            case .Initializer => "init(\(parameters))"
-            case .Operator    => "operator \(function.name) (\(parameters)) -> \(function.returnType.toDisplayString())"
-            default           => "fn \(function.name)(\(parameters)) -> \(function.returnType.toDisplayString())"
-        }
-    }
+    /// A requirement as its protocol declares it.
+    static fn describe(_ function: FunctionSymbol) -> String => DeclarationText().of(function)
 
     static fn report(
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
@@ -2971,7 +2969,7 @@ public struct ConformanceChecker {
         _ at: Symbol,
         _ message: String,
         _ related: DiagnosticLocation? = none,
-        _ missing: Symbol? = none
+        _ missing: RequirementStub? = none
     ) {
         // A conformance failure belongs to the type, but an override mistake
         // belongs to the member that made it. A missing requirement can be
@@ -2981,8 +2979,8 @@ public struct ConformanceChecker {
             diagnostic.related.append(location)
         }
 
-        if let requirement = missing, let type = at as? NamedTypeSymbol {
-            diagnostic = QuickFixes.stub(diagnostic, type, requirement)
+        if let stub = missing, let type = at as? NamedTypeSymbol {
+            diagnostic = QuickFixes.stub(diagnostic, type, stub)
         }
 
         let anchor = at.declarations.isEmpty ? none : at.declarations[0]

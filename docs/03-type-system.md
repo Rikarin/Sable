@@ -258,7 +258,11 @@ value. It is not one where `P` has
 - a `static` member or an initialiser, as an existential is no type that has
   one;
 - a requirement that takes `Self`, as two existentials may hold values of two
-  types;
+  types: as a parameter, or as what a property or a subscript of a type that
+  mentions `Self` is set to;
+- a requirement that gives a type made of `Self`, a `(Self) -> Int`, a
+  `Box<Self>` or a `(Self, Int)`, as a value of it is of one value's own type. A
+  `Self`, a `Self?` and a `Self[]` are given, each `Self` as an existential;
 - an associated type a member is of, as each value has its own.
 
 So an `any Shape` with `fn area() -> Int` is a `Shape`, and `total(shapes)` for

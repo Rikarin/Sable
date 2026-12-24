@@ -72,6 +72,29 @@ extension Conversions {
         return none
     }
 
+    static fn isOfSelf(_ type: TypeSymbol, _ proto: NamedTypeSymbol) -> Bool {
+        return type.equals(proto) || (proto.selfTypeParameter.map({ Binder.mentions(type, $0) }) ?? false)
+    }
+
+    /// Whether what a requirement gives is one the existential can give: of
+    /// no Self, or a Self, or an optional or an array of them, each put in
+    /// an existential. A 'Box<Self>' or a '(Self) -> Int' is of the type of
+    /// the value it came from, and no 'Box<any P>' or '(any P) -> Int'.
+    static fn givesErasable(_ type: TypeSymbol, _ proto: NamedTypeSymbol) -> Bool {
+        guard let own = proto.selfTypeParameter, Binder.mentions(type, own) else {
+            return true
+        }
+
+        var given = type
+        if let optional = type as? OptionalTypeSymbol {
+            given = optional.underlyingType
+        } else if let array = type as? ArrayTypeSymbol, array.arrayKind == .Grow || array.arrayKind == .Fixed {
+            given = array.elementType
+        }
+
+        return given === own
+    }
+
     static fn asksOfItsType(_ member: Symbol, _ proto: NamedTypeSymbol) -> String? {
         let named = "'\(proto.name).\(member.name)'"
         if let function = member as? FunctionSymbol {
@@ -86,6 +109,15 @@ extension Conversions {
 
             if function.isStatic {
                 return "\(named) is static, and an existential has none"
+            }
+
+            // What a subscript is set to through one existential, as a property.
+            if function.functionKind == .Subscript, function.hasSetter, Conversions.isOfSelf(function.returnType, proto) {
+                return "\(named) is set to a 'Self', and two existentials may hold values of two types"
+            }
+
+            if !Conversions.givesErasable(function.returnType, proto) {
+                return "\(named) gives '\(function.returnType.toDisplayString())', which each value's own type says"
             }
 
             for associated in proto.associatedTypes {
@@ -108,8 +140,12 @@ extension Conversions {
             }
 
             // What is stored through one existential may be another type's.
-            if let own = proto.selfTypeParameter, property.isComputed ? property.hasSetter : property.isMutable, property.type.equals(proto) || Binder.mentions(property.type, own) {
+            if property.isComputed ? property.hasSetter : property.isMutable, Conversions.isOfSelf(property.type, proto) {
                 return "\(named) is set to a 'Self', and two existentials may hold values of two types"
+            }
+
+            if !Conversions.givesErasable(property.type, proto) {
+                return "\(named) is '\(property.type.toDisplayString())', which each value's own type says"
             }
         }
 

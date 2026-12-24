@@ -297,6 +297,12 @@ is kept: a write to it, an `append` or a `removeLast()` then traps, "an array of
 @noncopy values changed while a slice of it is kept". Giving the variable
 another array, or `clear()`, leaves the elements to the slice.
 
+A function's value only borrows what it is given, whatever it is a value of, so
+a function that keeps a `@noncopy` value it is given, by a `consuming`
+parameter or as an initialiser, cannot be one: `let g: (File) -> Int = eat` is
+an error (S3058). Call it where the value is, or give a closure what the value
+is made of.
+
 An error may be `@noncopy` where a function says which it throws, `throws(E)`:
 a `catch` that names it has the error itself, which ends with the catch or is
 thrown on, and one whose `where` does not hold gives it back for the next.

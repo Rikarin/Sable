@@ -1647,6 +1647,10 @@ static void destroy_string_element(void *element) {
     sable_release(*(void **)element);
 }
 
+static void visit_string_element(void *element) {
+    sable_heap_visit(*(void **)element);
+}
+
 // ---- Bytes as text (first_invalid_utf8 and make_string are in strings.c)
 
 // A slice of bytes reaches the runtime as its buffer (null when empty),
@@ -1785,7 +1789,7 @@ SableString *sable_string_from_ascii_words(uint64_t a, uint64_t b, uint64_t c, u
 
 static const SableMetadata string_array_metadata = {
     sable_array_destroy, "[String]", sizeof(void *), copy_string_element, destroy_string_element,
-    sizeof(SableArray), _Alignof(SableArray), NULL, NULL,
+    sizeof(SableArray), _Alignof(SableArray), visit_string_element, NULL,
 };
 
 // The first of the byte from 'at' up to 'end', or NULL: what memchr finds, and

@@ -423,10 +423,22 @@ static void check_shared(SableObject *object) {
     visit_hook = saved;
 }
 
-// Each strong reference the object holds: a class's fields, an array's elements.
+// Each strong reference the object holds: a class's fields, an array's
+// elements. An array whose elements there is something to destroy of has a
+// visitor for them, be it one that finds nothing: the runtime's own metadata
+// without one would leave what the array holds counted by one thread as the
+// array is shared, with nothing to say so (#1809).
 static void visit_object(SableObject *object) {
     const SableMetadata *type = object->type;
-    if (type == NULL || type->visit == NULL || (object_flags(object) & SABLE_DEINITED)) {
+    if (type == NULL || (object_flags(object) & SABLE_DEINITED)) {
+        return;
+    }
+
+    if (type->visit == NULL) {
+        if (type->destroy == sable_array_destroy && type->destroy_element != NULL) {
+            sable_trap("an array's type destroys its elements and visits none");
+        }
+
         return;
     }
 

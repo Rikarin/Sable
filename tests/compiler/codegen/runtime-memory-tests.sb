@@ -77,3 +77,81 @@ fn main() {
     print("\(asMany.0) \(asMany.1)")
     print(kept.capacity)
 }
+//=== the-strings-of-a-split-array-are-shared-with-it
+//@ run: run
+//@ agree: run -O0
+//@ env: SABLE_CHECK_SHARED=1
+// Two tasks that read one array the runtime made: its strings are counted
+// atomically, as the array is. They were not, and the counts raced.
+module P
+
+import Sable.Concurrency
+
+fn count(_ parts: String[]) -> Int {
+    var held: String[] = []
+    var n = 0
+    for i in 0..<300000 {
+        held.append(parts[i % 3])
+        if held.count > 50 { held.clear() }
+        n += held.count % 2
+    }
+
+    return n
+}
+
+@main
+fn main() async {
+    let parts = "first field,second field,third field".split(',')
+    let a = Task.spawn { count(parts) }
+    let b = Task.spawn { count(parts) }
+    print(await a.value + await b.value)
+    print(parts)
+}
+//=== the-shared-check-sees-the-strings-of-a-split-array
+//@ run: run
+//@ env: SABLE_CHECK_SHARED=1
+// A string counted by one thread put, as bits, into a split array another
+// thread has reached: no store shares it, and the check says so as the array
+// goes.
+module P
+
+import Sable.Concurrency
+
+fn plant(_ text: String) {
+    let shared = text.split(',')
+    _ = Thread.spawn { shared.count }.join()
+    var local = [text + "!"]
+    let bits = local.withMutablePointer { start in
+        unsafe {
+            let bits = start.cast(to: Int.self).load()
+            start.cast(to: Int.self).store(0)
+            return bits
+        }
+    }
+
+    shared.withPointer { start in
+        unsafe { start.cast(to: Int.self).store(bits) }
+    }
+}
+
+@main
+fn main() {
+    plant("a,b")
+}
+//=== a-heap-snapshot-says-what-holds-a-split-arrays-strings
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+
+import Sable.Diagnostics
+
+@main
+fn main() {
+    let long = "x".repeated(5000)
+    let parts = (long + ",b").split(',')
+    for each in Heap.snapshot(retainers: true)!.retainers {
+        if each.path.count > 1 && each.retainedBytes > 5000 { print(each) }
+    }
+
+    print(parts.count)
+}

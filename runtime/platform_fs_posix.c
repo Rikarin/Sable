@@ -758,7 +758,13 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
 
     mode_t mode = info.st_mode & 0777;
     // Writable while it is written, whatever it is to be.
-    int target = open(to, O_WRONLY | O_CREAT | O_CLOEXEC | (replace ? 0 : O_EXCL), mode | 0200);
+    int target = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode | 0200);
+    bool made = target >= 0;
+    if (!made && replace && errno == EEXIST) {
+        // (Made still where a link there leads to nothing.)
+        target = open(to, O_WRONLY | O_CREAT | O_CLOEXEC, mode | 0200);
+    }
+
     if (target < 0 || fstat(target, &there) != 0) {
         file_failed(error);
         if (target >= 0) {
@@ -788,6 +794,16 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
             copied = false;
         }
 #endif
+        // As a clone has it, and CopyFileEx; a file system that keeps no
+        // time to set is no failure.
+        if (copied && S_ISREG(there.st_mode)) {
+#if defined(__APPLE__)
+            struct timespec times[2] = { { 0, UTIME_OMIT }, info.st_mtimespec };
+#else
+            struct timespec times[2] = { { 0, UTIME_OMIT }, info.st_mtim };
+#endif
+            (void)futimens(target, times);
+        }
     }
 
     close(source);
@@ -797,7 +813,7 @@ static bool file_copy(const char *from, const char *to, bool replace, FileError 
     }
 
     // Nothing was there before: no part of a copy is left.
-    if (!copied && !replace) {
+    if (!copied && made) {
         unlink(to);
     }
 

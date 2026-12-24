@@ -8,11 +8,16 @@ static bool is_file(const wchar_t *name) {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-// 'name' as it is, or with '.exe' or '.com' after it: the first that is a file.
-static wchar_t *with_extension(const wchar_t *name) {
+// Which names of a program's file are looked for: the one given, or that with
+// the extension Windows gives a program after it.
+enum { NAME_AS_GIVEN = 1, NAME_WITH_EXTENSION = 2 };
+
+// 'name' as it is, or with '.exe' or '.com' after it, as 'names' says: the
+// first that is a file.
+static wchar_t *with_extension(const wchar_t *name, int names) {
     static const wchar_t *const extensions[] = { L"", L".exe", L".com" };
     size_t length = wcslen(name);
-    for (size_t i = 0; i < sizeof extensions / sizeof *extensions; i++) {
+    for (size_t i = names & NAME_AS_GIVEN ? 0 : 1; i < (names & NAME_WITH_EXTENSION ? 3 : 1); i++) {
         size_t extra = wcslen(extensions[i]);
         wchar_t *candidate = malloc((length + extra + 1) * sizeof(wchar_t));
         memcpy(candidate, name, length * sizeof(wchar_t));
@@ -27,14 +32,42 @@ static wchar_t *with_extension(const wchar_t *name) {
     return NULL;
 }
 
+// The first file of the name, as 'names' says, in the directories of 'path'.
+static wchar_t *find_on_path(const wchar_t *path, const wchar_t *wide, int names) {
+    size_t name_length = wcslen(wide);
+    wchar_t *found = NULL;
+    for (const wchar_t *entry = path; found == NULL && *entry != L'\0';) {
+        const wchar_t *end = wcschr(entry, L';');
+        size_t length = end == NULL ? wcslen(entry) : (size_t)(end - entry);
+        if (length > 0) {
+            wchar_t *candidate = malloc((length + name_length + 2) * sizeof(wchar_t));
+            memcpy(candidate, entry, length * sizeof(wchar_t));
+            candidate[length] = L'\\';
+            memcpy(candidate + length + 1, wide, (name_length + 1) * sizeof(wchar_t));
+            found = with_extension(candidate, names);
+            free(candidate);
+        }
+
+        if (end == NULL) {
+            break;
+        }
+
+        entry = end + 1;
+    }
+
+    return found;
+}
+
 // The program's path: the name itself when it holds a path, else the first
 // program of that name on PATH — as POSIX finds one, but with the extension
-// Windows gives a program, which the name may leave out. NULL when there is
-// none.
+// Windows gives a program, which the name may leave out. A name with none is
+// looked for with one in every directory first, as CreateProcess does: a file
+// of the bare name is seldom a program, but a shell's script that stands
+// beside one or before it (#1958). NULL when there is none.
 static wchar_t *find_program(const char *name) {
     wchar_t *wide = to_wide(name);
     if (strpbrk(name, "/\\:") != NULL) {
-        wchar_t *found = with_extension(wide);
+        wchar_t *found = with_extension(wide, NAME_AS_GIVEN | NAME_WITH_EXTENSION);
         free(wide);
         return found;
     }
@@ -47,25 +80,14 @@ static wchar_t *find_program(const char *name) {
 
     wchar_t *path = malloc((size_t)size * sizeof(wchar_t));
     GetEnvironmentVariableW(L"PATH", path, size);
-    size_t name_length = wcslen(wide);
-    wchar_t *found = NULL;
-    for (wchar_t *entry = path; found == NULL && *entry != L'\0';) {
-        wchar_t *end = wcschr(entry, L';');
-        size_t length = end == NULL ? wcslen(entry) : (size_t)(end - entry);
-        if (length > 0) {
-            wchar_t *candidate = malloc((length + name_length + 2) * sizeof(wchar_t));
-            memcpy(candidate, entry, length * sizeof(wchar_t));
-            candidate[length] = L'\\';
-            memcpy(candidate + length + 1, wide, (name_length + 1) * sizeof(wchar_t));
-            found = with_extension(candidate);
-            free(candidate);
+    wchar_t *found;
+    if (strchr(name, '.') != NULL) {
+        found = find_on_path(path, wide, NAME_AS_GIVEN | NAME_WITH_EXTENSION);
+    } else {
+        found = find_on_path(path, wide, NAME_WITH_EXTENSION);
+        if (found == NULL) {
+            found = find_on_path(path, wide, NAME_AS_GIVEN);
         }
-
-        if (end == NULL) {
-            break;
-        }
-
-        entry = end + 1;
     }
 
     free(path);

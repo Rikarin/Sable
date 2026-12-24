@@ -503,10 +503,11 @@ static HANDLE lock_open(const wchar_t *path, DWORD *code, bool *removing) {
     LastStatusCall last_status = (LastStatusCall)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetLastNtStatus");
     HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     // Windows' code is the same for a directory that may not be written; the
-    // kernel's, which it was made from, is STATUS_DELETE_PENDING.
+    // kernel's, which it was made from, is STATUS_DELETE_PENDING, or
+    // STATUS_FILE_DELETED where the removal was done as this opened it.
     LONG status = last_status == NULL ? 0 : last_status();
     *code = GetLastError();
-    *removing = file == INVALID_HANDLE_VALUE && *code == ERROR_ACCESS_DENIED && status == (LONG)0xC0000056;
+    *removing = file == INVALID_HANDLE_VALUE && *code == ERROR_ACCESS_DENIED && (status == (LONG)0xC0000056 || status == (LONG)0xC0000123);
     return file;
 }
 
@@ -516,6 +517,13 @@ static PlatformHandle lock_try(const char *path) {
     bool removing;
     HANDLE file = lock_open(wide, &code, &removing);
     if (removing) {
+        Sleep(1);
+        file = lock_open(wide, &code, &removing);
+    }
+
+    // Windows Server says it in other ways too, now and then: what may not be
+    // written is denied each time, and a removal is over by then.
+    for (int tries = 0; tries < 10 && file == INVALID_HANDLE_VALUE && !removing && code == ERROR_ACCESS_DENIED; tries++) {
         Sleep(1);
         file = lock_open(wide, &code, &removing);
     }

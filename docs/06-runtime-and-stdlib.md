@@ -5631,7 +5631,10 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   application's (`ControllerOptions.filters`), the controller's, the
   action's (`@filter`) — have the stages of MVC's authorization, action,
   result and exception filters; `@authorize("policy")` names
-  `AuthorizationPolicies` (403), `@allowAnonymous` skips them.
+  `AuthorizationPolicies` (403), `@allowAnonymous` skips them. The generator
+  reads string literals alone: a constant or an interpolation, an `@authorize`
+  that names nothing, an attribute where it says nothing, are errors, never
+  left out.
   `ActionResult<T>` is a value or another result; a value is written in
   the first of the formats (`ResponseFormat`: JSON, XML) the request's
   `Accept` takes, or as `@produces` says, else 406; `@consumes` is 415.

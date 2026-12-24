@@ -17,6 +17,9 @@ import Sable.Text
 // ('@apiVersion', '@authorize', '@allowAnonymous', '@filter', '@produces',
 // '@consumes'). A parameter's attribute says where it is bound from
 // ('@route', '@query', '@header', '@body', '@service'), else its type does.
+//
+// What an attribute says and is not understood here is an error, never left
+// out: a policy left out is an action open to everyone.
 @generator(
     "controller",
     members: ["get", "post", "put", "patch", "delete", "route", "query", "header", "body", "service", "authorize", "allowAnonymous", "filter", "apiVersion", "produces", "consumes"]
@@ -88,7 +91,15 @@ fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
 
     let trigger = declaration.trigger
     var base = "[controller]"
+    var said: String[] = []
     for argument in trigger.arguments {
+        if said.contains(argument.label) {
+            let what = argument.label.isEmpty ? "its route" : "'\(argument.label):'"
+            output.error("'@controller' says \(what) twice", at: declaration.location)
+            return none
+        }
+
+        said.append(argument.label)
         if argument.label.isEmpty {
             guard let text = argument.string else {
                 output.error("'@controller' takes its route as a string literal: '@controller(\"api/[controller]\")'", at: declaration.location)
@@ -105,6 +116,10 @@ fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
     let controllerName = shortName(declaration.name)
     let common = Settings.of(controller: trigger, declaration.location, &output)
     var wrong = common == none
+    if !placed(declaration, &output) {
+        wrong = true
+    }
+
     let made = making(declaration, &output)
     if made == none {
         wrong = true
@@ -130,7 +145,7 @@ fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
                 for argument in attribute.arguments {
                     if argument.label.isEmpty && argument.string != none && template == none {
                         template = argument.string
-                    } else if argument.label == "name" && argument.string != none {
+                    } else if argument.label == "name" && argument.string != none && routeName == none {
                         routeName = argument.string
                     } else {
                         output.error("'@\(attribute.name)' takes the action's route and 'name:', each a string literal", at: method.location)
@@ -230,17 +245,130 @@ fn routeParameters(_ route: String) -> String[] {
     return names
 }
 
-// The strings of an argument's text: '"a"' or '["a", "b"]'.
-fn strings(_ text: String) -> String[] {
-    var found: String[] = []
-    let pieces = text.split('"')
-    var i = 1
-    while i < pieces.count {
-        found.append(pieces[i].toString())
-        i += 2
+// What is said of an action, by the attributes that say it.
+fn sayings() -> String[] {
+    return ["authorize", "allowAnonymous", "filter", "apiVersion", "produces", "consumes"]
+}
+
+// Whether each attribute read here is where it is read: what is said of an
+// action on an action, where a parameter is bound from on a parameter. An
+// error at each that is not.
+fn placed(_ declaration: Declaration, _ output: inout Output) -> Bool {
+    var right = true
+    for method in declaration.methods {
+        let isAction = method.attributes.contains(where: { verbs().contains($0.name) })
+        for attribute in method.attributes {
+            if !isAction && sayings().contains(attribute.name) {
+                output.error("'@\(attribute.name)' is said of an action; '\(method.name)' has no verb's attribute ('@get', '@post', '@put', '@patch', '@delete')", at: method.location)
+                right = false
+            } else if ["route", "query", "header", "body", "service"].contains(attribute.name) {
+                output.error("'@\(attribute.name)' is put on a parameter: it says where that is bound from, nothing of '\(method.name)'", at: method.location)
+                right = false
+            }
+        }
+
+        for parameter in method.parameters {
+            if !unread(parameter.attributes, "the parameter '\(parameter.name)'", parameter.location, &output) {
+                right = false
+            }
+        }
     }
 
-    return found
+    for member in declaration.initializers {
+        if !unread(member.attributes, "an initialiser", member.location, &output) {
+            right = false
+        }
+    }
+
+    for member in declaration.properties {
+        if !unread(member.attributes, "the property '\(member.name)'", member.location, &output) {
+            right = false
+        }
+    }
+
+    for field in declaration.fields {
+        if !unread(field.attributes, "the field '\(field.name)'", field.location, &output) {
+            right = false
+        }
+    }
+
+    return right
+}
+
+// Whether none of the attributes is one of a method; else an error.
+fn unread(_ attributes: AttributeUse[], _ what: String, _ location: Location, _ output: inout Output) -> Bool {
+    for attribute in attributes {
+        if sayings().contains(attribute.name) || verbs().contains(attribute.name) {
+            output.error("'@\(attribute.name)' is put on a controller's method, not on \(what)", at: location)
+            return false
+        }
+    }
+
+    return true
+}
+
+// The strings of an attribute's argument, a string literal or an array
+// literal of them; none, with an error, if it is anything else (a constant,
+// an interpolation) or an array of none: its value is not known here.
+fn strings(_ argument: Argument, _ what: String, _ location: Location, _ output: inout Output) -> String[]? {
+    if let text = argument.string {
+        return [text]
+    }
+
+    if let texts = literals(argument.text) {
+        if !texts.isEmpty {
+            return texts
+        }
+    }
+
+    output.error("\(what) takes string literals, one or more: '\(argument.text)' is none", at: location)
+    return none
+}
+
+// The strings of an array literal of plain string literals; none if it is
+// not one.
+fn literals(_ text: String) -> String[]? {
+    let written = text.trimmed().toString()
+    if !written.hasPrefix("[") || !written.hasSuffix("]") {
+        return none
+    }
+
+    var found: String[] = []
+    var current = ""
+    var inside = false
+    var escaped = false
+    // Whether a literal may begin: after '[' and each ','.
+    var expects = true
+    for c in written.trimmingPrefix("[").trimmingSuffix("]") {
+        if escaped {
+            // Another escape, or an interpolation.
+            if c != '"' && c != '\\' {
+                return none
+            }
+
+            current = "\(current)\(c)"
+            escaped = false
+        } else if inside {
+            if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                found.append(current)
+                inside = false
+            } else {
+                current = "\(current)\(c)"
+            }
+        } else if c == '"' && expects {
+            current = ""
+            inside = true
+            expects = false
+        } else if c == ',' && !expects {
+            expects = true
+        } else if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            return none
+        }
+    }
+
+    return inside ? none : found
 }
 
 // "1.0" as code: 'ApiVersion(1, 0)'; none if it is not a version.
@@ -284,20 +412,31 @@ struct Settings {
     static fn of(controller trigger: AttributeUse, _ location: Location, _ output: inout Output) -> Settings? {
         var settings = Settings()
         for argument in trigger.arguments {
+            if argument.label.isEmpty {
+                continue
+            }
+
+            if argument.label == "filters" {
+                settings.filterLists.append(argument.text)
+                continue
+            }
+
+            guard let texts = strings(argument, "'@controller' '\(argument.label):'", location, &output) else {
+                return none
+            }
+
             if argument.label == "versions" {
-                guard let versions = Settings.versions(argument.text, location, &output) else {
+                guard let versions = Settings.versions(texts, location, &output) else {
                     return none
                 }
 
                 settings.versions = versions
             } else if argument.label == "authorize" {
-                settings.policies = strings(argument.text)
-            } else if argument.label == "filters" {
-                settings.filterLists.append(argument.text)
+                settings.policies = texts
             } else if argument.label == "produces" {
-                settings.produces = strings(argument.text)
+                settings.produces = texts
             } else if argument.label == "consumes" {
-                settings.consumes = strings(argument.text)
+                settings.consumes = texts
             }
         }
 
@@ -308,34 +447,59 @@ struct Settings {
     static fn of(action method: Member, _ output: inout Output) -> Settings? {
         var settings = Settings()
         for attribute in method.attributes {
-            if attribute.name == "apiVersion" {
-                var texts: String[] = []
-                for argument in attribute.arguments {
-                    texts.append(argument.text)
-                }
+            if !sayings().contains(attribute.name) {
+                continue
+            }
 
-                guard let versions = Settings.versions(texts.joined(separator: ","), method.location, &output) else {
+            if attribute.name == "allowAnonymous" {
+                if !attribute.arguments.isEmpty {
+                    output.error("'@allowAnonymous' takes no arguments", at: method.location)
                     return none
                 }
 
-                settings.versions.append(contentsOf: versions)
-            } else if attribute.name == "authorize" {
-                for argument in attribute.arguments {
-                    settings.policies.append(contentsOf: strings(argument.text))
-                }
-            } else if attribute.name == "allowAnonymous" {
                 settings.allowsAnonymous = true
-            } else if attribute.name == "filter" {
-                for argument in attribute.arguments {
+                continue
+            }
+
+            if attribute.arguments.isEmpty {
+                let what = match attribute.name {
+                    case "authorize"  => "the policies a request must meet: '@authorize(\"name\")'"
+                    case "filter"     => "a filter: '@filter(Name())'"
+                    case "apiVersion" => "versions: '@apiVersion(\"1.0\")'"
+                    default           => "media types: '@\(attribute.name)(\"application/json\")'"
+                }
+
+                output.error("'@\(attribute.name)' names \(what)", at: method.location)
+                return none
+            }
+
+            for argument in attribute.arguments {
+                if !argument.label.isEmpty {
+                    output.error("'@\(attribute.name)' takes no '\(argument.label):'", at: method.location)
+                    return none
+                }
+
+                if attribute.name == "filter" {
                     settings.filters.append(argument.text)
+                    continue
                 }
-            } else if attribute.name == "produces" {
-                for argument in attribute.arguments {
-                    settings.produces.append(contentsOf: strings(argument.text))
+
+                guard let texts = strings(argument, "'@\(attribute.name)'", method.location, &output) else {
+                    return none
                 }
-            } else if attribute.name == "consumes" {
-                for argument in attribute.arguments {
-                    settings.consumes.append(contentsOf: strings(argument.text))
+
+                if attribute.name == "apiVersion" {
+                    guard let versions = Settings.versions(texts, method.location, &output) else {
+                        return none
+                    }
+
+                    settings.versions.append(contentsOf: versions)
+                } else if attribute.name == "authorize" {
+                    settings.policies.append(contentsOf: texts)
+                } else if attribute.name == "produces" {
+                    settings.produces.append(contentsOf: texts)
+                } else if attribute.name == "consumes" {
+                    settings.consumes.append(contentsOf: texts)
                 }
             }
         }
@@ -343,9 +507,9 @@ struct Settings {
         return settings
     }
 
-    static fn versions(_ text: String, _ location: Location, _ output: inout Output) -> String[]? {
+    static fn versions(_ texts: String[], _ location: Location, _ output: inout Output) -> String[]? {
         var versions: String[] = []
-        for each in strings(text) {
+        for each in texts {
             guard let code = version(each) else {
                 output.error("'\(each)' is not an API version: a major and a minor number, as \"1.0\"", at: location)
                 return none
@@ -464,10 +628,15 @@ fn source(of parameter: Parameter, _ routeNames: String[], _ output: inout Outpu
     for (attributeName, source) in sources {
         if let attribute = parameter.attribute(named: attributeName) {
             var named = parameter.name
-            for argument in attribute.arguments {
-                if let text = argument.string {
-                    named = text
+            let takesName = source != .Body && source != .Service
+            if let argument = attribute.arguments.first {
+                guard let text = argument.string, takesName && argument.label.isEmpty && attribute.arguments.count == 1 else {
+                    let what = takesName ? "one name, a string literal: '@\(attributeName)(\"name\")'" : "no arguments"
+                    output.error("'@\(attributeName)' takes \(what)", at: parameter.location)
+                    return none
                 }
+
+                named = text
             }
 
             found.append((source, named))

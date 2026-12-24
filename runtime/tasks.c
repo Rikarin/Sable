@@ -1037,13 +1037,19 @@ static bool must_look(void) {
     return lone && __atomic_load_n(&hot.watched, __ATOMIC_SEQ_CST) == 0;
 }
 
+static bool quiescent(void);
+
 // And whether the main thread, about to wait in the reactor as the thread
 // that runs every task, must not: a task of its own is queued, the pool has
-// been started, or what it waits for is done. Whoever does one of them then
-// wakes the reactor.
-static bool main_must_look(const int32_t *done) {
+// been started, what it waits for is done, or nothing more will happen, as
+// the last thread may have ended since it looked (main_loop). Whoever does
+// one of them then wakes the reactor. With nothing more to happen it waits
+// all the same for a signal or a file's change that a task waits for, unless
+// the program 'ends'.
+static bool main_must_look(const int32_t *done, bool ends) {
     return __atomic_load_n(&hot.main_head, __ATOMIC_SEQ_CST) != NULL || __atomic_load_n(&worker_count, __ATOMIC_SEQ_CST) > 0
-           || (done != NULL && __atomic_load_n(done, __ATOMIC_SEQ_CST));
+           || (done != NULL && __atomic_load_n(done, __ATOMIC_SEQ_CST))
+           || (quiescent() && (ends || __atomic_load_n(&waits.background_waiting, __ATOMIC_SEQ_CST) == 0));
 }
 
 // Tasks that are left to the workers that run, while one watches — sleeps for
@@ -2118,8 +2124,9 @@ static void io_event_reset(int64_t handle) {
 // other thread is in it, and wakes the tasks it says may go on. Whether it
 // was this thread's turn. The sleepers due are served by whoever looks for
 // work next. The main thread waits here only while it runs every task, and
-// says what else it waits for ('done', as main_loop's).
-static bool poll_reactor(bool block, const int32_t *done) {
+// says what else it waits for ('done', as main_loop's), and whether it does so
+// only until nothing more will happen ('ends').
+static bool poll_reactor(bool block, const int32_t *done, bool ends) {
     if (!__atomic_load_n(&reactor_on, __ATOMIC_ACQUIRE) || __atomic_load_n(&hot.polling, __ATOMIC_RELAXED)) {
         return false;
     }
@@ -2131,7 +2138,7 @@ static bool poll_reactor(bool block, const int32_t *done) {
 
     // Looked at after 'polling' is set: a task queued after this sees it
     // set, and wakes the reactor.
-    if (block && (must_look() || (current_worker == NULL && main_must_look(done)))) {
+    if (block && (must_look() || (current_worker == NULL && main_must_look(done, ends)))) {
         if (current_worker != NULL) {
             active_begin();
         }
@@ -3144,7 +3151,7 @@ static const int64_t WATCH = 100000;
 // meanwhile, and is when this returns.
 static bool park(Worker *self, bool watches) {
     // One parked worker waits in the reactor instead, for sockets and timers.
-    if (!watches && poll_reactor(true, NULL)) {
+    if (!watches && poll_reactor(true, NULL, false)) {
         return false;
     }
 
@@ -3310,7 +3317,7 @@ static void worker_main(void *argument) {
         // A worker kept busy looks at the reactor now and then, so
         // that sockets ready are heard of while no worker parks.
         if ((++self->polls & 63) == 0 && __atomic_load_n(&waits.io_waiting, __ATOMIC_RELAXED) > 0) {
-            poll_reactor(false, NULL);
+            poll_reactor(false, NULL, false);
         }
 
         leave_time();
@@ -4219,7 +4226,7 @@ static void main_loop(SableTask *until, const int32_t *done) {
             // With no pool, the main thread is the one that waits in the reactor.
             __atomic_store_n(&hot.main_waiting, 0, __ATOMIC_SEQ_CST);
             mutex_unlock(&park_lock);
-            poll_reactor(true, done);
+            poll_reactor(true, done, until == NULL && done == NULL);
             continue;
         }
 

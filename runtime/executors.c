@@ -397,7 +397,7 @@ void sable_local_executor_run(int64_t handle) {
         // No worker sees to the sleepers and the sockets: a loop that never
         // waits would hear of none.
         wake_sleepers();
-        poll_reactor(false, NULL);
+        poll_reactor(false, NULL, false);
     }
 
     local_run(executor);

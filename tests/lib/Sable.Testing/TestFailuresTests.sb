@@ -1,0 +1,225 @@
+module TestFailuresTests
+
+// What a test knows of its own failures, and what it asked to have run when
+// it fails (TestContext.failureCount and onFailure). The tests marked
+// explicit fail, and are run by those that see how. Run with
+//     tools/stdlib-coverage.sh Sable.Testing
+
+import Sable.Diagnostics
+import Sable.Testing
+
+@derive(Equatable, Debug)
+enum Oops: Error {
+    Bad
+}
+
+// Says that the test it is made in failed, with what it saw, and when it is
+// let go of itself.
+final class Helper {
+    let name: String
+    var seen: Int = 0
+
+    init(_ name: String = "helper") {
+        self.name = name
+        TestContext.current.onFailure {
+            say("\(self.name) saw \(self.seen), failures \(TestContext.current.failureCount)")
+        }
+    }
+
+    deinit { say("\(name) gone") }
+}
+
+final class Held: Fixture {
+    init() { }
+
+    async fn tearDown() throws { say("torn down") }
+}
+
+fn say(_ line: String) {
+    Runtime.writeError("<\(line)>\n")
+}
+
+let handled: Atomic<Bool> = Atomic(false)
+
+@test(explicit)
+async fn fails(_held: Held) throws {
+    let helper = Helper()
+    helper.seen = 1
+    switch Runtime.environment("SABLE_TESTING_FAILS") ?? "" {
+        case "expect":
+            expect(helper.seen == 2)
+            helper.seen = 2
+            expect(helper.seen == 3)
+            say("count \(TestContext.current.failureCount)")
+        case "require": require(helper.seen == 2)
+        case "assert": assert(helper.seen == 2)
+        case "throws": throw Oops.Bad
+        case "traps": fatalError("on purpose")
+        case "task":
+            await Task.spawn { expect(1 + 1 == 3) }.value
+        case "hook":
+            let before = Panic.takeHook()
+            Panic.setHook { info in
+                say("own hook")
+                before(info)
+            }
+
+            fatalError("on purpose")
+        case "handler traps":
+            TestContext.current.onFailure { fatalError("in the handler") }
+            expect(helper.seen == 2)
+        case "handler fails":
+            TestContext.current.onFailure { expect(helper.seen == 2) }
+            expect(helper.seen == 3)
+        case "late":
+            expect(helper.seen == 2)
+            TestContext.current.onFailure { say("at once") }
+            say("after")
+        case "property":
+            forAll { (n: Int) in
+                let inner = Helper("case")
+                inner.seen = n
+                expect(n < 10)
+            }
+        case "property traps":
+            forAll { (n: U8) in
+                let inner = Helper("case")
+                inner.seen = Int(n)
+                _ = n + 200
+            }
+        case "property later":
+            await forAll { (n: Int) in
+                await Task.yield()
+                expect(n < 10)
+            }
+        case "after a property":
+            forAll(cases: 5) { (n: Int) in expect(n == n) }
+            fatalError("on purpose")
+        case "unwanted":
+            expectPanic("another") { fatalError("on purpose") }
+        case "skips": throw TestSkip("no need")
+        case "wanted":
+            expectPanic("on purpose") { fatalError("on purpose") }
+            expectExit(3) { Runtime.exit(3) }
+            forAll { (n: Int) in expect(n == n) }
+        default: break
+    }
+}
+
+// The time is up while the test computes: what it asked is run by another
+// thread, which this one sees.
+@test(explicit, timeout: .milliseconds(20))
+fn runsOutOfTime() {
+    TestContext.current.onFailure {
+        say("out of time, failures \(TestContext.current.failureCount)")
+        handled.store(true)
+    }
+
+    while !handled.load() { }
+    say("went on")
+}
+
+@test(explicit, traps: "to be empty")
+fn trapsAsAsked() {
+    let helper = Helper()
+    precondition(helper.seen > 0, "to be empty")
+}
+
+@test(explicit, traps: "to be empty")
+fn trapsOtherwise() {
+    let helper = Helper()
+    precondition(helper.seen > 0, "to be full")
+}
+
+@test(explicit, traps: "to be empty")
+fn doesNotTrap() {
+    let helper = Helper()
+    helper.seen = 5
+}
+
+// The lines a test's helpers say, in a process of its own; none where none
+// can be started.
+fn lines(of test: String, _ which: String = "") -> String[]? {
+    let program = Runtime.executablePath()
+    if program.isEmpty {
+        return none
+    }
+
+    // The test is a process's only one.
+    unsafe {
+        _ = Runtime.setEnvironment("SABLE_TESTING_FAILS", which)
+    }
+
+    _ = require(Runtime.run(program, ["--run-test", "TestFailuresTests.\(test)", "--grace", "60000000000"], ""))
+    return Runtime.lastErrorOutput().lines().filter({ $0.hasPrefix("<") && $0.hasSuffix(">") }).map { $0.slice(from: 1, to: $0.count - 1) }
+}
+
+@test(arguments: [
+    ("expect", ["helper saw 1, failures 1", "count 2", "helper gone", "torn down"]),
+    ("require", ["helper saw 1, failures 1", "torn down"]),
+    ("assert", ["helper saw 1, failures 1", "torn down"]),
+    ("throws", ["helper saw 1, failures 1", "helper gone", "torn down"]),
+    ("traps", ["helper saw 1, failures 1", "torn down"]),
+    ("task", ["helper saw 1, failures 1", "helper gone", "torn down"]),
+    ("hook", ["own hook", "helper saw 1, failures 1", "torn down"]),
+    ("handler traps", ["helper saw 1, failures 1", "torn down"]),
+    ("handler fails", ["helper saw 1, failures 1", "helper gone", "torn down"]),
+    ("late", ["helper saw 1, failures 1", "at once", "after", "helper gone", "torn down"]),
+    ("after a property", ["helper saw 1, failures 1", "torn down"]),
+    ("unwanted", ["helper saw 1, failures 1", "helper gone", "torn down"]),
+    ("skips", ["torn down", "helper gone"]),
+    ("wanted", ["torn down", "helper gone"]),
+])
+fn whatATestAskedIsRunAsItFails(_ which: String, _ said: String[]) {
+    if let lines = lines(of: "fails", which) {
+        assertEqual(lines, said)
+    }
+}
+
+// The test's own is run once, for the property; a case's, for the simplest
+// that fails.
+@test
+fn aPropertysCasesAreNotFailures() {
+    if let lines = lines(of: "fails", "property") {
+        expect(lines.filter({ $0.contains(" saw ") }) == ["helper saw 1, failures 1", "case saw 10, failures 2"])
+    }
+
+    for which in ["property traps", "property later"] {
+        if let lines = lines(of: "fails", which) {
+            expect(lines.filter({ $0.contains(" saw ") }) == ["helper saw 1, failures 1"])
+        }
+    }
+}
+
+@test
+fn theTimeLimitIsAFailure() {
+    if let lines = lines(of: "runsOutOfTime") {
+        expect(lines == ["out of time, failures 1", "went on"])
+    }
+}
+
+@test(arguments: [("trapsAsAsked", 0), ("trapsOtherwise", 1), ("doesNotTrap", 1)])
+fn aTrapTheTestWantsIsNoFailure(_ test: String, _ times: Int) {
+    if let lines = lines(of: test) {
+        expect(lines.filter({ $0.contains(" saw ") }).count == times)
+    }
+}
+
+@test
+fn aTestThatHasNotFailedCountsNone() {
+    TestContext.current.onFailure(() => say("never"))
+    expect(TestContext.current.failureCount == 0)
+    forAll(cases: 3) { (b: Bool) in expect(TestContext.current.failureCount == 0 || b) }
+}
+
+// The hook is the program's again once the property is over.
+@test
+fn aPropertyLeavesThePanicHook() {
+    let ended = expectPanic("on purpose") {
+        Panic.setHook { info in say("own hook: \(info.message)") }
+        forAll(cases: 3) { (n: Int) in expect(n == n) }
+        fatalError("on purpose")
+    }
+
+    expect(ended == none || ended.errors.contains("<own hook: on purpose>"))
+}

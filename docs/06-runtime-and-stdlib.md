@@ -2459,7 +2459,11 @@ A test (`@test`, docs/05 §5.1) is written with `Sable.Testing`:
   its time and deaf to being cancelled, tears nothing down.
 - `TestContext.current` is the running test's: its name, tags and which try it
   is, the time it has left, a `cancellation` token for what takes one, `log` and
-  `attach`. What a test prints is kept apart from any other's, and shown when it
+  `attach`; and, of its failures, how many there are so far (`failureCount`), and
+  `onFailure { … }`, which has a closure run once, as the first comes and before
+  the fixtures are torn down: for an expectation not met, an error thrown, a trap
+  and the time limit alike, but not for a trap the test wants, nor the cases a
+  property tries to find the simplest that fails. What a test prints is kept apart from any other's, and shown when it
   fails. (Nothing overrides the locale or the clock for a test: what depends on
   one takes a `Locale` or a `Clock`, and is given `Locale("tr")` or a `TestClock`.)
 - Fakes, for what the code under test is given: `TestClock` (Sable.Concurrency);

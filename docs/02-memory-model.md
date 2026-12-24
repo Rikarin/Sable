@@ -264,14 +264,18 @@ What else holds a `@noncopy` value is `@noncopy` with it, at any depth: a
 tuple, an optional, an array, a struct or union with such a field. A tuple is
 moved whole, or taken apart by a pattern — `let (f, n) = move t`,
 `case (let f, 1)`, `if let (f, n) = next()` — each name having its part and
-what none names ending there; `move t.0` takes one element, and the others
-stay usable. `t.0.n` and `look(t.0)` only borrow, as `for (f, n) in files` does
-of an array's elements. A class and a closure share theirs, so it is lent out
-of them and never taken. An `any P` may be copied, and what it holds with it,
-so a `@noncopy` value cannot be one, nor an `any Error`; a `some P` can have it.
-A test only borrows: `f is any P` and `f is P` answer whether `f`'s type
-conforms, and `f` keeps its type where they hold, as there is no `any P` for it
-to be read as; an optional is then what it holds, and a union stays the union.
+what none names ending there. A part that can be copied may be matched by any
+pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
+`@noncopy` struct's fields, an array's elements and what an `indirect` case
+holds stay in it, and a pattern that would take one out says so (S3058).
+`move t.0` takes one element, and the others stay usable. `t.0.n` and
+`look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
+A class and a closure share theirs, so it is lent out of them and never taken.
+An `any P` may be copied, and what it holds with it, so a `@noncopy` value
+cannot be one, nor an `any Error`; a `some P` can have it. A test only borrows:
+`f is any P` and `f is P` answer whether `f`'s type conforms, and `f` keeps its
+type where they hold, as there is no `any P` for it to be read as; an optional
+is then what it holds, and a union stays the union.
 
 An array's members that only look at its elements (`map`, `reduce`, `forEach`,
 `contains(where:)`, `count(where:)`, `firstIndex(where:)`, ...) and a `for` over

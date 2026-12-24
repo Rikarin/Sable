@@ -1579,3 +1579,134 @@ if case Rect { area: 6, h: let h } = (Rect { w: 2, h: 3 }) { print(h) }
 let held: Holder<String>? = Holder("in")
 if case Holder { held: let x } = held { print(x) }
 if case Holder { held: "out" } = held { print("wrong") }
+//=== a-part-that-can-be-copied-is-matched-beside-one-that-cannot
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2178: any pattern matches a part that can be copied, its names having
+// copies, while the @noncopy part beside it is taken; with and without a
+// 'where', in a union's case, a tuple and an optional.
+module Test
+@noncopy struct File { let n: Int
+  deinit { print("  close \(n)") } }
+class Tag { let s: String
+  init(_ s: String) { self.s = s } }
+struct Point { let x: Int; let y: Tag }
+enum Kind { A, B }
+union Held {
+    One(file: File, xs: Tag[])
+    At(file: File, p: Point)
+    Two(file: File, t: (Tag, Int[]))
+}
+fn show(_ h: consuming Held) {
+    match move h {
+        case .One(let f, [let a, let b]) => print("two \(f.n) \(a.s) \(b.s)")
+        case .One(let f, [let a, ...let rest]) where rest.count > 1 => print("rest \(f.n) \(a.s) \(rest.count) \(rest[0].s)")
+        case .One(let f, let xs) => print("one \(f.n) \(xs.count)")
+        case .At(let f, Point { x: 7, y }) => print("seven \(f.n) \(y.s)")
+        case .At(let f, Point { x, y }) where x > 8 => print("big \(f.n) \(y.s)")
+        case .At(let f, let p) => print("at \(f.n) \(p.y.s)")
+        case .Two(let f, (let t, [1, let k])) => print("deep \(f.n) \(t.s) \(k)")
+        case .Two(let f, _) => print("other \(f.n)")
+    }
+}
+fn tup(_ t: consuming (File, Point)) {
+    match move t {
+        case (let f, Point { x: 1, y }) => print("one \(f.n) \(y.s)")
+        case (let f, Point { x, y }) where x == 2 => print("two \(f.n) \(y.s)")
+        case (let f, _) => print("none \(f.n)")
+    }
+}
+fn maybe(_ t: consuming (File, Int[])?) {
+    if case (let f, [let a, let b])? = move t { print("pair \(f.n) \(a + b)") } else { print("no pair") }
+}
+fn t(_ s: String) -> Tag => Tag("tag " + s)
+show(.One(file: File(n: 1), xs: [t("a"), t("b")]))
+show(.One(file: File(n: 2), xs: [t("a"), t("b"), t("c")]))
+show(.One(file: File(n: 3), xs: [t("a")]))
+show(.At(file: File(n: 4), p: Point(x: 7, y: t("p"))))
+show(.At(file: File(n: 5), p: Point(x: 9, y: t("q"))))
+show(.At(file: File(n: 6), p: Point(x: 8, y: t("r"))))
+show(.Two(file: File(n: 7), t: (t("d"), [1, 5])))
+show(.Two(file: File(n: 8), t: (t("d"), [2, 5])))
+tup((File(n: 9), Point(x: 1, y: t("u"))))
+tup((File(n: 10), Point(x: 2, y: t("v"))))
+tup((File(n: 11), Point(x: 3, y: t("w"))))
+maybe((File(n: 12), [1, 2]))
+maybe((File(n: 13), [1]))
+maybe(none)
+//=== alternatives-inside-a-pattern-take-what-cannot-be-copied
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Alternatives within a tuple, over a part that is copied and one that is
+// taken.
+module Test
+@noncopy struct File {
+    let n: Int
+    deinit { print("  close \(n)") }
+}
+union Two {
+    A(Int)
+    B(Int)
+    C
+}
+union Src {
+    Open(File)
+    Shut(File)
+    Gone
+}
+fn a(_ t: consuming (File, Two)) { match move t {
+  case (let f, .A(let k) | .B(let k)) => print("\(f.n) \(k)")
+  case (let f, .C) => print("c \(f.n)") } }
+fn b(_ t: consuming (Src, Int)) { match move t {
+  case (.Open(let f) | .Shut(let f), let n) => print("\(f.n) \(n)")
+  case (.Gone, let n) => print("gone \(n)") } }
+a((File(n: 1), .A(5))); a((File(n: 2), .B(6))); a((File(n: 3), .C))
+b((.Open(File(n: 4)), 1)); b((.Shut(File(n: 5)), 2)); b((.Gone, 3))
+//=== a-pattern-that-would-take-a-noncopyable-value-out-says-so
+//@ run: check
+//@ view: claims
+module Test
+@noncopy struct File { let n: Int }
+@noncopy struct Pair { let f: File; let k: Int }
+union Tree {
+    Leaf
+    @indirect Node(Int, File)
+}
+
+fn record(_ p: consuming Pair) {
+    match move p {
+        case Pair { f, k: 1 } => print(f.n)             //! S3058 this pattern cannot take a @noncopy value out of a value of type 'Pair': its fields stay in it
+        default => print("no")
+    }
+}
+
+fn array(_ p: consuming (File[], Int)) {
+    match move p {
+        case ([let f], 1) => print(f.n)                 //! S3058 this pattern cannot take a @noncopy value out of a value of type 'File[]': its elements stay in it
+        default => print("no")
+    }
+}
+
+fn declared(_ p: consuming (Pair, Int)) {
+    let (Pair { f, k }, n) = move p                     //! S3058 this pattern cannot take a @noncopy value out of a value of type 'Pair': its fields stay in it
+    print(f.n + k + n)
+}
+
+fn tested(_ p: consuming (Pair, Int)) {
+    if case (Pair { f, k: 1 }, let n) = move p {        //! S3058 this pattern cannot take a @noncopy value out of a value of type 'Pair': its fields stay in it
+        print(f.n + n)
+    }
+}
+
+fn shared(_ t: consuming Tree) {
+    match move t {
+        case .Leaf => print("leaf")
+        case .Node(_, let f) => print(f.n)              //! S3058 this pattern cannot take a @noncopy value out of a value of type 'Tree': the case is 'indirect'
+    }
+}
+
+fn read(_ p: consuming (Pair, Int)) {
+    match move p {
+        case (let pair, let n) => print(pair.f.n + n)
+    }
+}

@@ -50,10 +50,14 @@ extension FunctionLowering {
         })
     }
 
-    /// Whether 'taking' can take a value of 'type' apart by the pattern:
-    /// through tuples, optionals and the cases of unions. A struct is whole
-    /// as long as it lives, and an array's elements stay in it.
-    fn canTake(_ pattern: BoundPattern, _ type: SilType) -> Bool {
+    /// Whether 'taking' can take a value of 'type' apart by the pattern: a
+    /// part that can be copied by any, its names given copies (#2178).
+    fn canTake(_ pattern: BoundPattern, _ type: SilType) -> Bool => !SilGen.isMoveOnly(type) || canTakeApart(pattern, type)
+
+    /// ... with nothing copied: through tuples, optionals and the cases of
+    /// unions. A struct is whole as long as it lives, and an array's
+    /// elements stay in it.
+    fn canTakeApart(_ pattern: BoundPattern, _ type: SilType) -> Bool {
         if pattern is BoundBindingPattern || pattern is BoundExpressionPattern || !FunctionLowering.binds(pattern) {
             return true
         }
@@ -87,6 +91,65 @@ extension FunctionLowering {
         }
 
         return false
+    }
+
+    /// Reports the part of a pattern that would take a @noncopy value out of
+    /// one that is whole as long as it lives, where that part is (#2178).
+    fn refusesPieces(_ pattern: BoundPattern, _ subject: SilValue) -> Bool {
+        guard isOwned(subject), SilGen.isMoveOnly(subject.type), !lendsElements, !SilType.mentionsOpaque(subject.type), !SilType.isIndirect(subject.type),
+            bindsMoveOnly(pattern), let part = untakeable(pattern, subject.type) else {
+            return false
+        }
+
+        var why = "a value it holds cannot be taken out"
+        if part.pattern is BoundRecordPattern {
+            why = "its fields stay in it; bind the whole value, 'let name', and read them there"
+        } else if part.pattern is BoundArrayPattern {
+            why = "its elements stay in it; bind the array, 'let name', and take one out with 'removeLast()' or 'remove(at:)'"
+        } else if let enumType = part.type as? EnumType, let held = caseOf(part.pattern, enumType), generator.isIndirect(enumType, held.index) {
+            why = "the case is 'indirect', so its value is shared and what it holds stays in it"
+        }
+
+        generator.report(.ERR_CopyOfNoncopyable, part.pattern.syntax.span, "this pattern cannot take a @noncopy value out of a value of type '\(sub(part.pattern.inputType).toDisplayString())': \(why)")
+        failQuietly(part.pattern.syntax, "the pattern '\(FunctionLowering.describe(part.pattern.syntax))'")
+        return true
+    }
+
+    /// The innermost part of a pattern 'canTake' is false for, or none.
+    fn untakeable(_ pattern: BoundPattern, _ type: SilType) -> (pattern: BoundPattern, type: SilType)? {
+        if canTake(pattern, type) {
+            return none
+        }
+
+        if let either = pattern as? BoundOrPattern {
+            return untakeable(either.left, type) ?? untakeable(either.right, type)
+        }
+
+        var parts: BoundPattern[] = []
+        var held: SilType? = none
+        var isWhole = false
+        if let tuple = pattern as? BoundTuplePattern {
+            parts = tuple.elements
+            held = type
+        } else if let enumType = type as? EnumType, let found = caseOf(pattern, enumType), !generator.isIndirect(enumType, found.index) {
+            parts = found.payload
+            held = enumType.cases[found.index].payload
+            isWhole = found.isWhole
+        }
+
+        if isWhole, let whole = held, parts.count == 1 {
+            return untakeable(parts[0], whole) ?? (pattern: pattern, type: type)
+        }
+
+        if let tupleType = held as? TupleType, tupleType.elements.count == parts.count {
+            for (i, part) in parts.enumerated() {
+                if let inner = untakeable(part, tupleType.elements[i]) {
+                    return inner
+                }
+            }
+        }
+
+        return (pattern: pattern, type: type)
     }
 
     fn canTakeAll(_ patterns: BoundPattern[], _ type: TupleType) -> Bool {
@@ -269,6 +332,45 @@ extension FunctionLowering {
         }
 
         if pattern is BoundExpressionPattern || !FunctionLowering.binds(pattern) {
+            destroy(value)
+            return
+        }
+
+        // Which of the alternatives it is is asked again, as each names
+        // another part.
+        if let either = pattern as? BoundOrPattern {
+            let left = function.addBlock()
+            let right = function.addBlock()
+            let joined = function.addBlock()
+            let outer = patternBinding
+            patternBinding = .Tests
+            _ = hold(value)
+            self.pattern(either.left, value, left, right)
+            _ = unhold(value)
+            patternBinding = outer
+            for (block, alternative) in [(left, either.left), (right, either.right)] {
+                current = block
+                taking(alternative, value)
+                if current != none {
+                    branch(joined)
+                }
+            }
+
+            current = joined
+            return
+        }
+
+        // A part that can be copied is bound as any other value is, its
+        // names given copies of what they name (#2178).
+        if !SilGen.isMoveOnly(value.type) && !canTakeApart(pattern, value.type) {
+            let bound = function.addBlock()
+            let never = function.addBlock()
+            _ = hold(value)
+            self.pattern(pattern, value, bound, never)
+            _ = unhold(value)
+            current = never
+            jump(UnreachableInst())
+            current = bound
             destroy(value)
             return
         }

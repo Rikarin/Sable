@@ -432,3 +432,73 @@ fn leaves() {
     let make: (Counter) -> Mutex<Counter> = Mutex.init      //! S3207 'Mutex.init' cannot be taken as a value
     _ = make
 }
+//=== an-actors-subscript-is-read-on-the-actor
+//@ steps
+//@ env: SABLE_VERIFY_PASSES=1
+// (#2099) A subscript's read ran where its caller was: nothing hopped. Each
+// function named so that hops there, reads and hops back, and the result is
+// shared, as a method's is: 'grep' says each that does.
+sable build p.sb --emit sil -O0 | grep -o (?m)^sil @[\w.]*\.hops\w+\$resume(?=(?s:(?:(?!\n\}).)*"async_hop"(?:(?!\n\}).)*apply(?:(?!\n\}).)*"async_hop"(?:(?!\n\}).)*"share"))
+//--- p.sb
+actor Desk {
+    var items: String[] = ["a" + "b", "c" + "d"]
+    subscript(i: Int) -> String => items[i]
+    subscript(named name: String) -> String { get { return name + items[0] } }
+    fn hopsToAnother(_ other: Desk) async -> String => await other[1]
+    nonisolated fn hopsToItself() async -> String => await self[1]
+    fn staysHere() -> String => self[1]
+}
+extension Desk {
+    subscript(last i: Int) -> String => items[items.count - 1 - i]
+}
+actor Shelf<T: Sendable> {
+    var items: T[]
+    init(_ item: T) { items = [item] }
+    subscript(i: Int) -> T => items[i]
+}
+@MainActor
+final class Model {
+    var items: String[] = ["m" + "n"]
+    subscript(i: Int) -> String => items[i]
+    subscript(named name: String) -> String { get { return name + items[0] } }
+}
+async fn hopsArrow(_ a: Desk) -> String => await a[0]
+async fn hopsGet(_ a: Desk) -> String => await a[named: "x" + "y"]
+async fn hopsExtension(_ a: Desk) -> String => await a[last: 0]
+async fn hopsGeneric(_ a: Shelf<String>) -> String => await a[0]
+async fn hopsMainArrow(_ m: Model) -> String => await m[0]
+async fn hopsMainGet(_ m: Model) -> String => await m[named: "x" + "y"]
+async fn callsItself(_ a: Desk) -> String => await a.hopsToItself()
+let desk = Desk()
+print(await hopsArrow(desk))
+print(await hopsGet(desk))
+print(await hopsExtension(desk))
+print(await hopsGeneric(Shelf("s" + "t")))
+let model = Model()
+print(await hopsMainArrow(model))
+print(await hopsMainGet(model))
+print(await desk.hopsToAnother(Desk()))
+print(await callsItself(desk))
+print(await desk.staysHere())
+//=== a-subscript-read-from-another-thread-is-the-actors
+//@ run: run
+//@ run: run -O0
+//@ agree: interpret
+// (#2099) The items are never seen half changed: 'swap' leaves none for a
+// moment, on the actor alone.
+actor Names {
+    var items: String[] = ["zero" + "0"]
+    subscript(i: Int) -> String => items.isEmpty ? "none" : items[i]
+    fn swap(_ n: Int) {
+        items = []
+        items = ["name number \(n)"]
+    }
+}
+let names = Names()
+let writer = Task.detached {
+    for n in 0..<20_000 { await names.swap(n) }
+}
+var wrong = 0
+for _ in 0..<20_000 where await names[0] == "none" { wrong += 1 }
+await writer.value
+print("\(wrong) \(await names[0])")

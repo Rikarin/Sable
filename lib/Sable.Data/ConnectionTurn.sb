@@ -1,0 +1,71 @@
+module Sable.Data
+
+import Sable.Concurrency
+
+// Whose the connection is, while it is enlisted in an ambient transaction:
+// the task that runs its statements, or the one that ends the transaction,
+// which a timeout or a `rollback()` makes another. Each takes the turn for
+// what it does and gives it back after; whoever has it is the only one to
+// call the driver (`cancel()` aside) and to change the connection's fields.
+@immutable
+final class ConnectionTurn: Sendable {
+    let state: Mutex<TurnState> = Mutex(TurnState())
+
+    // Taken from the start: by the statement that enlists the connection.
+    init() { }
+
+    // The turn, once whoever has it gives it back. Given a link, what runs on
+    // it is asked to stop.
+    fn take(stopping link: (any DriverConnection)? = none) async {
+        let waiting = state.withLock { (s: inout TurnState) -> Promise<Bool, Never>? in
+            if !s.taken {
+                s.taken = true
+                return none
+            }
+
+            if link != none {
+                s.stopping = true
+            }
+
+            let gate = Promise<Bool, Never>()
+            s.waiting.append(gate)
+            return gate
+        }
+
+        guard let gate = waiting else {
+            return
+        }
+
+        // The one member of a driver that another task calls while a
+        // statement runs, as DriverConnection says.
+        unsafe {
+            link?.cancel()
+        }
+
+        _ = await gate.value()
+    }
+
+    // Given back: to the first that waits, if any does.
+    fn give() {
+        let next = state.withLock { (s: inout TurnState) -> Promise<Bool, Never>? in
+            s.stopping = false
+            if s.waiting.isEmpty {
+                s.taken = false
+                return none
+            }
+
+            return s.waiting.remove(at: 0)
+        }
+
+        next?.succeed(true)
+    }
+
+    // Whether whoever has the turn was asked to stop.
+    var isStopping: Bool => state.withLock { $0.stopping }
+}
+
+struct TurnState {
+    var taken: Bool = true
+    var stopping: Bool = false
+    var waiting: Promise<Bool, Never>[] = []
+}

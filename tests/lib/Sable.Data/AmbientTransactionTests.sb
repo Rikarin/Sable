@@ -8,8 +8,10 @@ module AmbientTransactionTests
 //     tools/stdlib-coverage.sh Sable.Data
 
 import DataSupport
+import Sable.Concurrency
 import Sable.Data
 import Sable.Testing
+import Sable.Time
 import Sable.Transactions
 
 struct Failure: Error {
@@ -262,4 +264,53 @@ fn aSecondPhaseThatFailsBreaksTheConnection() async throws {
     orders.breakConnections()
     _ = await expectThrows(TransactionError.self) { try await transaction.commit() }
     expect(first.isBroken && !second.isBroken)
+}
+
+// A rollback from another task waits its turn: the statement running is
+// asked to stop, and has ended, before the driver hears ROLLBACK.
+@test
+fn aTimeoutStopsTheStatementRunningBeforeItRollsBack() async throws {
+    let driver = TestDriver()
+    let clock = TestClock()
+    let connection = try await connect(driver)
+    driver.hold("SLOW")
+    let late = Task.spawn {
+        await driver.reached("SLOW")
+        await clock.advance(by: .seconds(31))
+    }
+
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope(timeout: .seconds(30), clock: clock) {
+            _ = try await connection.execute("SLOW")
+        }
+    }
+
+    await late.value
+    expect(error?.description() == "the transaction was rolled back: timed out after 30s")
+    expect(steps(driver) == ["begin read committed", "SLOW", "cancel", "rollback"])
+    expect(!connection.isEnlisted && !connection.inTransaction && connection.isOpen)
+    _ = try await connection.execute("NEXT")
+    expect(driver.log.last == "NEXT")
+}
+
+@test
+fn aRollbackFromAnotherTaskClosesTheRowsBeingRead() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    let connection = try await connect(driver)
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            let rows = try await connection.query("SELECT n")
+            _ = try await rows.next()
+            await Task.detached { await transaction.rollback() }.value
+            expect(!connection.isReading && !connection.inTransaction && connection.isOpen)
+            let ended = await expectThrows(DataError.self) { _ = try await rows.next() }
+            expect(ended?.kind == .Closed)
+            _ = try await connection.execute("LATE")
+        }
+    }
+
+    expect(error?.description() == "the transaction was rolled back")
+    expect(steps(driver) == ["begin read committed", "SELECT n", "rollback"])
 }

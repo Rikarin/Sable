@@ -74,9 +74,17 @@ public final class Transaction: Sendable {
     /// Where it is: active until it commits, rolls back, or ends in doubt.
     public var status: TransactionStatus => state.withLock { $0.status }
 
-    // Throws where it has rolled back, with what made it, or has ended or is
-    // ending.
-    fn checkActive() throws(TransactionError) {
+    /// Throws `TransactionError.Aborted` where it has rolled back, with what
+    /// made it, and `InvalidOperation` where it has ended or is ending: what
+    /// a resource asks before it does more work in it.
+    ///
+    /// ```sable
+    /// let transaction = Transaction()
+    /// try! transaction.checkActive()
+    /// await transaction.rollback()
+    /// assert((try? transaction.checkActive()) == none)
+    /// ```
+    public fn checkActive() throws(TransactionError) {
         try state.withLock { (s: inout TransactionState) throws(TransactionError) in try s.checkActive() }
     }
 
@@ -112,7 +120,7 @@ public final class Transaction: Sendable {
     /// Rolls the transaction back now, every resource enlisted told so,
     /// unless it has ended or is committing: .NET's `Transaction.Rollback`.
     /// The scope that made it then throws `TransactionError.Aborted` with
-    /// the cause.
+    /// the cause, once the resources have been told.
     ///
     /// ```sable
     /// let rolledBack = try? await Transaction.scope {
@@ -131,13 +139,45 @@ public final class Transaction: Sendable {
             s.cause = cause
             let enlisted = s.enlistments
             s.enlistments = []
+            s.telling = true
             return enlisted
         }
 
-        if let enlisted = taken {
-            for enlistment in enlisted {
-                await enlistment.resource.rollback()
+        guard let enlisted = taken else {
+            return
+        }
+
+        for enlistment in enlisted {
+            await enlistment.resource.rollback()
+        }
+
+        let waiting = state.withLock { (s: inout TransactionState) in
+            let all = s.waiting
+            s.telling = false
+            s.waiting = []
+            return all
+        }
+
+        for gate in waiting {
+            gate.succeed(true)
+        }
+    }
+
+    // Returns once the resources have been told of a rollback another task
+    // (a scope's timeout, a `rollback()`) is making, if one is.
+    fn settled() async {
+        let gate = state.withLock { (s: inout TransactionState) -> Promise<Bool, Never>? in
+            if !s.telling {
+                return none
             }
+
+            let gate = Promise<Bool, Never>()
+            s.waiting.append(gate)
+            return gate
+        }
+
+        if let gate = gate {
+            _ = await gate.value()
         }
     }
 
@@ -174,9 +214,14 @@ public final class Transaction: Sendable {
         }
 
         let transaction = Transaction(isolation ?? .ReadCommitted, committable: false)
-        let result = try await transaction.within(timer, body)
-        try await transaction.complete()
-        return result
+        do {
+            let result = try await transaction.within(timer, body)
+            try await transaction.complete()
+            return result
+        } catch {
+            await transaction.settled()
+            throw error
+        }
     }
 
     // The work run in a transaction that goes on after it: rolled back if
@@ -382,6 +427,10 @@ struct TransactionState {
     var status: TransactionStatus = .Active
     var cause: (any Error)? = none
     var enlistments: Enlistment[] = []
+
+    // While its resources are told of a rollback, and who waits for that.
+    var telling: Bool = false
+    var waiting: Promise<Bool, Never>[] = []
 
     fn checkActive() throws(TransactionError) {
         if phase == .Running {

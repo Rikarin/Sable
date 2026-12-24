@@ -47,7 +47,7 @@ public final class RowStream: AsyncSequence {
 
     deinit {
         if !done {
-            connection.abandon(serial, result)
+            connection.letGo(stream: serial)
             operation?.end()
         }
     }
@@ -70,9 +70,21 @@ public final class RowStream: AsyncSequence {
             return none
         }
 
+        if connection.turn == none {
+            return try await read()
+        }
+
+        return try await connection.inTurn { try await read() }
+    }
+
+    fn read() async throws -> Row? {
         let result = self.result
         do {
             try connection.usable()
+            if connection.streamSerial != serial {
+                throw DataError(.Closed, "the rows were closed as what they were read in was rolled back")
+            }
+
             try Task.checkCancellation()
             if let values = try await connection.call(cancellable: true, { try await result.next() }) {
                 operation?.rows += 1
@@ -81,7 +93,7 @@ public final class RowStream: AsyncSequence {
         } catch {
             done = true
             operation?.fail(error)
-            connection.abandon(serial, result)
+            abandon()
             throw error
         }
 
@@ -120,18 +132,36 @@ public final class RowStream: AsyncSequence {
             return
         }
 
+        await connection.enter()
+        defer {
+            connection.leave()
+        }
+
         done = true
+        if connection.streamSerial != serial {
+            // Closed already, for a rollback.
+            operation?.end()
+            return
+        }
+
         let result = self.result
         do {
             try await connection.call(cancellable: false) { try await result.close() }
         } catch {
             operation?.fail(error)
-            connection.abandon(serial, result)
+            abandon()
             throw error
         }
 
         operation?.end()
         connection.finished(serial)
+    }
+
+    // To be closed again before the connection's next statement.
+    fn abandon() {
+        if connection.streamSerial == serial {
+            connection.dropRows()
+        }
     }
 
     public fn makeAsyncIterator() -> RowIterator {

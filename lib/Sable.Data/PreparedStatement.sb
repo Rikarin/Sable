@@ -37,7 +37,7 @@ public final class PreparedStatement {
 
     deinit {
         if !closed {
-            connection.closedStatements.append(handle)
+            connection.letGo(statement: handle)
         }
     }
 
@@ -47,13 +47,15 @@ public final class PreparedStatement {
     /// Runs it with the values bound to its placeholders in order, and the
     /// parameters named: how many rows it changed.
     public fn execute(_ values: DataValue[] = [], named: Parameter[] = []) async throws -> Int {
-        try await ready()
-        let parameters = bound(values, named)
-        if Instrumentation.isRecording {
-            return try await DataOperation(connection, sql).whole { try await run(parameters) }
-        }
+        return try await connection.inTurn {
+            try await ready()
+            let parameters = bound(values, named)
+            if Instrumentation.isRecording {
+                return try await DataOperation(connection, sql).whole { try await run(parameters) }
+            }
 
-        return try await run(parameters)
+            return try await run(parameters)
+        }
     }
 
     fn run(_ parameters: Parameter[]) async throws -> Int {
@@ -66,16 +68,18 @@ public final class PreparedStatement {
     /// Runs it with the values bound in order, and the parameters named:
     /// its rows as they come.
     public fn query(_ values: DataValue[] = [], named: Parameter[] = []) async throws -> RowStream {
-        try await ready()
-        let handle = self.handle
-        let parameters = bound(values, named)
-        if Instrumentation.isRecording {
-            let operation = DataOperation(connection, sql)
-            let result = try await operation.begun { try await connection.call(cancellable: true) { try await handle.execute(parameters) } }
-            return connection.rows(result, operation)
-        }
+        return try await connection.inTurn {
+            try await ready()
+            let handle = self.handle
+            let parameters = bound(values, named)
+            if Instrumentation.isRecording {
+                let operation = DataOperation(connection, sql)
+                let result = try await operation.begun { try await connection.call(cancellable: true) { try await handle.execute(parameters) } }
+                return connection.rows(result, operation)
+            }
 
-        return connection.rows(try await connection.call(cancellable: true) { try await handle.execute(parameters) }, none)
+            return connection.rows(try await connection.call(cancellable: true) { try await handle.execute(parameters) }, none)
+        }
     }
 
     /// Frees it on the database: now, or, while rows are being read from
@@ -87,8 +91,13 @@ public final class PreparedStatement {
         }
 
         closed = true
-        connection.closedStatements.append(handle)
-        if connection.isOpen && connection.streamSerial == 0 {
+        connection.letGo(statement: handle)
+        await connection.enter()
+        defer {
+            connection.leave()
+        }
+
+        if connection.isOpen && !connection.isReading {
             await connection.settle()
         }
     }

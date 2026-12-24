@@ -4738,7 +4738,11 @@ the query layer, `sable-db`, which no driver is part of.
   (`prepareTransaction`, PostgreSQL's `PREPARE TRANSACTION`, MySQL's `XA
   PREPARE`) and is then told to commit or roll back what it prepared. A
   connection enlisted in a transaction refuses statements outside it
-  (`RequiresNew`, `Suppress`) until it ends. A `DataSource` lends the
+  (`RequiresNew`, `Suppress`) until it ends. Rolled back from another task
+  (a scope's timeout, `Transaction.rollback()`) while a statement runs on it,
+  it asks the driver to stop that statement (`cancel()`) and sends its
+  ROLLBACK once the statement has ended; rows being read are closed first.
+  The scope throws once every resource has been told. A `DataSource` lends the
   connection that came back enlisted again within the same transaction, so
   pooled work in one scope stays one connection and one phase, as .NET's
   pools keep a transaction's connection aside.

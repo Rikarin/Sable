@@ -50,7 +50,7 @@ public final class DataTransaction {
 
     deinit {
         if !ended {
-            connection.abandonTransaction(serial)
+            connection.droppedTransaction.store(serial)
         }
     }
 
@@ -88,7 +88,7 @@ public final class DataTransaction {
     public fn rollback() async throws {
         try open()
         try connection.usable()
-        if connection.streamSerial != 0 {
+        if connection.isReading {
             throw DataError(.Usage, "rows of a statement are being read: read them to the end, or close them, first")
         }
 
@@ -176,7 +176,7 @@ public final class DataTransaction {
     // if that throws, the transaction is left to be rolled back.
     fn undo(to name: String) async {
         let link = connection.link
-        if !connection.isOpen || connection.streamSerial != 0 {
+        if !connection.isOpen || connection.isReading {
             return
         }
 
@@ -196,14 +196,17 @@ public final class DataTransaction {
     }
 
     // Phase one of a two-phase commit, under the id: the transaction ends
-    // on the connection, prepared on the database. Where the driver throws
-    // it is still open, to be rolled back.
+    // on the connection, prepared on the database, and the connection is
+    // enlisted until it hears the outcome. Where the driver throws it is
+    // still open, to be rolled back.
     fn prepareTwoPhase(_ id: String) async throws {
         try open()
         try await connection.ready(enlisting: false)
         let link = connection.link
         try await connection.call(cancellable: false) { try await link.prepareTransaction(id) }
-        finish()
+        ended = true
+        marks = []
+        connection.transactionSerial = 0
         preparedId = id
     }
 
@@ -215,6 +218,10 @@ public final class DataTransaction {
         do {
             if let id = preparedId {
                 preparedId = none
+                defer {
+                    connection.unlist()
+                }
+
                 try await withTaskCancellationShield { try await link.commitPrepared(id) }
             } else if !ended {
                 try await withTaskCancellationShield { try await commit() }
@@ -229,6 +236,10 @@ public final class DataTransaction {
         let link = connection.link
         if let id = preparedId {
             preparedId = none
+            defer {
+                connection.unlist()
+            }
+
             do {
                 try await withTaskCancellationShield { try await link.rollbackPrepared(id) }
             } catch {
@@ -239,9 +250,14 @@ public final class DataTransaction {
         }
     }
 
-    // Rolled back for a closure that threw: what that threw is what the
-    // caller sees.
+    // Rolled back for a closure that threw, or an ambient transaction, with
+    // the rows still being read closed first: what the closure threw is what
+    // the caller sees.
     fn rollBackQuietly() async {
+        if connection.isReading {
+            connection.dropRows()
+        }
+
         do {
             try await rollback()
         } catch {

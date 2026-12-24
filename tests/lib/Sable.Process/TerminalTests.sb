@@ -282,3 +282,109 @@ fn whatIsNoTerminalOrAnotherSessionsIsRefused(terminal: Pseudoterminal) async th
     _ = try await first.wait()
 }
 #endif
+
+// ---- What is typed ---------------------------------------------------------------
+
+#if os(windows)
+@extern("c", "SetConsoleCP")
+unsafe fn setInputCodePage(_ page: U32) -> CInt
+#endif
+
+// A console's input has a code page on Windows, 437 or another, which has few
+// letters: what is typed is read whatever it is (#1906).
+fn withOldCodePage() {
+    #if os(windows)
+    unsafe {
+        require(setInputCodePage(437) != 0)
+    }
+    #endif
+}
+
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none on WASI, in the interpreter, or before Windows 10 1809"))
+fn lettersOutsideAsciiAreReadAsTheyAreTyped(terminal: Pseudoterminal) async throws {
+    let typed = "héllo 你 😀"
+    // Past what is read at once, a pair of surrogates cut there.
+    let long = "a".repeated(1023) + "😀é"
+    if isTheProgram() {
+        withOldCodePage()
+        Console.writeLine("one?")
+        Console.flush()
+        let line = Console.readLine() ?? "none"
+        Console.writeLine("line \(line.utf8.toArray() == typed.utf8.toArray()) \(line.utf8Count)")
+        // A few bytes at a time, fewer than a letter's.
+        Console.writeLine("two?")
+        Console.flush()
+        var bytes: U8[] = []
+        while bytes.last != 10 {
+            var room = U8[](repeating: 0, count: 3)
+            let count = try Console.standardInput.read(into: &room[0...])
+            require(count > 0)
+            bytes.append(contentsOf: room[..<count])
+        }
+
+        Console.writeLine("bytes \(String.fromUtf8Lossy(bytes).trimmed() == typed) \(bytes.count)")
+        #if os(windows)
+        // Longer than a terminal's line may be elsewhere.
+        Console.writeLine("three?")
+        Console.flush()
+        let read = Console.readLine() ?? "none"
+        Console.writeLine("long \(read == long) \(read.utf8Count)")
+        // Ctrl+Z begins a line where the input ends.
+        Console.writeLine("four?")
+        Console.flush()
+        let lines = Console.readLines()
+        Console.writeLine("lines \(lines == [typed, "2"]) \(lines.count)")
+        #endif
+        Console.flush()
+        Runtime.exit(0)
+    }
+
+    let child = try again("lettersOutsideAsciiAreReadAsTheyAreTyped").terminal(terminal.handle).spawn()
+    expect(terminal.waitFor("one?"), terminal.output)
+    terminal.type(typed + "\r")
+    expect(terminal.waitFor("line true"), terminal.output)
+    expect(terminal.waitFor("two?"), terminal.output)
+    terminal.type(typed + "\r")
+    expect(terminal.waitFor("bytes true"), terminal.output)
+    #if os(windows)
+    expect(terminal.waitFor("three?"), terminal.output)
+    terminal.type(long + "\r")
+    expect(terminal.waitFor("long true"), terminal.output)
+    expect(terminal.waitFor("four?"), terminal.output)
+    terminal.type(typed + "\r2\r\u{1A}\r")
+    expect(terminal.waitFor("lines true"), terminal.output)
+    #endif
+    expect((try await terminal.ended(child)).success)
+}
+
+// Ctrl+C that the program hears of itself is not the end of what is typed.
+@test(timeout: .minutes(1), skip(if: noPseudoterminal(), "no pseudoterminal: none on WASI, in the interpreter, or before Windows 10 1809"))
+fn aLineIsWaitedForPastAnInterruptThatIsHeard(terminal: Pseudoterminal) async throws {
+    if isTheProgram() {
+        hearCtrlC()
+        let signals = try Console.interrupts()
+        let heard = Task.spawn { () async in
+            for await _ in signals {
+                Console.writeLine("heard")
+                Console.flush()
+                break
+            }
+        }
+
+        Console.writeLine("waiting")
+        Console.flush()
+        let line = Console.readLine() ?? "none"
+        await heard.value
+        Console.writeLine("read \(line)")
+        Console.flush()
+        Runtime.exit(0)
+    }
+
+    let child = try again("aLineIsWaitedForPastAnInterruptThatIsHeard").terminal(terminal.handle).spawn()
+    expect(terminal.waitFor("waiting"), terminal.output)
+    terminal.type("\u{3}")
+    expect(terminal.waitFor("heard"), terminal.output)
+    terminal.type("next\r")
+    expect(terminal.waitFor("read next"), terminal.output)
+    expect((try await terminal.ended(child)).success)
+}

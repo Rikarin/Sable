@@ -2597,6 +2597,8 @@ static bool stream_restore(int which, int64_t saved, FileError *error) {
     return made;
 }
 
+#include "platform_console_win32.c"
+
 static char *file_canonical(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
     // Opened for nothing but its name, a directory too (backup semantics).

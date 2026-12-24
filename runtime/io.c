@@ -99,7 +99,7 @@ static void standard_output_start(void) {
 static int standard_input_byte(void) {
     if (standard_input.at == standard_input.end) {
         FileError error;
-        int64_t got = file_read(file_standard(0), standard_input.bytes, (int64_t)sizeof standard_input.bytes, -1, &error);
+        int64_t got = input_read(standard_input.bytes, (int64_t)sizeof standard_input.bytes, &error);
         if (got <= 0) {
             return -1;
         }
@@ -122,7 +122,7 @@ static int64_t standard_input_read(char *into, int64_t most, FileError *error) {
         memcpy(into, standard_input.bytes + standard_input.at, (size_t)got);
         standard_input.at += got;
     } else {
-        got = file_read(file_standard(0), into, most, -1, error);
+        got = input_read(into, most, error);
     }
 
     mutex_unlock(&standard_input.lock);

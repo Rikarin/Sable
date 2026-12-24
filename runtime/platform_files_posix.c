@@ -269,6 +269,10 @@ static PlatformFile file_standard(int which) {
     return which;
 }
 
+static int64_t input_read(void *into, int64_t most, FileError *error) {
+    return file_read(file_standard(0), into, most, -1, error);
+}
+
 // What was there is kept as a descriptor of its own, one more than it, so
 // that 0 is never one.
 static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {

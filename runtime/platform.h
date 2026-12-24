@@ -800,6 +800,10 @@ static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);
 // Standard input (0), output (1) or error (2), as a file.
 static PlatformFile file_standard(int which);
+// Up to 'most' bytes of standard input, as file_read gives a file's: what is
+// typed at a Windows console as UTF-8, whatever its code page. One caller at
+// a time (io.c's lock).
+static int64_t input_read(void *into, int64_t most, FileError *error);
 // Standard output (1) or error (2) made the file, for every write to it,
 // by any part of the program and a program it starts (dup2; on Windows the
 // C library's descriptor and SetStdHandle): what it was, to be given back to

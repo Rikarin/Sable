@@ -980,7 +980,15 @@ static void platform_at_thread_exit(void *value) {
 
 // ---- Libraries ---------------------------------------------------------------
 
+// What the system says of an error. Some of its messages have a place for a
+// file's name, '%1', which the caller says itself: 'the file' is put there.
+// The one a file that is no library gives, '%1 is not a valid Win32
+// application.', is said better here.
 static char *windows_error(DWORD code) {
+    if (code == ERROR_BAD_EXE_FORMAT) {
+        return strdup("it is not a library for this processor");
+    }
+
     wchar_t *text = NULL;
     DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
         NULL, code, 0, (wchar_t *)&text, 0, NULL);
@@ -994,7 +1002,27 @@ static char *windows_error(DWORD code) {
         return strdup(number);
     }
 
-    char *message = from_wide(text);
+    // 'the file' for each place, four times as long as it.
+    static const wchar_t file[] = L"the file";
+    wchar_t *named = malloc(((size_t)length * 4 + 1) * sizeof *named);
+    if (named == NULL) {
+        sable_trap("out of memory");
+    }
+
+    size_t written = 0;
+    for (DWORD i = 0; i < length; i++) {
+        if (text[i] == L'%' && text[i + 1] >= L'1' && text[i + 1] <= L'9') {
+            memcpy(named + written, file, sizeof file - sizeof *file);
+            written += sizeof file / sizeof *file - 1;
+            i++;
+        } else {
+            named[written++] = text[i];
+        }
+    }
+
+    named[written] = L'\0';
+    char *message = from_wide(named);
+    free(named);
     LocalFree(text);
     return message;
 }

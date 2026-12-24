@@ -4429,7 +4429,7 @@ a reference-counted runtime (#244):
 - **The endpoint.** A program run with `SABLE_DIAGNOSTICS=1` listens, from its
   start, on a Unix domain socket in the temporary directory
   (`sable-diagnostics-<pid>.sock`, mode 0700, removed at exit) or a named pipe
-  (`\\.\pipe\sable-diagnostics-<pid>`, local clients only), answered by a
+  (`\\.\pipe\sable-diagnostics-<pid>`, this user's local clients only), answered by a
   thread of its own, one command a connection: `counters`, `trace-start`,
   `trace-take`, `trace-stop`, `heap`. It is the standard runtime's (not the minimal one's),
   and WASI has none: the program says so. `sable diag counters <pid>`
@@ -4530,8 +4530,10 @@ the library calls as builtins; under WASI each throws `Unsupported`.
   own uid (SO_PEERCRED, getpeereid). On Windows a named pipe
   `\\.\pipe\<name>`: duplex and overlapped, its first instance made with
   FILE_FLAG_FIRST_PIPE_INSTANCE (AddressInUse otherwise), a DACL of the user's
-  SID alone for `.CurrentUserOnly` (and the group's, to read and write, for
-  `.Group`, by LookupAccountNameW), the next instance made as one is
+  SID alone for `.CurrentUserOnly` (and the group's, by LookupAccountNameW, for
+  `.Group`, or Authenticated Users' for `.AnyUser`: to read and write, without
+  FILE_CREATE_PIPE_INSTANCE, by which a client could serve the pipe too, and
+  which a client does not ask for), the next instance made as one is
   accepted; the client checks the pipe's owner, and a connected pipe is two
   sources over duplicated handles, one to read and one to write. Messages
   are Windows' alone; a named pipe has no half-close.

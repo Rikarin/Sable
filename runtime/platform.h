@@ -1150,7 +1150,8 @@ static char *local_directory(bool any);
 static bool local_share(const char *path, const char *group);
 
 // A named pipe (Windows): 1 for this user alone, 2 messages kept whole, 4
-// for this user and the group's members.
+// for this user and the group's members; without 1 and 4 for any user who
+// signed in. Others than this user read and write it, and make no instance.
 enum { LOCAL_CURRENT_USER = 1, LOCAL_MESSAGES = 2, LOCAL_GROUP = 4 };
 // An instance of the pipe of that name to accept a client by; 'first'
 // fails if there is one already, another program's perhaps. 'group' is

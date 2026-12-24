@@ -1,0 +1,119 @@
+module PipeAccessTests
+
+// Whom a named pipe of Windows lets in (Sable.IO.Ipc's LocalAccess, and the
+// runtime's diagnostics endpoint): its access list, read as the system has it.
+
+#if os(windows)
+
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Process
+import Sable.Testing
+import Sable.Text
+
+@extern("c", "CreateFileW")
+unsafe fn createFile(_ name: RawPtr<U16>, _ access: U32, _ share: U32, _ security: Int, _ creation: U32, _ flags: U32, _ template: Int) -> Int
+
+@extern("c", "CloseHandle")
+unsafe fn closeHandle(_ handle: Int) -> I32
+
+@extern("c", "GetSecurityInfo")
+unsafe fn securityInfo(_ handle: Int, _ kind: I32, _ what: U32, _ owner: Int, _ group: Int, _ list: Int, _ audit: Int, _ descriptor: RawPtr<Int>) -> U32
+
+@extern("c", "ConvertSecurityDescriptorToStringSecurityDescriptorW")
+unsafe fn describe(_ descriptor: Int, _ revision: U32, _ what: U32, _ text: RawPtr<Int>, _ length: RawPtr<U32>) -> I32
+
+@extern("c", "LocalFree")
+unsafe fn localFree(_ memory: Int) -> Int
+
+// The entries of the pipe's access list as Windows writes them,
+// "A;;FA;;;S-1-5-21-…"; of a pipe the test made.
+fn entries(_ path: String) -> String[] {
+    var name = path.utf16Units()
+    name.append(0)
+    var descriptor = [0]
+    var text = [0]
+    var length: U32[] = [0]
+    unsafe {
+        // READ_CONTROL alone, of one that is there.
+        let pipe = name.withPointer { createFile($0, 0x20000, 0, 0, 3, 0, 0) }
+        require(pipe != -1, "\(path) does not open")
+        // A kernel object's access list.
+        let failed = descriptor.withMutablePointer { securityInfo(pipe, 6, 4, 0, 0, 0, 0, $0) }
+        _ = closeHandle(pipe)
+        require(failed == 0, "the system's error \(failed)")
+        let isDescribed = text.withMutablePointer { to in
+            length.withMutablePointer { describe(descriptor[0], 1, 4, to, $0) }
+        }
+
+        require(isDescribed != 0)
+        let units = RawPtr<U16>(address: text[0])
+        var written: U16[] = []
+        while units.load(at: written.count) != 0 {
+            written.append(units.load(at: written.count))
+        }
+
+        _ = localFree(text[0])
+        _ = localFree(descriptor[0])
+        return String.fromUtf16Lossy(written).split("(").dropFirst(1).map { $0.toString().replacing(")", with: "") }
+    }
+}
+
+fn unique() -> String {
+    return "sable-access-\(Process.id())-\(Int.random(in: 0..<1 << 30))"
+}
+
+// Everything, for the user who made the pipe: whom the list names first.
+fn isTheMakers(_ entry: String) -> Bool => entry.hasPrefix("A;;FA;;;S-1-5-")
+
+@test
+fn aPipeForThisUserLetsInNoOneElse() throws {
+    let server = try LocalListener.bind(name: unique())
+    let list = entries(server.path)
+    expect(list.count == 1 && isTheMakers(list[0]), "\(list)")
+}
+
+// Others read and write the pipe (0x12019f), without FILE_CREATE_PIPE_INSTANCE
+// (4), by which they could answer the clients meant for its server.
+@test
+fn aGroupAndAnyUserMayConnectButNotServe() throws {
+    // BU is Users, and AU Authenticated Users.
+    let group = try LocalListener.bind(name: unique(), access: .Group(name: "Users"))
+    let ofGroup = entries(group.path)
+    expect(ofGroup.count == 2 && isTheMakers(ofGroup[0]) && ofGroup[1] == "A;;0x12019b;;;BU", "\(ofGroup)")
+    let anyone = try LocalListener.bind(name: unique(), access: .AnyUser)
+    let ofAnyone = entries(anyone.path)
+    expect(ofAnyone.count == 2 && isTheMakers(ofAnyone[0]) && ofAnyone[1] == "A;;0x12019b;;;AU", "\(ofAnyone)")
+}
+
+@test
+fn aServerForAnyoneTakesAClient() async throws {
+    let server = try LocalListener.bind(name: unique(), access: .AnyUser)
+    let accepting = Task.spawn { try! await server.accept() }
+    let client = try await LocalStream.connect(name: server.name, access: .AnyUser)
+    let connection = await accepting.value
+    try await client.write([1, 2])
+    assertEqual(try await connection.read(upTo: 2), [1, 2])
+    try await connection.write([3])
+    assertEqual(try await client.read(upTo: 1), [3])
+}
+
+// The test run again with an endpoint, whose pipe it looks at.
+@test(skip(if: Environment.executablePath == none, "this program's path is not known"))
+fn theDiagnosticsEndpointIsForThisUserAlone() async throws {
+    if Environment.variable("SABLE_TEST_ENDPOINT") != none {
+        for entry in entries("\\\\.\\pipe\\sable-diagnostics-\(Process.id())") {
+            print("entry \(entry)")
+        }
+
+        return
+    }
+
+    let done = try await Command("\(Environment.executablePath!)").arguments(["--run-test", "PipeAccessTests.theDiagnosticsEndpointIsForThisUserAlone"])
+        .environment("SABLE_TEST_ENDPOINT", "1").environment("SABLE_DIAGNOSTICS", "1").output()
+    expect(done.succeeded, "\(done)")
+    let list = done.output.lines().filter { $0.contains("entry ") }.map { $0.toString() }
+    expect(list.count == 1 && list[0].contains("entry A;;FA;;;S-1-5-"), done.output)
+}
+
+#endif

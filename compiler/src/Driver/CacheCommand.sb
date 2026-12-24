@@ -5,8 +5,7 @@ module Main
 // here as far as listing and removing them goes) and the build cache's
 // entries (BuildCache) — collecting what is no longer used, and filling it
 // ahead of a build, or a release's prebuilt entries ('warm --into').
-// Library.cs's PruneChecked and CleanChecked, the records that the library
-// checks cleanly, are here too.
+// What is kept beside the entries for each compiler ('records') is here too.
 
 import Compiler.CodeGen
 import Compiler.Symbols
@@ -123,6 +122,9 @@ struct CacheCommand {
             unfinishedBytes += BuildCache.size(directory)
         }
 
+        // The records kept per compiler.
+        let records = CacheCommand.records(cache.root)
+        let recordBytes = records.reduce(0, { $0 + BuildCache.size($1) })
         if json {
             let line = JsonLine()
             line.string("type", "cacheSummary")
@@ -132,12 +134,19 @@ struct CacheCommand {
             line.number("buildBytes", entryBytes)
             line.number("unfinishedEntries", unfinished.count)
             line.number("unfinishedBytes", unfinishedBytes)
+            line.number("compilerRecords", records.count)
+            line.number("compilerRecordBytes", recordBytes)
             line.string("directory", PackageEnvironment.cacheDirectory)
             Lines.out(line.build())
             return 0
         }
 
-        Lines.out("\(packages.count) package(s), \(CacheCommand.describe(packageBytes)); \(entries.count) build entr\(entries.count == 1 ? "y" : "ies"), \(CacheCommand.describe(entryBytes))\(unfinished.isEmpty ? "" : "; \(unfinished.count) unfinished, \(CacheCommand.describe(unfinishedBytes))"); in \(PackageEnvironment.cacheDirectory)")
+        var said = "\(packages.count) package(s), \(CacheCommand.describe(packageBytes)); \(entries.count) build entr\(entries.count == 1 ? "y" : "ies"), \(CacheCommand.describe(entryBytes))"
+        for (count, bytes, what) in [(unfinished.count, unfinishedBytes, "unfinished"), (records.count, recordBytes, "compiler record(s)")] where count > 0 {
+            said += "; \(count) \(what), \(CacheCommand.describe(bytes))"
+        }
+
+        Lines.out("\(said); in \(PackageEnvironment.cacheDirectory)")
         return 0
     }
 
@@ -200,27 +209,33 @@ struct CacheCommand {
 
     static fn prune(_ days: Int) -> Int {
         let cache = BuildCache.standard
-        let (entries, entryBytes) = cache.prune(days)
-        let (packages, packageBytes) = CacheCommand.collect(days)
-        let records = CacheCommand.removeChecked(cache.root, all: false)
-        var count = 0
-        for group in [entries, packages, records] {
-            for path in group {
-                GlobalOptions.status("    Removing \(path)")
-                count += 1
-            }
+        var done = cache.prune(days)
+        done.add(CacheCommand.collect(days))
+        done.add(CacheCommand.removeRecords(cache.root, unusedFor: days))
+        for path in done.removed {
+            GlobalOptions.status("    Removing \(path)")
         }
 
-        GlobalOptions.status("     Removed \(count) item(s), \(CacheCommand.describe(entryBytes + packageBytes))")
+        // Left for the next prune: nothing is wrong with the cache.
+        for (path, reason) in done.kept {
+            Lines.error("warning: could not remove '\(path)': \(reason)")
+        }
+
+        GlobalOptions.status("     Removed \(done.removed.count) item(s), \(CacheCommand.describe(done.bytes))")
         return 0
     }
 
     static fn clean() -> Int {
         let cache = BuildCache.standard
-        let bytes = cache.clean() + CacheCommand.clear()
-        _ = CacheCommand.removeChecked(cache.root, all: true)
-        GlobalOptions.status("     Removed the cache, \(CacheCommand.describe(bytes))")
-        return 0
+        var done = cache.clean()
+        done.add(CacheCommand.removeRecords(cache.root, unusedFor: none))
+        done.add(CacheCommand.clear(but: done.kept.map({ $0.path })))
+        for (path, reason) in done.kept {
+            Lines.error("error: could not remove '\(path)': \(reason)")
+        }
+
+        GlobalOptions.status("     Removed the cache\(done.kept.isEmpty ? "" : " but for \(done.kept.count) item(s)"), \(CacheCommand.describe(done.bytes))")
+        return done.kept.isEmpty ? 0 : 1
     }
 
     static fn warm(_ parsed: ParsedArguments) -> Int {
@@ -391,56 +406,58 @@ struct CacheCommand {
     /// PackageCache.Collect: removes the packages not used, and the
     /// evaluated manifests not made or read, in 'days' days — and anything
     /// a fetch interrupted left behind.
-    static fn collect(_ days: Int) -> (removed: String[], bytes: Int) {
+    static fn collect(_ days: Int) -> CacheRemoval {
         let now = UtcDateTime.now()
         let cutoff = now.adding(.days(-days))
-        var removed: String[] = []
-        var bytes = 0
+        var done = CacheRemoval()
         let root = PackageEnvironment.cacheDirectory
-        if Directory.exists(root), let names = try? Directory.list(root) {
-            for name in names {
-                let directory = Path.join(root, name)
-                if !Directory.exists(directory) {
-                    continue
-                }
+        for name in (try? Directory.list(root)) ?? [] {
+            let directory = Path.join(root, name)
+            if !Directory.exists(directory) {
+                continue
+            }
 
-                if AtomicDirectory.isAbandoned(directory, now) || File.exists(Path.join(directory, SourceStore.checksumFile)) && CacheCommand.lastUsed(directory) < cutoff {
-                    bytes += BuildCache.size(directory)
-                    _ = try? Directory.remove(directory, recursive: true)
-                    removed.append(directory)
-                }
+            if AtomicDirectory.isAbandoned(directory, now) || File.exists(Path.join(directory, SourceStore.checksumFile)) && CacheCommand.lastUsed(directory) < cutoff {
+                done.remove(directory)
             }
         }
 
         let manifests = Path.join(NativeBuild.sableHome, "manifests")
-        if Directory.exists(manifests), let names = try? Directory.list(manifests) {
-            for name in names {
-                let file = Path.join(manifests, name)
-                guard !Directory.exists(file), let metadata = try? File.metadata(file), metadata.modified < cutoff else {
-                    continue
-                }
-
-                bytes += metadata.size
-                _ = try? File.remove(file)
-                removed.append(file)
+        for name in (try? Directory.list(manifests)) ?? [] {
+            let file = Path.join(manifests, name)
+            if !Directory.exists(file), let metadata = try? File.metadata(file), metadata.modified < cutoff {
+                done.remove(file)
             }
         }
 
-        return (removed: removed, bytes: bytes)
+        return done
     }
 
     /// PackageCache.Clear: removes every fetched package and evaluated
-    /// manifest, the whole cache directory with them.
-    static fn clear() -> Int {
-        var bytes = 0
+    /// manifest, and the cache directory with them where that empties it.
+    /// Each is removed by itself, so that one in use stays whole. 'but':
+    /// what could not be removed already.
+    static fn clear(but tried: String[]) -> CacheRemoval {
+        var done = CacheRemoval()
         for directory in [PackageEnvironment.cacheDirectory, Path.join(NativeBuild.sableHome, "manifests")] {
-            if Directory.exists(directory) {
-                bytes += BuildCache.size(directory)
-                _ = try? Directory.remove(directory, recursive: true)
+            for name in (try? Directory.list(directory)) ?? [] {
+                let path = Path.join(directory, name)
+                if !tried.contains(where: { $0 == path || $0.hasPrefix(path + "/") || $0.hasPrefix(path + "\\") }) {
+                    done.remove(path)
+                }
             }
+
+            CacheCommand.removeEmptied(directory)
         }
 
-        return bytes
+        return done
+    }
+
+    /// Removes a directory nothing is in any more.
+    static fn removeEmptied(_ directory: String) {
+        if let left = try? Directory.list(directory), left.isEmpty {
+            _ = try? Directory.remove(directory)
+        }
     }
 
     static fn lastUsed(_ directory: String) -> UtcDateTime {
@@ -449,41 +466,43 @@ struct CacheCommand {
         return (try? File.metadata(file))?.modified ?? UtcDateTime.unixEpoch
     }
 
-    /// Library.PruneChecked ('all' false: the records another build of the
-    /// compiler wrote) and CleanChecked ('all' true): the paths removed.
-    static fn removeChecked(_ cache: String, all: Bool) -> String[] {
-        let directory = Path.join(cache, LibraryCheck.checkedDirectory)
-        guard Directory.exists(directory), let names = try? Directory.list(directory) else {
-            return []
+    /// What the cache keeps beside its entries of each compiler that used
+    /// it: the records that the library checks cleanly and the library's
+    /// symbols, a directory of each for each compiler by its identity, and
+    /// the identities themselves, a file for each executable.
+    static fn records(_ cache: String) -> String[] {
+        var found: String[] = []
+        for directory in [LibraryCheck.checkedDirectory, Library.symbolsDirectory, CompilerIdentity.keptDirectory] {
+            for name in (try? Directory.list(Path.join(cache, directory))) ?? [] {
+                found.append(Path.join(Path.join(cache, directory), name))
+            }
         }
 
-        var removed: String[] = []
-        for name in names {
-            if !all && name == CompilerIdentity.current {
-                continue
-            }
+        return found
+    }
 
-            let path = Path.join(directory, name)
-            // In use, or gone already: the next prune tries again.
-            do {
-                if Directory.exists(path) {
-                    try Directory.remove(path, recursive: true)
-                } else {
-                    try File.remove(path)
+    /// Removes the 'records' of other compilers than this one, and the
+    /// identities worked out over 'days' days ago, which are worked out
+    /// again where they are asked for; or, 'days' none, every one.
+    static fn removeRecords(_ cache: String, unusedFor days: Int?) -> CacheRemoval {
+        let cutoff = UtcDateTime.now().adding(.days(-(days ?? 0)))
+        var done = CacheRemoval()
+        for path in CacheCommand.records(cache) {
+            if days != none {
+                let identity = Path.fileName(Path.directory(path)) == CompilerIdentity.keptDirectory
+                if identity ? !((try? File.metadata(path)).map({ $0.modified < cutoff }) ?? false) : Path.fileName(path) == CompilerIdentity.current {
+                    continue
                 }
-
-                removed.append(path)
-            } catch {
-                continue
             }
+
+            done.remove(path)
         }
 
-        // Emptied, the directory goes too.
-        if !removed.isEmpty, let left = try? Directory.list(directory), left.isEmpty {
-            _ = try? Directory.remove(directory)
+        for directory in [LibraryCheck.checkedDirectory, Library.symbolsDirectory, CompilerIdentity.keptDirectory] {
+            CacheCommand.removeEmptied(Path.join(cache, directory))
         }
 
-        return removed
+        return done
     }
 
     /// PackageCache.Describe: bytes as a person reads them, '12.3 MB'.

@@ -222,7 +222,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
 | `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `wasmBuiltins`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
-| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `directory` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `compilerRecords`, `compilerRecordBytes`, `directory` |
 | `location` | `query` | `caller` (of `callers`: the function's qualified name), `file`, `line`, `column`, `endLine`, `endColumn`, `text` (the source line) |
 | `symbol` | `query symbols` | `kind` (`function`, `struct`…), `name` (qualified), the place as `location`'s, `text` (the declaration's head) |
 | `description` | `query type` | `file`, `line`, `column` (what was asked), `signature`, `in` (the type or module that has it), `documentation` |
@@ -4040,13 +4040,21 @@ where two are of the same package, target and profile, what tells each from
 the others: a version, a flag, a module, a feature, as in `(release, -flto)`
 (#1412). Its JSON has each entry either way. `sable cache
 prune [--max-age <days>]` removes the entries another build of the compiler
-wrote, and its records that a library checks cleanly (below), the entries,
-packages and evaluated manifests no build has used in that many days
-(default 30), and what an interrupted build left half-made: a
-`<hash>.tmp-<pid>-…` directory whose process is gone, or that is older than
-a day. A build removes those too as it starts, and `sable cache list` counts
-what is unfinished, being made or left, in its last line (#1414); `sable cache
-clean` removes everything, the records too. `sable cache warm [--target <triple>]
+wrote, its records that a library checks cleanly and its library symbols
+(`library-checked/` and `library-symbols/`, below), the entries, packages
+and evaluated manifests no build has used in that many days (default 30),
+and what an interrupted build left
+half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
+older than a day. A build removes those too as it starts, and `sable cache
+list` counts what is unfinished, being made or left in
+its last line (#1414), and the records kept for each compiler, those two and
+the identities (`compiler-identity/`, a file for each executable, which
+`prune` removes by age), which can be most of a cache where the compiler is
+developed (#2315); `sable cache clean` removes everything, the records
+too. Each is renamed out of the way before it is deleted, so that no build
+finds half of one. What cannot be removed, as a file another program has open
+on Windows, is named with the reason and not counted: a warning of `prune`,
+an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--target <triple>]
 [--profile dev|release]` makes the entries a build for that target and
 profile needs now: the runtime, and the standard library alone and with each
 module a program may import (`--import <Module>` for one set). With

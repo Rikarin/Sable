@@ -103,9 +103,9 @@ fn aRebuiltCompilerIgnoresEveryEntryAnEarlierBuildWrote() throws {
         expect(entries.first(where: { $0.directory == old })?.current == false)
         expect(entries[0].kind == "library" && entries[0].packageName == "sable-std" && entries[0].profile == "dev")
 
-        let (removed, bytes) = rebuilt.prune(30)
-        expect(removed == [old], "\(removed)")
-        expect(bytes > 0)
+        let done = rebuilt.prune(30)
+        expect(done.removed == [old], "\(done.removed)")
+        expect(done.bytes > 0)
         let left = rebuilt.entries()
         expect(left.count == 1 && left[0].directory == current)
         expect(!Directory.exists(old))
@@ -197,8 +197,8 @@ fn anEntryThatFailedIsNotKept() throws {
 @test
 fn anEntryThatCannotBePutInPlaceIsAFailure() throws {
     try withTemporaryDirectory({ root in
-        let cache = BuildCache(root, identity: "a")
-        let (directory, result) = cache.getOrCreate(cacheKeyFor(cache, "lost"), "dev", { temporary in
+        let directory = Path.join(root, "lost")
+        let result = AtomicDirectory.getOrCreate(directory, { temporary in
             let made = madeEntry(temporary)
             _ = try? Directory.remove(temporary, recursive: true)
             return made
@@ -239,13 +239,13 @@ fn pruneRemovesWhatNoBuildUsedAndWhatAStoppedBuildLeft() throws {
         let fetched = Path.join(root, "numbers-1.0.0")
         try Directory.create(fetched)
 
-        let (removed, _) = cache.prune(30)
+        let removed = cache.prune(30).removed
         expect(ordinalSorted(removed) == ordinalSorted([stale, interrupted, old]), "\(removed)")
         expect(Directory.exists(used))
         expect(Directory.exists(fetched))
         expect(cache.unfinished() == [making])
 
-        expect(cache.clean() > 0)
+        expect(cache.clean().bytes > 0)
         expect(cache.entries().isEmpty)
         expect(cache.unfinished().isEmpty)
         expect(Directory.exists(fetched))
@@ -253,26 +253,50 @@ fn pruneRemovesWhatNoBuildUsedAndWhatAStoppedBuildLeft() throws {
 }
 
 /// The records that the standard library checks cleanly
-/// ('library-checked') are kept per compiler: prune drops another build's,
-/// and what an earlier layout left at the top, and keeps this compiler's;
-/// clean drops every one.
-@test
-fn pruneDropsAnotherCompilersLibraryCheckedRecordsAndCleanDropsAll() throws {
+/// ('library-checked') and the library's symbols ('library-symbols', #2315)
+/// are kept per compiler: prune drops another build's, and what an earlier
+/// layout left at the top, and keeps this compiler's; clean drops every one.
+@test(arguments: [LibraryCheck.checkedDirectory, Library.symbolsDirectory])
+fn pruneDropsAnotherCompilersRecordsAndCleanDropsAll(_ directory: String) throws {
     try withTemporaryDirectory({ root in
-        let records = Path.join(root, LibraryCheck.checkedDirectory)
+        let records = Path.join(root, directory)
         let own = Path.join(records, CompilerIdentity.current)
         let other = Path.join(records, "0".repeated(64))
         let legacy = Path.join(records, "0123abcd")
         try Directory.create(own, recursive: true)
         try Directory.create(other, recursive: true)
         try File.write(Path.join(own, "a"), "")
-        try File.write(Path.join(other, "a"), "")
-        try File.write(legacy, "")
+        try File.write(Path.join(other, "a"), "four")
+        try File.write(legacy, "two")
+        expect(ordinalSorted(CacheCommand.records(root)) == ordinalSorted([own, other, legacy]))
 
-        expect(ordinalSorted(CacheCommand.removeChecked(root, all: false)) == ordinalSorted([other, legacy]))
+        let pruned = CacheCommand.removeRecords(root, unusedFor: 30)
+        expect(ordinalSorted(pruned.removed) == ordinalSorted([other, legacy]))
+        expect(pruned.bytes == 7)
         expect(File.exists(Path.join(own, "a")))
-        expect(CacheCommand.removeChecked(root, all: true) == [own])
+        expect(CacheCommand.removeRecords(root, unusedFor: none).removed == [own])
         expect(!Directory.exists(records))
+    })
+}
+
+/// The identities worked out, a file for each executable there was, are
+/// dropped by age: which of them are of executables that are gone is not
+/// known (#2315).
+@test
+fn pruneDropsTheIdentitiesWorkedOutLongAgo() throws {
+    try withTemporaryDirectory({ root in
+        let kept = Path.join(root, CompilerIdentity.keptDirectory)
+        try Directory.create(kept)
+        let old = Path.join(kept, "old")
+        let new = Path.join(kept, "new")
+        try File.write(old, "0".repeated(64))
+        try File.write(new, "1".repeated(64))
+        try File.setModified(old, UtcDateTime.now().adding(.days(-40)))
+
+        let pruned = CacheCommand.removeRecords(root, unusedFor: 30)
+        expect(pruned.removed == [old])
+        expect(pruned.bytes == 64)
+        expect(File.exists(new))
     })
 }
 
@@ -356,4 +380,29 @@ fn whatEntriesThatReadAlikeDifferByIsTold() {
     expect(CacheEntry.details([core, whole]) == [["Sable.Text", "feature fast"], []])
     expect(CacheEntry.details([whole, keyedEntry("dev", ["modules=Sable.Core"])]) == [["source b"], ["source a"]])
     expect(CacheEntry.details([keyedEntry("dev", []), keyedEntry("dev", [], version: "2")]) == [["1"], ["2"]])
+}
+
+/// Windows deletes and renames nothing that has a file open: the entry then
+/// stays whole, is not counted, and is named with the reason (#2313).
+@test
+fn anEntryInUseIsKeptWholeAndNamed() throws {
+    try skip(if: NativeBuild.host != .Windows, "an open file is deleted on this system")
+    try withTemporaryDirectory({ root in
+        let cache = BuildCache(root, identity: "a")
+        let (used, _) = cache.getOrCreate(cacheKeyFor(cache, "used"), "dev", { madeEntry($0) })
+        let (idle, _) = cache.getOrCreate(cacheKeyFor(cache, "idle"), "dev", { madeEntry($0) })
+        let size = BuildCache.size(idle)
+        let handle = try File.open(Path.join(used, "libsable_std.a"))
+        let done = cache.clean()
+        expect(done.removed == [idle], "\(done.removed)")
+        expect(done.bytes == size)
+        expect(done.kept.map({ $0.path }) == [used])
+        expect(done.kept.allSatisfy({ $0.reason.contains("IoError") }))
+        expect(cache.entries().map({ $0.directory }) == [used])
+        expect(cache.unfinished().isEmpty)
+
+        handle.close()
+        expect(cache.clean().removed == [used])
+        expect(directoriesIn(root).isEmpty)
+    })
 }

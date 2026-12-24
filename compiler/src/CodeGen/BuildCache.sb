@@ -61,6 +61,10 @@ public struct CompilerIdentity {
         }
     }
 
+    /// Where the cache keeps the identities worked out, a file for each
+    /// executable ('find').
+    public static var keptDirectory: String => "compiler-identity"
+
     /// The compiler's version: the C# driver's, which this one ports.
     public static var version: String => "0.25.0"
 
@@ -91,7 +95,7 @@ public struct CompilerIdentity {
 
         let path = "\(executable)"
         let place = CacheKey.checksum("\(CompilerIdentity.version)\n\(path)\n\(metadata.size)\n\(metadata.modified)").slice(from: 0, to: 32)
-        let kept = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), "compiler-identity"), place)
+        let kept = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), CompilerIdentity.keptDirectory), place)
         if let text = try? File.read(kept), CompilerIdentity.isIdentity(text) {
             return text
         }
@@ -593,65 +597,50 @@ public final class BuildCache {
 
     /// Removes the entries another compiler wrote, those no build has used
     /// in 'days' days, and what a build that was stopped left half-made
-    /// (removeAbandoned): what was removed, and how many bytes. Nothing
+    /// (removeAbandoned). Nothing
     /// removed is lost: a build makes it again.
-    public fn prune(_ days: Int) -> (removed: String[], bytes: Int) {
+    public fn prune(_ days: Int) -> CacheRemoval {
         let now = UtcDateTime.now()
         let cutoff = now.adding(.days(-days))
-        var removed: String[] = []
-        var bytes = 0
+        var done = CacheRemoval()
         for entry in entries() {
             if entry.current && !(entry.lastUsed < cutoff) {
                 continue
             }
 
-            bytes += entry.bytes
-            BuildCache.remove(entry.directory)
-            removed.append(entry.directory)
+            done.remove(entry.directory)
         }
 
-        let abandoned = removeAbandoned()
-        removed.append(contentsOf: abandoned.removed)
-        return (removed: removed, bytes: bytes + abandoned.bytes)
+        done.add(removeAbandoned())
+        return done
     }
 
     /// Removes the entries that builds stopped part-way were making
-    /// (AtomicDirectory.isAbandoned), which nothing would finish: what was
-    /// removed, and how many bytes. A build does so as it starts (#1414).
+    /// (AtomicDirectory.isAbandoned), which nothing would finish. A build
+    /// does so as it starts (#1414).
     @discardable
-    public fn removeAbandoned() -> (removed: String[], bytes: Int) {
+    public fn removeAbandoned() -> CacheRemoval {
         let now = UtcDateTime.now()
-        var removed: String[] = []
-        var bytes = 0
-        for directory in unfinished() {
-            if AtomicDirectory.isAbandoned(directory, now) {
-                bytes += BuildCache.size(directory)
-                BuildCache.remove(directory)
-                removed.append(directory)
-            }
+        var done = CacheRemoval()
+        for directory in unfinished() where AtomicDirectory.isAbandoned(directory, now) {
+            done.remove(directory)
         }
 
-        return (removed: removed, bytes: bytes)
+        return done
     }
 
-    /// Removes every entry, and anything half-made: the bytes freed.
-    public fn clean() -> Int {
-        var bytes = 0
-        var doomed: String[] = []
+    /// Removes every entry, and anything half-made.
+    public fn clean() -> CacheRemoval {
+        var done = CacheRemoval()
         for entry in entries() {
-            doomed.append(entry.directory)
+            done.remove(entry.directory)
         }
 
         for directory in unfinished() {
-            doomed.append(directory)
+            done.remove(directory)
         }
 
-        for directory in doomed {
-            bytes += BuildCache.size(directory)
-            BuildCache.remove(directory)
-        }
-
-        return bytes
+        return done
     }
 
     /// The entries being made, by a build running now or one that stopped.
@@ -674,21 +663,12 @@ public final class BuildCache {
         return found
     }
 
-    /// Removes an entry: renamed out of the way first, so that a build never
-    /// finds it half-removed, then deleted.
-    static fn remove(_ directory: String) {
-        let doomed = AtomicDirectory.temporaryFor(directory)
-        do {
-            try File.rename(from: directory, to: doomed, overwrite: false)
-        } catch {
-            return
+    /// The bytes of every file under 'directory', or of the file there.
+    public static fn size(_ directory: String) -> Int {
+        if File.exists(directory) {
+            return (try? File.metadata(directory))?.size ?? 0
         }
 
-        _ = try? Directory.remove(doomed, recursive: true)
-    }
-
-    /// The bytes of every file under 'directory'.
-    public static fn size(_ directory: String) -> Int {
         var bytes = 0
         do {
             for try entry in try Directory.walk(directory) {
@@ -701,6 +681,68 @@ public final class BuildCache {
         }
 
         return bytes
+    }
+}
+
+/// What collecting a cache removed, the bytes that freed, and what it could
+/// not remove, with why: a file another program has open, on Windows.
+public struct CacheRemoval {
+    public var removed: String[] = []
+    public var bytes: Int = 0
+    public var kept: (path: String, reason: String)[] = []
+
+    public init() { }
+
+    /// Removes the file or the directory at 'path', and says how it went. A
+    /// directory is renamed out of the way first, so that a build never
+    /// finds it half-removed: where that is refused it stays, whole.
+    public mutating fn remove(_ path: String) {
+        let size = BuildCache.size(path)
+        if !Directory.exists(path) {
+            do {
+                try File.remove(path)
+                removed.append(path)
+                bytes += size
+            } catch {
+                keep(path, "\(error)")
+            }
+
+            return
+        }
+
+        let doomed = AtomicDirectory.temporaryFor(path)
+        do {
+            try File.rename(from: path, to: doomed, overwrite: false)
+        } catch {
+            keep(path, "\(error)")
+            return
+        }
+
+        removed.append(path)
+        do {
+            try Directory.remove(doomed, recursive: true)
+            bytes += size
+        } catch {
+            // Gone from where builds look; what is left of it is collected
+            // with what stopped builds leave.
+            bytes += size - BuildCache.size(doomed)
+            keep(doomed, "\(error)")
+        }
+    }
+
+    /// Notes what could not be removed; not what is gone all the same, by
+    /// another command's hand.
+    mutating fn keep(_ path: String, _ reason: String) {
+        if File.exists(path) || Directory.exists(path) {
+            kept.append((path: path, reason: reason))
+        }
+    }
+
+    /// Adds what another collection did.
+    public mutating fn add(_ other: CacheRemoval) {
+        removed.append(contentsOf: other.removed)
+        bytes += other.bytes
+        kept.append(contentsOf: other.kept)
     }
 }
 

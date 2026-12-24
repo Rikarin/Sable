@@ -291,3 +291,48 @@ fn byteFlipsNeverTrap(_ name: String) {
         _ = try? ImageInfo.read(flipped)
     }
 }
+
+/// The IFDs, one after another from byte 8: the entries of each, a tag, a
+/// type, a count and an offset (or a value) each.
+fn ifds(_ pages: (Int, Int, Int, Int)[][]) -> U8[] {
+    var o = ByteBuffer(endian: .Little)
+    o.write(bytes: [0x49, 0x49, 42, 0, 8, 0, 0, 0])
+    for (k, entries) in pages.enumerated() {
+        o.writeU16(U16(entries.count))
+        for (tag, kind, count, at) in entries {
+            o.writeU16(U16(tag))
+            o.writeU16(U16(kind))
+            o.writeU32(U32(count))
+            o.writeU32(U32(at))
+        }
+
+        o.writeU32(k + 1 < pages.count ? U32(o.count + 4) : 0)
+    }
+
+    return o.takeBytes()
+}
+
+@test
+fn entriesThatShareTheirBytesAreNotReadOverAndOver() {
+    // Ten thousand pages, and then one page of as many entries, each of
+    // whose strips' offsets are the whole file: 1.8 GB of bytes in all.
+    let n = 10000
+    let pages = ifds((0..<n).map { _ in [(273, 1, 8 + 18 * n, 0)] })
+    expect(pages.count == 8 + 18 * n)
+    expectThrows(ImageError.Corrupt("a size of 0 by 0")) { _ = try ImageInfo.read(pages) }
+    expectThrows(ImageError.Corrupt("a size of 0 by 0")) { _ = try Tiff.decode(pages) as Image<L8> }
+    expectThrows(ImageError.Corrupt("a size of 0 by 0")) { _ = try Tiff.decodeAnimation(pages) as Animation<L8> }
+    let entries = ifds([(0..<n).map { _ in (273, 1, 14 + 12 * n, 0) }])
+    expectThrows(ImageError.Corrupt("a size of 0 by 0")) { _ = try ImageInfo.read(entries) }
+    expectThrows(ImageError.Corrupt("a size of 0 by 0")) { _ = try Tiff.decode(entries) as Image<L8> }
+
+    // Pages of one grey pixel, their strip the first byte: all counted, and
+    // read, each with offsets as many as the file has bytes.
+    let size = 8 + n * (6 + 12 * 6)
+    let good = ifds((0..<n).map { _ in [(256, 3, 1, 1), (257, 3, 1, 1), (258, 3, 1, 8), (262, 3, 1, 1), (273, 1, size, 0), (279, 1, size, 0)] })
+    expect(good.count == size)
+    let info = try! ImageInfo.read(good)
+    expect(info.width == 1 && info.height == 1 && info.frameCount == n)
+    let all = try! Tiff.decodeAnimation(good) as Animation<L8>
+    expect(all.frames.count == n && all.frames[n - 1].image[0, 0].value == good[0x49])
+}

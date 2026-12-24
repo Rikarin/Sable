@@ -2573,7 +2573,9 @@ information and trap messages come out the same. The next build reads an
 unchanged unit's interface from it rather than working it out, and parses
 and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
-others' interfaces. A unit found to need compiling is parsed from its
+others' interfaces. What gives a `some P` — a function, or a property's or a
+subscript's getter — keeps its body there, as what it hides is what the body
+gives: the body is bound for the units compiled against it (#2931). A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
 whole, which a note says, and `-v` why. A global of the standard library,
 or of a package other than the one holding the entry point, is set up by

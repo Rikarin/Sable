@@ -13,6 +13,12 @@ module Sable.Math
 // The arithmetic is the type's: an integer's '+', '-' and '×' trap on
 // overflow as they do of one element (.NET's wrap), and a float's follow
 // IEEE 754.
+//
+// A reduction adds or multiplies in sixteen lanes, element i in lane i % 16,
+// and then lane 0 to lane 15 in turn, every step checked where the elements
+// are integers. A partial sum or product is so one of other elements than in
+// their own order, and traps where it does not fit, though the whole might;
+// up to sixteen elements are taken in their own order.
 
 extension TensorPrimitives {
     // ---- Of two operands ----
@@ -306,7 +312,9 @@ extension TensorPrimitives {
     // ---- Reductions ----
 
     /// The sum of the elements: 0 for none; an integer's traps on overflow.
-    /// Added in lanes, then the lanes together.
+    /// Added in sixteen lanes, then the lanes together: past sixteen
+    /// integers a partial sum is of other elements than in their own order,
+    /// and one that overflows traps though the whole sum would fit.
     ///
     /// ```sable
     /// assert(TensorPrimitives.sum([1, 2, 3] as I32[:]) == 6)
@@ -315,7 +323,8 @@ extension TensorPrimitives {
     public static fn sum<T: SIMDScalar>(_ x: T[:]) -> T => foldOf(x, x, .Sum)
 
     /// The product of the elements: 1 for none; an integer's traps on
-    /// overflow. Multiplied in lanes, then the lanes together.
+    /// overflow. Multiplied in lanes, then the lanes together: a partial
+    /// product that overflows traps, as `sum`'s partial sums do.
     ///
     /// ```sable
     /// assert(TensorPrimitives.product([2, 3, 4] as U32[:]) == 24)
@@ -324,7 +333,8 @@ extension TensorPrimitives {
     public static fn product<T: SIMDScalar>(_ x: T[:]) -> T => foldOf(x, x, .Product)
 
     /// The dot product: the sum of the products of the elements at each
-    /// index. Traps unless the two are the same length.
+    /// index. Traps unless the two are the same length; an integer's product
+    /// or partial sum that overflows traps too, added as `sum` adds.
     ///
     /// ```sable
     /// assert(TensorPrimitives.dot([1, 2, 3] as I64[:], [4, 5, 6]) == 32)
@@ -335,7 +345,9 @@ extension TensorPrimitives {
         return foldOf(x, y, .Dot)
     }
 
-    /// The sum of the squares of the elements, Σ xᵢ²: 0 for none.
+    /// The sum of the squares of the elements, Σ xᵢ²: 0 for none. An
+    /// integer's square or partial sum that overflows traps, added as `sum`
+    /// adds.
     ///
     /// ```sable
     /// assert(TensorPrimitives.sumOfSquares([1, -2, 3] as I32[:]) == 14)
@@ -344,7 +356,8 @@ extension TensorPrimitives {
     public static fn sumOfSquares<T: SIMDScalar>(_ x: T[:]) -> T => foldOf(x, x, .Dot)
 
     /// The sum of the magnitudes of the elements, Σ |xᵢ|: 0 for none; a
-    /// signed integer's least value traps.
+    /// signed integer's least value traps, and so does a partial sum that
+    /// overflows, added as `sum` adds.
     ///
     /// ```sable
     /// assert(TensorPrimitives.sumOfMagnitudes([1, -2, 3] as I32[:]) == 6)
@@ -661,10 +674,24 @@ fn foldOf<T: SIMDScalar>(_ x: T[:], _ y: T[:], _ op: Fold) -> T {
     return match op {
         case .Min => lanes.reduceMin()
         case .Max => lanes.reduceMax()
-        case .Sum => lanes.reduceAdd()
-        case .Dot => lanes.reduceAdd()
+        case .Sum => sumOfLanes(lanes)
+        case .Dot => sumOfLanes(lanes)
         case _    => productOfLanes(lanes)
     }
+}
+
+// The lanes added together: a float's pairwise, as `reduceAdd` does. That
+// wraps an integer's, so they are added one at a time too, which traps where a
+// partial sum overflows; where none does the two are equal. A float's second
+// sum is not used, and not computed.
+@inline(always)
+fn sumOfLanes<T: SIMDScalar>(_ lanes: SIMD<T, 16>) -> T {
+    var checked = lanes[0]
+    for lane in 1..<16 {
+        checked = checked + lanes[lane]
+    }
+
+    return lanes.reduceAdd()
 }
 
 @inline(always)

@@ -3356,7 +3356,11 @@ a program (Pipeline, LibraryCheck) keeps them instead, written from the
 library declared alone with the constants that compile computed, beside the
 record that the library checks: `$SABLE_HOME/cache/library-symbols/<identity>/`,
 named as that record is, by the library's files, the target and the profile,
-and by the files' order (`Library.keepSymbols`). The compile made again after it, and every later
+and by the files' order (`Library.keepSymbols`). A release has both beside
+the compiler, in its `cache/`, for the programs that import nothing beyond Sable.Core, and the
+runtime a file built by itself links (`sable cache warm --into`,
+`LibraryCheck.kept`), so that the first build on a machine checks no library
+and compiles no runtime. The compile made again after it, and every later
 compile of a program whose library is those files, which reaches into none
 of it (`Compilation.reachesIntoLibrary`) and brings none of its files, takes
 the library's declarations from them (`Library.keptSymbols`), as do the
@@ -4504,7 +4508,7 @@ files, which nothing changes, so binding needs no lock.
    program whole, `=1` any program of two modules by module.
 
 Checked so, `compiler/` takes a third of the processor time that 0.25.0
-took, and an eighth of the wall time with `-j 8`; its peak is a fifth below a
+took, and a fifth of the wall time with `-j 8`; its peak is an eighth below a
 check of the whole with `-j 1`, and above it where many modules are checked
 at once (docs/selfhost.md, "A module at a time", has the numbers).
 `--timings` says, beside each phase's times, the most memory the process
@@ -6089,8 +6093,9 @@ optimised build needs (lifetimes, type-based alias information, no
 `optnone`) and every variant is made from it. They are entries of the
 release's prebuilt build cache (`cache/` beside `sable`), warmed by `sable
 cache warm --into` as `tools/release/package.sh` packages it, with the
-dev and release profiles' runtimes compiled from them and the standard
-library's archive (`NativeBuild.runtimeBitcode`, kind `runtime-bitcode`).
+dev and release profiles' runtimes and a single file's (`-O2`, joined
+whole) compiled from them, and the standard library's archive
+(`NativeBuild.runtimeBitcode`, kind `runtime-bitcode`).
 Their key is the runtime's source and the flags, not the clang that made
 them (`shipped`): bitcode is read by its LLVM or a newer one, so the
 packaging machine's clang must be of LLVM 23 or older. On Windows,

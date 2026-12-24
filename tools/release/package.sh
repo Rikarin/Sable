@@ -16,8 +16,9 @@
 # --into`: the runtime's bitcode in each profile (minimal, standard, full),
 # which clang on this machine makes and every build compiles its runtime
 # from in process (docs/05 §5.8, stage 9), the runtime of the dev and
-# release profiles, and the standard library's archive for the dev
-# profile. The compiler reads cache/ beside itself as prebuilt, never
+# release profiles and of a file built by itself, the standard library's
+# archive for the dev profile, and for both that the library checks, with
+# its symbols (#703). The compiler reads cache/ beside itself as prebuilt, never
 # writing it, so a first build on a fresh machine compiles only the
 # program, and no build of a program without C of its own runs a C
 # compiler. The release profile compiles each program whole, with no

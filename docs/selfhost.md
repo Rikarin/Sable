@@ -1930,6 +1930,48 @@ no C# rows passes, saying so. The table is in the job's summary.
 Not measured: Linux and macOS; the CI runners (the numbers above are this
 machine's, about 5% below the runner's for this measure before).
 
+### A first build of one file, and `check-Sable.Core` (#703)
+
+What the *Benchmarks* job held above the C#'s on Windows (24 Dec 2026).
+`hello-cold` was measured on the compiler alone, and is what a user's
+first `sable build hello.sb` takes with a release, which carries a cache
+beside the compiler; but the release's cache was of no use to it:
+
+- a file built by itself is linked with the runtime compiled for it
+  (`-O2`, joined whole), which `sable cache warm` did not make, so clang
+  compiled the runtime (over 4 s);
+- the record that the library checks cleanly, and its symbols, were looked
+  for in `$SABLE_HOME/cache` only, so every body of the library was bound
+  and lowered (about 1 s).
+
+`sable cache warm --into` makes all three now (`IncrementalBuild.warmChecked`),
+and they are read from the release's cache too (`LibraryCheck.kept`). The
+job measures the compiler packaged as a release is, as the C#'s rows were.
+Three rounds in turn of `baseline.py --runs 3`, both compilers packaged as a
+release is, medians and the greatest peak; this machine was loaded by other
+agents' builds, and the C#'s rows are the CI runner's, so a difference from
+those of a few tenths says nothing:
+
+| | before, ms | after, ms | the C#'s, ms | before, MB | after, MB | the C#'s, MB |
+|---|---:|---:|---:|---:|---:|---:|
+| hello-cold | 5,396 | 1,131 | 4,293 | 186 | 141 | 263 |
+| hello-warm | 1,007 | 947 | 1,354 | 141 | 141 | 222 |
+| check-Sable.Core | 1,473 | 1,316 | 1,161 | 172 | 175 | 205 |
+| check-Sable.Collections | 728 | 712 | 1,748 | 157 | 157 | 289 |
+| check-Sable.Text | 2,151 | 2,261 | 2,090 | 247 | 248 | 288 |
+| check-Sable.Net.Http | 6,737 | 6,835 | 11,716 | 773 | 772 | 826 |
+| sil-O0 | 1,525 | 1,460 | 2,431 | 168 | 168 | 353 |
+| ir-O2 | 2,178 | 2,105 | 2,945 | 177 | 173 | 347 |
+
+Memory is below the C#'s in every measure. In time `check-Sable.Core` is
+not, nor `check-Sable.Text` on this machine. `sable check` of a directory
+reads and parses its files several at a time now, and a file's header is read
+a line at a time, not after splitting the whole file into lines. The C#'s row
+is of v0.9.3's Sable.Core, which has 1.13 MB of source; today's has 1.50 MB,
+a third more. Its profile is flat: no function takes more than a few percent.
+
+Not measured: Linux and macOS, where the job passes; the CI runners.
+
 ### Where a release build of `compiler/` spends its time (#703)
 
 `sable build --timings` breaks a build into phases, each in wall and
@@ -2491,7 +2533,7 @@ is #861's.
 
 Not measured: Linux and macOS; a quiet machine.
 
-**A module at a time, each against its imports' interfaces (23 Dec 2026).**
+**A module at a time, each against its imports' interfaces (24 Dec 2026).**
 Binding and lowering share their tables by design, so neither was made to
 run on several threads: `sable check` gives each module of a large program
 a compilation of its own instead, against the symbols of what it imports,
@@ -2514,34 +2556,45 @@ that, a profile of the check found:
   and parsed once for its lints and again for its check (`PackageReads`).
 
 Warm checks of `compiler/` (its generators cached, `target/check` removed),
-run one after the other on Windows, 24 cores, with other agents' builds
-running all the while, which is most of the wall time's spread. "Phases" are
-the bodies and the SIL, or the plan and the modules; "base" is the compiler
-before this. Every run said the same, byte for byte:
+in turn on Windows, 24 cores, with other agents' builds running all the
+while (24 Dec 2026). "Phases" are the bodies and the SIL, or the plan and the
+modules; "base" is the compiler before this. All three were built by 0.25.0
+in units. Every run said the same, byte for byte:
 
 | `-j 8`, median (least to most) | process, s | phases, s | processor, 10⁹ cycles | peak, MB |
 |---|---:|---:|---:|---:|
-| 0.25.0 (5 runs) | 769 (364–876) | 630 (305–738) | 1,097 (1,065–1,178) | 5,053 (3,487–5,203) |
-| base (3) | 560 (533–873) | 467 (413–690) | 1,121 (1,095–1,138) | 4,133 (2,733–4,384) |
-| the whole at once (`SABLE_CHECK_MODULES=0`, 4) | 145 (92–201) | 95 (75–113) | 356 (355–368) | 2,805 (2,712–3,070) |
-| a module at a time (6) | 91 (56–146) | 59 (52–85) | 395 (373–421) | 4,217 (2,895–4,401) |
+| 0.25.0 (5 runs) | 249 (189–326) | 211 (161–278) | 999 (878–1,062) | 5,128 (4,421–5,139) |
+| base (5) | 248 (207–302) | 206 (171–250) | 1,001 (900–1,056) | 5,088 (4,427–5,145) |
+| a module at a time (5) | 47 (37–55) | 37 (30–38) | 360 (304–367) | 4,398 (3,337–4,420) |
+| the whole at once (`SABLE_CHECK_MODULES=0`, 2) | 53, 57 | 42, 45 | 333, 348 | 3,110, 3,095 |
 
-- In the least loaded runs, a module at a time took 56 s and the whole at
-  once 92 s. What a quiet machine would give is seen in the thread that did
-  most: 107 billion cycles (Compiler.SIL's, after 24 of the plan), about
-  36 s on one core, where the whole at once has 178.
-- A module at a time costs a tenth more processor time, for the declarations
-  each compilation makes again. With `-j 1` it peaked at 2.2 GB, and the
-  whole at 2.7 GB (measured before the rebase onto 0.25.0, as was `-j 2`,
-  where the whole was faster, 66 to 86 s against 113 to 135, and is what is
-  done).
+Two runs each with fewer jobs; `-j 2` checks the whole at once either way:
+
+| | process, s | processor, 10⁹ cycles | peak, MB |
+|---|---:|---:|---:|
+| base, `-j 1` | 304, 291 | 936, 936 | 3,966, 4,495 |
+| a module at a time, `-j 1` | 114, 104 | 351, 339 | 2,434, 2,436 |
+| the whole at once, `-j 1` | 89, 81 | 283, 270 | 2,805, 2,809 |
+| base, `-j 2` | 317, 310 | 1,036, 1,010 | 5,031, 5,203 |
+| after, `-j 2` | 59 to 89 (4 runs) | 319 to 329 | 3,061 to 3,146 |
+
+A release build of `compiler/` (`-j 2`, the standard library cached, three
+pairs, in turn both ways) is as it was: 341 s (249 to 389) before and 323 (295
+to 360) after, 4,418 (3,945 to 4,836) and 4,555 (4,106 to 4,575) billion
+cycles, and 10,534 and 10,273 MB committed at the peak, which is LLVM's, as it
+links. A build checks and lowers a unit at a time already (#1228).
+
+- A module at a time costs more processor time than the whole at once, for
+  the declarations each compilation makes again. It is the faster with
+  `-j 8`, and with `-j 1` the smaller and the slower.
 - #861's targets of 1.5 times the processor time and 1.3 times the memory of
-  the release before are met; 25 s for the phases and 45 s for the process
-  are not. What is in the way is one module, Compiler.SIL, of 5.1 MB of
-  source: its bodies, SIL and lints are 107 billion cycles, about 30 s on one
-  core. Its lints on a thread of their own took 12 billion off it, and
-  cost 60 more and 0.7 GB, so that is not done. Two modules made of it, the
-  lowering and the passes, would bring the phases to about 25 s.
+  the release before are met; 45 s for the process was met in two runs of
+  the five, and 25 s for the phases in none. What is in the way is one
+  module, Compiler.SIL, of 5.1 MB of source, whose bodies, SIL and lints are
+  one thread's work and take nearly all of the phases. Its lints on a thread
+  of their own took a tenth off it, and cost half as much again and 0.7 GB,
+  so that is not done. It would take two modules made of it, the lowering
+  and the passes.
 
 ## What the C# compiler uses from .NET
 

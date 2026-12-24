@@ -69,7 +69,7 @@ extension Parser {
         var items: GreenNode[] = []
         while !at(.EndOfFile) && !Parser.isAny(currentKind, terminators) {
             let before = index
-            let reported = diagnostics.count
+            let reported = diagnostics.count - warned
             items.append(parseStatement())
 
             // Nothing could start here: the rest of the line is skipped with
@@ -86,7 +86,7 @@ extension Parser {
 
             // Two statements on one line need a ';' between them, unless the
             // first ends on '}' or already said what was wrong.
-            if !atStatementStart && diagnostics.count == reported && !at(.BadToken) && !at(.EndOfFile) && !at(.SemicolonToken) && !Parser.isAny(currentKind, terminators) {
+            if !atStatementStart && diagnostics.count - warned == reported && !at(.BadToken) && !at(.EndOfFile) && !at(.SemicolonToken) && !Parser.isAny(currentKind, terminators) {
                 let last = tokenAt(index - 1).syntaxKind
                 if last != .CloseBraceToken && last != .SemicolonToken {
                     reportUnexpected(.ERR_ExpectedStatementEnd, "expected a new line or ';' before '\(describeCurrent())'")
@@ -259,6 +259,7 @@ extension Parser {
             return ExpressionStatementSyntax.make(expression: Parser.missingExpression(), semicolonToken: none)
         }
 
+        statementAt = index
         let expression = parseExpression()
         return ExpressionStatementSyntax.make(expression: expression, semicolonToken: tryEatToken(.SemicolonToken))
     }
@@ -418,7 +419,7 @@ extension Parser {
             case .OpenParenToken  => parseTupleOrParenthesizedPattern()
             case .OpenBraceToken  => parseRecordPattern(none)
             case .UnderscoreToken => WildcardPatternSyntax.make(underscoreToken: eatToken())
-            default               => BindingPatternSyntax.make(letOrVarKeyword: none, identifier: eatIdentifier())
+            default               => BindingPatternSyntax.make(letOrVarKeyword: none, identifier: eatDeclaredName())
         }
     }
 
@@ -623,13 +624,13 @@ extension Parser {
             return parseMemberDeclaration(leading, isFree: true)
         }
 
-        let reported = diagnostics.count
+        let reported = diagnostics.count - warned
         let before = index
         let statement = parseStatement()
 
         // Two statements on one line need a ';' between them, as in a block;
         // a token nothing could start ('let a = _') was reported already.
-        if index != before && !atStatementStart && diagnostics.count == reported && !at(.BadToken) && !at(.EndOfFile) && !at(.SemicolonToken) {
+        if index != before && !atStatementStart && diagnostics.count - warned == reported && !at(.BadToken) && !at(.EndOfFile) && !at(.SemicolonToken) {
             let last = tokenAt(index - 1).syntaxKind
             if last != .CloseBraceToken && last != .SemicolonToken {
                 reportUnexpected(.ERR_ExpectedStatementEnd, "expected a new line or ';' before '\(describeCurrent())'")
@@ -1082,7 +1083,7 @@ extension Parser {
             case .ExtensionKeyword                                              => return parseExtensionDeclaration(attributes, modifiers)
             case .AliasKeyword => {
                 let aliasKeyword = eatToken()
-                let identifier = eatIdentifier()
+                let identifier = eatDeclaredName()
                 let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
                 let equals = eatToken(.EqualsToken)
                 return AliasDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, aliasKeyword: aliasKeyword, identifier: identifier, typeParameters: typeParameters, equalsToken: equals, type: parseType())
@@ -1091,14 +1092,14 @@ extension Parser {
             case .TypealiasKeyword => {
                 reportUnexpected(.ERR_TypealiasIsAlias, "Sable writes 'typealias' as 'alias': 'alias Element = Int'")
                 let keyword = eatToken()
-                let identifier = eatIdentifier()
+                let identifier = eatDeclaredName()
                 let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
                 let equals = eatToken(.EqualsToken)
                 return AliasDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, aliasKeyword: keyword, identifier: identifier, typeParameters: typeParameters, equalsToken: equals, type: parseType())
             }
             case .AssociatedtypeKeyword => {
                 let keyword = eatToken()
-                let identifier = eatIdentifier()
+                let identifier = eatDeclaredName()
                 let baseTypes = at(.ColonToken) ? parseBaseTypeList() : none
                 let equals = tryEatToken(.EqualsToken)
                 let defaultType = equals == none ? none : parseType()
@@ -1112,7 +1113,7 @@ extension Parser {
             }
             case .ConstKeyword => {
                 let keyword = eatToken()
-                let identifier = eatIdentifier()
+                let identifier = eatDeclaredName()
                 var annotation: GreenNode? = none
                 if at(.ColonToken) {
                     let colon = eatToken()
@@ -1197,7 +1198,7 @@ extension Parser {
         // function by its name alone, where it is the keyword; but 'move(x)'
         // is a call to a function of that name (#511).
         let isKeyword = isFree && SyntaxFacts.isReservedKeyword(currentKind) && currentKind != .MoveKeyword && (peekKind(1) == .OpenParenToken || peekKind(1) == .LessToken)
-        let identifier = isKeyword ? eatKeywordAsName() : eatMemberName()
+        let identifier = isKeyword ? eatKeywordAsName() : isFree && at(.IdentifierToken) ? eatDeclaredName() : eatMemberName()
         let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
         let parameters = parseParameterList()
         let asyncKeyword = atNextsAsync() ? none : tryEatToken(.AsyncKeyword)
@@ -1294,7 +1295,7 @@ extension Parser {
             label = eatToken()
         }
 
-        let identifier = at(.UnderscoreToken) || SyntaxFacts.isSoftKeyword(currentKind) ? eatToken() : eatIdentifier()
+        let identifier = at(.UnderscoreToken) || SyntaxFacts.isSoftKeyword(currentKind) ? eatToken() : eatDeclaredName()
         let colon = eatToken(.ColonToken)
 
         // 'h: borrowing FileHandle' is not Sable either.
@@ -1441,8 +1442,12 @@ extension Parser {
     /// A type written with 'ref' or 'borrowing' before it, read as the
     /// reference it meant, with the error that says so and the fix.
     fn readAsReference(_ type: GreenNode, _ keyword: RemovedWord, _ why: String, _ parameter: String = "", _ others: TextSpan[] = []) -> GreenNode {
-        let text = Parser.textOf(type)
+        let written = Parser.textOf(type)
         let end = tokenPosition - type.trailingWidth
+        // An '&' after a function type is its result's, and after 'A | B' or
+        // 'any P' that of its last part.
+        let isGrouped = type.isKind(.FunctionType) || type.isKind(.UnionType) || type.isKind(.CompositionType) || type.isKind(.ExistentialType) || type.isKind(.OpaqueType)
+        let text = isGrouped ? "(\(written))" : written
         let word = keyword.kind == .RefKeyword ? "ref" : "borrowing"
         var diagnostic = SableDiagnostic.error(.ERR_RefIsReferenceType, TextSpan(start: keyword.span.start, length: word.utf8Count), "'\(word)' is not Sable: \(why), '\(parameter)\(text)&'")
         var changes = [TextChange(keyword.span, "")]
@@ -1450,7 +1455,11 @@ extension Parser {
             changes.append(TextChange(span, ""))
         }
 
-        changes.append(TextChange(TextSpan(start: end, length: 0), "&"))
+        if isGrouped {
+            changes.append(TextChange(TextSpan(start: end - written.utf8Count, length: 0), "("))
+        }
+
+        changes.append(TextChange(TextSpan(start: end, length: 0), isGrouped ? ")&" : "&"))
         diagnostic.fixes = [DiagnosticFix("Write '\(text)&'", changes)]
         diagnostics.add(diagnostic)
         if type.isKind(.ReferenceType) || type.width == 0 {
@@ -1481,7 +1490,7 @@ extension Parser {
     fn parseGenericParameter() -> GreenNode {
         let attributes = parseAttributes()
         let variance = currentKind == .OutKeyword || currentKind == .InKeyword ? eatToken() : none
-        let identifier = eatIdentifier()
+        let identifier = eatDeclaredName()
         let colon = tryEatToken(.ColonToken)
         let constraint = colon == none ? none : parseIntersectionType()
         let equals = tryEatToken(.EqualsToken)
@@ -1549,7 +1558,7 @@ extension Parser {
 
     fn parseTypeHeader() -> TypeHeader {
         let keyword = eatToken()
-        let identifier = eatIdentifier()
+        let identifier = eatDeclaredName()
         let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
         let baseTypes = at(.ColonToken) ? parseBaseTypeList() : none
         let whereClause = at(.WhereKeyword) ? parseWhereClause() : none
@@ -1572,7 +1581,7 @@ extension Parser {
 
     fn parseUnionDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
         let keyword = eatToken(.UnionKeyword)
-        let identifier = eatIdentifier()
+        let identifier = eatDeclaredName()
         // 'union Node..' marks a variant-sized union.
         let variableSize = tryEatToken(.DotDotToken)
         let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
@@ -1587,8 +1596,9 @@ extension Parser {
     /// A union body holds cases first, then ordinary members.
     fn parseUnionMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
+        skipCaseKeyword()
         if (at(.IdentifierToken) && !isSealedClass(0)) || atSoftKeywordCase() || atKeywordCase() {
-            let identifier = atKeywordCase() ? eatKeywordAsName() : eatToken()
+            let identifier = atKeywordCase() ? eatKeywordAsName() : eatDeclaredName()
             var payload: GreenNode? = none
             if at(.OpenParenToken) {
                 let openToken = eatToken()
@@ -1621,14 +1631,40 @@ extension Parser {
     }
 
     /// Whether a reserved keyword here is written as a case's name, as no
-    /// member's beginning is: 'default,' or 'default' closing the body.
+    /// member's beginning is: 'default,', 'default' closing the body, or
+    /// alone on its line.
     fn atKeywordCase() -> Bool {
         if !current.isKeywordToken || SyntaxFacts.isSoftKeyword(currentKind) {
             return false
         }
 
         let next = peekKind(1)
-        return next == .CommaToken || next == .EqualsToken || next == .CloseBraceToken
+        return next == .CommaToken || next == .EqualsToken || next == .CloseBraceToken || hasNewLineAfterCurrent && !Parser.beginsMember(currentKind)
+    }
+
+    /// The keywords a member of a type is written after.
+    static fn beginsMember(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .FnKeyword, .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword, .LetKeyword, .VarKeyword, .ConstKeyword => true
+            case .StructKeyword, .ClassKeyword, .ActorKeyword, .UnionKeyword, .EnumKeyword, .ProtocolKeyword, .ExtensionKeyword         => true
+            case .CaseKeyword, .UnsafeKeyword                                                                                           => true
+            default                                                                                                                     => Parser.isModifier(kind)
+        }
+    }
+
+    /// Swift's 'case Red' in an enum or a union: a case is its name alone.
+    fn skipCaseKeyword() {
+        if !at(.CaseKeyword) || peekKind(1) != .IdentifierToken && !peek(1).isKeywordToken {
+            return
+        }
+
+        let name = peek(1).text
+        let span = currentSpan
+        var diagnostic = SableDiagnostic.error(.ERR_ExpectedDeclaration, span, "a case is written by its name alone: '\(name)', not 'case \(name)'")
+        let next = tokenPosition + current.width + peek(1).leadingTriviaWidth
+        diagnostic.fixes = [DiagnosticFix("Remove 'case'", [TextChange(TextSpan(from: span.start, to: next), "")])]
+        diagnostics.add(diagnostic)
+        skipCurrentToken()
     }
 
     fn parseUnionCaseField() -> GreenNode {
@@ -1645,7 +1681,7 @@ extension Parser {
 
     fn parseEnumDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
         let keyword = eatToken(.EnumKeyword)
-        let identifier = eatIdentifier()
+        let identifier = eatDeclaredName()
         let baseTypes = at(.ColonToken) ? parseBaseTypeList() : none
         let openToken = eatToken(.OpenBraceToken)
         let members = parseMembers(.list([]), { pending in self.parseEnumMember(pending) }, .CloseBraceToken, .Enum)
@@ -1655,11 +1691,12 @@ extension Parser {
 
     fn parseEnumMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
+        skipCaseKeyword()
         if (!at(.IdentifierToken) || isSealedClass(0)) && !atSoftKeywordCase() && !atKeywordCase() {
             return parseMemberDeclaration(attributes)
         }
 
-        let identifier = atKeywordCase() ? eatKeywordAsName() : eatToken()
+        let identifier = atKeywordCase() ? eatKeywordAsName() : eatDeclaredName()
         let equals = tryEatToken(.EqualsToken)
         let value = equals == none ? none : parseExpression()
         let comma = tryEatToken(.CommaToken)
@@ -1794,6 +1831,10 @@ extension Parser {
         return withBracesAllowed({
             let openToken = self.eatToken(.OpenBraceToken)
             var items: GreenNode[] = []
+            if self.atAccessorlessBody() {
+                items.append(self.parseAccessorlessBody())
+            }
+
             while !self.at(.CloseBraceToken) && !self.at(.EndOfFile) {
                 let before = self.index
                 items.append(self.parseAccessor())
@@ -1805,6 +1846,30 @@ extension Parser {
             let close = self.eatToken(.CloseBraceToken)
             return AccessorListSyntax.make(openBraceToken: openToken, accessors: .list(items), closeBraceToken: close)
         })
+    }
+
+    /// Whether the body here is a getter's statements with no 'get' around
+    /// them, as Swift writes a computed property's.
+    fn atAccessorlessBody() -> Bool {
+        if Parser.isAccessorKeyword(currentKind) || Parser.isModifyAccessor(current) || atModifier() || at(.AtToken) {
+            return false
+        }
+
+        // A word alone, or one before another accessor, is a 'get' misspelt.
+        return !at(.CloseBraceToken) && !at(.EndOfFile) && !at(.SemicolonToken) && !(at(.IdentifierToken) && (Parser.isAccessorKeyword(peekKind(1)) || peekKind(1) == .OpenBraceToken))
+    }
+
+    /// The statements of such a body read as the 'get' they are meant as,
+    /// with the error that says so and the fix.
+    fn parseAccessorlessBody() -> GreenNode {
+        let first = currentSpan
+        let statements = parseStatements([.CloseBraceToken])
+        let end = tokenPosition - tokenAt(index - 1).trailingTriviaWidth
+        var diagnostic = SableDiagnostic.error(.ERR_ExpectedToken, first, "a computed property's or a subscript's body is 'get { ... }' or '=> ...': put these statements in a 'get'")
+        diagnostic.fixes = [DiagnosticFix("Put them in 'get { ... }'", [TextChange(TextSpan(start: first.start, length: 0), "get { "), TextChange(TextSpan(start: end, length: 0), " }")])]
+        diagnostics.add(diagnostic)
+        let body = BlockSyntax.make(openBraceToken: Tokens.missing(.OpenBraceToken), statements: statements, closeBraceToken: Tokens.missing(.CloseBraceToken))
+        return AccessorSyntax.make(attributes: .list([]), modifiers: .list([]), keyword: Tokens.missing(.GetKeyword), openParenToken: none, parameterName: none, closeParenToken: none, body: body, arrowToken: none, expressionBody: none)
     }
 
     fn parseAccessor() -> GreenNode {

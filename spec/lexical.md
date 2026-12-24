@@ -59,6 +59,8 @@ statement terminator when:
    `. ?. ? : => -> , ) ]`, `else`, `catch`, `where`, or a binary operator — or
    `while` directly after a `}`, which continues `repeat { }`. A `while`
    anywhere else starts a loop of its own.
+   A `++` or `--` written against a name continues nothing: Sable has neither,
+   and says so there (S1021).
 3. The lexer is inside unbalanced `(` or `[`. A `{` inside them opens a body of
    statements, where newlines end statements again until its `}`.
 
@@ -201,6 +203,8 @@ wanted where the word stands.
 ```
 trait  impl  where_clause  become  do_notation  effect  handler
 ```
+
+Each is an ordinary name today, and a warning where a name is declared (S0031).
 
 ## 6. Literals
 

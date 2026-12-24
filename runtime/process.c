@@ -138,6 +138,7 @@ SableString *sable_process_run(const SableString *program, const SableArray *arg
     free(chunk);
     process_wait(&child);
     process_reap(&child, &process_last_status, &process_last_signal);
+    process_let_go(&child);
     free(process_last_errors);
     process_last_errors = gathered[2].bytes;
     process_last_errors_length = gathered[2].length;
@@ -167,6 +168,7 @@ typedef struct ChildProcess {
 
 static void child_release(ChildProcess *child) {
     if (__atomic_sub_fetch(&child->references, 1, __ATOMIC_ACQ_REL) == 0) {
+        process_let_go(&child->process);
         mutex_destroy(&child->lock);
         free(child->events);
         free(child);
@@ -304,6 +306,7 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         process_signal(&child->process, 9);
         process_wait(&child->process);
         process_reap(&child->process, &child->code, &child->signal);
+        process_let_go(&child->process);
         for (int i = 0; i < 3; i++) {
             io_source_close(child->pipes[i]);
         }

@@ -827,12 +827,15 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
     *code = (int64_t)ended;
     *signal = 0;
     CloseHandle(process->process);
-    // Closed, not ended: what the program started and left runs on.
+    process->process = NULL;
+}
+
+// The job closed, not ended: it has no limit that ends what is in it.
+static void process_let_go(PlatformProcess *process) {
     if (process->job != NULL) {
         CloseHandle(process->job);
+        process->job = NULL;
     }
-
-    process->process = process->job = NULL;
 }
 
 // Windows has no signals: what SIGKILL and SIGTERM do, done as it can be.
@@ -905,15 +908,19 @@ _Noreturn static void process_end_killed(bool tree) {
     }
 }
 
-// Its group is its job's: what it started, and they did. Once it has been
-// reaped, its job is let go, and none is left to signal.
+// Its group is its job's: it, what it started, and they did, those that run
+// after it has ended too.
 static int process_signal_group(const PlatformProcess *process, int signal) {
     if (signal != 9 && signal != 15) {
         return 3;
     }
 
     if (process->process == NULL) {
-        return 1;
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION told;
+        if (process->job == NULL
+            || (QueryInformationJobObject(process->job, JobObjectBasicAccountingInformation, &told, sizeof told, NULL) && told.ActiveProcesses == 0)) {
+            return 1;
+        }
     }
 
     return process_kill_tree(process) ? 0 : 2;

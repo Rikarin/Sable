@@ -996,7 +996,7 @@ typedef struct PlatformProcess {
     int64_t group; // the process group it was started in, its own or one given; 0: this program's
 #ifdef _WIN32
     HANDLE process;
-    HANDLE job; // the child and what it starts; NULL if it could not be put in one
+    HANDLE job; // the child and what it starts, till process_let_go; NULL if it could not be put in one
 #endif
 } PlatformProcess;
 
@@ -1015,6 +1015,9 @@ static void process_wait(const PlatformProcess *process);
 // How the ended process ended — its exit code, and the signal that ended
 // it, or 0 — and the system's record of it let go. Once.
 static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signal);
+// What is kept of a reaped process for process_signal_group, let go of: what
+// it started and left runs on.
+static void process_let_go(PlatformProcess *process);
 // A process not yet reaped sent a signal: whether it could be.
 static bool process_signal(const PlatformProcess *process, int signal);
 // A process not yet reaped killed, with every process it started and they did.

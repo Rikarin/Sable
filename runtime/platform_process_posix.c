@@ -732,6 +732,10 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
     }
 }
 
+static void process_let_go(PlatformProcess *process) {
+    (void)process;
+}
+
 static bool process_signal(const PlatformProcess *process, int signal) {
     return kill((pid_t)process->id, signal) == 0;
 }

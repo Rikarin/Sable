@@ -356,7 +356,10 @@ fn render(v: Int | String | Vec3) -> String {
 }
 ```
 
-Narrowing is flow-sensitive: `is`, `match`, `if let`, and `!= None` all narrow.
+Narrowing is flow-sensitive: `is`, `== none` and `!= none` narrow the variable
+tested, and in a `match` an arm has what the arms before it leave (after
+`case none`, the value). `case is T` does not change the type of the value
+matched, and `if let` and `case let` give a new name instead.
 What a test said of a `var` holds until it may have been written, by its name or
 by a closure that changes it, wherever that may be called from (docs/03 §3.5);
 `if n != none { n += 1 }` changes what `n` holds.

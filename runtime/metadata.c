@@ -1476,7 +1476,7 @@ typedef struct SableAggregateShape {
     int64_t argument_count;    // its type arguments, whose metadata follows the parts'
     int64_t conformance_count; // what its declaration conforms it to
     SableRef conformances;     // const SableShapeConformance *
-    SableRef part_labels;      // SableRef[]: each case's payload's labels, 'width, height', or null; null for a type with none
+    SableRef part_labels;      // SableRef[]: each case's payload's labels, 'width, height', or null, or who alone may read each field of a class (field_shown); null for a type with none
     int64_t vtable_count;      // a class's, in a hierarchy: its methods, in the convention of their slots
     SableRef vtable;           // void *const *
     const SableTypeMetadata *(*superclass)(const SableTypeMetadata *self); // and its superclass's metadata from its own; null for none
@@ -2398,11 +2398,42 @@ static SableString *text_made(Buffer *text) {
 }
 
 static const SableField *class_fields(const SableTypeMetadata *type);
+static const SableAggregateShape *class_shape(const SableTypeMetadata *type);
+bool sable_task_on_actor(void *actor); // tasks.c
+
+// Whether a description of an object says its field 'index': the shape's
+// labels name those that an actor alone may read, "actor" or "main", which
+// are said only where the running code is on it (#2190), and the actor's own
+// executor, "hidden".
+static bool field_shown(void *object, const SableAggregateShape *shape, const SableField *fields, int64_t index) {
+    const char *label = shape == NULL ? NULL : shape_part_labels(shape, index);
+    if (label == NULL) {
+        return true;
+    }
+
+    if (strcmp(label, "main") == 0) {
+        return sable_task_on_actor((void *)1);
+    }
+
+    if (strcmp(label, "actor") != 0) {
+        return false;
+    }
+
+    for (int64_t i = 0; i < shape->part_count; i++) {
+        if (strcmp(shape_part_name(shape, i), "$executor") == 0) {
+            return sable_task_on_actor((char *)object + fields[i].offset);
+        }
+    }
+
+    return false;
+}
 
 // A struct or an object as Reflect.describe writes one: its name, and each
 // field named and as Debug writes it: 'Box<Int>(item: 1)'. 'first' is where
 // the fields' offsets are from.
 static SableString *fields_described(void *first, const SableTypeMetadata *type, const SableField *fields) {
+    const SableAggregateShape *shape = type->kind == SABLE_KIND_CLASS ? class_shape(type) : NULL;
+    bool any = false;
     Buffer text = { 0 };
     char *bare = bare_name(type);
     buffer_text(&text, bare);
@@ -2410,7 +2441,12 @@ static SableString *fields_described(void *first, const SableTypeMetadata *type,
     free(bare);
     for (int64_t i = 0; i < type->field_count; i++) {
         const SableField *field = &fields[i];
-        buffer_text(&text, i == 0 ? "" : ", ");
+        if (!field_shown(first, shape, fields, i)) {
+            continue;
+        }
+
+        buffer_text(&text, any ? ", " : "");
+        any = true;
         buffer_text(&text, field_name(field) == NULL ? "" : field_name(field));
         buffer_text(&text, ": ");
         text_described(&text, (char *)first + field->offset, field_type(field));
@@ -2747,6 +2783,23 @@ static const SableField *class_fields(const SableTypeMetadata *type) {
     for (int64_t i = 0; i < count; i++) {
         if (registered[i].type == type) {
             return __atomic_load_n(&registered[i].described->fields, __ATOMIC_ACQUIRE);
+        }
+    }
+
+    return NULL;
+}
+
+// The shape of a class whose fields 'class_fields' has.
+static const SableAggregateShape *class_shape(const SableTypeMetadata *type) {
+    if (type_object(type) != NULL && type_object(type)->destroy == class_destroy) {
+        return ((const SableClassInstance *)(const void *)type)->shape;
+    }
+
+    int64_t count;
+    const SableClassRecord *registered = registry_read(&registered_classes, &count);
+    for (int64_t i = 0; i < count; i++) {
+        if (registered[i].type == type) {
+            return registered[i].shape;
         }
     }
 

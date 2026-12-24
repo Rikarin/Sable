@@ -1325,6 +1325,19 @@ before properties were members: their four descriptors and thunks are the
 difference). A `Mirror(of:)` of it is 46,592 bytes, 41,984 before each
 part was boxed as itself.
 
+*What an actor's description holds* (#2190): what the code that asks may
+read. On the actor, all its fields, as an object's; anywhere else, only those
+any thread may read, its `nonisolated` ones and each `let` of a `Sendable`
+type (as it is declared), so that `"\(log)"` of an actor of one `var` and one
+such `let` is `Log(id: 3)`, and of one of a `var` alone `Log()`. The others
+are left out of its text, of `Mirror(of:)` and of `Reflect`'s names, types,
+descriptions and values alike, which so agree with one another. An object of
+a `@MainActor` class is the same, off the main actor. It is asked as the
+program runs, of the task that runs (`sable_task_on_actor`): a synchronous
+function that prints what it is given says more where the actor calls it. An
+actor's initialiser and its `deinit` run on whichever thread, not on it, and
+so does its work in `Task.blocking`.
+
 - *Opt-in, and only public members.* A type is asked for by its author, and
   what is called by name could be called by any code, so access control
   holds without knowing who asks. A type that does not ask has no

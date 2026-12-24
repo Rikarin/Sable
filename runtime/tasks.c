@@ -3632,6 +3632,24 @@ void *sable_actor_current(void) {
     return current_task->actor;
 }
 
+// Whether the running code is on an actor ('actor' as in sable_actor_hop),
+// so that it may read what is that actor's alone (#2190): its task holds it,
+// or is lent it by the code that runs it in a LocalExecutor. Not so of a
+// thread that runs no task, nor of a task's work in the blocking pool, which
+// has let go of it.
+bool sable_task_on_actor(void *actor) {
+    const SableTask *task = current_task;
+    if (task->actor != actor) {
+        return false;
+    }
+
+    if (actor == MAIN_ACTOR) {
+        return on_main_thread;
+    }
+
+    return task->held == actor || (task->local != NULL && task->local->here && task->local->lent);
+}
+
 // 'task.cancel()': marked; its handlers run, the latest first; woken now if
 // it sleeps; and so on through its children, which have not finished.
 // Under tree_lock: the handlers to run are collected, each context retained,

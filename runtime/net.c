@@ -902,7 +902,8 @@ int64_t sable_net_interfaces(bool list) {
 }
 
 SableString *sable_net_interface_name(int64_t row) {
-    return make_string(net_interfaces[row].name, (int64_t)strlen(net_interfaces[row].name));
+    // Any bytes but a few on Linux, text or not.
+    return make_ctext(net_interfaces[row].name);
 }
 
 // A part of the row: 0 the interface's index, 1 its flags, 2 its MTU, 3 its

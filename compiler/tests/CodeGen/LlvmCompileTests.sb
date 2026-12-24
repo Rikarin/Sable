@@ -149,6 +149,73 @@ fn loopingFunction(_ n: LlvmNative, _ name: String) {
     c.disposeBuilder(builder)
 }
 
+let wasiSdk = WasiLinkFiles(libraries: "/w/share/wasi-sysroot/lib/wasm32-wasip1", commandStart: "crt1-command.o", builtins: "/w/lib/clang/19/lib/wasip1/libclang_rt.builtins-wasm32.a")
+
+/// As 'clang -### --target=wasm32-wasip1' gives wasm-ld its arguments; its
+/// own wasm-ld is not needed (#844).
+@test
+fn aWebAssemblyModuleIsLinkedAsClangsDriverLinksIt() {
+    let start = Path.join(wasiSdk.libraries, "crt1-command.o")
+    let given = ["--target=wasm32-wasi", "--sysroot=/w/share/wasi-sysroot", "-O2", "-g", "a.o", "r.a", "-o", "p", "-Wl,-z,stack-size=8388608", "-Wl,--stack-first", "-L/x", "-lm"]
+    expect(LlvmCompile.wasmLdArguments(given, .of("wasm32-wasi"), wasiSdk) == [
+        "wasm-ld", "-m", "wasm32", "-L/x", "-L" + wasiSdk.libraries, start, "a.o", "r.a", "-z", "stack-size=8388608", "--stack-first", "-lm", "-lc", wasiSdk.builtins, "-o", "p",
+    ])
+
+    let threads = LlvmCompile.wasmLdArguments(["-pthread", "a.o", "-o", "p"], .of("wasm32-wasip1-threads"), wasiSdk)
+    expect(threads == ["wasm-ld", "-m", "wasm32", "-L" + wasiSdk.libraries, start, "a.o", "-lpthread", "--shared-memory", "-lc", wasiSdk.builtins, "-o", "p"])
+
+    let page = LlvmCompile.wasmLdArguments(["a.o", "-o", "p", "-mexec-model=reactor"], .of("wasm32-browser"), wasiSdk)
+    let reactor = Path.join(wasiSdk.libraries, "crt1-reactor.o")
+    expect(page == ["wasm-ld", "-m", "wasm32", "-L" + wasiSdk.libraries, reactor, "--entry", "_initialize", "a.o", "-lc", wasiSdk.builtins, "-o", "p"])
+}
+
+/// What is not a module of one of these targets, or is asked in a way not
+/// known here, is clang's to link.
+@test
+fn anotherWebAssemblyLinkIsLeftToClang() {
+    expect(LlvmCompile.wasmLdArguments(["a.o", "-o", "p", "-shared"], .of("wasm32-wasi"), wasiSdk) == none)
+    expect(LlvmCompile.wasmLdArguments(["a.o"], .of("wasm32-wasi"), wasiSdk) == none)
+    expect(LlvmCompile.wasmLdArguments(["a.o", "-o", "p"], .of("wasm32-wasip2"), wasiSdk) == none)
+    expect(LlvmCompile.wasmLdArguments(["a.o", "-o", "p"], .of("x86_64-unknown-linux-gnu"), wasiSdk) == none)
+}
+
+/// wasi-sdk's layout: the sysroot's libraries by the target's old name or
+/// its new, and the newest clang's builtins beside the sysroot.
+@test
+fn aWasiSdksFilesAreFoundFromItsSysroot() throws {
+    let root = try Temp.directory()
+    let sysroot = Path.join("\(root.path)", "share/wasi-sysroot")
+    let old = Path.join(sysroot, "lib/wasm32-wasi")
+    try Directory.create(old, recursive: true)
+    expect(WasiLinkFiles.find(sysroot, .of("wasm32-wasi")) == none)
+    try File.write(Path.join(old, "crt1-command.o"), "")
+    for version in ["9", "19"] {
+        let builtins = Path.join("\(root.path)", "lib/clang/\(version)/lib/wasip1")
+        try Directory.create(builtins, recursive: true)
+        try File.write(Path.join(builtins, "libclang_rt.builtins-wasm32.a"), "")
+    }
+
+    for triple in ["wasm32-wasi", "wasm32-wasip1", "wasm32-browser"] {
+        let found = require(WasiLinkFiles.find(sysroot, .of(triple)), triple)
+        expect(FilePath(found.libraries) == FilePath(old), triple)
+        expect(found.commandStart == "crt1-command.o")
+        expect(FilePath(found.builtins) == FilePath(Path.join("\(root.path)", "lib/clang/19/lib/wasip1/libclang_rt.builtins-wasm32.a")))
+    }
+
+    // Threads have libraries of their own; a component is wasm-component-ld's.
+    expect(WasiLinkFiles.find(sysroot, .of("wasm32-wasip1-threads")) == none)
+    expect(WasiLinkFiles.find(sysroot, .of("wasm32-wasip2")) == none)
+
+    // With the builtins there nothing is missing; and what is said where
+    // they are not names the target and the fix.
+    var options = NativeOptions()
+    options.target = .of("wasm32-browser")
+    options.sysroot = sysroot
+    expect(NativeBuild.missingWasmLinker(options) == none)
+    let said = NativeBuild.noWasmBuiltins(.of("wasm32-browser"), sysroot)
+    expect(said.contains("wasm32-browser") && said.contains("WASI_SDK_PATH"), said)
+}
+
 /// '--emit asm' and an object at -O2, compiled in process: the assembly
 /// is clang's verbose kind, each function ended by '-- End function' and
 /// each loop's header named (NativeBuild.functionsOf, the alignment

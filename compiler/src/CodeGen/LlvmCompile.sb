@@ -1340,9 +1340,75 @@ public struct LlvmCompile {
         return arguments
     }
 
+    /// wasm-ld's arguments for what clang's driver is given to link for WASI
+    /// or the browser, as clang 23 makes them ('clang -###', its WebAssembly
+    /// toolchain): the sysroot's libraries, the start file, a command's or
+    /// with '-mexec-model=reactor' a reactor's, whose entry is
+    /// '_initialize'; the inputs and what the linker is told, in order;
+    /// with '-pthread' the threads' library and a shared memory; libc, and
+    /// compiler-rt's builtins. None where an argument is one this does not
+    /// know, which clang links as before. clang also runs wasm-opt after an
+    /// optimised link where one is on the path; this does not, so that a
+    /// module does not depend on whether Binaryen is installed.
+    public static fn wasmLdArguments(_ given: String[], _ target: NativeTarget, _ files: WasiLinkFiles) -> String[]? {
+        var output: String? = none
+        var reactor = false
+        var threads = false
+        var searched: String[] = []
+        var rest: String[] = []
+        var i = 0
+        while i < given.count {
+            let argument = given[i]
+            i += 1
+            if argument == "-o" && i < given.count {
+                output = given[i]
+                i += 1
+            } else if argument == "-mexec-model=reactor" {
+                reactor = true
+            } else if argument == "-pthread" {
+                threads = true
+            } else if argument == "-g" || argument.hasPrefix("--sysroot=") || LlvmCompile.compileOnly(argument) {
+                continue
+            } else if argument.hasPrefix("-Wl,") {
+                for part in argument.slice(from: 4, to: argument.count).split(separator: ',') {
+                    rest.append(String(part))
+                }
+            } else if argument.hasPrefix("-L") && argument.count > 2 {
+                searched.append(argument)
+            } else if argument.hasPrefix("-l") && argument.count > 2 {
+                rest.append(argument)
+            } else if argument.hasPrefix("-") {
+                return none
+            } else {
+                rest.append(argument)
+            }
+        }
+
+        guard let written = output, target.family == .Wasi && !target.isComponent else {
+            return none
+        }
+
+        var arguments = ["wasm-ld", "-m", "wasm32"]
+        arguments.append(contentsOf: searched)
+        arguments.append("-L" + files.libraries)
+        arguments.append(Path.join(files.libraries, reactor ? "crt1-reactor.o" : files.commandStart))
+        if reactor {
+            arguments.append(contentsOf: ["--entry", "_initialize"])
+        }
+
+        arguments.append(contentsOf: rest)
+        if threads {
+            arguments.append(contentsOf: ["-lpthread", "--shared-memory"])
+        }
+
+        arguments.append(contentsOf: ["-lc", files.builtins, "-o", written])
+        return arguments
+    }
+
     /// lld's arguments, its flavour first, for what clang's driver is given
     /// to link for 'target': lld-link's for Windows, ld.lld's for Linux on a
-    /// Linux machine or with a sysroot given, ld64.lld's for macOS; none for
+    /// Linux machine or with a sysroot given, ld64.lld's for macOS, wasm-ld's
+    /// for a module of WASI's or the browser's; none for
     /// any other, or where what the link needs is not found, which clang
     /// links as before.
     static fn lldArguments(_ given: String[], _ target: NativeTarget) -> String[]? {
@@ -1387,6 +1453,14 @@ public struct LlvmCompile {
             }
 
             return LlvmCompile.ld64LldArguments(given, target, files)
+        }
+
+        if target.family == .Wasi {
+            for argument in given {
+                if argument.hasPrefix("--sysroot="), let files = WasiLinkFiles.find(argument.slice(from: 10, to: argument.count), target) {
+                    return LlvmCompile.wasmLdArguments(given, target, files)
+                }
+            }
         }
 
         return none
@@ -1439,8 +1513,8 @@ public struct LlvmCompile {
 
     /// Links with lld in this process, in 'directory', as clang's driver
     /// would with 'arguments' (lldArguments): a Windows program or DLL, a
-    /// Linux or macOS program, shared library or relocatable object. None
-    /// where it does not, which is clang's to link, as every link is once
+    /// Linux or macOS program, shared library or relocatable object, a
+    /// WebAssembly module. None where it does not, which is clang's to link, as every link is once
     /// lld met a fatal error in this process.
     public static fn link(_ arguments: String[], in directory: String, _ target: NativeTarget) -> (Int, String)? {
         guard let lld = LlvmCompile.lldArguments(arguments, target) else {
@@ -1512,14 +1586,11 @@ public struct LlvmCompile {
     /// Archives 'names', files of 'directory', as 'output' in this process,
     /// as LLVM's archivers would: a Windows target's through lld's
     /// 'llvm-lib' ('lld-link /lib'), which merges 'builtins' in as an
-    /// archive given it; an ELF or Mach-O target's by NativeArchive, which
-    /// indexes each member's symbols, its bitcode's read through LLVM. None
-    /// where it is not (WebAssembly's), which is the archiver's to do.
-    public static fn archive(_ names: String[], in directory: String, _ output: String, _ target: NativeTarget, with builtins: String? = none) -> (Int, String)? {
-        guard target.family != .Wasi else {
-            return none
-        }
-
+    /// archive given it; an ELF, Mach-O or WebAssembly target's by
+    /// NativeArchive, which indexes each member's symbols, its bitcode's
+    /// read through LLVM. No archiver of the system's or of a C compiler's
+    /// is run for any target (#844). Its status and what was said.
+    public static fn archive(_ names: String[], in directory: String, _ output: String, _ target: NativeTarget, with builtins: String? = none) -> (Int, String) {
         let api = LlvmLibrary.chosen()
 
         if target.platform == .Windows {
@@ -1529,7 +1600,9 @@ public struct LlvmCompile {
                 arguments.append(found)
             }
 
+            // None only after a fatal error of lld's, which leaves it unable to run again.
             return LlvmCompile.lld(api, arguments, in: directory)
+                ?? (1, "could not archive '\(Path.fileName(output))': lld stopped at a fatal error before, in this process")
         }
 
         let darwin = target.family == .MacOS
@@ -1547,7 +1620,13 @@ public struct LlvmCompile {
                 return LlvmCompile.bitcodeSymbols(api, data, darwin: darwin)
             }
 
-            return (darwin ? NativeArchive.machOSymbols(data) : NativeArchive.elfSymbols(data)) ?? []
+            let read = match target.family {
+                case .MacOS => NativeArchive.machOSymbols(data)
+                case .Wasi  => NativeArchive.wasmSymbols(data)
+                default     => NativeArchive.elfSymbols(data)
+            }
+
+            return read ?? []
         })
 
         do {
@@ -1755,6 +1834,118 @@ public struct LinuxLinkFiles {
         }
 
         return a.count > b.count
+    }
+}
+
+/// What wasm-ld is given for a WebAssembly module that clang's driver finds
+/// itself: wasi-libc's libraries and start files, and compiler-rt's builtins.
+public struct WasiLinkFiles {
+    /// The sysroot's directory of libraries for the target, its start files
+    /// among them.
+    public let libraries: String
+
+    /// The start file of a command: 'crt1-command.o', or an older
+    /// wasi-libc's 'crt1.o'.
+    public let commandStart: String
+
+    public let builtins: String
+
+    public init(libraries: String, commandStart: String, builtins: String) {
+        self.libraries = libraries
+        self.commandStart = commandStart
+        self.builtins = builtins
+    }
+
+    /// What the sysroot, and the wasi-sdk it is in or else clang, have for
+    /// the target; none where any is missing, which leaves the link to
+    /// clang, and for a component of WASI's preview 2, which
+    /// wasm-component-ld makes.
+    public static fn find(_ sysroot: String, _ target: NativeTarget) -> WasiLinkFiles? {
+        if target.isComponent {
+            return none
+        }
+
+        guard let (libraries, start) = WasiLinkFiles.findLibraries(sysroot, target), let builtins = WasiLinkFiles.findBuiltins(sysroot, target) else {
+            return none
+        }
+
+        return WasiLinkFiles(libraries: libraries, commandStart: start, builtins: builtins)
+    }
+
+    /// The sysroot's directory of libraries for the target, and its
+    /// command's start file; none where wasi-libc is not there.
+    public static fn findLibraries(_ sysroot: String, _ target: NativeTarget) -> (libraries: String, start: String)? {
+        for name in WasiLinkFiles.directories(target) {
+            let libraries = Path.join(Path.join(sysroot, "lib"), name)
+            for start in ["crt1-command.o", "crt1.o"] {
+                if File.exists(Path.join(libraries, start)) {
+                    return (libraries: libraries, start: start)
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The names wasi-libc gives the target's directory: the triple's own,
+    /// then preview 1's by its new name and its old.
+    static fn directories(_ target: NativeTarget) -> String[] {
+        let known = target.hasThreads ? ["wasm32-wasip1-threads", "wasm32-wasi-threads"] : ["wasm32-wasip1", "wasm32-wasi"]
+        var names = [target.llvmTriple]
+        names.append(contentsOf: known.filter { $0 != target.llvmTriple })
+        return names
+    }
+
+    /// compiler-rt's builtins for WebAssembly: those of the wasi-sdk whose
+    /// 'share/wasi-sysroot' the sysroot is, or of '$WASI_SDK_PATH' or
+    /// '/opt/wasi-sdk' ('lib/clang/<version>/lib/', the newest clang's);
+    /// else the C compiler's own, where it has them, which LLVM's releases
+    /// and Homebrew's have not. They are the same code for each of WASI's
+    /// previews.
+    public static fn findBuiltins(_ sysroot: String, _ target: NativeTarget) -> String? {
+        var roots = [Path.directory(Path.directory(sysroot))]
+        if let sdk = Environment.variable("WASI_SDK_PATH"), !sdk.isEmpty {
+            roots.append(sdk)
+        }
+
+        roots.append("/opt/wasi-sdk")
+        for root in roots {
+            if let found = WasiLinkFiles.builtinsOf(root) {
+                return found
+            }
+        }
+
+        guard let clangs = NativeBuild.clangsBuiltins(target), File.exists(clangs) else {
+            return none
+        }
+
+        return clangs
+    }
+
+    /// The builtins of the newest clang of the wasi-sdk at 'root'.
+    static fn builtinsOf(_ root: String) -> String? {
+        let versions = Path.join(root, "lib/clang")
+        var found: String? = none
+        var newest: Int[] = []
+        for version in (try? Directory.list(versions)) ?? [] {
+            let numbers = LinuxLinkFiles.versionNumbers(version)
+            if numbers.isEmpty || !LinuxLinkFiles.newer(numbers, than: newest) {
+                continue
+            }
+
+            let libraries = Path.join(Path.join(versions, version), "lib")
+            for name in ["wasm32-unknown-wasi", "wasm32-unknown-wasip1", "wasi", "wasip1"] {
+                for file in ["libclang_rt.builtins.a", "libclang_rt.builtins-wasm32.a"] {
+                    let candidate = Path.join(Path.join(libraries, name), file)
+                    if File.exists(candidate) {
+                        found = candidate
+                        newest = numbers
+                    }
+                }
+            }
+        }
+
+        return found
     }
 }
 

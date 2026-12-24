@@ -220,7 +220,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `run` | `run` | `executable`, `arguments`: the program starts; what follows is its |
 | `toolchain` | `toolchain list` | `version`, `directory` (null where not installed), `installed`, `running`, `default`, `pinned` |
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
-| `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `llvmAr`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
+| `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `wasmBuiltins`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
 | `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `directory` |
 | `location` | `query` | `caller` (of `callers`: the function's qualified name), `file`, `line`, `column`, `endLine`, `endColumn`, `text` (the source line) |
@@ -1788,7 +1788,7 @@ through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` or the newest under an SDK's
 `ndk/` (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/Library/Android/sdk`,
 `~/Android/Sdk`). The clang that builds for the host builds for it too:
 the NDK's toolchain gives the clang resource directory (compiler-rt's
-builtins, libunwind), its `ld.lld` (`--ld-path`) and its `llvm-ar`. The
+builtins, libunwind), and its `ld.lld` (`--ld-path`). The
 NDK it was built and tested with is r30, `ndk;30.0.16248370`.
 
 *The runtime* is POSIX's, with what the systems keep from an app said
@@ -1887,20 +1887,19 @@ runs on that glibc and every later one (Ubuntu 22.04, Debian 12, RHEL 9 and
 on). The packages are the release pocket's, which is never changed, from
 `archive.ubuntu.com` (x86-64) and `ports.ubuntu.com` (arm64), or from
 `$SABLE_SYSROOT_MIRROR` (a URL or a directory laid out as the archive is,
-`pool/main/…`). Linking needs lld (`-fuse-ld=lld`), which LLVM's releases
-carry; on Windows the runtime's archive is made by LLVM's `llvm-ar`.
+`pool/main/…`). Linking is lld's, in the compiler's process (§5.8).
 
-A library's archive is made by `$AR` when it is set, else by the C
-compiler's own `llvm-ar` (`clang -print-prog-name=llvm-ar`). Without one,
-the system's `ar` makes it only for the host's own object format: for
-WebAssembly, and for any other system's objects from macOS (Apple's `ar`
-reads Mach-O alone), an `llvm-ar` is looked for beside the C compiler, on
-`PATH`, in Homebrew's LLVM (`/opt/homebrew/opt/llvm/bin`,
-`/usr/local/opt/llvm/bin`) and in wasi-sdk's `bin` (`$WASI_SDK_PATH`,
-`/opt/wasi-sdk`). A package's build that finds none stops before compiling
-its units, saying so; a file's build says so where it archives, after the
-runtime is compiled, so that a C library missing too is said first
-(`NativeBuild.archiverProgram`, #844).
+A library's archive is written by the compiler itself, for every target
+from every host (§5.8, stage 8): no `ar`, `llvm-ar` or `llvm-lib` is looked
+for or run, and `AR` is not read (#844). A WebAssembly module, WASI's or the
+browser's, is linked in the process too, so clang needs no `wasm-ld` beside
+it. What that link takes of a wasi-sdk besides its sysroot is compiler-rt's
+builtins, looked for in the wasi-sdk the sysroot is of, in `$WASI_SDK_PATH`,
+in `/opt/wasi-sdk`, then where clang says its own are; a build that finds
+none stops before it compiles the runtime or the library, saying so. A
+component of `wasm32-wasip2` is linked by `wasm-component-ld`, a program of
+wasi-sdk's that runs `wasm-ld`: clang runs it, and where it has not both the
+build says that first as well (`NativeBuild.missingWasmLinker`).
 
 How a sysroot is made (`compiler/src/Driver/Sysroots.sb`), which every
 provided target follows:
@@ -5978,14 +5977,16 @@ the bootstrap builds `compiler/` with a pinned release that has no library
 
 **Archives.** A static library is written in the process: a Windows
 target's by lld's `llvm-lib` (`lld-link /lib` through `SableLlvmLink`),
-compiler-rt's builtins merged in; an ELF or Mach-O target's by
-`NativeArchive` (the GNU format, or Darwin's with `__.SYMDEF` and members
-aligned to 8), each member indexed by its symbol table or, for bitcode, by
+compiler-rt's builtins merged in; an ELF, Mach-O or WebAssembly
+target's by `NativeArchive` (the GNU format, or Darwin's with `__.SYMDEF`
+and members aligned to 8), each member indexed by its symbol table (a
+WebAssembly object's is in its `linking` section) or, for bitcode, by
 what LLVM itself reads of the module (`LLVMGetBitcodeModuleInContext2`:
 every definition that is not local or LLVM's, `_` before it on Mach-O).
-A Linux library of objects is the same bytes as `llvm-ar rcsD` writes. No
-archiver need read the compiler's LLVM's bitcode. WebAssembly's archives,
-and a build with `AR` set, keep the archiver.
+A Linux or WebAssembly library of objects is the same bytes as `llvm-ar
+rcsD` writes. No archiver need read the compiler's LLVM's bitcode, and none
+is run for any target (#844): Apple's `ar`, which a build for WebAssembly
+from a Mac fell back to, left its objects out.
 
 **The debugger's tuning.** The target machine tunes DWARF for LLDB on every
 target (where clang's driver tunes it for GDB off Apple's systems), as
@@ -6097,15 +6098,24 @@ does): Windows' link from any machine, Linux's where its start files are
 found (on a Linux machine or in the sysroot), macOS's on a Mac with its SDK.
 Any other link is another LLVM's, which cannot read LLVM 23's bitcode
 ("Unknown attribute kind (105)", CI's first run): Android's through the
-NDK's clang (LLVM 21 in r30), WebAssembly's through wasi-sdk's wasm-ld
-(LLVM 19 in wasi-sdk 25), iOS's through Xcode's, a Linux link without its
-start files through the system's clang. Those are handed objects, the
+NDK's clang (LLVM 21 in r30), a `wasm32-wasip2` component's through
+wasi-sdk's `wasm-component-ld`, iOS's through Xcode's, a Linux link without
+its start files through the system's clang. Those are handed objects, the
 runtime compiled to one, and an optimised build has no link-time
-optimisation there (a manifest that asks for it is warned). Moving those
-links into the process (lld's ELF and wasm flavours are in sable-llvm)
-would need each one's driver logic written as `ldLldArguments` is —
-the NDK's builtins and libunwind, wasi-libc's start files and wasm-ld's
-`--export`s, the browser's reactor — and is left for later.
+optimisation there (a manifest that asks for it is warned). Moving Android's
+into the process would need its driver logic written as `ldLldArguments` is,
+the NDK's builtins and libunwind among it, and is left for later.
+
+**WebAssembly's link.** A module of WASI's preview 1, with threads or
+without, and the browser's are linked by lld's wasm flavour in the process
+(`LlvmCompile.wasmLdArguments`, #844), given what clang 23's driver gives
+`wasm-ld`: wasi-libc's start file, a command's or for the browser a
+reactor's, its libraries, the threads' where the target has them, and
+compiler-rt's builtins (`WasiLinkFiles`). It is handed objects still:
+`wasm-ld` sees no name an `@export("js", …)` function is exported by in
+bitcode before it is optimised. Where clang's driver runs Binaryen's
+`wasm-opt` after an optimised link if one is on the path, this link does
+not, so that a module does not depend on it.
 
 **`sable fuzz` (#1234).** The harness is compiled in the process at `-O1`
 with what clang's `-fsanitize=fuzzer,address` adds: `sanitize_address`

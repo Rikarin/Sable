@@ -154,6 +154,11 @@ What holds a reference lets go of it at a place the source shows:
   made first, and before the rest of the statement goes on. One that holds a
   region stays while what is made of it may refer into it, until the statement
   is done at the latest (§2.1).
+- What a **field** of an object holds, read for a call, is held until the call
+  returns, whoever stores another in the field meanwhile: the call itself, a
+  `deinit`, another task over a wait, or another thread that a lock let go of,
+  or an atomic that releases, let go on (#3081). A relaxed atomic orders no
+  such store, which is a race.
 
 So `if let g = given { … }` does not end what `given` holds, whether `given` is
 an optional, a union or a struct. The optimiser removes counts, and moves the

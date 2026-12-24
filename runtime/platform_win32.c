@@ -2204,7 +2204,6 @@ static int file_error_of(DWORD code) {
     switch (code) {
         case ERROR_FILE_NOT_FOUND:
         case ERROR_PATH_NOT_FOUND:
-        case ERROR_INVALID_NAME:
         case ERROR_BAD_NETPATH:
         case ERROR_BAD_NET_NAME:
             return FILE_ERROR_NOT_FOUND;
@@ -2217,12 +2216,14 @@ static int file_error_of(DWORD code) {
         case ERROR_ALREADY_EXISTS:
             return FILE_ERROR_EXISTS;
         case ERROR_DIRECTORY:
-            return FILE_ERROR_IS_DIRECTORY;
+            return FILE_ERROR_NOT_DIRECTORY;
         case ERROR_OPERATION_ABORTED:
             return FILE_ERROR_INTERRUPTED;
         case ERROR_INVALID_PARAMETER:
         case ERROR_INVALID_HANDLE:
         case ERROR_FILENAME_EXCED_RANGE:
+        case ERROR_INVALID_NAME: // one that can never be: "a<b", or too long
+        case ERROR_NEGATIVE_SEEK:
             return FILE_ERROR_INVALID;
         case ERROR_DIR_NOT_EMPTY:
             return FILE_ERROR_NOT_EMPTY;
@@ -2242,6 +2243,35 @@ static void file_failed(FileError *error) {
     error->code = (int64_t)code;
 }
 
+static bool handle_set_length(HANDLE file, int64_t length, bool opening) {
+    FILE_END_OF_FILE_INFO end;
+    end.EndOfFile.QuadPart = length;
+    if (SetFileInformationByHandle(file, FileEndOfFileInfo, &end, sizeof end)) {
+        return true;
+    }
+
+    // One opened to append may add to the file and not set its end: so it is
+    // set through another handle of it. One opened only to read, which may
+    // not write even nothing, is refused as it is, but where it is 'opening',
+    // asked to be emptied.
+    DWORD code = GetLastError();
+    DWORD put;
+    if (code == ERROR_ACCESS_DENIED && (opening || WriteFile(file, "", 0, &put, NULL))) {
+        HANDLE writable = ReOpenFile(file, FILE_WRITE_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        if (writable != INVALID_HANDLE_VALUE) {
+            bool set = SetFileInformationByHandle(writable, FileEndOfFileInfo, &end, sizeof end) != FALSE;
+            code = GetLastError();
+            CloseHandle(writable);
+            if (set) {
+                return true;
+            }
+        }
+    }
+
+    SetLastError(code);
+    return false;
+}
+
 static PlatformFile file_open(const char *name, int flags, int permissions, FileError *error) {
     (void)permissions;
     DWORD access = 0;
@@ -2256,20 +2286,14 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
         access |= GENERIC_WRITE;
     }
 
-    DWORD disposition = OPEN_EXISTING;
-    if (flags & FILE_CREATE_NEW) {
-        disposition = CREATE_NEW;
-    } else if ((flags & FILE_CREATE) && (flags & FILE_TRUNCATE)) {
-        disposition = CREATE_ALWAYS;
-    } else if (flags & FILE_CREATE) {
-        disposition = OPEN_ALWAYS;
-    } else if (flags & FILE_TRUNCATE) {
-        disposition = TRUNCATE_EXISTING;
-    }
+    // One to be emptied is opened and then cut: CREATE_ALWAYS refuses a
+    // hidden or a system file, and TRUNCATE_EXISTING one opened to append.
+    DWORD disposition = flags & FILE_CREATE_NEW ? CREATE_NEW : flags & FILE_CREATE ? OPEN_ALWAYS : OPEN_EXISTING;
 
     wchar_t *wide = to_wide_path(name);
     HANDLE file = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disposition,
                               FILE_ATTRIBUTE_NORMAL, NULL);
+    bool there = disposition == OPEN_EXISTING || (disposition == OPEN_ALWAYS && GetLastError() == ERROR_ALREADY_EXISTS);
     if (file == INVALID_HANDLE_VALUE) {
         file_failed(error);
         // A directory refuses access as a file: say what it is.
@@ -2282,6 +2306,13 @@ static PlatformFile file_open(const char *name, int flags, int permissions, File
     }
 
     free(wide);
+    // (A device or a pipe, NUL, has no length to cut.)
+    if ((flags & FILE_TRUNCATE) && there && GetFileType(file) == FILE_TYPE_DISK && !handle_set_length(file, 0, true)) {
+        file_failed(error);
+        CloseHandle(file);
+        return -1;
+    }
+
     return (PlatformFile)(intptr_t)file;
 }
 
@@ -2351,9 +2382,7 @@ static bool file_sync(PlatformFile file, FileError *error) {
 }
 
 static bool file_set_length(PlatformFile file, int64_t length, FileError *error) {
-    FILE_END_OF_FILE_INFO end;
-    end.EndOfFile.QuadPart = length;
-    if (!SetFileInformationByHandle(handle_of(file), FileEndOfFileInfo, &end, sizeof end)) {
+    if (!handle_set_length(handle_of(file), length, false)) {
         file_failed(error);
         return false;
     }

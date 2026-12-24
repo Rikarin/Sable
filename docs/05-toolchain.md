@@ -5054,9 +5054,9 @@ Found by running it (LLVM 23), not only by reading its headers:
 | functions, blocks, instructions, flags, atomics, COMDATs, inline and module assembly, operand bundles | yes | calls |
 | attributes; metadata kinds, nodes that name themselves; module flags | yes (`captures(none)` and its like take an integer encoding) | calls |
 | debug information | yes, `DIBuilder`; not tried by the prototype | calls |
-| a file's source text in its `DIFile`, which the line table carries where asked (`DebugInfo`'s `sources`) | `LLVMDIBuilderCreateFile` takes no source | shim (`DIBuilder::createFile`'s `Source`) |
-| a function's `targetFuncName` (a trampoline's: what it hands on to) | `LLVMDIBuilderCreateFunction` takes none | shim (`DISubprogram`'s `TargetFuncName`) |
-| `dso_local`, of an exported global of a program not in units | no setter | shim (`GlobalValue::setDSOLocal`) |
+| a file's source text in its `DIFile`, which the line table carries where asked (`DebugInfo`'s `sources`) | `LLVMDIBuilderCreateFile` takes no source; `LLVMDIBuilderCreateFileWithChecksum` does, with a checksum | calls (the checksum is the text's MD5) |
+| a function's `targetFuncName` (a trampoline's: what it hands on to) | `LLVMDIBuilderCreateFunction` takes none | shim (`SableLlvmDIBuilderCreateTrampoline`) |
+| `dso_local`, of an exported global of a program not in units | no setter | not set: the shim has no function for it yet |
 | remarks of the vectoriser | yes, a diagnostic handler | calls |
 | passes and their order | `LLVMRunPasses` with a pipeline's text: `default<O3>`, `thinlto-pre-link<O3>`, `asan`, `tsan`, `sancov-module`, `pgo-instr-gen` | calls |
 | a profile's path for `pgo-instr-use` | no parameter | shim (not needed: Sable's profiles are its own) |
@@ -5441,7 +5441,8 @@ library's start, the globals' registration, the named types
 (`LlvmModule.define`), the globals and their tokens, the objects laid out for
 `@immortal` globals (`StaticObjects`, whose constants are `StaticConstant`s
 written into a variable's value) and the COMDATs (`LlvmModule.comdat`) are the
-builder's. A global's linkage may be `.Local` (`dso_local`), and its zero is
+builder's. A global's linkage may be `.Local` (meant to be `dso_local`, which
+nothing sets yet), and its zero is
 `zeroes()`, which the text spells `zeroinitializer` whatever the type.
 
 The module's parts are put together by the module too (#1166):
@@ -5756,10 +5757,8 @@ program does:
 - What LLVM's builder folds as it builds (an operation of constants) is a
   constant; the text leaves it to the optimiser.
 - A path of more than one step, above.
-- A `DIFile` has no source (`LLVMDIBuilderCreateFile` takes none, and
-  `LLVMDIBuilderCreateFileWithChecksum` with a source crashes LLVM's
-  printer); a trampoline's subprogram has no `targetFuncName`; nothing is
-  `dso_local` (no setter). The shim can give each.
+- Nothing is `dso_local` (the C API has no setter, and the shim no function
+  for it yet), so a global linked `.Local` is as an `.External` one.
 - A pointer type says `dwarfAddressSpace: 0` and a subrange `lowerBound: 0`,
   which DWARF says as the text's absence does not: the first adds
   `DW_AT_address_class 0`.

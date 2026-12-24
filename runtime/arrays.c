@@ -308,7 +308,7 @@ static bool is_foreign(const SableArray *array) {
 static void foreign_take_over(SableArray *array) {
     ForeignArray *foreign = (ForeignArray *)array;
     int64_t size = foreign->metadata.element_size;
-    char *own = buffer_alloc(array->count * size);
+    char *own = buffer_alloc(elements_size(array->count, size));
     memcpy(own, array->elements, (size_t)(array->count * size));
     array->elements = own;
     array->capacity = array->count;
@@ -463,9 +463,18 @@ __attribute__((unused)) static void region_array_share(SableObject *object) {
     }
 }
 
+// The size, where the region's sums of it (twice it, and some bytes more) fit.
+static int64_t region_size(int64_t size) {
+    if ((uint64_t)size > SIZE_MAX / 4) {
+        no_memory();
+    }
+
+    return size;
+}
+
 // Room for 'size' bytes of elements in the region: none for none.
 static char *region_elements(SableRegion *region, int64_t size) {
-    return size == 0 ? NULL : sable_region_alloc(region, size, NULL);
+    return size == 0 ? NULL : sable_region_alloc(region, region_size(size), NULL);
 }
 
 // An array of the region, empty, with room for 'capacity' elements.
@@ -479,8 +488,8 @@ static SableArray *region_array_make(SableRegion *region, const SableMetadata *t
         held->older->newer = held;
     }
     region->arrays = held;
+    held->array.elements = region_elements(region, elements_size(capacity, type->element_size));
     held->array.capacity = capacity;
-    held->array.elements = region_elements(region, capacity * type->element_size);
     return &held->array;
 }
 
@@ -547,7 +556,7 @@ static char *region_array_grow(SableArray *array, int64_t old, int64_t size) {
     if (region->mark_count != held->depth) {
         grown = buffer_alloc(size);
         region_array_forget(held);
-    } else if (region_grow_in_place(region, array->elements, old, size)) {
+    } else if (region_grow_in_place(region, array->elements, old, region_size(size))) {
         return array->elements;
     } else {
         grown = region_elements(region, size);
@@ -690,6 +699,12 @@ static void share_copy(SableArray *copy, const SableArray *array) {
     }
 }
 
+// The array's buffer given room for 'capacity' elements.
+static inline void array_resize(SableArray *array, int64_t capacity, int64_t size) {
+    array->elements = resize_elements(array, array->capacity * size, elements_size(capacity, size));
+    array->capacity = capacity;
+}
+
 // The array at '*slot', made the only reference to its buffer, so that it
 // can be changed: a fresh one for the empty array, a copy of a shared one.
 static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t room) {
@@ -701,8 +716,8 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
     SableArray *copy = array_alloc(type);
     if (array != NULL) {
         int64_t size = type->element_size;
+        copy->elements = buffer_alloc(elements_size(array->count + room, size));
         copy->capacity = array->count + room;
-        copy->elements = buffer_alloc(copy->capacity * size);
         elements_copy(type, copy->elements, array->elements, array->count);
 
         copy->count = array->count;
@@ -747,9 +762,8 @@ static inline int64_t growth_least(int64_t size) {
 SABLE_SLOW void *sable_array_append_slot(SableArray **slot, const SableMetadata *type) {
     SableArray *array = unique(slot, type, 1);
     if (array->count == array->capacity) {
-        int64_t old = array->capacity * type->element_size;
-        array->capacity = array->capacity < 4 ? growth_least(type->element_size) : array->capacity * 2;
-        array->elements = resize_elements(array, old, array->capacity * type->element_size);
+        int64_t size = type->element_size;
+        array_resize(array, array->capacity < 4 ? growth_least(size) : array->capacity * 2, size);
     }
 
     return array->elements + array->count++ * type->element_size;
@@ -767,14 +781,13 @@ static void frame_array_resize(SableArray **slot, const SableMetadata *type, Sab
     SableArray *array = *slot;
     int64_t size = type->element_size;
     if (array != frame) {
-        array->elements = resize_elements(array, array->capacity * size, capacity * size);
-        array->capacity = capacity;
+        array_resize(array, capacity, size);
         return;
     }
 
     if (sable_heap_tracked) {
         SableArray *heap = array_alloc(type);
-        heap->elements = buffer_alloc(capacity * size);
+        heap->elements = buffer_alloc(elements_size(capacity, size));
         memcpy(heap->elements, frame->elements, (size_t)(frame->count * size));
         heap->count = frame->count;
         heap->capacity = capacity;
@@ -788,11 +801,11 @@ static void frame_array_resize(SableArray **slot, const SableMetadata *type, Sab
     }
 
     if (frame->elements == room) {
-        char *grown = buffer_alloc(capacity * size);
+        char *grown = buffer_alloc(elements_size(capacity, size));
         memcpy(grown, frame->elements, (size_t)(frame->count * size));
         frame->elements = grown;
     } else {
-        frame->elements = buffer_resize(frame->elements, frame->capacity * size, capacity * size);
+        frame->elements = buffer_resize(frame->elements, frame->capacity * size, elements_size(capacity, size));
     }
 
     frame->capacity = capacity;
@@ -930,9 +943,7 @@ void sable_array_reserve(SableArray **slot, const SableMetadata *type, int64_t m
 
     SableArray *array = unique(slot, type, 0);
     if (array->capacity < minimum) {
-        int64_t old = array->capacity * type->element_size;
-        array->capacity = minimum;
-        array->elements = resize_elements(array, old, minimum * type->element_size);
+        array_resize(array, minimum, type->element_size);
     }
 }
 
@@ -974,12 +985,9 @@ void sable_array_append_utf8(SableArray **slot, const SableMetadata *type, const
 
     SableArray *array = unique(slot, type, length);
     if (array->count + length > array->capacity) {
-        int64_t old = array->capacity;
         int64_t wanted = array->capacity + array->capacity / 2;
         wanted = wanted < array->count + length ? array->count + length : wanted;
-        wanted = wanted < 16 ? 16 : wanted;
-        array->capacity = wanted;
-        array->elements = resize_elements(array, old, wanted);
+        array_resize(array, wanted < 16 ? 16 : wanted, 1);
     }
 
     memcpy(array->elements + array->count, text->bytes + from, (size_t)length);
@@ -993,12 +1001,9 @@ static SableArray *with_room(SableArray **slot, const SableMetadata *type, int64
     int64_t size = type->element_size;
     SableArray *array = unique(slot, type, count);
     if (array->count + count > array->capacity) {
-        int64_t old = array->capacity;
         int64_t wanted = array->capacity + array->capacity / 2;
         wanted = wanted < array->count + count ? array->count + count : wanted;
-        wanted = wanted < 4 ? 4 : wanted;
-        array->capacity = wanted;
-        array->elements = resize_elements(array, old * size, wanted * size);
+        array_resize(array, wanted < 4 ? 4 : wanted, size);
     }
 
     return array;

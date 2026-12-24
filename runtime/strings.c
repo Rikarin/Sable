@@ -616,7 +616,7 @@ __attribute__((noinline)) static SableString *string_moved(SableString *string, 
         // Where C's memory can, it grows the block without copying it.
         if ((object_flags(&string->header) & SABLE_CLASS_MASK) == 0 && !tracking) {
             forget_string(&string->header);
-            SableString *larger = realloc(string, (size_t)size);
+            SableString *larger = realloc(string, memory_size(size));
             if (larger == NULL) {
                 sable_trap("out of memory");
             }

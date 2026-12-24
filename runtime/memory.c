@@ -154,6 +154,35 @@ static struct {
 
 _Noreturn void sable_trap(const char *message);
 
+// Every size asked of the system goes through these two, so that one the
+// machine cannot hold ends the program as one it has no memory for does,
+// and is never cut down to a small block with a large count. A size is 64
+// bits here and an address 32 on wasm32; a 64-bit system says itself that it
+// has not so much, a negative size among them.
+__attribute__((noinline, cold)) _Noreturn static void no_memory(void) {
+    sable_trap("out of memory");
+}
+
+static inline size_t memory_size(int64_t size) {
+#if SIZE_MAX < UINT64_MAX
+    if (__builtin_expect((uint64_t)size > SIZE_MAX, 0)) {
+        no_memory();
+    }
+#endif
+
+    return (size_t)size;
+}
+
+// The bytes 'count' elements of 'size' bytes take.
+static inline int64_t elements_size(int64_t count, int64_t size) {
+    int64_t bytes;
+    if (__builtin_expect(__builtin_mul_overflow(count, size, &bytes), 0)) {
+        no_memory();
+    }
+
+    return bytes;
+}
+
 // The class for 'size' bytes, or zero: too large, or nothing at all.
 static inline unsigned small_class(int64_t size) {
     if (SABLE_ASAN || size <= 0 || size > SMALL_LARGEST) {
@@ -540,7 +569,7 @@ static SpinLock spare_lock;
 static void *take_spare(int64_t size) {
     spin_lock(&spare_lock);
     void *buffer = NULL;
-    if (large_spare != NULL && large_spare_size >= size && large_spare_size <= 2 * size) {
+    if (large_spare != NULL && large_spare_size >= size && large_spare_size - size <= size) {
         buffer = large_spare;
         large_spare = NULL;
     }
@@ -576,11 +605,11 @@ static void *buffer_alloc(int64_t size) {
 
     void *buffer = size >= LARGE_BUFFER ? take_spare(size) : NULL;
     if (buffer == NULL) {
-        buffer = malloc((size_t)(size > 0 ? size : 1));
+        buffer = malloc(size == 0 ? 1 : memory_size(size));
     }
 
     if (buffer == NULL) {
-        sable_trap("out of memory");
+        no_memory();
     }
 
     return buffer;
@@ -619,9 +648,9 @@ static void *buffer_resize(void *buffer, int64_t old, int64_t size) {
 
         // Never of nothing, which is not to have a buffer: an array of
         // elements of no size has one, and has no need of it.
-        void *grown = realloc(buffer, (size_t)(size > 0 ? size : 1));
+        void *grown = realloc(buffer, size == 0 ? 1 : memory_size(size));
         if (grown == NULL) {
-            sable_trap("out of memory");
+            no_memory();
         }
 
         return grown;
@@ -684,9 +713,9 @@ static inline void *object_begin(SableThread *thread, SableObject *object, const
 
 // From malloc: an object too large for a class.
 __attribute__((noinline)) static void *large_object(const SableMetadata *type, int64_t size, bool zero) {
-    SableObject *object = zero ? calloc(1, (size_t)size) : malloc((size_t)size);
+    SableObject *object = zero ? calloc(1, memory_size(size)) : malloc(memory_size(size));
     if (object == NULL) {
-        sable_trap("out of memory");
+        no_memory();
     }
 
     if (__builtin_expect(sable_counting, 0)) {
@@ -1191,7 +1220,8 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 
 #if SABLE_ASAN
     // Nothing after the room, which ASan would take for part of it.
-    void *start = alloc_aligned((size_t)alignment, (size_t)(alignment + size));
+    size_t whole = memory_size(alignment + size);
+    void *start = alloc_aligned((size_t)alignment, whole);
     if (start == NULL) {
         sable_trap("out of memory");
     }
@@ -1204,7 +1234,7 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
     return place;
 #endif
 
-    char *block = malloc((size_t)(size + alignment + (int64_t)sizeof(void *)));
+    char *block = malloc(memory_size(size + alignment + (int64_t)sizeof(void *)));
     if (block == NULL) {
         sable_trap("out of memory");
     }

@@ -556,7 +556,12 @@ given back:
   element of one alike. One no variable holds, a call's result or
   what an object's field has at the time, is kept as long as a
   variable declared there where what it gives back may refer into it, and that
-  is not returned.
+  is not returned. One in a variable stays there until the last use of what a
+  call of it gave back: another closure put in its place before that, by an
+  assignment, by a call the variable, its field or its element is lent to, or
+  by a call that may run a closure that captures it, is an error (S3062), as a
+  change of an array is while a reference to its element is used (#2562). To
+  use it longer, call a copy, in a variable of its own.
 
 ```sable
 struct Getter { let get: () -> Note& }

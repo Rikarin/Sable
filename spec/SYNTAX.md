@@ -2636,6 +2636,10 @@ What is tested or cast is evaluated once, also where its type alone says what
 the answer is: `f() is Int` of an `f` that gives an `Int` calls it, and is
 true (S3240 warns).
 
+A plain `as` does not look into an optional: `n as Int?` and `dog as Animal?`
+wrap, and `n as U8` of an `Int?` is refused (S3066). Unwrap it first, or ask
+with `as?` or `as!`.
+
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 

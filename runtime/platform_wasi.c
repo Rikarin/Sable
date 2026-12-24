@@ -1588,16 +1588,21 @@ static int service_control(int call) {
 
 // ---- The terminal ----------------------------------------------------------
 
-// A module is not told whether its streams are a terminal's, and can change
-// nothing of one.
+// A module is told what kind of file each of its streams is, and wasi-libc
+// takes a character device that cannot seek or tell for a terminal. Its size
+// is not told, nor can anything of it be changed.
 static bool terminal_is(int stream) {
-    (void)stream;
-    return false;
+    return isatty(stream) == 1;
 }
 
 static bool terminal_styles(int stream) {
+#if defined(SABLE_BROWSER)
+    // A page's console shows no escape sequences.
     (void)stream;
     return false;
+#else
+    return terminal_is(stream);
+#endif
 }
 
 static bool terminal_size(int stream, int *columns, int *rows) {

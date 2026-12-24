@@ -4040,8 +4040,9 @@ place.
 ### The terminal
 
 `Sable.IO`'s `Console` asks the runtime (`runtime/terminal.c`, over
-`platform_terminal_posix.c` and `platform_terminal_win32.c`; WASI has no
-terminal) whether a stream is one, its size, and to put standard input in raw
+`platform_terminal_posix.c` and `platform_terminal_win32.c`; on WASI a
+stream may be a terminal, whose size is not told and whose mode cannot be
+set) whether a stream is one, its size, and to put standard input in raw
 mode; the rest — styles, the cursor, the alternate screen, `cursorPosition` —
 is escape sequences, written only where standard output shows them
 (`ColorSupport`: NO_COLOR, CLICOLOR_FORCE, TERM, COLORTERM). Windows' console

@@ -1,5 +1,6 @@
 module Sable.Serialize.Json
 
+import Sable.Math
 import Sable.Serialize
 import Sable.Text
 
@@ -137,10 +138,19 @@ final class SchemaRegistry {
 
     // Every pattern a schema can apply, compiled: those of its subschemas, and
     // of what a reference names, which may be where no keyword holds a schema.
+    // Where each is, is worked out only where one is refused.
     fn compilePatterns(_ root: JsonValue, _ documents: [String: JsonValue], validates: Bool) throws(JsonSchemaError) {
-        var pending: SchemaPlace[] = [SchemaPlace { schema: root, base: schemaRootUri, pointer: "" }]
+        do {
+            try compilePatterns(root, documents, validates: validates, named: false)
+        } catch {
+            try compilePatterns(root, documents, validates: validates, named: true)
+        }
+    }
+
+    fn compilePatterns(_ root: JsonValue, _ documents: [String: JsonValue], validates: Bool, named: Bool) throws(JsonSchemaError) {
+        var pending = [SchemaPlace { schema: root, base: schemaRootUri, pointer: "" }]
         for (uri, document) in documents {
-            pending.append(SchemaPlace { schema: document, base: uri, pointer: uri + "#" })
+            pending.append(SchemaPlace { schema: document, base: uri, pointer: named ? uri + "#" : "" })
         }
 
         var followed: [String: Bool] = [:]
@@ -151,7 +161,6 @@ final class SchemaRegistry {
             }
 
             for m in membersOf(place.schema) {
-                let at = place.pointer + "/" + escapePointerToken(m.key)
                 if m.key == "$ref" || m.key == "$dynamicRef" {
                     guard let reference = asText(m.value) else {
                         continue
@@ -160,21 +169,21 @@ final class SchemaRegistry {
                     let absolute = resolveUri(base, reference)
                     if followed[absolute] == none, let target = find(reference, base) {
                         followed[absolute] = true
-                        pending.append(SchemaPlace { schema: target.schema, base: target.base, pointer: absolute.trimmingPrefix(schemaRootUri).trimmingPrefix("#") })
+                        pending.append(SchemaPlace { schema: target.schema, base: target.base, pointer: named ? absolute.trimmingPrefix(schemaRootUri).trimmingPrefix("#") : "" })
                     }
                 } else if m.key == "pattern" && validates {
                     if let pattern = asText(m.value) {
-                        try compile(pattern, at)
+                        try compile(pattern, named ? "\(place.pointer)/pattern" : "")
                     }
                 } else if isSubschemaKeyword(m.key) {
-                    pending.append(SchemaPlace { schema: m.value, base: base, pointer: at })
+                    pending.append(SchemaPlace { schema: m.value, base: base, pointer: named ? "\(place.pointer)/\(m.key)" : "" })
                 } else if isSubschemaArrayKeyword(m.key) {
                     for (i, item) in itemsOf(m.value).enumerated() {
-                        pending.append(SchemaPlace { schema: item, base: base, pointer: at + "/\(i)" })
+                        pending.append(SchemaPlace { schema: item, base: base, pointer: named ? "\(place.pointer)/\(m.key)/\(i)" : "" })
                     }
                 } else if isSubschemaMapKeyword(m.key) {
                     for entry in membersOf(m.value) {
-                        let entryAt = at + "/" + escapePointerToken(entry.key)
+                        let entryAt = named ? "\(place.pointer)/\(m.key)/\(escapePointerToken(entry.key))" : ""
                         if m.key == "patternProperties" {
                             try compile(entry.key, entryAt)
                         }
@@ -636,20 +645,22 @@ final class SchemaEvaluator {
     }
 
     fn numberKeyword(_ key: String, _ value: JsonValue, _ instance: JsonValue, _ instancePath: String, _ at: String, _ outcome: inout SchemaOutcome) {
-        guard let limit = asNumber(value), let n = asNumber(instance) else {
+        // Exactly, whatever digits either has: an F64 would take a number past
+        // 2^53 for its neighbour, and has none for one past its range.
+        guard let order = numberOrder(instance, value) else {
             return
         }
 
-        if key == "minimum" && n < limit {
-            fail(&outcome, instancePath, at, "\(formatNumber(n)) is less than the minimum, \(formatNumber(limit))")
-        } else if key == "maximum" && n > limit {
-            fail(&outcome, instancePath, at, "\(formatNumber(n)) is more than the maximum, \(formatNumber(limit))")
-        } else if key == "exclusiveMinimum" && n <= limit {
-            fail(&outcome, instancePath, at, "\(formatNumber(n)) is not more than \(formatNumber(limit))")
-        } else if key == "exclusiveMaximum" && n >= limit {
-            fail(&outcome, instancePath, at, "\(formatNumber(n)) is not less than \(formatNumber(limit))")
-        } else if key == "multipleOf" && limit > 0.0 && !isMultiple(n, of: limit) {
-            fail(&outcome, instancePath, at, "\(formatNumber(n)) is not a multiple of \(formatNumber(limit))")
+        if key == "minimum" && order < 0 {
+            fail(&outcome, instancePath, at, "\(numberShown(instance)) is less than the minimum, \(numberShown(value))")
+        } else if key == "maximum" && order > 0 {
+            fail(&outcome, instancePath, at, "\(numberShown(instance)) is more than the maximum, \(numberShown(value))")
+        } else if key == "exclusiveMinimum" && order <= 0 {
+            fail(&outcome, instancePath, at, "\(numberShown(instance)) is not more than \(numberShown(value))")
+        } else if key == "exclusiveMaximum" && order >= 0 {
+            fail(&outcome, instancePath, at, "\(numberShown(instance)) is not less than \(numberShown(value))")
+        } else if key == "multipleOf" && !isMultiple(instance, of: value) {
+            fail(&outcome, instancePath, at, "\(numberShown(instance)) is not a multiple of \(numberShown(value))")
         }
     }
 
@@ -996,8 +1007,13 @@ fn isArray(_ value: JsonValue) -> Bool {
 // with no fraction.
 fn isOfType(_ value: JsonValue, _ name: String) -> Bool {
     if name == "integer" {
-        if let n = asNumber(value) {
+        if case .Number(let n) = value {
             return n.isFinite && n == n.rounded(.TowardZero)
+        }
+
+        // No digit after the point.
+        if let number = numberDecimal(value) {
+            return number.exponent >= number.digits.count
         }
 
         return false
@@ -1010,15 +1026,55 @@ fn isOfType(_ value: JsonValue, _ name: String) -> Bool {
     return kindOf(value) == name
 }
 
-// Whether the number is a whole multiple of the other, to the precision an F64 has.
-fn isMultiple(_ n: F64, of divisor: F64) -> Bool {
-    let quotient = n / divisor
-    if !quotient.isFinite {
+// The number as a violation shows it: its own digits.
+fn numberShown(_ value: JsonValue) -> String {
+    if case .Number(let n) = value {
+        return formatNumber(n)
+    }
+
+    return render(value)
+}
+
+// Whether the number is a whole multiple of the other, exactly, by their
+// decimal digits: 0.0075 is one of 0.0001. Any is of one that is not above 0,
+// which a schema may not have.
+fn isMultiple(_ value: JsonValue, of divisor: JsonValue) -> Bool {
+    if case .Number(let n) = value, case .Number(let d) = divisor {
+        let limit = 9007199254740992.0
+        if n.abs() <= limit && d >= 1.0 && d <= limit && n == n.rounded(.TowardZero) && d == d.rounded(.TowardZero) {
+            return (n as Int) % (d as Int) == 0
+        }
+
+        // Of four places at most, as prices are: a decimal of 15 digits has an
+        // F64 of its own, so one that is the nearest to a whole number of ten
+        // thousandths is that number.
+        let (places, units) = ((n * 10000.0).rounded(.ToNearestOrEven), (d * 10000.0).rounded(.ToNearestOrEven))
+        if places.abs() < 1e15 && units >= 1.0 && units < 1e15 && places / 10000.0 == n && units / 10000.0 == d {
+            return (places as Int) % (units as Int) == 0
+        }
+    }
+
+    guard let n = numberDecimal(value), let d = numberDecimal(divisor), !d.negative && !d.digits.isEmpty else {
+        return true
+    }
+
+    if n.digits.isEmpty {
+        return true
+    }
+
+    // Each is its digits, an integer that does not end in 0, times a power of
+    // ten. With the lesser power, the number has places the other has not.
+    let power = (n.exponent - n.digits.count) - (d.exponent - d.digits.count)
+    if power < 0 || n.isHuge || d.isHuge {
         return false
     }
 
-    let whole = quotient.rounded(.ToNearestOrEven)
-    return (quotient - whole).abs() <= 1e-9 * (whole.abs() > 1.0 ? whole.abs() : 1.0)
+    guard let digits = try? BigInt.parse(String.fromUtf8Lossy(n.digits)), let modulus = try? BigInt.parse(String.fromUtf8Lossy(d.digits)) else {
+        return false
+    }
+
+    let ten = BigInt(10).powMod(BigInt(power), modulus)
+    return digits % modulus * ten % modulus == BigInt(0)
 }
 
 // The value as a violation shows it: in full when short.

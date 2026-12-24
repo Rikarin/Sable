@@ -6913,7 +6913,12 @@ closure runs and a panic in it is reported as not caught.
   AsyncStream's, which any thread yields to without waiting) misses none
   either. Both are decided as the task suspends, under the lock a wake and
   a cancellation take.
-- Priorities are inherited by children and order the run queues, by band.
+- Priorities are inherited by children and order the run queues, by band. A
+  lower band waits while a higher one has tasks ready, but not for ever: every
+  64 tasks a worker takes (the main thread, with no pool), a lower band that
+  had one waiting then and at the time before is where it looks next, each
+  lower band in turn. `Task.yield()` lets every task queued of its priority or
+  a higher run first.
   A task waiting for a lower-priority one escalates it, what it waits for
   and its children, so it does not invert; one waiting for an actor
   escalates the task holding it.

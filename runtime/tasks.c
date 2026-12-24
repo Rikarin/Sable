@@ -92,7 +92,8 @@
 // children made in it are cancelled as the task leaves it, if any still run.
 //
 // Priorities order the run queues, by band (high, medium, low,
-// background). A task waiting for another of a lower priority escalates it,
+// background), and a lower band has a turn now and then all the same
+// (lower_turn). A task waiting for another of a lower priority escalates it,
 // and what it waits for and its children, to its own: they are queued in
 // the higher band from then on. Task.currentPriority is the priority a task
 // was given, escalated or not.
@@ -681,6 +682,19 @@ static SableTask *deque_steal_half(Deque *deque, Deque *into, int64_t *stolen) {
 
 // ---- The pool ----------------------------------------------------------------
 
+// Whose turn it is below the highest band (lower_turn): every FAIR_TAKEN
+// tasks a thread takes, a lower band that has waited since the last such
+// time is where it looks next, each of them in turn, so that none waits for
+// ever while tasks of a higher one are always ready (#1995).
+enum { FAIR_TAKEN = 64 };
+
+typedef struct Turns {
+    uint32_t taken;  // tasks, ever
+    uint8_t waited;  // a bit for each band that had one waiting, the last time
+    uint8_t last;    // the band whose turn was last, less one
+    uint8_t due;     // the one whose turn is next, or 0
+} Turns;
+
 typedef struct Worker {
     Deque queues[BANDS];
     int index;
@@ -693,11 +707,13 @@ typedef struct Worker {
     bool quick;               // in little time (left_to_others)
     uint32_t searches;        // how often it has looked for work,
     uint32_t polls;           // and, having found it, at the reactor
+    Turns turns;
     bool notified;
     bool idle;                // on the idle list, under idle_lock
     struct Worker *next_idle;
 } Worker;
 
+static Turns main_turns; // the main thread's, with no pool
 static Worker *workers;
 static int worker_count = -1;        // -1 until the pool is started
 static _Thread_local Worker *current_worker;
@@ -1485,11 +1501,38 @@ static SableTask *main_spawned_take(int band, Worker *self) {
     return task;
 }
 
+// A task taken: every so many, the lower band that is to have a turn.
+static void lower_turn(Worker *self) {
+    Turns *turns = self != NULL ? &self->turns : &main_turns;
+    turns->due = 0;
+    if (__builtin_expect((++turns->taken & (FAIR_TAKEN - 1)) != 0, 1)) {
+        return;
+    }
+
+    uint8_t waits = 0;
+    for (int band = 1; band < BANDS; band++) {
+        if (__atomic_load_n(&hot.inject_head[band], __ATOMIC_RELAXED) != NULL
+            || (self != NULL && (deque_count(&self->queues[band]) > 0 || deque_count(&main_spawned.queues[band]) > 0))) {
+            waits |= (uint8_t)(1 << band);
+        }
+    }
+
+    uint8_t due = waits & turns->waited;
+    turns->waited = waits;
+    for (int i = 1; i < BANDS && turns->due == 0; i++) {
+        int band = (turns->last + i) % (BANDS - 1) + 1;
+        if (due & (1 << band)) {
+            turns->due = (uint8_t)band;
+            turns->last = (uint8_t)(band - 1);
+        }
+    }
+}
+
 // The highest band's oldest task: a worker's own, then the injected, the
 // main thread's, then another worker's — the injected and the main
 // thread's first every so often, so that a worker
 // whose own tasks keep it busy does not starve them. With no pool, the
-// injected alone.
+// injected alone. Every so often a lower band is looked at first (lower_turn).
 //
 // A worker that is not 'patient' leaves another the only task of its queue:
 // the one the task it runs made ready last, which it will run itself as soon
@@ -1498,7 +1541,9 @@ static SableTask *main_spawned_take(int band, Worker *self) {
 // a while takes it, as that worker must be busy.
 static SableTask *find_work(Worker *self, bool patient) {
     bool injected_first = self != NULL && (++self->searches & 15) == 0;
-    for (int band = 0; band < BANDS; band++) {
+    int due = self != NULL ? self->turns.due : main_turns.due;
+    for (int turn = due > 0 ? -1 : 0; turn < BANDS; turn++) {
+        int band = turn < 0 ? due : turn;
         SableTask *task = NULL;
         if (injected_first) {
             task = inject_take(band, self);
@@ -1532,6 +1577,7 @@ static SableTask *find_work(Worker *self, bool patient) {
             int32_t was = 1;
             if (__atomic_compare_exchange_n(&task->runnable, &was, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 if (self == NULL || !main_bound(task)) {
+                    lower_turn(self);
                     return task;
                 }
 
@@ -1545,7 +1591,7 @@ static SableTask *find_work(Worker *self, bool patient) {
                 active_done();
             }
 
-            band--;
+            turn--;
         }
     }
 

@@ -715,8 +715,9 @@ extension Sequence {                     // for every sequence, each its own
 - **Lazy.** Calling it runs nothing: it captures its arguments (and `self`)
   by value; a closure and a local function capture what is around them as
   any other does. The body runs a step at a time, as `next()` asks for each
-  element; each `makeIterator()` starts it afresh. An `inout` or `out`
-  parameter is an error (S3483) — the call has returned before the body runs.
+  element; each `makeIterator()` starts it afresh. An `inout`, `out`
+  or `T&` parameter is an error (S3483) — the call has returned before the body
+  runs. Take the value.
   So is a parameter of a `@noncopy` type, or a method of such a type (S3058):
   each iterator has a copy of what the generator was given. Give it what it
   reads of the value.

@@ -768,7 +768,7 @@ extension Binder {
             return
         }
 
-        guard call.function.name == "log", let template = Binder.literalTemplate(call.receiver), let read = LogTemplate.read(template).0 else {
+        guard call.function.name == "log", let template = literalTemplate(call.receiver), let read = LogTemplate.read(template).0 else {
             return
         }
 
@@ -808,7 +808,7 @@ extension Binder {
 
     /// The literal template a 'LogMessage' was made of, where it plainly
     /// was: in the expression, or in the 'let' it is kept in.
-    static fn literalTemplate(_ receiver: BoundExpression?) -> String? {
+    fn literalTemplate(_ receiver: BoundExpression?) -> String? {
         guard let given = receiver else {
             return none
         }
@@ -818,18 +818,18 @@ extension Binder {
         }
 
         if let access = given as? BoundLocalAccess, !access.local.isMutable {
-            return Binder.writtenTemplate(access.local.declaringSyntax)
+            return writtenTemplate(access.local.declaringSyntax)
         }
 
         if let access = given as? BoundFieldAccess, !access.field.isMutable {
-            return Binder.writtenTemplate(access.field.declaringSyntax)
+            return writtenTemplate(access.field.declaringSyntax, of: access.field)
         }
 
         return none
     }
 
     /// 'let m = LogMessage(.Info, "…")': the literal it is initialised with.
-    static fn writtenTemplate(_ declarations: SyntaxNode[]) -> String? {
+    fn writtenTemplate(_ declarations: SyntaxNode[], of field: FieldSymbol? = none) -> String? {
         // The pattern a local is declared by is in its declarator; a
         // property is its declaration.
         var declarator: VariableDeclaratorSyntax? = none
@@ -854,11 +854,43 @@ extension Binder {
             return none
         }
 
-        if list.arguments.count != 2 || !invocation.expression.node.text.trimmed().hasSuffix("LogMessage") {
+        guard list.arguments.count == 2, let text = Compilation.stringLiteral(list.arguments[1].expression.node) else {
             return none
         }
 
-        return Compilation.stringLiteral(list.arguments[1].expression.node)
+        // A property's names are read where it is declared.
+        var reader = self
+        if let declared = field, let scope = compilation.fileScopeOf(invocation.node) {
+            reader = Binder(compilation, scope, declared)
+        }
+
+        return reader.isLogMessageInit(invocation.expression) ? text : none
+    }
+
+    /// Whether what a call names is the initialiser of 'LogMessage': the
+    /// type, by whatever name, or its 'init'. Only the name is bound, not the
+    /// arguments, which may hold what is asking.
+    fn isLogMessageInit(_ callee: ExpressionSyntax) -> Bool {
+        // The value is a LogMessage, so its '.init' is this one.
+        if let implicit = ImplicitMemberAccessExpressionSyntax.cast(callee.node) {
+            return implicit.name.node.text.trimmed() == "init"
+        }
+
+        var named = callee
+        if let member = MemberAccessExpressionSyntax.cast(callee.node), member.name.node.text.trimmed() == "init" {
+            named = member.expression
+        }
+
+        diagnosticBag.suppress()
+        defer {
+            diagnosticBag.unsuppress()
+        }
+
+        guard let type = (bindExpression(named) as? BoundTypeExpression)?.referencedType as? NamedTypeSymbol else {
+            return false
+        }
+
+        return type.originalDefinition === compilation.logMessageType
     }
 }
 

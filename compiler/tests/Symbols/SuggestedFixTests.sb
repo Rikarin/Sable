@@ -1,0 +1,116 @@
+module Main
+
+// What an error's fix writes compiles: each program here is fixed as an
+// editor would, a round of fixes at a time, and is then without errors.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Testing
+import Sable.Text
+
+/// A program of one file with the fixes of its errors applied, until none is
+/// left that has one, and the errors that are left.
+fn withFixes(_ text: String) -> (text: String, errors: String[]) {
+    var fixed = "module M\n" + text
+    for _ in 0..<4 {
+        let (compilation, trees) = compiledFiles([(path: "m.sb", text: fixed)])
+        var errors: SableDiagnostic[] = []
+        for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { $0 === trees[0] }) where diagnostic.severity == .Error {
+            errors.append(diagnostic)
+        }
+
+        let (next, applied) = LintFixes.apply(fixed, errors)
+        if applied == 0 {
+            break
+        }
+
+        fixed = next
+    }
+
+    let (compilation, trees) = compiledFiles([(path: "m.sb", text: fixed)])
+    return (text: fixed.dropFirst(9).toString(), errors: programErrors(compilation, trees))
+}
+
+@test(arguments: [
+    // #2837
+    (written: "fn f() { var i = 0\n ++i\n i++\n --i\n print(i) }", fixed: "fn f() { var i = 0\n i += 1\n i += 1\n i -= 1\n print(i) }"),
+    // #2828
+    (written: "enum Color { case Red\n case Green, Blue }", fixed: "enum Color { Red\n Green, Blue }"),
+    (written: "union Shape { case Circle(Int)\n case Dot }", fixed: "union Shape { Circle(Int)\n Dot }"),
+    // #2827
+    (written: "fn run(_ f: (Int) async -> Int) { }", fixed: "fn run(_ f: async (Int) -> Int) { }"),
+    // #2829
+    (written: "fn call(ref f: (Int) -> Int) -> Int { return 1 }", fixed: "fn call(f: ((Int) -> Int)&) -> Int { return 1 }"),
+    (written: "fn call(ref f: Int | String) { }", fixed: "fn call(f: (Int | String)&) { }"),
+    (written: "fn call(ref f: Int) { }", fixed: "fn call(f: Int&) { }"),
+    // #2591
+    (written: "struct S { let n: Int\n var twice: Int { return n * 2 }\n}", fixed: "struct S { let n: Int\n var twice: Int { get { return n * 2 } }\n}"),
+    (written: "struct S { let n: Int\n subscript(i: Int) -> Int { let a = n\n return a + i }\n}", fixed: "struct S { let n: Int\n subscript(i: Int) -> Int { get { let a = n\n return a + i } }\n}"),
+])
+fn whatIsWrittenAsAnotherLanguageHasIt(written: String, fixed: String) {
+    let result = withFixes(written)
+    expect(result.text == fixed)
+    expect(result.errors == [])
+}
+
+// #2723: a stub is of the conforming type, with its arguments, its access and
+// whether it is static, and the '}' may share a line with the '{'.
+@test(arguments: [
+    "protocol P { static var three: Int { get } }\nstruct S: P {\n}",
+    "protocol Source<T> { fn next() -> T\n fn put(_ x: T)\n var last: T { get } }\nstruct Ints: Source<Int> {\n}",
+    "protocol P { associatedtype Item\n fn at(_ i: Int) -> Item\n fn item() -> Item }\nstruct S: P {\n    fn at(_ i: Int) -> Int => i\n}",
+    "public protocol Open { fn go()\n static fn make() -> Self\n var n: Int { get } }\npublic struct Shown: Open {\n}",
+    "protocol P {\n    fn one(_ a: Int, // the first\n           _ b: Int) -> Int\n}\nstruct S: P {\n}",
+    "protocol P { fn one(from a: Int, by: inout String) throws -> Self\n async fn two() }\nstruct S: P { }",
+    "protocol P { mutating fn step() }\nstruct S: P { let n: Int }",
+])
+fn aStubOfARequirementCompiles(_ written: String) {
+    expect(withFixes(written).errors == [])
+}
+
+// #2629: a missing case of a type is written as the pattern that covers it.
+@test
+fn aMissingCaseOfATypeCompiles() {
+    let plain = "fn f(_ v: Int | String) -> Int {\n    match v {\n        case is Int => { return 1 }\n    }\n}"
+    let nested = "fn g(_ v: (Int | String)?) -> Int {\n    return match v {\n        case .Some(is Int) => 1\n        case .None => 2\n    }\n}"
+    for text in [plain, nested] {
+        let result = withFixes(text)
+        expect(result.text.contains("is String"))
+        expect(result.errors == [])
+    }
+}
+
+// #2770: a type is shown as it is written, so what is shown is read again as
+// the same type.
+@test(arguments: ["(() -> Int) | String", "() -> Int | String", "(Int | String)&", "((Int) -> Int)&", "(any Error)&", "(Int | String)?", "((Int) -> Int)?"])
+fn aTypeIsShownAsItIsWritten(_ type: String) {
+    let errors = withFixes("fn f(_ x: \(type)) -> (Bool, Bool) => x").errors
+    expect(errors.first?.contains("but found '\(type)'") ?? false, "\(errors)")
+}
+
+// #2435: S3236's edit in each form of call it is offered for.
+@test(arguments: [
+    (call: "run { print(n) }", fixed: "run(body: [n = n] { print(n) })"),
+    (call: "run() { print(n) }", fixed: "run(body: [n = n] { print(n) })"),
+    (call: "runs(2) { print(n) }", fixed: "runs(2, body: [n = n] { print(n) })"),
+    (call: "runs(2,) { print(n) }", fixed: "runs(2, body: [n = n] { print(n) })"),
+    (call: "run(body: { print(n) })", fixed: "run(body: [n = n] { print(n) })"),
+])
+fn aCaptureListIsWrittenWhereItParses(call: String, fixed: String) {
+    let start = "fn run(body: @Sendable @escaping () -> Void) { _ = Task.spawn { body() } }\nfn runs(_ x: Int, body: @Sendable @escaping () -> Void) { _ = Task.spawn { body() } }\nfn go() { var n = 1\n n += 1\n "
+    let result = withFixes(start + call + " }")
+    expect(result.text == start + fixed + " }")
+    expect(result.errors == [])
+}
+
+@test(arguments: [
+    "two { print(1) } b: { print(m) }",
+    "two({ print(1) }, b: { m += 1 })",
+    "two { m += 1 } b: { print(1) }",
+])
+fn noCaptureListIsWrittenWhereItWouldNotCompile(_ call: String) {
+    let text = "fn two(_ a: @Sendable @escaping () -> Void, b: @Sendable @escaping () -> Void) { _ = Task.spawn { a()\n b() } }\nfn go() { var m = 1\n m += 1\n \(call) }"
+    let result = withFixes(text)
+    expect(result.text == text)
+    expect(result.errors.count == 1)
+}

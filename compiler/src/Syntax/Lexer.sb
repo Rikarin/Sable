@@ -90,6 +90,12 @@ public final class Lexer {
 
     var conditionals: BranchState[] = []
 
+    /// Where the '#if' of each open conditional is.
+    var openedAt: TextSpan[] = []
+
+    /// Where the argument of the directive being read starts.
+    var directiveArgument: Int = 0
+
     /// Whether a directive was seen.
     public var sawDirective: Bool = false
 
@@ -186,14 +192,12 @@ public final class Lexer {
         triviaKeys = []
     }
 
-    /// Reports conditionals left open at the end of the file.
+    /// Reports each conditional left open at the end of the file, at its
+    /// '#if'.
     public fn reportUnterminatedConditionals() {
-        if conditionals.isEmpty {
-            return
+        for span in openedAt {
+            report(.ERR_UnterminatedConditional, span, "this '#if' is never closed with '#endif'")
         }
-
-        let last = length == 0 ? 0 : startOfScalar(before: length)
-        report(.ERR_UnterminatedConditional, TextSpan(from: last, to: length), "\(conditionals.count) conditional-compilation directive(s) were never closed with '#endif'")
     }
 
     // ---- Reading ----------------------------------------------------------
@@ -231,16 +235,6 @@ public final class Lexer {
     /// The scalar starting at the offset.
     fn scalarAt(_ index: Int) -> Char {
         return Lexer.scalar(text, index)
-    }
-
-    /// Where the scalar that ends at the offset starts.
-    fn startOfScalar(before index: Int) -> Int {
-        var i = index - 1
-        while i > 0 && (bytes[i] & 0xC0) == 0x80 {
-            i -= 1
-        }
-
-        return i
     }
 
     fn report(_ code: ErrorCode, _ span: TextSpan, _ message: String) {
@@ -1880,8 +1874,13 @@ public final class Lexer {
 
         let name = textBetween(nameStart, position)
         let argumentStart = position
+        directiveArgument = position
         while !atEnd && current != 0x0A && current != 0x0D {
             position += 1
+        }
+
+        while directiveArgument < position && scalarAt(directiveArgument).isWhitespace {
+            directiveArgument += scalarAt(directiveArgument).utf8Length
         }
 
         let argument = Lexer.trimmed(textBetween(argumentStart, position))
@@ -1892,6 +1891,7 @@ public final class Lexer {
 
     fn applyDirective(_ name: String, _ argument: String, _ span: TextSpan) {
         if name == "if" {
+            openedAt.append(TextSpan(start: span.start, length: 3))
             conditionals.append(.Skipping)
             if isEnclosingActive {
                 conditionals[conditionals.count - 1] = evaluateCondition(argument, span) ? .Taking : .Skipping
@@ -1906,6 +1906,10 @@ public final class Lexer {
             let state = conditionals[conditionals.count - 1]
             if state == .Taking || state == .Done {
                 conditionals[conditionals.count - 1] = .Done
+                // The condition is not asked, but the names in it are looked at.
+                if isEnclosingActive && options.takenBranches == none {
+                    reportUnknownTargets(DirectiveCondition.evaluate(argument, options).unknown)
+                }
             } else {
                 conditionals[conditionals.count - 1] = isEnclosingActive && evaluateCondition(argument, span) ? .Taking : .Skipping
             }
@@ -1922,6 +1926,7 @@ public final class Lexer {
             }
 
             conditionals.removeLast()
+            openedAt.removeLast()
         } else if name == "error" {
             if isActive {
                 report(.ERR_UserError, span, Lexer.directiveMessage(argument))
@@ -1949,12 +1954,22 @@ public final class Lexer {
             return taken.contains(span.start)
         }
 
-        let (value, problem) = DirectiveCondition.evaluate(condition, options)
+        let (value, problem, unknown) = DirectiveCondition.evaluate(condition, options)
         if let problem = problem {
             report(.ERR_BadDirectiveCondition, span, problem)
+        } else {
+            reportUnknownTargets(unknown)
         }
 
         return value
+    }
+
+    /// Warns of each 'os(…)' and 'arch(…)' of a condition that is of no
+    /// target there is: false for every one.
+    fn reportUnknownTargets(_ unknown: UnknownTarget[]) {
+        for each in unknown {
+            warning(.WRN_UnknownTargetName, TextSpan(start: directiveArgument + each.offset, length: each.name.utf8Count), each.message)
+        }
     }
 
     /// The message of '#error' or '#warning', out of its '("…")'.

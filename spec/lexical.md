@@ -357,7 +357,10 @@ directive, reported as unknown if it is not one of the directives above. `#avail
 use identifiers, `true`, `false`, `os(...)`, `arch(...)`, `feature(...)`, `!`,
 `&&`, `||` and parentheses, and nothing else: it is evaluated before any
 semantic analysis exists. A malformed condition disables its region and reports
-a diagnostic rather than derailing the parse.
+a diagnostic rather than derailing the parse. A name in `os(...)` or `arch(...)`
+that no target has is a warning (S0032), and false.
+The systems are `macos`, `ios`, `linux`, `android`, `windows`, `wasi` and
+`browser`, the architectures `arm64`, `x86_64` and `wasm32`.
 
 Which symbols are defined is part of the parse configuration, so two parses of
 one file can produce different trees. Both round-trip.

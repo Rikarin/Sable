@@ -1,6 +1,7 @@
 module Compiler.Syntax
 
 import Sable.Collections
+import Sable.Text
 
 // src/Sable.Syntax/ParseOptions.cs and DirectiveCondition.cs: what a parse
 // is for, and the condition after '#if' and '#elseif'.
@@ -29,6 +30,12 @@ public struct ParseOptions {
     /// The branches read, by where their directives start, instead of those
     /// whose conditions hold: how the formatter reads each branch of a file.
     var takenBranches: Set<Int>? = none
+
+    /// Every name 'os(…)' may be true of.
+    public static let systems: String[] = ["macos", "ios", "linux", "android", "windows", "wasi", "browser"]
+
+    /// Every name 'arch(…)' may be true of.
+    public static let architectures: String[] = ["arm64", "x86_64", "wasm32"]
 
     public init(targetOs: String, targetArch: String, symbols: Set<String> = Set<String>(), features: Set<String> = Set<String>(), minimumOs: OsVersion? = none) {
         self.targetOs = targetOs
@@ -91,6 +98,55 @@ public struct ParseOptions {
     public fn takes(_ condition: String) -> Bool => DirectiveCondition.evaluate(condition, self).0
 }
 
+/// A name in 'os(…)' or 'arch(…)' that is no target's, at its offset in the
+/// condition.
+struct UnknownTarget {
+    let name: String
+    let offset: Int
+    let isSystem: Bool
+
+    /// What it is taken for elsewhere, by the names other compilers have.
+    static let others: Dictionary<String, String> = [
+        "x64": "x86_64", "amd64": "x86_64", "x86": "x86_64", "aarch64": "arm64", "arm": "arm64", "wasm": "wasm32",
+        "darwin": "macos", "osx": "macos", "mac": "macos", "win32": "windows", "win": "windows", "win64": "windows", "iphoneos": "ios",
+    ]
+
+    var message: String {
+        get {
+            let known = isSystem ? ParseOptions.systems : ParseOptions.architectures
+            let lowered = name.lowercased()
+            var meant = UnknownTarget.others[lowered].flatMap({ known.contains($0) ? $0 : none })
+            if meant == none {
+                meant = known.first(where: { UnknownTarget.isNear(lowered, $0) })
+            }
+
+            let what = isSystem ? "system" : "architecture"
+            let end = meant.map({ "did you mean '\($0)'?" }) ?? "there are '\(known.joined(separator: "', '"))'"
+            return "no target's \(what) is called '\(name)', so this is false for each of them; \(end)"
+        }
+    }
+
+    /// Whether one is the other with a letter added, left out or changed, or
+    /// two neighbours swapped.
+    static fn isNear(_ one: String, _ other: String) -> Bool {
+        let a = one.utf8Bytes()
+        let b = other.utf8Bytes()
+        var start = 0
+        while start < a.count && start < b.count && a[start] == b[start] {
+            start += 1
+        }
+
+        var end = 0
+        while end < a.count - start && end < b.count - start && a[a.count - 1 - end] == b[b.count - 1 - end] {
+            end += 1
+        }
+
+        let left = a.count - start - end
+        let right = b.count - start - end
+        return left <= 1 && right <= 1 || left == 2 && right == 2 && a[start] == b[start + 1] && a[start + 1] == b[start]
+    }
+}
+
 /// Evaluates the restricted expression after '#if' and '#elseif':
 /// identifiers, 'true', 'false', 'os(…)', 'arch(…)', 'feature(…)', '!',
 /// '&&', '||' and parentheses. A malformed one is false, and says why.
@@ -101,7 +157,10 @@ struct DirectiveCondition {
     var position: Int = 0
     var failed: Bool = false
     var unterminatedComment: Bool = false
+    var unknown: UnknownTarget[] = []
 
+    /// Where the last argument read starts.
+    var argumentAt: Int = 0
     static let unterminated = "a '/*' comment in a conditional-compilation condition must end on the directive's line"
 
     init(_ text: String, _ options: ParseOptions) {
@@ -110,30 +169,30 @@ struct DirectiveCondition {
         self.options = options
     }
 
-    /// The condition's value, and the error that makes it false if it is
-    /// malformed.
-    static fn evaluate(_ text: String, _ options: ParseOptions) -> (Bool, String?) {
+    /// The condition's value, the error that makes it false if it is
+    /// malformed, and the names in it that no target has.
+    static fn evaluate(_ text: String, _ options: ParseOptions) -> (value: Bool, problem: String?, unknown: UnknownTarget[]) {
         var evaluator = DirectiveCondition(text, options)
         if evaluator.atEnd() {
-            return (false, evaluator.unterminatedComment ? DirectiveCondition.unterminated : "expected a condition after the directive")
+            return (false, evaluator.unterminatedComment ? DirectiveCondition.unterminated : "expected a condition after the directive", [])
         }
 
         let value = evaluator.parseOr()
         evaluator.skipWhitespace()
         if evaluator.unterminatedComment {
-            return (false, DirectiveCondition.unterminated)
+            return (false, DirectiveCondition.unterminated, [])
         }
 
         if !evaluator.failed && evaluator.position < evaluator.bytes.count {
             let rest = Lexer.trimmed(String(text[String.Index(utf8Offset: evaluator.position)...]))
-            return (false, "unexpected '\(rest)' in a conditional-compilation condition")
+            return (false, "unexpected '\(rest)' in a conditional-compilation condition", [])
         }
 
         if evaluator.failed {
-            return (false, "a conditional-compilation condition may only use identifiers, os(), arch(), feature(), '!', '&&', '||' and parentheses")
+            return (false, "a conditional-compilation condition may only use identifiers, os(), arch(), feature(), '!', '&&', '||' and parentheses", [])
         }
 
-        return (value, none)
+        return (value, none, evaluator.unknown)
     }
 
     mutating fn skipWhitespace() {
@@ -256,6 +315,7 @@ struct DirectiveCondition {
                     return false
                 }
 
+                note(os, in: ParseOptions.systems, isSystem: true)
                 return Lexer.equalsIgnoringCase(os, options.targetOs)
             }
             case "arch" => {
@@ -263,6 +323,7 @@ struct DirectiveCondition {
                     return false
                 }
 
+                note(arch, in: ParseOptions.architectures, isSystem: false)
                 return Lexer.equalsIgnoringCase(arch, options.targetArch)
             }
             case "feature" => {
@@ -273,6 +334,13 @@ struct DirectiveCondition {
                 return options.features.contains(feature)
             }
             default => options.isDefined(name)
+        }
+    }
+
+    /// Remembers the argument just read where it is no target's name.
+    mutating fn note(_ name: String, in known: String[], isSystem: Bool) {
+        if !known.contains(where: { Lexer.equalsIgnoringCase(name, $0) }) {
+            unknown.append(UnknownTarget(name: name, offset: argumentAt, isSystem: isSystem))
         }
     }
 
@@ -297,6 +365,8 @@ struct DirectiveCondition {
             return none
         }
 
+        skipWhitespace()
+        argumentAt = position
         let argument = readIdentifier()
         if argument.isEmpty || !matches(")") {
             failed = true

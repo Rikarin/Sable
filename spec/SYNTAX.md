@@ -2871,9 +2871,10 @@ withLock(mutex) {
     counter += 1
 }
 
-// What a closure throws is what its body throws, unless it says: 'throws(E)'
-// as a function's, or bare 'throws' for 'throws(any Error)'. Never
-// 'rethrows': a closure's type says what it throws.
+// A closure throws where it says so, 'throws(E)' as a function's or bare
+// 'throws' for 'throws(any Error)', or where a function that throws is wanted
+// of it: it is not inferred from the body, and elsewhere a 'try' in one is
+// S3033. Never 'rethrows': a closure's type says what it throws.
 let parse = { (s: String) throws(ParseError) -> Int in try Int.parse(s) }
 let check = (s: String) throws(ParseError) => try validate(s)
 

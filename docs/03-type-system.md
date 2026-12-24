@@ -788,7 +788,9 @@ overload by it.
 ## 3.6 Effects
 
 Three effects are tracked in the type system. All are part of a function's
-type, all are inferred for closures and explicit for declarations.
+type, and explicit for declarations. A closure is `async` or throws where it
+says so or where the function type wanted of it does; `throws` is not inferred
+from its body.
 
 | Effect | Marker | Propagation |
 |---|---|---|

@@ -716,9 +716,8 @@ enum {
 };
 
 // Given to the library as it is, an array of its eighteen integers
-// (Sable.IO's FileMetadata reads it; one of the first ten alone is an older
-// runtime's). A time is seconds since 1970, UTC, and the nanoseconds into
-// that second.
+// (Sable.IO's FileMetadata reads it). A time is seconds since 1970, UTC, and
+// the nanoseconds into that second.
 typedef struct FileMetadata {
     int64_t size;
     int64_t kind;

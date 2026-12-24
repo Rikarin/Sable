@@ -1759,6 +1759,12 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
     } else if (option != NET_OPTION_IPV6_ONLY && socket_option_name(handle, option, &level, &name)) {
         // An IPv4 interface's index is given in network order.
         done = socket_set(handle, level, name, option == NET_OPTION_MULTICAST_INTERFACE && level == IPPROTO_IP ? (int)htonl((u_long)value) : (int)value);
+        // Of a dual-stack socket's IPv4 datagrams too; an IPv6-only one may
+        // refuse it.
+        int four = option == NET_OPTION_HOPS ? IP_TTL : option == NET_OPTION_MULTICAST_HOPS ? IP_MULTICAST_TTL : option == NET_OPTION_MULTICAST_LOOP ? IP_MULTICAST_LOOP : 0;
+        if (done && four != 0 && level == IPPROTO_IPV6) {
+            (void)socket_set(handle, IPPROTO_IP, four, (int)value);
+        }
     } else {
         WSASetLastError(WSAENOPROTOOPT);
     }

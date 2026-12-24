@@ -2909,7 +2909,13 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
         }
 
         case NET_OPTION_HOPS:
+            // A dual-stack socket's IPv4 datagrams take IPv4's option on
+            // Linux; an IPv6-only one may refuse it. So with the multicast
+            // ones below.
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, number) : socket_set(fd, IPPROTO_IP, IP_TTL, number);
+            if (six && done) {
+                (void)socket_set(fd, IPPROTO_IP, IP_TTL, number);
+            }
             break;
         case NET_OPTION_BROADCAST: done = socket_set(fd, SOL_SOCKET, SO_BROADCAST, number); break;
         case NET_OPTION_DONT_FRAGMENT:
@@ -2958,6 +2964,9 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
             unsigned char loop = number != 0;
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, number != 0)
                        : setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop) == 0;
+            if (six && done) {
+                (void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+            }
             break;
         }
 
@@ -2965,6 +2974,9 @@ static bool socket_set_option(PlatformSocket socket, int option, int64_t value) 
             unsigned char hops = (unsigned char)number;
             done = six ? socket_set(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, number)
                        : setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &hops, sizeof hops) == 0;
+            if (six && done) {
+                (void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &hops, sizeof hops);
+            }
             break;
         }
 

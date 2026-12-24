@@ -1,0 +1,406 @@
+module Compiler.Symbols
+
+// Whether making a global's initial value, as the program runs, does nothing
+// else: the globals of a package that wait to be reached (SilGen.startShows,
+// docs/05 §5.4, #1429, #1764).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What of the program the walk asks for: bodies are bound by lowering, on
+/// demand, and may be in files the compilation has only the interface of.
+public protocol RunBodies {
+    /// What running the function runs: its body, and for an initialiser the
+    /// initial values of its type's fields; none where it has no body to
+    /// read (C's, a requirement).
+    fn bodies(of function: FunctionSymbol) -> BoundNode[]?
+
+    /// The initial values of a type's stored instance fields.
+    fn initialValues(of type: NamedTypeSymbol) -> BoundNode[]
+
+    /// A computed, lazy or observed property's getter and setter.
+    fn accessors(of field: FieldSymbol) -> FunctionSymbol[]
+
+    /// The methods of the program's that may run in place of a class's.
+    fn overriding(_ function: FunctionSymbol) -> FunctionSymbol[]
+}
+
+/// A walk of an initial value and of all the code it runs, the program's
+/// functions it calls among it, that stops at the first thing another part
+/// of the program, or whoever runs it, could tell: input or output, 'unsafe'
+/// code, C, a wait, a global that changes, an object others have too. When a
+/// value made without any of them is made cannot be told, nor that it never
+/// is; but for a trap, which then waits as the value does.
+///
+/// A global 'let' is read only where nothing it holds can change
+/// ('isUnchanging'), so every object the code reaches that can change is one
+/// it made itself: it may change those as it likes. What it cannot follow it
+/// takes to do more: a call of a protocol's requirement, a loop over a
+/// sequence that Sable.Core does not declare.
+public final class ValueMaking {
+    let program: any RunBodies
+    var pending: BoundNode[] = []
+    var followed: Set<FunctionSymbol> = Set()
+    var made: Set<NamedTypeSymbol> = Set()
+
+    init(_ program: any RunBodies) {
+        self.program = program
+    }
+
+    /// Whether making the value does nothing but make it.
+    public static fn isAll(_ value: BoundExpression, _ program: any RunBodies) -> Bool {
+        let walk = ValueMaking(program)
+        walk.pending.append(value)
+        while let node = walk.pending.popLast() {
+            if !walk.visit(node) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether the node itself does nothing more; what it holds and runs is
+    /// left in 'pending'.
+    fn visit(_ node: BoundNode) -> Bool {
+        if node is BoundError || node is BoundErrorStatement || node is BoundErrorPattern || node is BoundYield {
+            return false
+        }
+
+        // Its closure is read, not run: what is captured is worked out here.
+        if let read = node as? BoundFromExpression {
+            for part in read.captured {
+                pending.append(part)
+            }
+
+            return true
+        }
+
+        if let scoped = node as? BoundScopedBlock, scoped.scopeKind != .Comptime {
+            return false
+        }
+
+        if let call = node as? BoundCall {
+            if !calls(call.function, through: call.receiver) || !handles(call.type, call.receiver, call.arguments, call.function) {
+                return false
+            }
+        } else if let reference = node as? BoundFunctionReference {
+            if !calls(reference.function, through: reference.receiver) {
+                return false
+            }
+        } else if let binary = node as? BoundBinaryOperator {
+            if let method = binary.method, !calls(method, through: none) {
+                return false
+            }
+
+            if binary.method.map({ CompileTimeRules.inCore($0) }) ?? true, !asks(binary.left.type, 0) {
+                return false
+            }
+        } else if let unary = node as? BoundUnaryOperator {
+            if unary.operatorKind == .Await {
+                return false
+            }
+
+            if let method = unary.method, !calls(method, through: none) {
+                return false
+            }
+        } else if let index = node as? BoundIndexAccess {
+            if let function = index.subscriptFunction, !CompileTimeRules.inCore(function) || !handles(index.type, index.receiver, index.indices, function) {
+                return false
+            }
+        } else if let record = node as? BoundRecordExpression {
+            if let type = (record.type as? NamedTypeSymbol)?.originalDefinition, !makes(type) {
+                return false
+            }
+        } else if let access = node as? BoundFieldAccess {
+            if !reads(access) {
+                return false
+            }
+        } else if let loop = node as? BoundForEach {
+            // The iterator's functions are not nodes of the tree.
+            if let sequence = loop.sequence.type as? NamedTypeSymbol, !CompileTimeRules.inCore(sequence.originalDefinition) {
+                return false
+            }
+
+            if loop.sequence.type is ExistentialTypeSymbol || loop.sequence.type is TypeParameterSymbol || loop.sequence.type is OpaqueTypeSymbol {
+                return false
+            }
+        } else if node is BoundInterpolatedString || node is BoundInterpolationHole || node is BoundHoleText {
+            // A value of the program's is written out by code of its own.
+            for child in node.children {
+                if let shown = child as? BoundExpression, !isOfCore(shown.type) {
+                    return false
+                }
+            }
+        }
+
+        for child in node.children {
+            pending.append(child)
+        }
+
+        return true
+    }
+
+    /// Whether running the function does nothing more, as far as itself
+    /// says; what it runs is followed.
+    fn calls(_ function: FunctionSymbol, through receiver: BoundExpression?) -> Bool {
+        if function.isAsync || function.isGenerator || function.foreignName != none {
+            return false
+        }
+
+        let isInitializer = function.functionKind == .Initializer
+        if isInitializer, let type = function.containingSymbol as? NamedTypeSymbol, !makes(type.originalDefinition) {
+            return false
+        }
+
+        // Which function a requirement is, is known only as the code runs,
+        // but that one of Sable.Core's of a value of its own types is its own.
+        if let owner = function.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol, !function.hasBody {
+            guard let of = receiver, CompileTimeRules.inCore(owner) else {
+                return false
+            }
+
+            return isOfCore(of.type)
+        }
+
+        if CompileTimeRules.inCore(function) {
+            return CompileTimeRules.effectOf(function) == none
+        }
+
+        // Held to what code run in the compiler may do where it is declared.
+        if function.isConst && !isInitializer {
+            return true
+        }
+
+        if !follow(function) {
+            return false
+        }
+
+        if !isInitializer && !(receiver is BoundSuperAccess) {
+            for other in program.overriding(function) {
+                if !follow(other) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    fn follow(_ function: FunctionSymbol) -> Bool {
+        if !followed.insert(function) {
+            return true
+        }
+
+        guard let bodies = program.bodies(of: function) else {
+            return false
+        }
+
+        pending.append(contentsOf: bodies)
+        return true
+    }
+
+    /// Whether a value of the type made does nothing more as it goes: its
+    /// deinit, and its superclasses', is followed, as are the initial values
+    /// of its fields and a superclass's initialiser nobody writes a call of.
+    fn makes(_ type: NamedTypeSymbol) -> Bool {
+        if CompileTimeRules.inCore(type) {
+            return CompileTimeRules.effectOf(type) == none
+        }
+
+        if !made.insert(type) {
+            return true
+        }
+
+        if type.typeKind == .Actor || type.typeKind == .Protocol {
+            return false
+        }
+
+        pending.append(contentsOf: program.initialValues(of: type))
+        for member in type.members {
+            if let function = member as? FunctionSymbol, function.functionKind == .Deinitializer, !follow(function) {
+                return false
+            }
+        }
+
+        for base in type.baseTypes {
+            guard let superclass = (base as? NamedTypeSymbol)?.originalDefinition, superclass.typeKind == .Class else {
+                continue
+            }
+
+            if !makes(superclass) {
+                return false
+            }
+
+            for member in superclass.members(named: "init") {
+                if let function = member as? FunctionSymbol, function.parameters.isEmpty, !CompileTimeRules.inCore(function), !follow(function) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a function of Sable.Core's, given values of the program's
+    /// types, runs no code of theirs: it may hash, compare or write them out.
+    /// Those the compiler derived are followed as any other.
+    fn handles(_ result: TypeSymbol, _ receiver: BoundExpression?, _ arguments: BoundExpression[], _ function: FunctionSymbol) -> Bool {
+        if !CompileTimeRules.inCore(function) {
+            return true
+        }
+
+        var types = [result]
+        if let of = receiver {
+            types.append(of.type)
+        }
+
+        for argument in arguments {
+            types.append(argument.type)
+        }
+
+        return types.allSatisfy({ asks($0, 0) })
+    }
+
+    /// What Sable.Core's functions call of a type's by its conformances.
+    static let asked: Set<String> = Set(["==", "<", "<=", ">", ">=", "hash", "compare", "description", "debugDescription", "write", "makeIterator", "next"])
+
+    fn asks(_ type: TypeSymbol, _ depth: Int) -> Bool {
+        if depth > 8 {
+            return false
+        }
+
+        // What a closure takes and gives is its own body's to use.
+        if type is FunctionTypeSymbol {
+            return true
+        }
+
+        if let named = type as? NamedTypeSymbol, !CompileTimeRules.inCore(named.originalDefinition) {
+            for member in named.originalDefinition.members {
+                if !ValueMaking.asked.contains(member.name) {
+                    continue
+                }
+
+                if let function = member as? FunctionSymbol, !calls(function, through: none) {
+                    return false
+                }
+
+                if let field = member as? FieldSymbol, field.isComputed, !field.isStatic, !runsAccessors(field) {
+                    return false
+                }
+            }
+        }
+
+        return type.componentTypes.allSatisfy({ asks($0, depth + 1) })
+    }
+
+    fn reads(_ access: BoundFieldAccess) -> Bool {
+        let field = access.field
+        if field.isConst || field.builtin != none || CompileTimeRules.isConstant(field) {
+            return true
+        }
+
+        if field.isComputed || field.isLazy || !program.accessors(of: field).isEmpty {
+            if CompileTimeRules.inCore(field) {
+                return CompileTimeRules.effectOf(field) == none
+            }
+
+            return runsAccessors(field)
+        }
+
+        // An object that may be gone, by when it is asked for.
+        if field.referenceKind != .Strong {
+            return false
+        }
+
+        if !field.isStatic && !(field.containingSymbol is ModuleSymbol) {
+            return true
+        }
+
+        var seen = Set<NamedTypeSymbol>()
+        return !field.isMutable && ValueMaking.isUnchanging(field.type, &seen)
+    }
+
+    fn runsAccessors(_ field: FieldSymbol) -> Bool {
+        if field.isAsyncGetter {
+            return false
+        }
+
+        if let owner = field.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+            return false
+        }
+
+        let accessors = program.accessors(of: field)
+        return !accessors.isEmpty && accessors.allSatisfy({ accessor in
+            follow(accessor) && program.overriding(accessor).allSatisfy({ follow($0) })
+        })
+    }
+
+    fn isOfCore(_ type: TypeSymbol) -> Bool {
+        if let named = type as? NamedTypeSymbol, !CompileTimeRules.inCore(named.originalDefinition) {
+            return false
+        }
+
+        if type is ExistentialTypeSymbol || type is TypeParameterSymbol || type is OpaqueTypeSymbol || type is DependentMemberTypeSymbol {
+            return false
+        }
+
+        return type.componentTypes.allSatisfy({ isOfCore($0) })
+    }
+
+    /// Whether nothing a value of the type holds can change while something
+    /// else has it too: no object with a 'var', no closure, and nothing
+    /// whose type does not say what it is.
+    static fn isUnchanging(_ type: TypeSymbol, _ seen: inout Set<NamedTypeSymbol>) -> Bool {
+        guard let named = type as? NamedTypeSymbol else {
+            let known = type is ArrayTypeSymbol || type is OptionalTypeSymbol || type is TupleTypeSymbol || type is ValueTypeArgumentSymbol
+            return known && type.componentTypes.allSatisfy({ ValueMaking.isUnchanging($0, &seen) })
+        }
+
+        if !named.typeArguments.allSatisfy({ ValueMaking.isUnchanging($0, &seen) }) {
+            return false
+        }
+
+        let definition = named.originalDefinition
+        if !seen.insert(definition) {
+            return true
+        }
+
+        let isObject = definition.typeKind == .Class
+        if definition.typeKind == .Actor || definition.typeKind == .Protocol || definition.isNoncopyable || isObject && !definition.isFinal {
+            return false
+        }
+
+        // Sable.Core's structs are values, over storage of their own.
+        if CompileTimeRules.inCore(definition) {
+            return !isObject
+        }
+
+        for base in definition.baseTypes {
+            if (base as? NamedTypeSymbol)?.typeKind == .Class {
+                return false
+            }
+        }
+
+        for member in definition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
+                if isObject && field.isMutable || field.isLazy || field.referenceKind != .Strong {
+                    return false
+                }
+
+                if !(field.type is TypeParameterSymbol) && !ValueMaking.isUnchanging(field.type, &seen) {
+                    return false
+                }
+            } else if let unionCase = member as? UnionCaseSymbol {
+                for part in unionCase.payload {
+                    if !(part.type is TypeParameterSymbol) && !ValueMaking.isUnchanging(part.type, &seen) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+}

@@ -75,19 +75,6 @@ public struct CompileTimeRules {
         }
     }
 
-    /// Whether making a value as the program runs does nothing else, so
-    /// that when it is made, or that it never is, cannot be told: it does
-    /// what code run in the compiler may (literals, 'const' functions,
-    /// Sable.Core's functions without effects), or reads a global that does
-    /// not change, and makes no object of the program's, whose deinit may do
-    /// anything.
-    public static fn onlyMakesAValue(_ value: BoundExpression) -> Bool {
-        var walker = CompileTimeWalker("", none)
-        walker.atRunTime = true
-        walker.visit(value)
-        return walker.diagnostics.isEmpty
-    }
-
     /// Whether the compiler can work out the value: it does only what code
     /// run in the compiler may, and names no local, parameter or 'self',
     /// which have their values as the program runs.
@@ -222,9 +209,6 @@ struct CompileTimeWalker {
     let what: String
     let block: TextSpan?
 
-    /// Whether what is walked runs with the program and is asked whether it
-    /// has an effect (CompileTimeRules.onlyMakesAValue).
-    var atRunTime = false
     var diagnostics: SableDiagnostic[] = []
     var reported: Int[] = []
 
@@ -256,9 +240,7 @@ struct CompileTimeWalker {
     }
 
     mutating fn visit(_ node: BoundNode) {
-        if atRunTime && CompileTimeWalker.mayDoMore(node) {
-            report(node.syntax, "more than a value is made")
-        } else if !atRunTime, let used = CompileTimeWalker.usedBy(node), let why = CompileTimeRules.variesOf(used) {
+        if let used = CompileTimeWalker.usedBy(node), let why = CompileTimeRules.variesOf(used) {
             let name = (used as? FunctionSymbol)?.functionKind == .Initializer ? used.containingSymbol?.name ?? used.name : used.name
             report(node.syntax, "\(what) runs at compile time, so it cannot use '\(name)', \(why)")
         } else if let call = node as? BoundCall, !CompileTimeRules.mayCall(call.function) {
@@ -280,7 +262,7 @@ struct CompileTimeWalker {
         } else if let unsafeBlock = node as? BoundScopedBlock, unsafeBlock.scopeKind == .Unsafe {
             report(unsafeBlock.syntax, "\(what) runs at compile time, so it cannot use 'unsafe'")
             return
-        } else if let access = node as? BoundFieldAccess, CompileTimeWalker.setAtRunTime(access.field), !atRunTime || access.field.isMutable || access.field.isComputed {
+        } else if let access = node as? BoundFieldAccess, CompileTimeWalker.setAtRunTime(access.field) {
             // A global set at run time: 'static let', a module-level 'var'.
             report(access.syntax, "\(what) runs at compile time, so it can read only constants; '\(access.field.name)' is set when the program runs")
         } else if let access = node as? BoundFieldAccess, access.field.isComputed, !access.field.isConst, access.field.builtin == none, !(CompileTimeRules.inCore(access.field) && CompileTimeRules.effectOf(access.field) == none) {
@@ -327,51 +309,6 @@ struct CompileTimeWalker {
         }
 
         return none
-    }
-
-    /// Of what the rules of code run in the compiler let by, or see only as
-    /// it runs, what may have an effect in a program: an object of the
-    /// program's made, a struct made whose fields have initial values of
-    /// their own (code not walked here), a call of a closure that is not
-    /// written there, and a value of the program's written out.
-    static fn mayDoMore(_ node: BoundNode) -> Bool {
-        if let call = node as? BoundCall {
-            return call.function.functionKind == .Initializer && CompileTimeWalker.makesMore(call.function.containingSymbol)
-        }
-
-        if let record = node as? BoundRecordExpression {
-            return CompileTimeWalker.makesMore((record.type as? NamedTypeSymbol)?.originalDefinition)
-        }
-
-        if let call = node as? BoundIndirectCall {
-            return !(call.children.first is BoundClosure)
-        }
-
-        if node is BoundInterpolatedString || node is BoundInterpolationHole {
-            return node.children.contains(where: { child in
-                guard let shown = (child as? BoundExpression)?.type as? NamedTypeSymbol else {
-                    return false
-                }
-
-                return !CompileTimeRules.inCore(shown.originalDefinition)
-            })
-        }
-
-        return false
-    }
-
-    static fn makesMore(_ made: Symbol?) -> Bool {
-        guard let type = made as? NamedTypeSymbol, !CompileTimeRules.inCore(type) else {
-            return false
-        }
-
-        return type.typeKind == .Class || type.typeKind == .Actor || type.members.contains(where: { member in
-            guard let field = member as? FieldSymbol else {
-                return false
-            }
-
-            return field.hasInitializer && !field.isStatic
-        })
     }
 
     static fn setAtRunTime(_ field: FieldSymbol) -> Bool {

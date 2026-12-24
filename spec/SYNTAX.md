@@ -195,8 +195,12 @@ for C has no `main`: its constructor gives them their values as it is loaded,
 a static library's as the program that links it starts, a shared one's as it
 is loaded, before C first calls into it, in the same order, the library's own
 package last (#1149). Reading one
-costs nothing but the read, but for a dependency's compiled apart, which
-checks first that it was set up. Two that need each other have
+costs nothing but the read, but for a dependency's compiled apart and one with
+an `#embed` in its initial value, which check first that it was set up. Of
+these, one whose making nothing in the program could tell, as it neither
+reads, writes, waits, uses `unsafe` nor changes what others see, is made as it
+is first reached, and is not in a program that does not reach it (#1764).
+Two that need each other have
 no order, which is an error (S3411). A call through a protocol, of a method
 subclasses override or of a closure counts for what it is known to reach: by
 the type of the value, or of what a global `let` holds. Where it is not known,

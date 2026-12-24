@@ -472,6 +472,22 @@ extension SilGen {
         }
 
         var bodies: BoundNode[] = []
+        if let found = bodyRun(by: function) {
+            bodies.append(found)
+        }
+
+        if function.functionKind == .Initializer, let owner = SilGen.owner(function) {
+            bodies.append(contentsOf: initialValuesRun(owner))
+        }
+
+        let references = referencesOf(bodies)
+        referencesForOrder[function] = references
+        return references
+    }
+
+    /// The body of a function, as it is written or as the compiler made it;
+    /// none for one without.
+    fn bodyRun(by function: FunctionSymbol) -> BoundNode? {
         var syntax: SyntaxNode? = none
         var model: SemanticModel? = none
         if let declaration = declarationsBySymbol[function] {
@@ -496,26 +512,25 @@ extension SilGen {
             body = asWritten.model.getBoundNode(asWritten.syntax)
         }
 
-        if let found = body {
-            bodies.append(found)
-        }
+        return body
+    }
 
-        if function.functionKind == .Initializer, let owner = SilGen.owner(function) {
-            for member in owner.originalDefinition.members {
-                guard let instanceField = member as? FieldSymbol, !instanceField.isStatic, !instanceField.isComputed, !instanceField.declarations.isEmpty else {
-                    continue
-                }
+    /// The initial values of a type's stored instance fields, which its
+    /// initialisers store first.
+    fn initialValuesRun(_ owner: NamedTypeSymbol) -> BoundNode[] {
+        var values: BoundNode[] = []
+        for member in owner.originalDefinition.members {
+            guard let instanceField = member as? FieldSymbol, !instanceField.isStatic, !instanceField.isComputed, !instanceField.declarations.isEmpty else {
+                continue
+            }
 
-                let fieldSyntax = instanceField.declarations[0]
-                if let fieldModel = modelOf(fieldSyntax), let initial = self.asWritten(fieldSyntax, fieldModel).model.getFieldInitializer(instanceField) {
-                    bodies.append(initial)
-                }
+            let fieldSyntax = instanceField.declarations[0]
+            if let fieldModel = modelOf(fieldSyntax), let initial = self.asWritten(fieldSyntax, fieldModel).model.getFieldInitializer(instanceField) {
+                values.append(initial)
             }
         }
 
-        let references = referencesOf(bodies)
-        referencesForOrder[function] = references
-        return references
+        return values
     }
 
     /// A declaration, and the model to read its body with, as it is written.
@@ -754,8 +769,9 @@ extension SilGen {
 
             if let access = node as? BoundFieldAccess {
                 if let declared = globalsByField[access.field] {
-                    // One set up on first use needs no place in the order.
-                    if !silModule.lazyGlobals.contains(declared.name) {
+                    // One set up on first use needs no place in the order,
+                    // but where what it reads has one.
+                    if !silModule.lazyGlobals.contains(declared.name) || embeddingGlobals.contains(access.field) {
                         found.globals.append(access.field)
                     }
                 } else if access.field.isComputed {

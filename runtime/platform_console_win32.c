@@ -4,7 +4,8 @@
 //
 // A console has characters, UTF-16: only its W functions take and give every
 // one. ReadFile and WriteFile convert to and from its code pages, which are
-// the console's, not the program's, and have few.
+// the console's, not the program's, and have few. What is written to one is
+// platform_streams_win32.c's.
 
 // ---- Input -----------------------------------------------------------------
 

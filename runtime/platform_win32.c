@@ -110,13 +110,17 @@ static char *from_wide(const wchar_t *wide) {
     return bytes;
 }
 
+#include "platform_streams_win32.c"
+
 // Standard streams pass bytes through as they are, as on POSIX: no '\n'
-// written as "\r\n", none read back. A console shows them as UTF-8.
+// written as "\r\n", none read back. A console shows them as UTF-8, whatever
+// its code page.
 static void streams_start(void) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
-    SetConsoleOutputCP(CP_UTF8);
+    console_look(1);
+    console_look(2);
 }
 
 // ---- Traps -------------------------------------------------------------------
@@ -2411,6 +2415,17 @@ static int64_t file_write(PlatformFile file, const void *from, int64_t count, in
     DWORD wanted = count > 0x40000000 ? 0x40000000 : (DWORD)count;
     DWORD put = 0;
     OVERLAPPED at = { 0 };
+    for (int which = 1; which < 3 && offset < 0; which++) {
+        if (__atomic_load_n(&console_streams[which].console, __ATOMIC_RELAXED) && file == file_standard(which)) {
+            if (!console_show(which, from, wanted)) {
+                file_failed(error);
+                return -1;
+            }
+
+            return (int64_t)wanted;
+        }
+    }
+
     if (offset >= 0) {
         at.Offset = (DWORD)((uint64_t)offset & 0xFFFFFFFF);
         at.OffsetHigh = (DWORD)((uint64_t)offset >> 32);
@@ -2549,6 +2564,7 @@ static PlatformFile file_standard(int which) {
 // started from then on inherits, and Console.standardOutput writes to.
 static void stream_handle_set(int which) {
     SetStdHandle(which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(which));
+    console_look(which);
 }
 
 // The stream's C descriptor made one of the file's own handle. What it was:

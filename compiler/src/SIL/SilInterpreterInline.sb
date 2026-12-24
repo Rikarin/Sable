@@ -29,17 +29,19 @@ final class InlineView {
     }
 }
 
-/// A relative reference in a block: where it is, where it points, and how
-/// wide it is.
+/// A relative reference in a block: where it is, where it points, how wide
+/// it is, and what it points at.
 struct InlineLink {
     let at: Int
     let target: Int
     let width: Int
+    let type: StructType
 
-    init(_ at: Int, _ target: Int, _ width: Int) {
+    init(_ at: Int, _ target: Int, _ width: Int, _ type: StructType) {
         self.at = at
         self.target = target
         self.width = width
+        self.type = type
     }
 }
 
@@ -202,7 +204,7 @@ extension SilInterpreter {
             if slot.kind == InlineLayout.referenceKind {
                 let offset = SilInterpreter.referenceOffset(bytes, place, slot.width)
                 if offset != 0 {
-                    links.append(InlineLink(place, place + offset, slot.width))
+                    links.append(InlineLink(place, place + offset, slot.width, slot.layout!))
                 }
             } else if slot.kind == InlineLayout.structKind {
                 SilInterpreter.collect(.of(slot.layout!), bytes, place, &links)
@@ -229,9 +231,9 @@ extension SilInterpreter {
 
     /// As the runtime's splice: bytes replaced, what follows moved, every
     /// relative reference kept pointing where it did.
-    fn splice(_ slot: StorageReference, _ root: InlineLayout, _ at: Int, _ removed: Int, _ inserted: U8[], _ depth: Int) throws(SilTrap) {
+    fn splice(_ slot: StorageReference, _ root: InlineLayout, _ at: Int, _ removed: Int, _ inserted: U8[], _ depth: Int, inPlace: Bool) throws(SilTrap) {
         var links = try self.links(slot, root, depth)
-        try splice(slot, root, at, removed, inserted, depth, &links)
+        try splice(slot, root, at, removed, inserted, depth, &links, inPlace: inPlace)
     }
 
     /// Every relative reference in the block, read while its bytes are a
@@ -245,8 +247,10 @@ extension SilInterpreter {
     }
 
     /// A splice with the links read before it, which it moves with the
-    /// bytes, for the next.
-    fn splice(_ slot: StorageReference, _ root: InlineLayout, _ at: Int, _ removed: Int, _ inserted: U8[], _ depth: Int, _ links: inout InlineLink[]) throws(SilTrap) {
+    /// bytes, for the next. With 'inPlace' the bytes are an array's, which is
+    /// changed and not replaced: a struct that starts with it stays where it
+    /// is, and so does a reference to it.
+    fn splice(_ slot: StorageReference, _ root: InlineLayout, _ at: Int, _ removed: Int, _ inserted: U8[], _ depth: Int, _ links: inout InlineLink[], inPlace: Bool) throws(SilTrap) {
         let block = try unique(slot, root.type, depth)
         var moved: InlineLink[] = []
 
@@ -258,7 +262,7 @@ extension SilInterpreter {
                 continue
             }
 
-            if link.target >= at && link.target < at + removed && removed > 0 {
+            if link.target >= at + (inPlace ? 1 : 0) && link.target < at + removed && removed > 0 {
                 throw SilTrap("a relative reference's target was replaced")
             }
 
@@ -270,7 +274,7 @@ extension SilInterpreter {
             }
 
             SilInterpreter.writeUnsigned(&block.bytes, from, link.width, offset)
-            moved.append(InlineLink(from, to, link.width))
+            moved.append(InlineLink(from, to, link.width, link.type))
         }
 
         links = moved
@@ -306,6 +310,24 @@ extension SilInterpreter {
         bytes.reserveCapacity(end - view.offset)
         for i in view.offset..<end {
             bytes.append(view.block.bytes[i])
+        }
+
+        return bytes
+    }
+
+    /// The bytes of a value copied to another place, as the runtime's
+    /// check_links_inside has it: each relative reference in it leads to a
+    /// value within them.
+    static fn copiedBytes(_ layout: InlineLayout, _ view: InlineView) throws(SilTrap) -> U8[] {
+        let bytes = SilInterpreter.valueBytes(layout, view)
+        if layout.hasReferences {
+            var links: InlineLink[] = []
+            SilInterpreter.collect(layout, bytes, 0, &links)
+            for link in links {
+                if link.target < 0 || link.target >= bytes.count || SilInterpreter.skipValue(.of(link.type), view.block.bytes, view.offset + link.target) > view.offset + bytes.count {
+                    throw SilTrap("a relative reference leads outside the value that is copied")
+                }
+            }
         }
 
         return bytes
@@ -422,7 +444,7 @@ extension SilInterpreter {
 
             case "inline_unique" => return InlineView(try unique(operands[0]! as! StorageReference, SilInterpreter.inlineOf(builtin.operands[0].type), depth), 0)
 
-            case "inline_copy" => return newBlock(SilInterpreter.valueBytes(.of(builtin.type as! StructType), try SilInterpreter.view(operands[0])))
+            case "inline_copy" => return newBlock(try SilInterpreter.copiedBytes(.of(builtin.type as! StructType), try SilInterpreter.view(operands[0])))
 
             case "inline_load" => {
                 let view = try SilInterpreter.view(operands[0])
@@ -482,16 +504,16 @@ extension SilInterpreter {
                 if InlineLayout.scalar(builtin.operands[2].type) != none {
                     element = try SilInterpreter.scalarBytes(builtin.operands[2].type, operands[2])
                 } else {
-                    element = SilInterpreter.valueBytes(.of(slot.layout!), try SilInterpreter.view(operands[2]))
+                    element = try SilInterpreter.copiedBytes(.of(slot.layout!), try SilInterpreter.view(operands[2]))
                 }
 
                 // The element, then the count that takes it in: the links
                 // read once, before either, from bytes that are a value.
                 let end = SilInterpreter.skipSlot(slot, bytes, array.offset)
                 var links = try self.links(root, rootLayout, depth)
-                try splice(root, rootLayout, end, 0, element, depth, &links)
+                try splice(root, rootLayout, end, 0, element, depth, &links, inPlace: true)
                 let encoded = slot.kind == InlineLayout.boundedKind ? SilInterpreter.countBytes(slot.width, count + 1) : SilInterpreter.varint(count + 1)
-                try splice(root, rootLayout, array.offset, elements - array.offset, encoded, depth, &links)
+                try splice(root, rootLayout, array.offset, elements - array.offset, encoded, depth, &links, inPlace: true)
                 return none
             }
 
@@ -510,7 +532,7 @@ extension SilInterpreter {
                     count.append(b)
                 }
 
-                try splice(root, .of(SilInterpreter.inlineOf(builtin.operands[0].type)), array.offset, old, count, depth)
+                try splice(root, .of(SilInterpreter.inlineOf(builtin.operands[0].type)), array.offset, old, count, depth, inPlace: true)
                 return none
             }
 
@@ -518,9 +540,9 @@ extension SilInterpreter {
                 let root = operands[0]! as! StorageReference
                 let layout = InlineLayout.of(SilInterpreter.inlineOf(builtin.operands[1].type))
                 let place = try SilInterpreter.view(operands[1])
-                let value = SilInterpreter.valueBytes(layout, try SilInterpreter.view(operands[2]))
+                let value = try SilInterpreter.copiedBytes(layout, try SilInterpreter.view(operands[2]))
                 let old = SilInterpreter.skipValue(layout, place.block.bytes, place.offset) - place.offset
-                try splice(root, .of(SilInterpreter.inlineOf(builtin.operands[0].type)), place.offset, old, value, depth)
+                try splice(root, .of(SilInterpreter.inlineOf(builtin.operands[0].type)), place.offset, old, value, depth, inPlace: false)
                 return none
             }
 

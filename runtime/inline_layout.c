@@ -241,8 +241,11 @@ uint8_t *sable_inline_unique(SableBlock **slot) {
     return unique_block(slot, 0)->bytes;
 }
 
+static void check_links_inside(const SableInlineLayout *layout, const uint8_t *value, int64_t size);
+
 SableBlock *sable_inline_copy(const SableInlineLayout *layout, const uint8_t *p) {
     int64_t size = skip_value(layout, p) - p;
+    check_links_inside(layout, p, size);
     SableBlock *block = new_block(size, size);
     block->header.flags |= SABLE_LINKED;
     memcpy(block->bytes, p, (size_t)size);
@@ -253,6 +256,7 @@ SableBlock *sable_inline_copy(const SableInlineLayout *layout, const uint8_t *p)
 typedef struct InlineLink {
     int64_t at, target;
     int32_t width;
+    const SableInlineLayout *layout; // the target's
 } InlineLink;
 
 typedef struct InlineLinks {
@@ -281,7 +285,7 @@ static void collect_value(const SableInlineLayout *layout, const uint8_t *base, 
                     links->links = realloc(links->links, (size_t)links->capacity * sizeof(InlineLink));
                 }
 
-                links->links[links->count++] = (InlineLink){ field - base, field - base + offset, slot->width };
+                links->links[links->count++] = (InlineLink){ field - base, field - base + offset, slot->width, slot->layout };
             }
         } else if (slot->kind == INLINE_STRUCT) {
             collect_value(slot->layout, base, field, links);
@@ -298,6 +302,28 @@ static void collect_value(const SableInlineLayout *layout, const uint8_t *base, 
             q = skip_slot(slot, q);
         }
     }
+}
+
+// A value copied out of the block it is in, or into another place, takes its
+// relative references' offsets with it: each must lead to a value within the
+// bytes copied, or it would lead to whatever is as far from the copy
+// (docs/02 §2.5). One to a value around this one, which starts where this
+// one does and ends after it, leads outside too.
+static void check_links_inside(const SableInlineLayout *layout, const uint8_t *value, int64_t size) {
+    if (!layout->references) {
+        return;
+    }
+
+    InlineLinks links = { NULL, 0, 0 };
+    collect_value(layout, value, value, &links);
+    for (int64_t i = 0; i < links.count; i++) {
+        InlineLink link = links.links[i];
+        if (link.target < 0 || link.target >= size || skip_value(link.layout, value + link.target) > value + size) {
+            trap_here("a relative reference leads outside the value that is copied");
+        }
+    }
+
+    free(links.links);
 }
 
 // Every relative reference in the block, if it may hold any: read while its
@@ -343,8 +369,10 @@ static inline void copy_short(uint8_t *to, const uint8_t *from, int64_t count) {
 // several splices — an element, then the count that takes it in — reads
 // them once, from the block as it was, and never from bytes between two
 // splices, which are no value: a count not yet taking in an element walks
-// into whatever follows.
-static SableBlock *splice_links(SableBlock **slot, int64_t at, int64_t removed, const uint8_t *inserted, int64_t count, InlineLinks *links) {
+// into whatever follows. With 'in_place' the bytes are an array's, its count
+// or all of it, which is changed and not replaced: a struct that starts with
+// the array starts where it did, and a reference to it leads there still.
+static SableBlock *splice_links(SableBlock **slot, int64_t at, int64_t removed, const uint8_t *inserted, int64_t count, InlineLinks *links, bool in_place) {
     SableBlock *block = unique_block(slot, count > removed ? count - removed : 0);
     int64_t delta = count - removed;
     move_bytes(block, at + count, at + removed);
@@ -358,7 +386,7 @@ static SableBlock *splice_links(SableBlock **slot, int64_t at, int64_t removed, 
             continue; // the reference itself was replaced
         }
 
-        if (link.target >= at && link.target < at + removed && removed > 0) {
+        if (link.target >= at + (in_place ? 1 : 0) && link.target < at + removed && removed > 0) {
             trap_here("a relative reference's target was replaced");
         }
 
@@ -370,7 +398,7 @@ static SableBlock *splice_links(SableBlock **slot, int64_t at, int64_t removed, 
         }
 
         write_unsigned(block->bytes + from, link.width, (uint32_t)offset);
-        links->links[kept++] = (InlineLink){ from, to, link.width };
+        links->links[kept++] = (InlineLink){ from, to, link.width, link.layout };
     }
 
     links->count = kept;
@@ -379,9 +407,9 @@ static SableBlock *splice_links(SableBlock **slot, int64_t at, int64_t removed, 
 
 // One splice, its links read from the block as it is. (Not "splice", which
 // glibc declares for GNU sources.)
-static SableBlock *splice_block(SableBlock **slot, const SableInlineLayout *layout, int64_t at, int64_t removed, const uint8_t *inserted, int64_t count) {
+static SableBlock *splice_block(SableBlock **slot, const SableInlineLayout *layout, int64_t at, int64_t removed, const uint8_t *inserted, int64_t count, bool in_place) {
     InlineLinks links = collect_links(unique_block(slot, count > removed ? count - removed : 0), layout);
-    SableBlock *block = splice_links(slot, at, removed, inserted, count, &links);
+    SableBlock *block = splice_links(slot, at, removed, inserted, count, &links, in_place);
     if (links.links != NULL) {
         free(links.links);
     }
@@ -407,6 +435,10 @@ void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, co
         size = skip_value(s->layout, element) - element;
     }
 
+    if (s->element_kind == INLINE_STRUCT) {
+        check_links_inside(s->layout, element, size);
+    }
+
     // An element copied in from somewhere else in this block goes through a
     // copy of its own, since the splice may move or grow the block under it.
     SableBlock *block = *slot;
@@ -425,7 +457,7 @@ void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, co
     // The element first, then the count, which may take another byte: two
     // splices, with the links read once, before either.
     InlineLinks links = collect_links(unique_block(slot, size), root);
-    block = splice_links(slot, end, 0, element, size, &links);
+    block = splice_links(slot, end, 0, element, size, &links, true);
     if (copy != NULL) {
         free(copy);
     }
@@ -443,7 +475,7 @@ void sable_inline_append_at(SableBlock **slot, const SableInlineLayout *root, co
     if (new_size == old_size) {
         memcpy(block->bytes + at, encoded, (size_t)new_size);
     } else {
-        splice_links(slot, at, old_size, encoded, new_size, &links);
+        splice_links(slot, at, old_size, encoded, new_size, &links, true);
     }
 
     if (links.links != NULL) {
@@ -472,7 +504,7 @@ void sable_inline_assign_bytes(SableBlock **slot, const SableInlineLayout *root,
     }
 
     memcpy(encoded + width, bytes, (size_t)count);
-    splice_block(slot, root, at, old_size, encoded, width + count);
+    splice_block(slot, root, at, old_size, encoded, width + count, true);
     if (encoded != small) {
         free(encoded);
     }
@@ -488,6 +520,7 @@ void sable_inline_assign(SableBlock **slot, const SableInlineLayout *root, const
     int64_t at = field - (*slot)->bytes;
     int64_t old_size = skip_value(layout, field) - field;
     int64_t size = skip_value(layout, value) - value;
+    check_links_inside(layout, value, size);
     SableBlock *block = *slot;
     uint8_t *copy = NULL;
     if (value >= block->bytes && value < block->bytes + block->length) {
@@ -498,7 +531,7 @@ void sable_inline_assign(SableBlock **slot, const SableInlineLayout *root, const
 
     // A value from another block may hold references of its own.
     block->header.flags |= SABLE_LINKED;
-    splice_block(slot, root, at, old_size, value, size);
+    splice_block(slot, root, at, old_size, value, size, false);
     free(copy);
 }
 

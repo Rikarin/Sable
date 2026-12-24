@@ -652,6 +652,17 @@ Relative references are what make inline layout composable: a tree can have
 parent links without acquiring pointers, and therefore without losing
 position-independence.
 
+A reference is an offset, so it leads somewhere only within its own block. A
+value copied out of the block it is in (`let item = box.items[0]`), appended
+(`box.items.append(box.items[0])`) or assigned to a field takes its offsets
+along: a reference to a value within what is copied leads to the copy of it,
+and one that leads outside traps ("a relative reference leads outside the value
+that is copied") rather than reading whatever is as far from the copy. Clear
+such a reference first, or read the value where it is (`box.items[0].tag`). A
+change in place keeps every reference in the block leading where it did, and
+traps where the value one leads to is replaced; an array that grows, or a
+string assigned, does not replace the struct it is the first field of.
+
 ### Zero-copy serialisation
 
 ```sable

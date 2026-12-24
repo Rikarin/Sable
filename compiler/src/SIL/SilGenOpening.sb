@@ -1071,9 +1071,36 @@ extension FunctionLowering {
     /// holds it, is its argument, of a type known here only by the metadata
     /// the existential holds, conforming by its tables; the callee compiled
     /// once is called as it is for a Type opened, and a result of one of the
-    /// types erased to its existential again, by the type's boxer. The
-    /// arguments are evaluated in their order.
+    /// types erased to its existential again, by the type's boxer. All that
+    /// is given before the last that is opened is evaluated before that is,
+    /// as the call says (#2184).
     fn openedExistentialCall(_ call: BoundCall, _ opens: (parameter: TypeParameterSymbol, argument: Int)[]) -> SilValue? {
+        var last = 0
+        for each in opens where each.argument > last {
+            last = each.argument
+        }
+
+        var given = givenTo(call)
+        let first = given.count - call.arguments.count
+        for each in opens {
+            given[first + each.argument].node = SilGen.passedAsItIs(call.arguments[each.argument])
+        }
+
+        // One opened where it is, and what its place is made of.
+        let ahead = given[..<(first + last)].toArray()
+        var rest: BoundExpression[] = []
+        if given[first + last].isPlace {
+            rest = partsOf([given[first + last]])
+        } else {
+            rest.append(given[first + last].node)
+        }
+
+        var heldNodes: BoundExpression[] = []
+        let done = evaluateInOrder(partsOf(ahead), before: rest, &heldNodes)
+        return endEvaluated(heldNodes, done ? openedExistentialCallHere(call, opens) : none)
+    }
+
+    fn openedExistentialCallHere(_ call: BoundCall, _ opens: (parameter: TypeParameterSymbol, argument: Int)[]) -> SilValue? {
         var layouts: (parameter: TypeParameterSymbol, argument: Int, type: ExistentialTypeSymbol, protocols: NamedTypeSymbol[])[] = []
         for each in opens {
             let existentialType = call.substitution.lookup(each.parameter) as! ExistentialTypeSymbol
@@ -1094,7 +1121,6 @@ extension FunctionLowering {
         // Each existential, held for the call, in the order of its argument.
         var held: SilValue[] = []
         var lentArguments: SilValue[] = []
-        var temporaryParameters: ParameterSymbol[] = []
 
         // Those still held: the call ends an argument it was lent as it ends
         // any temporary of its own.
@@ -1125,10 +1151,6 @@ extension FunctionLowering {
                 openedStorage.remove(given)
             }
 
-            for temporary in temporaryParameters {
-                parameters.remove(temporary)
-            }
-
             for openedType in openedTypes {
                 genericMetadata.remove(openedType)
             }
@@ -1138,37 +1160,10 @@ extension FunctionLowering {
             }
         }
 
-        var evaluatedCount = 0
         var ordered = layouts
         ordered.sort(by: { a, b in a.argument < b.argument })
         for layout in ordered {
             let index = layout.argument
-
-            // The arguments before it are evaluated before it, as the call
-            // says, and lent to the call from here.
-            while evaluatedCount < index {
-                let at = evaluatedCount
-                evaluatedCount += 1
-                let before = call.arguments[at]
-                let declared = call.function.parameters[at]
-                let passable = (declared.modifier == .None || declared.modifier == .In) && !declared.isVariadic
-                if layouts.contains(where: { $0.argument == at }) || !passable || before is BoundLiteral || before is BoundClosure || before is BoundLocalAccess
-                    || before is BoundParameterAccess {
-                    continue
-                }
-
-                guard let value = expression(before) else {
-                    endLent()
-                    return none
-                }
-
-                lentArguments.append(hold(value))
-                let temporary = ParameterSymbol.synthetic("$before\(at)", symbol, before.type)
-                parameters[temporary] = value
-                temporaryParameters.append(temporary)
-                arguments[at] = BoundParameterAccess(before.syntax, temporary)
-            }
-
             var protocolTypes: TypeSymbol[] = []
             for protocolType in layout.protocols {
                 protocolTypes.append(protocolType)

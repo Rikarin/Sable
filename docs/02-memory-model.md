@@ -400,6 +400,31 @@ loan is an access, a read, that lasts until the call or the `for` it is lent
 to is done: `log.file.read(log.rotate())`, where `rotate` stores another file,
 traps with "overlapping accesses to the same storage".
 
+**When a place is evaluated.** What is written is evaluated from left to right,
+each part once, and an access begins after all of it:
+
+1. A call evaluates its receiver, then its arguments. A value is read then. Of
+   a place — a mutating call's receiver, an `inout` or `out` argument, a part of
+   something lent — what is evaluated then is what it is found from: the object
+   it is in, and the indices along it.
+2. Then the accesses begin. Only now is the place found: the element in the
+   array that is there, what the optional holds, a computed property's value,
+   what an `any P` holds. So `o.items[i].bump(o.grow())` changes an element of
+   the array `grow` leaves, the one `i` named before the call, and `x!` and an
+   index out of range trap here, once the arguments are evaluated.
+3. The call runs, and the accesses end.
+
+An assignment is the same: the target's objects and indices, the right side,
+then the place, which is stored to. A compound one reads the place after the
+right side as well.
+
+A place reached through `?.` is asked for its value before anything after the
+`?.` is evaluated: `o?.give(f())` and `d[k]?.append(f())` do not call `f` where
+there is none. Where there is, `f` may take it away, so the chain is asked again
+as the access begins; if nothing is there any more, nothing is called or
+stored, and the chain is `none`. An object on the way is the one found first,
+which is held.
+
 A program that breaks the rule in a build without the checks is wrong, and what
 such a build does with it is limited as follows:
 

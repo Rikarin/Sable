@@ -1,0 +1,374 @@
+module Compiler.SIL
+
+// The order a call, an assignment and a '?.' evaluate in (docs/02 §2.3,
+// "When a place is evaluated"), in one place.
+//
+// What is written is evaluated from left to right, each once. Of a place —
+// a mutating call's receiver, an 'inout' argument, an assignment's target —
+// that is what it is found from: the object it is in, and the indices along
+// it. Where it is, the address, is found when the access to it begins, once
+// everything else is evaluated: an array's buffer, what an optional holds
+// and what an existential's box holds may all be another's by then.
+//
+// Lowering reads a place, or a value, where it is used, so a part that would
+// give something else there than where it is written is evaluated ahead
+// ('evaluateInOrder') and held in 'evaluated' until it is.
+
+import Compiler.Symbols
+import Sable.Collections
+
+extension FunctionLowering {
+    /// Evaluates the parts of a call or an assignment in the order they are
+    /// written, each that would give something else, or do something, later:
+    /// one that only reads what nothing after it changes is left where it
+    /// is. 'rest' is evaluated after them all, by who asks. With 'ahead',
+    /// all but a plain read of a variable are evaluated: the access begins
+    /// before the call is given them. 'target' is the place of an assignment
+    /// whose parts they are. False when one failed.
+    fn evaluateInOrder(_ parts: BoundExpression[], before rest: BoundExpression[] = [], ahead: Bool = false, target: BoundExpression? = none, _ heldNodes: inout BoundExpression[]) -> Bool {
+        for (i, part) in parts.enumerated() {
+            // A closure runs inside the call, and is made where it is given.
+            if FunctionLowering.unconverted(part) is BoundClosure || (!ahead || FunctionLowering.leavesAlone(part)) && isSettled(part, before: FunctionLowering.joined(parts[(i + 1)...].toArray(), rest), target: target) {
+                continue
+            }
+
+            if target == none {
+                guard let type = lowerType(sub(part.type)), !SilType.isIndirect(type), !(type is AddressType) else {
+                    continue
+                }
+            }
+
+            if !evaluateOnce(part, &heldNodes) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn joined(_ first: BoundExpression[], _ second: BoundExpression[]) -> BoundExpression[] {
+        var all = first
+        all.append(contentsOf: second)
+        return all
+    }
+
+    /// Whether a part gives the same evaluated after 'later' as before it: it
+    /// only reads, and what it reads they leave as it is. 'target', the place
+    /// a compound assignment reads, is no part of what its value does.
+    fn isSettled(_ part: BoundExpression, before later: BoundExpression[], target: BoundExpression? = none) -> Bool {
+        if evaluated[part] != none || FunctionLowering.isConstant(part) || part is BoundSuperAccess || part is BoundTypeExpression {
+            return true
+        }
+
+        return FunctionLowering.isRead(part, target) && later.allSatisfy({ self.evaluated[$0] != none || FunctionLowering.isRead($0, target) || self.readsWhatStays(part, $0) })
+    }
+
+    /// Whether what evaluates an expression can tell when, or whether, it is:
+    /// not a literal, a variable, or a stored field of one.
+    static fn cannotTell(_ expression: BoundExpression) -> Bool {
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver {
+            let field = access.field
+            return !field.isComputed && !field.isAbstract && !field.isLazy && !field.isStatic && !SilGen.isGlobal(field) && !(receiver.type is OptionalTypeSymbol) && FunctionLowering.cannotTell(receiver)
+        }
+
+        return expression is BoundSelfAccess || FunctionLowering.leavesAlone(expression)
+    }
+
+    /// What a call is given, in the order it is written: its receiver, then
+    /// its arguments, each a place it is lent or a value.
+    fn givenTo(_ call: BoundCall) -> (node: BoundExpression, isPlace: Bool, isLent: Bool)[] {
+        let parameters = call.function.parameters
+        var given: (node: BoundExpression, isPlace: Bool, isLent: Bool)[] = []
+        if let receiver = call.receiver, !(receiver is BoundSuperAccess || receiver is BoundSelfAccess || receiver is BoundTypeExpression) {
+            let changes = call.function.isMutating
+            given.append((node: receiver, isPlace: changes || isMoveOnly(receiver) && FunctionLowering.pathOf(receiver) != none, isLent: changes))
+        }
+
+        for (i, argument) in call.arguments.enumerated() {
+            let parameter = i < parameters.count ? parameters[i] : none
+            let changes = parameter?.modifier == .InOut || parameter?.modifier == .Out
+            let isPlace = changes || (parameter?.isByReference ?? false) || isMoveOnly(argument) && FunctionLowering.pathOf(argument) != none
+            given.append((node: argument, isPlace: isPlace, isLent: changes))
+        }
+
+        return given
+    }
+
+    /// What is evaluated of what a call is given: of a place, the object it
+    /// is in and the indices along it; of a variadic pack, its elements.
+    fn partsOf(_ given: (node: BoundExpression, isPlace: Bool, isLent: Bool)[]) -> BoundExpression[] {
+        var parts: BoundExpression[] = []
+        for each in given {
+            let node = FunctionLowering.placeWithin(each.node)
+            if each.isPlace {
+                var inside: BoundExpression[] = []
+                if evaluatedWithin(node, &inside) {
+                    parts.append(contentsOf: inside)
+                    continue
+                }
+            }
+
+            if let pack = node as? BoundArray, pack.isVariadicPack {
+                parts.append(contentsOf: pack.elements)
+            } else {
+                parts.append(node)
+            }
+        }
+
+        return parts
+    }
+
+    /// The indices along a place that are evaluated once part of it has been
+    /// found: 'j' of 'grid[i][j]', and any of 'o!.items[i]', not 'i' of
+    /// 'grid[i]'.
+    fn lateIndices(_ place: BoundExpression, _ found: inout BoundExpression[]) {
+        let at = FunctionLowering.placeWithin(place)
+        if let index = at as? BoundIndexAccess {
+            lateIndices(index.receiver, &found)
+            if isSettledLate(index.receiver) {
+                found.append(contentsOf: index.indices)
+            }
+        } else if let access = at as? BoundFieldAccess, let receiver = access.receiver, !sub(receiver.type).isReferenceType {
+            lateIndices(receiver, &found)
+        } else if let conversion = at as? BoundConversion {
+            lateIndices(conversion.operand, &found)
+        } else if let element = at as? BoundTupleElementAccess {
+            lateIndices(element.receiver, &found)
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Through '?.'
+    // -------------------------------------------------------------------
+
+    /// The optionals a place is reached through by '?.', from 'base', the
+    /// first, to 'last', and the indices between them: each asked in turn,
+    /// but where it is there whenever the one before it is. 'base' is the
+    /// first that is not reached through another, or that holds an object,
+    /// which is where the value is.
+    fn chainLinks(to last: BoundExpression) -> (parts: BoundExpression[], asked: BoundExpression?)[]? {
+        let holdsObject = (sub(last.type) as? OptionalTypeSymbol)?.underlyingType.isReferenceType ?? false
+        if !holdsObject, let part = chainedPart(last) {
+            guard var links = chainLinks(to: part.receiver) else {
+                return none
+            }
+
+            let index = ((last as? BoundConversion)?.operand ?? last) as? BoundIndexAccess
+            links.append((parts: index?.indices ?? [], asked: part.isOptional ? last : none))
+            return links
+        }
+
+        var parts: BoundExpression[] = []
+        if holdsObject {
+            return [(parts: [], asked: last)]
+        }
+
+        return formallyEvaluated(last, &parts) ? [(parts: parts, asked: last)] : none
+    }
+
+    /// A change through '?.' of a value where it is, 'o?.give(f())' or
+    /// 'o?.name = f()', whose arguments, indices or right side could reach
+    /// what is changed: 'f' runs only where there is a value, and may take
+    /// that away. So the chain is asked first, then all that is evaluated
+    /// is, and then the change is made, which asks the chain again: where
+    /// there is nothing any more, nothing is changed (#2219). None when it
+    /// needs no asking, and the change alone does it.
+    ///
+    /// 'rest' is what the change is given; 'reading', of it, what only it
+    /// can evaluate, as '??=' does its right side. 'change' is given the
+    /// optional the chain starts from.
+    fn askedFirst(
+        _ last: BoundExpression,
+        _ rest: BoundExpression[],
+        reading: BoundExpression? = none,
+        always: Bool = false,
+        _ result: EnumType?,
+        _ change: @escaping (BoundExpression) -> SilValue?
+    ) -> (value: SilValue?)? {
+        // What an object holds stays there.
+        if (sub(last.type) as? OptionalTypeSymbol)?.underlyingType.isReferenceType ?? true || isYielded(last) {
+            return none
+        }
+
+        guard let links = chainLinks(to: last), let base = links[0].asked else {
+            return none
+        }
+
+        var evaluating = rest
+        if let read = reading {
+            evaluating.append(read)
+        }
+
+        for link in links[1...] {
+            evaluating.append(contentsOf: link.parts)
+        }
+
+        lateIndices(last, &evaluating)
+        let doing = evaluating.filter({ self.evaluated[$0] == none && !self.onlyReads($0) })
+        if !always && (doing.isEmpty || leavesAlone(last, doing)) {
+            return none
+        }
+
+        return (value: ask(links, 0, rest, result, { change(base) }))
+    }
+
+    /// The same for an assignment through '?.': its right side, or what a
+    /// compound one combines with the place, and the indices along it.
+    fn assignmentAskedFirst(_ assignment: BoundAssignment, _ result: EnumType?) -> (value: SilValue?)? {
+        guard let reached = lastAsked(assignment.target) else {
+            return none
+        }
+
+        var rest = reached.indices
+        guard let read = assignment.chainedRead else {
+            rest.append(assignment.value)
+            return askedFirst(reached.optional, rest, result, { self.chainedAssignment(assignment, $0, asValue: result != none) })
+        }
+
+        if let operands = compoundOperands(assignment, reading: read) {
+            rest.append(contentsOf: operands)
+            return askedFirst(reached.optional, rest, result, { self.chainedAssignment(assignment, $0, asValue: result != none) })
+        }
+
+        // 'o?.name ??= f()': 'f' runs only where the place holds none, which
+        // is asked where the chain is known to reach it. What the two make
+        // is stored as '=' stores it.
+        guard let coalesced = FunctionLowering.unconverted(assignment.value) as? BoundBinaryOperator, sub(read.type).equals(sub(assignment.target.type)) else {
+            return none
+        }
+
+        return askedFirst(reached.optional, rest, reading: coalesced.right, result, { base in
+            let outer = self.standIns
+            var given = outer ?? [:]
+            given[read] = assignment.target
+            self.standIns = given
+            var heldNodes: BoundExpression[] = []
+            let done = self.evaluateOnce(assignment.value, &heldNodes)
+            self.standIns = outer
+            let stored = BoundAssignment(assignment.syntax, assignment.target, assignment.value)
+            return self.endEvaluated(heldNodes, done ? self.chainedAssignment(stored, base, asValue: result != none) : none)
+        })
+    }
+
+    /// What is evaluated and held that cannot be copied: the one use of each
+    /// takes it.
+    fn heldMoves() -> (node: BoundExpression, value: SilValue)[] {
+        var held: (node: BoundExpression, value: SilValue)[] = []
+        if !evaluated.isEmpty {
+            for value in temporaries where SilGen.isMoveOnly(value.type) {
+                if let each = evaluated.first(where: { $0.1 === value }) {
+                    held.append((node: each.0, value: value))
+                }
+            }
+        }
+
+        return held
+    }
+
+    /// Ends, on a path that does not use them, those of 'held' the other
+    /// path took.
+    fn endMoves(_ held: (node: BoundExpression, value: SilValue)[]) {
+        for each in held where evaluated[each.node] == none {
+            destroy(each.value)
+        }
+    }
+
+    /// AskedFirst's asking, from the link at 'at' on.
+    fn ask(_ links: (parts: BoundExpression[], asked: BoundExpression?)[], _ at: Int, _ rest: BoundExpression[], _ result: EnumType?, _ change: () -> SilValue?) -> SilValue? {
+        var heldNodes: BoundExpression[] = []
+        if at == links.count {
+            let made = evaluateInOrder(rest, &heldNodes) ? change() : none
+            return endEvaluated(heldNodes, made)
+        }
+
+        var later = rest
+        for link in links[(at + 1)...].reversed() {
+            later = FunctionLowering.joined(link.parts, later)
+        }
+
+        if !evaluateInOrder(links[at].parts, before: later, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
+        guard let asked = links[at].asked else {
+            return endEvaluated(heldNodes, ask(links, at + 1, rest, result, change))
+        }
+
+        // An object is held, and is the one the change is made in. One that
+        // cannot be copied is looked at where it is, or, inside another, by
+        // the change alone.
+        let holdsObject = (sub(asked.type) as? OptionalTypeSymbol)?.underlyingType.isReferenceType ?? false
+        var borrows: SilValue[] = []
+        var found: SilValue? = none
+        if isMoveOnly(asked) {
+            if at > 0 {
+                return endEvaluated(heldNodes, ask(links, at + 1, rest, result, change))
+            }
+
+            found = address(asked, &borrows).map({ self.looked($0) })
+        } else if !holdsObject || evaluateOnce(asked, &heldNodes) {
+            found = expression(asked)
+        }
+
+        guard let value = found, let optional = value.type as? EnumType else {
+            endAll(borrows)
+            return endEvaluated(heldNodes, none)
+        }
+
+        let someCase = optional.caseIndex("Some")
+        let present = function.addBlock()
+        _ = FunctionLowering.payload(present, optional.cases[someCase].payload)
+        let absent = function.addBlock()
+        let after = function.addBlock()
+        let given = result.map({ after.addArgument($0) })
+        jump(SwitchEnumInst(value, [(caseIndex: someCase, target: present)], absent))
+
+        current = present
+        end(value)
+        endAll(borrows)
+        scopes.append([])
+        if let made = ask(links, at + 1, rest, result, change), current != none {
+            runDefers(scopes.count - 1)
+            branch(after, given == none ? [] : [made])
+        }
+
+        scopes.removeLast()
+        current = absent
+        end(value)
+        endAll(borrows)
+        if let wrapped = result {
+            branch(after, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])
+        } else {
+            branch(after)
+        }
+
+        current = after
+        return endEvaluated(heldNodes, given == none ? UnitValue.instance : given! as SilValue)
+    }
+
+    /// The last optional an assignment's target is reached through by '?.',
+    /// and the indices along the rest of it; none for one reached through none.
+    fn lastAsked(_ target: BoundExpression) -> (optional: BoundExpression, indices: BoundExpression[])? {
+        var at = target
+        var indices: BoundExpression[] = []
+        while true {
+            if let part = chainedPart(at) {
+                let index = ((at as? BoundConversion)?.operand ?? at) as? BoundIndexAccess
+                return (optional: part.receiver, indices: FunctionLowering.joined(index?.indices ?? [], indices))
+            }
+
+            if let conversion = at as? BoundConversion {
+                at = conversion.operand
+            } else if let index = at as? BoundIndexAccess {
+                indices = FunctionLowering.joined(index.indices, indices)
+                at = index.receiver
+            } else if let element = at as? BoundTupleElementAccess {
+                at = element.receiver
+            } else if let field = at as? BoundFieldAccess, let receiver = field.receiver {
+                at = receiver
+            } else {
+                return none
+            }
+        }
+    }
+}

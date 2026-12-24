@@ -1907,6 +1907,9 @@ operators an operand's type and those it inherits from have, the one whose
 operands convert least is called, by the rules of overloading (§5); of two
 types' own that fit alike, the left operand's.
 
+(What a call evaluates when, and when its accesses begin, is docs/02 §2.3,
+"When a place is evaluated".)
+
 An assignment goes from left to right: what its target is made of — the
 object it is in, a subscript's receiver and its indices — is evaluated once,
 before the right side, and the store comes last. `xs[next()] = f()` calls

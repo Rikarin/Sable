@@ -662,16 +662,25 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     int streams[3] = { -1, -1, -1 };
     pid_t pid = -1;
     bool started = true;
-    pthread_mutex_lock(&spawn_lock);
+    // Files first, with no lock held: a FIFO's open waits for its other end,
+    // which may be the next program's to open (#1970). They are closed on
+    // exec as they are opened, and need none; pipes and the start itself do.
     for (int i = 0; i < 3 && started; i++) {
         // Output and errors to one file: one opening of it, and one
         // position, so that neither writes over the other.
-        if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
+        if (spec->stdio[i] != STDIO_FILE) {
+            continue;
+        } else if (i == 2 && spec->stdio[1] == STDIO_FILE && spec->stdio[2] == STDIO_FILE && strcmp(spec->files[1], spec->files[2]) == 0) {
             streams[2] = fcntl(streams[1], F_DUPFD_CLOEXEC, 3);
             started = streams[2] >= 0 || process_failed(error, PROCESS_ERROR_OTHER, errno);
         } else {
             started = open_stream(spec, i, &streams[i], &pipes[i], error);
         }
+    }
+
+    pthread_mutex_lock(&spawn_lock);
+    for (int i = 0; i < 3 && started; i++) {
+        started = spec->stdio[i] == STDIO_FILE || open_stream(spec, i, &streams[i], &pipes[i], error);
     }
 
     started = started && start_child(spec, program, spec->environment != NULL ? spec->environment : environ, streams, processors, &pid, error);

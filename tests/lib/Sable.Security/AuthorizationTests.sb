@@ -399,3 +399,125 @@ async fn anyOfNoPoliciesIsNoOneWhereverItStands() throws {
     assertEqual(authorizer.evaluate(admin(), Policy.authenticated.and(noOne)).reasons, ["no one"])
     assertEqual((try await authorizer.check(admin(), Policy.authenticated.and(noOne))).reasons, ["no one"])
 }
+
+// ---- What nothing decides ----------------------------------------------------------
+
+/// A handler that says the same of whoever asks.
+struct Always: ResourceHandler {
+    let name: String
+    let decision: AuthorizationDecision
+
+    var requirement: String => name
+
+    async fn decide(_ principal: Principal, _ nothing: Void) throws -> AuthorizationDecision {
+        return decision
+    }
+}
+
+/// One that allows "yes", denies "no", abstains of "unsure", and knows
+/// nothing of any other.
+fn decided() -> Authorizer {
+    let authorizer = Authorizer()
+    authorizer.add(Always(name: "yes", decision: .Allow))
+    authorizer.add(Always(name: "no", decision: .Deny(reason: "never")))
+    authorizer.add(Always(name: "unsure", decision: .Abstain))
+    // Of an order alone, not of nothing.
+    authorizer.add(OwnsOrder())
+    return authorizer
+}
+
+@test(arguments: ["forgotten", "unsure", "edit"])
+async fn notOfWhatNothingDecidesLetsNoOneIn(_ name: String) throws {
+    let asked = Policy.requirement(name)
+    let policies = [
+        .not(asked), .not(.not(asked)), .not(.not(.not(asked))),
+        Policy.authenticated.and(.not(asked)), Policy.role("nobody has it").or(.not(asked)),
+        .not(.all([asked])), .not(.any([asked])), .not(.all([.authenticated, asked])), .not(.any([.role("nobody has it"), asked])),
+        .all([.not(.any([.not(.authenticated), .all([asked, .authenticated])]))]),
+    ]
+    for policy in policies {
+        expect(!policy.allows(admin()), policy.description)
+        let evaluated = decided().evaluate(admin(), policy)
+        expect(!evaluated.allowed && evaluated.reasons.contains { $0.hasPrefix("requirement \(name): no handler ") }, policy.description)
+        let checked = try await decided().check(admin(), policy)
+        expect(!checked.allowed && checked.reasons.contains { $0.hasPrefix("requirement \(name): no handler ") }, policy.description)
+    }
+
+    // Under a "not" the reason is what nothing decided, not what was not met.
+    let checked = try await decided().check(admin(), .not(.any([.role("nobody has it"), asked])))
+    expect(checked.reasons.count == 1)
+    // What does not hang on it is decided all the same.
+    expect((try await decided().check(admin(), Policy.authenticated.or(.not(asked)))).allowed)
+    expect((try await decided().check(admin(), .not(.all([asked, .role("nobody has it")])))).allowed)
+}
+
+@test
+async fn notOfADecisionIsItsOpposite() throws {
+    let authorizer = decided()
+    expect((try await authorizer.check(nobody(), .not(.requirement("no")))).allowed)
+    let refused = try await authorizer.check(nobody(), .not(.requirement("yes")))
+    assertEqual(refused.reasons, ["must not be requirement yes"])
+}
+
+/// The policy with each requirement said to be met or not.
+fn filled(_ policy: Policy, _ met: (String) -> Bool) -> Policy {
+    return match policy {
+        case .Requirement(let name) => met(name) ? .Anyone : .not(.Anyone)
+        case .All(let parts)        => .all(parts.map { filled($0, met) })
+        case .AnyOf(let parts)      => .any(parts.map { filled($0, met) })
+        case .Not(let inner)        => .not(filled(inner, met))
+        default                     => policy
+    }
+}
+
+/// The policy with the requirement that `policy(_:_:)` asks for one of the
+/// four, each in turn.
+fn varied(_ policy: Policy, _ turn: inout Int) -> Policy {
+    match policy {
+        case .Requirement(_) => {
+            turn += 1
+            return .requirement(["yes", "no", "unsure", "forgotten"][turn % 4])
+        }
+        case .All(let parts) => {
+            var made: Policy[] = []
+            for part in parts {
+                made.append(varied(part, &turn))
+            }
+
+            return .all(made)
+        }
+        case .AnyOf(let parts) => {
+            var made: Policy[] = []
+            for part in parts {
+                made.append(varied(part, &turn))
+            }
+
+            return .any(made)
+        }
+        case .Not(let inner) => return .not(varied(inner, &turn))
+        default              => return policy
+    }
+}
+
+@test
+async fn aPolicyAllowsOnlyWhatItWouldWhicheverTheUndecidedWere() throws {
+    let authorizer = decided()
+    let principals = [Principal(), admin(), writer(), nobody()]
+    await forAll { (bytes: U8[]) in
+        var at = 0
+        var turn = bytes.count
+        // Under a "not", where what nothing decides once let anyone in.
+        let asked = Policy.not(varied(policy(bytes, &at).or(policy(bytes, &at)), &turn))
+        let ifMet = filled(asked) { $0 != "no" }
+        let ifNot = filled(asked) { $0 == "yes" }
+        let words = asked.description
+        let hangs = words.contains("unsure") || words.contains("forgotten")
+        for principal in principals {
+            let checked = try await authorizer.check(principal, asked)
+            let (met, not) = (ifMet.allows(principal), ifNot.allows(principal))
+            expect(!checked.allowed || (met && not), "allowed: \(words)")
+            expect(hangs || checked.allowed == met, "decided: \(words)")
+            expect(checked.allowed == checked.reasons.isEmpty, "no reason: \(words)")
+        }
+    }
+}

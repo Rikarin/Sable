@@ -5196,7 +5196,12 @@ share one model of who is calling.
   `and`, `or` and `not`; `Authorizer` evaluates one, asking a named
   requirement of its `ResourceHandler`s of the resource's type (generic
   over it; any denial denies, else one allowing allows), and its
-  `AuthorizationResult` says why access was denied.
+  `AuthorizationResult` says why access was denied. A requirement nothing
+  decided (no handler is there for it, or each abstains) is undecided,
+  neither met nor not met, and what is undecided is denied: `not` of it is
+  undecided too, an "all" is where no part is not met, and an "any" where
+  no part is met. So a policy allows only what it would whatever the
+  missing handler had said, and the reason names the requirement.
 - **What is not here**: attribute-based (Cedar-style) policies and a
   `BootstrapContext`. The web layer's schemes and middleware, which bind
   the principal and call an authorizer, are `Sable.Web`'s (#102, below).

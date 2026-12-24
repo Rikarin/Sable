@@ -14,7 +14,10 @@ module Sable.Security
 ///
 /// A requirement a principal alone cannot decide, the order's owner say,
 /// is named (`Policy.requirement`) and decided by the authorizer's
-/// handlers for it, of the resource the check is of.
+/// handlers for it, of the resource the check is of. One that nothing
+/// decides, as no handler is there for it or each abstains, is neither met
+/// nor not met: a policy allows only what it would whichever it were, so
+/// that `not` of it denies as it does itself.
 public union Policy {
     /// Anyone, authenticated or not.
     Anyone
@@ -86,11 +89,12 @@ public union Policy {
     /// One of the policies at least.
     public static fn any(_ policies: Policy[]) -> Policy => .AnyOf(policies: policies)
 
-    /// Not the policy.
+    /// Not the policy: not met where nothing decided the policy.
     ///
     /// ```sable
     /// let notGuest = Policy.not(.role("guest"))
     /// assert(notGuest.allows(.authenticated("ada")) && !notGuest.allows(.authenticated("gus", roles: ["guest"])))
+    /// assert(!Policy.not(.requirement("suspended")).allows(.authenticated("ada")))
     /// ```
     public static fn not(_ policy: Policy) -> Policy => .Not(policy: policy)
 
@@ -131,19 +135,56 @@ public union Policy {
     public fn requireNamed(_ name: String) -> Policy => and(.Requirement(name: name))
 
     /// Whether the principal meets the policy where no handler is asked:
-    /// a named requirement is not met.
+    /// nothing decides a named requirement, and neither it nor its `not` is
+    /// met.
     public fn allows(_ principal: Principal) -> Bool {
-        return match self {
-            case .Anyone                         => true
-            case .Authenticated                  => principal.isAuthenticated
-            case .Role(let roles)                => Policy.inRole(principal, roles)
-            case .HasClaim(let type, let values) => Policy.hasClaim(principal, type, values)
-            case .Scheme(let schemes)            => Policy.byScheme(principal, schemes)
-            case .Check(_, let check)            => check.body(principal)
-            case .Requirement(_)                 => false
-            case .All(let policies)              => policies.allSatisfy { $0.allows(principal) }
-            case .AnyOf(let policies)            => policies.contains { $0.allows(principal) }
-            case .Not(let policy)                => !policy.allows(principal)
+        return decided(principal) ?? false
+    }
+
+    // Whether the principal meets the policy, no handler asked; none where
+    // that hangs on a named requirement.
+    fn decided(_ principal: Principal) -> Bool? {
+        match self {
+            case .Anyone                         => return true
+            case .Authenticated                  => return principal.isAuthenticated
+            case .Role(let roles)                => return Policy.inRole(principal, roles)
+            case .HasClaim(let type, let values) => return Policy.hasClaim(principal, type, values)
+            case .Scheme(let schemes)            => return Policy.byScheme(principal, schemes)
+            case .Check(_, let check)            => return check.body(principal)
+            case .Requirement(_)                 => return none
+            case .All(let policies) => {
+                var all: Bool? = true
+                for part in policies {
+                    let met = part.decided(principal)
+                    if met == false {
+                        return false
+                    }
+
+                    all = met == none ? none : all
+                }
+
+                return all
+            }
+            case .AnyOf(let policies) => {
+                var any: Bool? = false
+                for part in policies {
+                    let met = part.decided(principal)
+                    if met == true {
+                        return true
+                    }
+
+                    any = met == none ? none : any
+                }
+
+                return any
+            }
+            case .Not(let policy) => {
+                guard let met = policy.decided(principal) else {
+                    return none
+                }
+
+                return !met
+            }
         }
     }
 

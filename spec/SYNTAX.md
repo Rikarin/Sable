@@ -3317,6 +3317,10 @@ awaited as the scope ends.
   `let all = $0`, `$0 = []`, with nothing of `all` put back. A closure
   that is not written in the call is `@Sendable`, or a function by its name,
   and gives what is Sendable. `unsafe { }` round the closure vouches for it.
+  A method of an `@immutable` class lends what the locks and pools among its
+  properties hold, as `DataSource.withConnection` does of its
+  `AsyncPool<Connection>`: a closure that takes a `Connection`, or an object
+  that has one, is held to the same.
 - A `@noncopy` struct that is Sendable whatever its type parameter is, as a
   pool's `Lease` is, holds nothing it says: what it lends is taken back as it
   goes, and both rules hold for it as for such a class. `lease.value` and a

@@ -959,7 +959,12 @@ the churn** — is the idiom the language is designed to make natural.
   the value itself (`value` is there only where it is Sendable, S3023), and
   `withValue`'s closure is held to what a `Mutex`'s is. `unsafe { }` round it
   vouches that nothing waits, or gives the object back, while what it gave is
-  used. `pool.keep(move lease)` takes an object out of its pool for good, and
+  used. A class that has a lock or a pool of something among its properties is
+  held to it too: `DataSource.withConnection`'s closure gives out neither the
+  connection nor what holds one. What is made for the call that lends it, as a
+  service scope, a task group and a `ThreadScope` are, no other task has, and
+  a closure may give it out: it has ended by then, and says so when used.
+  `pool.keep(move lease)` takes an object out of its pool for good, and
   gives any.
 - An `RwLock`, a `OnceCell`, a `Lazy` and an `AtomicReference` give one value
   to many tasks at once, so tasks may share one only of a Sendable value. They

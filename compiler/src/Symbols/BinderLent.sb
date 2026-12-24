@@ -535,24 +535,122 @@ struct LentChecker {
 extension Binder {
     /// The closures a method of a type that is Sendable whatever it holds
     /// lends what it holds: its parameters of function type that take what
-    /// is of the type's own type parameters. One that is '@Sendable' was
-    /// checked as what other tasks run.
+    /// is of the type's own type parameters, or what an '@immutable' class
+    /// has a lock or a pool of, as 'DataSource.withConnection' does (#1781).
+    /// One that is '@Sendable' was checked as what other tasks run.
     static fn lentTo(_ function: FunctionSymbol) -> Int[] {
         guard function.functionKind == .Ordinary, !function.isStatic, function.parameters.contains(where: { $0.type is FunctionTypeSymbol }),
-            let type = Binder.initializedType(function)?.originalDefinition, Binder.sharesWhatItHolds(type) else {
+            let type = Binder.initializedType(function)?.originalDefinition, Binder.sharesWhatItHolds(type) || Sendability.has(type, "immutable") else {
             return []
         }
 
+        let isShared = Binder.sharesWhatItHolds(type)
+        var kept: TypeSymbol[]? = none
+
         var found: Int[] = []
         for i in 0..<function.parameters.count {
-            if let taken = function.parameters[i].type as? FunctionTypeSymbol, taken.parameterTypes.contains(where: { lent in
-                type.typeParameters.contains(where: { TypeSubstitution.mentions(lent, $0) })
-            }) {
+            guard let taken = function.parameters[i].type as? FunctionTypeSymbol else {
+                continue
+            }
+
+            if isShared, Binder.takesOwn(taken, type) {
                 found.append(i)
+                continue
+            }
+
+            let held = kept ?? Binder.keptByLocks(of: type)
+            kept = held
+            if !held.isEmpty {
+                var seen: NamedTypeSymbol[] = []
+                if taken.parameterTypes.contains(where: { Binder.reaches($0, held, &seen) }) {
+                    found.append(i)
+                }
             }
         }
 
         return found
+    }
+
+    /// Whether a closure takes what is of a type's own type parameters.
+    static fn takesOwn(_ closure: FunctionTypeSymbol, _ type: NamedTypeSymbol) -> Bool {
+        return closure.parameterTypes.contains(where: { lent in
+            type.typeParameters.contains(where: { TypeSubstitution.mentions(lent, $0) })
+        })
+    }
+
+    /// Whether a type lends what it holds, as a lock and a pool do. What one
+    /// that gives it out itself holds, as a container's 'SingletonCell', is
+    /// said to be shared.
+    static fn lends(_ type: NamedTypeSymbol) -> Bool {
+        return Binder.sharesWhatItHolds(type) && type.members.contains(where: { member in
+            guard let function = member as? FunctionSymbol, function.functionKind == .Ordinary, !function.isStatic else {
+                return false
+            }
+
+            return function.parameters.contains(where: { ($0.type as? FunctionTypeSymbol).map { Binder.takesOwn($0, type) } ?? false })
+        })
+    }
+
+    /// What the locks and pools that are properties of a type hold that is
+    /// not Sendable, and what that is made of: 'Connection', of an
+    /// 'AsyncPool<Connection>', and 'Entry' too of a 'Mutex<Entry[]>'.
+    static fn keptByLocks(of type: NamedTypeSymbol) -> TypeSymbol[] {
+        var kept: TypeSymbol[] = []
+        for member in type.members {
+            guard let field = member as? FieldSymbol, !field.isStatic, !field.isComputed,
+                let lock = ((field.type as? OptionalTypeSymbol)?.underlyingType ?? field.type) as? NamedTypeSymbol, lock.isConstructed, Binder.lends(lock.originalDefinition) else {
+                continue
+            }
+
+            var pending = lock.typeArguments
+            while let part = pending.popLast() {
+                // A closure has none of what it takes and gives.
+                if part is FunctionTypeSymbol {
+                    kept.append(part)
+                    continue
+                }
+
+                pending.append(contentsOf: Binder.parts(of: part))
+                if !(part is TypeParameterSymbol) && !Sendability.isSendable(part) {
+                    kept.append(part)
+                }
+            }
+        }
+
+        return kept
+    }
+
+    /// Whether a value is one of those types, or has one: a transaction, of
+    /// its connection. What a Sendable value has is not looked for in it, as
+    /// it gives none of it out.
+    static fn reaches(_ type: TypeSymbol, _ kept: TypeSymbol[], _ seen: inout NamedTypeSymbol[]) -> Bool {
+        if kept.contains(where: { $0.equals(type) }) {
+            return true
+        }
+
+        if type is FunctionTypeSymbol {
+            return false
+        }
+
+        for part in Binder.parts(of: type) {
+            if Binder.reaches(part, kept, &seen) {
+                return true
+            }
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeKind != .Protocol, !Sendability.isSendable(named), !seen.contains(where: { $0.equals(named) }) else {
+            return false
+        }
+
+        seen.append(named)
+        let substitution = named.isConstructed ? .forType(named) : TypeSubstitution.empty
+        for member in named.originalDefinition.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, Binder.reaches(substitution.apply(field.type), kept, &seen) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// The closures a call lends what is not Sendable.

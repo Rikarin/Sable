@@ -677,8 +677,17 @@ is and goes nowhere: a reference to one is as one to a field.
 
 A variable that a closure captures and changes is shared with it, and a
 reference to it, or to a field of it, is the variable itself all the same:
-`let r = &n; r = 9; bump(); print(n)` sees both writes. A closure that
-captures an array may change it with nothing at the call to say so, so a
+`let r = &n; r = 9; bump(); print(n)` sees both writes. It is shared in a
+box, which is in the function's frame, so that nothing is allocated, where no
+closure that shares it can outlive the call or run beside it: each is given to
+a parameter that is not `@escaping`, or is named by a `let` or is a local
+function that is only called or passed on so, and is in no closure that may
+outlive the call. So it is for an `inout` parameter and for `self`. One
+closure that may be kept puts the box on the heap for all of them (#1785). An
+`async` function's box is on the heap too where it is needed after a
+suspension.
+
+A closure that captures an array may change it with nothing at the call to say so, so a
 reference into an element of such an array holds it from every call that may
 run one: the closure's own, one it is passed to, and, where a closure has
 been given to something that keeps it, any call at all (S3062). In the

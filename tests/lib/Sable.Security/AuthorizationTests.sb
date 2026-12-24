@@ -327,3 +327,75 @@ async fn checksOfTheCurrentPrincipalRunAtOnceEachAsItsCaller() throws {
     let anonymous = try await authorizer.check(.requirement("own"), resource: order)
     assertEqual(anonymous.reasons, ["requirement own: - does not own it"])
 }
+
+// ---- As `Policy.allows` says -------------------------------------------------------
+
+// A policy of the bytes: each says what comes next, a policy of parts taking
+// as many as a byte says, none too; where they end, one of no parts.
+fn policy(_ bytes: U8[], _ at: inout Int, _ depth: Int = 0) -> Policy {
+    fn next() -> Int {
+        guard at < bytes.count else {
+            return 0
+        }
+
+        at += 1
+        return Int(bytes[at - 1])
+    }
+
+    match next() % (depth < 5 ? 12 : 6) {
+        case 0 => return .authenticated
+        case 1 => return .require(authenticated: false)
+        case 2 => return .role("admin")
+        case 3 => return .claim("scope", "orders:write")
+        case 4 => return .requirement("unheard of")
+        case 5 => return .check("called ada") { $0.name == "ada" }
+        case 6 => return .not(policy(bytes, &at, depth + 1))
+        case let kind => {
+            var parts: Policy[] = []
+            for _ in 0..<next() % 4 {
+                parts.append(policy(bytes, &at, depth + 1))
+            }
+
+            return kind % 2 == 0 ? .all(parts) : .any(parts)
+        }
+    }
+}
+
+@test
+async fn anAuthorizerAllowsWhatThePolicyDoes() throws {
+    let authorizer = Authorizer()
+    let principals = [Principal(), admin(), writer(), nobody()]
+    await forAll { (bytes: U8[]) in
+        var at = 0
+        let asked = policy(bytes, &at)
+        for principal in principals {
+            let wanted = asked.allows(principal)
+            let evaluated = authorizer.evaluate(principal, asked)
+            expect(evaluated.allowed == wanted, "evaluate: \(asked.description)")
+            expect((try await authorizer.check(principal, asked)).allowed == wanted, "check: \(asked.description)")
+            // A denial always says why.
+            expect(evaluated.allowed == evaluated.reasons.isEmpty, "no reason: \(asked.description)")
+        }
+    }
+}
+
+@test
+async fn anyOfNoPoliciesIsNoOneWhereverItStands() throws {
+    let noOne = Policy.any([])
+    let everyone = Policy.all([])
+    let cases = [
+        (noOne, false), (.all([noOne]), false), (Policy.authenticated.and(noOne), false), (noOne.and(.authenticated), false),
+        (.all([.all([noOne]), .authenticated]), false), (.not(noOne), true), (.not(.all([noOne])), true), (.not(.not(noOne)), false),
+        (.any([noOne]), false), (.any([noOne, .authenticated]), true), (.all([.any([noOne, noOne]), everyone]), false), (everyone, true),
+        (.not(everyone), false),
+    ]
+    let authorizer = Authorizer()
+    for (policy, allowed) in cases {
+        expect(policy.allows(admin()) == allowed, policy.description)
+        expect(authorizer.evaluate(admin(), policy).allowed == allowed, policy.description)
+        expect((try await authorizer.check(admin(), policy)).allowed == allowed, policy.description)
+    }
+
+    assertEqual(authorizer.evaluate(admin(), Policy.authenticated.and(noOne)).reasons, ["no one"])
+    assertEqual((try await authorizer.check(admin(), Policy.authenticated.and(noOne))).reasons, ["no one"])
+}

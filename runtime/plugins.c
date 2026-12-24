@@ -351,6 +351,20 @@ int64_t sable_plugin_load(const char *path) {
     return image;
 }
 
+// Whether a name is one of a list's, 'M.A, M.B'.
+static bool lists(const char *list, const char *name) {
+    size_t length = strlen(name);
+    for (const char *at = list; (at = strstr(at, name)) != NULL; at++) {
+        bool starts = at == list || (at >= list + 2 && at[-1] == ' ' && at[-2] == ',');
+        bool ends = at[length] == 0 || (at[length] == ',' && at[length + 1] == ' ');
+        if (starts && ends) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // How many of the image's objects are alive, each type's counted in 'list'.
 static int64_t image_objects(int64_t image, char *list, size_t size) {
     int64_t count = 0;
@@ -370,7 +384,7 @@ static int64_t image_objects(int64_t image, char *list, size_t size) {
             name += 11;
         }
 
-        if (used + strlen(name) + 3 < size && strstr(list, name) == NULL) {
+        if (used + strlen(name) + 3 < size && !lists(list, name)) {
             used += (size_t)snprintf(list + used, size - used, "%s%s", used == 0 ? "" : ", ", name);
         }
     }

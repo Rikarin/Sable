@@ -3935,6 +3935,14 @@ public fn add(_ a: Int, _ b: Int) throws(MathError) -> Int { }
 ```
 
 Doc comments are Markdown. `sable doc` emits HTML and a JSON symbol graph.
+Its pages show, as an editor's hover does: paragraphs; headings (`#` to
+`######`); code, between ` ``` ` fences or indented by four spaces; lists, with
+`-`, `*`, `+`, `1.` or `1)`, whose items may hold any of these; tables, with
+their columns' alignment; and in text `` `code` `` (between more backquotes
+where the code holds one), `*emphasis*`, `**strong**`, `[text](url)`, and `\`
+before a sign that is meant as it is. A link leads to an `http`, `https` or
+`mailto` URL or a place beside the page; one that leads elsewhere, HTML, and
+whatever else Markdown has are shown as they are typed.
 Fenced `sable` blocks inside doc comments are extracted, compiled and executed
 as tests. The info string after `sable` may say what an example needs, as a
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and

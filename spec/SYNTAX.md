@@ -2725,6 +2725,12 @@ fill, an alignment, a width or `?` for a type that is not `Formattable`
 5...          // partial, to the end
 ```
 
+A literal bound takes the other bound's type, as a literal operand does, where
+the context asks for no type of range: with `top: F32`, `0...top` and `top...9`
+are each a `ClosedRange<F32>`, in a `let` and as an argument
+(`x.clamped(to: 0...top)`). So does a bound of literals alone, `-1...top`, and
+`0...2.5` is a `ClosedRange<F64>`.
+
 A range of integers of any width (`Range` and `ClosedRange` whose bound is a
 `FixedWidthInteger`) is a random-access collection of them, so
 `(0..<n).reversed()` is Rust's `(0..n).rev()`; a `Range`'s positions are its

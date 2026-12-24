@@ -17,19 +17,59 @@ import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
 
+/// What a rename writes around the new name of a pattern's '{ x }', which
+/// names a field and declares a local, and of which one is renamed: '{ y: x }'
+/// of the field, '{ x: y }' of the local. Where a case would compare with a
+/// name alone, the local's has its 'let'.
+struct RenameAround {
+    let before: String
+    let after: String
+
+    var length: Int => before.utf8Count + after.utf8Count
+
+    static fn text(_ around: RenameAround?, _ name: String) -> String {
+        return around.map { "\($0.before)\(name)\($0.after)" } ?? name
+    }
+
+    /// Where the name at an offset of a file is a pattern's '{ x }', as the
+    /// symbol is renamed.
+    static fn at(_ root: SyntaxNode, _ offset: Int, _ symbol: Symbol) -> RenameAround? {
+        guard let token = SemanticModel.findToken(root, offset), let field = SemanticModel.shorthandField(token) else {
+            return none
+        }
+
+        var owner = field.node.parent
+        while let node = owner, node.isList || PatternSyntax.cast(node) != none || FieldPatternSyntax.cast(node) != none || SubPatternSyntax.cast(node) != none || PatternArgumentListSyntax.cast(node) != none {
+            owner = node.parent
+        }
+
+        // 'let { x } = p' and 'for { x } in ps' declare each name.
+        let declares = owner.map { VariableDeclaratorSyntax.cast($0) != none || ForStatementSyntax.cast($0) != none } ?? false
+        let binding = declares ? "" : "let "
+        return symbol is FieldSymbol ? RenameAround(before: "", after: ": \(binding)\(token.text)") : RenameAround(before: "\(token.text): \(binding)", after: "")
+    }
+}
+
 /// A rename's edits in one document: where the old name is, in the
 /// document as it is.
 struct RenameEdits {
     let document: LspDocument
     var spans: TextSpan[]
 
+    /// What is written around the new name, by where the edit starts.
+    var around: Dictionary<Int, RenameAround> = [:]
+
+    /// How much longer the text is for an edit, whose name is 'grown' bytes
+    /// longer.
+    fn growth(_ span: TextSpan, _ grown: Int) -> Int => grown + (around[span.start]?.length ?? 0)
+
     /// Where an offset of the document is once the edits are made, each
-    /// edit's name 'grown' bytes longer.
+    /// edit's name 'grown' bytes longer: the new name, of an edit's start.
     fn toNew(_ offset: Int, _ grown: Int) -> Int {
-        var moved = offset
+        var moved = offset + (around[offset]?.before.utf8Count ?? 0)
         for span in spans {
             if span.start < offset {
-                moved += grown
+                moved += growth(span, grown)
             }
         }
 
@@ -41,10 +81,13 @@ struct RenameEdits {
         var sorted = spans
         sorted.sort(by: { $0.start < $1.start })
         var moved = offset
-        for (i, span) in sorted.enumerated() {
-            if span.start + i * grown < offset {
-                moved -= grown
+        var before = 0
+        for span in sorted {
+            if span.start + before < offset {
+                moved -= growth(span, grown)
             }
+
+            before += growth(span, grown)
         }
 
         return moved
@@ -63,7 +106,7 @@ struct RenameEdits {
             }
 
             made.append(contentsOf: bytes[at..<span.start])
-            made.append(contentsOf: newName.utf8Bytes())
+            made.append(contentsOf: RenameAround.text(around[span.start], newName).utf8Bytes())
             at = span.end
         }
 
@@ -224,8 +267,8 @@ extension LanguageServer {
     /// 'sable test --doc' compiles it, with the package, and its names that
     /// name one of the symbols, or label an argument with it, found in the
     /// comment they were written in.
-    static fn exampleReferences(_ analysis: Analysis, _ symbols: Symbol[]) -> (document: LspDocument, span: TextSpan)[] {
-        var found: (document: LspDocument, span: TextSpan)[] = []
+    static fn exampleReferences(_ analysis: Analysis, _ symbols: Symbol[]) -> (document: LspDocument, span: TextSpan, around: RenameAround?)[] {
+        var found: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []
         guard let name = symbols.first?.name else {
             return found
         }
@@ -234,10 +277,8 @@ extension LanguageServer {
             let model = source.model
             let root = source.tree.root
             var uses: TextSpan[] = []
-            for token in root.descendantTokens() where token.text == name {
-                if let named = model.getSymbolAt(token.span.start), symbols.contains(where: { SemanticModel.sameSymbol(named, $0) }) {
-                    uses.append(token.span)
-                }
+            for symbol in symbols {
+                uses.append(contentsOf: model.findReferences(symbol))
             }
 
             for symbol in symbols where LanguageServer.labelsArguments(symbol) {
@@ -247,7 +288,7 @@ extension LanguageServer {
             for use in uses {
                 let span = source.inDocument(use)
                 if span.end <= source.document.text.utf8Count && span.of(source.document.text) == name {
-                    found.append((document: source.document, span: span))
+                    found.append((document: source.document, span: span, around: symbols.first.flatMap { RenameAround.at(root, use.start, $0) }))
                 }
             }
         }
@@ -407,8 +448,8 @@ extension LanguageServer {
     /// in a span a generator copied from one of its inputs (SourceMapping,
     /// docs/08 §8.4): each as the place in the input, in the input as it is
     /// open, or else on disk.
-    static fn mappedUses(_ analysis: Analysis, _ symbol: Symbol) -> (document: LspDocument, span: TextSpan)[] {
-        var found: (document: LspDocument, span: TextSpan)[] = []
+    static fn mappedUses(_ analysis: Analysis, _ symbol: Symbol) -> (document: LspDocument, span: TextSpan, around: RenameAround?)[] {
+        var found: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []
         var inputs: Dictionary<String, LspDocument> = [:]
         for tree in analysis.generatedTrees where !tree.mappings.isEmpty && tree.text.contains(symbol.name) {
             let spans = analysis.model(tree).findReferences(symbol)
@@ -440,7 +481,7 @@ extension LanguageServer {
                 let end = input.lines.offsetOf(LspPosition(place.span.end.line, place.span.end.character))
                 let at = TextSpan(start: start, length: end - start)
                 if at.of(input.text) == symbol.name {
-                    found.append((document: input, span: at))
+                    found.append((document: input, span: at, around: RenameAround.at(tree.root, span.start, symbol)))
                 }
             }
         }
@@ -453,7 +494,7 @@ extension LanguageServer {
     /// generator copied ('mapped', mappedUses), where what the generators
     /// wrote names the symbol: a rename cannot edit those, as nothing says
     /// which of them is a use.
-    static fn generatorInputUses(_ analysis: Analysis, _ symbol: Symbol, _ project: LanguageProject?, _ mapped: (document: LspDocument, span: TextSpan)[] = []) -> String[] {
+    static fn generatorInputUses(_ analysis: Analysis, _ symbol: Symbol, _ project: LanguageProject?, _ mapped: (document: LspDocument, span: TextSpan, around: RenameAround?)[] = []) -> String[] {
         guard let known = project, !known.generatorInputs.isEmpty else {
             return []
         }
@@ -493,7 +534,7 @@ extension LanguageServer {
 
             let path = LspWorkspace.fullPath(file)
             var covered = Set<Int>()
-            for (document, span) in mapped {
+            for (document, span, _) in mapped {
                 if let at = LspWorkspace.pathOf(document.uri), LspWorkspace.fullPath(at) == path {
                     covered.insert(span.start)
                 }

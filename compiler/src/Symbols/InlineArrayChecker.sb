@@ -1,0 +1,182 @@
+module Compiler.Symbols
+
+// What an array field of an '@inline_layout' struct cannot do (docs/02
+// §2.5). It has an ordinary array's type, but its elements are bytes in the
+// struct's block, laid out for the block: there is no buffer to hand out, and
+// only some of an array's members are the layout's (SilGenInline.sb).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+struct InlineArrayChecker {
+    /// The members lowering has: the rest are of an array with a buffer.
+    static let members: String[] = ["append", "count", "isEmpty", "toString"]
+
+    static fn check(_ body: BoundNode, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        InlineArrayChecker.visit(body, diagnostics)
+    }
+
+    private static fn visit(_ node: BoundNode, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if let call = node as? BoundCall {
+            if let receiver = call.receiver {
+                InlineArrayChecker.visitReceiver(receiver, call.function.name, call, diagnostics)
+            }
+
+            for (i, argument) in call.arguments.enumerated() {
+                let isPlace = i < call.function.parameters.count && call.function.parameters[i].modifier == .InOut
+                if isPlace, let array = InlineArrayChecker.arrayField(argument) {
+                    InlineArrayChecker.report(array, array, "cannot be passed 'inout'", diagnostics)
+                } else {
+                    InlineArrayChecker.visit(argument, diagnostics)
+                }
+            }
+
+            return
+        }
+
+        if let access = node as? BoundFieldAccess, let receiver = access.receiver {
+            if access.field.isComputed {
+                InlineArrayChecker.visitReceiver(receiver, access.field.name, access, diagnostics)
+                return
+            }
+
+            if let array = InlineArrayChecker.arrayField(access), (array.type as? ArrayTypeSymbol)?.arrayKind == .Grow {
+                InlineArrayChecker.report(array, array, "is no value of its own", diagnostics)
+            }
+
+            InlineArrayChecker.visit(receiver, diagnostics)
+            return
+        }
+
+        if let index = node as? BoundIndexAccess, let array = InlineArrayChecker.arrayField(index.receiver) {
+            if index.subscriptFunction == none, index.indices.count == 1, !(index.type is ArrayTypeSymbol), let element = (array.type as? ArrayTypeSymbol)?.elementType,
+                InlineArrayChecker.varies(element, 0) {
+                InlineArrayChecker.report(index, array, "has elements that vary in size, '\(element.toDisplayString())', so none is found by its index", diagnostics)
+            }
+
+            InlineArrayChecker.visitOwner(array, diagnostics)
+            for each in index.indices {
+                InlineArrayChecker.visit(each, diagnostics)
+            }
+
+            return
+        }
+
+        if let loop = node as? BoundForEach {
+            InlineArrayChecker.visitUse(loop.sequence, diagnostics)
+            if let filter = loop.filter {
+                InlineArrayChecker.visit(filter, diagnostics)
+            }
+
+            InlineArrayChecker.visit(loop.body, diagnostics)
+            return
+        }
+
+        if let view = node as? BoundConversion, InlineArrayChecker.isView(view) {
+            InlineArrayChecker.visitUse(view.operand, diagnostics)
+            return
+        }
+
+        if let assignment = node as? BoundAssignment, InlineArrayChecker.arrayField(assignment.target) != none {
+            InlineArrayChecker.visitUse(assignment.target, diagnostics)
+            InlineArrayChecker.visitUse(assignment.value, diagnostics)
+            return
+        }
+
+        if let record = node as? BoundRecordExpression, InlineArrayChecker.isInline(record.type) {
+            for field in record.fields {
+                InlineArrayChecker.visitUse(field.value, diagnostics)
+            }
+
+            return
+        }
+
+        for child in node.children {
+            InlineArrayChecker.visit(child, diagnostics)
+        }
+    }
+
+    /// Where an inline array may stand: only what it is a field of is looked
+    /// into. Anything else, as it is.
+    private static fn visitUse(_ expression: BoundExpression, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if let array = InlineArrayChecker.arrayField(expression) {
+            InlineArrayChecker.visitOwner(array, diagnostics)
+        } else {
+            InlineArrayChecker.visit(expression, diagnostics)
+        }
+    }
+
+    private static fn visitOwner(_ array: BoundFieldAccess, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if let owner = array.receiver {
+            InlineArrayChecker.visit(owner, diagnostics)
+        }
+    }
+
+    private static fn visitReceiver(_ receiver: BoundExpression, _ member: String, _ at: BoundExpression, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        if let array = InlineArrayChecker.arrayField(receiver), !InlineArrayChecker.members.contains(member) {
+            InlineArrayChecker.report(at, array, "has no '\(member)'", diagnostics)
+        }
+
+        InlineArrayChecker.visitUse(receiver, diagnostics)
+    }
+
+    private static fn report(_ at: BoundExpression, _ array: BoundFieldAccess, _ what: String, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        diagnostics.error(
+            .ERR_InlineArrayUse,
+            at.syntax.span,
+            "'\(array.syntax.text.trimmed())' is an array in the bytes of an '@inline_layout' struct, and \(what): it can be iterated, indexed where its elements are of one size, "
+            + "asked for its 'count', 'isEmpty' and 'toString()', passed as a slice, appended to, and set to an array, '[]' to empty it"
+        )
+    }
+
+    /// The array field an expression is, as lowering finds it
+    /// (FunctionLowering.isInlineArray).
+    private static fn arrayField(_ expression: BoundExpression) -> BoundFieldAccess? {
+        if let conversion = expression as? BoundConversion {
+            let isSame = conversion.conversionKind == .Dereference || conversion.conversionKind == .Identity || conversion.conversionKind == .Reference
+            return isSame && !InlineArrayChecker.isView(conversion) ? InlineArrayChecker.arrayField(conversion.operand) : none
+        }
+
+        guard let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, access.type is ArrayTypeSymbol, InlineArrayChecker.isInline(receiver.type) else {
+            return none
+        }
+
+        return access
+    }
+
+    /// An array of another kind where a slice is wanted: its elements are
+    /// copied out.
+    private static fn isView(_ conversion: BoundConversion) -> Bool {
+        guard conversion.conversionKind == .Identity, let target = conversion.type as? ArrayTypeSymbol, let source = conversion.operand.type as? ArrayTypeSymbol else {
+            return false
+        }
+
+        return target.arrayKind == .Slice && source.arrayKind != .Slice
+    }
+
+    private static fn isInline(_ type: TypeSymbol) -> Bool {
+        if let reference = type as? ReferenceTypeSymbol {
+            return InlineArrayChecker.isInline(reference.referencedType)
+        }
+
+        return (type as? NamedTypeSymbol)?.originalDefinition.isInlineLayout ?? false
+    }
+
+    /// Whether values of a type take different numbers of bytes inline: a
+    /// struct with an array in it. No for a type parameter, known only to
+    /// its instances.
+    private static fn varies(_ type: TypeSymbol, _ depth: Int) -> Bool {
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind == .Grow || array.arrayKind == .Inline
+        }
+
+        // One that contains itself is refused where it is declared.
+        guard let named = type as? NamedTypeSymbol, named.originalDefinition.isInlineLayout, depth < 32 else {
+            return false
+        }
+
+        let given = TypeSubstitution.forType(named)
+        return LayoutChecker.storedFields(named.originalDefinition).contains(where: { InlineArrayChecker.varies(given.apply($0.type), depth + 1) })
+    }
+}

@@ -31,8 +31,13 @@ final class ElementList: SilValue {
     @sideways
     let elements: BoundExpression[]
 
-    init(_ elements: BoundExpression[]) {
+    /// The elements, made and held, where they are put into an array that
+    /// may have others; none where the array is a new record's, and empty.
+    let values: SilValue[]?
+
+    init(_ elements: BoundExpression[], _ values: SilValue[]? = none) {
         self.elements = elements
+        self.values = values
         super.init()
     }
 
@@ -302,13 +307,14 @@ extension FunctionLowering {
             return UnitValue.instance
         }
 
-        guard let value = inlineFieldValue(valueExpression) else {
+        guard let value = inlineFieldValue(valueExpression, replacing: true) else {
             return none
         }
 
         _ = hold(value)
         guard let place = mutable(target, &ends) else {
             endAll(ends)
+            endAll((value as? ElementList)?.values ?? [])
             end(value)
             return none
         }
@@ -389,8 +395,26 @@ extension FunctionLowering {
     }
 
     /// A value for a field of an inline struct: a string for inline bytes,
-    /// an array's elements, a struct as its block, a scalar.
-    fn inlineFieldValue(_ given: BoundExpression) -> SilValue? {
+    /// an array's elements, a struct as its block, a scalar. A literal's
+    /// elements are made as they are put in, but where they replace others
+    /// all are first: one may read the array, or throw (#2144).
+    fn inlineFieldValue(_ given: BoundExpression, replacing: Bool = false) -> SilValue? {
+        fn list(_ elements: BoundExpression[]) -> SilValue? {
+            if !replacing {
+                return ElementList(elements)
+            }
+
+            guard let values = evaluate(elements) else {
+                return none
+            }
+
+            for value in values {
+                _ = hold(value)
+            }
+
+            return ElementList(elements, values)
+        }
+
         if let conversion = given as? BoundConversion, conversion.conversionKind == .LiteralTyping, sub(given.type) is ArrayTypeSymbol {
             // A string literal as bytes: 'customer: "Ann"'.
             if let literal = conversion.operand as? BoundLiteral, let value = literal.value, case .Token(let token) = value, case .Text(let text) = token {
@@ -398,12 +422,17 @@ extension FunctionLowering {
             }
 
             if let array = conversion.operand as? BoundArray {
-                return ElementList(array.elements)
+                return list(array.elements)
             }
         }
 
         if let literal = given as? BoundArray, literal.type is ArrayTypeSymbol {
-            return ElementList(literal.elements)
+            return list(literal.elements)
+        }
+
+        // Another inline array: its elements, copied out.
+        if isInlineArray(given), let array = sub(given.type) as? ArrayTypeSymbol, array.arrayKind == .Grow {
+            return inlineArrayCopied(given)
         }
 
         return expression(given)
@@ -421,6 +450,16 @@ extension FunctionLowering {
         if pointee is InlineArrayType, let list = value as? ElementList {
             // Each element at the end of the array, the array found afresh each time.
             let arrayPath = FunctionLowering.pathOf(root, pointer)
+            if let values = list.values {
+                emptyInlineArray(root, pointer)
+                for element in values {
+                    _ = builtin("inline_append", .unit, root, rewalk(root, arrayPath), element)
+                    end(element)
+                }
+
+                return
+            }
+
             for elementExpression in list.elements {
                 guard let element = expression(elementExpression) else {
                     continue
@@ -441,6 +480,11 @@ extension FunctionLowering {
             return
         }
 
+        if let inlineArray = pointee as? InlineArrayType, ArrayType.elementOf(value.type) == inlineArray.element {
+            putArray(root, pointer, value, inlineArray.element)
+            return
+        }
+
         if let inline = pointee as? StructType, inline.isInline, value.type == pointee || value.type == pointer.type {
             _ = builtin("inline_assign", .unit, root, pointer, value)
             destroy(value)
@@ -449,6 +493,40 @@ extension FunctionLowering {
 
         destroy(value)
         _ = missing(at, "putting a \(value.type.description) into '\(pointee.description)'")
+    }
+
+    /// An inline array with no elements: as no text assigned to it is.
+    fn emptyInlineArray(_ root: SilValue, _ pointer: SilValue) {
+        let empty = emit(StringLiteralInst(""))
+        _ = builtin("inline_assign_string", .unit, root, pointer, empty)
+        end(empty)
+    }
+
+    /// An array's elements in an inline array, in place of its own.
+    fn putArray(_ root: SilValue, _ pointer: SilValue, _ value: SilValue, _ element: SilType) {
+        let arrayPath = FunctionLowering.pathOf(root, pointer)
+        emptyInlineArray(root, pointer)
+        let count = builtin("array_count", .int, value)
+        let counter = newSlot(.int)
+        _ = emit(StoreInst(emit(IntegerLiteralInst(.int, 0)), counter, .Init))
+        let header = function.addBlock()
+        let body = function.addBlock()
+        let after = function.addBlock()
+        branch(header)
+
+        current = header
+        jump(CondBranchInst(builtin("cmp_lt_Int", .bool, emit(LoadInst(counter)), count), body, [], after, []))
+
+        current = body
+        let each = builtin("array_get", element, value, emit(LoadInst(counter)))
+        _ = builtin("inline_append", .unit, root, rewalk(root, arrayPath), each)
+        destroy(each)
+        let one = emit(IntegerLiteralInst(.int, 1))
+        _ = emit(StoreInst(builtin("add_Int", .int, emit(LoadInst(counter)), one), counter, .Init))
+        branch(header)
+
+        current = after
+        destroy(value)
     }
 
     /// The fields a view was reached by from its block, to take it again
@@ -482,7 +560,7 @@ extension FunctionLowering {
 
     /// 'Order { id: 7, customer: "Ann", lines: [], parent: none }': a block
     /// of the empty value, each field then put in place, in the order
-    /// written.
+    /// written, and after them the initial value of each it leaves out.
     fn inlineRecord(_ record: BoundRecordExpression, _ inline: StructType) -> SilValue? {
         let slot = newSlot(inline)
         _ = emit(StoreInst(builtin("inline_new", inline), slot, .Assign))
@@ -505,6 +583,24 @@ extension FunctionLowering {
             let pointer = fieldPointer(builtin("inline_unique", InlinePointerType(inline), slot), field.field.name)
             _ = unhold(value)
             put(slot, pointer, value, field.value)
+        }
+
+        let definition = (sub(record.type) as? NamedTypeSymbol)?.originalDefinition
+        for member in definition?.members ?? [] {
+            // A reference left out is null, as its only initial value is.
+            guard let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.hasInitializer, inline.fieldIndex(field.name) >= 0,
+                !record.fields.contains(where: { $0.field.name == field.name }), !FunctionLowering.isRelative(sub(field.type)) else {
+                continue
+            }
+
+            guard let initial = generator.fieldInitializer(field), let value = asOwner(record.type, { inlineFieldValue(initial, replacing: true) }) else {
+                return missing(record, "a record that leaves '\(field.name)' to its default")
+            }
+
+            _ = hold(value)
+            let pointer = fieldPointer(builtin("inline_unique", InlinePointerType(inline), slot), field.name)
+            _ = unhold(value)
+            put(slot, pointer, value, initial)
         }
 
         return emit(LoadInst(slot, .Take))

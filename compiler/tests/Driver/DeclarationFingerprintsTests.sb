@@ -9,8 +9,12 @@ module Main
 //
 //     sable test compiler/src compiler/tests
 
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
+import Sable.Syntax
 import Sable.Testing
 
 fn frontRecord(_ salt: String, _ bodies: (key: String, print: String, names: String[])[], _ names: (String, String)[]) -> FrontRecord {
@@ -71,7 +75,7 @@ fn aRecordIsReadBackAsWritten() throws {
         // Another format, or a broken line, is not read.
         try File.write(path, "sable-front 0\nsalt\n")
         expect(FrontRecord.read(path) == none)
-        try File.write(path, "sable-front 1\nsalt\nq\tbroken\n")
+        try File.write(path, "sable-front 2\nsalt\nq\tbroken\n")
         expect(FrontRecord.read(path) == none)
     })
 }
@@ -92,4 +96,89 @@ fn aSummaryIsUnderTheNameItsFunctionIsCalledBy() {
     let byName = NameFingerprints.summaryNames(said)
     expect(byName["twice"] == ["Mini.twice\tkeeps:0"], "\(byName)")
     expect(byName["other"] == none)
+}
+
+/// The fingerprint of 'name' in a program of one file, and in the same with
+/// 'was' written as 'becomes'.
+fn fingerprints(of name: String, _ text: String, _ was: String, _ becomes: String) -> (before: String, after: String) {
+    let print = { (text: String) in
+        let tree = SourceFile("a.sb", .parse(text, ParseOptions(targetOs: NativeTarget.host.os, targetArch: NativeTarget.host.arch)))
+        return NameFingerprints([[InterfaceFingerprint.of(tree, Set())]]).of(name, [:])
+    }
+
+    return (before: print(text), after: print(text.replacing(was, with: becomes)))
+}
+
+/// A name's fingerprint takes in all its declaration is made of, whatever
+/// says it, all the way down: 'X' and 'D' are declared through another,
+/// and 'f' or 'S' writes the first (#2415-#2419).
+@test(arguments: [
+    ("f", "fn f(_ a: X) {\n}"),
+    ("f", "fn f() -> X => 1"),
+    ("f", "fn f() throws(X) {\n}"),
+    ("f", "fn f(_ a: Int = D) {\n}"),
+    ("f", "fn f(_ a: Int = d()) {\n}"),
+    ("f", "fn f(_ a: Int = H.d()) {\n}"),
+    ("f", "fn f<T: X>(_ a: T) {\n}"),
+    ("f", "fn f<T>(_ a: T) where T.E == X {\n}"),
+    ("f", "fn f(_ a: (Int, X[]?) -> ()) {\n}"),
+    ("f", "fn f(_ a: String | X) {\n}"),
+    ("f", "@size(D)\nfn f() {\n}"),
+    ("f", "fn f() -> some P {\n    return D\n}"),
+    ("f", "let f: X = 1"),
+    ("f", "const f = D"),
+    ("f", "alias f = X"),
+    ("S.v", "struct S {\n    var v: X => 1\n}"),
+    ("S.v", "struct S {\n    static var v: X => 1\n}"),
+    ("S.v", "extension S {\n    fn v() -> X => 1\n}"),
+    ("S.v", "class S {\n    fn v(_ a: Int = D) {\n    }\n}"),
+    ("S.#init", "struct S {\n    init(_ a: Int = D) {\n    }\n}"),
+    ("S.#subscript", "struct S {\n    subscript(_ i: Int) -> X => 1\n}"),
+    ("S.#operator", "struct S {\n    operator +(a: S, b: S) -> X => 1\n}"),
+    ("S", "struct S {\n    var v: X\n}"),
+    ("S", "struct S {\n    var v: Int = D\n}"),
+    ("S", "@align(D)\nstruct S {\n}"),
+    ("S", "union S {\n    One(X)\n}"),
+    ("S", "class S: X {\n}"),
+    ("S", "protocol S {\n    associatedtype E: X\n}"),
+    ("S", "struct S<T: X> {\n    var v: T\n}"),
+    ("S", "struct S {\n    alias E = X\n}"),
+    ("S", "struct S {\n    var v: Int\n}\n\nextension S: X {\n}"),
+])
+fn aNamesFingerprintTakesInAllItsDeclarationIsMadeOf(_ of: String, _ declared: String) {
+    let rest = "\n\nalias X = Y\n\nalias Y = Int\n\nconst D = D2\n\nconst D2 = 1\n\nfn d() -> Y => 1\n\nstruct H {\n    static fn d() -> Y => 1\n}\n\nfn plain() -> Int => 1\n"
+    let text = "module M\n\n" + declared + rest
+    let (type, typeNow) = fingerprints(of: of, text, "Y = Int", "Y = F64")
+    let (value, valueNow) = fingerprints(of: of, text, "D2 = 1", "D2 = 2")
+    expect(!type.isEmpty && (type != typeNow || value != valueNow), "\(declared)")
+
+    // What it is not made of does not change it.
+    let (plain, plainNow) = fingerprints(of: of, text, "plain() -> Int", "plain() -> F64")
+    expect(plain == plainNow, "\(declared)")
+}
+
+/// What a function does is no part of what it is to others, but for one
+/// whose result is a 'some'; what a 'const' one computes is under a name of
+/// its own (NameFingerprints.computed).
+@test
+fn aBodyIsNoPartOfItsNamesFingerprint() {
+    let text = "module M\n\nfn f() -> Int => g()\n\nfn g() -> Int => 1\n\nconst fn c() -> Int => g()\n\nstruct S {\n    var v: Int => g()\n}\n"
+    for name in ["f", "c", "S", "S.v"] {
+        let (before, after) = fingerprints(of: name, text, "fn g() -> Int", "fn g() -> F64")
+        expect(before == after, name)
+    }
+}
+
+/// Types made of one another have one print between them, and each is
+/// another where one is.
+@test
+fn declarationsMadeOfOneAnotherChangeTogether() {
+    let text = "module M\n\nclass A {\n    var b: B?\n}\n\nclass B {\n    var c: C?\n}\n\nclass C {\n    var a: A?\n    var n: Int\n}\n\nstruct Z {\n    var n: Int\n}\n"
+    for name in ["A", "B", "C"] {
+        let (before, after) = fingerprints(of: name, text, "var a: A?", "var a: A[]")
+        expect(before != after, name)
+    }
+
+    let (before, after) = fingerprints(of: "Z", text, "var a: A?", "var a: A[]")
+    expect(before == after)
 }

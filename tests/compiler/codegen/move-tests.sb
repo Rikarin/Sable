@@ -5854,3 +5854,172 @@ fn main() {
     let holder = Holder()
     print(holder.owner.count)
 }
+//=== a-function-that-keeps-a-noncopyable-value-is-no-value
+//@ run: check
+//@ view: claims
+// #2171: a function value borrows its arguments, so what a 'consuming'
+// parameter or an initialiser keeps would be a copy, closed twice.
+module Test
+@noncopy struct File {
+    let n: Int
+    deinit { print("close \(n)") }
+}
+
+@noncopy struct Box {
+    let f: File
+}
+
+@noncopy struct Kept {
+    let f: File
+    init(_ f: consuming File) { self.f = f }
+}
+
+struct Mouth {
+    fn take(_ f: consuming File) -> Int { return f.n }
+    static fn eat(_ f: consuming File) -> Int { return f.n }
+    fn look(_ f: File) -> Int => f.n
+}
+
+protocol Eats {
+    fn take(_ f: consuming File) -> Int
+}
+
+extension Mouth: Eats { }
+
+fn eat(_ f: consuming File) -> Int { return f.n }
+fn many(_ n: Int, _ fs: consuming File[]) -> Int => fs.count
+fn look(_ f: File) -> Int => f.n
+fn keep<T: ~Copyable>(_ t: consuming T) -> Int { return 1 }
+
+fn main() {
+    let m = Mouth()
+    let e: any Eats = m
+    let o: Mouth? = m
+    let a: (File) -> Int = eat                  //! S3058 'eat' keeps the value of @noncopy type 'File' it is given
+    let b: (Int, File[]) -> Int = many          //! S3058 'many' keeps the value of @noncopy type 'File[]' it is given
+    let c: (File) -> Int = m.take               //! S3058 'take' keeps
+    let d: (File) -> Int = Mouth.eat            //! S3058 'eat' keeps
+    let f: (File) -> Int = e.take               //! S3058 'take' keeps
+    let g = o?.take                             //! S3058 'take' keeps
+    let h: (File) -> Box = Box.init             //! S3058 'Box.init' keeps
+    let i: (File) -> Kept = Kept.init           //! S3058 'Kept.init' keeps
+    let j: (File) -> Int = keep                 //! S3058 'keep' keeps
+    let k: (File) -> Int = look
+    let l: (File) -> Int = m.look
+    print("\(k(File(n: 1))) \(l(File(n: 2)))")
+}
+//=== a-function-that-keeps-a-noncopyable-value-called-closes-it-once
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+@noncopy struct File {
+    let n: Int
+    deinit { print("close \(n)") }
+}
+
+fn eat(_ f: consuming File) -> Int { return f.n }
+fn look(_ f: File) -> Int => f.n
+
+fn main() {
+    let made = { (n: Int) -> Int in eat(File(n: n)) }
+    let lent: (File) -> Int = look
+    print(made(1))
+    print(lent(File(n: 2)))
+    print([3, 4].map(made))
+}
+//=== an-error-its-from-takes-consuming-is-freed-once
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2175: 'throws(Outer)' converts what the call throws by 'Outer.from',
+// which has the error it is given 'consuming'.
+module Test
+struct Inner: Error { let text: String }
+
+struct Outer: Error, From<Inner> {
+    let inner: Inner
+    static fn from(_ e: consuming Inner) -> Outer => Outer(inner: e)
+}
+
+struct Lent: Error, From<Inner> {
+    let text: String
+    static fn from(_ e: Inner) -> Lent => Lent(text: "lent \(e.text)")
+}
+
+struct Wrap<T>: Error, From<Inner> {
+    let inner: Inner
+    static fn from(_ e: consuming Inner) -> Wrap<T> => Wrap<T>(inner: e)
+}
+
+fn fails(_ n: Int) throws(Inner) -> Int {
+    if n > 1 { throw Inner(text: "a text that is long enough to be counted \(n)") }
+    return n
+}
+
+fn outer(_ n: Int) throws(Outer) -> Int => try fails(n)
+fn lent(_ n: Int) throws(Lent) -> Int => try fails(n)
+fn wrapped<T>(_ n: Int, _ t: T.Type) throws(Wrap<T>) -> Int => try fails(n)
+
+fn main() {
+    do { print(try outer(1)); print(try outer(2)) } catch { print("caught \(error.inner.text)") }
+    do { print(try lent(3)) } catch { print("caught \(error.text)") }
+    do { print(try wrapped(4, String.self)) } catch { print("caught \(error.inner.text)") }
+}
+//=== an-error-its-from-takes-consuming-is-freed-once-optimised
+//@ source: an-error-its-from-takes-consuming-is-freed-once
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-where-that-moves-the-loops-variable-has-the-element-for-its-own
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #2158: the variable of a 'for' over an array holds the element without a
+// count of its own, unless the body, or the 'where', moves it.
+module Test
+class Token {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+fn eat(_ t: consuming Token) -> Bool => t.n > 1
+
+fn main() {
+    let ts = [Token(1), Token(2), Token(3)]
+    var others: Token[] = []
+    for t in ts where eat(move t) { others.append(Token(100)) }
+    print("\(ts[0].n) \(ts[1].n) \(ts[2].n) \(others.count)")
+    for t in ts[1...] where eat(move t) { others.append(Token(200)) }
+    print("\(ts[0].n) \(ts[1].n) \(ts[2].n) \(others.count)")
+    for (i, t) in ts.enumerated() where eat(move t) { print(i) }
+    for t in ts where t.n > 1 { print(eat(move t)) }
+    print("\(ts[0].n) \(ts[1].n) \(ts[2].n) \(others[3].n)")
+}
+//=== a-where-that-moves-the-loops-variable-has-the-element-for-its-own-optimised
+//@ source: a-where-that-moves-the-loops-variable-has-the-element-for-its-own
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-constant-is-of-no-type-that-cannot-be-copied
+//@ run: check
+//@ view: claims
+// #2111: a constant's value is made again at each read, and each would have a
+// 'deinit' of its own.
+module Test
+@noncopy struct Token {
+    let n: Int
+    const init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+struct Holder {
+    static const token: Token = Token(1)        //! S3058 the constant 'token' is of type 'Token', which is @noncopy
+    static let kept: Token = Token(2)
+}
+
+const one: Token = Token(3)                     //! S3058 the constant 'one' is of type 'Token', which is @noncopy
+const maybe: Token? = Token(4)                  //! S3058 the constant 'maybe' is of type 'Token?', which is @noncopy
+const pair: (Token, Int) = (Token(5), 5)        //! S3058 the constant 'pair' is of type '(Token, Int)', which is @noncopy
+const many: Token[] = [Token(6)]                //! S3058 the constant 'many' is of type 'Token[]', which is @noncopy
+const plain = 7
+let kept = Token(8)
+
+fn main() {
+    print("\(plain) \(kept.n) \(Holder.kept.n)")
+}

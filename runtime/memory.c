@@ -876,6 +876,17 @@ void sable_release(void *pointer) {
     sable_release_last(object);
 }
 
+// The deinit, and the destruction of the fields, which may retain and release
+// the object but not keep it. No weak or unowned reference reads it from here
+// on (SABLE_DYING_COUNT): some of its fields may be gone already (#1981).
+static inline void destroy_contents(SableObject *object) {
+    __atomic_store_n(&object->strong, SABLE_DYING_COUNT, __ATOMIC_RELAXED);
+    object->type->destroy(object);
+    if (__builtin_expect(__atomic_load_n(&object->strong, __ATOMIC_RELAXED) != SABLE_DYING_COUNT, 0)) {
+        sable_trap("an object outlived its deinit");
+    }
+}
+
 // The only reference to an object made in a frame (docs/04 §3.7), which the
 // compiler found nothing ever copied, held weakly or unowned, or kept: its
 // count is one and stays so, and it is destroyed where it is without being
@@ -903,11 +914,7 @@ void sable_destroy_uncounted(void *pointer) {
     }
 
     if (object->type->destroy != NULL) {
-        object->type->destroy(object);
-    }
-
-    if (object->strong != 1) {
-        sable_trap("an object outlived its deinit");
+        destroy_contents(object);
     }
 
     object->strong = 0;
@@ -987,14 +994,8 @@ __attribute__((always_inline)) static inline void release_freed(SableObject *obj
     small_release(thread, object, class);
 }
 
-// The deinit, and the destruction of the fields, which see the object alive.
 static inline void release_destroyed(SableObject *object) {
-    object->strong = 1;
-    object->type->destroy(object);
-    if (__builtin_expect(object->strong != 1, 0)) {
-        sable_trap("an object outlived its deinit");
-    }
-
+    destroy_contents(object);
     release_freed(object);
 }
 
@@ -1151,11 +1152,7 @@ void *sable_release_reuse(void *pointer, int64_t size) {
     count_release();
     if (object->type->destroy != NULL) {
         thread->release_nesting++;
-        object->type->destroy(object);
-        if (__builtin_expect(object->strong != 1, 0)) {
-            sable_trap("an object outlived its deinit");
-        }
-
+        destroy_contents(object);
         if (__builtin_expect(thread->release_nesting == 1 && thread->release_deferred_count > 0, 0)) {
             release_deferred_destroy(thread);
         }

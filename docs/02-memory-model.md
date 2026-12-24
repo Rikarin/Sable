@@ -113,6 +113,12 @@ ARC follows Swift closely, because Swift's design is correct and well-trodden.
 - **Strong** references keep the object alive. Default.
 - **`weak`** references do not, and read as `T?` — zeroed on deinit via a side
   table.
+- An object is gone, to a `weak` or `unowned` reference, from the start of its
+  `deinit`: a `weak` one reads as none and an `unowned` one traps, in the
+  `deinit` itself, in those of what the object held, and on another thread that
+  reads it as the last strong reference goes. Its fields go one by one, and
+  what still finds the object would find some of them gone. In a `deinit`,
+  `self` is the way to the object.
 - **`unowned`** references do not and read as `T` — a dangling read traps in
   debug builds and is UB in release (`unowned(safe)` is the default, which keeps
   the trap in release too). `unowned(unsafe)` opts out of the count and the
@@ -264,14 +270,18 @@ What else holds a `@noncopy` value is `@noncopy` with it, at any depth: a
 tuple, an optional, an array, a struct or union with such a field. A tuple is
 moved whole, or taken apart by a pattern — `let (f, n) = move t`,
 `case (let f, 1)`, `if let (f, n) = next()` — each name having its part and
-what none names ending there; `move t.0` takes one element, and the others
-stay usable. `t.0.n` and `look(t.0)` only borrow, as `for (f, n) in files` does
-of an array's elements. A class and a closure share theirs, so it is lent out
-of them and never taken. An `any P` may be copied, and what it holds with it,
-so a `@noncopy` value cannot be one, nor an `any Error`; a `some P` can have it.
-A test only borrows: `f is any P` and `f is P` answer whether `f`'s type
-conforms, and `f` keeps its type where they hold, as there is no `any P` for it
-to be read as; an optional is then what it holds, and a union stays the union.
+what none names ending there. A part that can be copied may be matched by any
+pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
+`@noncopy` struct's fields, an array's elements and what an `indirect` case
+holds stay in it, and a pattern that would take one out says so (S3058).
+`move t.0` takes one element, and the others stay usable. `t.0.n` and
+`look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
+A class and a closure share theirs, so it is lent out of them and never taken.
+An `any P` may be copied, and what it holds with it, so a `@noncopy` value
+cannot be one, nor an `any Error`; a `some P` can have it. A test only borrows:
+`f is any P` and `f is P` answer whether `f`'s type conforms, and `f` keeps its
+type where they hold, as there is no `any P` for it to be read as; an optional
+is then what it holds, and a union stays the union.
 
 An array's members that only look at its elements (`map`, `reduce`, `forEach`,
 `contains(where:)`, `count(where:)`, `firstIndex(where:)`, ...) and a `for` over
@@ -296,6 +306,23 @@ parameter, `self` in a mutating member of `T[:]`, a range as a place
 is kept: a write to it, an `append` or a `removeLast()` then traps, "an array of
 @noncopy values changed while a slice of it is kept". Giving the variable
 another array, or `clear()`, leaves the elements to the slice.
+
+The array is lent to a `for` over it for as long as the loop goes on: what
+changes a local one in the body, or one in `self` or an `inout` parameter,
+while the loop or its element is used after, is an error (S3062), and one in an
+object is held as any place lent is ("Exclusivity" below). `hs.removeAll()`
+and then `break` is allowed.
+
+A function's value only borrows what it is given, whatever it is a value of, so
+a function that keeps a `@noncopy` value it is given, by a `consuming`
+parameter or as an initialiser, cannot be one: `let g: (File) -> Int = eat` is
+an error (S3058). Call it where the value is, or give a closure what the value
+is made of.
+
+Code compiled once for a type known only as the program runs (`use(t)` for a
+`t: Type`) copies its values, so opening a `@noncopy` type traps:
+"'M.File' is @noncopy, so it cannot be opened: code compiled once for any type
+copies its values".
 
 An error may be `@noncopy` where a function says which it throws, `throws(E)`:
 a `catch` that names it has the error itself, which ends with the catch or is
@@ -367,9 +394,48 @@ programs that want it. A read of a class's `let` field is never checked: the
 initialiser wrote it before anything could read it, and nothing can change it
 after.
 
+A `@noncopy` value lent out of an object's field, a global or a captured
+variable is read where it is, as it cannot be retained for the call, so the
+loan is an access, a read, that lasts until the call or the `for` it is lent
+to is done: `log.file.read(log.rotate())`, where `rotate` stores another file,
+traps with "overlapping accesses to the same storage".
+
+An access covers a path: a variable, then the fields, tuple elements and
+optionals inside it, an array's elements being one. `two(&t.0, &t.1)` is two
+places; `grow(&t.0, &t.0)`, `take(&t, &t.0)` and `o?.absorb(&o!.xs)` are
+refused (S3062), generic code given an `any P` as any other.
+
+**When a place is evaluated.** What is written is evaluated from left to right,
+each part once, and an access begins after all of it:
+
+1. A call evaluates its receiver, then its arguments. A value is read then. Of
+   a place — a mutating call's receiver, an `inout` or `out` argument, a part of
+   something lent — what is evaluated then is what it is found from: the object
+   it is in, and the indices along it.
+2. Then the accesses begin. Only now is the place found: the element in the
+   array that is there, what the optional holds, a computed property's value,
+   what an `any P` holds. So `o.items[i].bump(o.grow())` changes an element of
+   the array `grow` leaves, the one `i` named before the call, and `x!` and an
+   index out of range trap here, once the arguments are evaluated.
+3. The call runs, and the accesses end.
+
+An assignment is the same: the target's objects and indices, the right side,
+then the place, which is stored to. A compound one reads the place after the
+right side as well.
+
+A place reached through `?.` is asked for its value before anything after the
+`?.` is evaluated: `o?.give(f())` and `d[k]?.append(f())` do not call `f` where
+there is none. Where there is, `f` may take it away, so the chain is asked again
+as the access begins; if nothing is there any more, nothing is called or
+stored, and the chain is `none`. An object on the way is the one found first,
+which is held.
+
 A program that breaks the rule in a build without the checks is wrong, and what
 such a build does with it is limited as follows:
 
+- **A `@noncopy` value lent to be read** is not destroyed before the loan ends:
+  what would put another in its place traps in this build too. The build keeps
+  the check only for the loans during which something may write the place.
 - **An element or a range of an array lent** (`f(&o.xs[i])`, `f(&o.xs[a..<b])`,
   a part of an element, one of an array in an array) stays in memory for the
   whole call. The array is moved out of its place where the call may reach that
@@ -803,6 +869,9 @@ would). An index or a range is checked
 against the slice's own count and traps outside it, whatever lies beyond in
 the buffer. An array field of an `@inline_layout` struct is bytes in its block,
 laid out for the block, so passing one as a slice copies its elements out once.
+It is iterated, asked for its `count`, `isEmpty` and `toString()`, indexed where
+its elements are of one size, appended to, and set to an array, `[]` to empty
+it; for anything else it is no array (S3519).
 
 ### Inline arrays
 

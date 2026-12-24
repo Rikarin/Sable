@@ -200,6 +200,7 @@ extension FunctionLowering {
         let parameters = call.function.parameters
         for (i, argument) in call.arguments.enumerated() {
             if FunctionLowering.leavesAlone(argument) {
+                parts.append(argument)
                 continue
             }
 
@@ -215,26 +216,13 @@ extension FunctionLowering {
             parts.append(argument)
         }
 
-        var evaluating: BoundExpression[] = []
-        for part in parts {
-            if FunctionLowering.leavesAlone(part) || evaluated[part] != none {
-                continue
-            }
-
+        for part in parts where !FunctionLowering.leavesAlone(part) && evaluated[part] == none {
             guard let type = lowerType(sub(part.type)), !SilType.isIndirect(type), !(type is AddressType) else {
                 return true
             }
-
-            evaluating.append(part)
         }
 
-        for part in evaluating {
-            if !evaluateOnce(part, &heldNodes) {
-                return false
-            }
-        }
-
-        return true
+        return evaluateInOrder(parts, ahead: true, &heldNodes)
     }
 
     /// A call that is lent a place whose address, or whose value, is not
@@ -247,21 +235,7 @@ extension FunctionLowering {
     /// places it is lent, are evaluated in the order they are written, and
     /// held in 'evaluated'. False when one of them failed.
     fn evaluateBeforeLending(_ call: BoundCall, _ heldNodes: inout BoundExpression[]) -> Bool {
-        let parameters = call.function.parameters
-        var given: (node: BoundExpression, isPlace: Bool, isLent: Bool)[] = []
-        if let receiver = call.receiver, !(receiver is BoundSuperAccess || receiver is BoundSelfAccess || receiver is BoundTypeExpression) {
-            let changes = call.function.isMutating
-            given.append((node: receiver, isPlace: changes || isMoveOnly(receiver) && FunctionLowering.pathOf(receiver) != none, isLent: changes))
-        }
-
-        for (i, argument) in call.arguments.enumerated() {
-            let parameter = i < parameters.count ? parameters[i] : none
-            let changes = parameter?.modifier == .InOut || parameter?.modifier == .Out
-            let isPlace = changes || (parameter?.isByReference ?? false) || isMoveOnly(argument) && FunctionLowering.pathOf(argument) != none
-            given.append((node: argument, isPlace: isPlace, isLent: changes))
-        }
-
-        return evaluateBeforeLending(given, &heldNodes)
+        return evaluateBeforeLending(givenTo(call), &heldNodes)
     }
 
     /// The same for a call of a closure, which is evaluated before all of it.
@@ -278,50 +252,21 @@ extension FunctionLowering {
     }
 
     fn evaluateBeforeLending(_ given: (node: BoundExpression, isPlace: Bool, isLent: Bool)[], _ heldNodes: inout BoundExpression[]) -> Bool {
-        var opens = false
         for (i, each) in given.enumerated() where each.isLent && isSettledLate(each.node) && !isYielded(each.node) {
+            let after = given[(i + 1)...].map({ $0.node }).toArray()
+            var evaluating = after
+            lateIndices(each.node, &evaluating)
+            let doing = evaluating.filter({ self.evaluated[$0] == none && !self.onlyReads($0) })
             var inside: BoundExpression[] = []
-            let after = given[(i + 1)...].map({ $0.node }).filter({ !self.onlyReads($0) })
-            if !leavesAlone(each.node, after), evaluatedWithin(FunctionLowering.placeWithin(each.node), &inside) {
-                opens = true
-                break
-            }
-        }
-
-        if !opens {
-            return true
-        }
-
-        var parts: BoundExpression[] = []
-        for each in given {
-            let node = FunctionLowering.placeWithin(each.node)
-            if each.isPlace {
-                var inside: BoundExpression[] = []
-                if evaluatedWithin(node, &inside) {
-                    parts.append(contentsOf: inside)
-                    continue
-                }
-            }
-
-            if let pack = node as? BoundArray, pack.isVariadicPack {
-                parts.append(contentsOf: pack.elements)
-            } else {
-                parts.append(node)
-            }
-        }
-
-        for part in parts {
-            // A closure runs inside the call, and is made where it is given.
-            if FunctionLowering.leavesAlone(part) && !isShared(FunctionLowering.unconverted(part)) || FunctionLowering.unconverted(part) is BoundClosure {
+            guard evaluatedWithin(FunctionLowering.placeWithin(each.node), &inside) else {
                 continue
             }
 
-            guard let type = lowerType(sub(part.type)), !SilType.isIndirect(type), !(type is AddressType) else {
-                continue
-            }
-
-            if !evaluateOnce(part, &heldNodes) {
-                return false
+            // An existential is found once the arguments are evaluated: what
+            // it is found from comes before them.
+            let isLate = i == 0 && sub(each.node.type) is ExistentialTypeSymbol
+            if !leavesAlone(each.node, doing) || isLate && inside.enumerated().contains(where: { !self.isSettled($0.1, before: FunctionLowering.joined(inside[($0.0 + 1)...].toArray(), after)) }) {
+                return evaluateInOrder(partsOf(given), ahead: true, &heldNodes)
             }
         }
 
@@ -546,6 +491,10 @@ extension FunctionLowering {
         return node.children.contains(where: { FunctionLowering.names($0, root) })
     }
 
+    /// An object, or an optional one a '?.' goes on from: what is in it any
+    /// code may reach.
+    static fn isObject(_ type: TypeSymbol) -> Bool => type.isReferenceType || ((type as? OptionalTypeSymbol)?.underlyingType.isReferenceType ?? false)
+
     /// The local or parameter a place is part of; none for self's, an
     /// object's or a global's (LeavesAlone).
     static fn rootOf(_ expression: BoundExpression) -> Symbol? {
@@ -557,11 +506,11 @@ extension FunctionLowering {
             return access.parameter.modifier == .InOut ? access.parameter : none
         }
 
-        if let fieldAccess = expression as? BoundFieldAccess, let receiver = fieldAccess.receiver, !receiver.type.isReferenceType {
+        if let fieldAccess = expression as? BoundFieldAccess, let receiver = fieldAccess.receiver, !FunctionLowering.isObject(receiver.type) {
             return FunctionLowering.rootOf(receiver)
         }
 
-        if let index = expression as? BoundIndexAccess, !index.receiver.type.isReferenceType {
+        if let index = expression as? BoundIndexAccess, !FunctionLowering.isObject(index.receiver.type) {
             return FunctionLowering.rootOf(index.receiver)
         }
 
@@ -1594,7 +1543,14 @@ extension FunctionLowering {
             default => { }
         }
 
-        let resultType = binary.operatorKind == .UserDefined ? binary.type : core.bool
+        // A comparison may be made of another; what any other gives is its own
+        // (a witness applies a type's '+' as '.Add', #2262).
+        let compares = match binary.operatorKind {
+            case .Equal, .NotEqual, .LessThan, .LessThanOrEqual, .GreaterThan, .GreaterThanOrEqual => true
+            default                                                                                => false
+        }
+
+        let resultType = compares ? core.bool : binary.type
         // An operator of a generic type takes its type arguments from the
         // operands' — from what an operand refers to, when it is passed by
         // reference.

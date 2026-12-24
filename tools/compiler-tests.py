@@ -58,7 +58,10 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(ROOT, "tools"))
+import git_environment  # noqa: E402
 import sable_executable  # noqa: E402
+
+git_environment.leave_repository()
 
 DEFAULT_PATHS = ["tests/compiler"]
 CASE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")

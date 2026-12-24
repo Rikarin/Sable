@@ -940,3 +940,208 @@ fn main() {
     t.root = Node { kids: [] }
     print("not reached")
 }
+
+//=== an-inout-parameter-is-changed-more-than-once
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+// Each change may move the struct's bytes, not the parameter: S3061 is for a
+// reference into the bytes.
+@inline_layout
+struct Order { var id: U32; var codes: U16[] }
+struct Held { var order: Order }
+
+fn twice(_ o: inout Order) {
+    o.codes.append(1)
+    o.codes.append(2)
+    o.id = 3
+    o.id += 1
+}
+fn loop(_ o: inout Order) {
+    for x in 0..<3 { o.codes.append(U16(x)) }
+}
+fn within(_ h: inout Held) {
+    h.order.codes.append(8)
+    h.order.codes.append(9)
+}
+
+@main
+fn main() {
+    var o = Order { id: 1, codes: [] }
+    twice(&o)
+    loop(&o)
+    var h = Held { order: o }
+    within(&h)
+    print("\(o.id) \(o.codes.count) \(h.order.codes.count) \(h.order.codes[6])")
+}
+//=== a-reference-into-an-inout-parameter-s-bytes-is-stale-after-a-change
+//@ run: check
+//@ view: claims
+module Test
+@inline_layout
+public struct Item { public var value: U32 }
+@inline_layout
+public struct Bag { public var items: Item[] }
+public fn stale(_ bag: inout Bag) -> U32 {
+    let kept = &bag.items[0]
+    bag.items.append(Item { value: 1 })
+    return kept.value   //! S3061 this reference into parameter 'bag' is stale
+}
+public fn taken(_ bag: inout Bag) -> U32 {
+    bag.items.append(Item { value: 1 })
+    let kept = &bag.items[0]
+    return kept.value
+}
+//=== an-array-field-is-set
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+// #2144: what is assigned replaces what was there. #2146: from an array too.
+@inline_layout
+struct Tag { var code: U8; var text: U8[..8] }
+@inline_layout
+struct Part { var marks: U8[..3]; var ids: U32[] }
+@inline_layout
+struct Order { var id: U32; var codes: U16[..4]; var lines: U16[]; var part: Part; var tags: Tag[]; var name: U8[..8] }
+
+enum Bad: Error { Element }
+
+fn failing(_ fail: Bool) throws -> U16 {
+    if fail { throw Bad.Element }
+    return 9
+}
+
+fn show(_ o: Order) {
+    var text = "\(o.id):"
+    for c in o.codes { text += " \(c)" }
+    text += " |"
+    for c in o.lines { text += " \(c)" }
+    text += " |"
+    for c in o.part.marks { text += " \(c)" }
+    text += " |"
+    for c in o.part.ids { text += " \(c)" }
+    text += " |"
+    for t in o.tags { text += " \(t.code)\(t.text.toString())" }
+    print("\(text) | \(o.name.toString())")
+}
+
+@main
+fn main() {
+    var o = Order { id: 1, codes: [1, 2], lines: [1, 2], part: Part { marks: [1], ids: [7, 8] }, tags: [Tag { code: 1, text: "one" }], name: "n" }
+    let before = o
+    o.codes = [7]
+    o.lines = [4, 5, 6]
+    o.part.marks = [2, 3]
+    o.part.ids = [9]
+    o.tags = [Tag { code: 2, text: "two" }, Tag { code: 3, text: "" }]
+    show(o)
+    // A full one, as many as its bound whatever it held.
+    o.codes = [1, 2, 3, 4]
+    o.codes = [5, 6, 7, 8]
+    // One that reads the array it replaces.
+    o.lines = [o.lines[2], o.lines[0], U16(o.lines.count)]
+    show(o)
+    // One that throws leaves it as it was.
+    do { o.lines = [1, try failing(false), try failing(true)] } catch { print("thrown") }
+    show(o)
+    o.lines = [1, try! failing(false)]
+    let more: U16[] = [10, 20, 30]
+    o.lines = more
+    o.lines = before.lines
+    o.part.ids = U32[](repeating: 6, count: 3)
+    let kept = o.codes
+    o.codes = []
+    o.codes = kept
+    o.tags = before.tags
+    o.name = before.name
+    show(o)
+    let made = Order { id: 2, codes: kept, lines: more, part: before.part, tags: o.tags, name: "made" }
+    show(made)
+    o.codes = []
+    o.lines = []
+    o.part.ids = []
+    o.part.marks = []
+    o.tags = []
+    show(o)
+    show(before)
+    match Order.fromBytes(Bytes.of(made)) {
+        case .Ok(let read) => show(read)
+        case .Invalid(let why) => print(why)
+    }
+}
+//=== a-field-left-out-has-its-default
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+// #2145.
+@inline_layout
+struct Inner { var a: U8 = 3; var b: U16[] = [1, 2] }
+fn next() -> U32 { print("made"); return 6 }
+@inline_layout
+struct Order {
+    var id: U32 = 5
+    var name: U8[..4] = "ab"
+    var tags: U8[..4]
+    var on: Bool = true
+    var list: U16[] = [4, 5]
+    var inner: Inner = Inner { a: 9 }
+    var made: U32 = next()
+    var after: Order&<u32>? = none
+}
+@inline_layout
+struct Box<T> { var value: T; var more: U8 = 8 }
+
+fn show(_ d: Order) {
+    var text = "\(d.id) \(d.name.toString()) \(d.tags.count) \(d.on) \(d.made) \(d.inner.a)"
+    for each in d.list { text += " \(each)" }
+    for each in d.inner.b { text += " \(each)" }
+    print(text)
+}
+
+@main
+fn main() {
+    show(Order { tags: [] })
+    show(Order { id: 1, name: "", tags: [1], on: false, list: [], inner: Inner { b: [] }, made: 2 })
+    print(Box<U32> { value: 7 }.more)
+}
+//=== what-an-array-field-cannot-do
+//@ run: check
+//@ view: claims
+module Test
+// #2146: said where it is written, not when it is built.
+@inline_layout
+struct Line { var tags: U8[..4]; var qty: U16 }
+@inline_layout
+struct Order { var id: U32; var name: U8[..16]; var codes: U16[]; var lines: Line[] }
+
+fn change(_ xs: inout U16[]) { }
+fn total(_ xs: U16[:]) -> Int => xs.count
+
+fn all(_ o: inout Order, _ b: Order) -> U16[] {
+    o.codes.removeAll()   //! S3519 'o.codes' is an array in the bytes of an '@inline_layout' struct, and has no 'removeAll'
+    o.codes.insert(5, at: 0)   //! S3519 has no 'insert'
+    let kept = b.codes   //! S3519 is no value of its own
+    change(&o.codes)   //! S3519
+    print(o.lines[0].qty)   //! S3519 has elements that vary in size, 'Line'
+    o.lines[0].tags = [1, 2]   //! S3519 has elements that vary in size
+    print(kept.count)
+    print("\(o.codes)")   //! S3519 is no value of its own
+    return o.codes   //! S3519 is no value of its own
+}
+
+fn right(_ o: inout Order, _ b: Order, _ xs: U16[]) {
+    o.codes = xs
+    o.codes = b.codes
+    o.codes = []
+    o.codes.append(1)
+    o.codes[0] += 1
+    print("\(o.codes.count + total(o.codes) + o.codes[0..<1].count) \(o.codes.isEmpty) \(o.name.toString())")
+    let name = o.name
+    print("\(name.count) \(o.name[0])")
+    for line in o.lines { print(line.qty) }
+    let made = Order { id: 1, name: name, codes: b.codes, lines: b.lines }
+    print(made.id)
+}

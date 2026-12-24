@@ -1,14 +1,21 @@
 module Sable.Crypto.X509
 
 import Sable.IO
+import Sable.Time
 
 extension TrustStore {
     /// What the system trusts, read anew at each call: on macOS the
     /// Security framework's roots and what the user and the administrator
-    /// have set, on Windows the ROOT store without the Disallowed one, and
-    /// elsewhere the bundle of certificates the distribution has, or that
-    /// SSL_CERT_FILE or SSL_CERT_DIR names. Those are asked for wherever they
-    /// are set, instead of the system's.
+    /// have set, on Windows the ROOT store without the Disallowed one and
+    /// without the roots Windows distrusts for servers, and elsewhere the
+    /// bundle of certificates the distribution has, or that SSL_CERT_FILE or
+    /// SSL_CERT_DIR names. Those are asked for wherever they are set, instead
+    /// of the system's.
+    ///
+    /// A root of Windows' under which only what was issued until some time
+    /// counts comes with that time (`lastIssue(of:)`). On macOS a certificate
+    /// trusted for one host, one application or another such limit only is
+    /// not one of the roots.
     ///
     /// The certificates alone are the system's: what is asked of a path, and
     /// the mathematics, are this module's on every system.
@@ -73,21 +80,34 @@ extension TrustStore {
             return none
         }
 
-        var (trusted, distrusted) = NativeTrust.read(address)
-        if !distrusted.isEmpty {
-            let refused = TrustStore(distrusted)
-            var rest: Certificate[] = []
-            for certificate in trusted {
-                if !refused.contains(certificate) {
-                    rest.append(certificate)
+        let found = NativeTrust.read(address)
+        let refused = TrustStore(found.distrusted)
+        var trusted: Certificate[] = []
+        var lastIssues: [Int: UtcDateTime] = [:]
+        for i in 0..<found.trusted.count {
+            if !refused.contains(found.trusted[i]) {
+                if let last = found.lastIssues[i] {
+                    lastIssues[trusted.count] = last
                 }
-            }
 
-            trusted = rest
+                trusted.append(found.trusted[i])
+            }
         }
 
-        return TrustStore(trusted)
+        return TrustStore(trusted, lastIssues: lastIssues)
     }
+}
+
+/// The certificates of a block of the runtime's.
+struct NativeCertificates {
+    var trusted: Certificate[] = []
+
+    /// Those that must not be trusted.
+    var distrusted: Certificate[] = []
+
+    /// The last time of issue that counts under one of 'trusted', by its
+    /// place there.
+    var lastIssues: [Int: UtcDateTime] = [:]
 }
 
 /// The runtime's part (runtime/trust.c).
@@ -100,11 +120,11 @@ struct NativeTrust {
     @builtin("trust_free")
     unsafe static fn free(_ address: Int)
 
-    /// The certificates of the block at the address, which is freed: those
-    /// trusted, and those that must not be.
-    static fn read(_ address: Int) -> (Certificate[], Certificate[]) {
-        var trusted: Certificate[] = []
-        var distrusted: Certificate[] = []
+    /// The certificates of the block at the address, which is freed: what the
+    /// system says of each decided here.
+    static fn read(_ address: Int) -> NativeCertificates {
+        var found = NativeCertificates()
+        let now = UtcDateTime.now()
         unsafe {
             defer {
                 NativeTrust.free(address)
@@ -114,28 +134,61 @@ struct NativeTrust {
             var at = address + 8
             let end = at + count
             while at < end {
-                let isTrusted = RawPtr<U8>(address: at).load() == 1
-                let size = Int(RawPtr<U8>(address: at + 1).load(as: U32.self))
-                var der = U8[]()
-                der.reserveCapacity(size)
-                var i = 0
-                while i < size {
-                    der.append(RawPtr<U8>(address: at + 5).load(at: i))
-                    i += 1
+                let kind = RawPtr<U8>(address: at).load()
+                at += 1
+                let der = NativeTrust.bytes(&at) ?? []
+                var verdict: Bool? = kind == 1
+                var lastIssue: UtcDateTime? = none
+                if kind == 2 {
+                    let properties = WindowsRootProperties(
+                        disallowedTime: NativeTrust.bytes(&at), disallowedUsages: NativeTrust.bytes(&at), notBeforeTime: NativeTrust.bytes(&at), notBeforeUsages: NativeTrust.bytes(&at))
+                    verdict = !properties.isDisallowed(for: .serverAuth, at: now)
+                    lastIssue = properties.lastIssue(for: .serverAuth)
+                } else if kind == 3 {
+                    // Two bytes for each setting: its flags, and its result.
+                    let entries = NativeTrust.bytes(&at) ?? []
+                    var settings: MacTrustSetting[] = []
+                    for i in 0..<entries.count / 2 {
+                        let flags = entries[2 * i]
+                        settings.append(MacTrustSetting(result: Int(entries[2 * i + 1]), isForOtherPolicy: (flags & 1) != 0, isLimited: (flags & 2) != 0))
+                    }
+
+                    verdict = MacTrustSetting.verdict(settings)
                 }
 
-                at += 5 + size
-                if let certificate = try? Certificate.parse(der: der) {
-                    if isTrusted {
-                        trusted.append(certificate)
-                    } else {
-                        distrusted.append(certificate)
-                    }
+                guard let isTrusted = verdict, let certificate = try? Certificate.parse(der: der) else {
+                    continue
                 }
+
+                if !isTrusted {
+                    found.distrusted.append(certificate)
+                    continue
+                }
+
+                if let lastIssue {
+                    found.lastIssues[found.trusted.count] = lastIssue
+                }
+
+                found.trusted.append(certificate)
             }
         }
 
-        return (trusted, distrusted)
+        return found
+    }
+
+    /// The bytes at the place, after how many there are, and the place moved
+    /// past them; none where it says that there are none to have.
+    unsafe static fn bytes(_ at: inout Int) -> U8[]? {
+        let size = RawPtr<U8>(address: at).load(as: U32.self)
+        at += 4
+        if size == .max {
+            return none
+        }
+
+        var bytes = U8[]()
+        NativeMemory.append(from: RawPtr(address: at), byteCount: Int(size), to: &bytes)
+        at += Int(size)
+        return bytes
     }
 }
 

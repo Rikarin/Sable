@@ -215,6 +215,217 @@ import Generated
 fn main() {
     print(answer() + seven())
 }
+//=== a-file-it-may-only-read-is-not-mapped-to-be-written
+//@ steps
+// #2278: the interpreter opened the file again to write it, by its path, and
+// asked nobody. The system refuses such a mapping of a handle opened to read.
+sable check -q
+file data/input.txt
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "gen",
+    version: "0.1.0",
+    build: .script("build.sb", allowRead: ["data"]),
+}
+//--- build.sb
+module Build
+
+import Sable.IO
+
+fn main() {
+    let file = Runtime.fileOpen("data/input.txt", 1, 0)
+    let mapped = Runtime.fileMap(file, 5, 1)
+    let error = Runtime.fileError()
+    print("sable:warning=mapped \(mapped.count) error \(error) stored \(Runtime.fileMapStore(mapped, 0, [72, 65, 72, 65, 33]))")
+    // One opened to read and to write is mapped, and written.
+    let own = Path.join(Environment.variable("OUT_DIR")!, "own.txt")
+    try! File.write(own, "hello")
+    let writable = Runtime.fileOpen(own, 3, 0)
+    let shared = Runtime.fileMap(writable, 5, 1)
+    print("sable:warning=mapped \(shared.count) stored \(Runtime.fileMapStore(shared, 0, [72, 65])) \(try! File.read(own))")
+}
+//--- data/input.txt
+hello
+//--- src/lib.sb
+module Gen
+//=== a-file-is-not-opened-to-write-but-where-it-may
+//@ run: check -q
+//@ no-file
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "gen",
+    version: "0.1.0",
+    build: .script("build.sb", allowRead: ["data"]),
+}
+//--- build.sb
+module Build
+
+import Sable.IO
+
+fn main() {
+    print("sable:warning=opened \(Runtime.fileOpen("data/input.txt", 3, 0))")
+}
+//--- data/input.txt
+hello
+//--- src/lib.sb
+module Gen
+//=== a-native-library-is-not-opened
+//@ run: check -q
+//@ no-file
+// Its code runs as it is opened, and nothing confines it.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb") }
+//--- build.sb
+module Build
+
+import Sable.Interop
+
+fn main() {
+    unsafe {
+        print("sable:warning=opened \((try? DynamicLibrary.open("nothing-of-this-name")) != none)")
+    }
+}
+//--- src/lib.sb
+module Gen
+//=== a-link-that-leads-nowhere-cannot-lead-out-of-what-it-may-write
+//@ steps
+//@ requires: os:linux|macos
+// #2279: such a link was not followed, and was taken for a file in $OUT_DIR
+// that is not there yet; the system followed it, and made its target.
+cd gen
+sable check -q
+write gen/build.sb "module Build\n\nimport Sable.IO\n\nfn main() {\n    let link = \"target/dev/build/gen-0.1.0/out/up\"\n    _ = Runtime.linkPath(\"../../../../../../outside\", link, 2)\n    try! File.write(Path.join(link, \"new/file.txt\"), \"written outside\")\n}\n"
+sable check -q
+write gen/build.sb "module Build\n\nimport Sable.IO\n\nfn main() {\n    let link = \"target/dev/build/gen-0.1.0/out/round\"\n    _ = Runtime.linkPath(\"round\", link, 1)\n    try! File.write(link, \"written nowhere\")\n}\n"
+sable check -q
+write gen/build.sb "module Build\n\nimport Sable.IO\n\nfn main() {\n    let made = Environment.variable(\"OUT_DIR\")!\n    _ = Runtime.linkPath(\"kept.txt\", Path.join(made, \"inside\"), 1)\n    try! File.write(Path.join(made, \"inside\"), \"kept\")\n    print(\"sable:warning=\\(try! File.read(Path.join(made, \"kept.txt\")))\")\n}\n"
+sable check -q
+$ ls ../outside
+//--- outside/README
+Nothing else may come here.
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb") }
+//--- gen/build.sb
+module Build
+
+import Sable.IO
+
+fn main() {
+    let link = "target/dev/build/gen-0.1.0/out/link.txt"
+    _ = Runtime.linkPath("../../../../../../outside/new-file", link, 1)
+    try! File.write(link, "written outside")
+}
+//--- gen/src/lib.sb
+module Gen
+//=== a-junction-that-leads-nowhere-cannot-lead-out-of-what-it-may-write
+//@ steps
+//@ requires: os:windows cmd
+// The same on Windows, where a symbolic link asks for a privilege and a
+// junction does not (#2279).
+cd gen
+$ cmd /c mkdir own | -
+$ cmd /c "mklink /J own\\gone ..\\outside\\gone" | -
+sable check -q
+$ cmd /c dir /b ..\\outside
+//--- outside/README
+Nothing else may come here.
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package { name: "gen", version: "0.1.0", build: .script("build.sb", allowWrite: ["own"]) }
+//--- gen/build.sb
+module Build
+
+import Sable.IO
+
+fn main() {
+    print("sable:warning=made \(Runtime.createDirectory("own/gone", 0o777))")
+    try! File.write("own/gone/file.txt", "written outside")
+}
+//--- gen/src/lib.sb
+module Gen
+//=== a-program-by-its-path-is-the-packages-wherever-it-is-started-windows
+//@ steps
+//@ requires: os:windows cmd
+// The system took such a path from the directory the program was started in,
+// where a script may write one of its own (#2279); Windows from the build's.
+$ cmd /c "mkdir gen\\tools && copy %SystemRoot%\\System32\\hostname.exe gen\\tools\\say.exe" | -
+sable check -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Workspace { members: ["gen"] }
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "gen",
+    version: "0.1.0",
+    build: .script("build.sb", allowExec: ["tools/say.exe"]),
+}
+//--- gen/build.sb
+module Build
+
+import Sable.IO
+
+fn main() {
+    let made = Environment.variable("OUT_DIR")!
+    try! Directory.create(Path.join(made, "tools"))
+    let child = Runtime.spawn("tools/say.exe", [], [], 1 | 2 << 2 | 2 << 4, made, ["", "", ""])
+    print("sable:warning=started \(child != 0)")
+}
+//--- gen/src/lib.sb
+module Gen
+//=== a-program-by-its-path-is-the-packages-wherever-it-is-started-posix
+//@ steps
+//@ requires: os:linux|macos
+// The system took such a path from the directory the program was started in,
+// where a script may write one of its own (#2279).
+$ chmod +x gen/tools/say.sh | -
+sable check -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Workspace { members: ["gen"] }
+//--- gen/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "gen",
+    version: "0.1.0",
+    build: .script("build.sb", allowExec: ["tools/say.sh"]),
+}
+//--- gen/tools/say.sh
+#!/bin/sh
+echo the declared one
+//--- gen/build.sb
+module Build
+
+import Sable.IO
+import Sable.Text
+
+fn main() {
+    let made = Environment.variable("OUT_DIR")!
+    try! Directory.create(Path.join(made, "tools"))
+    let child = Runtime.spawn("tools/say.sh", [], [], 1 | 2 << 2 | 2 << 4, made, ["", "", ""])
+    if child == 0 {
+        print("sable:warning=not started")
+        return
+    }
+
+    while !Runtime.childEnded(child) { }
+    print("sable:warning=\(String.fromUtf8Lossy(Runtime.readSocket(Runtime.childPipe(child, 1), 100)).trimmed())")
+}
+//--- gen/src/lib.sb
+module Gen
 //=== writing-outside-what-it-declared-stops-the-build
 //@ run: check -q
 //@ no-file

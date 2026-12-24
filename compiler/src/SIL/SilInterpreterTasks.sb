@@ -172,14 +172,41 @@ extension SilInterpreter {
     }
 
     fn tryDequeue() -> InterpretedTask? {
+        if dueBand > 0, let task = runQueues[dueBand].removeFirst() {
+            return taken(task)
+        }
+
         for queue in runQueues {
             if let task = queue.removeFirst() {
-                task.queued = false
-                return task
+                return taken(task)
             }
         }
 
         return none
+    }
+
+    /// A task to run; and every so many, a lower band that has waited since
+    /// the last time has the next turn, as the runtime's lower_turn has it.
+    fn taken(_ task: InterpretedTask) -> InterpretedTask {
+        task.queued = false
+        dueBand = 0
+        tasksTaken += 1
+        if tasksTaken % 64 != 0 {
+            return task
+        }
+
+        let waited = waitedBands
+        waitedBands = runQueues.map({ !$0.isEmpty })
+        for i in 1..<runQueues.count {
+            let band = (lastTurn + i) % (runQueues.count - 1) + 1
+            if waited[band] && waitedBands[band] {
+                dueBand = band
+                lastTurn = band - 1
+                break
+            }
+        }
+
+        return task
     }
 
     var anyQueued: Bool {
@@ -683,6 +710,8 @@ extension SilInterpreter {
 
             case "task_actor_current" => return current.isolation
 
+            case "task_on_actor" => return isOnActor(SilInterpreter.integer(operands[0]))
+
             case "task_waitlist_new" => {
                 nextHandle += 1
                 waitLists[nextHandle] = InterpretedWaitList()
@@ -824,6 +853,14 @@ extension SilInterpreter {
                 let run = operands[0]! as! String
                 guard let function = silModule.find(run) else {
                     throw SilTrap("call to undefined @\(run)")
+                }
+
+                // On a thread of its own natively, and on no actor.
+                let task = current
+                let isolation = task.isolation
+                task.isolation = 0
+                defer {
+                    task.isolation = isolation
                 }
 
                 _ = try call(function, [operands[1]], depth + 1)

@@ -28,6 +28,67 @@ public struct LaterModules: Sendable {
 }
 
 extension Compilation {
+    /// Refuses a type that has the full name of a module of the program: a
+    /// type 'Color' of 'App' beside a module 'App.Color' (S2011). What each
+    /// declares would have one name in the program, 'App.Color.Marker', and
+    /// one would be read as the other (#2143). So would a type that a
+    /// function 'App.Color' declares in its body.
+    fn checkModuleNames() {
+        for unit in modules {
+            let steps = unit.name.split(separator: '.')
+            guard steps.count > 1 else {
+                continue
+            }
+
+            for count in 1..<steps.count {
+                guard let outer = getModule(steps[..<count].joined(separator: ".")), let same = Compilation.typeOrBody(steps[count...].toArray(), in: outer) else {
+                    continue
+                }
+
+                let what = same is NamedTypeSymbol ? "type" : "function"
+                let why = same is NamedTypeSymbol ? "what is declared in one would have the name of what is declared in the other"
+                    : "a type declared in its body would have the name of one of the module's"
+                let message = "the \(what) '\(unit.name)' has the full name of a module of the program: \(why); rename the \(what) or the module"
+
+                // One of a library is not the program's to change.
+                if !CoreLibrary.isStandardLibrary(outer.name), let declared = same.declarations.first, let tree = treeOf(declared) {
+                    reportDeclaration(.error(.ERR_TypeNamedAsModule, Symbol.nameTokenOf(same, declared)?.span ?? declared.span, message), tree)
+                } else if let tree = syntaxTrees.first(where: { $0.header.moduleName == unit.name }), let written = CompilationUnitSyntax.cast(tree.root)?.moduleName {
+                    reportDeclaration(.error(.ERR_TypeNamedAsModule, written.name.node.span, message), tree)
+                }
+            }
+        }
+    }
+
+    /// The type these names lead to from a module on, or the function on the
+    /// way to it that declares types in its body; none where there is none.
+    private static fn typeOrBody(_ steps: String[], in outer: ModuleSymbol) -> Symbol? {
+        var members = outer.members(named: steps[0])
+        for i in 0..<steps.count {
+            if let function = members.first(where: { ($0 as? FunctionSymbol)?.declarations.contains(where: { Compilation.declaresTypes($0) }) ?? false }) {
+                return function
+            }
+
+            guard let type = members.compactMap({ $0 as? NamedTypeSymbol }).first else {
+                return none
+            }
+
+            if i + 1 == steps.count {
+                return type
+            }
+
+            members = type.members(named: steps[i + 1])
+        }
+
+        return none
+    }
+
+    private static fn declaresTypes(_ declaration: SyntaxNode) -> Bool {
+        return declaration.descendantNodes().contains(where: { node in
+            DeclarationStatementSyntax.cast(node).map { FunctionDeclarationSyntax.cast($0.declaration.node) == none } ?? false
+        })
+    }
+
     /// Whether the files 'files', all of the program's modules up to one,
     /// check in this compilation as they do with only the standard library's
     /// files 'library'. They import none of the modules after them, so no

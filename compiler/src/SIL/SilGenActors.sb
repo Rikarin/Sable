@@ -18,10 +18,19 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
+/// Who alone may read an object's field.
+public enum FieldIsolation {
+    /// The object itself, an actor.
+    Own
+
+    /// The main actor.
+    Main
+}
+
 extension SilGen {
     /// The executor's three words: an inbox, a queue the actor's holder
     /// keeps, and the holder.
-    static var executorField: String => "$executor"
+    public static var executorField: String => "$executor"
     static var executorQueueField: String => "$executor.queue"
     static var executorHolderField: String => "$executor.holder"
 
@@ -34,6 +43,30 @@ extension SilGen {
     /// Declared '@MainActor', or inside a declaration that is; not one that
     /// is 'nonisolated', nor what is inside it.
     static fn onMainActor(_ symbol: Symbol) -> Bool => symbol.isOnMainActor
+
+    /// Who alone may read a stored field: its actor, or the main actor; none
+    /// where any thread may, as of a 'let' whose value is 'Sendable' (#2190).
+    /// By the type the field is declared with, so that it is one answer for
+    /// every instance of a generic actor.
+    static fn isolation(of field: FieldSymbol) -> FieldIsolation? {
+        if SilGen.isNonisolated(field) {
+            return none
+        }
+
+        let isMain = SilGen.onMainActor(field)
+        if !isMain && SilGen.actorOf(field) == none {
+            return none
+        }
+
+        if !field.isMutable && !field.isLazy {
+            var walked = HeldTypes(in: .forSymbol(field))
+            if Sendability.why(field.type, &walked) == none {
+                return none
+            }
+        }
+
+        return isMain ? .Main : .Own
+    }
 
     /// Whether a member is reached through the 'self' of the code it is in,
     /// written or not: isolation is to an actor, not to its type, so another
@@ -68,10 +101,13 @@ extension SilGen {
 
     /// The actor a member belongs to, if it is an actor's instance member.
     static fn actorOf(_ member: Symbol) -> NamedTypeSymbol? {
-        // A property's accessor is the property's.
+        // A property's accessor is the property's, and a subscript's the
+        // subscript's.
         var owner = member.containingSymbol
         if let property = owner as? FieldSymbol {
             owner = property.containingSymbol
+        } else if let indexed = owner as? FunctionSymbol, indexed.functionKind == .Subscript {
+            owner = indexed.containingSymbol
         }
 
         if let extensionSymbol = owner as? ExtensionSymbol {
@@ -124,7 +160,9 @@ extension FunctionLowering {
     /// The main actor's initialisers hop as its functions do; an actor's own
     /// run where they are called, as nobody else has the actor yet.
     fn crossing(_ callee: FunctionSymbol, _ receiver: BoundExpression?) -> (hops: Bool, main: Bool) {
-        let isCall = callee.functionKind == .Ordinary || callee.functionKind == .Accessor || callee.functionKind == .Initializer && SilGen.onMainActor(callee)
+        // A subscript written '=> e' is its own getter.
+        let isCall = callee.functionKind == .Ordinary || callee.functionKind == .Accessor || callee.functionKind == .Subscript
+            || callee.functionKind == .Initializer && SilGen.onMainActor(callee)
         if !function.type.isAsync || SilGen.isNonisolated(callee) || callee.isStatic && !SilGen.onMainActor(callee) || !isCall {
             return (hops: false, main: false)
         }

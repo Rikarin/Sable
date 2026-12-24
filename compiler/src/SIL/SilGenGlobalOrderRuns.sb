@@ -1,0 +1,776 @@
+module Compiler.SIL
+
+// What code runs with no call of it written, for the order the globals are
+// given their initial values in (SilGenGlobalOrder.sb): the members of a type
+// that what an expression does goes through, those the standard library calls
+// by a type's conformances, and the deinits of what goes.
+//
+// The standard library's own functions are not followed, however the program
+// is compiled: built, checked and interpreted it has them from its interface,
+// without their bodies, or from its files, and the order must be the same.
+// They name none of the program's globals, and what of the program's they may
+// run is said by what they are given: the types, by the protocols asked of
+// them, and the closures.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+/// The program's types and their members, as the order of the globals asks.
+final class OrderedTypes {
+    /// The members of every type, and those a protocol's extension gives, by
+    /// what a call of one is matched by (SilGen.orderKey).
+    var members: Dictionary<String, FunctionSymbol[]> = [:]
+
+    /// The program's types: with what is declared in a body, once code that
+    /// is followed declares it.
+    var types: NamedTypeSymbol[] = []
+
+    /// The types declared in the bodies followed so far, and whether one was
+    /// found since that was last asked.
+    var local: Set<NamedTypeSymbol> = Set()
+    var foundLocal: Bool = false
+
+    /// The program's classes that a class of the standard library's is a
+    /// superclass of.
+    var ofLibraryClasses: NamedTypeSymbol[] = []
+
+    /// Whether any type of the program's has a deinit.
+    var hasDeinits: Bool = false
+
+    /// The members that may run in place of one that is called (mayRun).
+    var standingIn: Dictionary<Symbol, FunctionSymbol[]> = [:]
+
+    /// What the standard library may run of a type by its conformance to a
+    /// protocol, and the deinits that a value of a type going may run.
+    var meeting: Dictionary<NamedTypeSymbol, Dictionary<NamedTypeSymbol, FunctionSymbol[]>> = [:]
+    var anyMeeting: Dictionary<NamedTypeSymbol, FunctionSymbol[]> = [:]
+    var deinits: Dictionary<NamedTypeSymbol, FunctionSymbol[]> = [:]
+
+    /// Whether a value of each type of the standard library's may hold a
+    /// closure.
+    var holdingClosures: Dictionary<NamedTypeSymbol, Bool> = [:]
+
+    init() { }
+
+    fn meet(_ type: NamedTypeSymbol, _ wanted: NamedTypeSymbol, _ found: FunctionSymbol[]) {
+        meeting.modify(type, default: [:]) { known in
+            known[wanted] = found
+        }
+    }
+}
+
+extension SilGen {
+    /// What members a call may go to are found by: a function's name, a
+    /// property's for its getter, and a setter's or a subscript's apart.
+    static fn orderKey(_ function: FunctionSymbol) -> String {
+        guard function.functionKind == .Accessor else {
+            return function.functionKind == .Subscript ? "[]" : function.name
+        }
+
+        let ending = function.name == "get" ? "" : "=" + function.name
+        if let field = function.containingSymbol as? FieldSymbol {
+            return field.name + ending
+        }
+
+        return "[]" + ending
+    }
+
+    /// The types of the program and what their members are found by, gathered
+    /// the first time that is asked.
+    var orderedTypes: OrderedTypes {
+        get {
+            if let known = typeMembers {
+                return known
+            }
+
+            let gathered = OrderedTypes()
+            typeMembers = gathered
+            for moduleSymbol in compilation.modules {
+                gatherTypeMembers(moduleSymbol.members, gathered)
+            }
+
+            // An array's extension declares its members on a type that is in
+            // no module's list.
+            for (_, declared) in compilation.declaredExtensions {
+                if let type = declared?.extendedType, type.extendedArray != none, !gathered.types.contains(type) {
+                    gatherTypeMembers([type], gathered)
+                }
+            }
+
+            return gathered
+        }
+    }
+
+    fn gatherTypeMembers(_ members: Symbol[], _ gathered: OrderedTypes) {
+        for symbol in members {
+            guard let type = symbol as? NamedTypeSymbol else {
+                continue
+            }
+
+            gatherTypeMembers(type.members, gathered)
+            let isProtocol = type.typeKind == .Protocol
+            if !isProtocol && SilGen.hasOfProgram(type) {
+                gathered.types.append(type)
+                gathered.hasDeinits = gathered.hasDeinits || SilGen.deinitOf(type) != none
+                var superclass = SilGen.superclassOf(type)
+                while let at = superclass, !SilGen.isStandardLibraryMember(at) {
+                    superclass = SilGen.superclassOf(at)
+                }
+
+                if superclass != none {
+                    gathered.ofLibraryClasses.append(type)
+                }
+            }
+
+            for member in type.members {
+                // Of a protocol, what its extensions give each type that has
+                // none of its own.
+                if isProtocol && !(member.containingSymbol is ExtensionSymbol) {
+                    continue
+                }
+
+                for function in functionsOf(member) {
+                    gathered.members[SilGen.orderKey(function), default: []].append(function)
+                }
+            }
+        }
+    }
+
+    /// Whether a type is the program's, or has an extension of its.
+    static fn hasOfProgram(_ type: NamedTypeSymbol) -> Bool =>
+        type.extendedArray != none || !SilGen.isStandardLibraryMember(type) || !type.extensions.allSatisfy({ SilGen.isStandardLibraryMember($0) })
+
+    /// The functions a member is: itself, or its accessors.
+    fn functionsOf(_ member: Symbol) -> FunctionSymbol[] {
+        var found: FunctionSymbol[] = []
+        if let field = member as? FieldSymbol {
+            if let getter = getterOf(field) {
+                found.append(getter)
+            }
+
+            if let setter = setterOf(field) {
+                found.append(setter)
+            }
+        } else if let function = member as? FunctionSymbol {
+            if function.functionKind != .Subscript {
+                return [function]
+            }
+
+            found.append(subscriptGetter(function) ?? function)
+            if let setter = subscriptSetter(function) {
+                found.append(setter)
+            }
+
+            if let modify = subscriptModifies[function] {
+                found.append(modify)
+            }
+        }
+
+        return found
+    }
+
+    /// Notes the types a body that is followed declares: only code that
+    /// runs it makes a value of one (#2127).
+    fn noteLocalTypes(_ function: FunctionSymbol) {
+        for symbol in function.localTypes {
+            let types = orderedTypes
+            guard let type = symbol as? NamedTypeSymbol, type.typeKind != .Protocol, !type.baseTypes.isEmpty, types.local.insert(type) else {
+                continue
+            }
+
+            types.foundLocal = true
+            types.standingIn = [:]
+            types.meeting = [:]
+            types.anyMeeting = [:]
+            types.deinits = [:]
+            gatherTypeMembers([type], types)
+            var superclass = SilGen.superclassOf(type)
+            while let at = superclass {
+                inherited.insert(at.originalDefinition)
+                superclass = SilGen.superclassOf(at)
+            }
+        }
+    }
+
+    /// Whether the type is, inherits from or conforms to another.
+    static fn isA(_ type: NamedTypeSymbol, _ other: NamedTypeSymbol) -> Bool {
+        if type.originalDefinition === other.originalDefinition || SilGen.supertypeOf(type, other) != none {
+            return true
+        }
+
+        if other.typeKind != .Protocol {
+            return false
+        }
+
+        return type.extendedArray != none ? other.originalDefinition.arrayConformers.contains(where: { $0 === type }) : Conversions.satisfies(type, other)
+    }
+
+    /// The members of the program's that the standard library may run of a
+    /// type it was told conforms to a protocol: what meets the protocol's
+    /// requirements, and those of the library's protocols that refine it,
+    /// whose defaults may stand for them.
+    fn meeting(_ given: NamedTypeSymbol, _ asked: NamedTypeSymbol) -> FunctionSymbol[] {
+        let type = given.originalDefinition
+        let wanted = asked.originalDefinition
+        let types = orderedTypes
+        if let known = types.meeting[type]?[wanted] {
+            return known
+        }
+
+        types.meet(type, wanted, [])
+        guard SilGen.isStandardLibraryMember(wanted), SilGen.hasOfProgram(type), SilGen.isA(type, wanted) else {
+            return []
+        }
+
+        var protocols = [wanted]
+        for supertype in Conversions.supertypes(wanted) {
+            if let base = (supertype as? NamedTypeSymbol)?.originalDefinition, !protocols.contains(base) {
+                protocols.append(base)
+            }
+        }
+
+        for supertype in Conversions.supertypes(type) {
+            if let refining = (supertype as? NamedTypeSymbol)?.originalDefinition, refining.typeKind == .Protocol, SilGen.isStandardLibraryMember(refining), !protocols.contains(refining),
+                SilGen.supertypeOf(refining, wanted) != none {
+                protocols.append(refining)
+            }
+        }
+
+        var found: FunctionSymbol[] = []
+        var made: NamedTypeSymbol[] = []
+        for each in protocols {
+            for member in each.members where member.containingSymbol === each {
+                for requirement in requirementsOf(member) {
+                    for candidate in types.members[requirement.key] ?? [] {
+                        guard candidate.functionKind == .Initializer || candidate.parameters.count == requirement.parameters, let owner = SilGen.owner(candidate)?.originalDefinition,
+                            !SilGen.isStandardLibraryMember(candidate), SilGen.isA(type, owner), !found.contains(candidate) else {
+                            continue
+                        }
+
+                        found.append(candidate)
+                        SilGen.namedIn(candidate.returnType, &made)
+                    }
+                }
+            }
+        }
+
+        types.meet(type, wanted, found)
+
+        // What they give is asked in turn for what the associated types'
+        // constraints say: the iterator of a sequence.
+        for each in protocols {
+            for associated in each.associatedTypes {
+                for constraint in SilGen.protocolsIn(associated.constraints) {
+                    for other in made where other.originalDefinition !== type {
+                        for more in meeting(other, constraint) {
+                            if !found.contains(more) {
+                                found.append(more)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        types.meet(type, wanted, found)
+        return found
+    }
+
+    /// Those of every type, for a value whose type only running the code says.
+    fn anyMeeting(_ asked: NamedTypeSymbol) -> FunctionSymbol[] {
+        let types = orderedTypes
+        if let known = types.anyMeeting[asked.originalDefinition] {
+            return known
+        }
+
+        // What a protocol's extension gives is that of many types.
+        var found: FunctionSymbol[] = []
+        var seen = Set<FunctionSymbol>()
+        for each in types.types {
+            for member in meeting(each, asked) where seen.insert(member) {
+                found.append(member)
+            }
+        }
+
+        types.anyMeeting[asked.originalDefinition] = found
+        return found
+    }
+
+    /// What the members that meet a protocol's requirement are found by.
+    fn requirementsOf(_ member: Symbol) -> (key: String, parameters: Int)[] {
+        if let field = member as? FieldSymbol {
+            return field.hasSetter ? [(key: field.name, parameters: 0), (key: field.name + "=set", parameters: 1)] : [(key: field.name, parameters: 0)]
+        }
+
+        guard let function = member as? FunctionSymbol else {
+            return []
+        }
+
+        let count = function.parameters.count
+        if function.functionKind == .Subscript {
+            return [(key: "[]", parameters: count), (key: "[]=set", parameters: count + 1), (key: "[]=modify", parameters: count)]
+        }
+
+        return [(key: function.name, parameters: count)]
+    }
+
+    /// The protocols that constraints name.
+    static fn protocolsIn(_ constraints: TypeSymbol[]) -> NamedTypeSymbol[] {
+        var found: NamedTypeSymbol[] = []
+        for constraint in constraints {
+            for part in CompositionTypeSymbol.partsOf(constraint) {
+                if let named = (part as? NamedTypeSymbol)?.originalDefinition, named.typeKind == .Protocol, !found.contains(named) {
+                    found.append(named)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The types with a declaration that a type is made of.
+    static fn namedIn(_ type: TypeSymbol, _ found: inout NamedTypeSymbol[]) {
+        if let named = type as? NamedTypeSymbol {
+            found.append(named)
+        }
+
+        if !(type is FunctionTypeSymbol) {
+            for part in type.componentTypes {
+                SilGen.namedIn(part, &found)
+            }
+        }
+    }
+
+    /// Adds what the standard library may run of a value of the type by the
+    /// protocols asked of it.
+    fn asks(_ type: TypeSymbol, _ protocols: NamedTypeSymbol[], _ found: inout GlobalReferences) {
+        if protocols.isEmpty {
+            return
+        }
+
+        if type is FunctionTypeSymbol {
+            return
+        }
+
+        // Which type it is is known only as the code runs: any that conforms.
+        let isOpen = type is TypeParameterSymbol || type is DependentMemberTypeSymbol || type is ExistentialTypeSymbol || type is OpaqueTypeSymbol
+        if isOpen {
+            for wanted in protocols {
+                found.maybe.append(contentsOf: anyMeeting(wanted))
+            }
+
+            return
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            for wanted in protocols {
+                found.maybe.append(contentsOf: meeting(named, wanted))
+                // It may be of a subclass.
+                if inherited.contains(named.originalDefinition) {
+                    for each in orderedTypes.types where each !== named.originalDefinition && SilGen.supertypeOf(each, named.originalDefinition) != none {
+                        found.maybe.append(contentsOf: meeting(each, wanted))
+                    }
+                }
+            }
+        } else if type is ArrayTypeSymbol {
+            for each in orderedTypes.types where each.extendedArray != none {
+                for wanted in protocols {
+                    found.maybe.append(contentsOf: meeting(each, wanted))
+                }
+            }
+        }
+
+        // An array, or a library's type, conforms by what it is made of.
+        for part in type.componentTypes {
+            asks(part, protocols, &found)
+        }
+    }
+
+    /// Adds what a call of a function of the standard library may run of the
+    /// program's: of the types it is given, what meets the protocols it asks
+    /// for; what its text is made by, of a value given for a type parameter
+    /// nothing is asked of; and the closures given it to keep.
+    fn calls(library function: FunctionSymbol, _ substitution: TypeSubstitution, _ receiver: BoundExpression?, _ arguments: BoundExpression[], _ result: TypeSymbol, _ found: inout GlobalReferences) {
+        var protocols: NamedTypeSymbol[] = []
+        var subjects = [result]
+        let add = { (constraints: TypeSymbol[], protocols: inout NamedTypeSymbol[]) in
+            for each in SilGen.protocolsIn(constraints) {
+                if !protocols.contains(each) {
+                    protocols.append(each)
+                }
+            }
+        }
+
+        for parameter in SilGen.ownParameters(function) {
+            add(parameter.constraints, &protocols)
+        }
+
+        for requirement in function.conformanceRequirements {
+            add([requirement.constraint], &protocols)
+            subjects.append(substitution.apply(requirement.subject))
+        }
+
+        for parameter in function.parameters {
+            if let existential = parameter.type as? ExistentialTypeSymbol {
+                add([existential.constraint], &protocols)
+            } else if let opaque = parameter.type as? OpaqueTypeSymbol {
+                add([opaque.constraint], &protocols)
+            }
+        }
+
+        if let owner = SilGen.owner(function)?.originalDefinition {
+            if owner.typeKind == .Protocol {
+                add([owner], &protocols)
+            }
+
+            for parameter in owner.typeParameters {
+                add(parameter.constraints, &protocols)
+            }
+
+            var container = function.containingSymbol
+            if function.functionKind == .Accessor, let member = container, !(member is NamedTypeSymbol) {
+                container = member.containingSymbol
+            }
+
+            if let ext = container as? ExtensionSymbol {
+                for requirement in ext.conformanceRequirements {
+                    add([requirement.constraint], &protocols)
+                    subjects.append(substitution.apply(requirement.subject))
+                }
+            }
+        }
+
+        for parameter in substitution.parameters {
+            if let given = substitution.lookup(parameter) {
+                subjects.append(given)
+            }
+        }
+
+        if let on = receiver {
+            subjects.append(SilGen.asMade(on).type)
+            if let written = on as? BoundTypeExpression {
+                subjects.append(written.referencedType)
+            }
+        }
+
+        for (i, argument) in arguments.enumerated() {
+            let given = SilGen.asMade(argument).type
+            subjects.append(given)
+            if i < function.parameters.count, let parameter = function.parameters[i].type as? TypeParameterSymbol, parameter.constraints.isEmpty, function.typeParameters.contains(parameter) {
+                writes(given, &found)
+            }
+        }
+
+        for subject in subjects {
+            asks(subject, protocols, &found)
+            drops(subject, &found)
+            overrides(subject, &found)
+
+            // A closure it was given, now or before, and kept.
+            found.callsUnknown = found.callsUnknown || mayHoldClosure(subject)
+        }
+    }
+
+    /// Whether the standard library may have a closure in a value of the
+    /// type to call. One the program's own types hold is called by their
+    /// members alone, which are followed.
+    fn mayHoldClosure(_ type: TypeSymbol) -> Bool {
+        if type is FunctionTypeSymbol {
+            return true
+        }
+
+        if type.componentTypes.contains(where: { mayHoldClosure($0) }) {
+            return true
+        }
+
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, SilGen.isStandardLibraryMember(named) else {
+            return false
+        }
+
+        if let known = orderedTypes.holdingClosures[named] {
+            return known
+        }
+
+        orderedTypes.holdingClosures[named] = false
+        let holds = SilGen.partTypes(named).contains(where: { $0 is ExistentialTypeSymbol || mayHoldClosure($0) })
+        orderedTypes.holdingClosures[named] = holds
+        return holds
+    }
+
+    /// The value as it was made, before it was converted to a type that says
+    /// less of it.
+    static fn asMade(_ expression: BoundExpression) -> BoundExpression {
+        var at = expression
+        while let conversion = at as? BoundConversion, conversion.conversionKind == .Existential || conversion.conversionKind == .Upcast || conversion.conversionKind == .Identity {
+            at = conversion.operand
+        }
+
+        return at
+    }
+
+    /// Adds the members of a class of the program's that override one of a
+    /// class of the standard library's, which may call them.
+    fn overrides(_ type: TypeSymbol, _ found: inout GlobalReferences) {
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, named.typeKind == .Class, !SilGen.isStandardLibraryMember(named) || inherited.contains(named) else {
+            return
+        }
+
+        for each in orderedTypes.ofLibraryClasses where each === named || SilGen.supertypeOf(each, named) != none {
+            for member in each.members {
+                if (member as? FunctionSymbol)?.isOverride ?? (member as? FieldSymbol)?.isOverride ?? false {
+                    found.maybe.append(contentsOf: functionsOf(member))
+                }
+            }
+        }
+    }
+
+    /// Adds what writing a value of the type as text runs: what the type, or
+    /// an array's elements, write themselves with. The fields of one that has
+    /// nothing are shown by reflection, which runs no code of theirs.
+    fn writes(_ type: TypeSymbol, _ found: inout GlobalReferences) {
+        var protocols: NamedTypeSymbol[] = []
+        if let formattable = core.formattable {
+            protocols.append(formattable)
+        }
+
+        if let debug = core.unit.type(named: "Debug"), debug.typeKind == .Protocol {
+            protocols.append(debug)
+        }
+
+        asks(type, protocols, &found)
+    }
+
+    /// The types of what a value of the type holds: its stored fields, and
+    /// what its cases carry; a superclass's among them.
+    static fn partTypes(_ type: NamedTypeSymbol) -> TypeSymbol[] {
+        var found: TypeSymbol[] = []
+        for member in type.members {
+            if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed, field.referenceKind == .Strong {
+                found.append(field.type)
+            } else if let unionCase = member as? UnionCaseSymbol {
+                for carried in unionCase.payload {
+                    found.append(carried.type)
+                }
+            }
+        }
+
+        if let superclass = SilGen.superclassOf(type) {
+            found.append(superclass)
+        }
+
+        return found
+    }
+
+    /// Adds the deinits that a value of the type may run as it goes: its own,
+    /// and those of what it holds. Whether it goes, and is the last to hold
+    /// an object, is known only as the code runs.
+    fn drops(_ type: TypeSymbol, _ found: inout GlobalReferences) {
+        if !orderedTypes.hasDeinits {
+            return
+        }
+
+        var held = Set<FunctionSymbol>()
+        var seen = Set<NamedTypeSymbol>()
+        deinitsHeld(type, &seen, &held, &found.maybe)
+    }
+
+    /// Adds each deinit once ('held' has those added), and looks into each
+    /// type once: many fields may lead to one, and types hold each other.
+    fn deinitsHeld(_ type: TypeSymbol, _ seen: inout Set<NamedTypeSymbol>, _ held: inout Set<FunctionSymbol>, _ found: inout FunctionSymbol[]) {
+        if type is FunctionTypeSymbol {
+            return
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            let wanted = SilGen.protocolsIn([existential.constraint])
+            for each in orderedTypes.types where !seen.contains(each) && wanted.allSatisfy({ SilGen.isA(each, $0) }) {
+                deinitsHeld(each, &seen, &held, &found)
+            }
+
+            return
+        }
+
+        for part in type.componentTypes {
+            deinitsHeld(part, &seen, &held, &found)
+        }
+
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, !SilGen.isStandardLibraryMember(named), !seen.contains(named) else {
+            return
+        }
+
+        if let known = orderedTypes.deinits[named] {
+            seen.insert(named)
+            for each in known where held.insert(each) {
+                found.append(each)
+            }
+
+            return
+        }
+
+        // Kept only of a type asked for on its own: one reached from what
+        // holds it leaves out what was looked into before it.
+        let isFirst = seen.isEmpty
+        let start = found.count
+        seen.insert(named)
+        if let written = SilGen.deinitOf(named), held.insert(written) {
+            found.append(written)
+        }
+
+        for part in SilGen.partTypes(named) {
+            deinitsHeld(part, &seen, &held, &found)
+        }
+
+        if inherited.contains(named) {
+            for each in orderedTypes.types where !seen.contains(each) && SilGen.superclassOf(each)?.originalDefinition === named {
+                deinitsHeld(each, &seen, &held, &found)
+            }
+        }
+
+        if isFirst && held.count == found.count - start {
+            orderedTypes.deinits[named] = found[start..<found.count].toArray()
+        }
+    }
+
+    /// Adds the setters, and a subscript's 'modify', that writing to a place
+    /// runs: its own, and those of what it is part of.
+    fn writes(place: BoundExpression, _ found: inout GlobalReferences) {
+        var at: BoundExpression? = place
+        while let here = at {
+            at = none
+            if let access = here as? BoundFieldAccess {
+                if let setter = setterOf(access.field) {
+                    if let owner = access.field.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol {
+                        dispatch(setter, setter, SilGen.orderKey(setter), 1, access.receiver, &found)
+                    } else if SilGen.isStandardLibraryMember(access.field) {
+                        calls(library: setter, access.substitution, access.receiver, [], access.type, &found)
+                    } else {
+                        dispatch(setter, setter, SilGen.orderKey(setter), setter.parameters.count, access.receiver, &found)
+                    }
+                }
+
+                if !access.writesObject {
+                    at = access.receiver
+                }
+            } else if let index = here as? BoundIndexAccess {
+                if let function = index.subscriptFunction {
+                    if SilGen.isStandardLibraryMember(function) {
+                        calls(library: function, index.substitution, index.receiver, index.indices, index.type, &found)
+                    } else {
+                        for accessor in [subscriptSetter(function), subscriptModifies[function]] {
+                            if let run = accessor {
+                                dispatch(run, run, SilGen.orderKey(run), run.parameters.count, index.receiver, &found)
+                            }
+                        }
+                    }
+                }
+
+                if !index.writesObject {
+                    at = index.receiver
+                }
+            } else if let element = here as? BoundTupleElementAccess {
+                at = element.receiver
+            } else if let conversion = here as? BoundConversion {
+                at = conversion.operand
+            } else if let unary = here as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+                at = unary.operand
+            }
+        }
+    }
+
+    /// Adds what a loop over a value of the type runs: what gives its
+    /// iterator, and the iterator's 'next'.
+    fn iterates(_ type: TypeSymbol, _ found: inout GlobalReferences) {
+        var named: NamedTypeSymbol[] = []
+        SilGen.namedIn(type, &named)
+        var isOpen = type is TypeParameterSymbol || type is ExistentialTypeSymbol || type is OpaqueTypeSymbol || type is DependentMemberTypeSymbol
+        var seen = Set<NamedTypeSymbol>()
+        while let each = named.popLast()?.originalDefinition {
+            if !seen.insert(each) || SilGen.isStandardLibraryMember(each) && each.typeKind != .Protocol {
+                continue
+            }
+
+            isOpen = isOpen || each.typeKind == .Protocol
+            for name in SilGen.iterating {
+                for member in each.members(named: name) {
+                    if let function = member as? FunctionSymbol, function.parameters.isEmpty {
+                        found.maybe.append(function)
+                        SilGen.namedIn(function.returnType, &named)
+                    }
+                }
+            }
+        }
+
+        if isOpen {
+            for name in SilGen.iterating {
+                found.maybe.append(contentsOf: (orderedTypes.members[name] ?? []).filter({ $0.parameters.isEmpty }))
+            }
+        }
+    }
+
+    static var iterating: String[] => ["makeIterator", "makeAsyncIterator", "next"]
+
+    /// Adds what an expression or a statement runs with no call of it
+    /// written, where it is no call itself.
+    fn runsUnwritten(_ node: BoundNode, _ found: inout GlobalReferences) {
+        if let assignment = node as? BoundAssignment {
+            writes(place: assignment.target, &found)
+            drops(assignment.target.type, &found)
+        } else if let unary = node as? BoundUnaryOperator {
+            if unary.operatorKind == .AddressOf {
+                writes(place: unary.operand, &found)
+            }
+        } else if let text = node as? BoundInterpolatedString {
+            for part in text.parts where !(part is BoundLiteral) {
+                writes(SilGen.asMade(part).type, &found)
+            }
+        } else if let hole = node as? BoundInterpolationHole {
+            writes(SilGen.asMade(hole.value).type, &found)
+        } else if let hole = node as? BoundHoleText {
+            writes(SilGen.asMade(hole.value).type, &found)
+        } else if let binary = node as? BoundBinaryOperator {
+            // Part by part, where there are any.
+            if let parts = binary.structural {
+                let ran = referencesOf([parts.equal])
+                found.maybe.append(contentsOf: ran.functions)
+                found.maybe.append(contentsOf: ran.maybe)
+            } else if binary.method == none && binary.operatorKind != .ReferenceEqual && binary.operatorKind != .ReferenceNotEqual, let equatable = core.unit.type(named: "Equatable") {
+                asks(binary.left.type, [equatable], &found)
+            }
+        } else if let loop = node as? BoundForEach {
+            iterates(SilGen.asMade(loop.sequence).type, &found)
+        } else if node is BoundRange || node is BoundDictionary {
+            asksOfArguments((node as! BoundExpression).type, &found)
+        } else if let record = node as? BoundRecordExpression {
+            drops(record.type, &found)
+        } else if let made = node as? BoundUnionCaseConstruction {
+            drops(made.type, &found)
+        } else if let indirect = node as? BoundIndirectCall {
+            drops(indirect.type, &found)
+        } else if let pattern = node as? BoundRecordPattern {
+            for entry in pattern.fields {
+                if let getter = getterOf(entry.field) {
+                    var read = GlobalReferences()
+                    dispatch(getter, getter, SilGen.orderKey(getter), getter.parameters.count, none, &read)
+                    found.maybe.append(contentsOf: read.functions)
+                    found.maybe.append(contentsOf: read.maybe)
+                }
+            }
+        } else if let expression = node as? BoundFromExpression, let call = expression.made as? BoundCall {
+            found.functions.append(call.function)
+        }
+    }
+
+    /// Adds what a library's generic type runs of its arguments, by what it
+    /// asks of each: a dictionary of its keys.
+    fn asksOfArguments(_ type: TypeSymbol, _ found: inout GlobalReferences) {
+        guard let named = type as? NamedTypeSymbol else {
+            return
+        }
+
+        let parameters = named.originalDefinition.typeParameters
+        for i in 0..<named.typeArguments.count where i < parameters.count {
+            asks(named.typeArguments[i], SilGen.protocolsIn(parameters[i].constraints), &found)
+        }
+    }
+}

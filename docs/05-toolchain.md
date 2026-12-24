@@ -222,7 +222,7 @@ given another meaning is, and is said in the release's notes. The types:
 | `release` | `toolchain list --available` | `version`, `date` (ISO 8601, or null), `build` (whether there is one for `platform`), `platform`, `notes` (an address, or null), `installed` |
 | `target` | `target list` | `triple`; `host` (whether it is this machine's), `buildable`, and `missing` (`[{name, message}]`), what a build for it needs that is not here: `windowsSdk`, `linuxSysroot`, `macosSdk`, `msvcTools`, `wasiLibc`, `xcode`, `androidNdk`, `cCompiler`, `wasmLd`, `wasmBuiltins`; its sysroot: `release` (null where Sable makes none), `state` (`installed`, `another sysroot`, `provided`, `found`, `not installed`), `directory` (or null) |
 | `tool` | `tool list` | `name`, `package`, `version`, `path` |
-| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `directory` |
+| `cachedPackage`, `buildEntry`, `cacheSummary` | `cache list` | a package fetched: `name`, `directory`, `bytes`, `lastUsed`; a build entry: `key`, `directory`, `package`, `kind`, `target`, `profile` (or null), `detail` (what tells it from another that is otherwise the same, or null), `bytes`, `lastUsed`, `current` (this compiler's); then `packages`, `packageBytes`, `buildEntries`, `buildBytes`, `unfinishedEntries`, `unfinishedBytes`, `brokenEntries`, `brokenBytes`, `compilerRecords`, `compilerRecordBytes`, `directory` |
 | `location` | `query` | `caller` (of `callers`: the function's qualified name), `file`, `line`, `column`, `endLine`, `endColumn`, `text` (the source line) |
 | `symbol` | `query symbols` | `kind` (`function`, `struct`…), `name` (qualified), the place as `location`'s, `text` (the declaration's head) |
 | `description` | `query type` | `file`, `line`, `column` (what was asked), `signature`, `in` (the type or module that has it), `documentation` |
@@ -1655,10 +1655,18 @@ error.
 | `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
 | `rpath` | `false` | the executable looks for shared libraries beside itself (`$ORIGIN`, `@executable_path`); a warning on Windows, which does already |
 | `exclusivity` | `"checked"` / `"unchecked"` | keeps or drops the dynamic exclusivity checks (docs/02 §2.3) |
-| `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap |
+| `overflow-checks` | `true` | `false`: integer `+ - *`, negation, `abs` and `as` wrap rather than trap, in the standard library's code too, but for the `Int` arithmetic its memory safety rests on (below) |
 | `arc-checks` | `true` / `false` | compiled code's retain and release trap on an object whose count is already zero — whose deinit has run — rather than count freed memory |
 | `debug-assertions` | unoptimised | `DEBUG` rather than `RELEASE` for `#if` (SYNTAX.md §21) in every package's files |
 | `leak-check` | `false` | `sable run` reports what the program leaves alive |
+
+With `overflow-checks = false` safe code is memory safe all the same. A size
+or an index that wraps would have the standard library read and write memory
+that is not its own, so in those of its files that handle memory (the ones
+with `unsafe` code) arithmetic on `Int`, and a conversion to or from it, traps
+on overflow whatever the profile says. The rest of the library, other integer
+types there, and every package's own code wrap: a package that does `unsafe`
+work on sizes it computed has to check them itself (`checkedMul`).
 
 The SIL passes each opt-level runs (`SilPassManager.ForLevel`):
 
@@ -2758,13 +2766,20 @@ finds it whatever changed. It holds:
   accessor's or a subscript's with a body of its own, an entry file's
   top-level code; a local function or a closure is its body's — under its
   file and the names of the declarations around it, with its print (its
-  declaration's tokens, body included, after its file's module and imports,
-  without places: a body moved by a line is the same body) and the names it
-  uses: those it writes, those of the named types its expressions have,
-  which it may use without writing them, and, of a unit whose parts are kept,
-  those of the program's types whose layout the code of its functions has
-  (`LayoutNames`, #1755): `init() {}` gives each property its initial value,
-  which may be made of types nothing of the type names;
+  declaration's tokens, body included, after its file's module and imports
+  and what is written around it (`BodySurroundings`, #2415: the type,
+  parameters and attributes of the property or subscript an accessor is of,
+  and all but the members of the types and extensions it is in), without
+  places: a body moved by a line is the same body) and the names it
+  uses: those it writes and that are written around it, those of every type
+  its expressions have, whatever it is made of (`TypeSymbol.componentTypes`,
+  which each kind of type says, #2416), which it may use without writing
+  them, and, of a unit whose parts are kept, those of the program's types
+  whose layout the code of its functions has (`LayoutNames`, #1755,
+  `SilType.componentTypes`): `init() {}` gives each property its initial
+  value, which may be made of types nothing of the type names; and each
+  member one of these finds on a type it uses, as `Type.member`, the ones
+  its code calls without a name among them (`next` of a `for`);
 - each of those names' fingerprint as it was when the body was checked.
 
 A name's fingerprint is that of every declaration of the program under it,
@@ -2773,14 +2788,35 @@ top-level declaration's print (a type's with its members' signatures, so a
 member's change reaches the bodies that use the type), the members of
 types and extensions with code another unit lowers, the members of
 extensions, and what each extension conforms its type to, under the type's
-name; each taken without its places (`DeclarationPrint.shape`, in the
-`.sbi` since its version 7). A global, a constant and a function `fn
+name; each taken without its places (`DeclarationPrint.shape`). A global, a constant and a function `fn
 Type.f` adds are under the name code uses them by (`DeclarationPrint.called`);
 imports are in their file's bodies' prints; what is left under everyone's
 name (an operator, a `comptime` block) every body uses. A name no
 declaration of the program has (a local's, the standard library's) has the
-empty fingerprint, so one declared now reaches the bodies that wrote it. So
-an added overload reaches the bodies writing its name, a changed signature
+empty fingerprint, so one declared now reaches the bodies that wrote it.
+
+**What a declaration is made of** (#2415-#2419). A declaration reads the
+same though what it is written with is something else now: `fn g(_ x: A =
+h()) throws(Bad)` puts an `A`, a call of `h` and a `Bad` into a body that
+writes only `g()`. So the `.sbi` (since its version 8) has, of each
+declaration, those in types and extensions too, the names it is written
+with (`DeclarationMakeup`): of a type its header, stored properties with
+their initial values, cases and aliases; of an extension its header; of an
+alias or an associated type all of it; of a member, a global or a constant
+its attributes, type parameters, parameters with their defaults, result,
+error, constraints and initial value, and its body where that says what the
+`some` of its result is (what a `const` function computes reaches by any
+change the bodies that have it computed). They are read off all of the declaration but what
+is left out by name (its own name, its parameters', a body), so that what a
+new kind of syntax writes is among them. A name's fingerprint takes in
+those of all the names its declarations are made of, all the way down
+(`NameFingerprints.of`; declarations made of one another have one print
+between them). A member's is under `Type.member`, so that a changed member
+of a type reaches what uses that member rather than all that uses the type's
+name. A name is not resolved here, so a body may be reached by another
+declaration of the same name; it is never passed over.
+
+So an added overload reaches the bodies writing its name, a changed signature
 those that call it, a new conformance those using a value of the type, and
 an extension that changes what a name finds (a method of a type's own
 rather than a protocol's default) those writing the name;
@@ -2825,15 +2861,15 @@ always inlined it copies, the print hash of each function of the shared
 part, the functions each part that calls one has its own copy of (those
 always inlined: a part written takes their SIL from the part kept that has
 them, as it has no symbol of theirs to link with), and which instances of generic functions each function asked for,
-with where it is. Each part emitted also saves its functions' SIL beside its object
+with where it is; and what each global is laid out as, whose memory is in
+the shared part: where one's type is another size now, the unit is lowered
+whole. Each part emitted also saves its functions' SIL beside its object
 (`<key>.sil`, `SilPrinter.printExact`), its first line naming the types'
 declarations it is read with (`<hash>.head`).
 
 The next build of the unit with the same settings reaches: each body that
 is new, whose text or column changed, that was warned of, or that uses a
-name whose fingerprint (above) changed — a name's fingerprint takes in
-the types a type's layout, vtable or witnesses depend on, and #996's
-summary of a function; each instance of a generic function whose code names
+name whose fingerprint (above) changed; each instance of a generic function whose code names
 a type of the program declared otherwise now, whose layout it has though the
 generic's body names no such type, with its part and what asks for it, and
 the shared part where its functions, or what it registers, name one
@@ -3541,7 +3577,9 @@ An archive holds nothing of the program it was first built for: what a
 library's code asks of every type that conforms to a protocol (a cast to
 `any Disposable`, a type opened as `Hashable`) it makes for the types it sees
 alone, and its entry's `.asks` says what it asked, which the program's units
-make for theirs (#953, docs/06 §6.2). A unit of the program's own keeps the
+make for theirs (#953, docs/06 §6.2), and no type of the program's is laid
+out in it: not that of a `const` or of a `let` made of literals, which every
+other unit asks after (`SilGen.mayName`, #1755). A unit of the program's own keeps the
 same beside its object, and the unit the program starts in, compiled after
 the others, makes it for their types: it is compiled again when they ask for
 something else (`.asked`). A unit's key has its dependencies' entries, since
@@ -3885,6 +3923,14 @@ with them, and needed by nothing at run time:
   one another may each give a type a member of one name (spec/SYNTAX.md §11).
   The module comes last, after the parameters an overload is told by. The type's
   own module's extensions name a member as its body does.
+- **No two types have one name** (`TypeSymbol.path`, `SymbolPaths`), and the
+  names of all that is made for a type begin with its own. One a body declares
+  is named through the body, which says what tells it from its siblings, only
+  where it has some: `App.f.S`, and of two `f`, `App.f$Int.S` and
+  `App.f$String.S`, `App.f$Int$by$x.S` where the labels differ, and last a
+  number. A closure is `$0`, `$1` in what it is written in, and a type an
+  extension nests in another module's type is `App.$Theirs.Outer.S`. Two that
+  had one name all the same are an error of the build.
 - **Shortened by substitutions** (`SymbolNames`), as Swift's mangling is:
   a name is written chain by chain — a qualified name such as
   `Sable.Core.Collection` — and a run of a chain's parts is `~` and a letter
@@ -3974,7 +4020,8 @@ record of the types it laid out, its `.asks` of a program's types (above),
 the library's interface `<unit>.sbi`
 (its symbols and SIL, `LibraryInterface`), for the standard library the
 declarations a program takes from it, `std.symbols`, and `entry.txt`, the key it was
-made for and the profile of the build that made it.
+made for, the profile of the build that made it, and the name and size of
+each of those files.
 
 A **dependency** from a registry or git — one whose own dependencies are too
 — is a library unit like the standard library (`UnitPlan.Package`): its
@@ -4024,7 +4071,12 @@ The key is a SHA-256 over:
 An entry is made in a temporary directory beside where it goes and renamed
 into place, so builds running at once and the language server see it whole
 or not at all; two builds that need the same entry at once each make it,
-and the first to rename keeps it. A unit whose archive does not link, or
+and the first to rename keeps it. A write that fails while one is made fails
+it, and one that cannot be renamed into place (Windows refuses while another
+program has a file of it open) is tried again for two seconds and then fails
+the build with the system's reason (#2314). An entry that has lost a file
+since, or has one of another size than `entry.txt` says, is moved away and
+made again by the build that needs it (#2312). A unit whose archive does not link, or
 whose `.abi` disagrees with the program's, makes the build compile the
 program whole, as with any unit: a note names the two units and the type, and
 with `-v` what each has of it. Only the units of the build are compared:
@@ -4038,13 +4090,21 @@ where two are of the same package, target and profile, what tells each from
 the others: a version, a flag, a module, a feature, as in `(release, -flto)`
 (#1412). Its JSON has each entry either way. `sable cache
 prune [--max-age <days>]` removes the entries another build of the compiler
-wrote, and its records that a library checks cleanly (below), the entries,
-packages and evaluated manifests no build has used in that many days
-(default 30), and what an interrupted build left half-made: a
-`<hash>.tmp-<pid>-…` directory whose process is gone, or that is older than
-a day. A build removes those too as it starts, and `sable cache list` counts
-what is unfinished, being made or left, in its last line (#1414); `sable cache
-clean` removes everything, the records too. `sable cache warm [--target <triple>]
+wrote, its records that a library checks cleanly and its library symbols
+(`library-checked/` and `library-symbols/`, below), the entries, packages
+and evaluated manifests no build has used in that many days (default 30),
+entries that lost a file, and what an interrupted build left
+half-made: a `<hash>.tmp-<pid>-…` directory whose process is gone, or that is
+older than a day. A build removes those too as it starts, and `sable cache
+list` counts what is unfinished, being made or left, and what is broken in
+its last line (#1414), and the records kept for each compiler, those two and
+the identities (`compiler-identity/`, a file for each executable, which
+`prune` removes by age), which can be most of a cache where the compiler is
+developed (#2315); `sable cache clean` removes everything, the records
+too. Each is renamed out of the way before it is deleted, so that no build
+finds half of one. What cannot be removed, as a file another program has open
+on Windows, is named with the reason and not counted: a warning of `prune`,
+an error of `clean`, which then exits with 1 (#2313). `sable cache warm [--target <triple>]
 [--profile dev|release]` makes the entries a build for that target and
 profile needs now: the runtime, and the standard library alone and with each
 module a program may import (`--import <Module>` for one set). With
@@ -4685,9 +4745,12 @@ the declaration is enforced, not trusted:
 - It reads under `allowRead` and `allowWrite`, writes under `allowWrite`, and
   always reads and writes its own `$OUT_DIR`
   (`target/<profile>/build/<package>-<version>/out`). Paths are taken from
-  the package's directory with links followed, so a link cannot lead out.
+  the package's directory with links followed, so a link cannot lead out, one
+  to what does not exist yet neither: what is done is done where it leads.
+- It opens no native library, whose code nothing would confine.
 - It runs only the programs `allowExec` names. Such a program is a process of
   its own, which the interpreter cannot confine: `allowExec` is the line.
+  One named by a path is the package's, whatever directory it is started in.
   A name in `allowExec` that is an executable of one of the package's
   `tools:` (§5.2.2) runs that tool, built for this machine at the version the
   lock file holds, before the script starts — exactly that executable, never

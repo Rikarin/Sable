@@ -795,7 +795,13 @@ extension Binder {
 
         for (i, element) in pattern.elements.toArray().enumerated() {
             if let rest = RestPatternSyntax.cast(element.node) {
-                restIndex = i
+                // How many elements each took would be anyone's guess (#2548).
+                if restIndex >= 0 {
+                    error(.ERR_PatternTypeMismatch, rest.node.span, "an array pattern has one '...' at most: with two, nothing says which elements each stands for")
+                } else {
+                    restIndex = i
+                }
+
                 if let identifier = rest.identifier {
                     // In a case only 'let' binds (#890).
                     if comparingNames && rest.letKeyword == none {
@@ -855,19 +861,34 @@ extension Binder {
         // that, so 'case let v' after 'case none' is the value.
         var remaining = subject.type
 
+        // Whether the subject is a binding no arm before has written: what
+        // its patterns ran, or its 'where', which was not what matched, may
+        // have (#2546).
+        let matched = Binder.bindingOf(subject)
+        var isUnwritten = matched != none
+
         for armSyntax in syntax.arms {
             pushScope()
-            pushNarrowing(narrowingsLeft(subject, remaining))
+            var frame = isUnwritten ? narrowingsLeft(subject, remaining) : [:]
+            if let binding = matched, isUnwritten, frame[binding] == none {
+                frame[binding] = []
+            }
+
+            pushNarrowing(frame)
+            let depth = narrowed.count
 
             var patterns: BoundPattern[] = []
             var guardExpression: BoundExpression? = none
 
             if let arm = MatchArmSyntax.cast(armSyntax) {
                 patterns = bindAlternatives(arm.patterns.toArray(), { self.bindArmPattern($0, subject.type, remaining) })
+                patternsRan(patterns)
 
                 if let clause = arm.whereClause {
                     guardExpression = bindWhere(clause.condition)
                 }
+
+                isUnwritten = matched.map { narrowed[depth - 1][$0] != none } ?? false
 
                 var body: BoundNode
                 if let block = BlockSyntax.cast(arm.body) {
@@ -906,10 +927,13 @@ extension Binder {
                 arms.append(BoundMatchArm(arm.node, patterns, guardExpression, body))
             } else if let caseBlock = MatchCaseBlockSyntax.cast(armSyntax) {
                 patterns = bindAlternatives(caseBlock.patterns.toArray(), { self.bindArmPattern($0, subject.type, remaining) })
+                patternsRan(patterns)
 
                 if let clause = caseBlock.whereClause {
                     guardExpression = bindWhere(clause.condition)
                 }
+
+                isUnwritten = matched.map { narrowed[depth - 1][$0] != none } ?? false
 
                 var statements: BoundStatement[] = []
                 for statement in caseBlock.statements {
@@ -974,6 +998,14 @@ extension Binder {
 
         checkExhaustive(bound)
         return sawValue ? finishGiven(bound, given) : bound
+    }
+
+    /// A pattern that compares by the program's own '==' may have run what a
+    /// closure writes.
+    fn patternsRan(_ patterns: BoundPattern[]) {
+        if !patterns.allSatisfy({ runsNothing($0) }) {
+            forgetWhatOthersWrite()
+        }
     }
 
     /// Alternatives of one case, '.A(let n) | .B(let n)' or 'case .A(let

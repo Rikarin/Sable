@@ -990,6 +990,17 @@ enum {
 // enumerator has, an int.
 #define SABLE_UNOWNED_SPILLED (1u << 31)
 
+// The strong count of an object from the start of its deinit until its fields
+// are destroyed: what retains and releases it meanwhile counts from here, and
+// never comes to a last release. A count of zero, or from here on, is one that
+// a weak or unowned reference does not raise: the object is gone, or going.
+#define SABLE_DYING_COUNT (1u << 31)
+
+// Whether a strong count is of an object that is alive.
+static inline bool count_alive(uint32_t strong) {
+    return strong - 1 < SABLE_DYING_COUNT - 1;
+}
+
 // The flags, read while another thread may change the unowned count.
 static inline uint32_t object_flags(const SableObject *object) {
     return __atomic_load_n(&object->flags, __ATOMIC_RELAXED);

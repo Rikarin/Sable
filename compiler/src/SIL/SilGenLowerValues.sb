@@ -1209,7 +1209,17 @@ extension FunctionLowering {
         }
 
         let reachedBy = receiverOf
-        return optionalChain(chained, optional, { through in called(reachedBy(through)) }, flatten: flatten, changes: true)
+        let asked = optional
+        let change = { self.optionalChain(chained, asked, { through in called(reachedBy(through)) }, flatten: flatten, changes: true) }
+        let given = partsOf(givenTo(call).filter({ each in
+            !(call.receiver.map({ $0 === each.node }) ?? false)
+        }).toArray())
+
+        if let result = lowerType(chained.type) as? EnumType, let made = askedFirst(asked, given, result, { _ in change() }) {
+            return made.value
+        }
+
+        return change()
     }
 
     /// For 'h?.file', 'h?.0' or 'h?.files[0]', which a chain goes on from:
@@ -1261,7 +1271,7 @@ extension FunctionLowering {
         // So is what 'h?.file?.bump()' changes, which stays in 'h' (#1010).
         let unwrappedType = (sub(receiver.type) as! OptionalTypeSymbol).underlyingType
         let changesInPlace = changes && !unwrappedType.isReferenceType
-        if changesInPlace || isMoveOnly(receiver), let first = chainedPart(receiver) {
+        if changesInPlace || isMoveOnly(receiver), evaluated[receiver] == none, let first = chainedPart(receiver) {
             if first.isOptional {
                 return optionalChain(
                     chained,
@@ -1318,7 +1328,7 @@ extension FunctionLowering {
         var reachedThrough: BoundExpression
         if changesInPlace {
             end(value)
-            reachedThrough = BoundPayloadPlace(receiver.syntax, unwrappedType, place!, someCase)
+            reachedThrough = BoundPayloadPlace(receiver.syntax, unwrappedType, place!, someCase, FunctionLowering.pathOf(receiver))
         } else {
             let temporary = LocalSymbol("$chained", core.unit, none, false)
             if lends {
@@ -1335,6 +1345,7 @@ extension FunctionLowering {
             reachedThrough = BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType)
         }
 
+        let moves = heldMoves()
         if let reached = expression(through(reachedThrough)), current != none {
             // A member that gives Void makes a Void?, whose 'Some' carries nothing.
             let resultSome = resultType.caseIndex("Some")
@@ -1346,6 +1357,7 @@ extension FunctionLowering {
 
         scopes.removeLast()
         current = absent
+        endMoves(moves)
         if !lends {
             end(value)
         }
@@ -1378,6 +1390,10 @@ extension FunctionLowering {
             }
 
             resultType = lowered
+        }
+
+        if let made = assignmentAskedFirst(assignment, resultType) {
+            return made.value
         }
 
         let unwrappedType = (sub(root.type) as! OptionalTypeSymbol).underlyingType
@@ -1419,7 +1435,7 @@ extension FunctionLowering {
         if writesBack {
             // A value is changed where it is, in the optional's payload.
             end(value)
-            through = BoundPayloadPlace(root.syntax, unwrappedType, place!, someCase)
+            through = BoundPayloadPlace(root.syntax, unwrappedType, place!, someCase, FunctionLowering.pathOf(root))
         } else {
             let temporary = LocalSymbol("$chained", core.unit, none, true)
             slots[temporary] = newSlot(payload.type, "$chained")
@@ -1444,6 +1460,7 @@ extension FunctionLowering {
         }
 
         let store = BoundAssignment(assignment.syntax, reached, assignment.value, chainedRead: further ? assignment.chainedRead : none)
+        let moves = heldMoves()
         let stored = resultType == none ? self.assignment(store) : assignmentValue(store)
         standIns = outer
         guard let made = stored else {
@@ -1467,6 +1484,7 @@ extension FunctionLowering {
         scopes.removeLast()
 
         current = absent
+        endMoves(moves)
         end(value)
         if let wrapped = resultType {
             branch(after, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])

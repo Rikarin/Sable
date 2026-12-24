@@ -59,7 +59,10 @@ except ImportError:  # Windows
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import git_environment  # noqa: E402
 import sable_executable  # noqa: E402
+
+git_environment.leave_repository()
 
 WINDOWS = os.name == "nt"
 ARM = platform.machine().lower() in ("arm64", "aarch64")

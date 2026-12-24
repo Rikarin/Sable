@@ -526,9 +526,39 @@ extension SilGen {
         return payload
     }
 
+    /// Emits 'body' where the running code is on the actor that alone may
+    /// read some of an object's fields, given who may read each with those
+    /// left to anyone; and where it is not, given them as they are (#2190).
+    /// Nothing between this and what 'body' reads waits, so where the code is
+    /// does not change.
+    fn forEachIsolation(_ s: Synthesis, _ value: SilValue, _ classType: ClassType, _ asked: FieldIsolation[], _ isolations: FieldIsolation?[], _ body: (FieldIsolation?[]) -> Void) {
+        guard let isolation = asked.first(where: { each in
+            isolations.contains(where: { $0 == each })
+        }) else {
+            body(isolations)
+            return
+        }
+
+        var executor = s.int(SilGen.mainActor)
+        if isolation == .Own {
+            executor = s.emit(BuiltinInst("address_to_int", .int, [s.emit(RefElementAddrInst(value, classType.fieldIndex(SilGen.executorField)))]))
+        }
+
+        let on = s.function.addBlock()
+        let off = s.function.addBlock()
+        _ = s.emit(CondBranchInst(s.emit(BuiltinInst("task_on_actor", .bool, [executor])), on, [], off, []))
+        let rest = asked.filter({ $0 != isolation })
+        s.block = on
+        forEachIsolation(s, value, classType, rest, isolations.map({ $0 == isolation ? none : $0 }), body)
+        s.block = off
+        forEachIsolation(s, value, classType, rest, isolations, body)
+    }
+
     /// Emits, for each way the value can be, its parts and then 'arm',
-    /// which ends the block: once for a struct, class or tuple; once per
-    /// case, after a switch, for a union, enum or optional.
+    /// which ends the block: once for a struct or tuple, and for a class but
+    /// for one with fields an actor alone may read, which are parts only
+    /// where that is so (forEachIsolation); once per case, after a switch,
+    /// for a union, enum or optional.
     fn forEachArm(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ shape: ReflectedShape, _ arm: (ReflectedArm) -> Void) {
         if shape == .Struct {
             let structType = value.type as! StructType
@@ -554,6 +584,7 @@ extension SilGen {
             let classType = value.type as! ClassType
             let stored = storedParts(type as! NamedTypeSymbol)
             var parts: ReflectedPart[] = []
+            var isolations: FieldIsolation?[] = []
             var i = 0
             while i < stored.count && i < classType.fields.count {
                 let index = i
@@ -571,10 +602,14 @@ extension SilGen {
                     return (value: x.emit(LoadInst(address)), owned: !fieldType.isTrivial)
                 }))
 
+                isolations.append(SilGen.isolation(of: stored[i].fieldSymbol))
                 i += 1
             }
 
-            arm(ReflectedArm(none, parts))
+            forEachIsolation(s, value, classType, [.Own, .Main], isolations, { left in
+                arm(ReflectedArm(none, (0..<parts.count).filter({ left[$0] == none }).map({ parts[$0] })))
+            })
+
             return
         }
 
@@ -1302,7 +1337,7 @@ extension SilGen {
                 var from = 0
                 while from < arm.parts.count {
                     let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
-                    let few = self.partsDescriber(type, value.type, shape, from, to, labelled: labelled)
+                    let few = self.partsDescriber(type, value.type, shape, from, labelled: labelled)
                     let callee = s.emit(FunctionRefInst(few, SilGen.reflectorType("describe", value.type, none)))
                     text = s.join(text, s.emit(ApplyInst(callee, .string, [value, depth])))
                     from = to
@@ -1345,26 +1380,56 @@ extension SilGen {
     }
 
     /// The function that writes out some of the parts of a struct, class or
-    /// tuple of many, those from 'from' up to 'to' (describedAtOnce).
-    fn partsDescriber(_ type: TypeSymbol, _ layoutType: SilType, _ shape: ReflectedShape, _ from: Int, _ to: Int, labelled: Bool) -> String {
-        let function = someParts("describe.\(from)", type, layoutType, SilGen.reflectorType("describe", layoutType, none))
+    /// tuple of many: those from 'from' on, of each way the value can be
+    /// (describedAtOnce).
+    fn partsDescriber(_ type: TypeSymbol, _ layoutType: SilType, _ shape: ReflectedShape, _ from: Int, labelled: Bool) -> String {
+        let question = "describe.\(from)"
+        if let known = knownParts(question, type, layoutType) {
+            return known
+        }
+
+        let function = someParts(question, type, layoutType, SilGen.reflectorType("describe", layoutType, none))
         let s = Synthesis(function)
         let value = s.block.addArgument(layoutType)
         let depth = s.block.addArgument(.int)
         forEachArm(s, value, type, shape, { arm in
-            _ = s.emit(ReturnInst(self.describeParts(s, s.text(""), arm, from, to, depth, labelled: labelled)))
+            let few = SilGen.partsFrom(from, arm)
+            _ = s.emit(ReturnInst(self.describeParts(s, s.text(""), arm, few.lowerBound, few.upperBound, depth, labelled: labelled)))
         })
 
         return function.name
     }
 
+    /// The parts one such function has, of one way the value can be: none
+    /// where that way has fewer.
+    static fn partsFrom(_ from: Int, _ arm: ReflectedArm) -> Range<Int> {
+        let start = from.min(other: arm.parts.count)
+        return start..<(from + SilGen.describedAtOnce).min(other: arm.parts.count)
+    }
+
     /// The function that gives what 'question' asks of some of the parts of
-    /// a struct, class or tuple of many.
-    fn partsOf(_ type: TypeSymbol, _ layoutType: SilType, _ shape: ReflectedShape, _ question: String, _ few: Range<Int>, _ site: (at: SyntaxNode, text: SourceLines)?) -> String {
-        let function = someParts("\(question).\(few.lowerBound)", type, layoutType, SilGen.reflectorType(question, layoutType, boxesType()))
+    /// a struct, class or tuple of many, those from 'from' on.
+    fn partsOf(_ type: TypeSymbol, _ layoutType: SilType, _ shape: ReflectedShape, _ question: String, _ from: Int, _ site: (at: SyntaxNode, text: SourceLines)?) -> String {
+        let named = "\(question).\(from)"
+        if let known = knownParts(named, type, layoutType) {
+            return known
+        }
+
+        let function = someParts(named, type, layoutType, SilGen.reflectorType(question, layoutType, boxesType()))
         let s = Synthesis(function)
-        synthesiseParts(s, s.block.addArgument(layoutType), type, shape, question, site, few: few)
+        synthesiseParts(s, s.block.addArgument(layoutType), type, shape, question, site, from: from)
         return function.name
+    }
+
+    /// The function 'someParts' made of it before, if it has: another way
+    /// the value can be asks for the same.
+    fn knownParts(_ question: String, _ type: TypeSymbol, _ layoutType: SilType) -> String? {
+        var layout: SilType? = layoutType
+        if let own = lower(type), own == layoutType {
+            layout = none
+        }
+
+        return knownReflector(question, type, layout)
     }
 
     /// The function 'question' names, of some of a type's parts, to be
@@ -1384,9 +1449,9 @@ extension SilGen {
 
     /// The names, types or descriptions of a value's parts, as an array of
     /// strings; or, for 'boxes', the parts themselves, each in an 'any Any'
-    /// where one holds it. 'few': only those parts, of a struct, class or
-    /// tuple of many.
-    fn synthesiseParts(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ shape: ReflectedShape, _ question: String, _ site: (at: SyntaxNode, text: SourceLines)?, few: Range<Int>? = none) {
+    /// where one holds it. 'from': only those from there on that one
+    /// function gives, of a struct, class or tuple of many.
+    fn synthesiseParts(_ s: Synthesis, _ value: SilValue, _ type: TypeSymbol, _ shape: ReflectedShape, _ question: String, _ site: (at: SyntaxNode, text: SourceLines)?, from first: Int? = none) {
         let zero = s.int(0)
         let result = s.function.type.result as! ArrayType
         var found: (optional: EnumType, anyAny: ExistentialTypeSymbol, site: (at: SyntaxNode, text: SourceLines))? = none
@@ -1452,11 +1517,11 @@ extension SilGen {
             let slot = s.slot(result, s.emit(BuiltinInst("array_empty", result)))
 
             // Those of many, by functions that each give some (describedAtOnce).
-            if few == none && arm.caseName == none && arm.parts.count > SilGen.describedAtOnce && question != "names" && question != "types" {
+            if first == none && arm.caseName == none && arm.parts.count > SilGen.describedAtOnce && question != "names" && question != "types" {
                 var from = 0
                 while from < arm.parts.count {
                     let to = (from + SilGen.describedAtOnce).min(other: arm.parts.count)
-                    let giver = self.partsOf(type, value.type, shape, question, from..<to, site)
+                    let giver = self.partsOf(type, value.type, shape, question, from, site)
                     let given = s.emit(ApplyInst(s.emit(FunctionRefInst(giver, s.function.type)), result, [value]))
                     s.loop(given, { _, item in
                         _ = s.emit(BuiltinInst("array_append", .unit, [slot, s.emit(CopyValueInst(item))]))
@@ -1470,7 +1535,7 @@ extension SilGen {
                 return
             }
 
-            for i in few ?? (0..<arm.parts.count) {
+            for i in first.map({ SilGen.partsFrom($0, arm) }) ?? (0..<arm.parts.count) {
                 let part = arm.parts[i]
                 var made = slot
                 if question == "names" || question == "types" {

@@ -1,0 +1,628 @@
+module Compiler.Symbols
+
+// How long what a test said of a binding holds (docs/03 §3.5): until the
+// binding may have been written. Every write the binder binds comes to
+// 'noteWrite', which keeps only what the value written leaves true. A write
+// by code that is not here to see, a closure's or a local function's, may
+// happen wherever code runs that the compiler does not know: after every
+// expression 'runsNothing' does not vouch for. And what is bound before a
+// write that comes first as the program runs, a loop's next turn or a
+// 'defer', is asked of the syntax ('PossibleWrite').
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Generators
+import Sable.Syntax
+
+/// A place in the source that may write a variable of this name: whatever
+/// uses it as more than a value.
+struct PossibleWrite {
+    let name: String
+
+    /// The member reached through it, which may be one that changes the
+    /// whole of it ('x.take()' of an optional), or the operator of 'x += 1',
+    /// which may be one of its own; none where all of it is written, 'x =
+    /// …', '&x', '(x, y) = …'.
+    let member: String?
+
+    /// 'x += 1', which gives what 'x' is known to be again.
+    let isCompound: Bool
+
+    let at: TextSpan
+
+    /// The innermost closure or local function it is in.
+    let function: TextSpan?
+}
+
+extension Binder {
+    // -----------------------------------------------------------------------
+    // Writes that are here
+    // -----------------------------------------------------------------------
+
+    /// Notes that 'place' is written: assigned, lent to a call that may
+    /// change it, or changed by a 'mutating' member. What a test said of its
+    /// variable holds on only where the value written is of the type it
+    /// said, 'x += 1' of an 'Int?' known to hold an Int, or a part of that.
+    fn noteWrite(_ place: BoundExpression) {
+        if place.hasError {
+            return
+        }
+
+        reportStale(place)
+
+        // Through a reference, which may be to anything one was taken of.
+        if Binder.goesThroughReference(place) {
+            forgetWhatOthersWrite()
+        }
+
+        guard let (symbol, type) = Binder.wholeWritten(place) else {
+            return
+        }
+
+        if !(narrowedType(symbol)?.equals(type) ?? false) {
+            dropNarrowing(symbol)
+        }
+
+        // Written from inside a closure or local function: that body can
+        // run wherever unknown code does.
+        if symbol.containingSymbol !== containingSymbol && Binder.mayBecomeAnother(type) {
+            writtenElsewhere(symbol)
+        }
+    }
+
+    /// Notes a reference that may be kept to a variable, 'let r = &x': a
+    /// write through it is one no name says.
+    fn noteReference(_ place: BoundExpression) {
+        if let (symbol, type) = Binder.wholeWritten(place), Binder.mayBecomeAnother(type) {
+            writtenElsewhere(symbol)
+        }
+    }
+
+    fn writtenElsewhere(_ symbol: Symbol) {
+        if !writtenByNestedBodies.contains(where: { $0 === symbol }) {
+            writtenByNestedBodies.append(symbol)
+        }
+    }
+
+    /// Whether a value of a type may be changed, where it is, to one that is
+    /// something else: another case, another class, another type's. One of a
+    /// type of the program's that is no class never is, and an array or a
+    /// tuple is where what it is made of may be, as 'xs is Dog[]' asks.
+    static fn mayBecomeAnother(_ type: TypeSymbol) -> Bool {
+        if type is OptionalTypeSymbol || StructuralUnionTypeSymbol.of(type) != none {
+            return true
+        }
+
+        if type is NamedTypeSymbol {
+            return type.typeKind == .Class || type.typeKind == .Actor || type.typeKind == .Protocol
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return Binder.mayBecomeAnother(array.elementType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { Binder.mayBecomeAnother($0) })
+        }
+
+        return type.typeKind != .Builtin
+    }
+
+    /// The variable all of which a write to 'place' may replace, and the
+    /// type of what is written there; none where only a part of what it
+    /// holds is, which leaves it what it is.
+    static fn wholeWritten(_ place: BoundExpression) -> (symbol: Symbol, type: TypeSymbol)? {
+        if let local = place as? BoundLocalAccess {
+            return (symbol: local.local, type: local.type)
+        }
+
+        if let parameter = place as? BoundParameterAccess {
+            return (symbol: parameter.parameter, type: parameter.type)
+        }
+
+        if let unary = place as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return Binder.wholeWritten(unary.operand)
+        }
+
+        // 'x! = 4' writes what 'x' holds, of the type it unwraps to.
+        if let conversion = place as? BoundConversion, conversion.conversionKind != .Dereference {
+            return Binder.wholeWritten(conversion.operand).map { (symbol: $0.symbol, type: conversion.type) }
+        }
+
+        // A setter is a 'mutating' member, which may store to 'self'.
+        if let access = place as? BoundFieldAccess, access.field.isComputed, !access.field.isStatic, !access.writesObject, let receiver = access.receiver {
+            return Binder.wholeWritten(receiver)
+        }
+
+        if let index = place as? BoundIndexAccess, let function = index.subscriptFunction, !function.isStatic, !index.writesObject {
+            return Binder.wholeWritten(index.receiver)
+        }
+
+        return none
+    }
+
+    /// The expression a place is reached through, one step nearer its root.
+    static fn placeWithin(_ place: BoundExpression) -> BoundExpression? {
+        if let access = place as? BoundFieldAccess {
+            return access.field.isStatic ? none : access.receiver
+        }
+
+        if let index = place as? BoundIndexAccess {
+            return index.receiver
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            return element.receiver
+        }
+
+        if let conversion = place as? BoundConversion {
+            return conversion.operand
+        }
+
+        if let unary = place as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            return unary.operand
+        }
+
+        return none
+    }
+
+    static fn goesThroughReference(_ place: BoundExpression) -> Bool {
+        var at: BoundExpression? = place
+        while let part = at {
+            if let conversion = part as? BoundConversion, conversion.conversionKind == .Dereference {
+                return true
+            }
+
+            at = Binder.placeWithin(part)
+        }
+
+        return false
+    }
+
+    /// 'x.n = replaced(&x)': the place is reached once the right side has
+    /// run, when 'x' may be something else than the test before it said.
+    fn reportStale(_ place: BoundExpression) {
+        var root = place
+        while let within = Binder.placeWithin(root) {
+            root = within
+        }
+
+        guard let declared = declaredIfNarrowed(root), !declared.equals(root.type), let symbol = Binder.bindingOf(root), !Binder.isStableBinding(symbol),
+            !narrowed.contains(where: { $0[symbol]?.contains(where: { $0.type.equals(root.type) }) ?? false }) else {
+            return
+        }
+
+        error(
+            .ERR_NotAssignable,
+            place.syntax.span,
+            "'\(symbol.name)' may be written by what runs before this is, and then need not be \("'\(root.type.toDisplayString())'".withArticle()) as the test before said: "
+            + "work that out first, or test '\(symbol.name)' again after it"
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Writes by code that is not here
+    // -----------------------------------------------------------------------
+
+    /// Forgets what tests said of the variables other code may write, once
+    /// code the compiler does not know may have run.
+    fn forgetWhatOthersWrite() {
+        for symbol in changeableKnown() where othersMayWrite(symbol) {
+            dropNarrowing(symbol)
+        }
+    }
+
+    /// The variables tests said something of that may be written at all.
+    fn changeableKnown() -> Symbol[] {
+        var known: Symbol[] = []
+        for frame in narrowed where !frame.isEmpty {
+            for (symbol, _) in frame {
+                if !Binder.isStableBinding(symbol) && !known.contains(where: { $0 === symbol }) {
+                    known.append(symbol)
+                }
+            }
+        }
+
+        return known
+    }
+
+    /// Whether a closure or a local function that may exist by now writes
+    /// the variable, or a reference to it may be kept: one bound so far; one
+    /// made further down in a loop around both, by the turn before; and
+    /// inside such a function, whose calls come at any time, any other.
+    fn othersMayWrite(_ symbol: Symbol) -> Bool {
+        if writtenByNestedBodies.contains(where: { $0 === symbol }) {
+            return true
+        }
+
+        let isOwn = symbol.containingSymbol === containingSymbol
+        if isOwn && loops.isEmpty {
+            return false
+        }
+
+        let declared = symbol.location?.start ?? 0
+        for write in possibleWrites() where write.name == symbol.name {
+            // The function around an async closure goes on beside it.
+            guard let function = write.function else {
+                if !isOwn && inAsyncContext && mayReplace(symbol, write) {
+                    return true
+                }
+
+                continue
+            }
+
+            if !isOwn || loops.contains(where: { $0.start <= function.start && function.end <= $0.end && !($0.start <= declared && declared < $0.end) }) {
+                if mayReplace(symbol, write) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a use of a variable of this name may put something else in
+    /// it: always, but where a member is reached that is no 'mutating' one
+    /// of the optional or the union it is declared; nor does 'x += 1' of an
+    /// 'Int?', which has no '+' until a test says it holds an Int.
+    fn mayReplace(_ symbol: Symbol, _ write: PossibleWrite) -> Bool {
+        guard let member = write.member, let binding = symbol as? TypedSymbol else {
+            return true
+        }
+
+        if write.isCompound && !(binding.type is OptionalTypeSymbol) && StructuralUnionTypeSymbol.of(binding.type) == none {
+            return Binder.mayBecomeAnother(binding.type)
+        }
+
+        var at: TypeSymbol? = binding.type
+        while let type = at {
+            if let own = lookupMember(type, member), type is OptionalTypeSymbol || StructuralUnionTypeSymbol.of(type) != none {
+                if write.isCompound || member == Binder.subscriptName || own.members.contains(where: { ($0 as? FunctionSymbol)?.isMutating ?? ($0 as? FieldSymbol)?.hasSetter ?? true }) {
+                    return true
+                }
+            }
+
+            at = (type as? OptionalTypeSymbol)?.underlyingType
+        }
+
+        return false
+    }
+
+    /// Every use in the body being bound, closures and local functions in it
+    /// included, that may write a variable: looked for once, the first time
+    /// it is asked.
+    fn possibleWrites() -> PossibleWrite[] {
+        guard let root = writesRoot else {
+            return []
+        }
+
+        if let found = writesFound {
+            return found
+        }
+
+        var found: PossibleWrite[] = []
+        Binder.addPossibleWrites(in: root, none, &found)
+        writesFound = found
+        return found
+    }
+
+    /// Says what body the writes that may come are looked for in: the
+    /// outermost, as a closure's or a local function's is within it.
+    fn enterWrites(_ body: SyntaxNode) {
+        var at: SyntaxNode? = body
+        while let around = at {
+            if let root = writesRoot, root == around {
+                return
+            }
+
+            at = Compilation.syntaxParent(around)
+        }
+
+        writesRoot = body
+        writesFound = none
+    }
+
+    static fn addPossibleWrites(in node: SyntaxNode, _ function: TextSpan?, _ found: inout PossibleWrite[]) {
+        for child in node.childNodes {
+            var inside = function
+            if ClosureExpressionSyntax.cast(child) != none || BraceClosureExpressionSyntax.cast(child) != none || FunctionDeclarationSyntax.cast(child) != none {
+                inside = child.span
+            } else if let name = IdentifierNameSyntax.cast(child) {
+                if let write = Binder.possibleWrite(name, function) {
+                    found.append(write)
+                }
+
+                continue
+            }
+
+            Binder.addPossibleWrites(in: child, inside, &found)
+        }
+    }
+
+    /// What a use of a name may write of the variable it names: none where
+    /// it only gives its value.
+    static fn possibleWrite(_ name: IdentifierNameSyntax, _ function: TextSpan?) -> PossibleWrite? {
+        let written = name.identifier.name
+        let whole = PossibleWrite(name: written, member: none, isCompound: false, at: name.node.span, function: function)
+        var at = name.node
+        var inTuple = false
+        while let parent = Compilation.syntaxParent(at) {
+            if ParenthesizedExpressionSyntax.cast(parent) != none {
+                at = parent
+                continue
+            }
+
+            // '(a, (b, c)) = …' writes each; any other tuple reads them.
+            if TupleElementSyntax.cast(parent) != none || TupleExpressionSyntax.cast(parent) != none {
+                inTuple = true
+                at = parent
+                continue
+            }
+
+            if let assignment = AssignmentExpressionSyntax.cast(parent) {
+                let kind = assignment.operatorToken.kind
+                let isCompound = kind != SableKind.EqualsToken.raw && kind != SableKind.QuestionQuestionEqualsToken.raw
+                let combining = isCompound ? String(assignment.operatorToken.text.dropLast(1)) : none
+                return assignment.left.node == at ? PossibleWrite(name: written, member: combining, isCompound: isCompound, at: whole.at, function: function) : none
+            }
+
+            if inTuple {
+                return none
+            }
+
+            if let postfixed = PostfixUnaryExpressionSyntax.cast(parent), postfixed.operatorToken.kind == SableKind.BangToken.raw {
+                at = parent
+                continue
+            }
+
+            if let prefixed = PrefixUnaryExpressionSyntax.cast(parent) {
+                return prefixed.operatorToken.kind == SableKind.AmpersandToken.raw ? whole : none
+            }
+
+            if let argument = ArgumentSyntax.cast(parent) {
+                let kind = argument.modifierToken?.kind
+                return kind == SableKind.AmpersandToken.raw || kind == SableKind.OutKeyword.raw ? whole : none
+            }
+
+            if let access = MemberAccessExpressionSyntax.cast(parent), access.expression.node == at {
+                return PossibleWrite(name: written, member: Binder.memberName(access), isCompound: false, at: whole.at, function: function)
+            }
+
+            if let access = ElementAccessExpressionSyntax.cast(parent), access.expression.node == at {
+                return PossibleWrite(name: written, member: Binder.subscriptName, isCompound: false, at: whole.at, function: function)
+            }
+
+            return none
+        }
+
+        return none
+    }
+
+    static var subscriptName: String => "subscript"
+
+    static fn memberName(_ access: MemberAccessExpressionSyntax) -> String {
+        if let plain = IdentifierNameSyntax.cast(access.name.node) {
+            return plain.identifier.name
+        }
+
+        return GenericNameSyntax.cast(access.name.node)?.identifier.name ?? access.name.node.text.trimmed()
+    }
+
+    // -----------------------------------------------------------------------
+    // Code that runs later, or again
+    // -----------------------------------------------------------------------
+
+    /// What a test before a loop said of a variable the loop writes no
+    /// longer holds once a turn has written it and the next reads it:
+    /// forgotten before the loop is bound.
+    fn enterLoop(_ loop: SyntaxNode) {
+        loops.append(loop.span)
+        for symbol in changeableKnown() {
+            if othersMayWrite(symbol) || possibleWrites().contains(where: { write in
+                write.name == symbol.name && loop.span.start <= write.at.start && write.at.end <= loop.span.end && self.mayReplaceKnown(symbol, write)
+            }) {
+                dropNarrowing(symbol)
+            }
+        }
+    }
+
+    fn exitLoop() {
+        loops.removeLast()
+    }
+
+    /// 'mayReplace' of a variable known to be of a type, whose own member of
+    /// the name comes first and leaves it one: 'p.append(1)' of an 'Int[]?'
+    /// known to hold an array. So does 'p += 1', of what it holds. Not in a
+    /// closure, which reads it as it is declared.
+    fn mayReplaceKnown(_ symbol: Symbol, _ write: PossibleWrite) -> Bool {
+        if write.function == none && write.isCompound {
+            return false
+        }
+
+        if write.function == none, let member = write.member, let known = narrowedType(symbol), !(known is OptionalTypeSymbol), lookupMemberOfKind(known, member, instance: true) != none {
+            return false
+        }
+
+        return mayReplace(symbol, write)
+    }
+
+    /// Binds a 'defer''s body, which runs as the block around it is left:
+    /// after whatever is written further down in it.
+    fn bindLater(_ body: StatementSyntax, _ deferred: SyntaxNode) -> BoundStatement {
+        var saved = narrowed
+        var block = Compilation.syntaxParent(deferred)
+        while let outer = block, StatementSyntax.cast(outer) == none, MatchCaseBlockSyntax.cast(outer) == none, BraceClosureExpressionSyntax.cast(outer) == none, let further = Compilation.syntaxParent(outer) {
+            block = further
+        }
+
+        let end = (block ?? deferred).span.end
+        for symbol in changeableKnown() {
+            if othersMayWrite(symbol) || possibleWrites().contains(where: { write in
+                write.name == symbol.name && deferred.span.start <= write.at.start && write.at.end <= end && self.mayReplaceKnown(symbol, write)
+            }) {
+                for i in 0..<narrowed.count where narrowed[i][symbol] != none {
+                    narrowed[i][symbol] = []
+                }
+            }
+        }
+
+        // What the body itself writes is not known once the block ends.
+        let bound = bindStatement(body)
+        for i in 0..<saved.count {
+            for (symbol, _) in saved[i] {
+                if narrowed[i][symbol] == none {
+                    saved[i].remove(symbol)
+                }
+            }
+        }
+
+        narrowed = saved
+        return bound
+    }
+
+    // -----------------------------------------------------------------------
+    // Code that writes nothing
+    // -----------------------------------------------------------------------
+
+    /// Whether evaluating an expression, its parts apart, runs only code
+    /// the compiler knows and drops nothing with a 'deinit' to run: no
+    /// closure can have been called then. What is not named here may.
+    fn runsNothing(_ expression: BoundExpression) -> Bool {
+        if let local = expression as? BoundLocalAccess {
+            return !local.local.isAsyncLet
+        }
+
+        if expression is BoundLiteral || expression is BoundParameterAccess || expression is BoundSelfAccess || expression is BoundSuperAccess || expression is BoundTypeExpression
+            || expression is BoundValueParameter || expression is BoundMetatype || expression is BoundGenericType || expression is BoundBuiltin || expression is BoundError {
+            return true
+        }
+
+        if expression is BoundClosure || expression is BoundUnboundClosure || expression is BoundFunctionReference || expression is BoundFunctionGroup || expression is BoundUnionCaseGroup
+            || expression is BoundUnionCaseConstruction || expression is BoundTuple || expression is BoundTupleElementAccess || expression is BoundArray || expression is BoundRepeatedArray || expression is BoundTypeTest {
+            return true
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return runsNothing(conversion.operand)
+        }
+
+        if let access = expression as? BoundFieldAccess {
+            return !access.field.isComputed && !access.field.isStatic && !access.field.isLazy
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            return index.subscriptFunction == none && index.receiver.type is ArrayTypeSymbol
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            return unary.method == none && (unary.operatorKind == .Negate || unary.operatorKind == .Plus || unary.operatorKind == .Not || unary.operatorKind == .Complement || unary.operatorKind == .AddressOf)
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            return binary.method == none && binary.structural == none
+        }
+
+        if let text = expression as? BoundInterpolatedString {
+            return text.parts.allSatisfy { isPlainValue($0.type) }
+        }
+
+        if let range = expression as? BoundRange {
+            return (range.lower.map { isPlainValue($0.type) } ?? true) && (range.upper.map { isPlainValue($0.type) } ?? true)
+        }
+
+        // What each branch runs was seen as it was bound.
+        if expression is BoundConditional || expression is BoundIfExpression || expression is BoundUnsafeExpression || expression is BoundThrowExpression {
+            return true
+        }
+
+        if let binding = expression as? BoundConditionBinding {
+            return runsNothing(binding.source) && (binding.pattern.map { runsNothing($0) } ?? true)
+        }
+
+        if let matched = expression as? BoundMatch {
+            return matched.arms.allSatisfy { arm in
+                arm.patterns.allSatisfy { self.runsNothing($0) }
+            }
+        }
+
+        if let discarded = expression as? BoundDiscard {
+            return runsNothing(discarded.value)
+        }
+
+        // The value stored over is dropped, and may be an object's last.
+        if let assignment = expression as? BoundAssignment {
+            return runsNothing(assignment.value) && Binder.storesPlainly(assignment.target) && holdsNoObject(assignment.target.type)
+        }
+
+        return false
+    }
+
+    /// The same of what a pattern asks: a value of the program's own type is
+    /// compared by its '=='.
+    fn runsNothing(_ pattern: BoundPattern) -> Bool {
+        if pattern is BoundWildcardPattern || pattern is BoundBindingPattern || pattern is BoundLiteralPattern || pattern is BoundTypeTestPattern || pattern is BoundEnumCasePattern {
+            return true
+        }
+
+        if pattern is BoundSomePattern || pattern is BoundTuplePattern || pattern is BoundUnionCasePattern || pattern is BoundOrPattern || pattern is BoundUnionMemberPattern || pattern is BoundArrayPattern {
+            return pattern.children.allSatisfy { child in
+                (child as? BoundPattern).map { self.runsNothing($0) } ?? false
+            }
+        }
+
+        return pattern is BoundRangePattern && isPlainValue(pattern.inputType)
+    }
+
+    /// A place stored to with no setter, no observer and no subscript.
+    static fn storesPlainly(_ target: BoundExpression) -> Bool {
+        var at: BoundExpression? = target
+        while let part = at {
+            if let access = part as? BoundFieldAccess, access.field.isComputed {
+                return false
+            }
+
+            if let index = part as? BoundIndexAccess, index.subscriptFunction != none {
+                return false
+            }
+
+            at = Binder.placeWithin(part)
+        }
+
+        return true
+    }
+
+    /// A number, a Bool, a Char or a String, written and compared by code
+    /// that calls none of the program's.
+    fn isPlainValue(_ type: TypeSymbol) -> Bool =>
+        core.isNumeric(type) || type.equals(core.bool) || type.equals(core.char) || type.equals(core.string)
+
+    /// Whether dropping a value of a type can end no object's life. One of a
+    /// recursive union is not looked into, which would have no end.
+    fn holdsNoObject(_ type: TypeSymbol) -> Bool {
+        if type is RecursiveUnionTypeSymbol {
+            return false
+        }
+
+        if isPlainValue(type) || type.typeKind == .Enum {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return holdsNoObject(optional.underlyingType)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy { holdsNoObject($0) }
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return holdsNoObject(array.elementType)
+        }
+
+        if let structural = StructuralUnionTypeSymbol.of(type) {
+            return structural.cases.allSatisfy { holdsNoObject($0) }
+        }
+
+        return false
+    }
+}

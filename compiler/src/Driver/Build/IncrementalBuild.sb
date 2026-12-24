@@ -770,6 +770,9 @@ struct LoweredUnit {
     /// (LlvmEmitter.registered).
     var registered: String[] = []
 
+    /// What each global is laid out as (KeptParts.globalsOf).
+    var globals: Dictionary<String, String> = [:]
+
     /// The words its instances' code names, and its shared part's
     /// (KeptParts.mentionsOf).
     var mentions: Dictionary<String, String[]> = [:]
@@ -796,6 +799,7 @@ struct LoweredUnit {
         shared = said.shared
         within = said.within
         registered = said.registered
+        globals = said.globals
         mentions = said.mentions
     }
 
@@ -1335,8 +1339,9 @@ struct IncrementalBuild {
                 // For every project that uses the dependency: written
                 // whole, once, as the cache's entries are.
                 _ = cache.getOrCreate(IncrementalBuild.sharedInterfaceKey(cache, owner, fileHashes[i], settings), settings.profile, { temporary in
-                    written.writeTo(Path.join(temporary, IncrementalBuild.sharedInterfaceFile))
-                    return NativeBuildResult(true, "")
+                    let file = Path.join(temporary, IncrementalBuild.sharedInterfaceFile)
+                    written.writeTo(file)
+                    return File.exists(file) ? NativeBuildResult(true, "") : NativeBuildResult(false, "could not write '\(file)'")
                 })
             }
         }
@@ -1790,10 +1795,8 @@ struct IncrementalBuild {
             BuildTimings.end(timings, "bind: signatures", signatures)
             binding.end()
 
-            // What a type's fingerprint holds besides its print (#1228); then,
-            // of each unit compiled in parts before, what a change reached:
-            // the rest neither bound, checked nor lowered (KeptParts).
-            fronts.namesNow().related = DeclarationFingerprints.related(program)
+            // Of each unit compiled in parts before, what a change reached: the
+            // rest neither bound, checked nor lowered (KeptParts).
             if let context = partsContext, settings.keepsBodies {
                 let reaching = BuildTimings.start(timings)
                 for k in 0..<own.count {
@@ -2131,6 +2134,10 @@ struct IncrementalBuild {
                     fileWarnings[unit.name] = boundWarnings
                 }
 
+                for type in lowered.unit?.foreign ?? SortedSet() {
+                    timings?.count("not laid out in \(unit.name), which cannot name it: \(type)")
+                }
+
                 // A unit that reads a type's fields where the program's files
                 // name no member that does (readsFields): the libraries kept
                 // were not keyed to carry them, so the program is compiled
@@ -2152,6 +2159,9 @@ struct IncrementalBuild {
                     }
                 }
 
+                // A library led to a type of the program's, and in need of
+                // it, says nothing of the program.
+                let led = unit.isLibrary && !lowered.errors.isEmpty && lowered.unit?.foreign.isEmpty == false
                 if lowered.alone || !lowered.errors.isEmpty || unforeseen {
                     // The units before it are compiled all the same, as the
                     // C# waits for theirs before it returns: none is left in
@@ -2159,7 +2169,7 @@ struct IncrementalBuild {
                     _ = pool.finish()
                 }
 
-                if lowered.alone {
+                if lowered.alone || led {
                     // A unit sees less than the whole program: what it reports,
                     // the whole program's compilation says authoritatively.
                     return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings, progress)
@@ -3255,7 +3265,7 @@ struct IncrementalBuild {
         silModule.checkExclusivity = settings.exclusivity
         silModule.checkArc = settings.arcChecks
         if !settings.overflowChecks {
-            WrappingArithmetic.apply(silModule)
+            WrappingArithmetic.apply(silModule, guardsMemory: { Library.guardsMemory($0) })
         }
 
         BuildTimings.end(timings, whole == none ? "sil" : "sil: libraries' code copied", started)
@@ -3423,6 +3433,12 @@ struct IncrementalBuild {
         lowered.shared = KeptParts.sharedPrints(silModule)
         lowered.within = KeptParts.withinParts(silModule, plan)
         lowered.registered = LlvmEmitter.registered(silModule)
+        // A module of some of the unit's bodies has the globals those use.
+        lowered.globals = plan?.record.globals ?? [:]
+        for (name, print) in KeptParts.globalsOf(silModule) {
+            lowered.globals[name] = print
+        }
+
         lowered.mentions = KeptParts.mentionsOf(silModule, plan)
         lowered.flags = []
         if silModule.opensErrors {

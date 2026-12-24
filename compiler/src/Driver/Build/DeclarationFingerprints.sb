@@ -34,9 +34,11 @@ import Sable.Text
 /// A body as it was checked: where it is ('key': its file, the declarations
 /// around it and its own name, then '#n' for the n-th of the same key),
 /// how it reads to a person ('shown'), the print of its declaration, body
-/// included, without its tokens' places (a body moved by a line is the same
-/// body), and the names it uses: those it writes, and those of the named
-/// types its expressions have, which it may use without writing them.
+/// included, and of what is written around it, without its tokens' places (a
+/// body moved by a line is the same body), and the names it uses: those it
+/// writes and that are written around it, those of the named types its
+/// expressions have, which it may use without writing them, and each member
+/// of a type it uses, 'Type.member' (NameFingerprints.usedBy).
 struct BodyPrint {
     let key: String
     let shown: String
@@ -66,7 +68,7 @@ struct FrontReach {
 /// settings and the standard library's source), another of which reaches
 /// every body.
 final class FrontRecord {
-    static let header = "sable-front 1"
+    static let header = "sable-front 2"
 
     let salt: String
     var bodies: BodyPrint[] = []
@@ -132,6 +134,7 @@ final class FrontRecord {
             }
         }
 
+        let changed = ChangedNames(now.bodies, KeptUnit.sorted(now.names).filter({ $0.contains(".") }), { names[$0] ?? "" }, { now.names[$0] ?? "" })
         for body in now.bodies {
             guard let print = before[body.key], print == body.print else {
                 reach.changed += 1
@@ -139,15 +142,63 @@ final class FrontRecord {
                 continue
             }
 
-            for name in body.names {
-                if (names[name] ?? "") != (now.names[name] ?? "") {
-                    reach.reached.append(ReachedBody(shown: body.shown, why: name, file: KeptParts.fileOf(body.key), key: body.key))
-                    break
-                }
+            if let name = changed.first(of: body) {
+                reach.reached.append(ReachedBody(shown: body.shown, why: name, file: KeptParts.fileOf(body.key), key: body.key))
             }
         }
 
         return reach
+    }
+}
+
+/// The names whose fingerprint is another now than when the bodies that use
+/// them were last checked.
+struct ChangedNames {
+    var names: Set<String> = Set()
+
+    /// By type, the members of those written 'Type.member'.
+    var members: Dictionary<String, Set<String>> = [:]
+
+    /// 'declared': the members, by 'Type.member', there are now, which no
+    /// body may have used.
+    init(_ bodies: BodyPrint[], _ declared: String[], _ before: (String) -> String, _ now: (String) -> String) {
+        var used = Set(declared)
+        for body in bodies {
+            for name in body.names {
+                used.insert(name)
+            }
+        }
+
+        for name in used {
+            if name.hasSuffix(NameFingerprints.anyMember) || before(name) == now(name) {
+                continue
+            }
+
+            names.insert(name)
+            if let (type, member) = name.splitOnce(".") {
+                members[type, default: Set<String>()].insert(member)
+            }
+        }
+    }
+
+    /// The first of them that a body uses: a name it has, or one it writes
+    /// of a member of a type it is in ('Type.*').
+    fn first(of body: BodyPrint) -> String? {
+        if names.isEmpty {
+            return none
+        }
+
+        for name in body.names {
+            if names.contains(name) {
+                return name
+            }
+
+            if name.hasSuffix(NameFingerprints.anyMember), let changed = members[String(name.dropLast(2))], let member = body.names.first(where: { changed.contains($0) }) {
+                return String(name.dropLast(1)) + member
+            }
+        }
+
+        return none
     }
 }
 
@@ -192,6 +243,30 @@ final class NameFingerprints {
             }
         }
 
+        for unit in faces {
+            for face in unit {
+                for made in face.makeup {
+                    let at = makeup.count
+                    makeup.append(made)
+                    if made.kind == .Member {
+                        members[made.name, default: []].append(at)
+                    } else {
+                        types[made.name, default: []].append(at)
+                        if made.kind == .Type {
+                            concrete.insert(made.name)
+                        } else if made.kind == .Alias {
+                            aliases.insert(made.name)
+                        }
+                    }
+
+                    if !made.owner.isEmpty {
+                        add(NameFingerprints.qualified(made), "q \(made.print)")
+                        within[NameFingerprints.qualified(made), default: []].append(at)
+                    }
+                }
+            }
+        }
+
         for (name, _) in prints {
             prints[name]!.sort()
         }
@@ -207,54 +282,289 @@ final class NameFingerprints {
         prints[name, default: []].append(print)
     }
 
-    /// Of each type of the program by its name, the types its layout holds
-    /// (its stored properties', its cases' payloads') and those it inherits
-    /// and conforms to (DeclarationFingerprints.related): what a part of a
-    /// unit kept (KeptParts) has written of the type besides its print —
-    /// its size, its copies' retains, its tables — so a type's fingerprint
-    /// is theirs too.
-    var related: Dictionary<String, Set<String>> = [:]
+    /// What each declaration of the program is made of, and where in it are
+    /// the types, the extensions and the aliases of a name, the members of
+    /// one, and what is declared in a type, by 'Type.name'.
+    var makeup: DeclarationMakeup[] = []
+    var types: Dictionary<String, Int[]> = [:]
+    var members: Dictionary<String, Int[]> = [:]
+    var within: Dictionary<String, Int[]> = [:]
 
-    /// The name's fingerprint, its functions' summaries in 'summaries'
-    /// (by name, NameFingerprints.summaryNames) among it; a type's with
-    /// those of the types related to it, all the way down.
-    fn of(_ name: String, _ summaries: Dictionary<String, String[]>) -> String {
-        let own = ownOf(name, summaries)
-        guard let first = related[name], !first.isEmpty else {
-            return own
-        }
+    /// The names of the program's types, and those of its aliases.
+    var concrete: Set<String> = Set()
+    var aliases: Set<String> = Set()
 
-        let key = "related " + name
-        if summaries[name] == none, let known = made[key] {
-            return known
-        }
+    static fn qualified(_ made: DeclarationMakeup) -> String => "\(made.owner).\(made.name)"
 
-        var seen = Set<String>()
-        seen.insert(name)
+    /// The names, and the members by 'Type.member', a declaration's makeup
+    /// leads to, where a default argument or an initial value is code
+    /// ('makeupNames').
+    var leads: Dictionary<Int, Set<String>> = [:]
+
+    /// The types whose members a name may find on a value of one of
+    /// 'names': them, what they inherit and conform to, and what an alias
+    /// stands for.
+    fn owners(among names: Set<String>, and own: Set<String> = Set()) -> Set<String> {
+        var found = Set<String>()
         var pending: String[] = []
-        for next in first {
-            pending.append(next)
+        for name in names where types[name] != none {
+            pending.append(name)
         }
 
-        var held: String[] = []
-        while let next = pending.popLast() {
-            if !seen.insert(next) {
+        for name in own {
+            pending.append(name)
+        }
+
+        while let name = pending.popLast() {
+            if !found.insert(name) {
                 continue
             }
 
-            held.append("\(next) \(ownOf(next, [:]))")
-            for further in related[next] ?? Set() {
-                pending.append(further)
+            for at in types[name] ?? [] {
+                pending.append(contentsOf: makeup[at].bases)
             }
         }
 
-        held.sort()
-        let print = CacheKey.checksum(own + "\nholds\n" + held.joined(separator: "\n"))
-        if summaries[name] == none {
-            made[key] = print
+        return found
+    }
+
+    /// Whether a member may be found on a value of one of 'owners': it is
+    /// one of theirs, or of a type the program does not say all of (the
+    /// standard library's, whose conformances are not known here, an
+    /// alias's, an array's).
+    fn isMember(_ at: Int, of owners: Set<String>) -> Bool {
+        let owner = makeup[at].owner
+        return owner.isEmpty || owners.contains(owner) || !concrete.contains(owner) || aliases.contains(owner)
+    }
+
+    /// The names a declaration is made of, with those its code finds: a
+    /// member by its name, on the types it is made of, and what that is
+    /// made of.
+    fn lead(_ at: Int) -> Set<String> {
+        if let known = leads[at] {
+            return known
         }
 
-        return print
+        let own: Set<String> = makeup[at].owner.isEmpty ? Set() : Set([makeup[at].owner])
+        var names = Set(makeup[at].names)
+        for name in makeup[at].signatures where aliases.contains(name) {
+            names.insert(name)
+        }
+
+        var taken = Set([at])
+        var more = true
+        while more {
+            more = false
+            let owners = owners(among: names, and: own)
+            for name in names.sorted() {
+                for member in members[name] ?? [] {
+                    if taken.contains(member) || !isMember(member, of: owners) {
+                        continue
+                    }
+
+                    taken.insert(member)
+                    names.formUnion(Set(makeup[member].names))
+                    if !makeup[member].owner.isEmpty {
+                        names.insert(NameFingerprints.qualified(makeup[member]))
+                    }
+
+                    more = true
+                }
+            }
+        }
+
+        leads[at] = names
+        return names
+    }
+
+    /// The names a body uses, of those it writes and those of its types
+    /// ('direct') and of the functions its code calls ('calls', by their
+    /// SIL names): with each member one of them finds, by 'Type.member', as
+    /// a type's member has its print under that name and what it is made of
+    /// in its fingerprint. A call may write no name ('for x in xs' calls
+    /// 'next'); a function its type's name, called from another of it.
+    /// 'inside' are the types the body is in, whose members it names alone:
+    /// each is there as 'Type.*', for a member it gets by a name the body
+    /// writes to be seen though it has none yet (ChangedNames).
+    fn usedBy(_ direct: Set<String>, _ calls: Set<String>, inside: Set<String> = Set()) -> Set<String> {
+        var used = direct
+        for type in owners(among: Set(), and: inside) {
+            used.insert(type + NameFingerprints.anyMember)
+        }
+
+        for call in calls {
+            let (owner, name) = NameFingerprints.memberCalled(call)
+            for member in members[name] ?? [] {
+                let made = makeup[member]
+                if made.owner.isEmpty {
+                    used.insert(name)
+                } else if made.owner == owner || !concrete.contains(made.owner) || aliases.contains(made.owner) {
+                    used.insert(NameFingerprints.qualified(made))
+                }
+            }
+        }
+
+        let owners = owners(among: direct, and: inside)
+        var names = direct
+        names.insert(InterfaceFingerprint.subscriptName)
+        names.insert(InterfaceFingerprint.operatorName)
+        for name in names {
+            for member in members[name] ?? [] {
+                if makeup[member].owner.isEmpty {
+                    used.insert(name)
+                } else if isMember(member, of: owners) {
+                    used.insert(NameFingerprints.qualified(makeup[member]))
+                }
+            }
+        }
+
+        return used
+    }
+
+    static var anyMember: String => ".*"
+
+    /// The type and the member of a function by its SIL name: 'M.Box.area$..'
+    /// is 'Box' and 'area', an accessor its property's; a method's slot in a
+    /// vtable has no type.
+    static fn memberCalled(_ function: String) -> (owner: String, name: String) {
+        let plain = function.split(separator: '$')[0]
+        var parts = plain.split(separator: '.')
+        if parts.count > 1 && NameFingerprints.accessors.contains(parts[parts.count - 1]) {
+            parts.removeLast()
+        }
+
+        guard let last = parts.last else {
+            return (owner: "", name: plain)
+        }
+
+        let name = last == "init" ? InterfaceFingerprint.initName : last == "subscript" ? InterfaceFingerprint.subscriptName : last
+        return (owner: parts.count > 1 ? parts[parts.count - 2] : "", name: name)
+    }
+
+    /// The names a name's fingerprint takes in besides its own prints: what
+    /// each type, extension, alias, function, global and constant of that
+    /// name, or each member by 'Type.member', is made of. Only names the
+    /// program declares: one it does not has no fingerprint, and one it
+    /// declares by the next build is among them then.
+    fn madeOf(_ name: String) -> String[] {
+        var found = Set<String>()
+        for at in types[name] ?? [] {
+            if !makeup[at].owner.isEmpty {
+                found.insert(NameFingerprints.qualified(makeup[at]))
+            }
+
+            found.formUnion(lead(at))
+        }
+
+        for at in members[name] ?? [] {
+            if makeup[at].owner.isEmpty {
+                found.formUnion(lead(at))
+            }
+        }
+
+        for at in within[name] ?? [] {
+            found.formUnion(lead(at))
+        }
+
+        return found.filter({ $0 != name && (prints[$0] != none || types[$0] != none || members[$0] != none) }).sorted()
+    }
+
+    /// The name's fingerprint, its functions' summaries in 'summaries' (by
+    /// name, NameFingerprints.summaryNames) among it, with that of all it is
+    /// made of, all the way down.
+    fn of(_ name: String, _ summaries: Dictionary<String, String[]>) -> String {
+        if name == NameFingerprints.computed {
+            return ofAll()
+        }
+
+        let made = whole(name)
+        guard let words = summaries[name] else {
+            return made
+        }
+
+        return CacheKey.checksum(made + "\nsummaries\n" + words.joined(separator: "\n"))
+    }
+
+    /// Of each name reached so far, its fingerprint with those of what it is
+    /// made of. Declarations are made of one another in circles, whose
+    /// names have one fingerprint of them all and their own: found by
+    /// Tarjan's algorithm, each name looked at once.
+    var wholes: Dictionary<String, String> = [:]
+
+    fn whole(_ root: String) -> String {
+        if let known = wholes[root] {
+            return known
+        }
+
+        var index: Dictionary<String, Int> = [:]
+        var low: Dictionary<String, Int> = [:]
+        var stack: String[] = []
+        var walk: (name: String, made: String[], next: Int)[] = []
+        var entering: String? = root
+
+        // The circles closed, by the names in them: what each is made of
+        // besides, whose fingerprints are known by then.
+        var beside: Dictionary<String, Set<String>> = [:]
+        while true {
+            if let name = entering {
+                index[name] = index.count
+                low[name] = index[name]!
+                stack.append(name)
+                walk.append((name: name, made: madeOf(name), next: 0))
+                entering = none
+            }
+
+            guard let (name, made, next) = walk.last else {
+                break
+            }
+
+            if next < made.count {
+                walk[walk.count - 1].next = next + 1
+                let part = made[next]
+                if let known = wholes[part] {
+                    beside[name, default: Set<String>()].insert(known)
+                } else if let at = index[part] {
+                    low[name] = low[name]! < at ? low[name]! : at
+                } else {
+                    entering = part
+                }
+
+                continue
+            }
+
+            walk.removeLast()
+            if low[name]! == index[name]! {
+                var circle: String[] = []
+                while let member = stack.popLast() {
+                    circle.append(member)
+                    if member == name {
+                        break
+                    }
+                }
+
+                circle.sort()
+                var parts = Set<String>()
+                for member in circle {
+                    parts.formUnion(beside[member] ?? Set())
+                }
+
+                let inside = circle.map({ "\($0) \(ownOf($0))" }).joined(separator: "\n")
+                let print = CacheKey.checksum("\(inside)\nmade of\n\(parts.sorted().joined(separator: "\n"))")
+                for member in circle {
+                    wholes[member] = circle.count == 1 && parts.isEmpty ? ownOf(member) : CacheKey.checksum("\(ownOf(member))\n\(print)")
+                }
+            }
+
+            if let up = walk.last {
+                if let known = wholes[name] {
+                    beside[up.name, default: Set<String>()].insert(known)
+                } else {
+                    low[up.name] = low[up.name]! < low[name]! ? low[up.name]! : low[name]!
+                }
+            }
+        }
+
+        return wholes[root]!
     }
 
     /// The name a body uses that has something computed while it is lowered
@@ -285,32 +595,18 @@ final class NameFingerprints {
         return print
     }
 
-    fn ownOf(_ name: String, _ summaries: Dictionary<String, String[]>) -> String {
-        if name == NameFingerprints.computed {
-            return ofAll()
-        }
-
-        let declared = prints[name]
-        let said = summaries[name]
-        if declared == none && said == none {
+    /// The fingerprint of a name's own prints; empty where it has none.
+    fn ownOf(_ name: String) -> String {
+        guard let declared = prints[name] else {
             return ""
         }
 
-        let key = said == none ? name : ""
-        if !key.isEmpty, let known = made[key] {
+        if let known = made[name] {
             return known
         }
 
-        var text = (declared ?? []).joined(separator: "\n")
-        if let words = said {
-            text += "\nsummaries\n" + words.joined(separator: "\n")
-        }
-
-        let print = CacheKey.checksum(text)
-        if !key.isEmpty {
-            made[key] = print
-        }
-
+        let print = CacheKey.checksum(declared.joined(separator: "\n"))
+        made[name] = print
         return print
     }
 
@@ -341,11 +637,12 @@ final class NameFingerprints {
         return byName
     }
 
+    static let accessors = ["get", "set", "modify", "read", "willSet", "didSet"]
+
     static fn calledBy(_ function: String) -> String {
         let plain = function.split(separator: '$')[0]
         var parts = plain.split(separator: '.')
-        let accessors = ["get", "set", "modify", "read", "willSet", "didSet"]
-        if parts.count > 1 && accessors.contains(parts[parts.count - 1]) {
+        if parts.count > 1 && NameFingerprints.accessors.contains(parts[parts.count - 1]) {
             parts.removeLast()
         }
 
@@ -358,11 +655,12 @@ final class NameFingerprints {
 }
 
 /// Of a file's functions, the types of the program whose layout each one's
-/// code has (SilUnitInfo.layouts), by the line the function starts at: a
-/// body's are those of the lines it is on.
+/// code has, and the functions it calls (SilUnitInfo.layouts), by the line
+/// the function starts at: a body's are those of the lines it is on.
 struct LaidOutLines {
     let lines: SourceLines?
     var byLine: Dictionary<Int, Set<String>> = [:]
+    var calls: Dictionary<Int, Set<String>> = [:]
 
     init(_ tree: SourceFile, _ layouts: FunctionLayout[], _ declared: NameFingerprints) {
         lines = layouts.isEmpty ? none : SourceLines(tree.text)
@@ -372,10 +670,16 @@ struct LaidOutLines {
                     held.insert(name)
                 }
             }
+
+            calls.modify(layout.line, default: Set()) { held in
+                for call in layout.calls {
+                    held.insert(call)
+                }
+            }
         }
     }
 
-    fn add(_ nodes: SyntaxNode[], _ names: inout Set<String>) {
+    fn add(_ nodes: SyntaxNode[], _ names: inout Set<String>, _ called: inout Set<String>) {
         guard let places = lines, let last = nodes.last else {
             return
         }
@@ -385,6 +689,76 @@ struct LaidOutLines {
         for line in start...end {
             if let found = byLine[line] {
                 names.formUnion(found)
+            }
+
+            if let found = calls[line] {
+                called.formUnion(found)
+            }
+        }
+    }
+}
+
+/// What is written around a body that says what it is, though it is not in
+/// its text (#2415): of the property or subscript of an accessor, its type,
+/// parameters, attributes and modifiers; of the types and extensions it is
+/// in, all but their members.
+struct BodySurroundings {
+    var text: String = ""
+    var names: Set<String> = Set()
+
+    /// The names of the types it is in, or that are extended.
+    var inside: Set<String> = Set()
+
+    /// Those of what is in 'node', which is in these.
+    fn within(_ node: SyntaxNode) -> BodySurroundings {
+        var inner = self
+        let members = InterfaceFingerprint.membersOf(node)
+        if members.isEmpty && node.kind != SableKind.FieldDeclaration.raw && node.kind != SableKind.SubscriptDeclaration.raw {
+            return inner
+        }
+
+        if let extended = ExtensionDeclarationSyntax.cast(node) {
+            inner.inside.insert(InterfaceFingerprint.extendedName(extended) ?? "")
+        } else if InterfaceFingerprint.isType(node) {
+            inner.inside.insert(InterfaceFingerprint.declaredName(node))
+        }
+
+        let written = TextBuilder()
+        written.append(text)
+        for child in node.children {
+            if let token = child.token {
+                // Its own name, and what kind it is.
+                written.append("\(token.kind) \(token.text)\n")
+            } else if let part = child.node, !InterfaceFingerprint.lists(part, members) {
+                inner.take(part, written)
+            }
+        }
+
+        inner.text = written.build()
+        return inner
+    }
+
+    mutating fn take(_ token: SyntaxToken, _ written: TextBuilder) {
+        written.append("\(token.kind) \(token.text)\n")
+        if InterfaceFingerprint.isName(token) {
+            names.insert(token.name)
+        }
+    }
+
+    /// All a node writes but the bodies in it, which are their own.
+    mutating fn take(_ node: SyntaxNode, _ written: TextBuilder) {
+        let hasBody = DeclarationFingerprints.bodyName(node) != none
+        var last: U16 = 0
+        for child in node.children {
+            if let token = child.token {
+                last = token.kind
+                take(token, written)
+            } else if let part = child.node {
+                if !hasBody || part.kind != SableKind.Block.raw && last != SableKind.FatArrowToken.raw {
+                    take(part, written)
+                }
+
+                last = 0
             }
         }
     }
@@ -405,9 +779,9 @@ struct DeclarationFingerprints {
             var topLevel: SyntaxNode[] = []
             let header = DeclarationFingerprints.header(tree)
             let laid = LaidOutLines(tree, layouts[tree.path] ?? [], names)
-            DeclarationFingerprints.walk(tree.root, [], tree, header, model, laid, &seen, &found, &topLevel)
+            DeclarationFingerprints.walk(tree.root, [], BodySurroundings(), tree, header, model, laid, names, &seen, &found, &topLevel)
             if !topLevel.isEmpty {
-                found.append(DeclarationFingerprints.body(tree, header, "top-level code", topLevel, model.getBoundNode(tree.root), laid, &seen))
+                found.append(DeclarationFingerprints.body(tree, header, "top-level code", topLevel, BodySurroundings(), model.getBoundNode(tree.root), laid, names, &seen))
             }
         }
 
@@ -431,7 +805,7 @@ struct DeclarationFingerprints {
         return text.build()
     }
 
-    static fn walk(_ node: SyntaxNode, _ path: String[], _ tree: SourceFile, _ header: String, _ model: SemanticModel, _ laid: LaidOutLines, _ seen: inout Dictionary<String, Int>, _ found: inout BodyPrint[], _ topLevel: inout SyntaxNode[]) {
+    static fn walk(_ node: SyntaxNode, _ path: String[], _ around: BodySurroundings, _ tree: SourceFile, _ header: String, _ model: SemanticModel, _ laid: LaidOutLines, _ names: NameFingerprints, _ seen: inout Dictionary<String, Int>, _ found: inout BodyPrint[], _ topLevel: inout SyntaxNode[]) {
         for child in InterfaceFingerprint.children(node) {
             guard let inner = child.node else {
                 continue
@@ -445,7 +819,7 @@ struct DeclarationFingerprints {
             if let name = DeclarationFingerprints.bodyName(inner) {
                 var shown = path
                 shown.append(name)
-                found.append(DeclarationFingerprints.body(tree, header, shown.joined(separator: "."), [inner], model.getBoundNode(inner), laid, &seen))
+                found.append(DeclarationFingerprints.body(tree, header, shown.joined(separator: "."), [inner], around, model.getBoundNode(inner), laid, names, &seen))
                 continue
             }
 
@@ -454,7 +828,7 @@ struct DeclarationFingerprints {
                 inside.append(name)
             }
 
-            DeclarationFingerprints.walk(inner, inside, tree, header, model, laid, &seen, &found, &topLevel)
+            DeclarationFingerprints.walk(inner, inside, around.within(inner), tree, header, model, laid, names, &seen, &found, &topLevel)
         }
     }
 
@@ -514,10 +888,11 @@ struct DeclarationFingerprints {
         return none
     }
 
-    static fn body(_ tree: SourceFile, _ header: String, _ shown: String, _ nodes: SyntaxNode[], _ bound: BoundNode?, _ laid: LaidOutLines, _ seen: inout Dictionary<String, Int>) -> BodyPrint {
+    static fn body(_ tree: SourceFile, _ header: String, _ shown: String, _ nodes: SyntaxNode[], _ around: BodySurroundings, _ bound: BoundNode?, _ laid: LaidOutLines, _ declared: NameFingerprints, _ seen: inout Dictionary<String, Int>) -> BodyPrint {
         let text = TextBuilder()
         text.append(header)
-        var names = Set<String>()
+        text.append(around.text)
+        var names = around.names
         for node in nodes {
             for token in node.descendantTokens() {
                 text.append("\(token.kind) \(token.text)\n")
@@ -528,10 +903,12 @@ struct DeclarationFingerprints {
         }
 
         if let made = bound {
-            DeclarationFingerprints.typeNames(made, &names)
+            var types = Set<Int>()
+            DeclarationFingerprints.typeNames(made, &names, &types)
         }
 
-        laid.add(nodes, &names)
+        var calls = Set<String>()
+        laid.add(nodes, &names, &calls)
         var key = "\(tree.path): \(shown)"
         let count = (seen[key] ?? 0) + 1
         seen[key] = count
@@ -539,90 +916,13 @@ struct DeclarationFingerprints {
             key += " #\(count)"
         }
 
-        return BodyPrint(key: key, shown: shown, print: CacheKey.checksum(text.build()), names: InterfaceFingerprint.sorted(names))
-    }
-
-    /// Of each type the files declare (not in a body), by its name, the
-    /// names its stored properties and its cases are written with, and
-    /// those of what it inherits and conforms to, its extensions'
-    /// conformances among them (NameFingerprints.related). Read from the
-    /// syntax alone, before anything is checked: asking the compilation
-    /// for the declarations' symbols this early declares them otherwise
-    /// than checking would. A file not parsed is a kept dependency's,
-    /// declared from its symbols: as it was, and not parsed for this.
-    static fn related(_ trees: SourceFile[]) -> Dictionary<String, Set<String>> {
-        var related: Dictionary<String, Set<String>> = [:]
-        for tree in trees {
-            if tree.isParsed {
-                DeclarationFingerprints.relate(InterfaceFingerprint.members(tree.root), &related)
-            }
-        }
-
-        return related
-    }
-
-    static fn relate(_ members: SyntaxNode[], _ related: inout Dictionary<String, Set<String>>) {
-        for member in members {
-            var names = Set<String>()
-            var owner: String? = none
-            if let extended = ExtensionDeclarationSyntax.cast(member) {
-                owner = InterfaceFingerprint.extendedName(extended)
-                if let bases = extended.baseTypes {
-                    DeclarationFingerprints.namesIn(bases.node, &names)
-                }
-            } else if !InterfaceFingerprint.membersOf(member).isEmpty || UnionDeclarationSyntax.cast(member) != none || EnumDeclarationSyntax.cast(member) != none {
-                let name = InterfaceFingerprint.declaredName(member)
-                owner = name == DeclarationPrint.everyone ? none : name
-                for child in InterfaceFingerprint.children(member) {
-                    guard let inner = child.node else {
-                        continue
-                    }
-
-                    // What it inherits and conforms to.
-                    if inner.kind == SableKind.BaseTypeList.raw {
-                        DeclarationFingerprints.namesIn(inner, &names)
-                    }
-                }
-
-                for inner in InterfaceFingerprint.membersOf(member) {
-                    if let field = FieldDeclarationSyntax.cast(inner) {
-                        if !FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw) {
-                            DeclarationFingerprints.namesIn(field.declarator.node, &names)
-                        }
-                    } else if inner.kind == SableKind.UnionCaseDeclaration.raw {
-                        DeclarationFingerprints.namesIn(inner, &names)
-                    }
-                }
-            }
-
-            if let type = owner {
-                names.remove(type)
-                if !names.isEmpty {
-                    related.modify(type, default: Set()) { held in
-                        for name in names {
-                            held.insert(name)
-                        }
-                    }
-                }
-            }
-
-            DeclarationFingerprints.relate(InterfaceFingerprint.membersOf(member), &related)
-        }
-    }
-
-    /// The names a node's tokens write.
-    static fn namesIn(_ node: SyntaxNode, _ names: inout Set<String>) {
-        for token in node.descendantTokens() {
-            if InterfaceFingerprint.isName(token) {
-                names.insert(token.name)
-            }
-        }
+        return BodyPrint(key: key, shown: shown, print: CacheKey.checksum(text.build()), names: InterfaceFingerprint.sorted(declared.usedBy(names, calls, inside: around.inside)))
     }
 
     /// The names of the named types a bound body's expressions have.
-    static fn typeNames(_ node: BoundNode, _ names: inout Set<String>) {
+    static fn typeNames(_ node: BoundNode, _ names: inout Set<String>, _ seen: inout Set<Int>) {
         if let expression = node as? BoundExpression {
-            DeclarationFingerprints.namesOf(expression.type, &names, 0)
+            DeclarationFingerprints.namesOf(expression.type, &names, &seen)
         }
 
         if node is BoundFromExpression {
@@ -632,7 +932,7 @@ struct DeclarationFingerprints {
         }
 
         for child in node.children {
-            DeclarationFingerprints.typeNames(child, &names)
+            DeclarationFingerprints.typeNames(child, &names, &seen)
         }
     }
 
@@ -686,26 +986,24 @@ struct DeclarationFingerprints {
         return LiteralExpressionSyntax.cast(declaration.initializer.value.node) == none
     }
 
-    static fn namesOf(_ type: TypeSymbol, _ names: inout Set<String>, _ depth: Int) {
-        if depth > 8 {
+    /// The names in a type of any kind, all the way down: each says what it
+    /// is made of ('componentTypes'), so that none is passed over (#2416).
+    /// 'seen' are the types looked into, by their serials.
+    static fn namesOf(_ type: TypeSymbol, _ names: inout Set<String>, _ seen: inout Set<Int>) {
+        if !seen.insert(type.serial) {
             return
         }
 
         if let named = type as? NamedTypeSymbol {
             names.insert(named.name)
-            for argument in named.typeArguments {
-                DeclarationFingerprints.namesOf(argument, &names, depth + 1)
-            }
-        } else if let array = type as? ArrayTypeSymbol {
-            DeclarationFingerprints.namesOf(array.elementType, &names, depth + 1)
-        } else if let optional = type as? OptionalTypeSymbol {
-            DeclarationFingerprints.namesOf(optional.underlyingType, &names, depth + 1)
-        } else if let reference = type as? ReferenceTypeSymbol {
-            DeclarationFingerprints.namesOf(reference.referencedType, &names, depth + 1)
-        } else if let tuple = type as? TupleTypeSymbol {
-            for element in tuple.elementTypes {
-                DeclarationFingerprints.namesOf(element, &names, depth + 1)
-            }
+        } else if let recursive = type as? RecursiveUnionTypeSymbol {
+            names.insert(recursive.aliasSymbol.name)
+        } else if let member = type as? DependentMemberTypeSymbol {
+            names.insert(member.associated.name)
+        }
+
+        for part in type.componentTypes {
+            DeclarationFingerprints.namesOf(part, &names, &seen)
         }
     }
 
@@ -722,7 +1020,7 @@ struct DeclarationFingerprints {
             }
 
             for name in used {
-                if record.names[name] == none {
+                if record.names[name] == none && !name.hasSuffix(NameFingerprints.anyMember) {
                     let print = names.of(name, summaries)
                     if !print.isEmpty {
                         record.names[name] = print

@@ -103,19 +103,11 @@ final class Evaluation {
     let table: ConstantTable = ConstantTable()
     var inProgress: Set<FieldSymbol> = Set()
 
-    /// Of each constant being computed, how deep in lowering what is wanted
-    /// ('lowerDemanded') its computing began.
-    var depth: Dictionary<FieldSymbol, Int> = [:]
-
-    /// How deep in lowering what is wanted, alongside a constant's
-    /// initialiser, lowering is.
-    var wanting: Int = 0
-
-    /// Set when the constant being computed reads one that is being
-    /// computed further out, reached only through code wanted alongside
-    /// that one's initialiser, which it may never run: it is computed later,
-    /// in its own turn, and not now.
-    var deferred: Bool = false
+    /// The constants that code run reads from their globals, by those
+    /// globals' names; and the one a run found not computed yet, which it
+    /// stopped for (SilInterpreter.awaits).
+    var byGlobal: Dictionary<String, FieldSymbol> = [:]
+    var wanted: FieldSymbol? = none
 
     /// Whether what is being lowered is a constant's initialiser itself,
     /// not what else is wanted with it.
@@ -171,6 +163,10 @@ extension SilGen {
     static var constantStepLimit: Int => 20_000_000
 
     static var compileErrorPrefix: String => "compile error"
+
+    /// What the function that computes a constant and stores it is called,
+    /// before its global's name.
+    static var constantPrefix: String => "$const."
 
     /// The most elements of arrays a constant is written with wherever it
     /// is read.
@@ -364,6 +360,7 @@ extension SilGen {
 
         let interpreter = SilInterpreter(silModule, SilGen.constantStepLimit)
         interpreter.isCompileTime = true
+        awaitConstants(interpreter)
         evaluation.interpreter = interpreter
 
         for constant in constants where !dependsOnType(constant.field) {
@@ -384,7 +381,11 @@ extension SilGen {
             let name = "$comptime.\(count)"
             count += 1
             if lower(name, block.function, block.body, block.model), let interpreter = evaluation.interpreter {
-                _ = run(interpreter, name, block.syntax, block.model.tree, "the 'comptime' block")
+                while !run(interpreter, name, block.syntax, block.model.tree, "the 'comptime' block") {
+                    guard let wanted = takeWanted(), computeWanted(wanted) else {
+                        break
+                    }
+                }
             }
         }
 
@@ -435,10 +436,8 @@ extension SilGen {
         function.removeUnreachableBlocks()
         _ = silModule.add(function)
         evaluation.inInitialiser = false
-        evaluation.wanting += 1
         lowerDemanded()
         evaluation.inInitialiser = outer
-        evaluation.wanting -= 1
 
         return diagnosticBag.count == before
     }
@@ -456,13 +455,6 @@ extension SilGen {
             return
         }
 
-        if evaluation.inProgress.contains(field) && evaluation.depth[field]! < evaluation.wanting {
-            // Reached through code merely wanted while it is computed, not
-            // through its initialiser: what reads it waits until it is.
-            evaluation.deferred = true
-            return
-        }
-
         if !evaluation.inProgress.insert(field) {
             evaluation.failed.insert(field)
             evaluation.table.diagnostics.append((
@@ -472,13 +464,8 @@ extension SilGen {
             return
         }
 
-        evaluation.depth[field] = evaluation.wanting
-        let outerDeferred = evaluation.deferred
-        evaluation.deferred = false
         computeConstant(field, declaration, model, evaluation)
         evaluation.inProgress.remove(field)
-        evaluation.depth.remove(field)
-        evaluation.deferred = outerDeferred
     }
 
     /// The try block of the C#'s EnsureEvaluated
@@ -494,22 +481,53 @@ extension SilGen {
         // reading it there is what any later constant does.
         let target = BoundFieldAccess(initial.syntax, none, field)
         let store = BoundExpressionStatement(initial.syntax, BoundAssignment(initial.syntax, target, initial))
-        let name = "$const.\(global.name)"
+        let name = SilGen.constantPrefix + global.name
         let lowered = lower(name, symbol, BoundBlock(declaration.node, [], [store]), model)
-        if evaluation.deferred {
-            // Its initialiser reads a constant not computed yet: it is
-            // lowered again, and run, when its turn comes.
-            _ = silModule.removeAll({ $0.name == name })
-            return
-        }
-
-        guard lowered, let interpreter = evaluation.interpreter, run(interpreter, name, declaration.initializer.value.node, model.tree, "the constant '\(field.name)'", briefly: true) else {
+        guard lowered, let interpreter = evaluation.interpreter else {
             evaluation.failed.insert(field)
             return
         }
 
+        // The functions it calls may read constants not computed yet: each it
+        // does read as it runs is computed then, and it is run again. One
+        // that needs this one in turn is the cycle 'ensureEvaluated' reports.
+        while !run(interpreter, name, declaration.initializer.value.node, model.tree, "the constant '\(field.name)'", briefly: true) {
+            guard let wanted = takeWanted(), computeWanted(wanted) else {
+                evaluation.failed.insert(field)
+                return
+            }
+        }
+
         let value = interpreter.globalValue(global.name) ?? .Nothing
         evaluation.table.values[field] = lower(field.type).map({ SilGen.holdsHashes(value, $0) }) ?? false ? .Opaque : value
+    }
+
+    /// Has code the interpreter runs stop at a constant that is still to be
+    /// computed, and say which ('takeWanted').
+    fn awaitConstants(_ interpreter: SilInterpreter) {
+        let evaluation = self.evaluation!
+        interpreter.awaits = [unowned evaluation] { name in
+            guard let field = evaluation.byGlobal[name], evaluation.table.values[field] == none else {
+                return false
+            }
+
+            evaluation.wanted = field
+            return true
+        }
+    }
+
+    /// The constant the last run stopped for, not computed yet.
+    fn takeWanted() -> FieldSymbol? {
+        let wanted = evaluation?.wanted
+        evaluation?.wanted = none
+        return wanted
+    }
+
+    /// Computes a constant that code run stopped for: false where it cannot
+    /// be, which has been reported.
+    fn computeWanted(_ field: FieldSymbol) -> Bool {
+        ensureEvaluated(field)
+        return evaluation!.table.values[field] != none
     }
 
     /// Whether the value holds a dictionary that has entries. Where they are
@@ -575,6 +593,12 @@ extension SilGen {
             _ = briefly ? try interpreter.runBriefly(function) : try interpreter.run(function)
             return true
         } catch {
+            // It stopped for a constant not computed yet: one that failed is
+            // reported already, and any other its caller computes.
+            if evaluation?.wanted != none {
+                return false
+            }
+
             return reportTrap(error.message, at, tree, what)
         }
     }
@@ -802,21 +826,21 @@ extension SilGen {
                 return .Literal(literal)
             }
 
-            // Being computed, and read by what else is lowered meanwhile
-            // (all that is wanted, not only what computes it): read from
-            // its global, as any later read is. An initialiser that reads
-            // it is the cycle 'ensureEvaluated' reports.
-            if evaluation.inProgress.contains(field) && !evaluation.inInitialiser {
+            if let global = globalOf(field) {
+                evaluation.byGlobal[global.name] = field
+            }
+
+            // What an initialiser reads is computed before it is run. What
+            // the functions it calls read is where they run and it has no
+            // value yet ('computeWanted'): they may not come to it, and one
+            // of them may be what it is being computed by (#2109).
+            if !evaluation.inInitialiser {
                 return none
             }
 
             ensureEvaluated(field)
             if evaluation.failed.contains(field) {
                 evaluation.readAFailure = true
-            } else if evaluation.inInitialiser && evaluation.table.values[field] == none {
-                // Not computed yet ('ensureEvaluated' deferred it): nor is
-                // the constant whose initialiser reads it.
-                evaluation.deferred = true
             }
 
             return none

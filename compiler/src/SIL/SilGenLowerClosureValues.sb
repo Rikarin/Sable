@@ -636,6 +636,10 @@ extension FunctionLowering {
             })
         }
 
+        if refusedKeeper(reference) {
+            return none
+        }
+
         if let receiver = reference.receiver, SilGen.hasSelf(callee) {
             return boundMethodValue(reference, receiver)
         }
@@ -679,6 +683,44 @@ extension FunctionLowering {
 
         let thunk = generator.thunk(name, type)
         return emit(PartialApplyInst(emit(FunctionRefInst(thunk, thick.implementation)), none, thick))
+    }
+
+    /// Reports a function as a value that keeps a value of a @noncopy type
+    /// it is given, one 'consuming' or an initialiser's: a closure's
+    /// arguments are borrowed, as its type cannot say 'consuming', and what
+    /// the function is to own would be a copy (#2171).
+    fn refusedKeeper(_ reference: BoundFunctionReference) -> Bool {
+        let callee = reference.function
+        guard let type = reference.type as? FunctionTypeSymbol else {
+            return false
+        }
+
+        for i in 0..<type.parameterTypes.count {
+            let keeps = callee.functionKind == .Initializer || i < callee.parameters.count && callee.parameters[i].modifier == .Consuming
+            guard keeps, !type.isInOut(i), let lowered = lowerType(type.parameterTypes[i]), SilGen.isMoveOnly(lowered) else {
+                continue
+            }
+
+            var name = callee.name
+            var span = reference.syntax.span
+            if callee.functionKind == .Initializer {
+                name = "\(callee.containingSymbol?.name ?? "").init"
+            }
+
+            if let member = MemberAccessExpressionSyntax.cast(reference.syntax) {
+                span = member.name.node.span
+            }
+
+            generator.report(
+                .ERR_CopyOfNoncopyable,
+                span,
+                "'\(name)' keeps the value of @noncopy type '\(sub(type.parameterTypes[i]).toDisplayString())' it is given, and a function value only borrows its arguments, so '\(name)' cannot be one; "
+                + "call it where the value is, or give a closure what the value is made of"
+            )
+            return true
+        }
+
+        return false
     }
 
     /// The function a reference names, and its signature: for a generic

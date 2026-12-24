@@ -873,3 +873,306 @@ async fn main() {
     let read = { (c: Connection) async -> String in await named(c) }
     print(await read(Connection(4)))
 }
+
+//=== the-first-task-spawned-on-a-blocking-thread-after-io
+//@ agree:
+//@ timeout: 300
+// (#1991) The pool starts, as the first task is spawned, on a thread of the
+// blocking pool while the main thread waits in the reactor, which a read
+// opened: the main thread was not told, and waited for ever, in four of five
+// runs. The program runs itself, a process each time.
+import Sable.IO
+import Sable.Process
+
+if Environment.arguments().contains("once") {
+    let file = try! AsyncFileHandle(taking: try! File.open("\(Environment.executablePath!)"))
+    let first = try! await file.read(upTo: 8)
+    print("read \(first.count)")
+    file.close()
+    for i in 0..<5 {
+        await Task.blocking {
+            _ = Task.detached { () async in }
+        }
+        print("back \(i)")
+    }
+} else {
+    var ended = 0
+    var last = ""
+    for _ in 0..<40 {
+        let one = try! Process.run("\(Environment.executablePath!)", ["once"])
+        ended += one.succeeded ? 1 : 0
+        last = one.output
+    }
+
+    print(ended)
+    print(last)
+}
+//=== a-task-of-a-lower-priority-runs-at-last-1-worker
+//@ agree:
+//@ env: SABLE_WORKERS=1
+// (#1995) One of a higher that is always ready kept it out for ever.
+import Sable.Concurrency
+
+async fn waited(_ below: TaskPriority, _ above: TaskPriority) -> Bool {
+    return await Task.detached(priority: above) { () async in
+        let ran = Atomic(false)
+        let low = Task.detached(priority: below) { ran.store(true) }
+        while !ran.load() {
+            await Task.yield()
+        }
+
+        await low.value
+        return true
+    }.value
+}
+
+print(await waited(.background, .medium))
+print(await waited(.low, .high))
+print(await waited(.medium, .high))
+print(await waited(.background, .high))
+//=== a-task-of-a-lower-priority-runs-at-last-no-worker
+//@ env: SABLE_WORKERS=0
+// (#1995) The same on the one thread, and in the interpreter; and two bands
+// that wait take turns.
+import Sable.Concurrency
+
+async fn waited(_ below: TaskPriority[], _ above: TaskPriority) -> Int {
+    return await Task.detached(priority: above) { () async in
+        let ran = Atomic(0)
+        let low = below.map { each in
+            Task.detached(priority: each) {
+                await Task.yield()
+                ran.update { $0 + 1 }
+            }
+        }
+
+        while ran.load() < below.count {
+            await Task.yield()
+        }
+
+        for each in low {
+            await each.value
+        }
+
+        return ran.load()
+    }.value
+}
+
+print(await waited([.background], .medium))
+print(await waited([.low], .high))
+print(await waited([.background, .low, .medium, .background], .high))
+//=== many-calls-wait-for-an-actor-in-order
+//@ agree:
+//@ env: SABLE_WORKERS=1
+//@ timeout: 120
+// (#1997) A hundred thousand calls come while the actor is held, by the main
+// thread, which the one worker is not: they run by priority, and in the order
+// they came. Each was put behind all that waited, one step at a time, which
+// took minutes; it is as many steps as there are bands now.
+import Sable.Concurrency
+
+private let calls = 100_000
+
+actor Desk {
+    var seen: (band: Int, place: Int)[] = []
+
+    fn call(_ band: Int, _ place: Int) {
+        seen.append((band: band, place: place))
+    }
+
+    fn hold() -> Task<Void>[] {
+        let came = Atomic(0)
+        let priorities: TaskPriority[] = [.high, .medium, .low, .background]
+        var tasks: Task<Void>[] = []
+        for i in 0..<calls {
+            let band = i * 7 % 4
+            tasks.append(Task.detached(priority: priorities[band]) {
+                let place = came.update { $0 + 1 }
+                await self.call(band, place)
+            })
+        }
+
+        while came.load() < calls {
+            Thread.yield()
+        }
+
+        // The worker runs this once the last of them waits.
+        let after = Atomic(false)
+        tasks.append(Task.detached { after.store(true) })
+        while !after.load() {
+            Thread.yield()
+        }
+
+        return tasks
+    }
+
+    fn inOrder() -> Bool {
+        for i in 1..<seen.count {
+            let (before, here) = (seen[i - 1], seen[i])
+            if before.band > here.band || before.band == here.band && before.place >= here.place {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+let desk = Desk()
+for task in await desk.hold() {
+    await task.value
+}
+
+print("\(await desk.seen.count) \(await desk.inOrder())")
+//=== a-cancellation-handler-has-run-as-the-call-returns
+//@ agree:
+// (#2005) It is run by the thread that cancels, here one held at a gate in
+// it: the call it was given to returned meanwhile.
+import Sable.Concurrency
+
+let gate = ManualResetEvent()
+let begun = ManualResetEvent()
+let leaves = Atomic(false)
+let returned = Atomic(false)
+let events = Mutex<String[]>([])
+let task = Task.detached {
+    await withTaskCancellationHandler(operation: {
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+
+        leaves.store(true)
+    }, onCancel: {
+        begun.set()
+        gate.wait()
+        events.withLock { $0.append("the handler ends") }
+    })
+    returned.store(true)
+    events.withLock { $0.append("the call returned") }
+}
+
+let canceller = Thread.spawn { task.cancel() }
+begun.wait()
+while !leaves.load() {
+    Thread.yield()
+}
+
+// It has every chance to return, were it to.
+for _ in 0..<20_000 where !returned.load() {
+    Thread.yield()
+}
+
+print("returned before the gate opens: \(returned.load())")
+gate.set()
+canceller.join()
+await task.value
+print(events.withLock { $0 })
+//=== a-cancellation-handler-that-panics-is-waited-for-no-more
+//@ env: SABLE_CHECK_LEAKS=0
+// (#2005) A panic in the handler, caught where the task is cancelled, ends
+// the handler; and one the task cancels itself in is no wait for itself.
+import Sable.Concurrency
+import Sable.Diagnostics
+
+let begun = Atomic(false)
+let task = Task.detached {
+    await withTaskCancellationHandler(operation: {
+        begun.store(true)
+        while !Task.isCancelled {
+            await Task.yield()
+        }
+    }, onCancel: {
+        fatalError("in the handler")
+    })
+    return "returned"
+}
+
+while !begun.load() {
+    await Task.yield()
+}
+
+do {
+    try Task.catchingPanic { task.cancel() }
+    print("no panic")
+} catch {
+    print(error.message)
+}
+
+print(await task.value)
+
+let held = Mutex<Task<String>?>(none)
+let own = Task.detached { () async -> String in
+    while held.withLock({ $0 == none }) {
+        await Task.yield()
+    }
+
+    return await withTaskCancellationHandler(operation: {
+        held.withLock { $0 }!.cancel()
+        return "its own \(Task.isCancelled)"
+    }, onCancel: {
+        print("cancelled")
+    })
+}
+
+held.withLock { $0 = own }
+print(await own.value)
+held.withLock { $0 = none }
+//=== an-async-let-s-error-is-caught
+// #2248: by 'try?', by 'try!' and by a 'catch' beside it, wherever it is read.
+module Test
+
+struct NotFound: Error {}
+struct Small: Error {}
+fn find(_ id: Int) async throws(NotFound) -> Int {
+    if id == 0 {
+        throw NotFound()
+    }
+
+    return id
+}
+fn other(_ id: Int) throws(Small) -> Int {
+    if id == 0 {
+        throw Small()
+    }
+
+    return id
+}
+fn orDefault(_ id: Int) async throws -> Int {
+    async let a = find(id)
+    return (try? await a) ?? 7
+}
+fn optional(_ id: Int) async -> Int? {
+    async let a = find(id)
+    return try? await a
+}
+fn mixed(_ id: Int, _ n: Int) async -> Int {
+    async let a = find(id)
+    return (try? (await a) + other(n)) ?? 9
+}
+fn caught(_ id: Int) async -> String {
+    async let a = find(id)
+    let n = try await a catch { 0 - 1 }
+    return "\(n)"
+}
+@main
+fn main() async {
+    print("\((try? await find(0)) ?? 7)")
+    do { print("\(try await orDefault(0)) \(try await orDefault(3))") } catch { print("escaped: \(error)") }
+    print("\(await optional(0)) \(await optional(4))")
+    print("\(await mixed(0, 1)) \(await mixed(1, 0)) \(await mixed(1, 1))")
+    async let here = find(0)
+    let x = try? await here
+    print("\(x)")
+    async let there = find(5)
+    print("\(try! await there)")
+}
+
+//=== an-async-let-s-error-ends-the-program-at-a-try
+module Test
+struct NotFound: Error {}
+fn find(_ id: Int) async throws(NotFound) -> Int { if id == 0 { throw NotFound() }; return id }
+fn force() async throws -> Int { async let a = find(0); return try! await a }
+@main
+fn main() async {
+    do { print("\(try await force())") } catch { print("escaped: \(error)") }
+}

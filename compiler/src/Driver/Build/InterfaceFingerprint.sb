@@ -60,6 +60,10 @@ final class FileInterface {
     /// Its extensions, each on its own.
     var extending: ExtensionPrint[] = []
 
+    /// What each of its declarations is made of, those in types and
+    /// extensions too.
+    var makeup: DeclarationMakeup[] = []
+
     init(_ fingerprint: String, _ source: String, _ extensions: String, _ references: String[], _ declarations: DeclarationPrint[], _ uses: String[]) {
         self.fingerprint = fingerprint
         self.source = source
@@ -101,6 +105,76 @@ struct DeclarationPrint {
 
     /// The name of a declaration every dependent unit depends on.
     static var everyone: String => "*"
+}
+
+/// What a declaration's makeup is of.
+enum MakeupKind {
+    /// A function, an initialiser, a subscript, an operator, a property, a
+    /// global or a constant.
+    Member
+
+    /// A struct, a class, a union, an enum, an actor or a protocol.
+    Type
+
+    /// An alias or an associated type: another type's name.
+    Alias
+
+    /// An extension, of the type of its name.
+    Extension
+
+    /// The letter it is written as in a .sbi.
+    var letter: String => match self {
+        case .Member    => "m"
+        case .Type      => "t"
+        case .Alias     => "a"
+        case .Extension => "e"
+    }
+
+    static fn of(letter: String) -> MakeupKind? => match letter {
+        case "m" => .Member
+        case "t" => .Type
+        case "a" => .Alias
+        case "e" => .Extension
+        case _   => none
+    }
+}
+
+/// What one declaration is made of (#2415-#2419): the names its interface
+/// is written with, which say what it is where its own text does not. 'fn g(_ x: A =
+/// h()) throws(Bad)' reads the same whatever 'A' is an alias of, 'h' gives
+/// and 'Bad' holds, and a body calling 'g' has all three in its code
+/// without writing them. NameFingerprints follows them all the way down.
+/// They are read off the whole interface, not looked up one kind after
+/// another, so that none is left out: a type's header, stored properties,
+/// cases and aliases; a member's or a global's attributes, type
+/// parameters, parameters with their defaults, result, error, initial value
+/// and constraints, and its body where that says what the 'some' of its
+/// result is. What a 'const' one's body computes is under
+/// NameFingerprints.computed.
+struct DeclarationMakeup {
+    /// The name code uses it by; of one it does not name, 'InterfaceFingerprint.initName'
+    /// and those beside it. Empty for an extension of no plain name.
+    let name: String
+
+    /// The type it is in, or the one extended; empty for none, and for one
+    /// of no plain name.
+    let owner: String
+    let kind: MakeupKind
+
+    /// The fingerprint of its own interface, with its places where they
+    /// matter: of one in a type or an extension, which has no
+    /// DeclarationPrint of its own.
+    let print: String
+    let names: String[]
+
+    /// Of a type or an extension, what it inherits and conforms to; of an
+    /// alias, what it stands for: the types whose members are its too.
+    let bases: String[]
+
+    /// Of a type or an extension that conforms to something, the names its
+    /// members' signatures are written with: an associated type may be
+    /// found from them.
+    let signatures: String[]
 }
 
 /// One extension of a file: the simple name of what it extends ('T[]' and
@@ -608,7 +682,9 @@ struct InterfaceFingerprint {
         var placed: DeclarationPrint[] = []
         var placedExtensions: DeclarationPrint[] = []
         var unplacedExtensions: DeclarationPrint[] = []
+        var makeup: DeclarationMakeup[] = []
         for member in InterfaceFingerprint.members(tree.root) {
+            var prints: Dictionary<Int, String> = [:]
             var owner: String? = none
             let extending = ExtensionDeclarationSyntax.cast(member)
             if let extended = extending {
@@ -660,11 +736,12 @@ struct InterfaceFingerprint {
                 let one = FingerprintWriter(places, concreteTypes, embedded)
                 one.node(inner, positional: false)
                 let isPlaced = one.placedAny
+                let print = CacheKey.checksum(one.text.build())
+                prints[inner.span.start] = print
                 if !isPlaced && extending == none {
                     continue
                 }
 
-                let print = CacheKey.checksum(one.text.build())
                 let shape = CacheKey.checksum(one.shape.build())
                 let mentions = InterfaceFingerprint.sorted(one.mentions)
                 for name in InterfaceFingerprint.memberNames(inner, owner) {
@@ -685,6 +762,15 @@ struct InterfaceFingerprint {
                     }
                 }
             }
+
+            InterfaceFingerprint.addMakeup(member, "", &makeup, { node in
+                prints[node.span.start] ?? {
+                    let one = FingerprintWriter(places, concreteTypes, embedded)
+                    one.writesPlaces = InterfaceFingerprint.membersOf(node).isEmpty
+                    one.node(node, positional: false)
+                    return CacheKey.checksum(one.text.build())
+                }()
+            })
         }
 
         var identifiers = Set<String>()
@@ -701,7 +787,176 @@ struct InterfaceFingerprint {
         face.placedExtensions = placedExtensions
         face.unplacedExtensions = unplacedExtensions
         face.extending = writer.extending
+        face.makeup = makeup
         return face
+    }
+
+    /// The names of the makeups of what code uses without writing a name of
+    /// it.
+    static let initName = "#init"
+    static let subscriptName = "#subscript"
+    static let operatorName = "#operator"
+
+    /// The makeup of a declaration ('owner': the type it is in, none ""),
+    /// and of those in it; 'print' gives the print of one in a type or an
+    /// extension.
+    static fn addMakeup(_ node: SyntaxNode, _ owner: String, _ found: inout DeclarationMakeup[], _ print: (SyntaxNode) -> String) {
+        let extended = ExtensionDeclarationSyntax.cast(node)
+        if extended != none || InterfaceFingerprint.isType(node) {
+            let own = InterfaceFingerprint.declaredName(node)
+            let name = extended.map({ InterfaceFingerprint.extendedName($0) ?? "" }) ?? own
+            var names = Set<String>()
+            var bases = Set<String>()
+            var signatures = Set<String>()
+            let members = InterfaceFingerprint.membersOf(node)
+            for child in node.children {
+                guard let inner = child.node, !InterfaceFingerprint.lists(inner, members) else {
+                    continue
+                }
+
+                InterfaceFingerprint.namesWritten(inner, &names, bodies: true)
+                if inner.kind == SableKind.BaseTypeList.raw {
+                    InterfaceFingerprint.namesWritten(inner, &bases, bodies: true)
+                }
+            }
+
+            for member in members {
+                if InterfaceFingerprint.isHeld(member) {
+                    InterfaceFingerprint.namesWritten(member, &names, bodies: InterfaceFingerprint.showsBodies(member))
+                } else if !bases.isEmpty && !InterfaceFingerprint.isType(member) {
+                    InterfaceFingerprint.namesWritten(member, &signatures, bodies: false)
+                }
+            }
+
+            found.append(DeclarationMakeup(
+                name: name, owner: owner, kind: extended == none ? .Type : .Extension, print: owner.isEmpty ? "" : print(node), names: InterfaceFingerprint.sorted(names),
+                bases: InterfaceFingerprint.sorted(bases), signatures: InterfaceFingerprint.sorted(signatures)
+            ))
+            for member in members {
+                InterfaceFingerprint.addMakeup(member, name, &found, print)
+            }
+
+            return
+        }
+
+        var names = Set<String>()
+        InterfaceFingerprint.namesWritten(node, &names, bodies: InterfaceFingerprint.showsBodies(node))
+        let written = InterfaceFingerprint.sorted(names)
+        let isAlias = AliasDeclarationSyntax.cast(node) != none || AssociatedTypeDeclarationSyntax.cast(node) != none
+        let (called, of) = InterfaceFingerprint.makeupNames(node, owner)
+        for name in called {
+            found.append(DeclarationMakeup(name: name, owner: of, kind: isAlias ? .Alias : .Member, print: of.isEmpty ? "" : print(node), names: written, bases: isAlias ? written : [], signatures: []))
+        }
+    }
+
+    /// The names a declaration that is no type is used by, and the type it
+    /// is a member of, 'owner' but for 'fn Type.f'.
+    static fn makeupNames(_ node: SyntaxNode, _ owner: String) -> (names: String[], owner: String) {
+        if let f = FunctionDeclarationSyntax.cast(node) {
+            var of = owner
+            if let type = f.explicitProtocol {
+                for token in type.node.descendantTokens() {
+                    of = InterfaceFingerprint.isName(token) ? token.name : of
+                }
+            }
+
+            return (names: [f.identifier.name], owner: of)
+        }
+
+        if let field = FieldDeclarationSyntax.cast(node) {
+            var names: String[] = []
+            for token in field.declarator.pattern.node.descendantTokens() {
+                if InterfaceFingerprint.isName(token) {
+                    names.append(token.name)
+                }
+            }
+
+            return (names: names, owner: owner)
+        }
+
+        if let constant = ConstDeclarationSyntax.cast(node) {
+            return (names: [constant.identifier.name], owner: owner)
+        }
+
+        if let aliased = AliasDeclarationSyntax.cast(node) {
+            return (names: [aliased.identifier.name], owner: owner)
+        }
+
+        if let associated = AssociatedTypeDeclarationSyntax.cast(node) {
+            return (names: [associated.identifier.name], owner: owner)
+        }
+
+        let kind = node.kind
+        if kind == SableKind.InitDeclaration.raw {
+            return (names: [InterfaceFingerprint.initName], owner: owner)
+        }
+
+        if kind == SableKind.SubscriptDeclaration.raw {
+            return (names: [InterfaceFingerprint.subscriptName], owner: owner)
+        }
+
+        // A case is its type's; a deinit, an import and a 'comptime' block
+        // are used by no code.
+        return (names: kind == SableKind.OperatorDeclaration.raw ? [InterfaceFingerprint.operatorName] : [], owner: owner)
+    }
+
+    static fn isType(_ node: SyntaxNode) -> Bool {
+        let kind = node.kind
+        return kind == SableKind.StructDeclaration.raw || kind == SableKind.ClassDeclaration.raw || kind == SableKind.UnionDeclaration.raw || kind == SableKind.EnumDeclaration.raw
+            || kind == SableKind.ActorDeclaration.raw || kind == SableKind.ProtocolDeclaration.raw
+    }
+
+    /// Whether a type's member is part of what the type is, whoever uses
+    /// it: a stored property, a case, an alias and an associated type.
+    static fn isHeld(_ member: SyntaxNode) -> Bool {
+        if let field = FieldDeclarationSyntax.cast(member) {
+            return !FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw)
+        }
+
+        let kind = member.kind
+        return kind == SableKind.UnionCaseDeclaration.raw || kind == SableKind.EnumCaseDeclaration.raw || kind == SableKind.AliasDeclaration.raw || kind == SableKind.AssociatedTypeDeclaration.raw
+    }
+
+    /// Whether 'list' is the list of a type's members.
+    static fn lists(_ list: SyntaxNode, _ members: SyntaxNode[]) -> Bool {
+        guard list.isList, let member = members.first else {
+            return false
+        }
+
+        for element in list.children {
+            return element.node.map({ InterfaceFingerprint.same($0, member) }) ?? false
+        }
+
+        return false
+    }
+
+    /// Whether what uses a declaration has what its body says: what the
+    /// 'some' of its signature is.
+    static fn showsBodies(_ node: SyntaxNode) -> Bool => InterfaceFingerprint.anyToken(node, none, SableKind.SomeKeyword.raw)
+
+    /// The names a node is written with, but for those it declares, and
+    /// without its functions' and accessors' bodies unless 'bodies'.
+    static fn namesWritten(_ node: SyntaxNode, _ names: inout Set<String>, bodies: Bool) {
+        let kind = node.kind
+        let function = FingerprintWriter.isFunctionLike(node)
+        let declares = function || InterfaceFingerprint.isType(node) || kind == SableKind.ConstDeclaration.raw || kind == SableKind.AliasDeclaration.raw
+            || kind == SableKind.AssociatedTypeDeclaration.raw || kind == SableKind.UnionCaseDeclaration.raw || kind == SableKind.UnionCaseField.raw || kind == SableKind.EnumCaseDeclaration.raw
+            || kind == SableKind.FieldDeclaration.raw || kind == SableKind.Parameter.raw || kind == SableKind.GenericParameter.raw || kind == SableKind.BindingPattern.raw
+        var last: U16 = 0
+        for child in InterfaceFingerprint.children(node) {
+            if let token = child.token {
+                last = token.kind
+                if !declares && InterfaceFingerprint.isName(token) {
+                    names.insert(token.name)
+                }
+            } else if let inner = child.node {
+                if bodies || !function || inner.kind != SableKind.Block.raw && last != SableKind.FatArrowToken.raw {
+                    InterfaceFingerprint.namesWritten(inner, &names, bodies: bodies)
+                }
+
+                last = 0
+            }
+        }
     }
 
     /// The simple name of the type an extension extends ('Outer.Inner' is

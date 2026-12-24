@@ -91,6 +91,12 @@ _Noreturn static void stop_with(int status) {
 
 // ---- Catching ---------------------------------------------------------------
 
+typedef struct SableHandler SableHandler;
+
+// The cancellation handlers the thread is running, the innermost first (tasks.c).
+static _Thread_local SableHandler *handlers_running;
+static void handlers_leave(SableHandler *outer);
+
 // Where a trap goes back to: Task.catchingPanic's call (io.c's
 // sable_panic_catch), innermost first, on each thread. A trap with a place in
 // the source — the compiled code's, or one the program asks for
@@ -114,6 +120,8 @@ typedef struct PanicCatch {
     int32_t images; // images_held, objects.c
     int64_t registering_image;
     int64_t describing, described_once; // metadata.c's
+    GlobalMaking *globals; // globals_making, threads.c
+    SableHandler *handlers; // handlers_running
     const char *trap_site;
     // The trap, once caught: its message and place copied (they may be in
     // the frames dropped), and the frames of the calls that led to it.
@@ -172,6 +180,9 @@ __attribute__((noinline)) static void catch_trap(const char *message, int messag
     point->first_frame = own < point->frame_count ? own : point->frame_count;
     panic_catches = point->previous;
     __atomic_fetch_add(&panics_caught, 1, __ATOMIC_RELAXED);
+    // While the frames that say what the thread was in are there still.
+    globals_unmake(point->globals);
+    handlers_leave(point->handlers);
     platform_jump_back(point->place);
 #else
     (void)message, (void)message_length, (void)site, (void)own;

@@ -719,9 +719,34 @@ fn f(x: Int | String | None) {
 }
 ```
 
-Narrowing is tracked per-binding in a flow lattice over the union's case set,
-and is invalidated on assignment to the binding or on a call that could mutate
-it (for `var` captured by reference).
+Narrowing is tracked per-binding in a flow lattice over the union's case set.
+
+**What a test said holds until the binding may have been written.** A `let` and a
+parameter passed by value never are. Of any other binding it ends:
+
+- where it is written, whatever the write is: `x = v`, a name in a tuple's or in
+  parentheses, `&x`, `out x`, a `mutating` member of the optional or the union itself
+  (`x.take()`). A change of what the binding is known to hold leaves it that, and ends
+  nothing: after `x != none` of an `Int?`, `x += 1`, `x.n = 2` and `x.append(1)`.
+- in a loop that writes it, from the loop's start: the next turn reads what this one
+  wrote. In a `defer`, where it is written below that in the block.
+- where code runs that may call a closure or a local function that writes it, or write
+  through a reference kept to it (`let r = &x`): a call, but as well a getter, a setter
+  or a subscript, an operator of the program's own, a `for`'s iterator, and an assignment
+  that may drop an object, whose `deinit` runs. Reading variables and stored fields,
+  built-in arithmetic and comparisons, an array's elements, and making a tuple, an array
+  or a closure run nothing. A variable that no closure, local function or reference
+  writes stays narrowed across any call.
+
+So a later part of a condition that writes what an earlier part tested ends that:
+`if x != none && clear(&x)` says nothing of `x`; nor does an `if` that leaves on one side
+where the other writes it, or an arm of a `match` for those after it, whose `where` did.
+A place reached through a narrowed binding is found again once the value is made, so
+`x.n = replaced(&x)` is refused (S3010).
+
+A change made in place through a narrowed binding is made to the value where it is, in
+the optional or the union. Of an existential, or of an object known to be a subclass, the
+value is taken out, changed and stored back.
 
 A condition says the same of a binding wherever it is written: that it held, in the
 body of an `if` or a `while`, after a `guard`, in the first branch of `c ? a : b`,

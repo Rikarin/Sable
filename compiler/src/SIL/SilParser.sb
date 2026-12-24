@@ -184,7 +184,8 @@ public final class SilParser {
 
     static fn isLetterOrDigit(_ c: Char) -> Bool => c.isLetter || c.isDigit
 
-    static fn isNameChar(_ c: Char) -> Bool => SilParser.isLetterOrDigit(c) || c == '_' || c == '.' || c == '$'
+    /// All that is not ASCII is of an identifier, a combining mark as a letter.
+    static fn isNameChar(_ c: Char) -> Bool => SilParser.isLetterOrDigit(c) || c == '_' || c == '.' || c == '$' || c.codePoint >= 0x80
 
     /// An operator's function is named for it, 'Sable.Core.Int.<': its
     /// characters belong to the name when they follow a dot or each other.
@@ -406,7 +407,7 @@ public final class SilParser {
                 continue
             }
 
-            if c.isLetter || c == '_' {
+            if c.isLetter || c == '_' || c.codePoint >= 0x80 {
                 // A type's name may be qualified and mangled: M.Point, Optional$Int.
                 while i < text.count && SilParser.isNameChar(text[i]) {
                     i += 1
@@ -457,6 +458,27 @@ public final class SilParser {
 
         index += 1
         return true
+    }
+
+    /// The 'unowned(unsafe)' storage of a class or an optional of one.
+    fn unsafeStorage(of referent: SilType) throws(SilParseError) -> UnownedStorageType {
+        if SilType.isObjectReference(referent) {
+            return UnownedStorageType(referent, isUnsafe: true)
+        }
+
+        if let optional = referent as? EnumType, let payload = TypeMetadata.optionalPayload(optional), SilType.isObjectReference(payload) {
+            return UnownedStorageType(payload, isUnsafe: true, optional: optional)
+        }
+
+        // An optional declared further on has no cases yet: its payload is
+        // the class its name is of (a field of a class declared before the
+        // optional of another).
+        if let optional = referent as? EnumType, optional.cases.isEmpty, optional.name.hasPrefix("Optional$"),
+            let payload = silModule.findType(String(optional.name.dropFirst(9))) as? ClassType {
+            return UnownedStorageType(payload, isUnsafe: true, optional: optional)
+        }
+
+        throw error("@sil_unowned(unsafe) needs a class or an optional of one")
     }
 
     /// A '[name]' flag, if one is next.
@@ -1304,24 +1326,7 @@ public final class SilParser {
 
                 _ = next()
                 try expect(")")
-                let referent = try parseTypeBody()
-                if SilType.isObjectReference(referent) {
-                    return UnownedStorageType(referent, isUnsafe: true)
-                }
-
-                if let optional = referent as? EnumType, let payload = TypeMetadata.optionalPayload(optional), SilType.isObjectReference(payload) {
-                    return UnownedStorageType(payload, isUnsafe: true, optional: optional)
-                }
-
-                // An optional declared further on has no cases yet: its
-                // payload is the class its name is of (a field of a class
-                // declared before the optional of another).
-                if let optional = referent as? EnumType, optional.cases.isEmpty, optional.name.hasPrefix("Optional$"),
-                    let payload = silModule.findType(String(optional.name.dropFirst(9))) as? ClassType {
-                    return UnownedStorageType(payload, isUnsafe: true, optional: optional)
-                }
-
-                throw error("@sil_unowned(unsafe) needs a class or an optional of one")
+                return try unsafeStorage(of: try parseTypeBody())
             }
 
             let referent = try parseTypeBody()
@@ -1911,7 +1916,11 @@ public final class SilParser {
 
             case "weak_copy_value" => return WeakCopyValueInst(try SilParser.defined(try operand(0), opcode, line))
 
-            case "unowned_copy_value" => return UnownedCopyValueInst(try SilParser.defined(try operand(0), opcode, line))
+            case "unowned_copy_value" => {
+                let isUnsafe = try acceptFlag("unsafe")
+                let value = try SilParser.defined(try operand(0), opcode, line)
+                return UnownedCopyValueInst(value, isUnsafe ? try unsafeStorage(of: value.type) : none)
+            }
 
             case "strong_copy_weak_value" => return StrongCopyWeakValueInst(try SilParser.defined(try operand(0), opcode, line))
 

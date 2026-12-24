@@ -1579,22 +1579,37 @@ public final class BorrowLoads: SilFunctionPass {
 
         // An exclusivity marker or check reads where an access is; it writes nothing the program sees.
         if let builtin = instruction as? BuiltinInst {
-            return !SharedStorage.isMarker(builtin.name) && (SilBuiltins.runsWork(builtin.name) || builtin.operands.contains(where: { $0.type is AddressType }))
+            if SharedStorage.isMarker(builtin.name) {
+                return false
+            }
+
+            return builtin.operands.contains(where: { $0.type is AddressType }) || SilBuiltins.runsWork(builtin.name) && !BorrowLoads.staysPut(borrowed)
         }
 
         // A call of a function that writes no field and runs no deinit, nor calls one that may: a class's
         // array lent to it, as 'same(pool, ...)', stays in its field while it runs (BorrowFields.summarise).
         if let apply = instruction as? ApplyInst, let reference = apply.callee as? FunctionRefInst {
             return BorrowLoads.writesOf(silModule, instruction, reference.function) && BorrowLoads.writesBorrowed(silModule, instruction, reference.function, borrowed, uses)
-                && !BorrowLoads.spares(silModule, instruction, borrowed)
+                && !BorrowLoads.spares(silModule, instruction, borrowed) && !BorrowLoads.staysPut(borrowed)
         }
 
         if let tryApply = instruction as? TryApplyInst, let reference = tryApply.callee as? FunctionRefInst {
             return BorrowLoads.writesOf(silModule, instruction, reference.function) && BorrowLoads.writesBorrowed(silModule, instruction, reference.function, borrowed, uses)
-                && !BorrowLoads.spares(silModule, instruction, borrowed)
+                && !BorrowLoads.spares(silModule, instruction, borrowed) && !BorrowLoads.staysPut(borrowed)
         }
 
         return true
+    }
+
+    /// Whether what was read is held whatever runs meanwhile, for the whole
+    /// call: in a 'let' field of an object the caller lends, as the list of
+    /// those waiting for a channel is, which nothing writes again.
+    static fn staysPut(_ borrowed: SilValue?) -> Bool {
+        guard let load = borrowed as? LoadInst, let field = BorrowHeld.letField(load.address), let block = load.block else {
+            return false
+        }
+
+        return BorrowLets.lent(field.reference, block.function)
     }
 
     /// The instructions given a slot's address that only read it.
@@ -2781,20 +2796,28 @@ public final class ForwardCopies: SilFunctionPass {
 
         // A field's first store into an object just made (InitFields)
         // consumes as a call does: an initialiser inlined after its
-        // 'alloc_ref', 'GreenNode(..., offsets: offsets)' (#881), unless a
-        // borrow of the slot may still be open there.
+        // 'alloc_ref', 'GreenNode(..., offsets: offsets)' (#881).
         let call = users[0]
-        let consumer = call is ApplyInst || call is TryApplyInst ? Uses.consumes(call, load) : ForwardCopies.initialisesFresh(call, load) && !ForwardCopies.borrowedAcross(function, block, index, slot, uses.uses)
+        let consumer = call is ApplyInst || call is TryApplyInst ? Uses.consumes(call, load) : ForwardCopies.initialisesFresh(call, load)
         if !consumer || !(ForwardCopies.holdsNoObject(load.type) || ForwardCopies.movesUnseen(function, load.type)) {
             return false
         }
 
         // A struct, a list or a closure may hold a reference to it (#1953).
         let referred = ForwardCopies.isReferredTo(slot, uses)
+
+        // Not while the slot, or a part of it, is lent: 'show(p.name,
+        // count(p))' reads the name after 'count' has let go of 'p' (#2041).
+        // Asked last, of the few it would be moved for: it looks at the
+        // whole function.
         var k = index + 1
         while k < block.instructions.count {
             let instruction = block.instructions[k]
             if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted, destroy.address === slot {
+                if ForwardCopies.borrowedAcross(function, block, index, slot) {
+                    return false
+                }
+
                 let taken = SilEdit.placed(LoadInst(slot, .Take), block, load.location)
                 block.instructions[index] = taken
                 uses.replace(load, taken)
@@ -2805,6 +2828,10 @@ public final class ForwardCopies: SilFunctionPass {
             // Overwritten: what was there is the call's now, and the store
             // fills the slot it left empty.
             if let store = instruction as? StoreInst, store.kind == .Assign, store.address === slot {
+                if ForwardCopies.borrowedAcross(function, block, index, slot) {
+                    return false
+                }
+
                 let taken = SilEdit.placed(LoadInst(slot, .Take), block, load.location)
                 block.instructions[index] = taken
                 uses.replace(load, taken)
@@ -2907,6 +2934,10 @@ public final class ForwardCopies: SilFunctionPass {
 
                 return false
             }
+        }
+
+        if ForwardCopies.borrowedAcross(function, block, index, slot) {
+            return false
         }
 
         let taken = SilEdit.placed(LoadInst(slot, .Take), block, load.location)
@@ -3110,28 +3141,47 @@ public final class ForwardCopies: SilFunctionPass {
         return false
     }
 
-    // Whether a borrow of the slot may be open at the load: one made in
-    // another block, or before the load in its block and ended after it.
-    // A take there would write what the borrow reads.
-    static fn borrowedAcross(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ slot: AllocStackInst, _ uses: Uses) -> Bool {
+    /// Whether a borrow of a slot, or of a part of it, is open at an
+    /// instruction of the block: begun on a path to it, and not ended on
+    /// the way.
+    static fn borrowedAcross(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ slot: AllocStackInst) -> Bool {
         for other in function.blocks {
             for (j, instruction) in other.instructions.enumerated() {
-                guard let borrow = instruction as? LoadBorrowInst, let under = ForwardCopies.slotUnder(borrow.address), under === slot else {
-                    continue
+                if let borrow = instruction as? LoadBorrowInst, let under = ForwardCopies.slotUnder(borrow.address), under === slot, ForwardCopies.isOpen(borrow, other, j, at: block, index) {
+                    return true
                 }
+            }
+        }
 
-                if !(other === block) {
+        return false
+    }
+
+    /// Whether a borrow begun at 'start' of its block is open at 'index' of
+    /// another, or of its own.
+    static fn isOpen(_ borrow: LoadBorrowInst, _ from: SilBlock, _ start: Int, at block: SilBlock, _ index: Int) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending = [(block: from, start: start + 1)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            var ended = false
+            for i in next.start..<next.block.instructions.count {
+                if next.block === block && i == index {
                     return true
                 }
 
-                if j > index {
-                    continue
+                if let end = next.block.instructions[i] as? EndBorrowInst, end.borrowed === borrow {
+                    ended = true
+                    break
                 }
+            }
 
-                for user in uses.of(borrow) {
-                    if user is EndBorrowInst && (!SilEdit.same(user.block, block) || SilEdit.indexOf(block.instructions, user) > index) {
-                        return true
-                    }
+            if ended {
+                continue
+            }
+
+            for successor in next.block.successors {
+                if seen.insert(successor) {
+                    pending.append((block: successor, start: 0))
                 }
             }
         }

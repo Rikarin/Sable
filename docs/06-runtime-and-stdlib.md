@@ -1325,6 +1325,19 @@ before properties were members: their four descriptors and thunks are the
 difference). A `Mirror(of:)` of it is 46,592 bytes, 41,984 before each
 part was boxed as itself.
 
+*What an actor's description holds* (#2190): what the code that asks may
+read. On the actor, all its fields, as an object's; anywhere else, only those
+any thread may read, its `nonisolated` ones and each `let` of a `Sendable`
+type (as it is declared), so that `"\(log)"` of an actor of one `var` and one
+such `let` is `Log(id: 3)`, and of one of a `var` alone `Log()`. The others
+are left out of its text, of `Mirror(of:)` and of `Reflect`'s names, types,
+descriptions and values alike, which so agree with one another. An object of
+a `@MainActor` class is the same, off the main actor. It is asked as the
+program runs, of the task that runs (`sable_task_on_actor`): a synchronous
+function that prints what it is given says more where the actor calls it. An
+actor's initialiser and its `deinit` run on whichever thread, not on it, and
+so does its work in `Task.blocking`.
+
 - *Opt-in, and only public members.* A type is asked for by its author, and
   what is called by name could be called by any code, so access control
   holds without knowing who asks. A type that does not ask has no
@@ -6198,8 +6211,17 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   one before; a list of one distribution point, or of users' or
   authorities' certificates alone, is asked about those only.
 - **The system's roots.** macOS: the Security framework's anchors and the TLS
-  trust settings of the user and the administrator; Windows: the ROOT store,
-  for servers, without the Disallowed one. Both libraries are loaded when
+  trust settings of the user and the administrator, but for a setting that
+  trusts a certificate for one host, one application, some uses of its key or
+  in spite of one error only (`MacTrustSetting`); Windows: the ROOT store,
+  for servers, without the Disallowed one and without the roots Windows
+  itself distrusts, each with the last time of issue that counts under it
+  where Windows keeps one (`WindowsRootProperties`; `TrustStore.lastIssue`,
+  which `CertificateVerifier` holds the path's first certificate to). Windows
+  also has Microsoft's list of distrusted certificates, by their hashes
+  (`DisallowedCertEncodedCtl` in the registry): it is not read, nor is an
+  intermediate that is in the Disallowed store refused, as a `TrustStore` is
+  of roots. Both libraries are loaded when
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system.
@@ -6913,7 +6935,12 @@ closure runs and a panic in it is reported as not caught.
   AsyncStream's, which any thread yields to without waiting) misses none
   either. Both are decided as the task suspends, under the lock a wake and
   a cancellation take.
-- Priorities are inherited by children and order the run queues, by band.
+- Priorities are inherited by children and order the run queues, by band. A
+  lower band waits while a higher one has tasks ready, but not for ever: every
+  64 tasks a worker takes (the main thread, with no pool), a lower band that
+  had one waiting then and at the time before is where it looks next, each
+  lower band in turn. `Task.yield()` lets every task queued of its priority or
+  a higher run first.
   A task waiting for a lower-priority one escalates it, what it waits for
   and its children, so it does not invert; one waiting for an actor
   escalates the task holding it.

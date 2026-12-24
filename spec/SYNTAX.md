@@ -55,7 +55,9 @@ import Sable.Text.{ * }             // wildcard; discouraged outside prelude
 A module may span many files. There is no file/type name correspondence
 requirement. The modules of one package may import one another, in a cycle too,
 as the files of a module may name one another: they are compiled together.
-Packages may not depend on one another in a cycle (docs/05 §5.2).
+A type has no module's name: beside a module `App.Color`, `App` declares no type
+`Color`, nor a function `color` with types in its body beside an `App.color`,
+as what each declares would have one name (S2011). Packages may not depend on one another in a cycle (docs/05 §5.2).
 
 Re-export:
 
@@ -203,7 +205,10 @@ is first reached, and is not in a program that does not reach it (#1764).
 Two that need each other have
 no order, which is an error (S3411). A call through a protocol, of a method
 subclasses override or of a closure counts for what it is known to reach: by
-the type of the value, or of what a global `let` holds. Where it is not known,
+the type of the value, or of what a global `let` holds. So does code run with
+no call written: a setter or an observer, the `format` of a value put in a text,
+the `==` of an array's elements, a `deinit`, and what a type meets the protocols
+with that the standard library asks of it. Where it is not known,
 it may go to any of the program's types: what their own members read comes
 first too, where that leaves an order; where it does not, the global is set up
 when it is first reached, and reading it while its own initial value is being
@@ -352,6 +357,9 @@ fn render(v: Int | String | Vec3) -> String {
 ```
 
 Narrowing is flow-sensitive: `is`, `match`, `if let`, and `!= None` all narrow.
+What a test said of a `var` holds until it may have been written, by its name or
+by a closure that changes it, wherever that may be called from (docs/03 §3.5);
+`if n != none { n += 1 }` changes what `n` holds.
 Structural unions are bounded — all cases must be known at compile time — and
 are lowered to a nominal tagged union.
 
@@ -691,6 +699,9 @@ extension Sequence {                     // for every sequence, each its own
   any other does. The body runs a step at a time, as `next()` asks for each
   element; each `makeIterator()` starts it afresh. An `inout` or `out`
   parameter is an error (S3483) — the call has returned before the body runs.
+  So is a parameter of a `@noncopy` type, or a method of such a type (S3058):
+  each iterator has a copy of what the generator was given. Give it what it
+  reads of the value.
 - **Throwing.** A generator declared `throws(E)` (bare `throws`: `any
   Error`) gives a sequence whose `Failure` is E: an error its body throws
   comes out of `next()`, so going through it is `for try`. Its call only
@@ -1848,7 +1859,10 @@ mutating member whose value is not used goes through it as well
 value changed where the `modify` keeps it: its arguments are evaluated after
 the indices and before the access begins (`d[key(x)]!.append(f(x))`), but
 for a closure, which would run inside it, and what throws or waits, and the
-call neither throws nor waits; one the program declares,
+call neither throws nor waits; through `?.` they are evaluated only where
+there is a value, which `get` is asked first, unless they are literals,
+variables or stored fields (`d[k]?.append(f())` does not call `f` for a key
+that is not there); one the program declares,
 rather than the standard library's builtin, only where the receiver is a
 local or an `inout` parameter. Anything else, and an `inout` argument, reads
 with `get` and stores with `set`. A call through it is a call given a
@@ -1895,6 +1909,9 @@ from its type parameters, `operator < <N>(…)`: `<<` is the shift. Of the
 operators an operand's type and those it inherits from have, the one whose
 operands convert least is called, by the rules of overloading (§5); of two
 types' own that fit alike, the left operand's.
+
+(What a call evaluates when, and when its accesses begin, is docs/02 §2.3,
+"When a place is evaluated".)
 
 An assignment goes from left to right: what its target is made of — the
 object it is in, a subscript's receiver and its indices — is evaluated once,
@@ -2100,6 +2117,9 @@ match shape {
 An alternative that leaves out a name another binds, or binds it as another
 type or the other of `let` and `var`, is an error (S6010): bind the name the
 same way in each, or give the alternatives arms of their own.
+
+An array pattern has one `...` at most, wherever it stands in it: with two,
+nothing says which elements each is (S6000).
 
 ### Names in a case
 
@@ -2624,6 +2644,10 @@ optional: S2002 says to write `.Some` and `.None`.
 What is tested or cast is evaluated once, also where its type alone says what
 the answer is: `f() is Int` of an `f` that gives an `Int` calls it, and is
 true (S3240 warns).
+
+A plain `as` does not look into an optional: `n as Int?` and `dog as Animal?`
+wrap, and `n as U8` of an `Int?` is refused (S3066). Unwrap it first, or ask
+with `as?` or `as!`.
 
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
@@ -3157,6 +3181,9 @@ unwind tables), so a caught panic leaves this behind:
 - The runtime's own per-thread state is put back as it was where the catch
   began: the exclusive accesses in progress, the nesting of releases, the
   epoch pinned.
+- A global whose initial value panicked is not set up: the next read, on any
+  thread, makes the value again, and panics again if that does, which can be
+  caught again. What the initial value did before it panicked is done twice.
 - Only a panic in the closure's own calls, on its own thread, is caught: one
   with a place in the source (`fatalError`, `precondition`, `assert`, an
   index out of range, overflow, a none unwrapped). A panic in a task or a
@@ -3470,7 +3497,9 @@ value, a `const fn` or a `comptime` block calls must be a `const fn`, a
 `Sable.Core` that neither reads, writes nor waits, and whose answer is the same
 in every run (S3220): not a random number of the system's, though one from a
 `SeededRandomNumberGenerator` is, nor `hashValue` or a `Hasher()`, whose seed is
-each run's own. A constant that holds a dictionary with entries is computed
+each run's own. Its type may not be `@noncopy`, nor hold a `@noncopy` value
+(S3058): each read would make another one, with a `deinit` of its own. Declare
+that with `let`. A constant that holds a dictionary with entries is computed
 again as the program starts, since where they lie depends on that seed. A trap while
 computing one — overflow, division by zero, a loop past the step limit — is
 an error at compile time (S3201 for arithmetic, S3221 otherwise), and so is reaching `compileError("...")`

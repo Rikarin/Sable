@@ -61,7 +61,10 @@ extension SilGen {
             return none
         }
 
-        guard let type = lower(field.type), SilGen.mayBeLiteral(type), let initial = fieldInitializer(field), !initial.hasError,
+        // Asked of the type as it is declared first: laying it out has the
+        // unit lay out what it holds too, the class of a 'let cell:
+        // OnceCell<Window> = OnceCell()' and all that is in it (#1755).
+        guard SilGen.mayBeData(field.type), let type = lower(field.type), SilGen.mayBeLiteral(type), let initial = fieldInitializer(field), !initial.hasError,
             let value = literalValue(initial, type) else {
             return none
         }
@@ -137,6 +140,41 @@ extension SilGen {
         }
 
         return false
+    }
+
+    /// Whether values of the type may be data that lies where they do, with
+    /// no object and no code: false where its declaration says it is none,
+    /// without laying it out (lower), which is not undone.
+    static fn mayBeData(_ type: TypeSymbol, _ depth: Int = 0) -> Bool {
+        // A struct that holds itself, which laying it out reports.
+        if depth > 32 {
+            return true
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind == .Fixed && SilGen.mayBeData(array.elementType, depth + 1)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.allSatisfy({ SilGen.mayBeData($0, depth + 1) })
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.mayBeData(optional.underlyingType, depth + 1)
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            match named.typeKind {
+                case .Class, .Actor, .Protocol => return false
+                case .Struct => {
+                    let members = TypeSubstitution.forType(named)
+                    return SilGen.storedFields(named.originalDefinition).allSatisfy({ SilGen.mayBeData(members.apply($0.type), depth + 1) })
+                }
+                default => return true
+            }
+        }
+
+        return !(type is FunctionTypeSymbol) && !(type is ExistentialTypeSymbol) && !(type is ReferenceTypeSymbol)
     }
 
     /// Whether a value of the type may be literals: a number, a Bool, a

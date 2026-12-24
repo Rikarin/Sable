@@ -774,7 +774,7 @@ public final class PromoteToStack: SilPass {
         }
 
         if user is StructInst {
-            return "put inside a struct value"
+            return PromoteToStack.deinitMayKeep(user.type, user.block?.function?.owningModule) ? "put inside a struct whose deinit could keep it" : "put inside a struct value"
         }
 
         if user is TupleInst {
@@ -1430,7 +1430,17 @@ public final class PromoteToStack: SilPass {
             return true
         }
 
-        guard classType.superclass == none, let body = silModule?.find(name), !body.blocks.isEmpty, body.blocks[0].arguments.count == 1 else {
+        guard classType.superclass == none, let body = silModule?.find(name) else {
+            return false
+        }
+
+        return PromoteToStack.readsOnlyTrivial(body, classType.fields.map({ $0.type }))
+    }
+
+    /// Whether a deinit uses its 'self' for nothing but its fields of a
+    /// trivial type.
+    static fn readsOnlyTrivial(_ body: SilFunction, _ fields: SilType[]) -> Bool {
+        guard !body.blocks.isEmpty, body.blocks[0].arguments.count == 1 else {
             return false
         }
 
@@ -1441,13 +1451,53 @@ public final class PromoteToStack: SilPass {
                     continue
                 }
 
-                guard let field = instruction as? RefElementAddrInst, field.fieldIndex < classType.fields.count, classType.fields[field.fieldIndex].type.isTrivial else {
+                var field = -1
+                if let ofObject = instruction as? RefElementAddrInst {
+                    field = ofObject.fieldIndex
+                } else if let ofStruct = instruction as? StructElementAddrInst {
+                    field = ofStruct.fieldIndex
+                }
+
+                if field < 0 || field >= fields.count || !fields[field].isTrivial {
                     return false
                 }
             }
         }
 
         return true
+    }
+
+    /// Whether what is put in a struct of the type may be handed on as the
+    /// struct ends: by the 'deinit' of a @noncopy one, which is given it
+    /// whole and may keep what a field holds past the frame (#2060).
+    static fn deinitMayKeep(_ type: SilType, _ silModule: SilModule?) -> Bool {
+        guard let structType = type as? StructType, let name = structType.deinitFunction else {
+            return false
+        }
+
+        guard let body = silModule?.find(name) else {
+            return true
+        }
+
+        return !PromoteToStack.readsOnlyTrivial(body, structType.fields.map({ $0.type }))
+    }
+
+    /// The same of the structs in a local slot an address is a field of.
+    static fn deinitMayKeep(at address: SilValue, _ silModule: SilModule?) -> Bool {
+        var at = address
+        while true {
+            if let field = at as? StructElementAddrInst {
+                at = field.address
+            } else if let element = at as? TupleElementAddrInst {
+                at = element.address
+            } else {
+                return false
+            }
+
+            if let holder = at.type as? AddressType, PromoteToStack.deinitMayKeep(holder.pointee, silModule) {
+                return true
+            }
+        }
     }
 
     /// True when this use lets the value escape; values it flows on into are pushed to be followed.
@@ -1593,6 +1643,10 @@ public final class PromoteToStack: SilPass {
                 // A field of a struct or a tuple kept in a local slot: the
                 // slot holds it, and what is loaded from it is followed (#710).
                 if let slot = PromoteToStack.slotOfField(store.address) {
+                    if PromoteToStack.deinitMayKeep(at: store.address, store.block?.function?.owningModule) {
+                        return true
+                    }
+
                     pending.append(slot)
                     return false
                 }
@@ -1644,6 +1698,10 @@ public final class PromoteToStack: SilPass {
         // and what is taken out of one of those: the value, or another
         // field followed as if it were (#710).
         if user is EnumInst || user is StructInst || user is TupleInst {
+            if PromoteToStack.deinitMayKeep(user.type, user.block?.function?.owningModule) {
+                return true
+            }
+
             pending.append(user)
             return false
         }

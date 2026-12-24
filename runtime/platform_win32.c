@@ -705,8 +705,12 @@ static void thread_set_name(const char *name) {
     typedef HRESULT(WINAPI * Describe)(HANDLE, PCWSTR);
     HMODULE kernel = GetModuleHandleW(L"kernelbase.dll");
     Describe describe = kernel != NULL ? (Describe)(void *)GetProcAddress(kernel, "SetThreadDescription") : NULL;
+    // A byte of UTF-8 is at most a unit of UTF-16.
     wchar_t wide[256];
-    if (describe != NULL && MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 256) > 0) {
+    int length = (int)text_fitting(name, 255);
+    int units = length == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, name, length, wide, 255);
+    if (describe != NULL && units > 0) {
+        wide[units] = L'\0';
         describe(GetCurrentThread(), wide);
     }
 }

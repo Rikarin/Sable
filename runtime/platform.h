@@ -256,6 +256,19 @@ static int thread_start_error(char **text);
 // for; and how soon it runs, from -2 to 2, where the system allows it: whether
 // it did (Linux lets only a privileged thread be less nice than it was).
 static void thread_set_name(const char *name);
+// The bytes of the UTF-8 text that fit in 'most', no character split.
+static inline size_t text_fitting(const char *text, size_t most) {
+    size_t length = strlen(text);
+    if (length <= most) {
+        return length;
+    }
+
+    while (most > 0 && ((unsigned char)text[most] & 0xc0) == 0x80) {
+        most--;
+    }
+
+    return most;
+}
 static bool thread_set_priority(int priority);
 // The calling thread's priority, -2 to 2, as the system has it: the nearest
 // to its nice value, its quality-of-service class or its Windows priority.

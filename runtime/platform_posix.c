@@ -1192,7 +1192,12 @@ static bool thread_start(void (*run)(void *argument), void *argument) {
 
 #if defined(__APPLE__)
 static void thread_set_name(const char *name) {
-    pthread_setname_np(name);
+    // A longer one is refused whole.
+    char some[64];
+    size_t length = text_fitting(name, sizeof some - 1);
+    memcpy(some, name, length);
+    some[length] = '\0';
+    pthread_setname_np(some);
 }
 
 // A quality-of-service class: what the scheduler places a thread by, on
@@ -1352,14 +1357,7 @@ static int processor_count(void) {
 static void thread_set_name(const char *name) {
     // Fifteen bytes, and a NUL: fewer where that would split a character.
     char some[16];
-    size_t length = strlen(name);
-    if (length > 15) {
-        length = 15;
-        while (length > 0 && ((unsigned char)name[length] & 0xc0) == 0x80) {
-            length--;
-        }
-    }
-
+    size_t length = text_fitting(name, sizeof some - 1);
     memcpy(some, name, length);
     some[length] = '\0';
     pthread_setname_np(pthread_self(), some);

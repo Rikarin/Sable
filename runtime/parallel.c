@@ -172,7 +172,8 @@ static bool locals_end(void) {
 typedef struct OsThread {
     int32_t references;
     int64_t id;
-    char *name;                    // NULL: none
+    char *name;                    // NULL: none; else with a NUL after it
+    size_t name_length;            // which may have a NUL in it
     int64_t stack_size, priority;
     void (*run)(void *holder);
     void *holder;
@@ -202,6 +203,7 @@ static OsThread *os_thread_make(const char *name, size_t length) {
 
         memcpy(thread->name, name, length);
         thread->name[length] = '\0';
+        thread->name_length = length;
     }
 
     return thread;
@@ -265,8 +267,8 @@ int64_t sable_thread_id(int64_t thread) {
 }
 
 SableString *sable_thread_name(int64_t thread) {
-    const char *name = ((OsThread *)(intptr_t)thread)->name;
-    return name != NULL ? make_ctext(name) : make_string("", 0);
+    const OsThread *named = (OsThread *)(intptr_t)thread;
+    return make_text(named->name != NULL ? named->name : "", (int64_t)named->name_length);
 }
 
 static void os_thread_main(void *argument) {

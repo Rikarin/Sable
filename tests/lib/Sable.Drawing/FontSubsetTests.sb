@@ -433,3 +433,82 @@ fn aCollectionsFaceIsWrittenAlone() {
     let subset = try! second.subset(glyphsOf(second, "Sable"), options: openType())
     expect(checksumsVerify(subset.data))
 }
+
+/// The largest distance between the points of two outlines; none where they
+/// are not of the same lines and curves.
+fn farthest(_ a: Path2D, _ b: Path2D) -> F32? {
+    let (p, q) = (a.elements.toArray(), b.elements.toArray())
+    if p.count != q.count {
+        return none
+    }
+
+    var most: F32 = 0
+    fn take(_ m: PointF, _ n: PointF) {
+        most = most.maximum((m.x - n.x).abs()).maximum((m.y - n.y).abs())
+    }
+
+    for i in 0..<p.count {
+        match (p[i], q[i]) {
+            case (.MoveTo(let m), .MoveTo(let n)), (.LineTo(let m), .LineTo(let n)) => take(m, n)
+            case (.QuadTo(let c, let m), .QuadTo(let d, let n)) => {
+                take(c, d)
+                take(m, n)
+            }
+            case (.Close, .Close) => { }
+            default               => return none
+        }
+    }
+
+    return most
+}
+
+/// The least x of the path's points, its control points too.
+fn leftEdge(_ path: Path2D) -> F32 {
+    var least = F32.infinity
+    for e in path.elements {
+        match e {
+            case .MoveTo(let p), .LineTo(let p) => least = least.minimum(p.x)
+            case .QuadTo(let c, let p)          => least = least.minimum(c.x).minimum(p.x)
+            default                             => { }
+        }
+    }
+
+    return least
+}
+
+@test(arguments: [true, false], [400, 100, 900, 650] as F32[])
+fn aVariedFontsSubsetHasItsOutlines(_ retained: Bool, _ weight: F32) {
+    let font = (try! Font.load(drawingData("fonts/SableTestVar.ttf"))).varied([("wght", weight), ("wdth", weight == 650 ? 87 : 100)])
+    let all = (0..<font.glyphCount).map { GlyphID(U16($0)) }
+    var options = FontSubsetOptions()
+    options.retainGlyphIds = retained
+    let subset = try! font.subset(all, options: options)
+    let again = try! Font(subset.data)
+    var moved = 0
+    for (k, g) in all.enumerated() {
+        let expected = try! font.outline(of: g)
+        let actual = try! again.outline(of: GlyphID(U16(k)))
+        // In whole units: a point a half off at most, and a component's a
+        // half more for its offset.
+        let most = farthest(actual, expected)
+        expect(most != none && most! <= 1, "glyph \(k): \(most ?? -1)")
+        expect(again.advance(of: g) == font.advance(of: g), "glyph \(k)")
+        if !actual.isEmpty {
+            // The side bearing follows the left edge (of the control
+            // points, as the box is).
+            let edge = leftEdge(actual)
+            let before = leftEdge(try! font.varied([]).outline(of: g))
+            let change = again.leftSideBearing(of: g) - font.leftSideBearing(of: g)
+            expect((F32(change) - (edge - before)).abs() <= 1, "glyph \(k): \(change), \(before) to \(edge)")
+            moved += change != 0 ? 1 : 0
+        }
+    }
+
+    expect(weight < 650 || moved > 0)
+    // One glyph alone, renumbered or not.
+    let i = font.glyph(for: 'I')!
+    let one = try! Font((try! font.subset([i], options: options)).data)
+    let id = retained ? i : GlyphID(1)
+    expect(one.advance(of: id) == font.advance(of: i))
+    expect(((try! one.outline(of: id)).bounds.width - (try! font.outline(of: i)).bounds.width).abs() <= 1)
+}

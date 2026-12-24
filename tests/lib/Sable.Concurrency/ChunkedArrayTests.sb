@@ -437,3 +437,82 @@ fn aChunkIsNotAskedForAgainWhileItsElementsAreLent() {
         }
     }
 }
+
+// A type of the program's own that a loop can list: the array it names, and a
+// count of its own, which no loop asks for.
+struct Said: ChunkLending {
+    let inner: ChunkedArray<Int>
+    let count: Int
+
+    var loan: ChunkLoan => inner.loan
+}
+
+@test
+fn aTypeOfTheProgramsOwnLendsTheArrayItNamesAndNoMore() {
+    let xs = ChunkedArray([1, 2, 3])
+    let seen = Atomic(0)
+    let said = Said(inner: xs, count: 6)
+    expect(said.count == 6 && said.loan.count == 3)
+    parallelModifyChunks(of: 6, in: [said]) { run in
+        let chunk = xs.chunk(run)
+        expect(run.count == 3 && chunk.count == 3)
+        chunk.modifyEach { $0 += 1 }
+        seen.add(1)
+    }
+
+    expect(seen.load() == 1 && xs.take() == [2, 3, 4])
+}
+
+// One that names another array each time it is asked.
+@immutable
+final class Alternating: ChunkLending {
+    let short: ChunkedArray<Int>
+    let long: ChunkedArray<Int>
+    let asked: Atomic<Int> = Atomic(0)
+
+    init(_ short: ChunkedArray<Int>, _ long: ChunkedArray<Int>) {
+        self.short = short
+        self.long = long
+    }
+
+    var loan: ChunkLoan => asked.add(1) % 2 == 0 ? long.loan : short.loan
+}
+
+@test
+fn aTypeOfTheProgramsOwnIsAskedForItsArrayOnce() {
+    let short = ChunkedArray([1])
+    let long = ChunkedArray([1, 2, 3, 4])
+    let either = Alternating(short, long)
+    parallelModifyChunks(of: 4, in: [either]) { run in
+        expect(run.count == 4 && long.chunk(run).count == 4)
+    }
+
+    expect(either.asked.load() == 1)
+    expectPanic("not one the run's loop lists") {
+        let short = ChunkedArray([1])
+        let long = ChunkedArray([1, 2, 3, 4])
+        parallelModifyChunks(of: 4, in: [Alternating(short, long)]) { run in
+            _ = short.chunk(run)
+        }
+    }
+}
+
+@test
+fn noArraysKeptPlaceIsReadAsAnothers() {
+    // Two arrays of other elements, each lent at a place of its own.
+    let numbers = ChunkedArray([0x1234, 1])
+    let texts = ChunkedArray(["a", "b"])
+    parallelModifyChunks(of: 2, in: [Said(inner: numbers, count: 0), texts]) { run in
+        expect(numbers.chunk(run)[0] == 0x1234)
+        expect(texts.chunk(run)[0] == "a")
+    }
+
+    expectPanic("not one the run's loop lists") {
+        let numbers = ChunkedArray([0x1234, 1])
+        let texts = ChunkedArray(["a", "b"])
+        parallelModifyChunks(of: 2, in: [Said(inner: numbers, count: 2)]) { run in
+            expect(numbers.chunk(run)[0] == 0x1234)
+            _ = texts.chunk(run)
+        }
+    }
+}

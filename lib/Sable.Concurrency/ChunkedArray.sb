@@ -10,51 +10,48 @@ module Sable.Concurrency
 // one loop, and a handle lends chunks only for a run of the loop it is lent
 // to, so no two threads have chunks that overlap.
 
+// What a loop does with a ChunkedArray it lists, whatever its element.
+protocol ChunkLender: Sendable {
+    // How many elements it has.
+    var count: Int { get }
+
+    // Lent to the loop of the number, until `giveBack`: none other may have
+    // it meanwhile. `place` is where it is in the loop's list, where a run
+    // keeps its chunk of it.
+    fn lend(to loop: Int, at place: Int)
+
+    // Given back by the loop it was lent to.
+    fn giveBack(from loop: Int)
+}
+
+/// The `ChunkedArray` a parallel loop is to borrow, whatever its element.
+/// Only a `ChunkedArray` makes one (`loan`), of itself, so what a loop is
+/// told of an array is so.
+///
+/// ```sable
+/// let xs = ChunkedArray([1, 2])
+/// assert(xs.loan.count == 2)
+/// ```
+public struct ChunkLoan: Sendable {
+    let lender: any ChunkLender
+
+    /// How many elements the array has.
+    public var count: Int => lender.count
+}
+
 /// What a parallel loop lends its threads a chunk at a time, as
 /// `parallelModifyChunks(of:in:)` lists it: a `ChunkedArray`, whatever its
-/// element.
+/// element, or a type of a program's own that names one.
 ///
 /// ```sable
 /// let names = ChunkedArray(["a", "b"])
 /// let sizes = ChunkedArray([0, 0])
 /// let listed: (any ChunkLending)[] = [names, sizes]
-/// assert(listed.count == 2 && listed[0].count == 2)
+/// assert(listed.count == 2 && listed[0].loan.count == 2)
 /// ```
 public protocol ChunkLending: Sendable {
-    /// How many elements it has.
-    var count: Int { get }
-
-    /// Lent to the loop, until `giveBack`: none other may have it meanwhile.
-    /// Only a loop has a loan to give, so only a loop lends.
-    fn lend(to loan: ChunkLoan)
-
-    /// Given back by the loop it was lent to.
-    fn giveBack(from loan: ChunkLoan)
-}
-
-/// A parallel loop's claim on the `ChunkedArray`s it lists, for as long as
-/// it runs: made only by the loop, so no other code lends one. While a loop
-/// has an array, it is not taken.
-///
-/// ```sable
-/// let xs = ChunkedArray([1, 2])
-/// parallelModifyChunks(of: 1, in: [xs]) { run in
-///     xs.chunk(run)[0] += 1
-/// }
-/// assert(xs.take() == [2, 3])
-/// ```
-public struct ChunkLoan: Sendable {
-    // A number no other loop has while this one runs.
-    let number: Int
-
-    // Where the array lent is in the loop's list: where a run keeps its
-    // chunk of it.
-    let place: Int
-
-    init(_ number: Int, place: Int) {
-        self.number = number
-        self.place = place
-    }
+    /// The array the loop borrows.
+    var loan: ChunkLoan { get }
 }
 
 /// An array whose chunks a parallel loop lends to its threads, for a body
@@ -81,7 +78,7 @@ public struct ChunkLoan: Sendable {
 /// assert(channels.red.take() == [10, 20, 30, 40, 50, 60])
 /// ```
 @immutable
-public final class ChunkedArray<Element: Sendable>: ChunkLending {
+public final class ChunkedArray<Element: Sendable>: ChunkLending, ChunkLender {
     // The array, in raw memory of its own; reached only by the one that set
     // `lender` from 0: a loop's number while it is lent, -1 while `take`
     // has it.
@@ -180,11 +177,17 @@ public final class ChunkedArray<Element: Sendable>: ChunkLending {
         return chunk
     }
 
-    /// Lent to the loop, until it gives it back: what
-    /// `parallelModifyChunks(of:in:)` does with each array it lists.
-    public fn lend(to loan: ChunkLoan) {
-        precondition(lender.compareExchange(expected: 0, desired: loan.number).exchanged, "the array is lent to a loop already")
-        place.store(loan.place, ordering: .Relaxed)
+    /// The array, for a loop to borrow.
+    ///
+    /// ```sable
+    /// let xs = ChunkedArray(["a", "b", "c"])
+    /// assert(xs.loan.count == 3)
+    /// ```
+    public var loan: ChunkLoan => ChunkLoan { lender: self }
+
+    fn lend(to loop: Int, at place: Int) {
+        precondition(lender.compareExchange(expected: 0, desired: loop).exchanged, "the array is lent to a loop already")
+        self.place.store(place, ordering: .Relaxed)
         unsafe {
             var elements = cell.move()
             start.store(elements.withMutablePointer { $0.address }, ordering: .Relaxed)
@@ -192,9 +195,8 @@ public final class ChunkedArray<Element: Sendable>: ChunkLending {
         }
     }
 
-    /// Given back by the loop it was lent to, as that loop returns.
-    public fn giveBack(from loan: ChunkLoan) {
-        precondition(lender.load() == loan.number, "the array is not lent to the loop")
+    fn giveBack(from loop: Int) {
+        precondition(lender.load() == loop, "the array is not lent to the loop")
         start.store(0, ordering: .Relaxed)
         lender.store(0)
     }
@@ -309,7 +311,8 @@ public final class ChunkRun {
 /// assert(row.take() == [0, 0, 0, 1, 1, 1] && a.count == 0)
 /// ```
 public fn parallelModifyChunks<E: Error>(of size: Int, in arrays: (any ChunkLending)[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ChunkRun) throws(E) -> Void) throws(E) {
-    try modifyChunks(ChunkLayout(commonCount(arrays), size: size), arrays, degree, grain, body)
+    let lent = lenders(arrays)
+    try modifyChunks(ChunkLayout(commonCount(lent), size: size), lent, degree, grain, body)
 }
 
 /// As `parallelModifyChunks(of:in:)` of `ChunkedArray`s, the arrays taken as
@@ -326,19 +329,21 @@ public fn parallelModifyChunks<E: Error>(of size: Int, in arrays: (any ChunkLend
 /// assert(steps.take() == [0, 0, 2, 2])
 /// ```
 public fn parallelModifyChunks<E: Error>(columnsOf width: Int, in arrays: (any ChunkLending)[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ChunkRun) throws(E) -> Void) throws(E) {
-    try modifyChunks(ChunkLayout(commonCount(arrays), columnsOf: width), arrays, degree, grain, body)
+    let lent = lenders(arrays)
+    try modifyChunks(ChunkLayout(commonCount(lent), columnsOf: width), lent, degree, grain, body)
 }
 
-fn commonCount(_ arrays: (any ChunkLending)[:]) -> Int {
-    var counts: Int[] = []
-    for array in arrays {
-        counts.append(array.count)
-    }
-
-    return ChunkLayout.common(counts)
+// The arrays listed, each asked for once: another answer the next time would
+// be another array's.
+fn lenders(_ arrays: (any ChunkLending)[:]) -> (any ChunkLender)[] {
+    return arrays.map { $0.loan.lender }
 }
 
-fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLending)[:], _ degree: Int, _ grain: Int, _ body: @Sendable (ChunkRun) throws(E) -> Void) throws(E) {
+fn commonCount(_ arrays: (any ChunkLender)[]) -> Int {
+    return ChunkLayout.common(arrays.map { $0.count })
+}
+
+fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLender)[], _ degree: Int, _ grain: Int, _ body: @Sendable (ChunkRun) throws(E) -> Void) throws(E) {
     // The loop's number: the address of a cell of its own, which no other
     // loop has while this one runs.
     let cell: RawPtr<Int>
@@ -346,13 +351,12 @@ fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLending)[:]
         cell = .allocate(count: 1)
     }
 
-    let loan = ChunkLoan(cell.address, place: 0)
-
+    let number = cell.address
     var lent = 0
     defer {
         var i = 0
         while i < lent {
-            arrays[i].giveBack(from: loan)
+            arrays[i].giveBack(from: number)
             i += 1
         }
 
@@ -362,7 +366,7 @@ fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLending)[:]
     }
 
     while lent < arrays.count {
-        arrays[lent].lend(to: ChunkLoan(loan.number, place: lent))
+        arrays[lent].lend(to: number, at: lent)
         lent += 1
     }
 
@@ -372,7 +376,7 @@ fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLending)[:]
     let loop = ParallelLoop(layout.pieces, degree: degree, grain: grain)
     let failure = OnceCell<E>()
     loop.run {
-        let run = ChunkRun(loan.number, layout, arrays: count)
+        let run = ChunkRun(number, layout, arrays: count)
         defer {
             run.endPiece()
             run.loan = 0

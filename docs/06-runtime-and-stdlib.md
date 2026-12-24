@@ -5530,11 +5530,14 @@ rather than repeats. `Sable.Web` is ASP.NET Core's minimal APIs over it.
   RST_STREAM, the connection's by GOAWAY — for what h2spec sends: frames
   of the wrong size or stream, idle and closed streams, header blocks
   broken off, malformed requests (§8.3), windows past 2^31-1. Streams past
-  `maxConcurrentStreams` are refused; a client that resets more than
-  `maxRapidResets` streams before their responses (CVE-2023-44487), or
-  sends `maxControlFrameFlood` frames that carry nothing in a row, is told
-  ENHANCE_YOUR_CALM. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an
-  extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
+  `maxConcurrentStreams` are refused, and so are those past it and
+  `maxRapidResets` together of handlers still running; a client that resets
+  more than `maxRapidResets` streams before their responses
+  (CVE-2023-44487), or has the server reset them by faults of its own
+  (CVE-2025-8671), or sends `maxControlFrameFlood` frames that carry
+  nothing in a row, is told ENHANCE_YOUR_CALM. Over HTTP/3 a request is
+  rejected while more than `maxRapidResets` handlers run of requests given
+  up. SETTINGS_ENABLE_CONNECT_PROTOCOL is sent, and an extended CONNECT (RFC 8441: `:protocol`, with a scheme and a path) is a
   request whose `connectProtocol` says what it asks for; its stream's bytes
   are no body of a size, so neither the body's limit nor its rate applies.
   A body of no known length is sent a DATA frame as each read comes, and

@@ -93,8 +93,8 @@ struct Http2ServerState {
     /// Told once the reading has stopped and no request is being answered.
     var finished: Oneshot<Bool>? = none
 
-    /// Streams the client reset before their responses, less those
-    /// answered.
+    /// Streams the client reset before their responses, or had reset by a
+    /// fault of its own, less those answered.
     var resets: Int = 0
 
     init(receiveWindow: Int) {
@@ -107,6 +107,22 @@ struct Http2ServerState {
         }
 
         waiters = []
+    }
+
+    /// The stream reset for the client counted, if its request was being
+    /// answered: whoever has more than the most reset makes the server work
+    /// for nothing. It is as much the client's doing where the server resets
+    /// the stream for a fault of the client's (MadeYouReset, CVE-2025-8671)
+    /// as where the client does (rapid reset, CVE-2023-44487).
+    mutating fn countReset(_ stream: ServerStream, most: Int) throws(HttpError) {
+        if stream.responded {
+            return
+        }
+
+        resets += 1
+        if resets > most {
+            throw .Protocol(.enhanceYourCalm, "too many streams reset")
+        }
     }
 
     mutating fn forget(_ id: Int) {
@@ -170,7 +186,7 @@ final class Http2ServerConnection: ServerConnection {
         let connection = self
         unsafe {
             for id in streams {
-                _ = Task.detached { try? await connection.reset(id, .enhanceYourCalm) }
+                _ = Task.detached { try? await connection.reset(id, .enhanceYourCalm, isClients: true) }
             }
         }
     }
@@ -445,12 +461,19 @@ final class Http2ServerConnection: ServerConnection {
         }
     }
 
-    /// The stream reset: the client told, its request told.
-    fn reset(_ id: Int, _ code: Http2ErrorCode) async throws(HttpError) {
-        let stream = state.withLock { all in
+    /// The stream reset: the client told, its request told. For a fault of
+    /// the client's (`isClients`) it counts as one the client reset, and one
+    /// too many is the connection's fault.
+    fn reset(_ id: Int, _ code: Http2ErrorCode, isClients: Bool = false) async throws(HttpError) {
+        let most = limits.maxRapidResets
+        let stream = try state.withLock { (all: inout Http2ServerState) throws(HttpError) in
             let found = all.streams[id]
             all.forget(id)
             all.wake()
+            if isClients, let live = found {
+                try all.countReset(live, most: most)
+            }
+
             return found
         }
 
@@ -541,7 +564,7 @@ final class Http2ServerConnection: ServerConnection {
         if let code = outcome {
             await credit(none, connectionCount: length, streamCount: 0)
             if code != .noError {
-                try await reset(id, code)
+                try await reset(id, code, isClients: true)
             }
 
             return
@@ -637,7 +660,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if dependsOnItself {
-            try await reset(id, .protocolError)
+            try await reset(id, .protocolError, isClients: true)
             return
         }
 
@@ -677,7 +700,7 @@ final class Http2ServerConnection: ServerConnection {
             throw .Protocol(.protocolError, "stream \(id) after a higher one")
         }
 
-        let (going, streamCount) = state.withLock { all in (all.goaway, all.streams.count) }
+        let (going, streamCount, active) = state.withLock { all in (all.goaway, all.streams.count, all.active) }
         if let last = going {
             if id > last {
                 return
@@ -689,7 +712,9 @@ final class Http2ServerConnection: ServerConnection {
             return
         }
 
-        if streamCount >= limits.maxConcurrentStreams {
+        // The handler of a stream reset runs till it sees it: there are no
+        // more than of the streams open and of as many as may be reset.
+        if streamCount >= limits.maxConcurrentStreams || active - limits.maxConcurrentStreams >= limits.maxRapidResets {
             try await reset(id, .refusedStream)
             return
         }
@@ -731,12 +756,12 @@ final class Http2ServerConnection: ServerConnection {
     /// Trailer fields of an open stream: they end it.
     fn receivedTrailers(_ id: Int, _ stream: ServerStream, _ fields: HttpHeaders, _ end: Bool) async throws(HttpError) {
         if stream.remoteClosed {
-            try await reset(id, .streamClosed)
+            try await reset(id, .streamClosed, isClients: true)
             return
         }
 
         if !end || !fields.areTrailers() {
-            try await reset(id, .protocolError)
+            try await reset(id, .protocolError, isClients: true)
             return
         }
 
@@ -757,7 +782,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if short {
-            try await reset(id, .protocolError)
+            try await reset(id, .protocolError, isClients: true)
             return
         }
 
@@ -1199,12 +1224,12 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if frame.payload.count != 5 {
-            try await reset(frame.streamId, .frameSizeError)
+            try await reset(frame.streamId, .frameSizeError, isClients: true)
             return
         }
 
         if Http2ServerConnection.dependency(frame.payload) == frame.streamId {
-            try await reset(frame.streamId, .protocolError)
+            try await reset(frame.streamId, .protocolError, isClients: true)
         }
     }
 
@@ -1230,13 +1255,7 @@ final class Http2ServerConnection: ServerConnection {
 
             all.forget(id)
             all.wake()
-            if !found.responded {
-                all.resets += 1
-                if all.resets > most {
-                    throw .Protocol(.enhanceYourCalm, "too many streams reset")
-                }
-            }
-
+            try all.countReset(found, most: most)
             return found
         }
 
@@ -1304,7 +1323,7 @@ final class Http2ServerConnection: ServerConnection {
                 throw .Protocol(.protocolError, "a WINDOW_UPDATE of 0")
             }
 
-            try await reset(id, .protocolError)
+            try await reset(id, .protocolError, isClients: true)
             return
         }
 
@@ -1330,7 +1349,7 @@ final class Http2ServerConnection: ServerConnection {
         }
 
         if overflow {
-            try await reset(id, .flowControlError)
+            try await reset(id, .flowControlError, isClients: true)
         }
     }
 }

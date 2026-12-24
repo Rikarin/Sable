@@ -177,4 +177,99 @@ struct SignatureText {
 
         return ""
     }
+
+    /// ' where T: Equatable, U == Int': what a declaration asks besides what
+    /// its type parameters say, with what the extension it is declared in
+    /// does; nothing where that is nothing.
+    static fn whereClause(_ symbol: Symbol) -> String {
+        var asked: String[] = []
+        if let ext = symbol.containingSymbol as? ExtensionSymbol {
+            asked = SignatureText.requirements(ext)
+        }
+
+        if let function = symbol as? FunctionSymbol {
+            asked.append(contentsOf: SignatureText.requirements(function.conformanceRequirements, function.sameTypeRequirements))
+        } else if let type = symbol as? NamedTypeSymbol {
+            asked.append(contentsOf: SignatureText.requirements(type.conformanceRequirements, type.sameTypeRequirements))
+            asked.append(contentsOf: type.valuePredicates.map({ $0.text }))
+        }
+
+        return asked.isEmpty ? "" : " where " + asked.joined(separator: ", ")
+    }
+
+    /// What an extension asks of the type it extends: when its members are
+    /// there and its conformances hold.
+    static fn requirements(_ ext: ExtensionSymbol) -> String[] {
+        var asked = ext.liftedParameters.map({ $0.name + ": ~Copyable" })
+        asked.append(contentsOf: SignatureText.requirements(ext.conformanceRequirements, ext.sameTypeRequirements))
+        return asked
+    }
+
+    /// 'T: Shape & Hashable' for each type asked to conform, then 'T == Int'
+    /// for each that is another.
+    static fn requirements(_ conformances: ConformanceRequirement[:], _ same: SameTypeRequirement[:]) -> String[] {
+        var asked: (subject: String, protocols: String[])[] = []
+        for requirement in conformances {
+            let subject = requirement.subject.toDisplayString()
+            let constraint = requirement.constraint.toDisplayString()
+            if let at = asked.firstIndex(where: { $0.subject == subject }) {
+                asked[at].protocols.append(constraint)
+            } else {
+                asked.append((subject: subject, protocols: [constraint]))
+            }
+        }
+
+        var all = asked.map({ "\($0.subject): \($0.protocols.joined(separator: " & "))" })
+        for requirement in same {
+            all.append("\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())")
+        }
+
+        return all
+    }
+
+    /// What a type inherits from or conforms to, in the order it is
+    /// declared, and where that holds only for some of its instances, when:
+    /// what the extension that gives it asks, or for one '@derive' gives a
+    /// generic type, each parameter that has to conform.
+    static fn supertypes(_ type: NamedTypeSymbol) -> (name: String, condition: String?)[] {
+        var all: (name: String, condition: String?)[] = []
+        for base in type.baseTypes {
+            let name = base.toDisplayString()
+            if !all.contains(where: { $0.name == name }) {
+                all.append((name: name, condition: SignatureText.condition(type, base)))
+            }
+        }
+
+        for derived in type.derivedConformances {
+            let name = derived.toDisplayString()
+            if !all.contains(where: { $0.name == name }) {
+                all.append((name: name, condition: SignatureText.condition(type, derived)))
+            }
+        }
+
+        return all
+    }
+
+    static fn condition(_ type: NamedTypeSymbol, _ base: TypeSymbol) -> String? {
+        if let proto = base as? NamedTypeSymbol, type.derivedConformances.contains(where: { $0 === proto }) {
+            var asked: String[] = []
+            let own = TypeBinder.ownConstruction(type)
+            for parameter in type.typeParameters where !parameter.isValue {
+                // Whether it holds where every parameter but this conforms.
+                let others = type.typeParameters.filter { $0 !== parameter }
+                if !Conversions.satisfies(own, proto, .forRequirements([], others.map({ ConformanceRequirement($0, proto) }))) {
+                    asked.append("\(parameter.name): \(proto.toDisplayString())")
+                }
+            }
+
+            return asked.isEmpty ? none : asked.joined(separator: ", ")
+        }
+
+        for ext in type.extensions where ext.conformances.contains(where: { $0.equals(base) }) {
+            let asked = SignatureText.requirements(ext)
+            return asked.isEmpty ? none : asked.joined(separator: ", ")
+        }
+
+        return none
+    }
 }

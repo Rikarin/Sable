@@ -4795,6 +4795,9 @@ the declarations but cannot read, write or run anything.
   written with: those inside a multi-line string, a raw string and a block
   comment too. No string changes its value by it, as each line break in one
   is an LF however the file writes it (spec/lexical.md §1).
+  A file that is not UTF-8 is refused and left as it is, as by every command
+  that edits source (`fix`, `refactor --apply`, `add`, `remove`, `workspace`):
+  the bytes that are not text would not come back.
 - `sable check` runs the lint set over every file of a package that a command
   builds: its library's, its binaries' entry files and those under `tests/`
   and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always

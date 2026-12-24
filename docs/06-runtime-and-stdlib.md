@@ -6898,6 +6898,23 @@ task's step, a parallel loop and a closure C calls are barriers a trap goes
 back past to no place set outside them. WASI has no such place: there the
 closure runs and a panic in it is reported as not caught.
 
+A value a type of the library had lent by `inout` as the panic came is lost:
+the frame it was moved to is leaked, whatever the body had put in it. The type
+never reads what it was moved from (#3131):
+
+- An array whose elements were lent (`withMutablePointer`, `parallelModify`)
+  is empty.
+- A lease of an `ObjectPool` or an `AsyncPool`, and a `ThreadLocal`'s value,
+  trap when they are read. The pool lends the lease's object to no one after:
+  it makes another. An `AsyncPool` may count the lost one still, and so have
+  room for one fewer, unless the lease is given to its `discard`.
+- A `Mutex`, an `RwLock`, a `ConcurrentDictionary`'s shard and a
+  `MemoryCache`'s stay locked: a thread that comes for them waits for ever,
+  and the lock and what it guards are leaked as their owner goes.
+- What `withForeignArray` lent is C's still: a copy of the array the body kept
+  outside refers to C's memory, as the call's end did not come. The function
+  is `unsafe`, and its body is not to panic into a `catchingPanic` around it.
+
 ## 6.7 Concurrency runtime
 
 - **Cooperative thread pool** sized to the core count, with work stealing:

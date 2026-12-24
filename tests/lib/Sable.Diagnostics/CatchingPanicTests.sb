@@ -3,6 +3,7 @@ module CatchingPanicTests
 // Task.catchingPanic (Sable.Diagnostics), tested with '@test': run with
 //     tools/stdlib-coverage.sh Sable.Diagnostics
 
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.Testing
 
@@ -38,7 +39,7 @@ fn aPanicIsCaughtAndTheNextCallIsFine() {
     } catch {
         expect(error.message == "precondition failed: 3 is odd")
         expect(error.file.hasSuffix("CatchingPanicTests.sb"))
-        expect(error.line == 10)
+        expect(error.line == 11)
         expect(error.description(backtrace: false).hasPrefix("fatal error: precondition failed: 3 is odd\n  at "))
     }
 
@@ -103,4 +104,181 @@ fn aCaughtPanicIsAnError() {
         let thrown: any Error = error
         expect(thrown.debugDescription().hasPrefix("PanicInfo(message: \"precondition failed: 5 is odd\", site: "))
     }
+}
+
+// An object told from others, which says as it goes that it has.
+@immutable
+final class Told {
+    let text: String
+    let gone: Atomic<Int>
+
+    init(_ text: String, _ gone: Atomic<Int>) {
+        self.text = text.uppercased()
+        self.gone = gone
+    }
+
+    deinit {
+        gone.add(1)
+    }
+}
+
+fn panics(_ body: () -> Void) {
+    expectThrows(PanicInfo.self) {
+        try Task.catchingPanic(body)
+    }
+}
+
+// Objects made where one freed too often was, all of them as they were made.
+fn othersAreWhole() {
+    let gone = Atomic(0)
+    let others = (0..<64).map { Told("other \($0)", gone) }
+    for i in 0..<64 {
+        expect(others[i].text == "OTHER \(i)")
+    }
+
+    expect(gone.load() == 0)
+}
+
+// The lease passed on, so that no closure that is leaked has it.
+@inline(never)
+fn replacedInAPanic(_ lease: inout Lease<Told>, _ gone: Atomic<Int>) {
+    panics {
+        lease.withValue { object in
+            object = Told("two", gone)
+            fatalError("in the body")
+        }
+    }
+}
+
+@inline(never)
+fn replacedInAPanic(_ lease: inout AsyncLease<Told>, _ gone: Atomic<Int>) {
+    panics {
+        lease.withValue { object in
+            object = Told("two", gone)
+            fatalError("in the body")
+        }
+    }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn aPooledObjectOutAsAPanicIsCaughtIsNotThere() {
+    let gone = Atomic(0)
+    let pool = ObjectPool(capacity: 2, create: { Told("one", gone) }, recycle: { _ in true })
+    do {
+        var lease = pool.rent()
+        replacedInAPanic(&lease, gone)
+        othersAreWhole()
+        // The first was let go as the second took its place, which leaks.
+        expect(gone.load() == 1)
+    }
+
+    // The lease gone, the next has an object made anew.
+    expect(gone.load() == 1 && pool.idleCount == 0)
+    var next = pool.rent()
+    expect(next.withValue { $0.text } == "ONE")
+}
+
+fn emptied(_ lease: inout Lease<Int[]>) {
+    panics { lease.withValue { _ in fatalError("in the body") } }
+}
+
+@test
+fn aLeaseWhoseObjectIsOutTraps() {
+    expectPanic("the lease has no object") {
+        let pool = ObjectPool(capacity: 2, create: { [1] }, recycle: { _ in true })
+        var lease = pool.rent()
+        panics { lease.withValue { _ in fatalError("in the body") } }
+        _ = lease.value
+    }
+
+    expectPanic("the lease has no object") {
+        let pool = ObjectPool(capacity: 2, create: { [1] }, recycle: { _ in true })
+        var lease = pool.rent()
+        panics { lease.withValue { _ in fatalError("in the body") } }
+        lease.withValue { $0.append(1) }
+    }
+
+    expectPanic("the lease has no object") {
+        let pool = ObjectPool(capacity: 2, create: { [1] }, recycle: { _ in true })
+        var lease = pool.rent()
+        emptied(&lease)
+        _ = pool.keep(move lease)
+    }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn anAsyncPoolsObjectOutAsAPanicIsCaughtIsNotThere() async throws {
+    let gone = Atomic(0)
+    let pool = AsyncPool(maximumCount: 2, create: { () in Told("one", gone) })
+    do {
+        var lease = try await pool.rent()
+        replacedInAPanic(&lease, gone)
+        othersAreWhole()
+        expect(gone.load() == 1)
+    }
+
+    // The room of the other is there still, for an object made anew.
+    expect(gone.load() == 1 && pool.idleCount == 0)
+    let next = try await pool.rent()
+    expect(next.value.text == "ONE")
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn anAsyncLeaseWhoseObjectIsOutIsDiscarded() async throws {
+    let gone = Atomic(0)
+    let pool = AsyncPool(maximumCount: 1, create: { () in Told("one", gone) })
+    var lease = try await pool.rent()
+    replacedInAPanic(&lease, gone)
+    pool.discard(move lease)
+    expect(gone.load() == 1 && pool.count == 0)
+    let next = try await pool.rent()
+    expect(next.value.text == "ONE")
+}
+
+@test
+fn anAsyncLeaseWhoseObjectIsOutTraps() async {
+    await expectPanic("the lease has no object") {
+        let pool = AsyncPool(maximumCount: 1, create: { () in [1] })
+        var lease = try! await pool.rent()
+        panics { lease.withValue { _ in fatalError("in the body") } }
+        _ = lease.value
+    }
+}
+
+@test(leaks: "a caught panic leaks what its calls held")
+fn whatALockGuardsIsLeakedOnceItIsHeldForEver() {
+    // The old one is let go in the body, and the new one is the body's own:
+    // the lock as it goes must drop neither.
+    let gone = Atomic(0)
+    do {
+        let mutex = Mutex(Told("one", gone))
+        panics {
+            mutex.withLock { object in
+                object = Told("two", gone)
+                fatalError("in the body")
+            }
+        }
+
+        let lock = RwLock(Told("one", gone))
+        panics {
+            lock.write { object in
+                object = Told("two", gone)
+                fatalError("in the body")
+            }
+        }
+
+        let table = ConcurrentDictionary<Int, Told>()
+        table.updateValue(Told("one", gone), forKey: 1)
+        panics {
+            _ = table.update(1) { object in
+                object = Told("two", gone)
+                fatalError("in the body")
+            }
+        }
+
+        expect(gone.load() == 3)
+    }
+
+    othersAreWhole()
+    expect(gone.load() == 3)
 }

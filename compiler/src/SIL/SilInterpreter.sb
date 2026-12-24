@@ -212,6 +212,12 @@ public final class SilInterpreter {
     /// were set up: run as the program ends, the last first.
     var globalsAtExit: String[] = []
 
+    /// Of those that may run a deinit of the program's, that and what keeps
+    /// the global instead; how many more may go; and whether they went.
+    var globalsUsedAtExit: (deinit: String, keep: String)[] = []
+    var globalsUsedLeft: Int = 0
+    var globalsUsedEnded: Bool = false
+
     /// Where 'print' writes: one line per call, as the native runtime does.
     public let output: TextBuilder = TextBuilder()
 
@@ -2105,6 +2111,7 @@ extension SilInterpreter {
 
         // The globals set up on first use that hold what is released, the
         // last set up first, as the runtime destroys them.
+        try endUsedGlobals(0)
         while !globalsAtExit.isEmpty {
             _ = try call(silModule.find(globalsAtExit.removeLast())!, [], 0)
         }
@@ -2117,6 +2124,22 @@ extension SilInterpreter {
         }
 
         return plain
+    }
+
+    /// Destroys the globals set up on first use that may run a deinit of the
+    /// program's as they go, the last set up first (sable_globals_end_used).
+    fn endUsedGlobals(_ depth: Int) throws(SilTrap) {
+        if globalsUsedEnded {
+            return
+        }
+
+        globalsUsedLeft = globalsUsedAtExit.count * 2
+        while let next = globalsUsedAtExit.popLast() {
+            globalsUsedLeft -= 1
+            _ = try call(silModule.find(globalsUsedLeft < 0 ? next.keep : next.deinit)!, [], depth)
+        }
+
+        globalsUsedEnded = true
     }
 
     static var trapHookSignature: FunctionType => FunctionType([.string, .string, ArrayType(.string)], .unit)
@@ -2609,7 +2632,7 @@ extension SilInterpreter {
                     state.settingUp.insert(global.global)
                     _ = try call(setUp, [], depth + 1)
                     state.settingUp.remove(global.global)
-                } else if state.settingUp.contains(global.global) && global.block?.function.name != name {
+                } else if state.settingUp.contains(global.global) && !SilGen.isGlobalsOwn(global.block!.function.name, global.global) {
                     throw SilTrap("a global's initial value needs the global itself")
                 }
             }
@@ -3334,7 +3357,27 @@ extension SilInterpreter {
 
         // Run as the program ends, the last first (runHere).
         if name == SilBuiltins.globalAtExit {
-            globalsAtExit.append(operands[0]! as! String)
+            let deinitName = operands[0]! as! String
+            if operands.count == 1 {
+                globalsAtExit.append(deinitName)
+            } else if globalsUsedEnded {
+                _ = try call(silModule.find(operands[1]! as! String)!, [], depth + 1)
+            } else {
+                globalsUsedAtExit.append((deinit: deinitName, keep: operands[1]! as! String))
+            }
+
+            return none
+        }
+
+        if name == SilBuiltins.globalGone {
+            let global = (builtin.operands[0] as! GlobalAddrInst).global
+            state.globals[global]!.held = none
+            state.initialised.remove(global)
+            return none
+        }
+
+        if name == SilBuiltins.globalEndUsed {
+            try endUsedGlobals(depth + 1)
             return none
         }
 

@@ -162,6 +162,26 @@ end of a value only where nothing can tell: a value whose destruction may run a
 One that runs none — a string, an array of numbers — may be freed as soon as it
 is no longer read.
 
+As the program ends, once `main` has returned, its globals — module-level
+variables and `static` ones — are destroyed, the last made first, but for what a
+`deinit` may read: no `deinit` reads a global that has gone.
+
+- A global that a `deinit` may read goes after every global that may hold an
+  object with such a `deinit`. What a `deinit` may read is what its code names,
+  through whatever it calls; where it calls a closure and it is not seen which,
+  that is any the program makes.
+- Where there is no such order the global is not destroyed: two whose
+  `deinit`s may each read the other, or one that may read itself. Their
+  `deinit`s do not run, and the leak check does not count what they hold.
+- The standard library's globals and those of a program's dependencies are made
+  as they are first reached. Those that may hold an object with a `deinit` of
+  the program's go before the globals such a `deinit` may read, the others last
+  of all. One that a `deinit` reads after it went is made anew, as on its first
+  use.
+
+So a `deinit` may write to a log, a counter or a registry in a global, whichever
+is declared first.
+
 An object whose initialiser throws was never made. Its allocator marks it
 unmade (a flag bit, `sable_object_unmade`) before letting go of it, and its
 class's destroy function then runs no `deinit` and only destroys its fields:

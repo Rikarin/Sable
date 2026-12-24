@@ -371,13 +371,18 @@ extension SilGen {
 
             block.instructions.removeLast()
             for global in immortal {
-                let value = block.append(LoadBorrowInst(block.append(GlobalAddrInst(global.name, global.type))))
-                _ = block.append(BuiltinInst("make_immortal", .unit, [value]))
-                _ = block.append(EndBorrowInst(value))
+                keepGlobal(global, block)
             }
 
             _ = block.append(returned)
         }
+    }
+
+    /// Makes what a global holds immortal.
+    fn keepGlobal(_ global: (name: String, type: SilType), _ block: SilBlock) {
+        let value = block.append(LoadBorrowInst(block.append(GlobalAddrInst(global.name, global.type))))
+        _ = block.append(BuiltinInst("make_immortal", .unit, [value]))
+        _ = block.append(EndBorrowInst(value))
     }
 
     /// Whether a global is set up the first time code reaches it, as
@@ -513,14 +518,18 @@ extension SilGen {
     /// the first time the global is reached (sable_global_once). One that
     /// holds what is released has a deinit too, '$global.deinit.<name>',
     /// which the initialiser hands the runtime to run as the program ends
-    /// (sable_global_at_exit), the last set up first.
+    /// (sable_global_at_exit), the last set up first. It takes the value out
+    /// before it destroys it, and the token back: a 'deinit' that reads the
+    /// global from then on has it made anew (SilGenGlobalEnds.sb).
     fn lowerFirstUseInitialisers() {
         for global in firstUseGlobals {
             lowerFirstUse(global)
         }
     }
 
-    fn lowerFirstUse(_ global: (field: FieldSymbol, name: String, model: SemanticModel)) {
+    /// 'ended': whether '$globals.deinit' destroys it, as one the program
+    /// starts with, rather than a deinit of its own.
+    fn lowerFirstUse(_ global: (field: FieldSymbol, name: String, model: SemanticModel), ended: Bool = false) {
         let unitType = FunctionType([], .unit)
         guard let initial = global.model.getFieldInitializer(global.field), let container = global.field.containingSymbol,
             let declared = globalsByField[global.field] else {
@@ -541,19 +550,41 @@ extension SilGen {
         own.removeUnreachableBlocks()
         makeImmortal(own, [global.field])
         var made = [own]
-        if !declared.type.isTrivial && !global.field.isImmortal {
+        if !declared.type.isTrivial && !global.field.isImmortal && !ended {
             let teardown = SilFunction(SilGen.globalDeinitPrefix + global.name, unitType)
             let entry = teardown.addBlock()
-            _ = entry.append(DestroyAddrInst(entry.append(GlobalAddrInst(declared.name, declared.type))))
+            let address = entry.append(GlobalAddrInst(declared.name, declared.type))
+            let taken = entry.append(LoadInst(address, .Take))
+            _ = entry.append(BuiltinInst(SilBuiltins.globalGone, .unit, [address]))
+            _ = entry.append(DestroyValueInst(taken))
             _ = entry.append(ReturnInst(none))
             made.append(teardown)
+
+            // One that may run code of the program's as it goes has another,
+            // '$global.deinit.<name>$keep', for when it is made anew too late to go:
+            // what it holds is then immortal, and no leak.
+            var ends = [teardown]
+            if mayReadAtEnd(global.field) {
+                let keep = SilFunction(SilGen.globalKeep(global.name), unitType)
+                let block = keep.addBlock()
+                keepGlobal(declared, block)
+                _ = block.append(ReturnInst(none))
+                made.append(keep)
+                ends.append(keep)
+            }
+
             for block in own.blocks {
                 guard let returned = block.instructions.last as? ReturnInst else {
                     continue
                 }
 
                 block.instructions.removeLast()
-                _ = block.append(BuiltinInst(SilBuiltins.globalAtExit, .unit, [block.append(FunctionRefInst(teardown.name, unitType))]))
+                var given: SilValue[] = []
+                for end in ends {
+                    given.append(block.append(FunctionRefInst(end.name, unitType)))
+                }
+
+                _ = block.append(BuiltinInst(SilBuiltins.globalAtExit, .unit, given))
                 _ = block.append(returned)
             }
         }
@@ -576,8 +607,9 @@ extension SilGen {
 
     /// Two functions the entry point calls: one that stores each global's
     /// initial value, each after those it reads (SilGen.Globals.cs), before
-    /// anything else runs; one that destroys them, last first, as the
-    /// program returns.
+    /// anything else runs; one that destroys them as the program returns,
+    /// last first, but each after the 'deinit's that may read it
+    /// (SilGenGlobalEnds.sb).
     fn lowerGlobalLifetimes() {
         // A library has no entry point: its globals' initialiser is lowered
         // as a function of its own, which nothing in the library calls.
@@ -608,7 +640,7 @@ extension SilGen {
 
         for global in ordered where cyclicGlobals.contains(global.field) && !embeddingGlobals.contains(global.field) {
             silModule.lazyGlobals.insert(global.name)
-            lowerFirstUse(global)
+            lowerFirstUse(global, ended: true)
         }
 
         // Where the initialiser is said to be: the first global's
@@ -664,15 +696,31 @@ extension SilGen {
 
         let deinitFunction = SilFunction(SilGen.globalsDeinit, unit)
         let entryBlock = deinitFunction.addBlock()
-        var i = ordered.count - 1
-        while i >= 0 {
-            let global = globalsByField[ordered[i].field]!
-            // An immortal global's objects are never released.
-            if !global.type.isTrivial && !ordered[i].field.isImmortal && !throughToken(ordered[i].field) {
-                _ = entryBlock.append(DestroyAddrInst(entryBlock.append(GlobalAddrInst(global.name, global.type))))
+        // An immortal global's objects are never released.
+        var ending: FieldSymbol[] = []
+        for global in ordered where !embeddingGlobals.contains(global.field) && !global.field.isImmortal && !globalsByField[global.field]!.type.isTrivial {
+            ending.append(global.field)
+        }
+
+        let ends = orderEnds(ending)
+        for (i, field) in ends.destroyed.enumerated() {
+            if i == ends.first {
+                _ = entryBlock.append(BuiltinInst(SilBuiltins.globalEndUsed, .unit))
             }
 
-            i -= 1
+            let global = globalsByField[field]!
+            _ = entryBlock.append(DestroyAddrInst(entryBlock.append(GlobalAddrInst(global.name, global.type))))
+        }
+
+        // Those left are no leak. The rest that may read them goes first.
+        if !ends.kept.isEmpty {
+            if ends.first == ends.destroyed.count {
+                _ = entryBlock.append(BuiltinInst(SilBuiltins.globalEndUsed, .unit))
+            }
+
+            for field in ends.kept {
+                keepGlobal(globalsByField[field]!, entryBlock)
+            }
         }
 
         _ = entryBlock.append(ReturnInst(none))
@@ -955,6 +1003,7 @@ extension SilGen {
     /// the file's SourceText, whose FileName is the file's path; here the
     /// file itself, whose text is 'textOf(tree)'.
     fn lowerBody(_ symbol: FunctionSymbol, _ syntax: SyntaxNode, _ body: BoundBlock, _ tree: SourceFile, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution) {
+        noteLocalDeinit(symbol)
         let meter = compilation.meter
         meter?.begins(name)
         defer {

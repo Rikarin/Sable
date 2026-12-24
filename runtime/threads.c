@@ -393,7 +393,63 @@ void sable_global_at_exit(void (*deinit)(void)) {
     spin_unlock(&global_deinits_lock);
 }
 
+// Those of globals that may run a deinit of the program's as they go, each
+// with what keeps the global instead. A global's deinit takes its token back,
+// so one read after it went is made anew, and given here again: it goes too,
+// but only as many again as there were, as making one anew may be what its
+// deinit does. One given once they are done stays, immortal.
+typedef struct GlobalEnd {
+    void (*deinit)(void);
+    void (*keep)(void);
+} GlobalEnd;
+
+static GlobalEnd *global_ends;
+static int64_t global_end_count, global_end_room;
+static bool global_ends_done;
+
+void sable_global_used_at_exit(void (*deinit)(void), void (*keep)(void)) {
+    spin_lock(&global_deinits_lock);
+    if (global_ends_done) {
+        spin_unlock(&global_deinits_lock);
+        keep();
+        return;
+    }
+
+    if (global_end_count == global_end_room) {
+        int64_t room = global_end_room == 0 ? 16 : global_end_room * 2;
+        GlobalEnd *grown = realloc(global_ends, (size_t)room * sizeof *grown);
+        if (grown == NULL) {
+            spin_unlock(&global_deinits_lock);
+            sable_trap("out of memory");
+        }
+
+        global_ends = grown;
+        global_end_room = room;
+    }
+
+    global_ends[global_end_count++] = (GlobalEnd){ deinit, keep };
+    spin_unlock(&global_deinits_lock);
+}
+
+// Called by the program's '$globals.deinit' between its own globals that no
+// deinit reads and those that one may (SilGenGlobalEnds.sb), or else as the
+// program exits.
+void sable_globals_end_used(void) {
+    spin_lock(&global_deinits_lock);
+    int64_t left = global_end_count * 2;
+    while (!global_ends_done && global_end_count > 0) {
+        GlobalEnd end = global_ends[--global_end_count];
+        spin_unlock(&global_deinits_lock);
+        (left-- > 0 ? end.deinit : end.keep)();
+        spin_lock(&global_deinits_lock);
+    }
+
+    global_ends_done = true;
+    spin_unlock(&global_deinits_lock);
+}
+
 static void run_global_deinits(void) {
+    sable_globals_end_used();
     for (;;) {
         spin_lock(&global_deinits_lock);
         if (global_deinit_count == 0) {

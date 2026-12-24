@@ -1,0 +1,378 @@
+module Compiler.SIL
+
+// The order the globals are destroyed in as the program ends (docs/02 §2.2):
+// no 'deinit' that runs then reads one that has gone.
+//
+// A 'deinit' may read any global its code names, so one that some 'deinit' of
+// the program's may read goes after all that may run that 'deinit', and is
+// not destroyed at all where there is no such order: where what it holds may
+// read it, or two may each read the other. A closure that a 'deinit' calls
+// may be any that the program makes, where it is not seen which.
+//
+// The globals set up on first use — the standard library's, a package's —
+// have the token they are set up through, which their end takes back: one
+// read after it went is made anew ('$global.deinit.<name>'), so nothing has
+// to be known of who reads them. Those that hold what may run a 'deinit' of
+// the program's go between the program's own that no 'deinit' reads and those
+// that one may; those that run no code of the program's go last.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+/// What the 'deinit's of what a global holds may read.
+struct ReadAtEnd {
+    var globals: Set<FieldSymbol> = Set()
+
+    /// Whether they call a closure that is not known: any the program makes,
+    /// whose reads are among 'globals' where that was asked for.
+    var unknown: Bool = false
+
+    /// Whether they read one of the program's or a package's that has no
+    /// place in the order here: one set up on first use, or another unit's.
+    var others: Bool = false
+
+    init() { }
+}
+
+/// The 'deinit's a value may run as it goes.
+struct HeldDeinits {
+    var functions: FunctionSymbol[] = []
+
+    /// Whether it may hold any object there is: in a closure's captures, or
+    /// as something of the library's that says no more.
+    var anything: Bool = false
+
+    /// Whether the library's own 'deinit' may call a closure, or a member of
+    /// the program's, that it holds.
+    var callsHeld: Bool = false
+
+    init() { }
+}
+
+extension SilGen {
+    /// The globals of the program's own to destroy as it ends, in that order;
+    /// how many of them go before those set up on first use that may run a
+    /// 'deinit'; and those left as they are.
+    fn orderEnds(_ ordered: FieldSymbol[]) -> (destroyed: FieldSymbol[], first: Int, kept: FieldSymbol[]) {
+        var all: FieldSymbol[] = []
+        for i in 0..<ordered.count {
+            all.append(ordered[ordered.count - 1 - i])
+        }
+
+        // What any 'deinit' of the program's may read: what is set up on
+        // first use may hold any of its objects.
+        if !orderedTypes.hasDeinits && localDeinits.isEmpty {
+            return (destroyed: all, first: all.count, kept: [])
+        }
+
+        var every = HeldDeinits()
+        every.anything = true
+        let anyone = readAtEnd(by: every)
+        var reads: Dictionary<FieldSymbol, ReadAtEnd> = [:]
+        for field in all {
+            reads[field] = readAtEnd(by: deinitsHeld(by: field.type))
+        }
+
+        // All that may be read by what a global holds, itself or through
+        // another that goes first.
+        var kept: FieldSymbol[] = []
+        var left = Set<FieldSymbol>()
+        for field in all {
+            var seen = Set<FieldSymbol>()
+            var pending = [field]
+            var returns = false
+            while let next = pending.popLast(), !returns {
+                let read = reads[next]!
+                for other in read.globals where reads[other] != none {
+                    if other === field {
+                        returns = true
+                    } else if seen.insert(other) {
+                        pending.append(other)
+                    }
+                }
+            }
+
+            if returns {
+                kept.append(field)
+                left.insert(field)
+            }
+        }
+
+        // Each after those that may read it: what is on no way back to
+        // itself has such a place.
+        var destroyed: FieldSymbol[] = []
+        var later: FieldSymbol[] = []
+        for field in all where !left.contains(field) {
+            if anyone.globals.contains(field) {
+                later.append(field)
+            } else {
+                destroyed.append(field)
+            }
+        }
+
+        let first = destroyed.count
+        var placed = Set<FieldSymbol>()
+        for field in later {
+            placeEnd(field, later, reads, &placed, &destroyed)
+        }
+
+        return (destroyed: destroyed, first: first, kept: kept)
+    }
+
+    private fn placeEnd(_ field: FieldSymbol, _ among: FieldSymbol[], _ reads: Dictionary<FieldSymbol, ReadAtEnd>, _ placed: inout Set<FieldSymbol>, _ order: inout FieldSymbol[]) {
+        if !placed.insert(field) {
+            return
+        }
+
+        for other in among where !placed.contains(other) && reads[other]!.globals.contains(field) {
+            placeEnd(other, among, reads, &placed, &order)
+        }
+
+        order.append(field)
+    }
+
+    /// Whether the end of a global set up on first use may run code that
+    /// reads another: it goes before those that surely run none.
+    fn mayReadAtEnd(_ field: FieldSymbol) -> Bool {
+        let held = deinitsHeld(by: field.type, open: true)
+        if held.anything || held.callsHeld {
+            return true
+        }
+
+        let read = readAtEnd(by: held, followingUnknown: false)
+        return read.unknown || read.others || !read.globals.isEmpty
+    }
+
+    /// The 'deinit's that a value of the type may run as it goes. 'open':
+    /// where a program not seen here may have types of its own that conform
+    /// or inherit.
+    fn deinitsHeld(by type: TypeSymbol, open: Bool = false) -> HeldDeinits {
+        var held = HeldDeinits()
+        var seen = Set<NamedTypeSymbol>()
+        gatherHeld(type, open, &seen, &held)
+        return held
+    }
+
+    private fn gatherHeld(_ type: TypeSymbol, _ open: Bool, _ seen: inout Set<NamedTypeSymbol>, _ held: inout HeldDeinits) {
+        if type is FunctionTypeSymbol {
+            held.anything = true
+            return
+        }
+
+        if let existential = type as? ExistentialTypeSymbol {
+            let wanted = SilGen.protocolsIn([existential.constraint])
+            // One of the library's may be met by a type of the library's
+            // that holds what it was given.
+            if open || wanted.contains(where: { SilGen.isStandardLibraryMember($0) }) || !localDeinits.isEmpty {
+                held.anything = true
+                return
+            }
+
+            for each in orderedTypes.types where !seen.contains(each) && wanted.allSatisfy({ SilGen.isA(each, $0) }) {
+                gatherHeld(each, open, &seen, &held)
+            }
+
+            return
+        }
+
+        for part in type.componentTypes {
+            gatherHeld(part, open, &seen, &held)
+        }
+
+        guard let named = (type as? NamedTypeSymbol)?.originalDefinition, seen.insert(named) else {
+            return
+        }
+
+        if SilGen.isStandardLibraryMember(named) {
+            if mayHoldClosure(named) {
+                held.anything = true
+                held.callsHeld = held.callsHeld || SilGen.deinitOf(named) != none
+            }
+
+            for part in SilGen.partTypes(named) {
+                gatherHeld(part, open, &seen, &held)
+            }
+
+            return
+        }
+
+        if let written = SilGen.deinitOf(named) {
+            held.functions.append(written)
+        }
+
+        for part in SilGen.partTypes(named) {
+            gatherHeld(part, open, &seen, &held)
+        }
+
+        if open && named.typeKind == .Class && !named.isFinal {
+            held.anything = true
+        }
+
+        if inherited.contains(named) {
+            held.anything = held.anything || !localDeinits.isEmpty
+            for each in orderedTypes.types where !seen.contains(each) && SilGen.superclassOf(each)?.originalDefinition === named {
+                gatherHeld(each, open, &seen, &held)
+            }
+        }
+    }
+
+    /// What a call of a function value that is not known may run: any closure
+    /// or function that some code of the program's makes a value of; and what
+    /// the standard library calls by a type's conformances, or overrides.
+    fn runnable() -> (functions: FunctionSymbol[], closures: BoundClosure[]) {
+        if let known = orderedTypes.runnable {
+            return known
+        }
+
+        var found = GlobalReferences()
+        let add = { (more: GlobalReferences, found: inout GlobalReferences) in
+            found.values.append(contentsOf: more.values)
+            found.closures.append(contentsOf: more.closures)
+            found.closures.append(contentsOf: more.called)
+        }
+
+        for moduleSymbol in compilation.modules where !SilGen.isStandardLibraryMember(moduleSymbol) {
+            for member in moduleSymbol.members where !(member is NamedTypeSymbol) {
+                for function in functionsOf(member) {
+                    add(referencesOf(function), &found)
+                }
+
+                add(initialReferences(member), &found)
+            }
+        }
+
+        // A body followed may declare more of them.
+        var i = 0
+        while i < orderedTypes.types.count {
+            let type = orderedTypes.types[i]
+            i += 1
+            add(referencesOf(initialValuesRun(type)), &found)
+            for member in type.members where !SilGen.isStandardLibraryMember(member) {
+                for function in functionsOf(member) {
+                    add(referencesOf(function), &found)
+                    if function.isOverride {
+                        found.values.append(function)
+                    }
+                }
+
+                add(initialReferences(member), &found)
+            }
+
+            for supertype in Conversions.supertypes(type) {
+                if let asked = supertype as? NamedTypeSymbol, asked.typeKind == .Protocol {
+                    found.values.append(contentsOf: meeting(type, asked))
+                }
+            }
+        }
+
+        // Those that closures make.
+        var seen = Set<BoundNode>()
+        i = 0
+        while i < found.closures.count {
+            if seen.insert(found.closures[i]) {
+                add(referencesOf([found.closures[i].body]), &found)
+            }
+
+            i += 1
+        }
+
+        let all = (functions: found.values, closures: found.closures)
+        orderedTypes.runnable = all
+        return all
+    }
+
+    /// What the initial value of a global of the program's reads and makes.
+    private fn initialReferences(_ member: Symbol) -> GlobalReferences {
+        guard let field = member as? FieldSymbol, SilGen.isGlobal(field), !field.declarations.isEmpty, let model = modelOf(field.declarations[0]),
+            let initial = asWritten(field.declarations[0], model).model.getFieldInitializer(field) else {
+            return GlobalReferences()
+        }
+
+        return referencesOf([initial])
+    }
+
+    /// What the 'deinit's may read, through whatever they call: each closure
+    /// made on the way is taken to be called. 'followingUnknown': where one
+    /// calls a closure that is not known, what any may read is read too.
+    fn readAtEnd(by held: HeldDeinits, followingUnknown: Bool = true) -> ReadAtEnd {
+        var read = ReadAtEnd()
+        read.unknown = held.callsHeld
+        var followed = !followingUnknown
+        var functions = held.functions
+        if held.anything {
+            functions.append(contentsOf: localDeinits)
+            for type in orderedTypes.types {
+                if let written = SilGen.deinitOf(type) {
+                    functions.append(written)
+                }
+            }
+        }
+
+        var seen = Set<FunctionSymbol>()
+        var seenClosures = Set<BoundNode>()
+        var bodies: BoundClosure[] = []
+        while true {
+            if read.unknown && !followed {
+                followed = true
+                let any = runnable()
+                functions.append(contentsOf: any.functions)
+                bodies.append(contentsOf: any.closures)
+            }
+
+            if functions.isEmpty && bodies.isEmpty {
+                break
+            }
+
+            var found = GlobalReferences()
+            if let function = functions.popLast() {
+                if !seen.insert(function) {
+                    continue
+                }
+
+                found = referencesOf(function)
+            } else if let closure = bodies.popLast() {
+                if !seenClosures.insert(closure) {
+                    continue
+                }
+
+                found = referencesOf([closure.body])
+            }
+
+            read.unknown = read.unknown || found.callsUnknown
+            read.others = read.others || found.readsOthers
+            for global in found.globals {
+                read.globals.insert(global)
+            }
+
+            functions.append(contentsOf: found.functions)
+            functions.append(contentsOf: found.maybe)
+            bodies.append(contentsOf: found.called)
+            bodies.append(contentsOf: found.closures)
+        }
+
+        return read
+    }
+
+    /// Notes the 'deinit' of a type declared in a function's body, which no
+    /// list of the program's types has. Where units are lowered apart the one
+    /// that orders the ends does not see it, so one that may read a global is
+    /// the whole program's to compile.
+    fn noteLocalDeinit(_ function: FunctionSymbol) {
+        guard function.functionKind == .Deinitializer, SilGen.isInBody(function), !SilGen.isStandardLibraryMember(function), !localDeinits.contains(function) else {
+            return
+        }
+
+        localDeinits.append(function)
+        if unit == none || function.declarations.isEmpty {
+            return
+        }
+
+        var own = HeldDeinits()
+        own.functions = [function]
+        let read = readAtEnd(by: own, followingUnknown: false)
+        if read.unknown || read.others || !read.globals.isEmpty {
+            unsupported(function.declarations[0], "a 'deinit' that may read a global, of a type declared in a function, compiled separately")
+        }
+    }
+}

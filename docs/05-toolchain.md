@@ -541,8 +541,9 @@ expressions select must still have one of the names given, if any.
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
 Visual Studio's TRX, for a CI to show; `--json <path>` as JSON, an object a line
 (`event` is `run`, `started`, `finished` or `ended`; a `finished` has `name`,
-`location`, `outcome`, `duration` in seconds, and `message`, `output`, `errors`,
-`reason`, `attempts` and `attachments` where there is any). `--json -` prints
+`location`, `outcome` (`passed`, `failed`, `skipped` or `unfinished`), `duration`
+in seconds, and `message`, `output`, `errors`, `reason`, `attempts` and
+`attachments` where there is any). `--json -` prints
 that as the run goes, in place of its text, and with `--list` the tests there
 are, a JSON object each: `name`, `file`, `line`, `suite` and `tags`, and
 `collection`, `traps`, `timeout` (nanoseconds), `retries`, `explicit`, `skip`,
@@ -551,6 +552,16 @@ the same time as) where it has them. That is what an editor runs tests by; a
 reader passes over what it does not know. What a test attaches
 (`TestContext.attach`) is kept in `target/test-attachments`, or in
 `--attachments <dir>`, and named in every report.
+
+A run that is stopped, by Ctrl+C or a signal to end, says so and how far it
+came: `test result: STOPPED. 12 passed; 0 failed; 2 not finished; 40 not run`,
+with the tests that were running named as not finished rather than failed. It
+writes no report, and ends as the signal ends a program. Windows has no signal
+for one process to end another: a `sable test` that is itself terminated (Task
+Manager, `Stop-Process`, `taskkill /F`) says nothing more. A test whose process
+was ended from outside, as its status shows after Git Bash's `kill` or
+`timeout`, is not finished too; one that ends in any other way without saying
+how its test did has failed, with its exit status.
 
 A run's property tests have the same cases each time, so that it fails for what
 was changed and not by chance. `--seed <n>`, or SABLE_TEST_SEED, makes them of

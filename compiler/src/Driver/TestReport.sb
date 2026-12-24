@@ -12,6 +12,7 @@ import Compiler.CodeGen
 import Sable.Collections
 import Sable.Crypto
 import Sable.IO
+import Sable.Process
 import Sable.Text
 import Sable.Time
 
@@ -39,7 +40,7 @@ struct TestEvents {
         let failed = TestRunner.verdict(outcome) != none
         let text = TextBuilder()
         text.append("{\"event\":\"finished\",\"name\":\(JsonText.relaxedQuoted(outcome.test.name)),\"location\":\(JsonText.relaxedQuoted(outcome.test.location))")
-        let said = outcome.skipped != none ? "skipped" : failed ? "failed" : "passed"
+        let said = outcome.skipped != none ? "skipped" : outcome.unfinished != none ? "unfinished" : failed ? "failed" : "passed"
         text.append(",\"outcome\":\"\(said)\",\"duration\":\(TestEvents.seconds(outcome.took))")
         if let reason = outcome.skipped {
             text.append(",\"reason\":\(JsonText.relaxedQuoted(reason))")
@@ -75,8 +76,19 @@ struct TestEvents {
         return text.build()
     }
 
-    static fn end(_ passed: Int, _ failed: Int, _ skipped: Int, _ filteredOut: Int, _ took: Int) -> String =>
-        "{\"event\":\"ended\",\"passed\":\(passed),\"failed\":\(failed),\"skipped\":\(skipped),\"filteredOut\":\(filteredOut),\"duration\":\(TestEvents.seconds(took))}"
+    /// 'unfinished', 'notRun' and 'stopped' only where there is any.
+    static fn end(_ counts: TestCounts, _ filteredOut: Int, _ took: Int, notRun: Int = 0, stopped: Signal? = none) -> String {
+        var more = counts.unfinished == 0 ? "" : ",\"unfinished\":\(counts.unfinished)"
+        if notRun > 0 {
+            more += ",\"notRun\":\(notRun)"
+        }
+
+        if let signal = stopped {
+            more += ",\"stopped\":\(JsonText.relaxedQuoted(TestRunner.nameOf(signal)))"
+        }
+
+        return "{\"event\":\"ended\",\"passed\":\(counts.passed),\"failed\":\(counts.failed),\"skipped\":\(counts.skipped),\"filteredOut\":\(filteredOut),\"duration\":\(TestEvents.seconds(took))\(more)}"
+    }
 
     /// An event on standard output, a line of its own.
     static fn print(_ line: String) {
@@ -153,20 +165,11 @@ struct TestReport {
     static fn json(_ outcomes: TestOutcome[], _ took: Int) -> String {
         let text = TextBuilder()
         text.append(TestEvents.begin(outcomes.count) + "\n")
-        var failed = 0
-        var skipped = 0
         for outcome in outcomes {
             text.append(TestEvents.finished(outcome) + "\n")
-            if TestRunner.verdict(outcome) != none {
-                failed += 1
-            }
-
-            if outcome.skipped != none {
-                skipped += 1
-            }
         }
 
-        text.append(TestEvents.end(outcomes.count - failed - skipped, failed, skipped, 0, took) + "\n")
+        text.append(TestEvents.end(TestCounts(outcomes), 0, took) + "\n")
         return text.build()
     }
 
@@ -232,7 +235,8 @@ struct TestReport {
                 }
 
                 if failed {
-                    text.append("      <failure message=\(TestReport.attribute(TestReport.message(test))) type=\"\(test.timedOut ? "timeout" : "failure")\">\(TestReport.content(TestReport.clean(TestReport.trimmedLines(TestRunner.details(test)))))</failure>\n")
+                    let element = test.unfinished != none ? "error" : "failure"
+                    text.append("      <\(element) message=\(TestReport.attribute(TestReport.message(test))) type=\"\(test.timedOut ? "timeout" : element)\">\(TestReport.content(TestReport.clean(TestReport.trimmedLines(TestRunner.details(test)))))</\(element)>\n")
                 }
 
                 if !output.isEmpty {
@@ -255,19 +259,8 @@ struct TestReport {
 
     /// The counts JUnit's suites have, as attributes.
     static fn counts(_ tests: TestOutcome[], _ took: Int) -> String {
-        var failures = 0
-        var skipped = 0
-        for test in tests {
-            if TestRunner.verdict(test) != none {
-                failures += 1
-            }
-
-            if test.skipped != none {
-                skipped += 1
-            }
-        }
-
-        return " tests=\"\(tests.count)\" failures=\"\(failures)\" errors=\"0\" skipped=\"\(skipped)\" time=\"\(TestReport.fixedSeconds(took))\""
+        let counts = TestCounts(tests)
+        return " tests=\"\(tests.count)\" failures=\"\(counts.failed)\" errors=\"\(counts.unfinished)\" skipped=\"\(counts.skipped)\" time=\"\(TestReport.fixedSeconds(took))\""
     }
 
     static fn trx(_ outcomes: TestOutcome[], _ begun: ZonedDateTime, _ took: Int) -> String {
@@ -300,7 +293,7 @@ struct TestReport {
             for entry in entries {
                 let test = entry.outcome
                 let failed = TestRunner.verdict(test) != none
-                let outcome = test.skipped != none ? "NotExecuted" : failed ? "Failed" : "Passed"
+                let outcome = test.skipped != none ? "NotExecuted" : test.unfinished != none ? "Aborted" : failed ? "Failed" : "Passed"
                 text.append("    <UnitTestResult executionId=\"\(entry.execution)\" testId=\"\(entry.test)\" testName=\(TestReport.attribute(TestReport.clean(test.test.name))) computerName=\(TestReport.attribute(machine)) duration=\"\(TestReport.timeSpan(test.took))\" testType=\"\(TestReport.unitTestType)\" outcome=\"\(outcome)\" testListId=\"\(TestReport.resultsNotInAList)\"")
                 let errors = TestRunner.said(test)
                 let hasOutput = failed || !test.output.isEmpty || !errors.isEmpty || test.skipped != none
@@ -389,23 +382,12 @@ struct TestReport {
         }
 
         text.append("  <TestLists>\n    <TestList name=\"Results Not in a List\" id=\"\(TestReport.resultsNotInAList)\" />\n  </TestLists>\n")
-        var failures = 0
-        var skips = 0
-        for outcome in outcomes {
-            if TestRunner.verdict(outcome) != none {
-                failures += 1
-            }
-
-            if outcome.skipped != none {
-                skips += 1
-            }
-        }
-
-        text.append("  <ResultSummary outcome=\"\(failures == 0 ? "Completed" : "Failed")\">\n    <Counters")
+        let counts = TestCounts(outcomes)
+        text.append("  <ResultSummary outcome=\"\(counts.failed + counts.unfinished == 0 ? "Completed" : "Failed")\">\n    <Counters")
         let counters = [
-            ("total", outcomes.count), ("executed", outcomes.count - skips), ("passed", outcomes.count - failures - skips), ("failed", failures),
-            ("error", 0), ("timeout", 0), ("aborted", 0), ("inconclusive", 0), ("passedButRunAborted", 0), ("notRunnable", 0),
-            ("notExecuted", skips), ("disconnected", 0), ("warning", 0), ("completed", 0), ("inProgress", 0), ("pending", 0),
+            ("total", outcomes.count), ("executed", outcomes.count - counts.skipped), ("passed", counts.passed), ("failed", counts.failed),
+            ("error", 0), ("timeout", 0), ("aborted", counts.unfinished), ("inconclusive", 0), ("passedButRunAborted", 0), ("notRunnable", 0),
+            ("notExecuted", counts.skipped), ("disconnected", 0), ("warning", 0), ("completed", 0), ("inProgress", 0), ("pending", 0),
         ]
         for (name, count) in counters {
             text.append(" \(name)=\"\(count)\"")

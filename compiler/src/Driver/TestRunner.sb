@@ -51,10 +51,39 @@ struct TestOutcome {
     let stuck: Bool
     var saidFailed: Bool = false
     var skipped: String? = none
+
+    /// Why it did not end, where that is not its own doing: neither passed
+    /// nor failed (#1784).
+    var unfinished: String? = none
+
+    /// Whether its process said how it ended, before ending itself.
+    var saidEnd: Bool = false
     var attempts: Int = 1
     var attachments: String[] = []
 
     var timedOut: Bool => limit != none
+}
+
+/// How many of a run's tests ended in each way.
+struct TestCounts {
+    var passed: Int = 0
+    var failed: Int = 0
+    var skipped: Int = 0
+    var unfinished: Int = 0
+
+    init(_ outcomes: TestOutcome[]) {
+        for outcome in outcomes {
+            if outcome.skipped != none {
+                skipped += 1
+            } else if outcome.unfinished != none {
+                unfinished += 1
+            } else if TestRunner.verdict(outcome) != none {
+                failed += 1
+            } else {
+                passed += 1
+            }
+        }
+    }
 }
 
 /// How a harness's process ended, and what it wrote. TestRunner.Captured.
@@ -137,6 +166,12 @@ struct TestRunner {
     /// How much longer its process has to tell it.
     static let tellGrace: Int = 3_000_000_000
 
+    /// How long the tests running have to end once the run is stopped, and
+    /// how long a run is given to be, once a test's process has ended and
+    /// not said how: what ends a run and all it started ends the tests first.
+    static let stoppedGrace: Int = 2_000_000_000
+    static let settleGrace: Int = 1_000_000_000
+
     /// How long a process told to stop is given to be gone.
     static let stopGrace: Int = 10_000_000_000
 
@@ -164,8 +199,21 @@ struct TestRunner {
     static fn now() -> Int => Instant.now().durationSince(.origin).totalNanoseconds
 
     /// Runs the tests the arguments select; returns the exit code, as the
-    /// harness's runner would. TestRunner.Run.
+    /// harness's runner would. A signal to end stops the tests, and once it
+    /// is said how far the run came, ends the command. TestRunner.Run.
     static fn run(_ executable: String, _ harnessArguments: String[], _ settings: TestSettings) -> Int {
+        Interrupts.hold()
+        let code = TestRunner.runHeld(executable, harnessArguments, settings)
+        Interrupts.release()
+        if let signal = Interrupts.asked {
+            Console.flush()
+            Interrupts.stop(signal)
+        }
+
+        return code
+    }
+
+    static fn runHeld(_ executable: String, _ harnessArguments: String[], _ settings: TestSettings) -> Int {
         var output = StandardOutput()
         var errorOutput = StandardError()
         let showOutput = harnessArguments.contains("--show-output")
@@ -263,7 +311,9 @@ struct TestRunner {
         var ended: TestOutcome[] = []
         state.withLock { (run: inout RunState) in
             for outcome in run.outcomes {
-                ended.append(outcome!)
+                if let outcome {
+                    ended.append(outcome)
+                }
             }
         }
 
@@ -273,12 +323,10 @@ struct TestRunner {
             }
         }
 
-        var failures: TestOutcome[] = []
-        for outcome in ended {
-            if TestRunner.verdict(outcome) != none {
-                failures.append(outcome)
-            }
-        }
+        let stopped = Interrupts.asked
+        let notRun = chosen.count - ended.count
+        let failures = ended.filter { $0.unfinished == none && TestRunner.verdict($0) != none }
+        let unfinished = ended.filter { $0.unfinished != none }
 
         if progress != none {
             ProgressDisplay.end()
@@ -296,13 +344,15 @@ struct TestRunner {
             }
         }
 
-        let took = TestRunner.now() - started
-        var skipped = 0
-        for outcome in ended {
-            if outcome.skipped != none {
-                skipped += 1
+        if !unfinished.isEmpty && !settings.events {
+            output.write("\(newline)not finished:\(newline)")
+            for outcome in unfinished {
+                output.write("    \(outcome.test.name): \(outcome.unfinished!)\(newline)")
             }
         }
+
+        let took = TestRunner.now() - started
+        let counts = TestCounts(ended)
 
         if let log = settings.log {
             log.withLock { (kept: inout TestOutcome[]?) in
@@ -310,24 +360,47 @@ struct TestRunner {
             }
         }
 
-        for report in settings.reports {
-            report.write(ended, begun, took)
+        // One of a run that was stopped would say nothing of the rest of it.
+        if stopped == none {
+            for report in settings.reports {
+                report.write(ended, begun, took)
+            }
         }
 
-        let passed = chosen.count - failures.count - skipped
+        let code = failures.isEmpty && unfinished.isEmpty && notRun == 0 ? 0 : 1
         if settings.events {
-            TestEvents.print(TestEvents.end(passed, failures.count, skipped, filteredOut, took))
-            return failures.isEmpty ? 0 : 1
+            TestEvents.print(TestEvents.end(counts, filteredOut, took, notRun: notRun, stopped: stopped))
+            return code
         }
 
-        let skippedText = skipped == 0 ? "" : "\(skipped) skipped; "
+        if let signal = stopped {
+            output.write("\(newline)the run was stopped (\(TestRunner.nameOf(signal)))\(newline)")
+        }
+
+        let left = (counts.unfinished == 0 ? "" : "\(counts.unfinished) not finished; ") + (notRun == 0 ? "" : "\(notRun) not run; ")
+        let skippedText = (counts.skipped == 0 ? "" : "\(counts.skipped) skipped; ") + left
+        let result = stopped != none ? "STOPPED" : code == 0 ? "ok" : "FAILED"
         let finished = stable ? "" : "; finished in \(TestRunner.formatDuration(took))"
-        output.write("\(newline)test result: \(failures.isEmpty ? "ok" : "FAILED"). \(passed) passed; \(failures.count) failed; \(skippedText)\(filteredOut) filtered out\(finished)\(newline)")
+        output.write("\(newline)test result: \(result). \(counts.passed) passed; \(counts.failed) failed; \(skippedText)\(filteredOut) filtered out\(finished)\(newline)")
         if progress != none {
             output.write(TestProgress.slowest(ended))
         }
 
-        return failures.isEmpty ? 0 : 1
+        return code
+    }
+
+    /// A signal as a person knows it: on Windows, the console's event.
+    static fn nameOf(_ signal: Signal) -> String {
+        #if os(windows)
+        return match signal {
+            case .Interrupt => "Ctrl+C"
+            case .Quit      => "Ctrl+Break"
+            case .Hangup    => "the console was closed"
+            default         => "the system is shutting down"
+        }
+        #else
+        return "SIG\(signal.name)"
+        #endif
     }
 
     /// A test's end, said as the harness's runner says it.
@@ -368,7 +441,8 @@ struct TestRunner {
         let failed = TestRunner.verdict(outcome) != none
         let retried = outcome.attempts > 1 && !failed ? ", on try \(outcome.attempts)" : ""
         let took = stable ? "" : " (\(TestRunner.formatDuration(outcome.took)))"
-        output.write("test \(outcome.test.name) ... \(failed ? "FAILED" : "ok")\(took)\(retried)\(newline)")
+        let how = outcome.unfinished != none ? "not finished" : failed ? "FAILED" : "ok"
+        output.write("test \(outcome.test.name) ... \(how)\(took)\(retried)\(newline)")
         if !failed && showOutput && !outcome.output.isEmpty {
             output.write("\(TestRunner.indented(outcome.output))\(newline)")
         }
@@ -377,7 +451,7 @@ struct TestRunner {
     /// Runs batches while there are any: the first whose tests are not
     /// run at once with one running. TestRunner.Schedule.
     static fn work(_ state: Mutex<RunState>, _ executable: String, _ seed: String[], _ settings: TestSettings, _ showOutput: Bool) async {
-        while true {
+        while !Interrupts.isAsked {
             var next: (batch: TestEntry[], serial: String[])? = none
             var done = false
             state.withLock { (run: inout RunState) in
@@ -580,7 +654,7 @@ struct TestRunner {
     /// it may be. TestRunner.BatchRun.Run.
     static fn runBatch(_ batch: TestEntry[], _ executable: String, _ seed: String[], _ settings: TestSettings, _ state: Mutex<RunState>, _ showOutput: Bool) async {
         var left = batch
-        while !left.isEmpty {
+        while !left.isEmpty && !Interrupts.isAsked {
             let ended = await TestRunner.runSome(left, 1, executable, seed, settings)
             var rest: TestEntry[] = []
             for i in ended.count..<left.count {
@@ -591,7 +665,7 @@ struct TestRunner {
             for first in ended {
                 var outcome = first
                 var attempt = 2
-                while attempt <= first.test.retries + 1 && TestRunner.verdict(outcome) != none {
+                while attempt <= first.test.retries + 1 && outcome.unfinished == none && TestRunner.verdict(outcome) != none && !Interrupts.isAsked {
                     outcome = (await TestRunner.runSome([first.test], attempt, executable, seed, settings))[0]
                     outcome.attempts = attempt
                     attempt += 1
@@ -632,6 +706,7 @@ struct TestRunner {
         let stopped = Mutex<Int?>(none)
         let captured = await TestRunner.captureAsync(executable, arguments, settings.environment, input, heard, { child in
             var noticed = -1
+            var askedAt: Int? = none
             while true {
                 // How long to wait before looking again.
                 var wait = 200_000_000
@@ -650,6 +725,18 @@ struct TestRunner {
                 let ended = await Task.limited(nanoseconds: wait) { (try? await child.wait()) != none }
                 if ended == true {
                     return 0
+                }
+
+                // The run is stopped, and so was this process, unless it
+                // answers a signal in its own way.
+                if Interrupts.isAsked {
+                    let since = askedAt ?? TestRunner.now()
+                    askedAt = since
+                    if TestRunner.now() - since >= TestRunner.stoppedGrace {
+                        return await TestRunner.stop(child) ? 1 : 2
+                    }
+
+                    continue
                 }
 
                 var over: Int? = none
@@ -688,7 +775,55 @@ struct TestRunner {
             stoppedAt = at
         }
 
-        return TestRunner.read(tests, captured, stoppedAt, settings.timeout, TestRunner.now() - clock)
+        var outcomes = TestRunner.read(tests, captured, stoppedAt, settings.timeout, TestRunner.now() - clock)
+        outcomes[outcomes.count - 1] = await TestRunner.settled(outcomes[outcomes.count - 1])
+        return outcomes
+    }
+
+    /// The last test of a process that has ended: one that did not say how
+    /// it did did not finish, where the run is being stopped or its process
+    /// was ended from outside; otherwise it ended by itself, and failed.
+    ///
+    /// What stops a run stops the tests' processes too, and may do so first:
+    /// the console's event reaches them all, and what kills a tree of
+    /// processes on Windows ('taskkill /T /F') starts at its leaves. So this
+    /// waits a moment for the run's own end before it calls a test failed.
+    /// Not where the status is Git Bash's: its 'kill' ends the run too soon
+    /// for it to say anything after that.
+    static fn settled(_ ended: TestOutcome) async -> TestOutcome {
+        var outcome = ended
+        if !outcome.started || outcome.saidEnd || outcome.status == 0 && !Interrupts.isAsked || outcome.timedOut || TestRunner.isTestAssertion(outcome.errors) || outcome.errors.contains("fatal error: ") {
+            return outcome
+        }
+
+        let clock = TestRunner.now()
+        let isKilled = TestRunner.isKilled(outcome.status)
+        while (!isKilled || outcome.status == TestRunner.endedByConsole) && !Interrupts.isAsked && TestRunner.now() - clock < TestRunner.settleGrace {
+            _ = try? await MonotonicClock().sleep(for: .milliseconds(10))
+        }
+
+        if Interrupts.isAsked {
+            outcome.unfinished = "the run was stopped"
+        } else if isKilled {
+            outcome.unfinished = "its process was ended from outside (exit status \(outcome.status))"
+        }
+
+        return outcome
+    }
+
+    /// STATUS_CONTROL_C_EXIT, on Windows.
+    static let endedByConsole: Int = 0xC000013A
+
+    /// Whether an exit status says that a process was ended from outside. On
+    /// Windows, whatever ends one chooses its status: the console's events
+    /// have one of their own, and Git Bash's 'kill' and 'timeout' give 128
+    /// and the signal. Elsewhere a signal may be the test's own doing.
+    static fn isKilled(_ status: Int) -> Bool {
+        #if os(windows)
+        return status == TestRunner.endedByConsole || status == 128 + 1 || status == 128 + 2 || status == 128 + 15
+        #else
+        return false
+        #endif
     }
 
     /// What a process said of the tests it was started for, as far as it
@@ -736,6 +871,7 @@ struct TestRunner {
 
             var outcome = TestOutcome(test: tests[i], started: captured.started, status: isLast ? captured.status : 0, output: i < outputs.count ? outputs[i] : "", errors: errors, took: time, limit: limit, stuck: isLast && captured.stuck)
             outcome.saidFailed = ended == "failed"
+            outcome.saidEnd = ended != none
             // What ended its process after it said so is a failure.
             outcome.skipped = isLast && captured.status != 0 ? none : skipped
             outcome.attachments = attachments
@@ -993,6 +1129,10 @@ struct TestRunner {
             return none
         }
 
+        if let why = outcome.unfinished {
+            return why
+        }
+
         if let limit = outcome.limit {
             let how = outcome.stuck ? "could not be stopped" : "was stopped"
             return "the test did not finish within \(TestRunner.oneDecimal(limit, 1_000_000_000)) s, and \(how)"
@@ -1044,7 +1184,7 @@ struct TestRunner {
             report += "\n    " + why
         }
 
-        if !assertion && !outcome.timedOut {
+        if !assertion && !outcome.timedOut && outcome.unfinished == none {
             report += "\n    (exit status \(outcome.status))"
         }
 

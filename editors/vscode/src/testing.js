@@ -424,6 +424,12 @@ function report(run, test, happened) {
     message.location = location;
   }
 
+  // One whose run was stopped, or whose process was ended from outside.
+  if (happened.outcome === "unfinished") {
+    run.errored(test, message, duration);
+    return;
+  }
+
   run.failed(test, message, duration);
 }
 

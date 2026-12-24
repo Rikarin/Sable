@@ -68,7 +68,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT / "tools"))
+import git_environment  # noqa: E402
 import sable_executable  # noqa: E402
+
+git_environment.leave_repository()
 
 TESTS = "tests/compiler"
 # The directories of tests/compiler that test each layer of compiler/src.

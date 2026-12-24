@@ -19,9 +19,15 @@ Python's standard library and git only.
 """
 
 import argparse
+import pathlib
 import re
 import subprocess
 import sys
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
+import git_environment  # noqa: E402
+
+git_environment.leave_repository()
 
 REFERENCE = re.compile(r"\b(Fixes|Part of)\s+((?:#\d+(?:,\s*|\s+and\s+|\s*))+)", re.IGNORECASE)
 VERSION_COMMIT = re.compile(r"^Version \d+\.\d+\.\d+$")

@@ -63,6 +63,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.append(str(ROOT / "tools"))
+import git_environment  # noqa: E402
+
+git_environment.leave_repository()
+
 FULL_LABEL = "ci:full"
 
 # Each OS's shards in a full run: what ci.yml's matrices had.
@@ -73,8 +78,8 @@ CLANG20_CASE = "tests/compiler/codegen/vectorization-tests.sb"
 
 # What CI is run by: a change here runs everything.
 CI_INPUTS = (".github/", "tools/ci/select.py", "tools/compiler-tests.py", "tools/library-tests.py",
-             "tools/affected-tests.py", "tools/sable_executable.py", "tools/bootstrap/", "action.yml",
-             "tools/llvm/release.txt")
+             "tools/affected-tests.py", "tools/sable_executable.py", "tools/git_environment.py",
+             "tools/bootstrap/", "action.yml", "tools/llvm/release.txt")
 
 # The jobs that run only some of the library's tests, by the modules they run.
 WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "Sable.Concurrency",

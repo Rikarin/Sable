@@ -72,7 +72,10 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tools"))
+import git_environment  # noqa: E402
 import sable_executable  # noqa: E402
+
+git_environment.leave_repository()
 
 HISTORY = ROOT / "benchmarks" / "selfhost" / "history.tsv"
 HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\n"

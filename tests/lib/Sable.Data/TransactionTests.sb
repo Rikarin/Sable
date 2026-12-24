@@ -255,3 +255,108 @@ fn aTransactionLetGoOfOnALostConnectionBreaksIt() async throws {
     let error = await expectThrows(DataError.self) { _ = try await connection.execute("SELECT 1") }
     expect(error?.message == "the connection is broken")
 }
+
+@test
+fn aSavepointIsUndoneThoughRowsAreOpen() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT id", columns: ["id"], rows: [[.Int(1)], [.Int(2)]])
+    let connection = try await connect(driver)
+    try await connection.transaction { transaction in
+        var rows: RowStream? = none
+        expect(await expectThrows(Failure.self) {
+            try await transaction.withSavepoint {
+                _ = try await connection.execute("INSERT")
+                rows = try await connection.query("SELECT id")
+                _ = try await rows!.next()
+                throw Failure()
+            }
+        } != none)
+
+        expect(!connection.isReading && transaction.savepoints.isEmpty)
+        expect(await expectThrows(DataError.self) { _ = try await rows!.next() }?.kind == .Closed)
+        try await rows!.close()
+
+        // One that returns with rows open has not kept what it did either.
+        let left = await expectThrows(DataError.self) {
+            try await transaction.withSavepoint { rows = try await connection.query("SELECT id") }
+        }
+        expect(left?.kind == .Usage && transaction.savepoints.isEmpty)
+        _ = try await connection.execute("LOG")
+    }
+
+    expect(driver.log == [
+        "connect", "begin", "savepoint sp1", "INSERT", "SELECT id", "rollback to sp1", "release sp1", "savepoint sp2", "SELECT id",
+        "rollback to sp2", "release sp2", "LOG", "commit",
+    ])
+}
+
+// What a savepoint could not undo is not committed.
+@test
+fn aTransactionWhoseSavepointCouldNotBeUndoneOnlyRollsBack() async throws {
+    let driver = TestDriver()
+    driver.fail("ROLLBACK TO SAVEPOINT", DataError(.Other, "refused"))
+    let connection = try await connect(driver)
+    let error = await expectThrows(DataError.self) {
+        try await connection.transaction { transaction in
+            await expectThrows(Failure.self) {
+                try await transaction.withSavepoint {
+                    _ = try await connection.execute("INSERT")
+                    throw Failure()
+                }
+            }
+
+            _ = try await connection.execute("LOG")
+        }
+    }
+
+    expect(error?.kind == .Other)
+    expect(error?.message == "the transaction was rolled back, as the savepoint 'sp1' in it could not be: refused")
+    expect(connection.isOpen && !connection.inTransaction)
+    expect(driver.log == ["connect", "begin", "savepoint sp1", "INSERT", "LOG", "rollback"])
+}
+
+// Unless a savepoint around it undoes it after all.
+@test
+fn aSavepointAroundOneThatCouldNotBeUndoneUndoesIt() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    for released in [false, true] {
+        let transaction = try await connection.begin()
+        try await transaction.savepoint("outer")
+        try await transaction.savepoint("inner")
+        driver.fail("ROLLBACK TO SAVEPOINT", DataError(.Other, "refused"))
+        await expectThrows(Failure.self) { try await transaction.withSavepoint {
+            throw Failure()
+        } }
+
+        driver.succeed("ROLLBACK TO SAVEPOINT")
+        if released {
+            // What it did is the transaction's own now, below every mark.
+            try await transaction.release(savepoint: "outer")
+            try await transaction.savepoint("later")
+            try await transaction.rollback(toSavepoint: "later")
+            expect(await expectThrows(DataError.self) { try await transaction.commit() }?.kind == .Other)
+        } else {
+            try await transaction.rollback(toSavepoint: "inner")
+            try await transaction.commit()
+        }
+
+        expect(!transaction.isActive && driver.log.last == (released ? "rollback" : "commit"))
+    }
+}
+
+@test
+fn aConnectionLostAsASavepointIsUndoneIsBroken() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    await expectThrows(Failure.self) {
+        try await transaction.withSavepoint {
+            driver.breakConnections()
+            throw Failure()
+        }
+    }
+
+    expect(connection.isBroken)
+    expect(await expectThrows(DataError.self) { try await transaction.commit() }?.kind == .Connection)
+}

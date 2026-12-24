@@ -9,7 +9,9 @@ module Sable.Data
 /// Savepoints nest within it: `savepoint(_:)` marks one, which
 /// `rollback(toSavepoint:)` returns to and `release(savepoint:)` forgets,
 /// and `withSavepoint { }` undoes what its closure did if it throws, and
-/// keeps it if it returns. A savepoint's name is an identifier: letters,
+/// keeps it if it returns. Where the database will not undo it, the
+/// transaction can only be rolled back, or returned to a savepoint marked
+/// before: `commit()` rolls it back and throws. A savepoint's name is an identifier: letters,
 /// digits and `_`, not first a digit.
 ///
 /// A connection that runs a statement in an ambient transaction's scope
@@ -42,6 +44,9 @@ public final class DataTransaction {
     var counter: Int = 0
     var preparedId: String? = none
 
+    // What a savepoint's closure did that could not be undone, if anything.
+    var stuck: StuckUndo? = none
+
     init(_ connection: Connection, _ options: TransactionOptions, _ serial: Int) {
         self.connection = connection
         self.options = options
@@ -67,10 +72,16 @@ public final class DataTransaction {
     /// lost with its connection, or cancelled, may have been made all the
     /// same. While rows are being read, or in a task cancelled before, it
     /// throws without asking the database, and the transaction is still
-    /// open.
+    /// open. Where what a `withSavepoint` closure did could not be undone, it
+    /// rolls the transaction back instead, and throws.
     public fn commit() async throws {
         try open()
         try await connection.ready(enlisting: false)
+        if let stuck = stuck {
+            try await rollback()
+            throw DataError(.Other, "the transaction was rolled back, as the savepoint '\(stuck.name)' in it could not be: \(stuck.why)")
+        }
+
         let link = connection.link
         do {
             try await connection.call(cancellable: true) { try await link.commit() }
@@ -122,6 +133,7 @@ public final class DataTransaction {
         let link = connection.link
         try await connection.call(cancellable: true) { try await link.rollback(toSavepoint: name) }
         marks.removeLast(marks.count - i - 1)
+        undone(to: i)
     }
 
     /// Forgets the savepoint, and those marked after it, keeping what was
@@ -133,11 +145,18 @@ public final class DataTransaction {
         let link = connection.link
         try await connection.call(cancellable: true) { try await link.release(savepoint: name) }
         marks.removeLast(marks.count - i)
+        if let left = stuck {
+            // What was done after the savepoint is now after the one before.
+            stuck = left.below(i - 1)
+        }
     }
 
     /// What the closure makes, within a savepoint of its own: released as
     /// it returns, and returned to and released as it throws, so that what
-    /// it did is undone and the transaction goes on. A nested transaction.
+    /// it did is undone and the transaction goes on; rows it left open are
+    /// closed first. A nested transaction. Where it cannot be undone, the
+    /// closure's error is thrown all the same, and `commit()` then rolls the
+    /// transaction back and throws.
     ///
     /// ```sable
     /// let driver = TestDriver()
@@ -172,26 +191,45 @@ public final class DataTransaction {
         }
     }
 
-    // Back to the savepoint and past it, even in a task that is cancelled;
-    // if that throws, the transaction is left to be rolled back.
+    // Back to the savepoint and past it, even in a task that is cancelled,
+    // the rows still being read closed first; if that throws, the transaction
+    // can only be rolled back.
     fn undo(to name: String) async {
-        let link = connection.link
-        if !connection.isOpen || connection.isReading {
+        guard let i = marks.lastIndex(of: name) else {
             return
         }
 
-        do {
-            await connection.settle()
-            try await withTaskCancellationShield {
-                try await link.rollback(toSavepoint: name)
-                try await link.release(savepoint: name)
-            }
+        if connection.isReading {
+            connection.dropRows()
+        }
 
-            if let i = marks.lastIndex(of: name) {
-                marks.removeLast(marks.count - i)
-            }
+        await connection.settle()
+        let link = connection.link
+        do {
+            try connection.usable()
+            try await connection.call(cancellable: false) { try await link.rollback(toSavepoint: name) }
         } catch {
+            stuck = stuck?.below(i) ?? StuckUndo { mark: i, name: name, why: error.description() }
             return
+        }
+
+        undone(to: i)
+        do {
+            try await connection.call(cancellable: false) { try await link.release(savepoint: name) }
+            marks.removeLast(marks.count - i)
+        } catch {
+            // Undone, and marked still: nothing is kept that should not be.
+            marks.removeLast(marks.count - i - 1)
+        }
+    }
+
+    // Undone back to the savepoint at the place, and with it what could not
+    // be, where that came after it.
+    fn undone(to place: Int) {
+        if let left = stuck {
+            if place <= left.mark {
+                stuck = none
+            }
         }
     }
 
@@ -285,6 +323,20 @@ public final class DataTransaction {
         }
 
         throw DataError(.Usage, "there is no savepoint '\(name)' in the transaction")
+    }
+}
+
+// What was done after the savepoint at the place, which its rollback did not
+// undo: that savepoint's name, and what the rollback threw. Below every
+// savepoint once that is released: -1.
+struct StuckUndo {
+    let mark: Int
+    let name: String
+    let why: String
+
+    // As it is once what came after that place cannot be undone either.
+    fn below(_ place: Int) -> StuckUndo {
+        return place < mark ? StuckUndo { mark: place, name: name, why: why } : self
     }
 }
 

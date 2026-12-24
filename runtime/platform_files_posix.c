@@ -42,6 +42,10 @@ static int file_error_of(int code) {
             return FILE_ERROR_CROSSES;
         case ENOSYS:
         case ENOTSUP:
+#if EOPNOTSUPP != ENOTSUP
+        // One number on Linux, two on Apple's systems.
+        case EOPNOTSUPP:
+#endif
             return FILE_ERROR_UNSUPPORTED;
         default:
             return FILE_ERROR_OTHER;
@@ -298,6 +302,7 @@ static bool stream_restore(int which, int64_t saved, FileError *error) {
 #ifdef __wasi__
     (void)which, (void)saved;
     error->kind = FILE_ERROR_UNSUPPORTED;
+    error->code = ENOTSUP;
     return false;
 #else
     int made;
@@ -350,7 +355,7 @@ static void *file_map(PlatformFile file, int64_t offset, int64_t length, int mod
     (void)offset;
     (void)length;
     (void)mode;
-    error->kind = FILE_ERROR_OTHER;
+    error->kind = FILE_ERROR_UNSUPPORTED;
     error->code = ENOTSUP;
     return NULL;
 }

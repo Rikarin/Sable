@@ -1,6 +1,7 @@
 module Sable.Data
 
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.Serialize
 import Sable.Time
 import Sable.Transactions
@@ -38,6 +39,10 @@ import Sable.Transactions
 /// `transaction`, or end by SQL what was begun by it. A connection lent
 /// again within the same ambient transaction is not reset.
 ///
+/// Where metrics are collected, its pool is observed by OpenTelemetry's
+/// conventions: `db.client.connection.count`, idle and used, `.limit` and
+/// `.pending_requests`.
+///
 /// ```sable
 /// let driver = TestDriver()
 /// let source = DataSource(driver: driver, connectionString: ConnectionString())
@@ -68,6 +73,10 @@ public final class DataSource {
     public let options: PoolOptions
 
     let pool: AsyncPool<Connection>
+
+    // Whether its pool's metrics are collected: from its first connection
+    // lent while something collects them.
+    let observed: Atomic<Bool> = Atomic(false)
 
     // The connections lent in an ambient transaction's scope that came back
     // enlisted in it, by its id: lent again in it, until it ends.
@@ -113,7 +122,14 @@ public final class DataSource {
     /// assert(source.idleCount == 1)
     /// ```
     public fn open() async throws -> AsyncLease<Connection> {
+        observe()
         return try await pool.rent()
+    }
+
+    fn observe() {
+        if Metrics.isCollecting && !observed.exchange(true) {
+            DataTelemetry.observe(self)
+        }
     }
 
     /// What the closure makes of a connection lent for it, which comes back
@@ -129,6 +145,7 @@ public final class DataSource {
             _ = keptFor(0)
         }
 
+        observe()
         let enlisted = self.enlisted
         return try await pool.with { (connection: inout Connection) in
             do {

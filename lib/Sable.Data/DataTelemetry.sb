@@ -1,0 +1,352 @@
+module Sable.Data
+
+import Sable.Concurrency
+import Sable.Diagnostics
+
+// What Sable.Data records where something listens (Instrumentation), by
+// OpenTelemetry's database client conventions, on the tracer and meter
+// "Sable.Data": a client span and db.client.operation.duration for each
+// statement and batch (DataOperation), and of each data source's pool
+// db.client.connection.count, .limit and .pending_requests. Made the first
+// time it is needed, so that a program that never records has no meter of
+// it.
+@immutable
+final class DataTelemetry {
+    static let made: OnceCell<DataTelemetry> = OnceCell()
+
+    let tracer: Tracer
+    let duration: Histogram<F64>
+
+    // The pools observed, for as long as they are there: apart from the
+    // rest, as they may be asked for while it is being made.
+    static let pools: Mutex<ObservedPool[]> = Mutex([])
+
+    init() {
+        tracer = Tracer("Sable.Data")
+        let meter = Meter("Sable.Data")
+        duration = meter.histogram(
+            "db.client.operation.duration", unit: "s", description: "Duration of database client operations.",
+            buckets: .Explicit(boundaries: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0])
+        )
+        meter.observableUpDownCounter(
+            "db.client.connection.count", unit: "{connection}",
+            description: "The number of connections that are currently in state described by the state attribute."
+        ) {
+            return DataTelemetry.observe { pool, name in
+                let (idle, count) = (pool.idleCount, pool.count)
+                return [
+                    Measurement(idle, [name, KeyValue("db.client.connection.state", "idle")]),
+                    Measurement(count > idle ? count - idle : 0, [name, KeyValue("db.client.connection.state", "used")]),
+                ]
+            }
+        }
+
+        meter.observableUpDownCounter(
+            "db.client.connection.limit", unit: "{connection}", description: "The maximum number of open connections allowed."
+        ) {
+            return DataTelemetry.observe { pool, name in [Measurement(pool.maximumCount, [name])] }
+        }
+
+        meter.observableUpDownCounter(
+            "db.client.connection.pending_requests", unit: "{request}", description: "The number of current pending requests for an open connection."
+        ) {
+            return DataTelemetry.observe { pool, name in [Measurement(pool.waitingCount, [name])] }
+        }
+    }
+
+    static fn shared() -> DataTelemetry {
+        return DataTelemetry.made.getOrInit { DataTelemetry() }
+    }
+
+    // The measurements of every pool there is.
+    static fn observe(_ measure: (AsyncPool<Connection>, KeyValue) -> Measurement<Int>[]) -> Measurement<Int>[] {
+        let live = DataTelemetry.pools.withLock { (pools: inout ObservedPool[]) in
+            pools = pools.filter { $0.pool != none }
+            return pools
+        }
+
+        var all: Measurement<Int>[] = []
+        for entry in live {
+            if let pool = entry.pool {
+                all.append(contentsOf: measure(pool, KeyValue("db.client.connection.pool.name", entry.name)))
+            }
+        }
+
+        return all
+    }
+
+    // The data source's pool observed from now on, by where its database is
+    // and which it is: "db.example.com:5432/orders".
+    static fn observe(_ source: DataSource) {
+        let system = DataTelemetry.system(source.driver.name)
+        let target = DataTarget(system, source.connectionString)
+        var name = target.address ?? system
+        if let port = target.port {
+            name += ":\(port)"
+        }
+
+        if let database = target.namespace {
+            name += "/" + database
+        }
+
+        let entry = ObservedPool(pool: source.pool, name: name)
+        DataTelemetry.pools.withLock { $0.append(entry) }
+        _ = DataTelemetry.shared()
+    }
+
+    // What the conventions call the driver's database (db.system.name): what
+    // the driver calls itself, but for the names they spell otherwise.
+    static fn system(_ driver: String) -> String {
+        let name = driver.lowercased()
+        return match name {
+            case "postgres", "npgsql" => "postgresql"
+            case "sqlserver", "mssql" => "microsoft.sql_server"
+            default                   => name
+        }
+    }
+
+    // What every measurement and span of the connection's has.
+    static fn attributes(_ connection: Connection) -> KeyValue[] {
+        if let known = connection.described {
+            return known
+        }
+
+        let system = DataTelemetry.system(connection.driverName)
+        var all = [KeyValue("db.system.name", system)]
+        if let settings = connection.settings {
+            let target = DataTarget(system, settings)
+            if let name = target.namespace {
+                all.append(KeyValue("db.namespace", name))
+            }
+
+            if let address = target.address {
+                all.append(KeyValue("server.address", address))
+                if let port = target.port {
+                    all.append(KeyValue("server.port", port))
+                }
+            }
+        }
+
+        connection.described = all
+        return all
+    }
+}
+
+struct ObservedPool {
+    weak var pool: AsyncPool<Connection>?
+    let name: String
+}
+
+// Where a connection string says the database is, and which.
+struct DataTarget {
+    var address: String? = none
+    var port: Int? = none
+    var namespace: String?
+
+    init(_ system: String, _ settings: ConnectionString) {
+        namespace = settings.first(of: ["Database", "Initial Catalog", "DbName"])
+        // SQLite's data source is a file, not a server.
+        if system == "sqlite" {
+            return
+        }
+
+        guard var server = settings.first(of: ["Host", "Server", "Data Source", "DataSource", "Address", "Addr", "Network Address"]), !server.isEmpty else {
+            return
+        }
+
+        if server.lowercased().hasPrefix("tcp:") {
+            server = server.slice(from: 4, to: server.count)
+        }
+
+        if let given = settings["Port"] {
+            port = try? Int.parse(given)
+        }
+
+        // SQL Server's "host\instance,1433", and Npgsql's "host:5433"; an
+        // IPv6 address and a list of hosts are left as they are.
+        for separator in [',', ':'] {
+            let parts = server.split(separator: separator)
+            if parts.count == 2, let number = try? Int.parse(parts[1].trimmed()) {
+                server = parts[0]
+                port = number
+            }
+        }
+
+        let instance = server.split(separator: '\\')
+        if instance.count == 2 {
+            server = instance[0]
+            namespace = namespace == none ? instance[1] : instance[1] + "|" + namespace!
+        }
+
+        address = server
+    }
+}
+
+// A statement or a batch being run, recorded: its client span, and how long
+// it takes, until its rows are read to their end or closed, or are let go
+// of. One task at a time has it, as its connection.
+final class DataOperation {
+    let span: Span
+    let started: Int
+    var measured: KeyValue[]
+    var ended: Bool = false
+
+    // How many rows were read, where it gives rows.
+    var rows: Int = 0
+
+    convenience init(_ connection: Connection, _ sql: String) {
+        self.init(connection, QuerySummary.of(sql), sql, none)
+    }
+
+    // A batch of two statements or more, or of none; a batch of one is that
+    // statement.
+    convenience init(_ connection: Connection, batch statements: Statement[]) {
+        if statements.count == 1 {
+            self.init(connection, QuerySummary.of(statements[0].sql), statements[0].sql, none)
+            return
+        }
+
+        var same = statements.isEmpty ? none : QuerySummary.of(statements[0].sql)
+        var text = ""
+        for (i, statement) in statements.enumerated() {
+            if same != none && i > 0 && statement.sql != statements[0].sql && QuerySummary.of(statement.sql) != same {
+                same = none
+            }
+
+            if Instrumentation.recordsQueryText {
+                text += i == 0 ? statement.sql : "; " + statement.sql
+            }
+        }
+
+        self.init(connection, same == none ? "BATCH" : "BATCH " + same!, text, statements.count)
+    }
+
+    init(_ connection: Connection, _ summary: String?, _ text: String, _ batch: Int?) {
+        let telemetry = DataTelemetry.shared()
+        let base = DataTelemetry.attributes(connection)
+        var all = base
+        if let summary = summary {
+            all.append(KeyValue("db.query.summary", summary))
+        }
+
+        measured = all
+        var name = summary ?? ""
+        if name.isEmpty {
+            // Its target by the conventions: the database, or its server.
+            name = DataOperation.target(base)
+        }
+
+        span = telemetry.tracer.startSpan(name, kind: .Client, attributes: DataOperation.described(all, text, batch))
+        started = Runtime.monotonicNanoseconds()
+    }
+
+    deinit {
+        end()
+    }
+
+    static fn target(_ base: KeyValue[]) -> String {
+        for key in ["db.namespace", "server.address", "db.system.name"] {
+            for attribute in base {
+                if attribute.key == key {
+                    return attribute.value.description()
+                }
+            }
+        }
+
+        return "SQL"
+    }
+
+    // What a span has that a measurement has not.
+    static fn described(_ measured: KeyValue[], _ text: String, _ batch: Int?) -> KeyValue[] {
+        var all = measured
+        if let count = batch {
+            all.append(KeyValue("db.operation.batch.size", count))
+        }
+
+        if Instrumentation.recordsQueryText && !text.isEmpty {
+            all.append(KeyValue("db.query.text", text))
+        }
+
+        return all
+    }
+
+    // The body, whose spans are the operation's: what a driver's sockets do.
+    fn within<R>(_ body: async () throws -> R) async throws -> R {
+        if !span.context.isValid {
+            return try await body()
+        }
+
+        return try await Tracing.withContext(span.context, body)
+    }
+
+    // The operation done by the body, and ended with it.
+    fn whole<R>(_ body: async () throws -> R) async throws -> R {
+        let result = try await begun(body)
+        end()
+        return result
+    }
+
+    // The operation begun by the body, and ended only if it throws.
+    fn begun<R>(_ body: async () throws -> R) async throws -> R {
+        do {
+            return try await within(body)
+        } catch {
+            fail(error)
+            throw error
+        }
+    }
+
+    fn end() {
+        if ended {
+            return
+        }
+
+        ended = true
+        if rows > 0 {
+            span.setAttribute(KeyValue("db.response.returned_rows", rows))
+        }
+
+        span.end()
+        if Metrics.isCollecting {
+            DataTelemetry.shared().duration.record(F64(Runtime.monotonicNanoseconds() - started) / 1e9, measured)
+        }
+    }
+
+    fn fail(_ error: any Error) {
+        if ended {
+            return
+        }
+
+        var failure: KeyValue[] = []
+        var message = "\(error)"
+        if let given = error as? DataError {
+            message = given.description()
+            if let state = given.sqlState {
+                failure = [KeyValue("db.response.status_code", state.code), KeyValue("error.type", state.code)]
+            } else {
+                failure = [KeyValue("error.type", DataOperation.type(given.kind))]
+            }
+        } else {
+            failure = [KeyValue("error.type", error is CancellationError ? "cancelled" : "_OTHER")]
+        }
+
+        span.setAttributes(failure)
+        span.setStatus(.Error(message))
+        measured.append(contentsOf: failure)
+        end()
+    }
+
+    static fn type(_ kind: DataErrorKind) -> String {
+        return match kind {
+            case .Connection => "connection_error"
+            case .Data       => "data_error"
+            case .Constraint => "constraint_violation"
+            case .Conflict   => "conflict"
+            case .Syntax     => "syntax_error"
+            case .Cancelled  => "cancelled"
+            case .Closed     => "closed"
+            case .Usage      => "usage_error"
+            case .Other      => "_OTHER"
+        }
+    }
+}

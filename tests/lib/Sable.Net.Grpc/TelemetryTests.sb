@@ -1,0 +1,228 @@
+module TelemetryTests
+
+// What a channel's calls record where something listens (Instrumentation),
+// by OpenTelemetry's gRPC conventions: a client span named for the method,
+// its context and the baggage sent in the call's metadata, and
+// rpc.client.call.duration. The calls are answered by a FakeHttpHandler,
+// each test's at a host of its own, since another test's calls may be
+// listened to as well. The server's side is tested with Sable.Web.Grpc's.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Testing
+
+alias Health = GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>
+
+let method: String = "/grpc.health.v1.Health/Check"
+
+fn fields(_ status: Int?) -> HttpHeaders {
+    var headers = HttpHeaders([HttpField("content-type", "application/grpc")])
+    if let code = status {
+        headers.add("grpc-status", "\(code)")
+        headers.add("grpc-message", "said so")
+    }
+
+    return headers
+}
+
+// Has the fake answer the next call with so many messages, and the status in
+// its trailers.
+fn answer(_ fake: FakeHttpHandler, messages: Int = 1, status: Int = 0) {
+    fake.respond({ _ in
+        var bytes: U8[] = []
+        for _ in 0..<messages {
+            bytes.append(contentsOf: GrpcFrame.encode(GrpcHealthCheckResponse(status: .Serving).serializedBytes()))
+        }
+
+        let body = HttpBody(bytes: bytes)
+        body.trailers = fields(status)
+        return HttpResponse(.ok, headers: fields(none), body: body)
+    })
+}
+
+fn channel(_ host: String, _ fake: FakeHttpHandler, _ options: GrpcChannelOptions = GrpcChannelOptions()) -> GrpcChannel {
+    return try! GrpcChannel("http://\(host):5001", over: fake, options: options)
+}
+
+// The spans of the calls the body makes to the host, and their durations'
+// points.
+fn recorded(_ host: String, _ body: async () throws -> ()) async throws -> (SpanRecord[], MetricPoint[]) {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let reader = MetricReader()
+    defer {
+        reader.shutdown()
+        listening.cancel()
+    }
+
+    try await body()
+    var points: MetricPoint[] = []
+    for data in reader.collect() {
+        if data.name == "rpc.client.call.duration" {
+            points.append(contentsOf: data.points.filter { point in
+                point.attributes.contains { $0.key == "server.address" && $0.value == .Text(host) }
+            })
+        }
+    }
+
+    return (exporter.spans.filter { $0.tracer == "Sable.Net.Grpc" && $0.attribute("server.address") == .Text(host) }, points)
+}
+
+@test
+fn aCallIsASpanItsMetadataCarries() async throws {
+    let fake = FakeHttpHandler()
+    answer(fake)
+    let (spans, points) = try await recorded("carried.telemetry") {
+        try await Baggage().setting("tenant", "acme").withValue { () throws in
+            _ = try await Health.unary(channel("carried.telemetry", fake), method, GrpcHealthCheckRequest())
+        }
+    }
+
+    require(spans.count == 1 && points.count == 1)
+    let span = spans[0]
+    expect(span.name == "grpc.health.v1.Health/Check" && span.kind == .Client && span.status == .Unset)
+    let common = [
+        KeyValue("rpc.system.name", "grpc"), KeyValue("rpc.method", "grpc.health.v1.Health/Check"), KeyValue("server.address", "carried.telemetry"),
+        KeyValue("server.port", 5001), KeyValue("rpc.status_code", "OK"),
+    ]
+    for each in common {
+        expect(span.attribute(each.key) == each.value, each.key)
+        expect(points[0].attributes.contains { $0.key == each.key && $0.value == each.value }, each.key)
+    }
+
+    expect(span.attributes.count == common.count && points[0].attributes.count == common.count)
+    let sent = fake.requests[0].headers
+    expect(sent["traceparent"] == span.context.traceparent && sent["baggage"] == "tenant=acme")
+}
+
+@test
+fn aCallThatFailsIsAnError() async throws {
+    let fake = FakeHttpHandler()
+    answer(fake, messages: 0, status: 5)
+    fake.fail(with: .Io(.ConnectionRefused(address: "127.0.0.1:1")))
+    let (spans, points) = try await recorded("failing.telemetry") {
+        let channel = channel("failing.telemetry", fake)
+        for _ in 0..<2 {
+            _ = try? await Health.unary(channel, method, GrpcHealthCheckRequest())
+        }
+    }
+
+    require(spans.count == 2)
+    expect(spans[0].attribute("rpc.status_code") == .Text("NOT_FOUND") && spans[0].attribute("error.type") == .Text("NOT_FOUND"))
+    expect(spans[0].status == .Error("said so"))
+    expect(spans[1].attribute("error.type") == .Text("UNAVAILABLE"))
+    expect(points.count == 2)
+}
+
+@test
+fn aCallTriedAgainIsOneSpan() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: fields(14))
+    fake.respond(.serviceUnavailable, text: "down")
+    answer(fake)
+    var options = GrpcChannelOptions()
+    options.serviceConfig = try .parse("""
+        {"methodConfig": [{"name": [{}], "retryPolicy": {"maxAttempts": 3, "initialBackoff": "0.001s", "maxBackoff": "0.002s",
+          "backoffMultiplier": 2, "retryableStatusCodes": ["UNAVAILABLE"]}}]}
+        """)
+    let (spans, points) = try await recorded("retried.telemetry") {
+        _ = try await Health.unary(channel("retried.telemetry", fake, options), method, GrpcHealthCheckRequest())
+    }
+    require(spans.count == 1)
+    expect(spans[0].attribute("rpc.status_code") == .Text("OK") && points.count == 1)
+    expect(fake.requests.map { $0.headers["traceparent"] } == String?[](repeating: spans[0].context.traceparent, count: 3))
+}
+
+@test
+fn aStreamIsRecordedUntilItsStatus() async throws {
+    let fake = FakeHttpHandler()
+    answer(fake, messages: 3)
+    answer(fake, messages: 3)
+    answer(fake, messages: 3)
+    let (spans, _) = try await recorded("streamed.telemetry") {
+        let channel = channel("streamed.telemetry", fake)
+        let read = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())
+        for try await _ in read.responses { }
+        let cancelled = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())
+        _ = try await cancelled.receive()
+        cancelled.cancel()
+        // Let go of before its end.
+        do {
+            let dropped = try await Health.serverStreaming(channel, method, GrpcHealthCheckRequest())
+            _ = try await dropped.receive()
+        }
+    }
+
+    expect(spans.map { $0.attribute("rpc.status_code") } == [.Text("OK"), .Text("CANCELLED"), .Text("CANCELLED")])
+}
+
+// With metrics collected and nothing listening for spans, or the other way
+// round, a call is measured, or is a span, all the same.
+@test
+fn eitherOfTheTwoIsRecordedAlone() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, headers: fields(5))
+    fake.respond(.ok, headers: fields(5))
+    let channel = channel("alone.telemetry", fake)
+    let reader = MetricReader()
+    // A path with no slash before it is a method's all the same.
+    _ = try? await Health.unary(channel, "grpc.health.v1.Health/Check", GrpcHealthCheckRequest())
+    let measured = reader.collect().first { $0.name == "rpc.client.call.duration" }
+    reader.shutdown()
+    expect(measured!.points.contains { point in
+        point.attributes.contains { $0.key == "server.address" && $0.value == .Text("alone.telemetry") }
+            && point.attributes.contains { $0.key == "rpc.method" && $0.value == .Text("grpc.health.v1.Health/Check") }
+    })
+
+    expect(fake.requests[0].headers["traceparent"] == none)
+
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    _ = try? await Health.unary(channel, method, GrpcHealthCheckRequest())
+    listening.cancel()
+    expect(exporter.spans.contains { $0.attribute("server.address") == .Text("alone.telemetry") })
+}
+
+struct Refusing: GrpcClientInterceptor {
+    fn intercept(_ method: String, _ metadata: inout HttpHeaders) async throws(GrpcStatus) {
+        throw GrpcStatus(.unauthenticated, "no token")
+    }
+}
+
+@test
+fn aCallAnInterceptorRefusesIsRecorded() async throws {
+    var options = GrpcChannelOptions()
+    options.interceptors = [Refusing()]
+    let (spans, _) = try await recorded("refused.telemetry") {
+        _ = try? await Health.start(channel("refused.telemetry", FakeHttpHandler(), options), method)
+    }
+    require(spans.count == 1)
+    expect(spans[0].attribute("error.type") == .Text("UNAUTHENTICATED"))
+}
+
+// Tells whether what sends a request is suppressed, as a socket it opened
+// would ask.
+@immutable
+final class Asking: HttpHandler {
+    let suppressed: Mutex<Bool[]> = Mutex([])
+
+    async fn send(_ request: HttpRequest) throws(HttpError) -> HttpResponse {
+        suppressed.withLock { $0.append(Instrumentation.isSuppressed) }
+        return HttpResponse(.ok, headers: fields(5))
+    }
+}
+
+@test
+fn aCallThatIsSuppressedIsNotRecorded() async throws {
+    let asking = Asking()
+    let (spans, points) = try await recorded("suppressed.telemetry") {
+        let channel = try GrpcChannel("http://suppressed.telemetry", over: asking)
+        await Instrumentation.suppressed { _ = try? await Health.unary(channel, method, GrpcHealthCheckRequest()) }
+        expect(asking.suppressed.withLock { $0 } == [true])
+    }
+
+    expect(spans.isEmpty && points.isEmpty)
+}

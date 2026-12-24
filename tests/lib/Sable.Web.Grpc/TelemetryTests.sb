@@ -1,0 +1,185 @@
+module TelemetryTests
+
+// What a service records of the calls it answers where something listens
+// (Instrumentation), by OpenTelemetry's gRPC conventions: a server span in
+// the trace of the client's, whose method runs with the span and the
+// client's baggage current, and rpc.server.call.duration. Each test's
+// methods are of a service of its own, since another test's calls may be
+// listened to as well.
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Net
+import Sable.Net.Grpc
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+import Sable.Web
+import Sable.Web.Grpc
+import Sable.Web.Server
+
+alias Call = GrpcCall<GrpcHealthCheckRequest, GrpcHealthCheckResponse>
+
+struct Methods: GrpcService {
+    let methods: GrpcMethod[]
+
+    fn grpcMethods() -> GrpcMethod[] {
+        return methods
+    }
+}
+
+// The methods served on loopback while the body has a channel to them, and
+// the spans and durations recorded meanwhile.
+fn serving(
+    _ methods: GrpcMethod[], _ options: GrpcServiceOptions = GrpcServiceOptions(), _ body: async (GrpcChannel) throws -> ()
+) async throws -> (SpanRecord[], MetricData[]) {
+    let app = WebApplication()
+    app.mapGrpcService(Methods(methods: methods), options: options)
+    var serverOptions = HttpServerOptions()
+    serverOptions.endpoints = [.loopback(port: 0)]
+    let server = HttpServer(options: serverOptions, app: ClosureHandler({ request in await app.handle(request) }), clock: MonotonicClock())
+    try await server.start(cancellation: .never)
+    let source = CancellationTokenSource()
+    let token = source.token
+    let task = Task.spawn { try! await server.run(cancellation: token) }
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let reader = MetricReader()
+    var channelOptions = GrpcChannelOptions()
+    channelOptions.connection.useEnvironmentProxy = false
+    let channel = try GrpcChannel("http://127.0.0.1:\(server.ports[0])", options: channelOptions)
+    try await body(channel)
+    channel.close()
+    source.cancel()
+    await task.value
+    let data = reader.collect()
+    reader.shutdown()
+    listening.cancel()
+    return (exporter.spans, data)
+}
+
+fn named(_ spans: SpanRecord[], _ tracer: String, _ name: String) -> SpanRecord[] {
+    return spans.filter { $0.tracer == tracer && $0.name == name }
+}
+
+@test
+fn aCallIsOneTraceFromTheClientIntoItsMethod() async throws {
+    let inner = Tracer("inner")
+    let tenants: Mutex<String?[]> = Mutex([])
+    let unary = GrpcMethod.unary("/traced.One/Unary", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws in
+        tenants.withLock { $0.append(Baggage.current["tenant"]) }
+        inner.withSpan("within") { _ in }
+        return GrpcHealthCheckResponse(status: .Serving)
+    })
+
+    let (spans, data) = try await serving([unary]) { channel in
+        try await Baggage().setting("tenant", "acme").withValue { () throws in
+            _ = try await Call.unary(channel, "/traced.One/Unary", GrpcHealthCheckRequest())
+        }
+    }
+
+    let client = named(spans, "Sable.Net.Grpc", "traced.One/Unary")
+    let server = named(spans, "Sable.Web.Grpc", "traced.One/Unary")
+    let http = named(spans, "Sable.Web.Server", "POST /traced.One/Unary")
+    let within = named(spans, "inner", "within")
+    require(client.count == 1 && server.count == 1 && http.count == 1 && within.count == 1)
+    // The client's, HTTP's on the server, the call's, and what it does.
+    expect(http[0].parentSpanId == client[0].context.spanId)
+    expect(server[0].parentSpanId == http[0].context.spanId)
+    expect(within[0].parentSpanId == server[0].context.spanId)
+    expect(within[0].context.traceId == client[0].context.traceId)
+    expect(tenants.withLock { $0 } == ["acme"])
+    let span = server[0]
+    expect(span.kind == .Server && span.status == .Unset)
+    expect(span.attribute("rpc.system.name") == .Text("grpc") && span.attribute("rpc.method") == .Text("traced.One/Unary"))
+    expect(span.attribute("rpc.status_code") == .Text("OK") && span.attribute("error.type") == none)
+    expect(span.attribute("server.address") == .Text("127.0.0.1") && span.attribute("network.peer.address") == .Text("127.0.0.1"))
+    let durations = data.filter { $0.name == "rpc.server.call.duration" }
+    require(durations.count == 1)
+    expect(durations[0].point([KeyValue("rpc.system.name", "grpc"), KeyValue("rpc.method", "traced.One/Unary"), KeyValue("rpc.status_code", "OK")]) != none)
+}
+
+@test
+fn aStreamIsRecordedByTheTimeItsClientHasTheStatus() async throws {
+    let stream = GrpcMethod.serverStreaming(
+        "/traced.Two/Stream",
+        { (request: GrpcHealthCheckRequest, responses: GrpcResponseWriter<GrpcHealthCheckResponse>, context: GrpcContext) throws in
+            for _ in 0..<3 {
+                try await responses.send(GrpcHealthCheckResponse(status: .Serving))
+            }
+
+            throw GrpcStatus(.dataLoss, "gone")
+        })
+
+    let (spans, data) = try await serving([stream]) { channel in
+        let call = try await Call.serverStreaming(channel, "/traced.Two/Stream", GrpcHealthCheckRequest())
+        for _ in 0..<3 {
+            _ = try await call.receive()
+        }
+
+        _ = try? await call.receive()
+    }
+
+    let server = named(spans, "Sable.Web.Grpc", "traced.Two/Stream")
+    require(server.count == 1)
+    expect(server[0].attribute("rpc.status_code") == .Text("DATA_LOSS") && server[0].attribute("error.type") == .Text("DATA_LOSS"))
+    expect(server[0].status == .Error("gone"))
+    let point = data.first { $0.name == "rpc.server.call.duration" }?.point([
+        KeyValue("rpc.system.name", "grpc"), KeyValue("rpc.method", "traced.Two/Stream"), KeyValue("rpc.status_code", "DATA_LOSS"),
+        KeyValue("error.type", "DATA_LOSS"),
+    ])
+    expect(point != none)
+}
+
+// The client is to blame for some statuses, which are no errors of the
+// server's (OpenTelemetry's gRPC conventions), and for the client all but
+// OK are.
+@test(arguments: [
+    (GrpcStatusCode.cancelled, false), (GrpcStatusCode.unknown, true), (GrpcStatusCode.invalidArgument, false), (GrpcStatusCode.deadlineExceeded, true),
+    (GrpcStatusCode.notFound, false), (GrpcStatusCode.alreadyExists, false), (GrpcStatusCode.permissionDenied, false),
+    (GrpcStatusCode.resourceExhausted, false), (GrpcStatusCode.failedPrecondition, false), (GrpcStatusCode.aborted, false),
+    (GrpcStatusCode.outOfRange, false), (GrpcStatusCode.unimplemented, true), (GrpcStatusCode.internalError, true), (GrpcStatusCode.unavailable, true),
+    (GrpcStatusCode.dataLoss, true), (GrpcStatusCode.unauthenticated, false),
+])
+fn aStatusIsAnErrorOfTheServersOrNot(_ code: GrpcStatusCode, _ isError: Bool) async throws {
+    let path = "traced.Three/Code\(code.rawValue)"
+    let fail = GrpcMethod.unary("/" + path, { (request: GrpcHealthCheckRequest, context: GrpcContext) throws -> GrpcHealthCheckResponse in
+        throw GrpcStatus(code, "so")
+    })
+
+    let app = WebApplication()
+    app.mapGrpcService(Methods(methods: [fail]))
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    // With no HTTP server's span: the parent is what the metadata carries.
+    let remote = SpanContext.parse(traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")!
+    var headers = HttpHeaders([HttpField("content-type", "application/grpc"), HttpField("traceparent", remote.traceparent)])
+    headers.add("te", "trailers")
+    let body = HttpBody(bytes: GrpcFrame.encode(GrpcHealthCheckRequest().serializedBytes()))
+    let response = await app.handle(HttpServerRequest(.post, "/" + path, headers: headers, body: body))
+    listening.cancel()
+    expect(response.headers["grpc-status"] == "\(code.rawValue)")
+    let spans = named(exporter.spans, "Sable.Web.Grpc", path)
+    require(spans.count == 1)
+    expect(spans[0].parentSpanId == remote.spanId && spans[0].context.traceId == remote.traceId)
+    expect(spans[0].attribute("rpc.status_code") == .Text(code.name))
+    expect(spans[0].status == (isError ? .Error("so") : .Unset) && (spans[0].attribute("error.type") != none) == isError)
+}
+
+@test
+fn anEncodingNotSupportedIsRecorded() async throws {
+    let unary = GrpcMethod.unary("/traced.Four/Unary", { (request: GrpcHealthCheckRequest, context: GrpcContext) throws in
+        return GrpcHealthCheckResponse(status: .Serving)
+    })
+
+    let app = WebApplication()
+    app.mapGrpcService(Methods(methods: [unary]))
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let headers = HttpHeaders([HttpField("content-type", "application/grpc"), HttpField("grpc-encoding", "snappy"), HttpField("baggage", "tenant=acme")])
+    _ = await app.handle(HttpServerRequest(.post, "/traced.Four/Unary", headers: headers))
+    listening.cancel()
+    let spans = named(exporter.spans, "Sable.Web.Grpc", "traced.Four/Unary")
+    require(spans.count == 1)
+    expect(spans[0].attribute("error.type") == .Text("UNIMPLEMENTED") && spans[0].parentSpanId == none)
+}

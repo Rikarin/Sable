@@ -213,3 +213,47 @@ fn theServersSpanSaysWhatTheRequestSaid(_ sent: String, _ mark: String, _ name: 
     expect(attribute(server[0], "server.port") == (port < 0 ? none : .Integer(port)))
     expect(attribute(server[0], "user_agent.original") == none)
 }
+
+// What is current where the handler runs, told in the response.
+fn telling() async -> Running {
+    return await start { request in text(Tracing.currentContext?.traceparent ?? "none", .ok) }
+}
+
+fn answered(_ running: Running, _ header: String) async -> String {
+    let raw = await RawClient.connect(running.port)
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\(header)\r\n")
+    let response = await raw.response()
+    raw.close()
+    return response?.1 ?? "no response"
+}
+
+let caller = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+@test
+fn aHandlerIsOfTheCallersTraceWhereOnlyMetricsAreCollected() async {
+    let reader = MetricReader()
+    let running = await telling()
+    // Other tests may listen to spans meanwhile: what is current is then a
+    // span of the request's trace, not the caller's own.
+    expect((await answered(running, "traceparent: 00-\(caller)-00f067aa0ba902b7-01\r\n")).contains(caller))
+    expect(!(await answered(running, "")).contains(caller))
+    await running.stop()
+    reader.shutdown()
+}
+
+@test
+fn aRequestNotSampledIsOfItsTraceAllTheSame() async {
+    let exporter = InMemorySpanExporter()
+    let batching = BatchSpanProcessor(exporter, sampler: ParentBasedSampler(root: TraceIdRatioSampler(0.0)))
+    let listening = Tracing.addListener(batching)
+    let running = await telling()
+    let own = await answered(running, "")
+    expect(own.contains("00-") && !own.contains("none"))
+    let unsampled = await answered(running, "traceparent: 00-\(caller)-00f067aa0ba902b7-00\r\n")
+    // A span of the caller's trace, not the caller's own.
+    expect(unsampled.contains(caller) && !unsampled.contains("00f067aa0ba902b7"))
+    await running.stop()
+    listening.cancel()
+    batching.shutdown()
+    expect(exporter.spans.filter { $0.context.traceId.hex == caller }.isEmpty)
+}

@@ -1,0 +1,350 @@
+module TelemetryTests
+
+// What a statement records where something listens (Instrumentation), by
+// OpenTelemetry's database conventions: a client span named for what the
+// statement does and to what, and db.client.operation.duration; and what a
+// data source's pool is measured by. Each test has a database of its own
+// name, since another test's statements may be listened to as well.
+
+import DataSupport
+import Sable.Concurrency
+import Sable.Data
+import Sable.Diagnostics
+import Sable.IO
+import Sable.Testing
+
+fn database(_ name: String) -> ConnectionString {
+    var settings = ConnectionString()
+    settings["Host"] = "db.example"
+    settings["Port"] = "5433"
+    settings["Database"] = name
+    settings["Password"] = "secret"
+    return settings
+}
+
+// What a body's spans of the database come to.
+fn recorded(_ name: String, _ body: async () throws -> ()) async throws -> SpanRecord[] {
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    defer {
+        listening.cancel()
+    }
+
+    try await body()
+    return exporter.spans.filter { $0.tracer == "Sable.Data" && $0.attribute("db.namespace") == .Text(name) }
+}
+
+// The points of the metric that have the attribute.
+fn points(_ data: MetricData[], _ metric: String, _ key: String, _ value: String) -> MetricPoint[] {
+    var all: MetricPoint[] = []
+    for each in data {
+        if each.name == metric {
+            all.append(contentsOf: each.points.filter { point in
+                point.attributes.contains { $0.key == key && $0.value == .Text(value) }
+            })
+        }
+    }
+
+    return all
+}
+
+// ---- Statements ---------------------------------------------------------------
+
+@test
+fn aStatementIsASpanAndAMeasurement() async throws {
+    let driver = TestDriver(name: "postgres")
+    let connection = try await Connection.open(driver, database("orders"))
+    let reader = MetricReader()
+    let outer = Tracer("test")
+    let spans = try await recorded("orders") {
+        try await outer.withSpan("request") { _ in
+            _ = try await connection.execute("UPDATE parts SET name = $1", [.Text("hidden")])
+        }
+    }
+
+    let data = reader.collect()
+    reader.shutdown()
+    require(spans.count == 1)
+    let span = spans[0]
+    expect(span.name == "UPDATE parts" && span.kind == .Client && span.status == .Unset && span.parentSpanId != none)
+    expect(span.attribute("db.system.name") == .Text("postgresql"))
+    expect(span.attribute("server.address") == .Text("db.example") && span.attribute("server.port") == .Integer(5433))
+    expect(span.attribute("db.query.summary") == .Text("UPDATE parts"))
+    for attribute in span.attributes {
+        expect(!attribute.description().contains("hidden") && !attribute.description().contains("secret"))
+    }
+
+    let measured = points(data, "db.client.operation.duration", "db.namespace", "orders")
+    require(measured.count == 1)
+    expect(measured[0].attributes.contains { $0.key == "db.query.summary" && $0.value == .Text("UPDATE parts") })
+}
+
+@test
+fn aFailureHasItsSqlState() async throws {
+    let driver = TestDriver()
+    driver.fail("DELETE FROM parts", DataError(sqlState: .foreignKeyViolation, message: "still named"))
+    driver.fail("SELECT 1", DataError(.Other, "odd"))
+    let connection = try await Connection.open(driver, database("failing"))
+    let reader = MetricReader()
+    let spans = try await recorded("failing") {
+        _ = try? await connection.execute("DELETE FROM parts")
+        _ = try? await connection.query("SELECT 1")
+    }
+
+    let data = reader.collect()
+    reader.shutdown()
+    require(spans.count == 2)
+    expect(spans[0].attribute("db.response.status_code") == .Text("23503") && spans[0].attribute("error.type") == .Text("23503"))
+    expect(spans[0].status == .Error("23503: still named"))
+    expect(spans[1].name == "SELECT" && spans[1].attribute("error.type") == .Text("_OTHER") && spans[1].attribute("db.response.status_code") == none)
+    let measured = points(data, "db.client.operation.duration", "db.namespace", "failing")
+    expect(measured.count == 2 && measured.contains { point in
+        point.attributes.contains { $0.key == "error.type" && $0.value == .Text("23503") }
+    })
+}
+
+@test(arguments: [
+    (DataErrorKind.Connection, "connection_error"),
+    (DataErrorKind.Data, "data_error"),
+    (DataErrorKind.Constraint, "constraint_violation"),
+    (DataErrorKind.Conflict, "conflict"),
+    (DataErrorKind.Syntax, "syntax_error"),
+    (DataErrorKind.Cancelled, "cancelled"),
+    (DataErrorKind.Closed, "closed"),
+    (DataErrorKind.Usage, "usage_error"),
+])
+fn anErrorOfNoSqlStateIsOfItsKind(_ kind: DataErrorKind, _ type: String) async throws {
+    let driver = TestDriver()
+    driver.fail("SELECT 1", DataError(kind, "failed"))
+    let connection = try await Connection.open(driver, database(type))
+    let spans = try await recorded(type) { _ = try? await connection.execute("SELECT 1") }
+    require(spans.count == 1)
+    expect(spans[0].attribute("error.type") == .Text(type))
+}
+
+@test
+fn anErrorThatIsTheDriversOwnIsOther() async throws {
+    let connection = try await Connection.open(PlainDriver(), database("odd"))
+    let spans = try await recorded("odd") {
+        await expectThrows(IoError.self) { _ = try await connection.executeBatch([Statement("DELETE FROM a"), Statement("FAIL ODDLY")]) }
+    }
+    require(spans.count == 1)
+    expect(spans[0].name == "BATCH" && spans[0].attribute("error.type") == .Text("_OTHER") && connection.isBroken)
+}
+
+@test
+fn rowsAreInTheSpanUntilTheirEnd() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n FROM numbers", columns: ["n"], rows: [[.Int(1)], [.Int(2)], [.Int(3)]])
+    driver.on("SELECT n FROM broken", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    driver.fail("SELECT n FROM broken", DataError(sqlState: .deadlockDetected, message: "deadlock"), afterRows: 1)
+    let connection = try await Connection.open(driver, database("rows"))
+    let spans = try await recorded("rows") {
+        // Read to the end, closed before it, let go of, and failed.
+        _ = try await connection.query(Int.self, "SELECT n FROM numbers")
+        _ = try await connection.queryFirst(Int.self, "SELECT n FROM numbers")
+        do {
+            let rows = try await connection.query("SELECT n FROM numbers")
+            _ = try await rows.next()
+            _ = try await rows.next()
+        }
+
+        _ = try? await connection.query(Int.self, "SELECT n FROM broken")
+    }
+
+    require(spans.count == 4)
+    expect(spans.map { $0.attribute("db.response.returned_rows") } == [.Integer(3), .Integer(1), .Integer(2), .Integer(1)])
+    expect(spans[0].name == "SELECT numbers" && spans[2].status == .Unset)
+    expect(spans[3].name == "SELECT broken" && spans[3].attribute("error.type") == .Text("40P01"))
+}
+
+@test
+fn aCancelledStatementSaysSo() async throws {
+    let driver = TestDriver()
+    driver.hold("SELECT pg_sleep(60)")
+    let connection = try await Connection.open(driver, database("cancelled"))
+    let spans = try await recorded("cancelled") {
+        await withTaskGroup(of: Void.self) { group in
+            unsafe {
+                group.spawn { _ = try? await connection.execute("SELECT pg_sleep(60)") }
+            }
+
+            await driver.reached("SELECT pg_sleep(60)")
+            group.cancelAll()
+        }
+    }
+
+    require(spans.count == 1)
+    expect(spans[0].attribute("error.type") == .Text("cancelled") && spans[0].status != .Unset)
+}
+
+@test
+fn aPreparedStatementIsRecordedEachTimeItRuns() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n FROM numbers WHERE n = $1", columns: ["n"], rows: [[.Int(1)]])
+    let connection = try await Connection.open(driver, database("prepared"))
+    let spans = try await recorded("prepared") {
+        let statement = try await connection.prepare("SELECT n FROM numbers WHERE n = $1")
+        _ = try await statement.execute([.Int(1)])
+        _ = try await statement.query([.Int(1)]).all()
+        await statement.close()
+    }
+
+    expect(spans.map { $0.name } == ["SELECT numbers", "SELECT numbers"])
+}
+
+@test
+fn aBatchIsOneSpan() async throws {
+    let connection = try await Connection.open(TestDriver(), database("batches"))
+    let spans = try await recorded("batches") {
+        _ = try await connection.executeBatch([Statement("INSERT INTO a VALUES (1)"), Statement("INSERT INTO a VALUES (2)")])
+        _ = try await connection.executeBatch([Statement("INSERT INTO a VALUES (1)"), Statement("DELETE FROM b")])
+        _ = try await connection.executeBatch([Statement("DELETE FROM b")])
+        _ = try await connection.executeBatch([])
+    }
+
+    expect(spans.map { $0.name } == ["BATCH INSERT a", "BATCH", "DELETE b", "BATCH"])
+    expect(spans.map { $0.attribute("db.operation.batch.size") } == [.Integer(2), .Integer(2), none, .Integer(0)])
+}
+
+@test
+fn theTextIsRecordedOnlyWhereAskedFor() async throws {
+    let connection = try await Connection.open(TestDriver(), database("texts"))
+    let without = try await recorded("texts") { _ = try await connection.execute("DELETE FROM a WHERE id = 7") }
+    Instrumentation.setRecordsQueryText(true)
+    defer {
+        Instrumentation.setRecordsQueryText(false)
+    }
+
+    let with = try await recorded("texts") {
+        _ = try await connection.execute("DELETE FROM a WHERE id = 7")
+        _ = try await connection.executeBatch([Statement("DELETE FROM a"), Statement("DELETE FROM b")])
+    }
+
+    require(without.count == 1 && with.count == 2)
+    expect(without[0].attribute("db.query.text") == none)
+    expect(with[0].attribute("db.query.text") == .Text("DELETE FROM a WHERE id = 7"))
+    expect(with[1].attribute("db.query.text") == .Text("DELETE FROM a; DELETE FROM b"))
+}
+
+@test
+fn nothingIsRecordedWhereItIsSuppressed() async throws {
+    let connection = try await Connection.open(TestDriver(), database("suppressed"))
+    let spans = try await recorded("suppressed") {
+        try await Instrumentation.suppressed { () throws in _ = try await connection.execute("DELETE FROM a") }
+    }
+    expect(spans.isEmpty)
+}
+
+// ---- The summary ------------------------------------------------------------
+
+@test(arguments: [
+    // The conventions' own examples.
+    ("SELECT *\nFROM   wuser_table\nWHERE  username = ?", "SELECT wuser_table"),
+    ("INSERT INTO shipping_details (order_id, address) SELECT order_id, address FROM orders WHERE order_id = ?", "INSERT shipping_details SELECT orders"),
+    ("SELECT * FROM songs, artists WHERE songs.artist_id == artists.id", "SELECT songs artists"),
+    ("SELECT order_date FROM (SELECT * FROM orders o JOIN customers c ON o.customer_id = c.customer_id)", "SELECT SELECT orders customers"),
+    ("SELECT * FROM \"song list\", 'artists'", "SELECT \"song list\" 'artists'"),
+    // Names as they are written.
+    ("select a.x from [dbo].[My Parts] a left join public.\"order lines\" on 1 = 1", "select [dbo].[My Parts] public.\"order lines\""),
+    ("SELECT * FROM `a``b`", "SELECT `a``b`"),
+    // What is no table's.
+    ("SELECT EXTRACT(year FROM day), trim(both 'x' FROM name) FROM calendar", "SELECT calendar"),
+    ("SELECT 'it''s FROM secret', $tag$ FROM secret $tag$, $1 -- FROM secret\n/* FROM secret */ FROM parts", "SELECT parts"),
+    ("SELECT * FROM ONLY parts ORDER BY a, b FOR UPDATE", "SELECT parts"),
+    ("SELECT * FROM parts p, LATERAL (SELECT 1) q, bins", "SELECT parts SELECT bins"),
+    // Other statements.
+    ("DELETE FROM parts WHERE id IN (SELECT id FROM old)", "DELETE parts SELECT old"),
+    ("MERGE INTO stock USING moves ON 1 = 1 WHEN MATCHED THEN UPDATE SET n = 1", "MERGE stock"),
+    ("INSERT INTO parts VALUES (1) ON CONFLICT DO UPDATE SET a = 1", "INSERT parts"),
+    ("WITH gone AS (DELETE FROM a RETURNING *) INSERT INTO b SELECT * FROM gone", "DELETE a INSERT b SELECT gone"),
+    ("CREATE UNIQUE INDEX IF NOT EXISTS parts_name ON parts (name)", "CREATE INDEX parts_name"),
+    ("CREATE OR REPLACE TEMP VIEW v AS SELECT * FROM parts", "CREATE VIEW v"),
+    ("DROP TABLE parts; TRUNCATE TABLE bins", "DROP TABLE parts TRUNCATE bins"),
+    ("CALL restock(7)", "CALL restock"),
+    ("EXPLAIN ANALYZE SELECT * FROM parts", "EXPLAIN SELECT parts"),
+    ("SET search_path TO secret", "SET"),
+    ("COMMIT", "COMMIT"),
+])
+fn aStatementIsNamedByItsSummary(_ sql: String, _ summary: String) async throws {
+    let connection = try await Connection.open(TestDriver(), database("summary"))
+    let spans = try await recorded("summary") { _ = try await connection.execute(sql) }
+    expect(spans.last?.attribute("db.query.summary") == .Text(summary))
+}
+
+// A quote after a backslash ends the value in some dialects and not in
+// others; one never ended ends nothing.
+@test(arguments: ["SELECT 'it\\'s FROM secret' FROM parts", "SELECT 'it FROM secret", "SELECT a FROM \"secret"])
+fn aValueInDoubtIsNotRead(_ sql: String) async throws {
+    let connection = try await Connection.open(TestDriver(), database("doubt"))
+    let spans = try await recorded("doubt") { _ = try await connection.execute(sql) }
+    expect(spans.last?.name == "SELECT")
+}
+
+@test
+fn aStatementOfNoSummaryIsNamedForItsDatabase() async throws {
+    let connection = try await Connection.open(TestDriver(), database("unnamed"))
+    let spans = try await recorded("unnamed") { _ = try await connection.execute("frobnicate parts") }
+    require(spans.count == 1)
+    expect(spans[0].name == "unnamed" && spans[0].attribute("db.query.summary") == none)
+}
+
+@test
+fn aLongSummaryEndsBeforeAName() async throws {
+    var sql = "SELECT * FROM t0"
+    for i in 1..<100 {
+        sql += ", table\(i)"
+    }
+
+    let connection = try await Connection.open(TestDriver(), database("long"))
+    let spans = try await recorded("long") { _ = try await connection.execute(sql) }
+    require(spans.count == 1)
+    expect(spans[0].name.count <= 255 && spans[0].name.count > 240 && spans[0].name.hasSuffix(" table\(spans[0].name.split(separator: ' ').count - 2)"))
+}
+
+// ---- Where the database is -----------------------------------------------------
+
+@test(arguments: [
+    ("sqlserver", "Server=tcp:sql.example,1433;Initial Catalog=place1", "microsoft.sql_server", "sql.example", 1433, "place1"),
+    ("sqlserver", "Data Source=sql.example\\main;Database=place2", "microsoft.sql_server", "sql.example", 0, "main|place2"),
+    ("npgsql", "Host=pg.example:5433;Database=place3", "postgresql", "pg.example", 5433, "place3"),
+    ("mysql", "Server=a.example,b.example;Port=3307;Database=place4", "mysql", "a.example,b.example", 3307, "place4"),
+    ("sqlite", "Data Source=parts.db;Database=place5", "sqlite", "", 0, "place5"),
+])
+fn theDatabaseIsWhereItsConnectionStringSays(
+    _ driver: String, _ settings: String, _ system: String, _ address: String, _ port: Int, _ namespace: String
+) async throws {
+    let connection = try await Connection.open(TestDriver(name: driver), try ConnectionString.parse(settings))
+    let spans = try await recorded(namespace) { _ = try await connection.execute("SELECT 1") }
+    require(spans.count == 1)
+    let span = spans[0]
+    expect(span.attribute("db.system.name") == .Text(system))
+    expect(span.attribute("server.address") == (address.isEmpty ? none : .Text(address)))
+    expect(span.attribute("server.port") == (port == 0 ? none : .Integer(port)))
+}
+
+// ---- The pool -----------------------------------------------------------------
+
+@test
+fn aPoolIsObserved() async throws {
+    let reader = MetricReader()
+    let source = DataSource(driver: TestDriver(name: "postgres"), connectionString: database("pooled"), options: PoolOptions(maximumCount: 3))
+    let lent = try await source.open()
+    do {
+        // Opened, and come back.
+        _ = try await source.open()
+    }
+
+    let data = reader.collect()
+    let name = "db.example:5433/pooled"
+    let counts = points(data, "db.client.connection.count", "db.client.connection.pool.name", name)
+    require(counts.count == 2)
+    for point in counts {
+        expect(point.number == 1.0)
+    }
+
+    expect(points(data, "db.client.connection.limit", "db.client.connection.pool.name", name).map { $0.number } == [3.0])
+    expect(points(data, "db.client.connection.pending_requests", "db.client.connection.pool.name", name).map { $0.number } == [0.0])
+    reader.shutdown()
+    _ = lent
+}

@@ -4170,6 +4170,24 @@ records to an OpenTelemetry collector, with no code of anyone else's:
   made and accepted are counted; the runtime's memory and tasks are the
   meter "Sable.Runtime" (`RuntimeMetrics`). Each meter is made the first
   time it is needed.
+- **A gRPC call** is a client span named for its method
+  ("demo.Calculator/Sum"), one however often it is tried again, whose
+  context and baggage go in the call's metadata, and a server span within
+  the HTTP server's, current in the method it calls;
+  `rpc.client.call.duration` and `rpc.server.call.duration` measure it until
+  its status. The names are those of OpenTelemetry's gRPC conventions since
+  they are stable (1.45: `rpc.status_code`, gRFC A66's buckets); of the
+  codes a server ends a call with, only those it is to blame for are errors
+  of its span.
+- **A database statement** run through `Sable.Data`, whatever the driver, is
+  a client span named by its summary ("SELECT songs artists"), the
+  operations and tables read from its words, never a value of it, and
+  `db.client.operation.duration`, until its rows are read or closed, with
+  the SQLSTATE it failed with; a batch is one. Its text (`db.query.text`) is
+  recorded only where `OpenTelemetryOptions.recordsQueryText` says so, and
+  the values bound to it never. Begin, commit and rollback are not recorded.
+  A `DataSource`'s pool is `db.client.connection.count`, `.limit` and
+  `.pending_requests`.
 - **Resource detectors** read the process, the host, the container's id
   (cgroup), Kubernetes' downward API and its service account's namespace,
   and, from their environment variables and files, AWS Lambda, ECS and
@@ -4264,7 +4282,8 @@ $row
 | SDK | Console exporter | Yes (`ConsoleExporter`) |
 | Instrumentation | HTTP client and server, by the semantic conventions | Yes |
 | Instrumentation | Sockets and DNS; the runtime's memory and tasks | Yes |
-| Instrumentation | Databases | — (the library has no database client) |
+| Instrumentation | gRPC client and server, by the semantic conventions | Yes |
+| Instrumentation | Databases, whatever the driver, and their connection pools | Yes (`Sable.Data`) |
 | Instrumentation | Suppression of the SDK's own requests | Yes |
 
 ### The structured logging pipeline
@@ -4699,8 +4718,9 @@ the query layer, `sable-db`, which no driver is part of.
 - **The tier is core.** The library itself reaches a database without
   naming a driver (a SQL-backed `DistributedCache`, Hosting's health
   checks), and every driver, first-party or not, implements one interface.
-  It imports Sable.Concurrency, Sable.Serialize, Sable.Math, Sable.Time
-  and Sable.Transactions, all core.
+  It imports Sable.Collections, Sable.Concurrency, Sable.Diagnostics,
+  Sable.Serialize, Sable.Math, Sable.Text, Sable.Time and
+  Sable.Transactions, all core.
 
 What a driver maps to each member, for the four .NET providers the
 drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
